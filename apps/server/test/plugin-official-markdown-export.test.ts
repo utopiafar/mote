@@ -174,6 +174,63 @@ test('in-repository Markdown export resolves without GitHub, rejects wrong tags,
   assert.equal(files(target).length,beforeDisable,'a disabled export writes nothing new and keeps existing files');
 });
 
+test('forgetting a Material clears outbound metadata transactionally and startup cleans existing orphans without touching Markdown files',async t=>{
+  const state=mkdtempSync(join(tmpdir(),'mote-markdown-forget-'));
+  const target=mkdtempSync(join(tmpdir(),'mote-markdown-kept-files-'));
+  const sourceId='generated-forget-notes',instanceId='generated-forget-export';
+  const configuration={targetFolder:target,sourceIds:sourceId};
+  function open(){
+    const store=new Store(state),materials=new MaterialStore(store);
+    const outbound=new OutboundExportHost({store,materials,repoRoot,dataDir:state,home:homedir()});
+    return {store,materials,outbound,async close(){await outbound.close();store.close();}};
+  }
+  let node=open();
+  t.after(async()=>{await node.close();rmSync(state,{recursive:true,force:true});rmSync(target,{recursive:true,force:true});});
+  const direct=node.materials.publish(draft(sourceId,'direct','Generated direct body','Direct title'));
+  const old=node.materials.publish(draft(sourceId,'old','Generated old body','Old title'));
+  const kept=node.materials.publish(draft(sourceId,'kept','Generated kept body','Kept title'));
+  const captureId=randomUUID();
+  await node.store.ingest({id:captureId,deviceId:'generated-forget',deviceName:'Generated fixture',platform:'import',source:'note',
+    capturedAt:'2026-11-01T00:00:00.000Z',durationMs:0,ocrText:'Generated captured original'});
+  const cascade=node.materials.publish({...draft(sourceId,'cascade','Generated captured body','Captured title'),
+    members:[{id:'original',kind:'capture',ref:'capture:'+captureId}]});
+  assert.equal((await node.outbound.sync(instanceId,configuration)).exported,4);
+
+  const edited=files(target).find(path=>readFileSync(path,'utf8').includes('Generated direct body'));
+  assert.ok(edited);
+  writeFileSync(edited,'Generated owner edit in exported Markdown\n');
+  const conflict=await node.outbound.sync(instanceId,configuration);
+  assert.deepEqual(conflict.conflicts.map(item=>item.materialId),[direct.id]);
+  const exported=files(target).map(path=>[path,sha256(readFileSync(path)),statSync(path).ino]);
+  const rows=()=>node.store.db.prepare('SELECT material_id FROM outbound_export_items WHERE instance_id=? ORDER BY material_id').all(instanceId).map(row=>row.material_id);
+
+  node.store.db.exec('BEGIN IMMEDIATE');
+  try{
+    assert.equal(node.materials.forget(direct.id),true);
+    assert.deepEqual(node.outbound.status(instanceId,configuration).conflicts,[]);
+    assert.equal(rows().includes(direct.id),false);
+  }finally{node.store.db.exec('ROLLBACK');}
+  assert.deepEqual(node.outbound.status(instanceId,configuration).conflicts.map(item=>item.materialId),[direct.id]);
+
+  assert.equal(node.materials.forget(direct.id),true);
+  assert.deepEqual(node.store.delete(captureId),{deleted:1});
+  assert.equal(node.materials.get(cascade.id),undefined);
+  assert.deepEqual(rows(),[kept.id,old.id].sort());
+  assert.deepEqual(node.outbound.status(instanceId,configuration).conflicts,[]);
+
+  // Recreate the prior profile state, in which deleting a Material orphaned its export row.
+  node.store.db.exec('DROP TRIGGER outbound_export_material_delete');
+  assert.equal(node.materials.forget(old.id),true);
+  assert.ok(rows().includes(old.id));
+  await node.close();
+  node=open();
+  assert.deepEqual(rows(),[kept.id]);
+  const afterRestart=await node.outbound.sync(instanceId,configuration);
+  assert.equal(afterRestart.exported,1);
+  assert.deepEqual(afterRestart.conflicts,[]);
+  assert.deepEqual(files(target).map(path=>[path,sha256(readFileSync(path)),statSync(path).ino]),exported);
+});
+
 test('path safety rejects traversal, repository/data/home roots and symlink escape',async t=>{
   const state=mkdtempSync(join(tmpdir(),'mote-markdown-safety-')),vault=mkdtempSync(join(tmpdir(),'mote-markdown-safe-vault-'));
   const escapeRoot=mkdtempSync(join(tmpdir(),'mote-markdown-escape-root-')),outside=mkdtempSync(join(tmpdir(),'mote-markdown-outside-'));

@@ -2,7 +2,6 @@ package dev.mote.collector
 
 import android.app.Activity
 import android.content.Intent
-import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -15,6 +14,7 @@ import androidx.test.runner.lifecycle.Stage
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,16 +28,34 @@ class MemoryTopicsJourneyInstrumentedTest {
     private val owner = "generated-native-topics-owner-token"
     private val api get() = CentralClient(origin, owner)
     private lateinit var fixture: JSONObject
+    private var restoreFixture: (() -> Unit)? = null
     @Before fun prepare() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("topicsFixture") == "true")
-        assertTrue(Build.MODEL.contains("sdk", true) || Build.FINGERPRINT.contains("emulator", true)); assertEquals("dev.mote.collector.dev", context.packageName)
+        requireGeneratedUiFixture(context)
         fixture = api.post("/api/__fixture/reset", JSONObject())
-        val settings = Settings(context); settings.enabled = false
+        val settings = Settings(context)
+        val previous = settings.read()
+        val previousEnabled = settings.enabled
+        val previousLanguage = MoteI18n.preference()
+        restoreFixture = {
+            try {
+                settings.save(previous, confirmCentralEndpoint = true)
+                settings.enabled = previousEnabled
+                CentralSession.get(context).select(previous.server)
+            } finally {
+                MoteI18n.select(context, previousLanguage)
+            }
+        }
+        settings.enabled = false
         settings.save(settings.read().copy(server = origin, token = "", debugHttp = true, authSignedOut = false, authExpiresAt = 0, authProcess = ""), confirmCentralEndpoint = true)
         CentralSession.get(context).select(origin); CentralSession.get(context).signIn(origin, owner)
         java.io.File(context.noBackupFilesDir, "central-native/" + SourceRules.hash(origin)).deleteRecursively()
         MoteI18n.select(context, "zh-CN")
     }
+    @After fun restore() {
+        restoreFixture?.invoke()
+    }
+
     private fun <T> main(job: () -> T): T { var value: T? = null; instrumentation.runOnMainSync { value = job() }; @Suppress("UNCHECKED_CAST") return value as T }
     private fun activity(): Activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).single()
     private fun views(root: View): List<View> = listOf(root) + if (root is ViewGroup) (0 until root.childCount).flatMap { views(root.getChildAt(it)) } else emptyList()

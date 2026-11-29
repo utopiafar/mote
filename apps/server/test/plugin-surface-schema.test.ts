@@ -19,7 +19,7 @@ import {OutboundExportHost} from '../src/plugins/outbound-export-host.js';
 import {installSchemaPlan,type SchemaInstallation} from '../src/schema-installation.js';
 import {pluginReleasePreviewsSchemaInstallation,developerAccessSchemaInstallation,outboundExportSchemaInstallation} from '../src/plugin-surface-schema.js';
 
-type ExpectedObject={type:'table'|'index';name:string;fingerprint:string};
+type ExpectedObject={type:'table'|'index'|'trigger';name:string;fingerprint:string};
 const owners:readonly {label:string;installation:SchemaInstallation;objects:readonly ExpectedObject[]}[]=[
  {label:'plugin release previews',installation:pluginReleasePreviewsSchemaInstallation,objects:[
   {type:'table',name:'plugin_release_previews',fingerprint:'03ac5956678aa20b3290f5d056fb273d92b724b03b1c184c711b5cb818918565'},
@@ -33,8 +33,10 @@ const owners:readonly {label:string;installation:SchemaInstallation;objects:read
   {type:'table',name:'developer_events',fingerprint:'baa845bacb9940d2cac46937f430c206dd48a12f42beec8a29ea8f0b26c752c9'},
  ]},
  {label:'outbound export',installation:outboundExportSchemaInstallation,objects:[
+  {type:'index',name:'outbound_export_items_material',fingerprint:'a9a2b3285e304d433cfdcc7c40c896cbcef343ea873c35dd1aaca74cf613aa9b'},
   {type:'table',name:'outbound_export_instances',fingerprint:'283942b8196f66d33fff5c755d4c13425f7922c134ad73f44cdc053fe8e902a4'},
   {type:'table',name:'outbound_export_items',fingerprint:'fcd68aeffe3324abceaaa27bca9512fa367c80afd3faa3b0ee52fc1a37bb9184'},
+  {type:'trigger',name:'outbound_export_material_delete',fingerprint:'6bddbbd753e60eb52ec3ebe18bf50c590f6762cd479e812189113247eae285cc'},
  ]},
 ];
 const objectNames=owners.map(owner=>owner.objects.map(object=>object.name));
@@ -42,13 +44,17 @@ const row=(db:DatabaseSync,name:string)=>db.prepare('SELECT type,name FROM sqlit
 const rows=(db:DatabaseSync,names:readonly string[])=>db.prepare(`SELECT type,name,sql FROM sqlite_master WHERE name IN (${names.map(()=>'?').join(',')}) ORDER BY type,name`).all(...names).map(value=>({type:String(value.type),name:String(value.name),fingerprint:createHash('sha256').update(String(value.sql)).digest('hex')}));
 const installed=(db:DatabaseSync,objects:readonly ExpectedObject[])=>objects.map(({type,name})=>({type,name})).filter(object=>db.prepare('SELECT 1 FROM sqlite_master WHERE type=? AND name=?').get(object.type,object.name));
 const expected=(owner:typeof owners[number])=>owner.objects.map(({type,name,fingerprint})=>({type,name,fingerprint}));
-const direct=owner=>{const db=new DatabaseSync(':memory:');try{installSchemaPlan(db,[owner.installation]);return rows(db,objectNames[owners.indexOf(owner)]!);}finally{db.close();}};
+function providePrerequisites(db:DatabaseSync,installation:SchemaInstallation){
+ if(installation===outboundExportSchemaInstallation)db.exec('CREATE TABLE material_heads(id TEXT PRIMARY KEY)');
+}
+const direct=owner=>{const db=new DatabaseSync(':memory:');try{providePrerequisites(db,owner.installation);installSchemaPlan(db,[owner.installation]);return rows(db,objectNames[owners.indexOf(owner)]!);}finally{db.close();}};
 const otherObjects=index=>objectNames.filter((_,position)=>position!==index).flat();
 const repoRoot=resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
 
 for(const [index,owner] of owners.entries())test(`the ${owner.label} owner installs its exact objects and retries on the same handle`,()=>{
  const db=new DatabaseSync(':memory:');
  try{
+  providePrerequisites(db,owner.installation);
   installSchemaPlan(db,[owner.installation]);
   assert.deepEqual(rows(db,objectNames[index]!),expected(owner),'the owner installs only its declared tables and indexes');
   assert.deepEqual(rows(db,otherObjects(index)),[],'a surface owner never installs another owner schema');
@@ -60,6 +66,7 @@ for(const [index,owner] of owners.entries())test(`the ${owner.label} owner insta
 for(const [index,owner] of owners.entries())test(`outer savepoint rollback removes the ${owner.label} schema and the same handle reinstalls it`,()=>{
  const db=new DatabaseSync(':memory:');
  try{
+  providePrerequisites(db,owner.installation);
   db.exec('BEGIN IMMEDIATE; SAVEPOINT generated_caller');
   installSchemaPlan(db,[owner.installation]);
   assert.deepEqual(rows(db,objectNames[index]!),expected(owner));
@@ -96,6 +103,7 @@ test('a late developer-access DDL failure rolls back the whole group, preserves 
 test('a top-level outbound-export DDL failure leaves no partial table and the same handle retries',()=>{
  const db=new DatabaseSync(':memory:');
  try{
+  providePrerequisites(db,outboundExportSchemaInstallation);
   db.exec('CREATE TABLE generated_holder(value TEXT); CREATE INDEX outbound_export_instances ON generated_holder(value)');
   assert.throws(()=>installSchemaPlan(db,[outboundExportSchemaInstallation]),/there is already an index named outbound_export_instances/);
   assert.deepEqual(installed(db,owners[2]!.objects),[],'the first table must not survive the failed second statement');
