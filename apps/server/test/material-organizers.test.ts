@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import sharp from 'sharp';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
@@ -23,6 +24,21 @@ function fixture(t:TestContext){
   return {store,sources,files,materials,organizers,archived,directory,cleanup};
 }
 const at=(seconds:number)=>new Date(Date.parse('2026-09-20T00:00:00.000Z')+seconds*1000).toISOString();
+
+test('an idle Material organizer poll leaves the SQLite writer available',async t=>{
+  const {store,sources,materials,organizers,directory}=fixture(t);
+  const writer=new DatabaseSync(join(directory,'mote.sqlite'));
+  try{
+    writer.exec('BEGIN IMMEDIATE');
+    store.db.exec('PRAGMA busy_timeout=0');
+    assert.equal(await organizers.tick(),0);
+  }finally{writer.close();store.db.exec('PRAGMA busy_timeout=5000');}
+
+  sources.register({id:'generated-after-idle',name:'Generated source',kind:'custom',deviceId:'fixture-device',platform:'import',retention:'archive'});
+  await sources.upsert('generated-after-idle',{externalId:'new',revision:'v1',observedAt:at(0),kind:'message',layer:'original',text:'Generated after the idle poll'});
+  assert.equal(await organizers.tick(),1);
+  assert.ok(materials.get(materialId('generated-after-idle','new')));
+});
 
 test('retained uploaded recording moves from pending through blocked to pending again without losing its original or anchors',async t=>{
   const {store,sources,files,materials,organizers}=fixture(t);

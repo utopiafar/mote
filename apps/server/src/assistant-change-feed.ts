@@ -246,13 +246,15 @@ export class AssistantChangeFeed {
    process(row);this.store.db.prepare('DELETE FROM assistant_change_deferred WHERE seq=?').run(seq);
   });}
    catch(error){if(error instanceof StoreError&&error.statusCode===507)return 0;if(!(error instanceof StoreError&&error.statusCode===409))throw error;this.store.db.prepare('UPDATE assistant_change_deferred SET attempts=attempts+1 WHERE seq=?').run(seq);}
+  const nextChange=this.store.db.prepare('SELECT * FROM assistant_change_log WHERE seq>(SELECT cursor FROM assistant_change_state WHERE id=1) ORDER BY seq LIMIT 1');
+  if(!nextChange.get())return 0;
   let count=0;
   for(;count<limit;count++){
    let row:ChangeRow|undefined;
    try{const processed=this.transaction(()=>{
     // Select only after writer admission: waiting on another process must not
     // replay its old event or move the shared cursor backwards.
-    row=this.store.db.prepare('SELECT * FROM assistant_change_log WHERE seq>(SELECT cursor FROM assistant_change_state WHERE id=1) ORDER BY seq LIMIT 1').get() as ChangeRow|undefined;
+    row=nextChange.get() as ChangeRow|undefined;
     if(!row)return false;
     process(row);this.store.db.prepare('UPDATE assistant_change_state SET cursor=? WHERE id=1').run(row.seq);return true;
    });if(!processed)break;}

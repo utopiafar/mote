@@ -991,11 +991,15 @@ export class MaterialOrganizerRuntime {
   }
   private discover(limit:number){
     const db=this.store.db,batchSize=Math.max(1,Math.min(limit,500)),stepIds:string[]=[];
+    const changes=db.prepare('SELECT seq,id FROM changes WHERE seq>? ORDER BY seq LIMIT ?');
+    const backfills=db.prepare('SELECT organizer_id id,version,cursor_rowid cursorRowid FROM material_organizer_backfills WHERE complete=0 ORDER BY organizer_id');
+    const nextBackfill=()=>(backfills.all() as {id:string;version:string;cursorRowid:number}[])
+      .find(row=>this.registry.get(row.id)?.version===row.version);
+    if(!changes.get(this.cursor(),1)&&!nextBackfill())return {count:0,stepIds};
     db.exec('BEGIN IMMEDIATE');
     try{
-      const rows=db.prepare('SELECT seq,id FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(this.cursor(),batchSize) as {seq:number;id:string}[];
-      const backfill=(db.prepare('SELECT organizer_id id,version,cursor_rowid cursorRowid FROM material_organizer_backfills WHERE complete=0 ORDER BY organizer_id').all() as {id:string;version:string;cursorRowid:number}[])
-        .find(row=>this.registry.get(row.id)?.version===row.version);
+      const rows=changes.all(this.cursor(),batchSize) as {seq:number;id:string}[];
+      const backfill=nextBackfill();
       const backfillRows=backfill?db.prepare('SELECT rowid,id FROM captures WHERE rowid>? ORDER BY rowid LIMIT ?').all(backfill.cursorRowid,batchSize) as {rowid:number;id:string}[]:[];
       let changedIds=[...new Set([...rows.map(row=>row.id),...backfillRows.map(row=>row.id)])];
       // Note attachments keep their own file processing identity. Rebuild each

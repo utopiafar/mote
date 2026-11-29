@@ -38,6 +38,24 @@ async function fixture(t:TestContext,fault?:(store:Store)=>void){
  return {get node(){return node;},get feed(){return feed;},headers,createSource,upsert,command,advance(ms:number){now+=ms;},async restart(){await node.app.close();fixtureStore?.close();node=await build();feed=open();await node.app.ready();}};
 }
 
+test('an idle assistant change poll leaves the SQLite writer available',async t=>{
+ const f=await fixture(t),db=f.node.store.db;
+ const cursor=f.feed.coverage().cursor;
+ const writer=new DatabaseSync(join(f.node.store.directory,'mote.sqlite'));
+ try{
+  writer.exec('BEGIN IMMEDIATE');
+  db.exec('PRAGMA busy_timeout=0');
+  assert.equal(f.feed.tick(),0);
+  assert.equal(f.feed.coverage().cursor,cursor);
+ }finally{writer.close();db.exec('PRAGMA busy_timeout=5000');}
+
+ await f.createSource();
+ f.command('on');
+ const id=await f.upsert('after-idle','1');
+ f.feed.tick();f.advance(11);
+ assert.ok(f.feed.ready().some(item=>item.input.captureId===id));
+});
+
 test('a competing process cannot invalidate the encrypted change input snapshot before its task and cursor commit',async t=>{
  const f=await fixture(t);await f.createSource();f.command('on');const id=await f.upsert('competing','1');
  let contender:'committed'|'busy'|undefined;
