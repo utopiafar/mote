@@ -2,7 +2,7 @@ import {queryRunSchemaInstallation} from './chat-storage-schema.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {sanitizeFailureDiagnostics} from '@mote/shared';
 import {createHash} from 'node:crypto';
-import {AgentYieldError,AgentTimeoutError,type AgentProgress,type QueryInput} from '@mote/agent';
+import {AgentYieldError,AgentTimeoutError,type AgentAnswer,type AgentProgress,type QueryInput} from '@mote/agent';
 import {executionEnvelope,ProviderFailure,type QueryResult} from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {safeError} from './diagnostics.js';
@@ -26,7 +26,7 @@ type QueryCallbacks={
   prepare:(body:unknown,work:DelegationWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>Promise<QueryInput>;
   query:(input:QueryInput)=>Promise<QueryResult>;
   onResearchFailure?:(context:ResearchFailureContext,error:unknown)=>void;
-  commit:(body:unknown,result:QueryResult,work:DelegationWork)=>Receipt;
+  commit:(body:unknown,result:QueryResult,work:DelegationWork,rememberCurrentMessage?:true)=>Receipt;
   failure?:(body:unknown,error:unknown,work:DelegationWork)=>Receipt;
   operationUsage?:(operationId:string,createdAt:string,finishedAt:string)=>import('./usage.js').OperationUsage;
   /** A recovered request may resume only while its exact pinned model profile is still installed. */
@@ -77,8 +77,9 @@ export class DelegatedQueryRuns {
       commit:(work,answer)=>{
         try{
         callbacks.assertModelWork?.(work);
-        const id=work.id.slice('query:'.length),saved=runtime.journal.payload<SavedInput>(work.id),run=this.raw(id),result=answer as QueryResult;
-        const receipt=callbacks.commit(saved.hostRequest,result,work);
+        const id=work.id.slice('query:'.length),saved=runtime.journal.payload<SavedInput>(work.id),run=this.raw(id);
+        const {rememberCurrentMessage,...result}=answer as QueryResult & Pick<AgentAnswer,'rememberCurrentMessage'>;
+        const receipt=callbacks.commit(saved.hostRequest,result,work,rememberCurrentMessage);
         Object.assign(run,receipt,{status:'completed',updatedAt:new Date().toISOString(),evidenceDependencies:result.evidenceDependencies,sourceContextDependencies:result.sourceContextDependencies});delete run.error;
         const operationUsage=callbacks.operationUsage?.(work.operationId,run.createdAt,run.updatedAt);
         if(operationUsage)run.operationUsage=operationUsage;

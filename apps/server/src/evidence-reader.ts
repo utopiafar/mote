@@ -4,7 +4,7 @@ import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord} from './evidence-scope-record.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
@@ -485,7 +485,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return records.map((record,index)=>{
     const formal=this.materials&&this.store.db.prepare('SELECT 1 FROM material_evidence WHERE id=?').get(record.id);
     const nativeFile=this.files&&this.store.db.prepare('SELECT capture_id FROM file_versions WHERE capture_id=? UNION SELECT capture_id FROM file_chunks WHERE id=? LIMIT 1').get(record.id,record.id);
-    const current=formal?this.materials!.isCurrentEvidence(record.id):nativeFile?this.files!.isCurrentEvidence(record.id)||Boolean(this.store.db.prepare('SELECT 1 FROM file_heads WHERE capture_id=?').get(record.id)):record.provenance?.externalId&&this.sources.getItem(record.provenance.sourceId,record.provenance.externalId)?.captureId===record.id;
+    const chatOriginal=record.source==='message'&&record.provenance?.sourceId===moteConversationSourceId&&record.provenance.externalId===record.id;
+    const current=formal?this.materials!.isCurrentEvidence(record.id):nativeFile?this.files!.isCurrentEvidence(record.id)||Boolean(this.store.db.prepare('SELECT 1 FROM file_heads WHERE capture_id=?').get(record.id)):chatOriginal?this.store.isCurrentEvidence(record.id):record.provenance?.externalId&&this.sources.getItem(record.provenance.sourceId,record.provenance.externalId)?.captureId===record.id;
     // The built-in organizer declares these JSON wrappers. Neither raw capture
     // prose nor a custom organizer acquires a presentation type by looking like JSON.
     let evidencePresentation:ReturnType<typeof sourceTextFormat>;

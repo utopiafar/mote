@@ -4,6 +4,8 @@ The product direction is one continuing conversation for questions, records, cor
 
 The main conversation persists each owner message before starting its read-only query or action draft. When compatible work is already active, the selected model decides whether the new message supplements that work or starts an independent request. Independent messages can answer while another query waits. Explicit calendar creation can use a current owner instruction and its original Action receipt. The single-Material acquaintance entry uses this same conversation. Lightweight recording and the remaining authorized Action entrypoints are separate implementation steps in the [architecture map](architecture.md).
 
+For an independent, unscoped text message, the chat model can select a lasting owner fact or standing preference in the same reply. Central gives the exact message to the existing Memory pipeline when automatic Memory and background model access allow it. The conversation reply and new requests can complete while Memory processing runs. Once published, the Memory can inform later answers, with a citation that opens the original owner message in the main conversation. [Memory processing](memory.md)
+
 ## Starting from a selected Material
 
 Open a readable current Material in the Library and choose **First acquaintance** to prepare an editable question in the main conversation. Navigation preserves the exact Material revision and checks before discarding an existing unsent draft. Sending the question uses the normal durable owner-message route; it does not start a separate onboarding Task.

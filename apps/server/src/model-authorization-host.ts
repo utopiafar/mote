@@ -1,6 +1,6 @@
 import {retiredConversationRoot} from './conversation-retention.js';
 import {releasedMemoryOriginal} from './memory-original-retention.js';
-import type {CaptureInput} from '@mote/shared';
+import {moteConversationSourceId,type CaptureInput} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ModelAgentIdentity} from './model-agent.js';
@@ -21,7 +21,7 @@ export class ModelAuthorizationHost {
   constructor(readonly control:BackgroundModelAuthorization,private readonly store:Store,private readonly materials:MaterialStore,private readonly files?:FileStore){}
   capture(input:CaptureInput){this.control.receive(captureModelIdentity(input.id),{sourceId:input.provenance?.sourceId??'device:'+input.deviceId});}
   source(input:{sourceId:string;inputKey:string;captureId?:string},automatic:boolean){const identity=sourceModelIdentity(input.sourceId,input.inputKey);if(input.captureId)this.control.derive(identity,[captureModelIdentity(input.captureId)]);else this.control.receive(identity,{sourceId:input.sourceId},automatic);}
-  conversation(turnId:string){this.control.receive(conversationModelIdentity(turnId),{sourceId:'mote.conversations'});}
+  conversation(turnId:string){this.control.receive(conversationModelIdentity(turnId),{sourceId:moteConversationSourceId});}
   /** Resolve original trigger candidates without changing or backfilling data.
    * A historical artifact with no original receipt remains reference-only. */
   evidenceTriggers(ids:readonly string[],seen=new Set<string>()):string[]{

@@ -20,6 +20,14 @@ export interface MemoryControlDependencies {
  publication:Pick<MemoryPublication,'pending'>;
  now?:()=>number;
 }
+
+function hostAutomaticJobs(db:MemoryControlDependencies['store']['db']){
+ return db.prepare(`SELECT id,json_extract(json,'$.completedBatches') completed,
+   CASE WHEN json_extract(json,'$.status')='queued' AND json_extract(json,'$.runningBatches')>0 THEN 'running'
+     ELSE json_extract(json,'$.status') END status
+   FROM memory_jobs WHERE json_extract(json,'$.automatic')=1 AND json_extract(json,'$.status') NOT IN ('completed','cancelled')`).all();
+}
+
 /** Memory owns its control projections and stop participants. MemoryAutomation
  * remains the command/transaction owner; ExecutionEngine owns local aborts. */
 export function createMemoryControl({store,pipeline,lifecycle,executor,publication,now=Date.now}:MemoryControlDependencies):MemoryControl {
@@ -29,7 +37,7 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,publicati
   const automaticParents=new Set(lifecycle.view().extensions.filter(extension=>['extraction','consolidation'].includes(extension.id)&&extension.active&&!extension.active.manual).map(extension=>'lifecycle:'+extension.active!.id));
   for(const row of db.prepare("SELECT b.id,j.json FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE json_extract(j.json,'$.status')='cancelled'").all()){
    const job=JSON.parse(String(row.json)) as MemoryJob;
-   if(executor.isActiveStep(String(row.id))&&(!automaticOnly||job.automaticGrant||job.automaticGrants?.length||automaticParents.has(job.importJobId!)))active++;
+   if(executor.isActiveStep(String(row.id))&&(!automaticOnly||job.automatic||job.automaticGrant||job.automaticGrants?.length||automaticParents.has(job.importJobId!)))active++;
   }
   for(const extension of lifecycle.view().extensions)if(['extraction','consolidation'].includes(extension.id)&&extension.active&&extension.status==='cancelled'&&(!automaticOnly||!extension.active.manual)&&executor.isActiveStep('lifecycle:'+extension.active.id))active++;
   return active;
@@ -44,7 +52,8 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,publicati
   stop:()=>executor.deferLocalEffects(()=>{
    db.prepare('UPDATE memory_input_authorizations SET revoked_at=? WHERE authorized=1 AND revoked_at IS NULL').run(now());
    lifecycle.revokeAutomaticRounds();
-   for(const row of db.prepare("SELECT id FROM memory_jobs WHERE (json_extract(json,'$.automaticGrant') IS NOT NULL OR json_array_length(json_extract(json,'$.automaticGrants'))>0) AND json_extract(json,'$.status') NOT IN ('completed','cancelled')").all())pipeline.cancel(String(row.id),{cause:'authority'});
+   const sourceJobs=db.prepare("SELECT id FROM memory_jobs WHERE (json_extract(json,'$.automaticGrant') IS NOT NULL OR json_array_length(json_extract(json,'$.automaticGrants'))>0) AND json_extract(json,'$.status') NOT IN ('completed','cancelled')").all();
+   for(const row of [...sourceJobs,...hostAutomaticJobs(db)])pipeline.cancel(String(row.id),{cause:'authority'});
    for(const extension of lifecycle.view().extensions)if(['extraction','consolidation'].includes(extension.id)&&extension.active&&!extension.active.manual)lifecycle.cancel(extension.id,extension.active.id,{cause:'authority'});
   }),
   counts:()=>{
@@ -60,7 +69,7 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,publicati
        ELSE json_extract(j.json,'$.status') END status
      FROM (SELECT DISTINCT job_id FROM memory_input_authorizations WHERE authorized=1 AND revoked_at IS NULL AND job_id IS NOT NULL AND job_id!='') a
      LEFT JOIN memory_jobs j ON j.id=a.job_id LEFT JOIN memory_job_counts c ON c.job_id=j.id`).all();
-   for(const job of jobs){
+   for(const job of [...jobs,...hostAutomaticJobs(db)]){
     if(!job.id)throw new StoreError('Memory job not found',404);
     if(['completed','cancelled'].includes(String(job.status)))continue;
     if(job.status==='running')counts.running++;else if(Number(job.completed)>0)counts.checkpointed++;else counts.queued++;

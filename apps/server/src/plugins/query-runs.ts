@@ -43,6 +43,7 @@ import {fileAttachmentAvailable} from '../file-attachments.js';
 import {conversationInputIdentity} from '../conversations.js';
 import {acceptedConversationAmendments,createConversationSteering} from '../conversation-steering.js';
 import type {AssistantTaskSteering} from '../assistant-task-steering.js';
+import type {ConversationMemory} from '../conversation-memory.js';
 
 /** The query-runs owner keeps the durable delegation journal and the replayable Ask receipts
  * that the admitted query runtime prepares and commits. */
@@ -69,6 +70,7 @@ export interface QueryRunDependencies {
   readonly files:FileStore;
   readonly conversations:ConversationRepository;
   readonly working:Pick<WorkingMemory,'prepare'>;
+  readonly conversationMemory?:ConversationMemory;
   readonly lifecycleSettings:()=>LifecycleSettings;
   readonly conversationSettings:()=>ConversationSettings;
   readonly archiveReader:ContextReader;
@@ -125,7 +127,7 @@ function delegationOptions(dependencies:QueryRunDependencies){
 /** Callbacks captured by one DelegatedQueryRuns generation. A stopped
  * activation never installs another runtime's callbacks as its own. */
 function createRunCallbacks(dependencies:QueryRunDependencies,runtime:DelegationRuntime,queryRuntime:QueryRuntime):ConstructorParameters<typeof DelegatedQueryRuns>[2]{
-  const {store,files,conversations,executor,modelSettings,working,lifecycleSettings,archiveReader,agent,modelEvidenceAuthority,semanticContextTime,usageLedger,sourceContexts,assertModelEvidence,evidenceReader,modelAuthorizationHost}=dependencies;
+  const {store,files,conversations,executor,modelSettings,working,conversationMemory,lifecycleSettings,archiveReader,agent,modelEvidenceAuthority,semanticContextTime,usageLedger,sourceContexts,assertModelEvidence,evidenceReader,modelAuthorizationHost}=dependencies;
   const pinnedConfigurationCurrent=(prepared:QueryInput,fingerprint:string)=>{
     const profile=modelSettings.select('chat',prepared.modelProfileId),model=prepared.modelOverride??profile.settings.model;
     return modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint===fingerprint;
@@ -175,7 +177,13 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
       const current=runtime.journal.payload<SavedQuery>(work.id);current.prepared={...result,signal:undefined,onProgress:undefined};current.steeringPreparedFor=keys;runtime.journal.savePayload(work.id,current);
       return {...result,assertContextAuthority:()=>{prepared.assertContextAuthority?.();const active=assertMessage(work.id.slice('query:'.length),body);if(!active)throw new StoreError('Conversation steering owner is no longer available',409);conversations.assertSteeringSettled(active.id);acceptedConversationAmendments(dependencies,active);}};
     },
-    query:(input:QueryInput)=>steerConversation(input,value=>queryRuntime.queryAgent(value,'query','conversations'),async()=>{
+    query:(input:QueryInput)=>steerConversation(input,value=>{
+      const operation=value.traceContext?.operationId;
+      const message=conversationMemory&&value.hostControlChannel&&!value.skill&&(!value.responseMode||value.responseMode==='answer')&&operation?.startsWith('query:')
+        ?conversations.messageForRun(operation.slice(6)):undefined;
+      const select=message?.question.trim()===value.question&&conversationMemory?.canSelect(message);
+      return queryRuntime.queryAgent(select?{...value,selectChatMemory:true}:value,'query','conversations');
+    },async()=>{
       const work=runtime.get(input.traceContext!.operationId!),saved=runtime.journal.payload<SavedQuery>(work.id);
       if(!saved.continuationPrepared){delete saved.prepared;runtime.journal.savePayload(work.id,saved);}
       const prepared=await prepareDelegatedQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress);
@@ -189,7 +197,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
     operationUsage:(operationId:string,createdAt:string,finishedAt:string)=>usageLedger.operation(operationId,createdAt,finishedAt),
     pinnedConfigurationCurrent,
     assertModelWork,
-    commit:(body:unknown,result:QueryResult,work:DelegationWork)=>{
+    commit:(body:unknown,result:QueryResult,work:DelegationWork,rememberCurrentMessage?:true)=>{
       const {conversationId,question,attachmentIds=[],evidenceIds}=parseQueuedQuery(body),saved=runtime.journal.payload<SavedQuery>(work.id),prepared=saved.prepared!;
       assertModelEvidence(prepared);
       assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies);
@@ -229,6 +237,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
           const accepted=dependencies.acceptCurrentInstruction(message.id,{modelProfileId:profile.id,modelOverride:settings.model,connection,configurationFingerprint:stored.configuration.fingerprint});
           if(accepted&&typeof (accepted as Promise<unknown>).then==='function'){void Promise.resolve(accepted).catch(()=>{});throw new StoreError('Current instruction handoff must be synchronous',409);}
         }
+        if(rememberCurrentMessage&&!stored.draft&&!stored.currentAction)conversationMemory?.acceptSelection(message);
         return {conversationId:message.conversationId,turnId:message.id};
       }
       if(store.db.prepare("SELECT json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(work.id.slice('query:'.length))?.turnId)throw new StoreError('Conversation message is no longer available',409);

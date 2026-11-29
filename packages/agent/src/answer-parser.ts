@@ -39,8 +39,8 @@ export function readAnswerEnvelope(raw: string): unknown {
   }
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;allowBareStructuredAnswer?:boolean} = {}) {
-  const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown};
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean} = {}) {
+  const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown;rememberCurrentMessage?:unknown};
   // The product's validator still owns every field and proof. A bare object
   // cannot acquire ordinary Chat citations or draft authority from this adapter.
   const bare=options.allowBareStructuredAnswer&&!options.draft&&decoded&&typeof decoded==='object'&&!Array.isArray(decoded)&&
@@ -98,6 +98,7 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
       };
     }),
     ...(draftProposal ? {draftProposal} : {}),
+    ...(options.selectChatMemory&&value.rememberCurrentMessage===true?{rememberCurrentMessage:true as const}:{}),
   };
 }
 

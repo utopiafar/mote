@@ -157,7 +157,7 @@ export class EvidenceStore {
     }
     return {where:clauses.length?' WHERE '+clauses.join(' AND '):'',values};
   }
-  async prepare(raw:unknown):Promise<Prepared> {
+  private captureInput(raw:unknown):CaptureInput {
     const input=captureSchema.parse(raw); input.capturedAt=new Date(input.capturedAt).toISOString();
     if(input.metadata?.ownerDescription!==undefined)throw new StoreError('Owner descriptions must pass through the private ingress context boundary');
     if(input.metadata?.uiPage?.version===3){
@@ -167,6 +167,10 @@ export class EvidenceStore {
     }
     if(input.stateSeries)for(const sample of input.stateSeries.samples)sample.at=new Date(sample.at).toISOString();
     if(Date.parse(input.stateSeries?.samples.at(-1)?.at??input.capturedAt)>Date.now()+86_400_000)throw new StoreError('Capture timestamp is more than one day in the future');
+    return input;
+  }
+  async prepare(raw:unknown):Promise<Prepared> {
+    const input=this.captureInput(raw);
     let bytes:Buffer|undefined; let hash:string|null=null;
     if(input.imageBase64) {
       if(!/^[A-Za-z0-9+/]*={0,2}$/.test(input.imageBase64)||input.imageBase64.length%4!==0)throw new StoreError('Invalid base64 image');
@@ -178,8 +182,28 @@ export class EvidenceStore {
       if(mime!==input.imageMime || !meta.width || !meta.height || (meta.pages??1)>1)throw new StoreError('Image content does not match supported single-frame MIME');
       hash=sha256(bytes);
     }
+    return this.preparedCapture(input,hash,bytes);
+  }
+  private preparedCapture(input:CaptureInput,hash:string|null,bytes?:Buffer):Prepared {
     const {imageBase64:_,...metadata}=input;
     return {input,bytes,hash,fingerprint:sha256(JSON.stringify({...metadata,blobHash:hash}))};
+  }
+  /** A host-owned text projection shares the original's authority without
+   * creating a second automatic intake receipt. */
+  projectOriginalText<T>(raw:CaptureInput,admit:()=>T) {
+    if(!this.db.isTransaction)throw new StoreError('Original text projection requires a transaction');
+    const input=this.captureInput(raw);
+    if(input.imageBase64||input.imageMime||!input.ocrText.trim())throw new StoreError('Expected original text without an image');
+    this.db.exec('SAVEPOINT original_text_projection');
+    try{
+      this.insert(this.preparedCapture(input,null),false);
+      const result=admit();
+      this.db.exec('RELEASE original_text_projection');
+      return result;
+    }catch(error){
+      if(this.db.isTransaction)this.db.exec('ROLLBACK TO original_text_projection; RELEASE original_text_projection');
+      throw error;
+    }
   }
   private writeBlob(hash:string,bytes:Buffer) {this.assets.putParts([bytes],bytes.length,hash).release();}
   private insert(p:Prepared,automatic=true) {

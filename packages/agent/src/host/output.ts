@@ -10,6 +10,7 @@ export function hostOutputPolicy(input: QueryInput): HostOutputInput['policy'] {
     ...(input.structuredAnswer ? {structuredAnswer:input.structuredAnswer} : {}),
     ...(input.assistantDraft ? {assistantDraft: true} : {}),
     ...(input.assistantCurrentInstruction ? {assistantCurrentInstruction: true} : {}),
+    ...(input.selectChatMemory ? {selectChatMemory: true} : {}),
     ...(input.ownerActionTargets ? {ownerActionTargets: input.ownerActionTargets} : {}),
     ...(input.validateOutput ? {validateOutput: async (answer: AgentAnswer) => {
       const issue = await input.validateOutput!(answer);
@@ -34,7 +35,7 @@ export function snapshotHostEvidence(source: HostEvidenceSnapshot): HostEvidence
 /** The single parse -> coverage restoration -> domain validation pipeline. */
 async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId: string; includeReadRanges?: boolean}): Promise<AgentAnswer> {
   const evidence = snapshotHostEvidence(input.evidence);
-  const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),
+  const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),selectChatMemory:input.policy.selectChatMemory===true,
     allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput)});
   const result: AgentAnswer = {
     ...parsed,

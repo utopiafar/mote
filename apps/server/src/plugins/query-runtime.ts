@@ -4,7 +4,7 @@ import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
 import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
-import {AgentNotConfiguredError,AgentYieldError,prepareTaskContext,type AgentProgress,type AgentTraceEvent,type ContextReader,type QueryInput} from '@mote/agent';
+import {AgentNotConfiguredError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type ContextReader,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type AssistantDraftProposal,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
 import type {DelegationRuntime} from '../delegation-runtime.js';
@@ -331,7 +331,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       const completedUsage=runState.mode==='host'?hostReceipt:undefined;
       // A semantic model proposal becomes a host-bound draft only inside this
       // ordinary conversation answer. The proposal itself is never persisted.
-      const {draftProposal,currentAction:_untrustedAction,...answerResult}=result as QueryResult & {draftProposal?:AssistantDraftProposal};
+      const {draftProposal,currentAction:_untrustedAction,rememberCurrentMessage,...answerResult}=result as QueryResult & Pick<AgentAnswer,'draftProposal'|'rememberCurrentMessage'>;
       const proposal=calendarControl?.resolve(draftProposal)??draftProposal;
       let draft:import('@mote/shared').AssistantDraft|undefined;
       let currentAction:import('@mote/shared').CurrentActionReference|undefined;
@@ -353,7 +353,9 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
           else answerResult.answer=moteText('要整理哪些资料？');
         }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});
       }catch{/* A malformed proposal cannot fail a valid answer. */}
-      return {...answerResult,originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{})};
+      return {...answerResult,originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
+        ...(input.selectChatMemory&&rememberCurrentMessage===true?{rememberCurrentMessage}:{}),
+      };
     }).catch(error=>{
       // The Host run session finalizes only through its observer's run terminal.
       // A latched contradiction replaces the outcome after the Host has settled.
