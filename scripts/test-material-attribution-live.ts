@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Bounded current-contract input-context comparison through real HTTP startup and
  * automatic background work. No old-code baseline and no semantic pass claim. */
 import assert from 'node:assert/strict';
@@ -70,7 +71,7 @@ try{
   }
   await until(async()=>{const summaries=(await request('GET','/api/memory-jobs?limit=100')).items;assert.ok(!summaries.some((job:any)=>['failed','cancelled','waiting_for_model'].includes(job.status)),'Automatic job failed');if(!summaries.length||summaries.some((job:any)=>job.status!=='completed'))return false;entry.jobs=await Promise.all(summaries.map((job:any)=>request('GET','/api/memory-jobs/'+job.id)));assert.ok(!entry.jobs.some((job:any)=>['failed','cancelled','waiting_for_model'].includes(job.status)),'Automatic job failed');const covered=new Set(entry.jobs.filter((job:any)=>job.status==='completed').flatMap((job:any)=>(job.materialInputs??[]).map((input:any)=>input.materialId)));const materials=await Promise.all(entry.records.map((record:any)=>request('GET','/api/materials?sourceId='+record.sourceId)));return materials.every((page:any)=>page.items.length&&page.items.every((material:any)=>covered.has(material.id)))&&entry.jobs.every((job:any)=>job.status==='completed');},'automatic extraction and independent review of every material');await save();
   for(const record of entry.records){const material=(await request('GET','/api/materials?sourceId='+record.sourceId)).items[0];assert.ok(material);record.material=material;const read=await request('GET',`/api/materials/${material.id}/read?revision=${material.revision}&length=12000`);record.read=read;assert.ok(read.text.length>0);
-   const original=manifest.records.find(r=>r.key===record.key)!;if(!record.answer){record.answer=await request('POST','/api/query',{question:original.question,deviceId:record.sourceId,timeZone:'Asia/Shanghai'});await save();}
+   const original=manifest.records.find(r=>r.key===record.key)!;if(!record.answer){record.answer=await runQuery(request,{question:original.question,deviceId:record.sourceId,timeZone:'Asia/Shanghai'});await save();}
    record.memories=entry.jobs.filter((job:any)=>job.materialInputs?.some((input:any)=>input.materialId===material.id)).flatMap((job:any)=>(job.memoryIds??[]).map((id:string)=>node!.memories.get(id))).filter((memory:any)=>memory.evidenceIds.some((id:string)=>node!.memories.dependencyIds(id).includes(record.captureId)));
    for(const memory of record.memories)for(const span of memory.evidence??[]){const evidence=node!.memories.readEvidence([span.id])[0];assert.ok(evidence);assert.equal(evidence.ocrText.slice(span.offset,span.offset+span.length),span.quote);}
   }

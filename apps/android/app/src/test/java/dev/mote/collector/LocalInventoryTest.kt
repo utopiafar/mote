@@ -70,7 +70,7 @@ class LocalInventoryTest {
             queue.acknowledge(a.getString("id"), retentionDays = 7)
             assertEquals(3, queue.inventory().pending); assertEquals(2, queue.inventory().images)
             assertEquals(0, queue.inventory().awaitingOcr)
-            queue.pruneUploaded(Long.MAX_VALUE)
+            queue.recoverOrphans()
             assertEquals(2, queue.inventory().images); assertEquals(1, queue.inventory().imageFiles)
             assertTrue(queue.capture(a.getString("id"))!!.getBoolean("uploaded")); assertArrayEquals(byteArrayOf(1), queue.image(a.getString("id")))
         } finally { dir.deleteRecursively() }

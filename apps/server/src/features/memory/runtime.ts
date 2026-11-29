@@ -1,7 +1,7 @@
 import type {FastifyInstance} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {sourceContentTime,type QueryResult} from '@mote/shared';
+import {sourceContentTime,sourceIdSchema,type QueryResult} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import {MemoryIntegrationSelectionError,requestMemoryIntegration} from '../../memory-integration.js';
 import {scopeFields,validRange} from '../../query-scope.js';
@@ -85,7 +85,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
     child.post('/api/memory-jobs',async(req,reply)=>{
       const pipeline=dependencies.pipeline();
       pipeline.assertNewManualWork();
-      const scope=z.object({...scopeFields,contextTime:z.string().datetime({offset:true}).optional(),recipes:z.array(memoryStrategyRefSchema).min(1).max(10).optional(),modelProfileId:modelProfileIdSchema.optional(),evidenceIds:z.array(z.string().uuid()).min(1).max(20000).optional()}).strict().refine(validRange,{message:'Invalid time range'}).parse(req.body??{});
+      const scope=z.object({...scopeFields,sourceId:sourceIdSchema.optional(),contextTime:z.string().datetime({offset:true}).optional(),recipes:z.array(memoryStrategyRefSchema).min(1).max(10).optional(),modelProfileId:modelProfileIdSchema.optional(),evidenceIds:z.array(z.string().uuid()).min(1).max(20000).optional()}).strict().refine(validRange,{message:'Invalid time range'}).parse(req.body??{});
       const profile=dependencies.modelSettings.select('memory',scope.modelProfileId);
       const policy=new EvidenceExposurePolicy();
       const bindings=scope.recipes?.map(ref=>{try{return pipeline.strategies.resolve(ref).binding;}catch{throw new StoreError('Memory recipe is unavailable',409);}});
@@ -106,7 +106,11 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       for(let offset=0;offset<ids.length;offset+=200){
         const selected=ids.slice(offset,offset+200),records=dependencies.memories.readEvidence(selected);
         if(selected.some(id=>!records.some(record=>record.id===id)))throw new StoreError('Selected evidence is missing',409);
-        for(const record of records){const at=Date.parse(sourceContentTime(record));if((scope.deviceId&&record.deviceId!==scope.deviceId)||(scope.after&&at<Date.parse(scope.after))||(scope.before&&at>=Date.parse(scope.before)))throw new StoreError('Evidence is outside the selected range',409);}
+        for(const record of records){
+          const at=Date.parse(sourceContentTime(record));
+          if((scope.sourceId&&record.provenance?.sourceId!==scope.sourceId)||(scope.deviceId&&record.deviceId!==scope.deviceId)||
+             (scope.after&&at<Date.parse(scope.after))||(scope.before&&at>=Date.parse(scope.before)))throw new StoreError('Evidence is outside the selected range',409);
+        }
       }
       // Typed originals have their text in separately archived transcript chunks.
       // Expand their preferred artifacts deterministically before creating batches.

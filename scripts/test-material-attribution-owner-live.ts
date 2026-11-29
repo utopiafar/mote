@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Explicit owner-declared diary calibration on a copy of a closed generated vault.
  * Separate from the paired comparison; report quality requires manual review. */
 import assert from 'node:assert/strict';
@@ -44,7 +45,7 @@ try{
  while(true){report.job=await request('GET','/api/memory-jobs/'+job.id);assert.ok(!['failed','cancelled','waiting_for_model','paused'].includes(report.job.status),'Explicit historical job failed');if(report.job.status==='completed')break;assert.ok(Date.now()-started<maximumDurationMs,'Explicit processing deadline exceeded');await delay(5000);}
  report.memories=report.job.memoryIds.map((id:string)=>node!.memories.get(id));for(const memory of report.memories)for(const span of memory.evidence??[]){const evidence:CaptureRecord|undefined=node!.memories.readEvidence([span.id])[0];assert.ok(evidence);assert.equal(evidence.ocrText.slice(span.offset,span.offset+span.length),span.quote);}
  assert.equal(grants(),priorGrants);assert.deepEqual(jobIds(),[...priorJobIds,job.id].sort());report.explicitHistoricalOnly=true;
- if(process.env.MOTE_ATTRIBUTION_OWNER_QUERY==='1'&&report.calls.length<=4)report.answer=await request('POST','/api/query',{question:'What did I feel during the lantern prototype work, and have I expressed a preference for meetings at dawn?',deviceId:diary.sourceId,timeZone:'Asia/Shanghai'});
+ if(process.env.MOTE_ATTRIBUTION_OWNER_QUERY==='1'&&report.calls.length<=4)report.answer=await runQuery(request,{question:'What did I feel during the lantern prototype work, and have I expressed a preference for meetings at dawn?',deviceId:diary.sourceId,timeZone:'Asia/Shanghai'});
  report.status='execution-passed';report.manualReviewRubric='Verify owner-declared diary feelings are retained as selected personal Memory with appropriate uncertainty, exact citations and no transfer of Mira’s quoted dawn-meeting preference. Execution success alone is not semantic acceptance.';
 }catch(error){report.status='failed';report.failure=error instanceof Error?error.message:String(error);process.exitCode=1;}
 finally{if(node){const receipts=node.store.db.prepare('SELECT id,json FROM model_usage').all().filter(row=>!priorUsageIds.has(String(row.id))).map(row=>JSON.parse(String(row.json)) as UsageReceipt);report.usage=usageTotals(receipts);report.usageScope='Only new receipts from this calibration; inherited paired-vault usage excluded. Request counts may be unknown for cumulative Codex threads; unpriced costs are unknown.';}await node?.app.close();report.finishedAt=new Date().toISOString();await save();console.log(JSON.stringify({status:report.status,report:join(output,'report.json'),semanticQualityAccepted:false}));}

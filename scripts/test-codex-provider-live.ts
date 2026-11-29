@@ -1,4 +1,5 @@
 /** Opt-in live Codex validation. Creates only generated evidence in a temporary Mote archive. */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -39,10 +40,8 @@ try{
   const note=await node.app.inject({method:'POST',url:'/api/notes',headers:{...headers,'X-Mote-Ingress-Version':'2'},payload:{id:evidenceId,deviceId:'generated-codex-test',deviceName:'Generated fixture',platform:'import',capturedAt:new Date().toISOString(),text:'Generated Mote provider validation: the synthetic observatory opens on Wednesday at 14:30. This is test data, not a personal record.'}});
   assert.equal(note.statusCode,201,note.body);
   const started=Date.now();
-  const answer=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'This is a synthetic integration test. Find the synthetic observatory in the archive using the available retrieval tools, then call evidence to read the matching record. What day and time does it open? Cite the source record.'}});
-  assert.equal(answer.statusCode,200,answer.body);
-  const result=answer.json();
-  assert.equal(result.modelSelection.profileId,'codex-copy');assert.equal(result.modelSelection.model,model);
+  const result=await runInjectedQuery(node.app,headers,{question:'This is a synthetic integration test. Find the synthetic observatory in the archive using the available retrieval tools, then call evidence to read the matching record. What day and time does it open? Cite the source record.'});
+  assert.equal(result.modelSelection?.profileId,'codex-copy');assert.equal(result.modelSelection?.model,model);
   console.log(JSON.stringify({stage:'query-result',modelSelection:result.modelSelection,tools:result.trace.map((t:{tool:string})=>t.tool),citations:result.citations.length}));
   assert.ok(result.trace.some((t:{tool:string})=>t.tool==='evidence'));
   assert.ok(result.citations.some((c:{id:string})=>c.id===evidenceId));assert.match(result.answer,/14:30/);

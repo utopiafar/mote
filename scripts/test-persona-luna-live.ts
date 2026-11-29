@@ -1,4 +1,5 @@
 /** Opt-in: generated 45-day archive; authored-journal extraction and full-archive query, local Luna Max only. */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile,readFile} from 'node:fs/promises';
 import {DatabaseSync,backup} from 'node:sqlite';
@@ -80,10 +81,9 @@ try{
  if(!allowPartial){assert.equal(consolidation.failures,0,JSON.stringify(report.consolidation));assert.ok(consolidation.lastRun);}
  console.log(JSON.stringify({stage:'consolidated',durationMs:(report.consolidation as {durationMs:number}).durationMs,count:(report.consolidation as {memories:unknown[]}).memories.length}));
  settings.consolidation.enabled=false;await node.lifecycle.save({revision:node.configService.revision,settings});
- const started=performance.now(),response=await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:`Bearer ${token}`},payload:{question:'回顾林舟在 8 月 1 日至 9 月 14 日的 ORBIT 项目：哪些同步设计、保留期限和评审安排发生过变化，理由与验证结果是什么？9 月 10 日与明澈的演练确认完成了吗？请优先查看记忆，再核对原始证据；只陈述这个项目及确有归属的事实，给出可追溯引用。',after:fixture.authoredAfter,before:fixture.authoredBefore,timeZone:'Asia/Shanghai'}});
- assert.equal(response.statusCode,200,response.body);const result=response.json();
+ const started=performance.now(),result=await runInjectedQuery(node.app,{authorization:`Bearer ${token}`},{question:'回顾林舟在 8 月 1 日至 9 月 14 日的 ORBIT 项目：哪些同步设计、保留期限和评审安排发生过变化，理由与验证结果是什么？9 月 10 日与明澈的演练确认完成了吗？请优先查看记忆，再核对原始证据；只陈述这个项目及确有归属的事实，给出可追溯引用。',after:fixture.authoredAfter,before:fixture.authoredBefore,timeZone:'Asia/Shanghai'});
  report.query={durationMs:Math.round(performance.now()-started),...result};await save();
- assert.equal(result.modelSelection.model,'gpt-5.6-luna');assert.equal(node.modelSettings.current().reasoningEffort,'max');
+ assert.equal(result.modelSelection?.model,'gpt-5.6-luna');assert.equal(node.modelSettings.current().reasoningEffort,'max');
  assert.ok(result.trace.some((step:{tool:string})=>step.tool==='memories'));assert.ok(result.trace.some((step:{tool:string})=>step.tool==='evidence'));
  assert.ok(result.citations.some((citation:{id:string})=>citation.id===anchors['retention-revised']));assert.ok(result.citations.some((citation:{id:string})=>citation.id===anchors['open-outcome']||citation.id===anchors['proposal-only']));
  assert.equal(node.store.list({after:fixture.authoredAfter,before:fixture.authoredBefore,limit:1}).totalCount,1080,'Read-only query changed the original archive');

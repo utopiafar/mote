@@ -1,5 +1,6 @@
 // Opt-in cloud-model evaluation with generated fixtures only. Never collects device screenshots.
 // Automatic checks validate protocol/evidence identity, not the meaning of model answers.
+import {captureQueryOutcome,runInjectedQuery} from './query-run.js';
 import {readFile,mkdir,writeFile,chmod,lstat,realpath} from 'node:fs/promises';
 import {join,resolve,relative,sep} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -82,8 +83,8 @@ async function main(){
     if(opts.prepareOnly){await save('summary.json',{generatedFixturesOnly:true,preparedOnly:true,cloudCalls:0,records:store.stats().captures,cases:selected.length});console.info(JSON.stringify({code:'fixtures_prepared',records:store.stats().captures,cases:selected.length,cloudCalls:0}));return;}
     const headers={authorization:`Bearer ${config.privateCredential!.token}`};let failed=0;
     for(const test of selected){
-      const started=Date.now();let status=0,body:unknown={},transportCode:string|undefined;
-      try{const response=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:test.question,timeZone:'Asia/Shanghai',...test.scope}});status=response.statusCode;try{body=response.json();}catch{body={error:'non_json_response'};}}catch{transportCode='query_transport_failed';}
+      const started=Date.now();
+      const {queryStatus,httpStatus,body}=await captureQueryOutcome(runInjectedQuery(app,headers,{question:test.question,timeZone:'Asia/Shanghai',...test.scope},{timeoutMs:opts.timeoutMs+5_000}));
       const answer=(body&&typeof body==='object'&&!Array.isArray(body)?body:{}) as {answer?:unknown;citations?:{id?:unknown}[];trace?:{tool?:unknown;count?:unknown}[];runId?:unknown};
       const citations=Array.isArray(answer.citations)?answer.citations:[],trace=Array.isArray(answer.trace)?answer.trace:[];
       const known=store.list({deviceId:test.scope.deviceId,limit:200}).items.map(r=>r.id);
@@ -93,10 +94,10 @@ async function main(){
       if(validCitations&&typeof answer.answer==='string')try{validateInlineCitations(answer.answer,citations.map(c=>String(c.id)),evidenceUniverse);}catch{validCitations=false;}
       const tools=new Set(['search_context','timeline','evidence','activity','media_activity','devices','sources','source_items','source_history','memories']);
       const validTools=trace.length>0&&trace.every(s=>s&&typeof s==='object'&&typeof s.tool==='string'&&tools.has(s.tool)&&typeof s.count==='number'&&Number.isSafeInteger(s.count)&&s.count>=0);
-      const protocolPassed=status===200&&typeof answer.answer==='string'&&answer.answer.length>0&&typeof answer.runId==='string'&&validCitations&&validTools;
+      const protocolPassed=queryStatus==='completed'&&typeof answer.answer==='string'&&answer.answer.length>0&&typeof answer.runId==='string'&&validCitations&&validTools;
       if(!protocolPassed)failed++;
-      const summary={code:test.code,status,durationMs:Date.now()-started,citations:citations.length,toolCalls:trace.length,protocolPassed,validCitations,validTools,...(transportCode?{error:transportCode}:{})};
-      await save(test.code+'-private.json',{test,body,automatic:summary,manualEvaluation:'Pending human review against the unchanged fixture rubric; HTTP 200 is not semantic correctness.'});results.push(summary);console.info(JSON.stringify(summary));
+      const summary={code:test.code,queryStatus,httpStatus,durationMs:Date.now()-started,citations:citations.length,toolCalls:trace.length,protocolPassed,validCitations,validTools};
+      await save(test.code+'-private.json',{test,body,automatic:summary,manualEvaluation:'Pending human review against the unchanged fixture rubric; A completed run requires separate semantic review.'});results.push(summary);console.info(JSON.stringify(summary));
     }
     await save('summary.json',{generatedFixturesOnly:true,preparedOnly:false,model:opts.model,reasoningEffort:'high',timeoutMs:opts.timeoutMs,records:store.stats().captures,semanticAssessment:'Not performed automatically; review each private response against its manual rubric.',results});
     if(failed)process.exitCode=1;

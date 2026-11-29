@@ -35,10 +35,4 @@ class PrivacyRulesTest {
         assertThrows(RuntimeException::class.java) { PrivacyRules.validateEndpoint("http://192.168.1.10", false, true) }
         assertThrows(RuntimeException::class.java) { PrivacyRules.validateEndpoint("http://192.168.1.10", true, false) }
     }
-    @Test fun `privacy reviewer cannot silently send screenshots off phone`() {
-        PrivacyRules.validateLocalReview("http://127.0.0.1:47833/review")
-        PrivacyRules.validateLocalReview("")
-        assertThrows(RuntimeException::class.java) { PrivacyRules.validateLocalReview("https://external.example/review") }
-        assertThrows(RuntimeException::class.java) { PrivacyRules.validateLocalReview("http://127.0.0.1.evil.example/review") }
-    }
 }

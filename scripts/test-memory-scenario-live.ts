@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Frozen generated-scenario adapter. Default: offline stub preflight, never a live baseline.
  * MOTE_SCENARIO_FIXTURE=/external/wave-1.v1.json MOTE_SCENARIO_OUTPUT=/external/new-run
  * node --import tsx scripts/test-memory-scenario-live.ts
@@ -368,10 +369,10 @@ async function questions(){
     entry.originalsSha256=sha256(JSON.stringify(originals()));assert.equal(entry.originalsSha256,sha256(JSON.stringify(report.originals)));
     const before=tableSnapshot(node!.store.db),oldMemoryEvents=node!.store.db.prepare("SELECT * FROM memory_events WHERE stream!='conversation' ORDER BY seq").all(),oldUsage=new Set(node!.store.db.prepare('SELECT id FROM model_usage').all().map(row=>String(row.id))),q=fixture.questions.find(q=>q.id===order.id)!;
     entry.request={question:q.text,timeZone:fixture.timeZone,deviceId:sourceId,before:fixture.contextTime};const at=Date.now();
-    const answer=await request('POST','/api/query',entry.request);entry.durationMs=Date.now()-at;entry.answer=answer;entry.status='completed';
+    const answer=await runQuery(request,entry.request);entry.durationMs=Date.now()-at;entry.answer=answer;entry.status='completed';
     if(report.queryConfiguration)assert.deepEqual(answer.configuration,report.queryConfiguration,'Model configuration differs between arms');else report.queryConfiguration=answer.configuration;
     const after=tableSnapshot(node!.store.db);entry.queryChangedTables=Object.keys(before).filter(name=>JSON.stringify(before[name])!==JSON.stringify(after[name]));
-    for(const name of entry.queryChangedTables)assert.ok(queryWriteTables.has(name),`Ask modified archive/Memory table ${name}`);assert.equal(answer.usage.status,'completed');
+    for(const name of entry.queryChangedTables)assert.ok(queryWriteTables.has(name),`Ask modified archive/Memory table ${name}`);assert.equal(answer.usage?.status,'completed');
     assert.deepEqual(node!.store.db.prepare("SELECT * FROM memory_events WHERE stream!='conversation' ORDER BY seq").all(),oldMemoryEvents,'Ask changed non-conversation lifecycle events');
     const receipts=node!.store.db.prepare('SELECT id,json FROM model_usage').all().filter(row=>!oldUsage.has(String(row.id))).map(row=>JSON.parse(String(row.json)) as UsageReceipt);entry.usage={total:usageTotals(receipts),receipts};
     await writeFile(join(dirname(vault),'answer.md'),answer.answer+'\n',{mode:0o600});await save();await close();

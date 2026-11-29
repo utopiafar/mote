@@ -1,7 +1,6 @@
 package dev.mote.collector
 
 import android.content.Intent
-import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -25,10 +24,20 @@ class LibrarySourceJourneyInstrumentedTest {
     private val context get() = instrumentation.targetContext
     private fun views(root: View): List<View> = listOf(root) + if(root is ViewGroup) (0 until root.childCount).flatMap { views(root.getChildAt(it)) } else emptyList()
     private fun waitFor(label: String, condition: () -> Boolean) { val until=SystemClock.elapsedRealtime()+30000; while(!condition()) { check(SystemClock.elapsedRealtime()<until) { label }; Thread.sleep(60) } }
-    private fun guard() { require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev") && InstrumentationRegistry.getArguments().getString("recordEditorFixture")=="true"); require(!Settings(context).enabled && !ProjectionService.running) }
+    private fun guard() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("recordEditorFixture")=="true")
+        requireGeneratedUiFixture(context)
+        require(!Settings(context).enabled && !ProjectionService.running)
+    }
+    private fun keys() = File(context.filesDir,"generated-b1-${generatedFixtureRunId()}.json")
+    private fun previousUpload(): JSONObject {
+        val file=keys()
+        check(file.isFile) { "Run the generated Library upload phase with the same generatedFixtureRunId first." }
+        return JSONObject(file.readText())
+    }
     private fun api(): CentralClient { val args=InstrumentationRegistry.getArguments(); val server=requireNotNull(args.getString("uiJourneyServer")); require(java.net.URI(server).host in setOf("10.0.2.2","127.0.0.1")); return CentralClient(server,requireNotNull(args.getString("uiJourneyToken"))) }
     @Test fun actualFileUploadVersionsMaterialReadDenialAndNativeRestore() {
-        guard(); val args=InstrumentationRegistry.getArguments(); val api=api(); val settings=Settings(context)
+        guard(); val keysFile=keys(); check(!keysFile.exists()) { "Use a fresh generatedFixtureRunId for a Library upload phase." }; val args=InstrumentationRegistry.getArguments(); val api=api(); val settings=Settings(context)
         context.localSources().sources().filter { it.id.startsWith("generated-b1-") }.forEach { context.fileArchives().remove(it.id); context.localSources().remove(it.id) }
         val config=settings.read().copy(server=args.getString("uiJourneyServer")!!,token=args.getString("uiJourneyToken")!!,wifiOnly=false,syncPaused=false,syncMode="manual",authSignedOut=false,authExpiresAt=0,authProcess="",debugHttp=true)
         settings.save(config,confirmCentralEndpoint=true); MoteI18n.select(context,"zh-CN")
@@ -48,18 +57,19 @@ class LibrarySourceJourneyInstrumentedTest {
         val material=api.post("/api/fixture/library-material",JSONObject().put("sourceId",source.id).put("externalId",external).put("captureId",firstId).put("text","Generated B1 organized words differ from original"))
         val record=api.get("/api/capture-browser/$firstId"); assertEquals(material.getString("ref"),record.getString("memoryMaterialRef"))
         val saved=JSONObject().put("source",source.id).put("external",external).put("firstId",firstId).put("firstRevision",firstRevision).put("materialId",material.getString("id")).put("materialRevision",material.getString("revision"))
-        File(context.filesDir,"generated-b1-keys.json").writeText(saved.toString())
+        keysFile.writeText(saved.toString())
         ActivityScenario.launch<MainActivity>(Intent(context,MainActivity::class.java).putExtra("page","LIBRARY")).awaitMainUi().use { scenario ->
             fun shown(text:String):Boolean { var answer=false; scenario.onActivity { answer=views(it.window.decorView).filterIsInstance<TextView>().any { view->view.isShown && view.text.contains(text) } }; return answer }
             fun titleCount():Int { var count=0; scenario.onActivity { count=views(it.window.decorView).filterIsInstance<TextView>().count { view->view.isShown && view.text.toString()=="Generated B1 original.txt" } }; return count }
             fun click(text:String) { scenario.onActivity { views(it.window.decorView).filterIsInstance<TextView>().first { view->view.isShown && view.text.toString()==text }.performClick() } }
+            scenario.chooseLibraryLocation("")
             waitFor("actual joined file and distinct material") { titleCount()==1 && shown("Generated B1 organized material") && shown("中央可读") }
             scenario.refreshLibrary(); waitFor("duplicate refresh remains one exact original") { titleCount()==1 && shown("Generated B1 organized material") }
             scenario.recreate(); waitFor("B1 Activity restored") { titleCount()==1 && shown("Generated B1 organized material") }
             val pending=prepare("Generated B1 newer saved original bytes version two")
             val revision=pending.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision")
             assertNotEquals(firstRevision,revision); assertNull(LocalContentPresentation.currentReceipt(queue.row(source.id,external)))
-            saved.put("pendingRevision",revision); File(context.filesDir,"generated-b1-keys.json").writeText(saved.toString())
+            saved.put("pendingRevision",revision); keysFile.writeText(saved.toString())
             scenario.refreshLibrary(); waitFor("new saved version does not merge with prior Central original") { titleCount()==2 }
             api.post("/api/fixture/library-denial",JSONObject().put("mode","forbidden")); scenario.refreshLibrary()
             waitFor("403 clears remote original and material but preserves local pending original") { titleCount()==1 && !shown("Generated B1 organized material") }
@@ -86,11 +96,32 @@ class LibrarySourceJourneyInstrumentedTest {
             }
 
         }
-        val reader=Intent(context,LibrarySourceReaderActivity::class.java).putExtra("origin",config.server).putExtra("type","material").putExtra("source",material.getString("id")).putExtra("revision",material.getString("revision"))
+        val materialId=material.getString("id")
+        val materialRevision=material.getString("revision")
+        val originalText="Generated B1 organized words differ from original"
+        assertTrue(api.get("/api/materials/$materialId/read?revision=$materialRevision").getString("text").contains(originalText))
+        val reader=Intent(context,LibrarySourceReaderActivity::class.java).putExtra("origin",config.server).putExtra("type","material").putExtra("source",materialId).putExtra("revision",materialRevision)
         ActivityScenario.launch<LibrarySourceReaderActivity>(reader).use { scenario ->
-            fun shown(text:String):Boolean { var found=false;scenario.onActivity { found=views(it.window.decorView).filterIsInstance<TextView>().any { view->view.isShown && view.text.contains(text) } };return found }
-            waitFor("real pinned Material reader and actual member") { shown("Generated B1 organized words differ from original") && shown("capture:$firstId") }
+            fun visibleText():List<String> {
+                var labels=emptyList<String>()
+                scenario.onActivity { activity ->
+                    labels=views(activity.window.decorView).filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }
+                }
+                return labels
+            }
+            fun shown(text:String)=visibleText().any { it.contains(text) }
+            fun showMembers() {
+                scenario.onActivity { activity ->
+                    val disclosure=views(activity.window.decorView).single { it.isShown && it.tag=="library-source-details" }
+                    if(!disclosure.isSelected)assertTrue(disclosure.performClick())
+                }
+                waitFor("exact first-version member is visible") { shown("capture:$firstId") }
+            }
+            try { waitFor("real pinned Material reader") { shown(originalText) } }
+            catch (failure: IllegalStateException) { throw AssertionError("Pinned reader after reconnect shows ${visibleText()}",failure) }
+            showMembers()
             scenario.recreate();waitFor("Material pinned version restored") { shown("Generated B1 organized words differ from original") }
+            showMembers()
             val monitor=instrumentation.addMonitor(LibrarySourceReaderActivity::class.java.name,null,false)
             try {
                 scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.text.toString()=="capture:$firstId" }.performClick() }
@@ -110,7 +141,7 @@ class LibrarySourceJourneyInstrumentedTest {
         assertNotEquals(material.getString("revision"),secondMaterial.getString("revision"))
         assertTrue(api.get("/api/materials/"+material.getString("id")+"/read?revision="+material.getString("revision")).getString("text").contains("Generated B1 organized words differ from original"))
         val third=prepare("Generated B1 newer saved original bytes version three")
-        saved.put("pendingRevision",third.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision"));File(context.filesDir,"generated-b1-keys.json").writeText(saved.toString())
+        saved.put("pendingRevision",third.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision"));keysFile.writeText(saved.toString())
     }
     private fun generatedReaderMaterial(): Triple<LocalSource,JSONObject,JSONObject> {
         guard();val api=api();val settings=Settings(context);MoteI18n.select(context,"zh-CN")
@@ -160,7 +191,7 @@ class LibrarySourceJourneyInstrumentedTest {
         }
     }
     @Test fun mismatchedPinnedVersionNeverFallsBackToAnotherOriginal() {
-        guard();val saved=JSONObject(File(context.filesDir,"generated-b1-keys.json").readText());val access=CentralAccess.resolve(context)
+        guard();val saved=previousUpload();val access=CentralAccess.resolve(context)
         val intent=Intent(context,LibrarySourceReaderActivity::class.java).putExtra("origin",access.server).putExtra("type","original").putExtra("source",saved.getString("source")).putExtra("external",saved.getString("external")).putExtra("device",Settings(context).deviceId).putExtra("revision","generated-wrong-revision").putExtra("capture",saved.getString("firstId"))
         ActivityScenario.launch<LibrarySourceReaderActivity>(intent).use { scenario ->
             waitFor("wrong pinned revision reports failure") { var found=false;scenario.onActivity { found=views(it.window.decorView).filterIsInstance<TextView>().any { view->view.isShown && view.text.contains("此版本已变化") } };found }
@@ -184,7 +215,7 @@ class LibrarySourceJourneyInstrumentedTest {
                 fun count():Int { var count=0;scenario.onActivity { count=views(it.window.decorView).filterIsInstance<TextView>().count { view->view.isShown && view.text.startsWith("Generated source ") } };return count }
                 waitFor("local first page before delayed Central") { count()>=20 }
                 assertTrue("local first page waited for Central",SystemClock.elapsedRealtime()-started<2500)
-                scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.isEnabled && it.text.toString()==MoteI18n.text("加载更多来源资料") }.performClick() }
+                scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.isEnabled && it.text.toString()==MoteI18n.text("加载更多") }.performClick() }
                 waitFor("local second page while Central is still pending") { count()==25 }
                 assertTrue("local pagination waited for Central",SystemClock.elapsedRealtime()-started<3000)
             }
@@ -205,13 +236,13 @@ class LibrarySourceJourneyInstrumentedTest {
         store.remove(source.id);store.remove(reference.id)
     }
     @Test fun pendingOriginalSurvivesProcessRestartAndCancelledExport() {
-        guard(); val saved=JSONObject(File(context.filesDir,"generated-b1-keys.json").readText());val source=saved.getString("source");val external=saved.getString("external");val revision=saved.getString("pendingRevision")
+        guard(); val saved=previousUpload();val source=saved.getString("source");val external=saved.getString("external");val revision=saved.getString("pendingRevision")
         assertEquals("Generated B1 newer saved original bytes version three",context.fileArchives().pendingPreview(source,external,revision)!!.first)
         ActivityScenario.launch<MainActivity>(Intent(context,MainActivity::class.java).putExtra("page","LIBRARY")).awaitMainUi().use { scenario ->
             waitFor("real offline Central still renders local source original after process restart") { var found=false;scenario.onActivity { activity ->
                 val texts=views(activity.window.decorView).filterIsInstance<TextView>()
                 found=texts.any { view->view.isShown && view.text.toString()=="Generated B1 original.txt" }
-                if(!found)texts.firstOrNull { it.isShown && it.isEnabled && it.text.toString()==MoteI18n.text("加载更多来源资料") }?.performClick()
+                if(!found)texts.firstOrNull { it.isShown && it.isEnabled && it.text.toString()==MoteI18n.text("加载更多") }?.performClick()
             };found }
         }
         ActivityScenario.launch<FileContentActivity>(Intent(context,FileContentActivity::class.java).putExtra("sourceId",source).putExtra("externalId",external).putExtra("sourceRevision",revision)).use { scenario ->

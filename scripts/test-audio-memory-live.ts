@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Generated native audio -> confirmed speakers -> Memory -> Ask, using a closed acoustic run. */
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
@@ -87,7 +88,7 @@ try{
  const memories=job.memoryIds.map(id=>node!.memories.get(id));report.memories=memories;
  assert.ok(memories.some(m=>m.admission?.layer==='memory'&&m.evidence?.some(e=>JSON.parse(node!.memories.readEvidence([e.id])[0]?.ocrText??'{}').speakerAttribution?.name===fixture.speakerNamesByVoice.A)),'No durable owner experience grounded in the recording');
  for(const memory of memories){assert.ok(memory.reviewRunId);for(const span of memory.evidence??[]){const original=node!.memories.readEvidence([span.id])[0];assert.ok(original);assert.equal(original.ocrText.slice(span.offset!,span.offset!+span.length!),span.quote);assert.ok(report.evidenceIds.includes(span.id));assert.ok(original.provenance?.uri?.startsWith(report.material.ref+'#'));}}
- report.answer=await stage('ask',()=>request('POST','/api/query',{question:fixture.question,deviceId,timeZone:'Asia/Shanghai'}));assert.equal(report.answer.modelSelection.model,'gpt-6-sol');
+ report.answer=await stage('ask',()=>runQuery(request,{question:fixture.question,deviceId,timeZone:'Asia/Shanghai'}));assert.equal(report.answer.modelSelection.model,'gpt-6-sol');
  const question=contextJudgmentQuestion({fixture:{...fixture,channel:'audio',events:[]},originals:report.originals,memories,answer:report.answer,personalDataUsed:false});
  await close();await open('review-vault');
  report.judgment=await stage('semantic-judgment',()=>node!.featureServices.queryAgent({question},'query','evaluation'));

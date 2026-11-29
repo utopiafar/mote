@@ -15,6 +15,7 @@ import {SourceRecipeExecutor} from '../src/source-recipe-executor.js';
 import {SourceArchiveRawReader} from '../src/source-archive-reader.js';
 import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {archiveHash} from '../src/source-archive.js';
+import {createTestScope} from '../test/fixtures/plugin-scope.js';
 
 const seedCount=Number(process.env.MOTE_CODING_SEED_COUNT??1_000);
 const appendCount=Number(process.env.MOTE_CODING_APPEND_COUNT??100);
@@ -22,7 +23,7 @@ if(!Number.isSafeInteger(seedCount)||seedCount<1||!Number.isSafeInteger(appendCo
 const sourceId='generated-coding',sessionId='generated-session',batchSize=500;
 const generated=(i:number)=>sourceItemSchema.parse({externalId:`event-${i}`,revision:'1',observedAt:'2026-09-24T01:00:00.000Z',
   kind:'message',layer:'original',text:`Generated Coding event ${i}. ${'x'.repeat(200)}`,
-  document:{contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId,eventId:`event-${i}`,role:'user',part:0,parts:1}}});
+  document:{contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId,eventId:`event-${i}`,role:'user',attribution:'human',part:0,parts:1}}});
 const memory=()=>{const {rss,heapUsed,external,arrayBuffers}=process.memoryUsage();return {rss,heapUsed,external,arrayBuffers};};
 const count=(store:Store,table:string)=>Number((store.db.prepare(`SELECT count(*) n FROM ${table}`).get() as {n:number}).n);
 const payloadBytes=(store:Store)=>Number((store.db.prepare('SELECT coalesce(sum(length(text)),0) n FROM material_block_payloads').get() as {n:number}).n);
@@ -42,7 +43,8 @@ const state=(store:Store)=>({revisions:count(store,'material_revisions'),blocks:
 const reusedDirectory=process.env.MOTE_CODING_REUSE_DIR;
 const directory=reusedDirectory??mkdtempSync(join(tmpdir(),'mote-coding-append-'));
 if(reusedDirectory&&!existsSync(join(directory,'mote.sqlite')))throw Error('Missing generated benchmark database');
-const store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin]);
+const owner=createTestScope();
+const store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],owner.scope);
 try{
   await runtime.ready;
   const sources=new SourceStore(store,runtime);
@@ -129,4 +131,4 @@ try{
       oldBlockPayloadsReusedAtSameIndex:sameIndexPayloads,newBlockCount:latest.blockCount,
       oldBlockPayloadRowsRewritten:0},
     before,after},null,2));
-}finally{await runtime.close();store.close();if(!reusedDirectory)rmSync(directory,{recursive:true,force:true});}
+}finally{await runtime.close();await owner.close();store.close();if(!reusedDirectory)rmSync(directory,{recursive:true,force:true});}

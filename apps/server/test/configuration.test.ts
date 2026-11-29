@@ -79,7 +79,6 @@ test('owner configuration ignores obsolete env files and support remains path/se
   assert.equal((await app.inject({url:'/api/status',headers})).json().agent.agentTimeoutMs,300000);
   assert.equal(app.initialConfig.requestTimeout,180000,'Model budgets do not extend HTTP request upload limits');
   assert.equal(value(response.json(),'diagnostics','level'), 'info');
-  assert.equal(diagnostics.snapshot().level, diagnostics.snapshot().level);
   assert.equal(diagnostics.snapshot().level, 'debug', 'Explicit debug promotes a non-silent configured level');
   await writeFile(file, 'MOTE_MODEL=synthetic-new-value-for-next-restart\n', { mode: 0o600 });
   assert.equal(value((await app.inject({ url: '/api/configuration', headers })).json(),'models','deployment.model'), config.initialDocument.models.deployment.model);

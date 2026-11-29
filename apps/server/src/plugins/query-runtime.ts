@@ -38,8 +38,7 @@ import type {Conversations} from '../conversations.js';
 import type {ObservabilityAssembly} from './observability-platform.js';
 import {assistantDraftScope,currentArchiveTaskScope,type AssistantDrafts} from '../assistant-drafts.js';
 import {currentInstructionRequestId} from '../assistant-current-instruction.js';
-import type {OwnerCalendarPort} from '../owner-calendar-instructions.js';
-import {createOwnerCalendarControl} from '../owner-calendar-control.js';
+import type {ConversationActionHandoff} from '../owner-calendar-control.js';
 import {centralServices,type QueryDomain} from './central-contracts.js';
 import {nativeApplicationContext} from '../dsh-application-context.js';
 import {openingMemoryContext} from '../opening-memory.js';
@@ -77,7 +76,7 @@ export interface QueryRuntimeDependencies {
   readonly sourceContexts:SourceContextStore;
   readonly conversations:Pick<Conversations,'assertHistoryContext'|'historyOriginalDependencies'|'message'|'messageForRun'>;
   readonly assistantDrafts:Pick<AssistantDrafts,'capabilities'|'issue'>;
-  readonly ownerActions?:()=>OwnerCalendarPort|undefined;
+  readonly conversationAction?:()=>Pick<ConversationActionHandoff,'offer'>|undefined;
   readonly calendarReviewReader:Pick<ContextReader,'memories'>;
 }
 
@@ -155,9 +154,9 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     // Ordinary interactive answers can carry a Host-issued draft. The separate
     // current-owner control below only prepares that same proposal.
     let draftScope:ReturnType<typeof assistantDraftScope>;
-    let calendarControl:ReturnType<typeof createOwnerCalendarControl>|undefined;
-    const ownerActions=operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'?dependencies.ownerActions?.():undefined;
-    if(operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'&&(assistantDrafts.capabilities().length||ownerActions)){
+    let actionHandoff:ReturnType<ConversationActionHandoff['offer']>|undefined;
+    const conversationAction=operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'?dependencies.conversationAction?.():undefined;
+    if(operation==='query'&&moduleId==='conversations'&&input.executionLane!=='background'&&(assistantDrafts.capabilities().length||conversationAction)){
       const scope=assistantDraftScope(input);
       // Resolve the original task before opting into answer-draft selection;
       // specialized tasks may share its priority and never offer a draft.
@@ -167,11 +166,11 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
           draftScope=scope;const operation=input.traceContext?.operationId,current=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
           const live=current?.status==='running'&&current.question.trim()===input.question&&!current.attachments?.length&&
             !current.supersededBy?.length&&!current.amendedBy?.length&&!current.steering&&!current.taskSteering&&!current.supplementTask&&
-            (assistantDrafts.capabilities().includes('assistant.task.start')||ownerActions);
-          input={...input,assistantDraft:true,...(live?{assistantCurrentInstruction:true,...(ownerActions?{ownerActionTargets:ownerActions.offerOwnerCalendar(current!.id,(input as ReaderQueryScope).sourceIds)}:{})}:{})};
-          if(live&&ownerActions&&input.ownerActionTargets?.some(target=>target.kind==='calendar.create')){
-            calendarControl=createOwnerCalendarControl({ownerActions,messageId:current!.id,sourceIds:(input as ReaderQueryScope).sourceIds,channel:input.hostControlChannel});
-            input={...input,hostControlChannel:calendarControl.channel};
+            (assistantDrafts.capabilities().includes('assistant.task.start')||conversationAction);
+          input={...input,assistantDraft:true,...(live?{assistantCurrentInstruction:true}:{})};
+          if(live&&conversationAction){
+            actionHandoff=conversationAction.offer(current!.id,input,(input as ReaderQueryScope).sourceIds);
+            input=actionHandoff.input;
           }
         }
       }
@@ -332,27 +331,30 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       // A semantic model proposal becomes a host-bound draft only inside this
       // ordinary conversation answer. The proposal itself is never persisted.
       const {draftProposal,currentAction:_untrustedAction,rememberCurrentMessage,...answerResult}=result as QueryResult & Pick<AgentAnswer,'draftProposal'|'rememberCurrentMessage'>;
-      const proposal=calendarControl?.resolve(draftProposal)??draftProposal;
       let draft:import('@mote/shared').AssistantDraft|undefined;
       let currentAction:import('@mote/shared').CurrentActionReference|undefined;
       if(externalCalendarReview){
-        externalCalendarReview(proposal);
-      }else if(proposal?.input==='current-action'){
-        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
-        if(!ownerActions||!input.assistantCurrentInstruction||message?.status!=='running'||message.question.trim()!==input.question)throw new StoreError('A current owner message is required for this Action proposal',409);
-        currentAction=ownerActions.proposeOwnerCalendar(message.id,proposal,result.runId);
-      }else if(proposal&&input.assistantDraft&&draftScope)try{
-        const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
-        const current=input.assistantCurrentInstruction&&message?.status==='running'&&message.question.trim()===input.question&&
-          assistantDrafts.capabilities().includes('assistant.task.start')&&!message.supersededBy?.length&&!message.amendedBy?.length&&
-          !message.steering&&!message.taskSteering&&!message.supplementTask;
-        if(proposal.input==='current-archive-task'){
-          const upper=current?assistantDraftScope(message.scope):undefined;
-          const scope=upper&&currentArchiveTaskScope(upper,proposal.archiveScope,dependencies.modelEvidenceAuthority.selectedQuerySources);
-          if(scope&&current)draft=assistantDrafts.issue({goal:proposal.goal,scope,currentInstruction:{requestId:currentInstructionRequestId(message),input:proposal.input}});
-          else answerResult.answer=moteText('要整理哪些资料？');
-        }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});
-      }catch{/* A malformed proposal cannot fail a valid answer. */}
+        externalCalendarReview(draftProposal);
+      }else{
+        currentAction=actionHandoff?.propose(draftProposal,result.runId,()=>{
+          const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
+          if(!input.assistantCurrentInstruction||message?.status!=='running'||message.question.trim()!==input.question)throw new StoreError('A current owner message is required for this Action proposal',409);
+        });
+        if(!currentAction&&draftProposal?.input==='current-action')throw new StoreError('A current owner message is required for this Action proposal',409);
+        const proposal=draftProposal;
+        if(!currentAction&&proposal&&proposal.input!=='current-action'&&input.assistantDraft&&draftScope)try{
+          const operation=input.traceContext?.operationId,message=operation?.startsWith('query:')?conversations.messageForRun(operation.slice(6)):undefined;
+          const current=input.assistantCurrentInstruction&&message?.status==='running'&&message.question.trim()===input.question&&
+            assistantDrafts.capabilities().includes('assistant.task.start')&&!message.supersededBy?.length&&!message.amendedBy?.length&&
+            !message.steering&&!message.taskSteering&&!message.supplementTask;
+          if(proposal.input==='current-archive-task'){
+            const upper=current?assistantDraftScope(message.scope):undefined;
+            const scope=upper&&currentArchiveTaskScope(upper,proposal.archiveScope,dependencies.modelEvidenceAuthority.selectedQuerySources);
+            if(scope&&current)draft=assistantDrafts.issue({goal:proposal.goal,scope,currentInstruction:{requestId:currentInstructionRequestId(message),input:proposal.input}});
+            else answerResult.answer=moteText('要整理哪些资料？');
+          }else draft=assistantDrafts.issue({goal:proposal.goal,scope:draftScope,...(current&&proposal.input==='current-instruction'?{currentInstruction:{requestId:currentInstructionRequestId(message)}}:{})});
+        }catch{/* A malformed proposal cannot fail a valid answer. */}
+      }
       return {...answerResult,originalEvidenceDependencies,...(draft?{draft}:{}),...(currentAction?{currentAction}:{}),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourcePins.length?{sourceContextDependencies:sourcePins}:{}),configuration,...(completedUsage?{usage:completedUsage}:{}),
         ...(input.selectChatMemory&&rememberCurrentMessage===true?{rememberCurrentMessage}:{}),
       };

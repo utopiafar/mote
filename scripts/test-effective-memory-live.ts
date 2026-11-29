@@ -1,5 +1,6 @@
 /** Opt-in generated-fixture regression. Never opens an existing daily vault.
  * Structural checks do not replace the frozen external semantic review rubric. */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
@@ -91,7 +92,7 @@ function verifyCards(){
 async function ask(questionId:string){
   const question=fixture.questions.find(item=>item.id===questionId)!;assert.ok(question);const before=new Set(receipts().map(item=>item.id));
   const entry:Record<string,any>={id:questionId,question:question.text,status:'running',startedAt:new Date().toISOString()};report.questions.push(entry);await save();progress('ask-start',{id:questionId});
-  try{const response=await node!.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:question.text,timeZone:'Asia/Shanghai'}});entry.httpStatus=response.statusCode;entry.response=response.json();assert.equal(response.statusCode,200,response.body);assert.equal(entry.response.modelSelection.model,'gpt-6-sol');assert.equal(entry.response.usage.status,'completed');assert.ok(entry.response.citations.length>0,'A supported answer must retain citations');entry.status='completed';await writeFile(join(directory,questionId+'.md'),entry.response.answer+'\n',{mode:0o600});}
+  try{entry.response=await runInjectedQuery(node!.app,{authorization:'Bearer '+token},{question:question.text,timeZone:'Asia/Shanghai'});entry.queryStatus='completed';assert.equal(entry.response.modelSelection.model,'gpt-6-sol');assert.equal(entry.response.usage.status,'completed');assert.ok(entry.response.citations.length>0,'A supported answer must retain citations');entry.status='completed';await writeFile(join(directory,questionId+'.md'),entry.response.answer+'\n',{mode:0o600});}
   catch(error){entry.status='failed';entry.failure=error instanceof Error?error.message:String(error);throw error;}
   finally{entry.durationMs=Date.now()-Date.parse(entry.startedAt);const items=receipts().filter(item=>!before.has(item.id));entry.usage={total:usageTotals(items),items};await save();}
 }

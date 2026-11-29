@@ -1,5 +1,6 @@
 // Opt-in: real model, synthetic files, real loopback HTTP, isolated archive.
 // Never load the owner's data/connector configuration or persist credentials.
+import {captureQueryOutcome,runQuery} from './query-run.js';
 import {readFile,writeFile,mkdir,chmod,stat} from 'node:fs/promises';
 import {writeFileSync,appendFileSync} from 'node:fs';
 import {resolve,join,relative,isAbsolute,basename} from 'node:path';
@@ -61,6 +62,13 @@ async function request(method:string,path:string,payload?:unknown){
   const response=await fetch(base+path,{method,headers:{authorization:`Bearer ${config.privateCredential!.token}`,...(payload===undefined?{}:{'content-type':'application/json'})},body:payload===undefined?undefined:JSON.stringify(payload),signal:AbortSignal.timeout(360000)});
   const body=await response.json();return {status:response.status,body};
 }
+async function ask(input:Record<string,unknown>){
+  return captureQueryOutcome(runQuery(async(method,path,payload)=>{
+    const response=await request(method,path,payload);
+    if(response.status!==(method==='POST'?202:200))throw Object.assign(new Error('Ask request failed'),{httpStatus:response.status,body:response.body});
+    return response.body;
+  },input,{timeoutMs:420_000}));
+}
 async function read(path:string){const result=await request('GET',path);assert.equal(result.status,200);return result.body as any;}
 async function poll(path:string,active:string[]){
   const deadline=Date.now()+420000;
@@ -113,8 +121,8 @@ try{
       result.memories=memories.length;assert.ok(memories.length>=round.expectedMemory.minimumUsefulCandidates,'No useful Memory candidates produced');progress(round.id,'memory-completed',{count:memories.length});await checkpoint();
       for(const question of round.questions){
         if(!args.includes('--repeat-queries')&&result.queries.some((q:any)=>q.id===question.id&&q.validated))continue;
-        progress(round.id,question.id);const started=Date.now(),response=await request('POST','/api/query',{question:question.question,deviceId:result.deviceId,timeZone:'Asia/Shanghai'});await save(question.id+`-response-${result.queries.length+1}.json`,{question,...response});
-        const body=response.body as any;const entry={id:question.id,status:response.status,durationMs:Date.now()-started,citations:body.citations?.length??0,tools:body.trace?.map((s:any)=>s.tool)??[],validated:false};result.queries.push(entry);await checkpoint();progress(round.id,'answer-completed',entry);assert.equal(response.status,200,'Question failed');assert.ok(body.citations?.length,'Expected supported answer citations');
+        progress(round.id,question.id);const started=Date.now(),response=await ask({question:question.question,deviceId:result.deviceId,timeZone:'Asia/Shanghai'});await save(question.id+`-response-${result.queries.length+1}.json`,{question,...response});
+        const body=response.body as any;const entry={id:question.id,queryStatus:response.queryStatus,httpStatus:response.httpStatus,durationMs:Date.now()-started,citations:body.citations?.length??0,tools:body.trace?.map((s:any)=>s.tool)??[],validated:false};result.queries.push(entry);await checkpoint();progress(round.id,'answer-completed',entry);assert.equal(response.queryStatus,'completed','Question failed');assert.ok(body.citations?.length,'Expected supported answer citations');
         for(const citation of body.citations){const source=await read('/api/captures/'+citation.id);assert.equal(source.provenance.sourceId,result.sourceId,'Citation escaped selected fixture source');}
         entry.validated=true;await checkpoint();
       }
@@ -128,8 +136,8 @@ try{
   }
   if(args.includes('--mixed-query')){
     const question='请结合现有资料，简短核对三件事：林澄最新明确的咖啡要求是什么奶、是否加糖；连续六周晨跑五公里是谁的自述；青石交流会是否举行、林澄是否参加？每项给对应原文出处。';
-    progress('mixed','query');const started=Date.now(),response=await request('POST','/api/query',{question,timeZone:'Asia/Shanghai'});
-    await save('mixed-query.json',{question,...response});assert.equal(response.status,200);report.mixedQuery={status:response.status,durationMs:Date.now()-started,semanticReview:'pending'};
+    progress('mixed','query');const started=Date.now(),response=await ask({question,timeZone:'Asia/Shanghai'});
+    await save('mixed-query.json',{question,...response});assert.equal(response.queryStatus,'completed');report.mixedQuery={queryStatus:response.queryStatus,httpStatus:response.httpStatus,durationMs:Date.now()-started,semanticReview:'pending'};
   }
 }finally{try{await node.app.close();}finally{await relay?.close();await checkpoint();}}
 if(Object.values(report.rounds).some((r:any)=>r.mechanicalChecks!=='pass'))process.exitCode=1;

@@ -48,7 +48,7 @@ class LocalContentCipherTest {
         event.remove("_ocrResult"); val id = queue.enqueue(event, byteArrayOf(1))
         queue.acknowledge(id, retentionDays = 1, now = 1000)
         assertEquals(0, queue.pendingSync().count); assertArrayEquals(byteArrayOf(1), queue.image(id))
-        assertEquals(0, queue.pruneUploaded(1000 + 86400000L)); assertArrayEquals(byteArrayOf(1), queue.image(id)); assertTrue(queue.capture(id)!!.getBoolean("uploaded"))
+        queue.recoverOrphans(); assertArrayEquals(byteArrayOf(1), queue.image(id)); assertTrue(queue.capture(id)!!.getBoolean("uploaded"))
     }
     @Test fun retiredPortableArchivesCannotBecomeCurrentQueues() {
         for (version in listOf(1, 2, 3)) {

@@ -80,6 +80,6 @@ class QueueLocationStoreTest {
         assertEquals(note.getString("id"), reopened.peek()!!.getString("id")); assertArrayEquals(byteArrayOf(1, 2, 3), reopened.image(id))
         assertEquals(old, File(target.path).listFiles()!!.filter { it.extension in setOf("event", "blob") }.associate { it.name to it.readBytes().toList() })
         assertThrows(IllegalStateException::class.java) { queue.acknowledge(id) }
-        assertEquals(0, reopened.pruneUploaded(Long.MAX_VALUE)); assertArrayEquals(byteArrayOf(1, 2, 3), reopened.image(id))
+        reopened.recoverOrphans(); assertArrayEquals(byteArrayOf(1, 2, 3), reopened.image(id))
     }
 }

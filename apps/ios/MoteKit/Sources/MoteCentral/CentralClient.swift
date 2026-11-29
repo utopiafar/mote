@@ -72,6 +72,7 @@ public struct CentralClient: Sendable {
     func captureUploadRequest() throws -> URLRequest {
         var request = try makeRequest("POST", "/api/captures", query: [], authenticated: true)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("2", forHTTPHeaderField: "X-Mote-Ingress-Version")
         return request
     }
 

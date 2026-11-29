@@ -1,4 +1,5 @@
 /** Opt-in paired Ask evaluation. Copies a closed isolated journey; never edits its source. */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {randomBytes,randomInt} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -65,7 +66,7 @@ await mkdir(directory,{mode:0o700}); // Never overwrite a previous run.
 const report:Record<string,any>={status:'running',startedAt:new Date().toISOString(),sourceRun:source,sourceReportHash:sha256(sourceReportBytes),sourceDatabaseHash:sourceHash,
  sourceReview:reviewReceipt,manifestSha256:sha256(manifestBytes),sourceKind:manifest.sourceKind,sourceCaseId:fixture.id,personalDataUsed:seed.personalDataUsed,
  model:'gpt-6-sol',reasoningEffort:'max',agentDeadlineMs:300000,priority:['functionality','performance','cost'],
- queryEndpoint:'POST /api/query',order,oldConversationsReused:false,memoriesRepublished:false,extractionRepeated:false,
+ queryEndpoint:'POST /api/query-runs',order,oldConversationsReused:false,memoriesRepublished:false,extractionRepeated:false,
  browserTested:false,physicalDevicesTested:false,semanticQualityAccepted:false,
  limitations:['One stochastic pair is not a latency SLO or causal effect estimate.','Queries use actual wall time and fresh conversations; provider caches are not reset.',
   'Same-model blind review is not independent factual ground truth.','Source-run generation/usage is excluded from new query and review usage.'],
@@ -142,8 +143,8 @@ try{
   const oldUsage=new Set(node!.store.db.prepare('SELECT id FROM model_usage').all().map(row=>String(row.id)));
   const started=Date.now();entry.questionStartedAt=new Date(started).toISOString();progress('question',{arm});await save();
   try{
-   const response=await node!.app.inject({method:'POST',url:'/api/query',headers:{authorization:`Bearer ${token}`},payload:body});
-   entry.httpStatus=response.statusCode;assert.equal(response.statusCode,200,response.body);entry.answer=response.json();
+   entry.answer=await runInjectedQuery(node!.app,{authorization:`Bearer ${token}`},body);
+   entry.queryStatus='completed';
    assert.equal(entry.answer.modelSelection.model,'gpt-6-sol');
    const first=report.arms.find((value:{arm:string;answer?:any})=>value.arm!==arm&&value.answer);
    if(first)assert.deepEqual(entry.answer.configuration,first.answer.configuration);

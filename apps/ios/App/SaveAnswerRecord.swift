@@ -13,7 +13,9 @@ enum SaveAnswerRecord {
     static func save(_ quote: ShareConversationQuote, note: String, description: String) async throws {
         let queue = try MoteStorage.sendQueue()
         let attachmentStore = try MoteStorage.shareAttachmentStore()
-        let id = UIDevice.current.identifierForVendor?.uuidString.lowercased() ?? UUID().uuidString.lowercased()
+        let fallback = UserDefaults.standard.string(forKey: "mote.deviceId")
+            ?? UIDevice.current.identifierForVendor?.uuidString.lowercased()
+        let id = try MoteStorage.captureDeviceId(fallback: fallback) ?? UUID().uuidString.lowercased()
         _ = try ShareSubmission.save(
             request: ShareRequest(conversation: quote),
             note: note,
@@ -23,6 +25,7 @@ enum SaveAnswerRecord {
             queue: queue,
             attachmentStore: attachmentStore
         )
+        await AppSendPipeline.shared.reconcileAndSend()
     }
 }
 

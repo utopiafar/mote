@@ -121,6 +121,21 @@ final class SendPipelineTests: XCTestCase {
         events.completed(taskID: task.taskID, itemID: task.itemID, response: successfulResponse, error: nil)
     }
 
+    func testPairedQueueKeepsRecordsForOtherCentralsAndDevicesLocal() throws {
+        let record = capture("generated paired note")
+        let payload = try JSONEncoder().encode(record)
+        let origin = "https://generated.example"
+        func accepts(_ item: SendQueueItem) -> Bool {
+            SendPipeline.accepts(item, serverUrl: origin, deviceId: record.deviceId)
+        }
+        XCTAssertTrue(accepts(SendQueueItem(id: record.id, payload: payload, archiveOrigin: origin)))
+        XCTAssertTrue(accepts(SendQueueItem(id: record.id, payload: payload)))
+        XCTAssertFalse(accepts(SendQueueItem(id: record.id, payload: payload, archiveOrigin: "https://other.invalid")))
+        XCTAssertFalse(accepts(SendQueueItem(id: UUID().uuidString, payload: payload, archiveOrigin: origin)))
+        XCTAssertFalse(SendPipeline.accepts(SendQueueItem(id: record.id, payload: payload, archiveOrigin: origin),
+                                            serverUrl: origin, deviceId: "other-device"))
+    }
+
     func testNetworkFailureKeepsPayloadDurableAndNextAttemptSendsSameCapture() async throws {
         let capture = capture("generated offline note")
         let queue = SendQueue(directoryURL: directoryURL)

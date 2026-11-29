@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Generated Feishu responses → owner HTTP → automatic Material/Memory → real query/review.
  * No real Feishu account, tenant documents, screenshots or credentials are read. */
 import assert from 'node:assert/strict';
@@ -154,7 +155,7 @@ try{
     if(entry?.status==='answered'&&entry.answer?.citations?.length)continue;
     if(!entry){entry={id:fixture.id,title:fixture.title,status:'running',rubric:fixture.rubric};report.cases.push(entry);}else entry.status='running';await save();
     progress('question',{id:fixture.id});
-    entry.answer=await request('POST','/api/query',{question:fixture.question,deviceId:source.deviceId,timeZone:'Asia/Shanghai'});
+    entry.answer=await runQuery(request,{question:fixture.question,deviceId:source.deviceId,timeZone:'Asia/Shanghai'});
     assert.ok(entry.answer.citations?.length,'Scenario answer has no original citations');
     entry.status='answered';await save();
   }

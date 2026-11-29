@@ -325,7 +325,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {queryServices:queryRuntimeServices,query}=await prepareQueryRuntime({
     bootstrap,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
     executor,agentGate,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,calendarReviewReader:archiveReader,
-    ownerActions:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices:undefined,
+    conversationAction:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices.conversationAction:undefined,
   });
   let assistantTasks:AssistantTasks|undefined;
   let assistantFollowup:AssistantFollowup|undefined;
@@ -579,7 +579,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     lifecycleSettings:queryLifecycleSettings,archiveReader,agent,modelEvidenceAuthority,modelSettings,conversationMemory,queryRuntime:()=>queryRuntimeServices.runtime,
     semanticContextTime:dependencies?.semanticContextTime,usageLedger,
     modelAuthorizationHost,availableModelConnections:()=>availableModelConnections(),assistantDrafts,assistantTasks,
-    ownerActions:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices:undefined,
+    conversationAction:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices.conversationAction:undefined,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
   historyBeforeSeq=workId=>queryRunServices.delegation.journal.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq;
   memoryPhasePipeline.attachDelegation({runtime:delegation,work:materialMemoryWork,sourcePipelines,configuration:()=>memoryConfiguration(),allowCandidate:(candidate,input)=>evidenceReader.memoryInputs.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required),query:input=>queryAgent(input,'query','memories'),sample:async(candidate,offset,length)=>{
@@ -688,7 +688,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   if(bootstrap.selectsFeature('mote.media'))contributeDomainRoutes(backendContext,{'mote.media':Object.freeze({mount:(app:FastifyInstance,scope:import('./features/index.js').FeatureScope)=>{mediaPreparationFeature({connections,credential,mediaRange,store,mediaPreparation:()=>mediaPreparation}).mount(app,scope);mediaModelsFeature({mediaAssets,media,runtimeStatus:async role=>{const {runtimeReady,missingDependencies}=await mediaPreparation.status(role);return {runtimeReady,...(missingDependencies?{missingDependencies}:{})};}}).mount(app,scope);}})});
   prepareSourceFeatureRoutes({
     bootstrap,backendContext,
-    files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{playbackAuthorization=authorize;},filesSource:{playback:filesPlayback}},
+    files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{playbackAuthorization=authorize;},filesSource:filesPlatform},
     capture:{store,connections,credential,assertRequestActive,diagnostics,evidenceReader,files,ingress,executor,maintenanceWorker},
     sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
     notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource:notesSource.assemblyForRoutes(),notesCapture},

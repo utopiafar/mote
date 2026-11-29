@@ -107,9 +107,9 @@ final class EditorModel: ObservableObject {
             let queue = try MoteStorage.sendQueue()
             let attachmentStore = try MoteStorage.shareAttachmentStore()
             let defaults = UserDefaults.standard
-            let deviceId = defaults.string(forKey: "mote.deviceId")
+            let fallback = defaults.string(forKey: "mote.deviceId")
                 ?? UIDevice.current.identifierForVendor?.uuidString.lowercased()
-                ?? UUID().uuidString.lowercased()
+            let deviceId = try MoteStorage.captureDeviceId(fallback: fallback) ?? UUID().uuidString.lowercased()
             _ = try EditorSubmission.save(
                 draft: draft,
                 attachments: attachments,
@@ -125,6 +125,7 @@ final class EditorModel: ObservableObject {
             isDescriptionExpanded = false
             isEditorVisible = false
             errorMessage = nil
+            Task { await AppSendPipeline.shared.reconcileAndSend() }
             return true
         } catch ShareAttachmentStoreError.tooManyAttachments {
             errorMessage = "最多 10 个附件"

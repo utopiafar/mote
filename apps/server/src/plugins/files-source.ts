@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import {StoreError} from '../evidence-store.js';
 import {SourceStore} from '../sources.js';
@@ -141,13 +141,6 @@ export interface FilesSource extends PluginLifecycle {
   sweep():void;
   close():Promise<void>;
 }
-const routeContributions=new WeakMap<FilePlaybackGrants,Pick<FilesSource,'routes'>>();
-/** Trusted transitional feature bridge: resolve the route contribution that owns
- * this published playback scope without publishing the platform object. */
-export function filesSourceRoutesFor(playback:FilePlaybackGrants):Pick<FilesSource,'routes'>|undefined {
-  return routeContributions.get(playback);
-}
-
 /** Construction, close and sweep all belong to this owner. prepare acquires the
  * domain objects; start admits sweep/playback; quiesce revokes playback and the
  * timer; stop drains or aborts uploads before close. */
@@ -194,7 +187,6 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
         attachments=new FileAttachments(files);
         reader=new FileRawReader(store,files,archivedFiles,rawAccess);
         playback=new PlaybackGrants({...(options.playbackTtlMs===undefined?{}:{ttlMs:options.playbackTtlMs}),...(options.clock?{clock:options.clock}:{}),...(options.playbackToken?{token:options.playbackToken}:{})});
-        routeContributions.set(playback,{routes});
         phase='prepared';
       }catch(error){
         try{await closeOnce();}catch(cleanup){throw new AggregateError([error,cleanup],'Files source preparation and disposal failed',{cause:error});}
@@ -225,21 +217,20 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
   });
 }
 
-/** Host activation mounts the owned route contribution once before listen; the
- * transitional feature bridge mounts the same contribution through its playback scope. */
+/** The selected feature mounts this activation's route contribution once before listen. */
 export interface FilesSourceLifecycle extends PluginLifecycle {
   routes(app:FastifyInstance,context:FilesSourceRouteContext):void;
 }
 /** Trusted host wiring. Only the read-only original port is published. */
-export function createFilesSourceFactory(dependencies:FilesSourceDependencies,options:FilesSourceOptions={}){
+export function createFilesSourceFactory(source:FilesSource,onOriginalRead?:(binding:ServiceBinding)=>void){
   return (context:HostPluginContext):FilesSourceLifecycle=>{
-    const source=createFilesSource(dependencies,options);
     context.scope.defer(()=>source.close());
     return {
       prepare:async()=>{await source.prepare();},
       start:async()=>{
         await source.start();
-        context.provide(filesSourceContribution.id,centralServices.fileOriginalRead,source.assemblyForRoutes().originalRead);
+        const binding=context.provide(filesSourceContribution.id,centralServices.fileOriginalRead,source.assemblyForRoutes().originalRead);
+        onOriginalRead?.(binding);
       },
       quiesce:(reason:StopReason)=>source.quiesce(reason),
       stop:(reason:StopReason)=>source.stop(reason),

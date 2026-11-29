@@ -719,12 +719,11 @@ export class FileProcessing {
   }
   /** Correct current membership only; never reset attempts or execute old work. */
   private reconcileSummaryMembership(){
-    const db=this.files.store.db;
-    for(const row of db.prepare("SELECT o.operation_id,o.step_id,o.optional,e.kind,json_extract(e.input,'$.captureId') AS capture_id FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.active=1 AND e.kind IN ('files.summary','files.pipeline')").all()){
-      if(!db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(String(row.capture_id)))continue;
-      const optional=Number(row.kind==='files.summary'?this.optionalSummary(String(row.capture_id)):this.configuration(String(row.capture_id),'pipeline').receipt.processorId==='archive');
-      if(Number(row.optional)!==optional)db.prepare('UPDATE execution_operation_steps SET optional=? WHERE operation_id=? AND step_id=?').run(optional,row.operation_id,row.step_id);
-    }
+    this.engine.reconcileActiveMembership(['files.summary','files.pipeline'],step=>{
+      const id=String(step.input.captureId);
+      if(!this.files.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;
+      return step.kind==='files.summary'?this.optionalSummary(id):this.configuration(id,'pipeline').receipt.processorId==='archive';
+    });
   }
   private enqueue(id:string,phase:'pipeline'|'summary',parentId?:string){
     const job=this.files.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id);if(!job)return;

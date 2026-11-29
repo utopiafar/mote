@@ -76,7 +76,7 @@ class UiCentralRolloutInstrumentedTest {
                     val bounds = android.graphics.Rect()
                     assertTrue(title.getGlobalVisibleRect(bounds)); assertEquals(title.width, bounds.width()); assertEquals(title.height, bounds.height())
                     assertTrue("$page renders actual content or its real empty state", views(views(root).single { it.tag == "central-body" }).filterIsInstance<TextView>().any { it.text.isNotBlank() })
-                    if (!MoteNavigation.centralAllowsAdd(page)) assertFalse(views(root).any { it.isShown && it.contentDescription == MoteI18n.text("添加内容") })
+                    assertFalse(views(root).any { it.isShown && it.contentDescription == MoteI18n.text("添加内容") })
                     for (button in views(root).filterIsInstance<Button>().filter { it.isShown }) {
                         if (button.getGlobalVisibleRect(bounds)) assertEquals("$page control fits horizontally: ${button.text}", button.width, bounds.width())
                     }

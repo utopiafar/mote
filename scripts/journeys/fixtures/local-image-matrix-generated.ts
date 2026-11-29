@@ -1,3 +1,4 @@
+import {runQuery} from '../../query-run.js';
 /** Explicit remaining IMG-08 generated matrix cases. No A rerun, live model,
  * device claim, second PluginHost or manually acknowledged image delivery. */
 import test from 'node:test';
@@ -139,10 +140,10 @@ test('IMG08 matrix 2: current authorization, source exclusion, archive-only and 
 test('IMG08 matrix 5: direct dialogue image and regional follow-up use fresh actual Ask pixels and the same citation',{timeout:120000},async t=>{
  const f=await generatedImageCentral(t),image=f.images.find(image=>image.id==='large')!;await f.prepare();await f.enable(true);const id=await f.upload(image);
  f.select(imagePlan(image,'generated-img08-ask','answer'));
- const first=await f.api('POST','/api/query',{question:'Inspect the directly attached generated raster.',attachmentIds:[id]});assert.equal(first.citations[0].id,id);assert.equal(first.imageReadReceipts.length,1);
+ const first=await runQuery(f.api,{question:'Inspect the directly attached generated raster.',attachmentIds:[id]});assert.equal(first.citations[0].id,id);assert.equal(first.imageReadReceipts?.length,1);
  const region={x:64,y:80,width:32,height:24};f.select(imagePlan(image,'generated-img08-ask','answer',region));
- const next=await f.api('POST','/api/query',{question:'Inspect the requested region of the same generated reference.',conversationId:first.conversationId});
- assert.equal(next.citations[0].id,id);assert.equal(next.imageReadReceipts.length,1);assert.deepEqual(next.imageReadReceipts[0].imageView.region,region);
+ const next=await runQuery(f.api,{question:'Inspect the requested region of the same generated reference.',conversationId:first.conversationId});
+ assert.equal(next.citations[0].id,id);assert.equal(next.imageReadReceipts?.length,1);assert.deepEqual(next.imageReadReceipts?.[0]?.imageView.region,region);
  assert.equal(f.runs.filter(run=>run.model==='generated-img08-ask').length,2);assert.equal(f.node.modelSettings.select('memory').settings.model,'generated-img08-memory');
 });
 

@@ -10,6 +10,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.UUID
 import java.io.ByteArrayInputStream
+import java.io.File
 
 /** The upload/restart sequence keeps its generated receipts in the debug app's separate data. */
 class ItemUploadFlowInstrumentedTest {
@@ -37,12 +38,25 @@ class ItemUploadFlowInstrumentedTest {
             instrumentation.runOnMainSync { androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).filterIsInstance<CaptureRecordsActivity>().forEach { it.finish() } }
         }
     }
+    private fun replayMarker(context: android.content.Context) =
+        File(context.filesDir, "generated-item-replay-${generatedFixtureRunId()}.json")
+
+    private fun replayReceipts(context: android.content.Context, scope: String): List<ItemUploadReceipt> {
+        val marker = replayMarker(context)
+        check(marker.isFile) { "Run the generated item upload phase with the same generatedFixtureRunId first." }
+        val receiptIds = JSONArray(marker.readText())
+        val expected = (0 until receiptIds.length()).map(receiptIds::getString).toSet()
+        return context.itemUploadHistory().receipts(scope).filter { it.captureId in expected }.also {
+            assertEquals(3, it.size)
+        }
+    }
+
     @Test fun restartRestoresItemsAndOriginalNavigation() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemRestartFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         requireGeneratedUiFixture(context)
         val settings=Settings(context); val scope=CaptureUploadReceipt.scope(settings.read().server,settings.deviceId)
-        val receipts=context.itemUploadHistory().receipts(scope); assertEquals(3,receipts.size)
+        val receipts=replayReceipts(context,scope)
         val batches=UploadHistoryModel.read(context)
         for(receipt in receipts) {
             val item=batches.single { it.id==receipt.batchId }.items.single { it.key==receipt.identity.key }
@@ -78,7 +92,11 @@ class ItemUploadFlowInstrumentedTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemReaderFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         requireGeneratedUiFixture(context)
-        val batch=UploadHistoryModel.read(context).first { b -> b.items.any { it.identity?.kind=="attachment" && it.received } };val item=batch.items.first { it.identity?.kind=="attachment" }
+        val settings=Settings(context)
+        val scope=CaptureUploadReceipt.scope(settings.read().server,settings.deviceId)
+        val receipt=replayReceipts(context,scope).single { it.identity.kind=="attachment" }
+        val batch=UploadHistoryModel.read(context).single { it.id==receipt.batchId }
+        val item=batch.items.single { it.key==receipt.identity.key && it.received }
         fun views(v:android.view.View):List<android.view.View> = listOf(v) + if(v is android.view.ViewGroup)(0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
         ActivityScenario.launch<UploadOriginalActivity>(Intent(context,UploadOriginalActivity::class.java).putExtra("batchId",batch.id).putExtra("itemKey",item.key)).use { scenario ->
             fun waitReady() { var ready=false;val end=android.os.SystemClock.elapsedRealtime()+10000
@@ -123,6 +141,8 @@ class ItemUploadFlowInstrumentedTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemFlowFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         requireGeneratedUiFixture(context)
+        val marker=replayMarker(context)
+        check(!marker.exists()) { "Use a fresh generatedFixtureRunId and a clean debug app for the item upload phase." }
         val settings=Settings(context); val base="http://127.0.0.1:47890"; val token="generated-item-history-fixture-token"
         settings.saveConnection(base,token,"Generated history fixture",true)
         settings.save(settings.read().copy(wifiOnly=false,chargingOnly=false,syncMode="manual"))
@@ -144,7 +164,8 @@ class ItemUploadFlowInstrumentedTest {
         assertEquals(pending.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision"),fileReceipt.identity.revision)
         assertTrue(history.pending(scope,"source").isEmpty())
         assertTrue(history.attempts(scope).any { it.phase=="commit" && it.state=="unknown" && it.status==503 })
-        val store=context.recordDraftStore(); val attachment=store.stage(bytes,"generated.txt","text/plain")
+        val attachmentBytes="Generated immutable history attachment".toByteArray()
+        val store=context.recordDraftStore(); val attachment=store.stage(attachmentBytes,"generated.txt","text/plain")
         store.edit("Generated note",JSONArray().put(attachment),JSONObject())
         val note=store.prepare(base) { JSONObject().put("id",UUID.randomUUID().toString()).put("source","note").put("deviceId",settings.deviceId).put("capturedAt","2026-10-26T00:00:00Z").put("ocrText","Generated note") }
         assertThrows(CentralFailure::class.java) { RecordAttachmentSync.prepare(context,config,note,ItemUploadSession(context,config,lane="capture")) }
@@ -152,20 +173,22 @@ class ItemUploadFlowInstrumentedTest {
         val prepared=RecordAttachmentSync.prepare(context,config,note,ItemUploadSession(context,config,lane="capture").also { it.restore() })
         val attachmentReceipt=history.receipts(scope).single { it.identity.kind=="attachment" }
         assertEquals(attachmentReceipt.captureId,prepared.getJSONObject("metadata").getJSONArray("attachments").getString(0))
-        assertArrayEquals(bytes,store.bytes(attachment.getString("id")))
+        assertArrayEquals(attachmentBytes,store.bytes(attachment.getString("id")))
         val again=RecordAttachmentSync.prepare(context,config,note,ItemUploadSession(context,config,lane="capture"))
         assertEquals(prepared.toString(),again.toString()); assertEquals(2,history.receipts(scope).size)
-        val sourceBody=JSONObject().put("externalId","generated-record").put("revision","generated-v1").put("title","Generated source").put("kind","file").put("layer","snapshot").put("text","Generated source original").put("observedAt","2026-10-26T00:00:00Z")
-        val ordinary=LocalSource(name="Generated ordinary source",kind="local-files",uri="content://generated/ordinary")
+        val sourceBody=JSONObject().put("externalId","generated-record").put("revision","generated-v1").put("title","generated-source.txt").put("kind","file").put("layer","snapshot").put("text","Generated source original").put("observedAt","2026-10-26T00:00:00Z")
+        val ordinary=LocalSource(name="Generated ordinary source",kind="local-files",uri="content://generated/ordinary",retention="snapshot",centralProcessingConsent=true)
         sourceStore.save(ordinary); val target=SourceRules.target(base,token); sourceStore.selectTarget(ordinary.id,target)
         assertEquals(200,HttpJson.post("$base/api/sources",ordinary.registration(settings.deviceId),token).first)
-        sourceStore.scan(ordinary,SourceScan(listOf(sourceBody),true,"2026-10-26T00:00:00Z")); val body=sourceStore.next(ordinary.id,target)!!
+        sourceStore.scan(ordinary,SourceScan(listOf(sourceBody),true,"2026-10-26T00:00:00Z")); val body=checkNotNull(sourceStore.next(ordinary.id,target)) { "The generated source must have an admitted snapshot pending." }
         val sourceSession=ItemUploadSession(context,config,lane="source"); val identity=sourceSession.identity("source-item",ordinary.id,body)
         fun send()=sourceSession.send(identity,"item",body.toString().toByteArray().size.toLong(),{code,ack->if(code in 200..299 && SourceRules.validAck(ordinary.id,body,ack)) "received" else "unknown"}) { CollectorHttp(context).request("PUT","$base/api/sources/${ordinary.id}/items",body,token) }
         assertEquals(503,send().first); assertNotNull(sourceStore.next(ordinary.id,target))
         val reply=send(); assertTrue(reply.first in 200..299); assertTrue(reply.second!!.getJSONObject("receipt").getBoolean("duplicate"))
-        sourceSession.received(identity,reply.second!!.getString("id")); assertNull(sourceStore.next(ordinary.id,target))
-        val unavailable=identity.copy(externalId="generated-offline")
+        val sourceCapture=reply.second!!.getString("id")
+        sourceSession.received(identity,sourceCapture)
+        assertNull(sourceStore.next(ordinary.id,target))
+        val unavailable=sourceSession.identity("source-item",ordinary.id,JSONObject(body.toString()).put("externalId","generated-offline"))
         assertThrows(java.io.IOException::class.java) { sourceSession.send(unavailable,"item",10,{_,_->"received"}) { throw java.io.IOException("Generated offline") } }
         assertThrows(SyncConditionsUnavailable::class.java) { sourceSession.send(unavailable,"item",10,{_,_->"received"}) { throw SyncConditionsUnavailable("Generated cancellation") } }
         assertTrue(history.attempts(scope).any { it.state=="cancelled" }); assertEquals(3,history.receipts(scope).size)
@@ -179,5 +202,6 @@ class ItemUploadFlowInstrumentedTest {
                 assertTrue(text(activity.window.decorView).contains(MoteI18n.text("已确认 {0} · 未确认 {1}",1,0)))
             }
         }
+        marker.writeText(JSONArray(history.receipts(scope).map { it.captureId }).toString())
     }
 }

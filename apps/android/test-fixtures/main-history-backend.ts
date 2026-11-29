@@ -25,7 +25,7 @@ const node=await buildApp(config,{backgroundWorker:false,agent});
 const storedConversations=new Conversations(node.store);
 const address=await node.app.listen({host:'127.0.0.1',port:0});
 const headers={authorization:'Bearer '+token,'content-type':'application/json'};
-async function request(path:string,body?:unknown){const response=await fetch(address+path,{headers,...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})});const value=await response.json() as any;assert.equal(response.status,200,JSON.stringify({path,status:response.status,error:value.error}));return value;}
+async function request(path:string,body?:unknown,status=200){const response=await fetch(address+path,{headers,...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})});const value=await response.json() as any;assert.equal(response.status,status,JSON.stringify({path,status:response.status,error:value.error}));return value;}
 const history=()=>request('/api/conversations/'+conversationId+'?limit=20');
 async function metadata(){
  const current=await history(),older=current.nextCursor?await request('/api/conversations/'+conversationId+'?limit=20&cursor='+encodeURIComponent(current.nextCursor)):current;
@@ -39,7 +39,18 @@ async function reset(){
  await node.store.ingest({id:original,deviceId:'generated-android-history',deviceName:'Generated Android history',platform:'import',source:'note',capturedAt:observedAt,durationMs:0,ocrText:Array.from({length:21},(_,i)=>'GENERATED_HISTORY_CITATION_'+String(i+1).padStart(2,'0')).join('\n')});
  save();
  for(let index=1;index<=21;index++){
-  const response=await request('/api/query',{question:'Generated Android history '+generation+' turn '+String(index).padStart(2,'0'),conversationId});conversationId=response.conversationId;
+  const admitted=await request('/api/conversations/messages',{
+   conversationId,clientRequestId:randomUUID(),question:'Generated Android history '+generation+' turn '+String(index).padStart(2,'0'),scope:{kind:'all'},
+  },202);
+  const messagePath='/api/conversations/'+conversationId+'/messages/'+admitted.id;
+  const deadline=Date.now()+30_000;
+  for(;;){
+   const current=await request(messagePath);
+   if(current.status==='completed')break;
+   assert.ok(!['failed','cancelled'].includes(current.status),JSON.stringify(current.error));
+   assert.ok(Date.now()<deadline,'Generated history message did not settle');
+   await new Promise(resolve=>setTimeout(resolve,25));
+  }
  }
  const runs=(await request('/api/query-runs')).items.filter((run:any)=>run.conversationId===conversationId);assert.ok(runs.length);workId='query:'+runs[0].id;
  const value=await metadata();assert.equal(value.turnCount,21);assert.ok(value.answer&&value.excerpt&&value.olderAnswer&&value.olderExcerpt);assert.ok(value.workArtifacts>0);await writeFile(output,JSON.stringify(value,null,2),{mode:0o600});return value;

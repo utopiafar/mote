@@ -18,7 +18,7 @@ const store=new Store(directory),archive=new SourceArchive(store);
 try{
   const receive=(items:SourceItem[])=>{
     store.db.exec('BEGIN IMMEDIATE');
-    try{const receipt=archive.receive(sourceId,items,items.map(()=>group));store.db.exec('COMMIT');archive.acknowledge(sourceId,receipt.checkpoint);}
+    try{archive.receive(sourceId,items,items.map(()=>group));store.db.exec('COMMIT');}
     catch(error){if(store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
   };
   const fixture=Array.from({length:seedCount+appendCount},(_,i)=>generated(i));

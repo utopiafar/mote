@@ -1,3 +1,4 @@
+import {runQuery} from '../../query-run.js';
 /** Explicit IMG-08 generated stage only; this filename is outside ordinary test
  * globs. No real model, package installation, personal input or external peer. */
 import test,{type TestContext} from 'node:test';
@@ -122,13 +123,13 @@ test('generated IMG-08 A uses the default owner-selected Python worker and the r
   if(step===4){const delivered=pixels(body);assert.equal(delivered.length,1);assert.equal(sha256(delivered[0]),sha256(image.bytes));return {tool:'read_image',args:{id,expectedImageSha256:sha256(image.bytes),region}};}
   assert.equal(step,5);return {answer:`The generated raster reference is available. [${id}]`,citationIds:[id]};
  });
- const answer=await f.api('POST','/api/query',{question:'Inspect the generated raster reference and its selected region.'});
+ const answer=await runQuery(f.api,{question:'Inspect the generated raster reference and its selected region.'});
  assert.deepEqual(f.errors,[]);assert.equal(f.requests.length,6);
  const deliveredOriginal=pixels(f.requests[4])[0],deliveredRgb=await sharp(deliveredOriginal).removeAlpha().toColourspace('srgb').raw().toBuffer();
  assert.equal(deliveredOriginal.length,image.bytes.length);assert.equal(deliveredRgb.length,3145728);
  assert.equal(sha256(deliveredRgb),sha256(await sharp(image.bytes).removeAlpha().toColourspace('srgb').raw().toBuffer()));
  assert.deepEqual(await sharp(pixels(f.requests[5]).at(-1)!).removeAlpha().raw().toBuffer(),await sharp(image.bytes).extract({left:region.x,top:region.y,width:region.width,height:region.height}).removeAlpha().raw().toBuffer());
- assert.equal(answer.citations[0].id,id);assert.equal(answer.imageReadReceipts.length,2);
+ assert.equal(answer.citations[0].id,id);assert.equal(answer.imageReadReceipts?.length,2);
  assert.equal((await f.api('GET','/api/captures/'+id)).id,id,'the actual citation remains owner-readable');
  assert.equal(f.node.modelSettings.select('memory').settings.model,'generated-img08-memory');
  assert.equal(f.node.modelSettings.select('file').settings.model,'generated-img08-file');

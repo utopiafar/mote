@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Opt-in production-path live evaluation. Generated data; never the user's active vault. */
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -172,8 +173,8 @@ async function runCase(fixture:ContextJourneyCase){
       assert.equal(fixture.channel,'note');
       assert.ok(memories.some(memory=>memory.admission?.layer==='memory'&&memory.evidenceIds.includes(ids[index])&&(!fixture.incremental||!memory.supersededBy)),`Required dated owner event ${index} was lost`);
     }
-    const answer=await stage('question',()=>request('POST','/api/query',{question:fixture.question,deviceId,...queryScope,timeZone:'Asia/Shanghai'}));
-    result.answer=answer;assert.equal(answer.modelSelection.model,config.initialDocument!.models.deployment.model);
+    const answer=await stage('question',()=>runQuery(request,{question:fixture.question,deviceId,...queryScope,timeZone:'Asia/Shanghai'}));
+    result.answer=answer;assert.equal(answer.modelSelection?.model,config.initialDocument!.models.deployment.model);
     const judgmentOriginals=imported?[...new Map([...originals,...node!.memories.readEvidence(answer.citations.map((c:{id:string})=>c.id))].map(o=>[o.id,o])).values()]:originals;
     result.judgmentOriginals=judgmentOriginals;
     const judgment=await stage('semantic-judgment',()=>node!.featureServices.queryAgent({

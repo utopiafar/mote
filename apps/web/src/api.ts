@@ -189,7 +189,7 @@ export function createApi(connection: Connection, onUnauthorized?: () => void, i
     catch(error) { log('api.response_invalid','warn',{route:routeCategory(path),errorName:safeErrorName(error),status:response.status});throw error; }
   }
   async function raw(path: string, init: RequestInit = {}) {
-    const modelOperation = init.method?.toUpperCase() === 'POST' && ['/api/query', '/api/insights', '/api/memories/extract'].includes(path);
+    const modelOperation = init.method?.toUpperCase() === 'POST' && ['/api/insights', '/api/memories/extract'].includes(path);
     // The server accounts admitted execution time. A browser wall-clock timer
     // cannot know how long this operation waits for resources or durable work.
     const signal = modelOperation ? init.signal : init.signal ?? AbortSignal.timeout(180000);

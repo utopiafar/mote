@@ -1,5 +1,5 @@
-import {ContextToolError,type HostControlChannel} from '@mote/agent';
-import {currentCalendarProposalSchema,type AssistantDraftProposal,type CurrentCalendarProposal} from '@mote/shared';
+import {ContextToolError,type HostControlChannel,type QueryInput} from '@mote/agent';
+import {currentCalendarProposalSchema,type AssistantDraftProposal,type CurrentActionReference,type CurrentCalendarProposal} from '@mote/shared';
 import type {OwnerCalendarPort} from './owner-calendar-instructions.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 
@@ -34,4 +34,40 @@ export function createOwnerCalendarControl(input:{ownerActions:OwnerCalendarPort
   if(final&&(final.input!=='current-action'||canonicalRecipeJson(final.action)!==canonicalRecipeJson(proposal.action)))throw rejected();
   return structuredClone(proposal);
  }};
+}
+
+/** Actions lends a conversation only this offer/proposal and commit boundary.
+ * The offer is tied to one running message; only the committed answer can
+ * admit the durable Action. */
+export interface ConversationActionHandoff {
+ offer(messageId:string,input:QueryInput,sourceIds?:readonly string[]):{
+  input:QueryInput;
+  propose(draft:AssistantDraftProposal|undefined,runId:string,assertMessageCurrent:()=>void):CurrentActionReference|undefined;
+ };
+ commit(messageId:string,reference:CurrentActionReference,runId:string):void;
+}
+
+export function createConversationActionHandoff(calendar:()=>OwnerCalendarPort):ConversationActionHandoff{
+ return {
+  offer(messageId,input,sourceIds){
+   const ownerActions=calendar();
+   const targets=ownerActions.offerOwnerCalendar(messageId,sourceIds);
+   const control=targets.some(target=>target.kind==='calendar.create')?
+    createOwnerCalendarControl({ownerActions,messageId,sourceIds,channel:input.hostControlChannel}):undefined;
+   return {
+    input:{...input,ownerActionTargets:targets,...(control?{hostControlChannel:control.channel}:{})},
+    propose(draft,runId,assertMessageCurrent){
+     const proposal=control?.resolve(draft)??draft;
+     if(proposal?.input!=='current-action')return;
+     assertMessageCurrent();
+     return calendar().proposeOwnerCalendar(messageId,proposal,runId);
+    },
+   };
+  },
+  commit(messageId,reference,runId){
+   const ownerActions=calendar();
+   ownerActions.acceptOwnerCalendar(messageId,reference,runId);
+   ownerActions.wakeOwnerCalendar(reference.id);
+  },
+ };
 }

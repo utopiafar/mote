@@ -86,13 +86,21 @@ test('single-use redemption is serialized, persists only hashes and reloads acro
   const diagnosticsBody=JSON.stringify(diagnostics.events(0,500));for(const secret of [code,granted.token,owner])assert.ok(!diagnosticsBody.includes(secret));
 });
 
-test('iOS is a first-class connection platform',async t=>{
+test('a paired iOS device can send, reconcile and replay its original capture',async t=>{
   const {app}=await fixture(t);
   const created=await invite(app);
   const granted=await app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:created.json().invitation.code,deviceId:'generated-iphone',deviceName:'Generated iPhone',platform:'ios'}});
   assert.equal(granted.statusCode,200);
   const self=await app.inject({url:'/api/connections/self',headers:headers(granted.json().token)});
   assert.equal(self.json().credential.platform,'ios');assert.equal(self.json().credential.deviceId,'generated-iphone');
+  const deviceHeaders=headers(granted.json().token),capture={id:randomUUID(),deviceId:'generated-iphone',deviceName:'Generated iPhone',
+    platform:'ios',source:'note',capturedAt:'2026-11-29T04:00:00Z',durationMs:0,ocrText:'Generated iOS original',privacy:{excluded:false}};
+  const received=await app.inject({method:'POST',url:'/api/captures',headers:deviceHeaders,payload:capture});
+  assert.equal(received.statusCode,201,received.body);assert.equal(received.json().id,capture.id);
+  const retry=await app.inject({method:'POST',url:'/api/captures',headers:deviceHeaders,payload:capture});
+  assert.equal(retry.statusCode,200,retry.body);assert.equal(retry.json().duplicate,true);
+  const reconcile=await app.inject({method:'POST',url:'/api/capture-browser/reconcile',headers:deviceHeaders,payload:{deviceId:capture.deviceId,ids:[capture.id]}});
+  assert.equal(reconcile.statusCode,200,reconcile.body);assert.deepEqual(reconcile.json().items,[{id:capture.id,state:'present'}]);
 });
 
 test('connection invitations declare central client platforms so iOS can check before connecting',async t=>{
