@@ -15,7 +15,7 @@ function generatedProvider(id:'feishu'|'dingtalk'):RecordingProvider {
   discover:async()=>({ids:[recordingId]}),
   metadata:async()=>({id:recordingId,title:`Generated ${id} recording`,recordedAt:at,durationMs:id==='feishu'?1000:0}),
   transcript:async()=>id==='feishu'?{rawText:text,transcript:feishuTranscript(text,1000)}:
-   dingtalkTranscript({taskUuid:recordingId,complete:true,paragraphList:[{speakerNick:'Generated dingtalk speaker',text:'I finished a generated dingtalk prototype today.'}]}),
+   dingtalkTranscript({taskUuid:recordingId,complete:true,paragraphList:[{nickName:'Generated dingtalk speaker',paragraph:'I finished a generated dingtalk prototype today.'}]}),
   media:async()=>({bytes:wav,mimeType:'audio/wav'}),
  };
 }

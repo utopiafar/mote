@@ -163,7 +163,7 @@ async function run(){
   };
 
   currentPhase='login';
-  await window.loadURL(base+'/#/today');
+  await window.loadURL(base+'/#/chat');
   await until(()=>js(`!!document.querySelector('.content button')`),'signed-out entry');
   await click('登录 Mote','.content');
   await until(()=>js(`!!document.querySelector('.connect-modal input[type=password]')`),'login form');
@@ -180,26 +180,30 @@ async function run(){
   const pages=await js(`window.__stageHost.pages().map(page=>({id:page.id,route:page.route??page.id,label:page.label??page.id}))`);
   const catalog=await js(`window.__stageHost.collections().map(entry=>({id:entry.id,label:entry.label}))`);
   const scopes=await js(`[...window.__stageScopes.keys()].sort()`);
-  assert.equal(pages.length,29,'default package page count');
-  assert.equal(catalog.length,9,'default package collection count');
   assert.ok(scopes.includes('builtin:mote.library'),'library scope mounted');
   report.defaultPackage={pages:pages.map(page=>page.id),collections:catalog.map(entry=>entry.id),scopes};
 
   const landmarks={
-    overview:'.central-overview',archive:'.library-workspace',notes:'.notes-history',agentView:'.agent-inspector',
-    ask:'.conversation-layout',devices:'.device-overview',vault:'.content-storage',statistics:'.owner-maintenance-page',
-    sourceCatalog:'.discovery-source-catalog',recordings:'.final-source-connector',sources:'.sources-page',lark:'.final-source-connector',
+    archive:'.library-workspace',notes:'.notes-history',agentView:'.agent-inspector',
+    ask:'.conversation-layout',vault:'.content-storage',statistics:'.owner-maintenance-page',
+    sourceCatalog:'.discovery-source-catalog',sources:'.connections-overview',lark:'.final-source-connector',
     imports:'.imports-page',activity:'.activity-centre',actions:'.actions-page',processing:'.processing-centre',
     extensions:'.plugin-center',usage:'.usage-page',insights:'.insights-page',settings:'.server-settings',
-    coding:'.coding-uploads',connections:'.access-workspace',deviceConnections:'.device-pair-workspace',
-    developer:'.diagnostics-panel',featureGuide:'.feature-guide',help:'.version-feedback',
+    connections:'.access-workspace',deviceConnections:'.device-pair-workspace',
+    developer:'.diagnostics-panel',help:'.version-feedback',
     localPreferences:'.web-preferences',about:'.settings-destinations',search:'.search-workspace',
+    notifications:'.notifications-page',usageStatistics:'.usage-statistics-page',
+    assistantMatters:'.assistant-matters',assistantMemory:'.memory-page',assistantWorkbench:'.content .card',
+    assistantFeed:'.feed-page',assistantIdeas:'.ideas-page',assistantGoals:'.goals-page',
   };
   const collectionLandmarks={
     materials:'.library-materials',records:'.library-time-final',segments:'.capture-sessions',sources:'.sources-page',
-    files:'.source-toolbar',activity:'.activity-panel',media:'.media-activity-panel',memories:'.memories-page',
+    files:'.source-toolbar',activity:'.activity-panel',media:'.media-activity-panel',
     'coding-status':'.coding-uploads',
   };
+  assert.deepEqual(pages.map(page=>page.id).sort(),Object.keys(landmarks).sort(),'every default page has a landmark and remains registered');
+  assert.deepEqual(catalog.map(entry=>entry.id).sort(),Object.keys(collectionLandmarks).sort(),'every default collection has a landmark and remains registered');
+  const settingsCategories=['providers','model','processing','memory','images','audio','documents','file-processing','connectors','storage','embedding'];
   const observed=new Set();
   currentPhase='default package pages';
   await viewport(1440,1000);
@@ -207,7 +211,7 @@ async function run(){
     await navigate(page.route,page.id,landmarks[page.id]);
     observed.add(page.id);
     await snap('page-'+page.id+'-wide');
-    if(['overview','archive','ask','notes','sources','settings','extensions'].includes(page.id)){
+    if(['archive','ask','notes','sources','settings','extensions','assistantMemory'].includes(page.id)){
       await viewport(390,844);await js('scrollTo(0,0)');await snap('page-'+page.id+'-narrow');await viewport(1440,1000);
     }
   }
@@ -215,22 +219,22 @@ async function run(){
     await navigate('library?view='+encodeURIComponent(collection.id),'archive',collectionLandmarks[collection.id]);
     observed.add('collection:'+collection.id);
     await snap('library-'+collection.id+'-wide');
-    if(['materials','records','memories'].includes(collection.id)){
+    if(['materials','records'].includes(collection.id)){
       await viewport(390,844);await js('scrollTo(0,0)');await snap('library-'+collection.id+'-narrow');await viewport(1440,1000);
     }
   }
-  for(const category of ['providers','model','processing','images','audio','documents','connectors','storage','embedding']){
+  for(const category of settingsCategories){
     await navigate('system/models?category='+category,'settings','.server-settings');
     observed.add('settings:'+category);
     await snap('settings-'+category+'-wide');
   }
-  assert.equal(observed.size,pages.length+catalog.length+9,'every default page, collection and settings surface observed');
-  checks.push('traversed all '+pages.length+' registered pages, '+catalog.length+' library collections and 9 settings surfaces with hidden screenshots');
+  assert.equal(observed.size,pages.length+catalog.length+settingsCategories.length,'every default page, collection and settings surface observed');
+  checks.push('traversed all '+pages.length+' registered pages, '+catalog.length+' library collections and '+settingsCategories.length+' settings surfaces with hidden screenshots');
 
   // Draft lifecycle before replacement: a quick-note draft survives leaving
   // and reopening the page.
   currentPhase='quick-note draft';
-  await navigate('today','overview','.central-overview');
+  await navigate('chat','ask','.conversation-layout');
   await js(`document.querySelector('.quick-note').click()`);
   await until(()=>js(`!!document.querySelector('.quick-note-dialog #note-text')`),'quick-note draft');
   const draft='Generated plugin-stage draft\nKeep this line across plugin replacement.';
@@ -238,7 +242,7 @@ async function run(){
   await click('收起','.quick-note-dialog');
   await until(()=>js(`!document.querySelector('.quick-note-dialog')`),'quick-note closes');
   await navigate('library/notes','notes','.notes-history');
-  await navigate('today','overview','.central-overview');
+  await navigate('chat','ask','.conversation-layout');
   await js(`document.querySelector('.quick-note').click()`);
   await until(()=>js(`document.querySelector('.quick-note-dialog #note-text')?.value===${JSON.stringify(draft)}`),'draft restored after navigation');
   await click('收起','.quick-note-dialog');
@@ -258,34 +262,34 @@ async function run(){
   assert.equal(await js(`document.activeElement?.dataset.reference`),reference,'reader back returns focus to the exact row');
   checks.push('library reader Back returns to the mounted list and exact opener');
 
-  // Stop-reading before replacement: hidden Home issues no feature poll and
+  // Stop-reading before replacement: the hidden shell stops navigation reads and
   // the first visible moment catches up once.
   currentPhase='stop reading before replacement';
   const stopReading=async label=>{
-    await navigate('today','overview','.central-overview');
+    await navigate('chat','ask','.conversation-layout');
     await delay(900);
-    const baseline=apiRequests('GET','/api/features');
+    const baseline=apiRequests('GET','/api/nav-state');
     await js(`(()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>'hidden'});document.dispatchEvent(new Event('visibilitychange'));})()`);
     await delay(300);
-    const hiddenStart=apiRequests('GET','/api/features');
+    const hiddenStart=apiRequests('GET','/api/nav-state');
     await delay(5600);
-    const hiddenEnd=apiRequests('GET','/api/features');
-    assert.equal(hiddenEnd,hiddenStart,label+' hidden renderer starts no feature read');
+    const hiddenEnd=apiRequests('GET','/api/nav-state');
+    assert.equal(hiddenEnd,hiddenStart,label+' hidden renderer starts no navigation read');
     await js(`(()=>{delete document.hidden;delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'));})()`);
-    await until(()=>apiRequests('GET','/api/features')>hiddenEnd,label+' visible catch-up read',5000);
+    await until(()=>apiRequests('GET','/api/nav-state')>hiddenEnd,label+' visible catch-up read',5000);
     await delay(300);
-    const visible=apiRequests('GET','/api/features');
+    const visible=apiRequests('GET','/api/nav-state');
     assert.ok(visible>hiddenEnd,label+' visible renderer catches up');
     assert.ok(visible-hiddenEnd<=2,label+' visible catch-up is bounded');
     return {baseline,hiddenStart,hiddenEnd,visible,catchUpReads:visible-hiddenEnd};
   };
   const stopBefore=await stopReading('before replacement');
-  checks.push('hidden Home starts no new read; returning performs a bounded catch-up read');
+  checks.push('the hidden shell starts no navigation read; returning performs a bounded catch-up read');
 
   // Replace the library package scope. Its page and every collection are
   // withdrawn; unrelated plugin pages and services stay live.
   currentPhase='replace the library plugin';
-  await navigate('today','overview','.central-overview');
+  await navigate('chat','ask','.conversation-layout');
   const before=await js(`(()=>{const host=window.__stageHost,scope=window.__stageScopes.get('builtin:mote.library');return {pages:host.pages().map(page=>page.id).sort(),collections:host.collections().map(entry=>entry.id).sort(),contributions:scope.instance.contributions.map(value=>value.surface+':'+value.entry.id).sort()}})()`);
   const rollback=await js(`window.__stageScopes.get('builtin:mote.library').rollback()`);
   assert.deepEqual(rollback.errors,[],'library rollback reports no cleanup errors');
@@ -328,7 +332,7 @@ async function run(){
   // Draft survives the replacement and still saves through the real notes
   // contribution and owner HTTP route.
   currentPhase='draft across replacement';
-  await navigate('today','overview','.central-overview');
+  await navigate('chat','ask','.conversation-layout');
   await js(`document.querySelector('.quick-note').click()`);
   await until(()=>js(`document.querySelector('.quick-note-dialog #note-text')?.value===${JSON.stringify(draft)}`),'draft survives replacement');
   await click('保存','.quick-note-dialog');
@@ -346,13 +350,11 @@ async function run(){
 
   // Another remaining plugin keeps its detail/back lifecycle.
   currentPhase='source return after replacement';
-  await navigate('connections','sources','.sources-page');
-  await until(()=>js(`!!document.querySelector('.source-select')`),'generated source');
-  await js(`document.querySelector('.source-select').click()`);
-  await until(()=>js(`!!document.querySelector('.sources-page.source-selected')`),'source detail');
+  await navigate('connections?sourceId=generated-home-source','sources','.sources-page.source-selected');
+  await until(()=>js(`document.querySelector('.sources-page h1')?.textContent==='本轮生成资料'`),'generated source detail');
   await snap('lifecycle-source-detail-after-replacement');
   await click('返回来源','.sources-page');
-  await until(()=>js(`!document.querySelector('.sources-page.source-selected')`),'source list return');
+  await until(()=>js(`!!document.querySelector('.connections-overview')&&!new URLSearchParams(location.hash.split('?')[1]).has('sourceId')`),'source list return');
   checks.push('sources detail Back still returns to the list after replacement');
 
   const stageErrors=await js(`window.__stageErrors`);
@@ -370,7 +372,7 @@ async function run(){
     consoleErrors,
   });
   checks.push('generated-only Central data, no model call, no personal archive or source site');
-  console.log(JSON.stringify({passed:true,pages:pages.length,collections:catalog.length,settingsSurfaces:9,captures:captures.length,replacement:report.replacement,stopReading:report.lifecycle.stopReading,output}));
+  console.log(JSON.stringify({passed:true,pages:pages.length,collections:catalog.length,settingsSurfaces:settingsCategories.length,captures:captures.length,replacement:report.replacement,stopReading:report.lifecycle.stopReading,output}));
 }
 
 async function finish(code){

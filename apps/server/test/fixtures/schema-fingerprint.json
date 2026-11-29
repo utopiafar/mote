@@ -583,6 +583,11 @@
     },
     {
       "type": "index",
+      "name": "memory_jobs_automatic",
+      "fingerprint": "7606e07efeea81a4bd51f6d0038d69820bf3652c5440bb3cc2d28e8594e07d45"
+    },
+    {
+      "type": "index",
       "name": "memory_jobs_queue_status",
       "fingerprint": "0869948aadb44e3c8283e162cfb9dba2ba385f97bf64cb088da126e919fb6fd6"
     },
@@ -645,6 +650,11 @@
       "type": "index",
       "name": "operation_progress_kind",
       "fingerprint": "5767145bf39cd5b48320b7f8078171886cfa63a2e1c57442ab86c223a7e9ae82"
+    },
+    {
+      "type": "index",
+      "name": "outbound_export_items_material",
+      "fingerprint": "de47b3992dd443a76619055c33e40c81c1b39a3129383353551388a89e1b56aa"
     },
     {
       "type": "index",
@@ -5950,6 +5960,11 @@
       "type": "trigger",
       "name": "operation_step_removed",
       "fingerprint": "00a05f5dfa088ec54eda3bafd93683da0f2c43fbc9ce55e158df36e6a825e9cf"
+    },
+    {
+      "type": "trigger",
+      "name": "outbound_export_material_delete",
+      "fingerprint": "5bdb170f4f4d33efa31a19ac62ca4e24f6f61b3c4dafbc3f92f4d49a53ac0003"
     },
     {
       "type": "trigger",

@@ -95,7 +95,7 @@ app.on('quit',()=>{
 });
 
 const breadcrumbs={
-  overview:[],records:[],sources:[],ask:[],work:['settings','connection'],settings:[],
+  records:[],sources:[],work:[],settings:[],
   screen:['sources'],meeting:['sources'],'capture-sync':['settings'],sync:['settings','capture-sync'],privacy:['settings','capture-sync'],permissions:['settings'],connection:['settings'],
   uploads:['settings','connection','work'],
   'mac-options':['settings'],preferences:['settings','mac-options'],
@@ -105,10 +105,8 @@ const breadcrumbs={
   storage:['settings','connection'],backup:['settings','connection'],restore:['settings','connection','backup'],
 };
 const pageChecks={
-  overview:'[data-page=overview] #home-first-title',
   records:'[data-page=records] #content-feed',
   sources:'[data-page=sources] #source-list',
-  ask:'[data-page=ask] #ask-disconnected',
   work:'[data-page=work] #work-local-state',
   settings:'#settings-fields',
   screen:'[data-page=screen] #start',
@@ -134,7 +132,7 @@ const pageChecks={
 };
 const expectedScopes=[
   'mote.notes','mote.library-workspace','mote.device-settings','mote.work-history-workspace',
-  'mote.sources','mote.chrome','mote.capture','mote.local-storage-backup','mote.system-tools','mote.ask',
+  'mote.sources','mote.chrome','mote.capture','mote.local-storage-backup','mote.system-tools',
   'mote.capability-publisher',
 ];
 const hostScopes=['mote.host'];
@@ -182,7 +180,8 @@ async function run(){
   assert.equal(await js('document.visibilityState'),'visible','hidden fixture still runs a real renderer');
   assert.equal(await js('typeof window.require==="undefined"&&typeof window.process==="undefined"'),true,'renderer has no Node access');
   assert.equal(await js('Boolean(window.mote)&&Object.keys(window.mote).length>0'),true,'preload exposes only the owner API');
-  assert.equal(await js('typeof window.mote.ask==="function"&&typeof window.mote.noteDraft==="function"&&typeof window.mote.localContent==="function"'),true,'declared plugin services reach the renderer');
+  assert.equal(await js('typeof window.mote.connectionStatus==="function"&&typeof window.mote.noteDraft==="function"&&typeof window.mote.localContent==="function"&&typeof window.mote.openCentral==="function"'),true,'declared plugin services reach the renderer');
+  assert.equal(await js('typeof window.mote.ask'), 'undefined', 'the retired native chat IPC is absent');
   assert.equal(await js('typeof window.mote.env==="undefined"&&typeof window.mote.fs==="undefined"'),true,'no raw host objects are exposed');
   checks.push('hidden renderer, preload-only owner API and no Node/raw host access');
 

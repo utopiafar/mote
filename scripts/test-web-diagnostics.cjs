@@ -37,7 +37,7 @@ async function freePort(){return new Promise((resolve,reject)=>{const s=net.crea
   const execute=wc.executeJavaScript.bind(wc);wc.executeJavaScript=(code,...args)=>execute(code,...args).catch(error=>{console.error('Renderer fixture failed:',code);throw error;});
   await window.loadURL(url);
   await wc.executeJavaScript(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({url:'',token}))});location.reload()`);
-  await until(()=>wc.executeJavaScript(`document.body.innerText.includes('已登录 ·')`),'authenticated app');
+  await until(()=>wc.executeJavaScript(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'authenticated app');
   await wc.executeJavaScript(`location.hash='/system/models'`);
   await until(()=>wc.executeJavaScript(`!!document.querySelector('.preference-menu')`),'settings hub');
   const feedback = await wc.executeJavaScript(`(()=>{const link=document.querySelector('.preference-menu a.feedback-link');return {href:link.href,target:link.target,rel:link.rel};})()`);

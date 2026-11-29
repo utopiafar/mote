@@ -27,7 +27,7 @@ async function run(){
  await window.loadURL(endpoint+'/#/connections/add');
  await click('登录 Mote');await until(()=>js(`!!document.querySelector('.connect-modal input[type=password]')`),'owner login form');
  await js(`(()=>{const input=document.querySelector('.connect-modal input[type=password]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(fixture.token)});input.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
- await click('登录并继续');await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'owner login');
+ await click('登录并继续');await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'owner login');
  await until(()=>js(`!!document.querySelector('.discovery-source-card[href="#/connections/lark"]')`),'source directory card');
  await js(`document.querySelector('.discovery-source-card[href="#/connections/lark"]').click()`);
  await until(()=>js(`document.querySelector('.lark-settings h1')?.textContent==='飞书文档与日历'`),'document source setup');

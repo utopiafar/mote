@@ -60,7 +60,7 @@ async function finish(code) {
   };
   await window.loadURL(url);
   await js(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token}))});location.reload()`);
-  await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'authenticated app');
+  await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'authenticated app');
   await clickNav('采集记录');
   await until(()=>js(`document.querySelectorAll('.timeline-group .capture-card').length===24`),'first page after one click');
   assert(await js(`document.querySelector('.filter-count').innerText.includes('共 30 条')`));

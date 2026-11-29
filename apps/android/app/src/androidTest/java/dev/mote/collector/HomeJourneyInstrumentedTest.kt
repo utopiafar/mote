@@ -105,14 +105,28 @@ class HomeJourneyInstrumentedTest {
         NativeRecordReceipt.recordId = null
     }
 
+    private var restoreFixture: (() -> Unit)? = null
+
     @Before fun generatedOnly() {
         org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("journeyHomeFixture") == "true")
-        require(Build.FINGERPRINT.contains("emu64a")) { "Run only on a task-owned emulator" }
+        requireGeneratedUiFixture(context)
+        val previousLanguage = MoteI18n.preference()
+        val previousAppearance = MoteAppearance.preference()
+        restoreFixture = {
+            try { reset() }
+            finally {
+                MoteI18n.select(context, previousLanguage)
+                MoteAppearance.select(context, previousAppearance)
+            }
+        }
         MoteI18n.select(context, "zh-CN")
         MoteAppearance.select(context, AppearancePreference.LIGHT)
         reset()
     }
-    @After fun restore() { reset(); MoteAppearance.select(context, AppearancePreference.LIGHT) }
+
+    @After fun restore() {
+        restoreFixture?.invoke()
+    }
 
     @Test fun regularHomeLooksAtTheTopAndActsAtTheBottom() {
         Fixture().use { fixture ->

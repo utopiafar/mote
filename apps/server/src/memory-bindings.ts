@@ -13,6 +13,7 @@ import {publishOperationChange} from './operation-projection.js';
 import type {MemoryStore} from './memory.js';
 import type {PluginCenter} from './plugin-center.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import type {MemoryProviderRead} from './evidence-read-ports.js';
 
 type Binding={planId:string;generation:number;namespace?:MemoryProviderNamespace};
 type Preparation={view:MemoryPreparationView;source:Binding;target:Binding;stepId:string;snapshot?:string;prepared?:MemoryProviderRecord[]};
@@ -122,4 +123,14 @@ export class MemoryBindings {
    * full-library snapshot used by pages, export and shared query contexts. */
   retainSnapshot(ids?:readonly string[]){const marks=ids?.map(()=>'?').join(','),binding=this.binding(),memories=!ids?this.currentRecords():marks?this.store.db.prepare(`SELECT json FROM memories WHERE id IN (${marks}) ORDER BY id`).all(...ids).map(row=>memorySchema.parse(JSON.parse(String(row.json)))):[],catalogRows=!ids?this.store.db.prepare("SELECT id,json FROM memory_catalog ORDER BY id").all():marks?this.store.db.prepare(`SELECT id,json FROM memory_catalog WHERE id IN (${marks}) ORDER BY id`).all(...ids):[],catalog=Object.fromEntries(memories.map(memory=>[memory.id,memoryProviderKey(memory)])),recordDigests=Object.fromEntries(memories.map(memory=>[memory.id,memoryBodyDigest(memory)])),hostStates=Object.fromEntries(memories.map(memory=>[memory.id,{status:memory.status,staleReason:memory.staleReason,updatedAt:memory.updatedAt}])),lineage=Object.fromEntries(memories.map(memory=>[memory.id,{evidenceIds:[...memory.evidenceIds],dependencyIds:this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=? ORDER BY evidence_id').all(memory.id).map(row=>String(row.evidence_id)),evidence:memory.evidence.map(value=>({id:value.id,contentHash:value.contentHash})),scopeRefs:memory.scopeRefs}])),priorities=Object.fromEntries(memories.map(memory=>[memory.id,memory.contextPriority])),metadata=Object.fromEntries(catalogRows.map(row=>[String(row.id),{...JSON.parse(String(row.json)),...(priorities[String(row.id)]?{contextPriority:priorities[String(row.id)]}:{}),staleReason:hostStates[String(row.id)]?.staleReason,updatedAt:hostStates[String(row.id)]?.updatedAt} as Record<string,unknown>])),records=binding.namespace?undefined:Object.fromEntries(memories.map(memory=>[memory.id,memory])),id=binding.namespace?.instanceId;let released=false;if(id)this.readers.set(id,(this.readers.get(id)??0)+1);return {binding,catalog,recordDigests,metadata,lineage,records,release:()=>{if(released)return;released=true;if(id)this.readers.set(id,Math.max(0,(this.readers.get(id)??1)-1));}};}
   async close(){await this.dispose();}
+}
+
+export function createMemoryProviderRead(bindings:MemoryBindings):MemoryProviderRead {
+  const port:MemoryProviderRead={
+    binding:()=>bindings.binding(),
+    retainSnapshot:ids=>bindings.retainSnapshot(ids),
+    read:(id,binding,key)=>bindings.read(id,binding,key),
+    search:input=>bindings.provider(input.namespace.instanceId,input.namespace).search(input),
+  };
+  return Object.freeze(port);
 }

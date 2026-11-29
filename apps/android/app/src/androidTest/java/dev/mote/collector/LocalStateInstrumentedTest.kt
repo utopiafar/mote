@@ -11,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -20,7 +21,7 @@ import java.util.concurrent.atomic.AtomicReference
 class LocalStateInstrumentedTest {
     /** Every disk/prefs path used by QueueStorage, format checks and its callbacks stays private. */
     private class GeneratedQueueContext(base: Context, private val root: File) : ContextWrapper(base) {
-        private val preferences = mutableSetOf<String>()
+        private val preferences = ConcurrentHashMap.newKeySet<String>()
         private val prefix = "generated-queue-${root.name}-"
         private val backup = File(root, "no-backup").apply { check(mkdir()) }
         private val files = File(root, "files").apply { check(mkdir()) }
@@ -192,15 +193,18 @@ class LocalStateInstrumentedTest {
         }
     }
     @Test fun delayedFileAnchorAndActualSignInCompleteWithoutLockInversion() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        require(context.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
-        val settings = Settings(context); require(!settings.enabled && !CaptureAccessibilityService.connected && !ProjectionService.running && context.queue().depth() == 0)
-        val previous = settings.read(); val queue = context.fileArchives()
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        require(app.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
+        val root = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "generated-signin-").toFile()
+        val context = GeneratedQueueContext(app, root)
         val source = LocalSource(id = "generated-signin-anchor", name = "Generated anchor", kind = "local-files", retention = "reference", uri = "content://fixture/tree/root", tree = true, extensions = "txt")
         val anchorEntered = CountDownLatch(1); val loginEntered = CountDownLatch(1); val prepared = CountDownLatch(1); val signedIn = CountDownLatch(1)
         val failures = AtomicReference<Throwable?>(); var preparer: Thread? = null; var login: Thread? = null
         try {
-            settings.save(previous.copy(server = "https://127.0.0.1:1", token = "generated-before-signin-token-1234567890"))
+            val settings = Settings(context)
+            context.localSources().save(source)
+            val queue = context.fileArchives()
+            settings.save(settings.read().copy(server = "https://127.0.0.1:1", token = "generated-before-signin-token-1234567890"))
             val item = org.json.JSONObject().put("externalId", "content://fixture/anchor").put("uri", "content://fixture/anchor").put("title", "anchor.txt").put("kind", "file").put("layer", "reference").put("text", "").put("mimeType", "text/plain").put("observedAt", "2026-10-05T00:00:00Z").put("metadata", org.json.JSONObject().put("version", 1).put("file", org.json.JSONObject().put("sizeBytes", 42)))
             queue.observe(source, item, queue.configure(source).getString("generation"), 0)
             preparer = Thread {
@@ -218,8 +222,14 @@ class LocalStateInstrumentedTest {
             failures.get()?.let { throw AssertionError("Generated sign-in/anchor failed", it) }
             assertEquals("generated-after-signin-token-1234567890", settings.read().token)
         } finally {
-            loginEntered.countDown(); preparer?.join(5000); login?.join(5000)
-            if (prepared.count == 0L && signedIn.count == 0L) { queue.remove(source.id); settings.save(previous) }
+            loginEntered.countDown()
+            preparer?.interrupt(); login?.interrupt()
+            preparer?.join(5000); login?.join(5000)
+            try {
+                assertFalse("The generated anchor and login must terminate before cleanup", preparer?.isAlive == true || login?.isAlive == true)
+            } finally {
+                context.dispose()
+            }
         }
     }
     @Test fun storageStatusReportsPendingAndHeldRecordsWithoutLegacyLocalOcr() {

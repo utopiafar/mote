@@ -8,6 +8,8 @@ import {memoryBodyDigest,memoryProviderKey} from '../memory-provider-contract.js
 import {StoreError} from '../evidence-store.js';
 import {centralServices} from './central-contracts.js';
 import type {MemoryRecordHostState,MemoryRecordRead,MemoryRecordSnapshot,MemoryRecordSnapshots} from '../evidence-read-ports.js';
+import type {MaterialStore} from '../materials.js';
+import type {FileStore} from '../files.js';
 
 /** This repository owns the canonical Memory record storage: the `memories` rows, the
  * dependency/index triggers and the read-only `memory_catalog` projection.
@@ -15,10 +17,8 @@ import type {MemoryRecordHostState,MemoryRecordRead,MemoryRecordSnapshot,MemoryR
  * not an evidence disclosure scope, so Agent and MCP audiences keep using the
  * evidence-context reader's scoped MemoryRead port.
  *
- * Wiring note: until the host moves the materials read graph behind this factory,
- * `buildApp` still lets EvidenceReader construct its own MemoryStore and the
- * vault installs the same idempotent schema. This factory is the single owner
- * once installed; the acceptance test activates it through the real host. */
+ * The production assembly opens one record store with the canonical original
+ * readers below. The vault still installs the same idempotent schema. */
 export const memoryRecordRepositoryContribution={
   id:'memory-record-repository',version:'1.0.0',surface:'data',runtime:'host',
   requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'}],
@@ -34,13 +34,29 @@ export interface MemoryRecordRepositoryBindings {
 
 const unavailable=()=>new StoreError('Memory record repository is unavailable',503);
 
-/** The only construction path for the record storage. The repository factory
- * uses it, and the transitional EvidenceReader borrows the same builder until
- * the host injects the acquired port instead of a constructor. */
+/** The repository factory and the assembly use the same record storage. */
 export function openMemoryRecords(store:MemoryStore['store'],readEvidence?:ConstructorParameters<typeof MemoryStore>[1],
  currentEvidence?:ConstructorParameters<typeof MemoryStore>[2],currentEvidenceBatch?:ConstructorParameters<typeof MemoryStore>[3]){
   memoryStorageSchema(store.db);
   return new MemoryStore(store,readEvidence,currentEvidence,currentEvidenceBatch);
+}
+
+/** Durable Memory dependencies use canonical Material anchors. Display
+ * projections can attach context, but do not replace an anchor's identity. */
+export function openEvidenceMemoryRecords(store:MemoryStore['store'],materials?:MaterialStore,files?:FileStore){
+  const currentCapture=(id:string)=>files?.readableFile(id)===id||store.isCurrentEvidence(id);
+  return openMemoryRecords(store,ids=>{
+    const read=()=>{
+      const records=[...store.evidence(ids),...(materials?.evidence(ids)??[]),...(files?.evidence(ids)??[])],contexts=materials?.contextsForEvidence(records);
+      return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
+    };
+    return materials?materials.withReadMetadata(read):read();
+  },id=>Boolean(materials?.isCurrentEvidence(id)||files?.isCurrentEvidence(id)||currentCapture(id)),ids=>{
+    const selected=[...new Set(ids)],current=materials?.currentEvidenceIds(selected)??new Set<string>();
+    const remaining=selected.filter(id=>!current.has(id)),chunks=files?.currentEvidenceIds(remaining);
+    for(const id of remaining)if(chunks?.has(id)||currentCapture(id))current.add(id);
+    return current;
+  });
 }
 
 /** Owns the actual MemoryStore. Other domains borrow it through the host lease

@@ -396,7 +396,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
 
 internal object CentralWorkPresentation {
     fun destination(value: String, pages: Set<String>): String {
-        val page = if (value == "library") "archive" else value
+        val page = if (value == "library") "archive" else MoteNavigation.centralRoute(value)
         require(page in pages) { MoteI18n.text("资料不存在或已删除。") }
         return page
     }

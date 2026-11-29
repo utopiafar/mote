@@ -160,7 +160,7 @@ export interface ProcessingAssemblyDependencies {
   readonly sourceContexts:SourceContextStore;
   readonly mediaAssets:MediaAssets;
   readonly archivedFiles:import('../archived-files.js').ArchivedFileStore;
-  readonly evidenceReader:import('../evidence-reader.js').EvidenceReader;
+  readonly memoryBackup:import('../plugins/memory-backup.js').MemoryBackup;
   readonly indexer?:import('../plugins/central-contracts.js').RetrievalIndex;
   readonly withMediaOwnerBatch:<T>(ids:readonly string[],task:()=>T)=>Promise<T>;
   readonly withMediaOwnerIntent:<T>(id:string,task:()=>Promise<T>|T)=>Promise<T>;
@@ -176,7 +176,7 @@ export interface ProcessingAssemblyDependencies {
 /** ProcessingRuntime, the media work authority and FileProcessing, plus their
  * close hooks. */
 export async function assembleProcessing(dependencies:ProcessingAssemblyDependencies){
-  const {bootstrap,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,archivedFiles,evidenceReader,indexer,withMediaOwnerBatch,withMediaOwnerIntent,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage}=dependencies;
+  const {bootstrap,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,archivedFiles,memoryBackup,indexer,withMediaOwnerBatch,withMediaOwnerIntent,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage}=dependencies;
   const mediaModelAuthority:ModelProcessingAuthority=async(request,signal,task)=>{
     const original=captureModelIdentity(request.captureId);
     const execute=async(authorizedSignal:AbortSignal)=>{
@@ -312,7 +312,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const service=imageService!;
   // The vault owns content storage and its storage transport; this assembly
   // only wires the already-prepared activation into the shared route table.
-  contributeDomainRoutes(backendContext,{'mote.storage':vaultStorageRoutes(()=>bootstrap.vault.contentStorage,{archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,evidenceReader,files,indexer,store})});
+  contributeDomainRoutes(backendContext,{'mote.storage':vaultStorageRoutes(()=>bootstrap.vault.contentStorage,{archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,memoryBackup,files,indexer,store})});
   registerImageProcessingServiceForAssembly(service,processing);
   return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:service});
 }

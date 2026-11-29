@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { moteText } from '@mote/shared/i18n';
 import { captureStatus, captureStatusRow, captureStatusTable } from '@mote/shared/native-status';
-import { CaptureNeedsActionNotifier, captureNotification, captureStatusFacts, captureStatusRowFor } from '../src/capture-notification';
+import { CaptureNeedsActionNotifier, captureNotification, captureNotificationPage, captureStatusFacts, captureStatusRowFor } from '../src/capture-notification';
+import { desktopPages } from '../src/navigation';
 import type { Status } from '../src/contracts';
 import { defaultConfig } from '../src/config';
 import { AssistantNoticePresenter, AssistantNotificationReader, type AssistantNotice, type AssistantNoticeCursor } from '../src/assistant-notification';
@@ -30,6 +31,19 @@ function desktopStatus(overrides: Record<string, unknown> = {}): Status {
 }
 
 describe('Mac needs-action notifications', () => {
+  it('opens a current local page for specific and general capture notices', () => {
+    expect(captureNotificationPage('restart_capture')).toBe('capture-start');
+    expect(captureNotificationPage('open_permissions')).toBe('permissions');
+    expect(captureNotificationPage('open_storage')).toBe('storage');
+    expect(captureNotificationPage('open_sync')).toBe('sync');
+    expect(captureNotificationPage('reconnect')).toBe('connection');
+    for (const operation of ['resume_capture', 'resume_send'] as const) {
+      const page = captureNotificationPage(operation);
+      expect(page).toBe('capture-sync');
+      expect(desktopPages).toContain(page);
+    }
+  });
+
   it('sends each active issue once while it remains unresolved', () => {
     const notifier = new CaptureNeedsActionNotifier();
     const context = { serverHost: 'mote.example.net' };

@@ -1,6 +1,5 @@
 package dev.mote.collector
 
-import android.os.Build
 import android.content.Intent
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -12,11 +11,12 @@ import org.junit.Test
 import java.util.UUID
 import java.io.ByteArrayInputStream
 
+/** The upload/restart sequence keeps its generated receipts in the debug app's separate data. */
 class ItemUploadFlowInstrumentedTest {
     @Test fun failedAttachmentNoteOpensOriginalThroughIntegratedLibraryReader() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemCaptureReaderFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext; val instrumentation=InstrumentationRegistry.getInstrumentation()
-        require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
+        requireGeneratedUiFixture(context)
         val settings=Settings(context);settings.saveConnection("http://127.0.0.1:47890","generated-item-history-fixture-token","Generated reader",true)
         settings.save(settings.read().copy(syncMode="manual"))
         val original=JSONObject().put("id",UUID.randomUUID().toString()).put("deviceId",settings.deviceId).put("source","note").put("capturedAt","2026-10-26T00:00:00Z").put("durationMs",0).put("ocrText","Generated failed attachment original").put("privacy",JSONObject().put("excluded",false))
@@ -40,7 +40,7 @@ class ItemUploadFlowInstrumentedTest {
     @Test fun restartRestoresItemsAndOriginalNavigation() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemRestartFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
+        requireGeneratedUiFixture(context)
         val settings=Settings(context); val scope=CaptureUploadReceipt.scope(settings.read().server,settings.deviceId)
         val receipts=context.itemUploadHistory().receipts(scope); assertEquals(3,receipts.size)
         val batches=UploadHistoryModel.read(context)
@@ -77,7 +77,7 @@ class ItemUploadFlowInstrumentedTest {
     @Test fun originalReaderRecreatesAndReturnsAfterCancelledSave() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemReaderFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
+        requireGeneratedUiFixture(context)
         val batch=UploadHistoryModel.read(context).first { b -> b.items.any { it.identity?.kind=="attachment" && it.received } };val item=batch.items.first { it.identity?.kind=="attachment" }
         fun views(v:android.view.View):List<android.view.View> = listOf(v) + if(v is android.view.ViewGroup)(0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
         ActivityScenario.launch<UploadOriginalActivity>(Intent(context,UploadOriginalActivity::class.java).putExtra("batchId",batch.id).putExtra("itemKey",item.key)).use { scenario ->
@@ -95,7 +95,7 @@ class ItemUploadFlowInstrumentedTest {
     @Test fun retentionSettingPrunesBothHistoriesWithoutRemovingPendingOriginal() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemRetentionFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
+        requireGeneratedUiFixture(context)
         val settings=Settings(context);val config=settings.read();val old=System.currentTimeMillis()-8*86_400_000L
         ConnectionGuard.change(context,config.server) {
         val event=JSONObject().put("id",UUID.randomUUID().toString()).put("deviceId",settings.deviceId).put("source","note").put("capturedAt","2026-10-26T00:00:00Z").put("durationMs",0).put("ocrText","Generated retention original").put("privacy",JSONObject().put("excluded",false))
@@ -105,20 +105,24 @@ class ItemUploadFlowInstrumentedTest {
         val identity=ItemUploadIdentity("file",receipt.scope,"source",config.server,settings.deviceId,SourceRules.target(config.server,config.token),"generated-retention-source","generated-retention-item-${UUID.randomUUID()}","revision","fingerprint")
         context.itemUploadHistory().received(ItemUploadReceipt(identity,UUID.randomUUID().toString(),UUID.randomUUID().toString(),old))
         val draft=context.recordDraftStore().draft().toString()
-        UploadHistoryRetention.save(context,7)
-        assertFalse(context.captureUploadHistory().page(receipt.scope,days=365).any { it.itemKey==receipt.itemKey })
-        assertFalse(context.itemUploadHistory().receipts(receipt.scope,days=365).any { it.identity.key==identity.key })
-        assertTrue(context.captureUploadHistory().pending(receipt.scope).any { it.itemKey==receipt.itemKey })
-        assertTrue(context.itemUploadHistory().pending(receipt.scope,"source").any { it.identity.key==identity.key })
-        assertEquals("Generated retention original",context.queue().capture(event.getString("id"))!!.getString("ocrText"))
-        assertEquals(draft,context.recordDraftStore().draft().toString())
-        UploadHistoryRetention.save(context,30)
+        val previousDays = UploadHistoryRetention.read(context)
+        try {
+            UploadHistoryRetention.save(context,7)
+            assertFalse(context.captureUploadHistory().page(receipt.scope,days=365).any { it.itemKey==receipt.itemKey })
+            assertFalse(context.itemUploadHistory().receipts(receipt.scope,days=365).any { it.identity.key==identity.key })
+            assertTrue(context.captureUploadHistory().pending(receipt.scope).any { it.itemKey==receipt.itemKey })
+            assertTrue(context.itemUploadHistory().pending(receipt.scope,"source").any { it.identity.key==identity.key })
+            assertEquals("Generated retention original",context.queue().capture(event.getString("id"))!!.getString("ocrText"))
+            assertEquals(draft,context.recordDraftStore().draft().toString())
+        } finally {
+            UploadHistoryRetention.save(context,previousDays)
+        }
         }
     }
     @Test fun realCentralLostRepliesRecoverFileAttachmentAndSourceWithoutLosingOriginals() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("itemFlowFixture")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        require(Build.FINGERPRINT.contains("emu64a") && context.packageName.endsWith(".dev"))
+        requireGeneratedUiFixture(context)
         val settings=Settings(context); val base="http://127.0.0.1:47890"; val token="generated-item-history-fixture-token"
         settings.saveConnection(base,token,"Generated history fixture",true)
         settings.save(settings.read().copy(wifiOnly=false,chargingOnly=false,syncMode="manual"))

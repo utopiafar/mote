@@ -237,8 +237,12 @@ internal class CentralContent(
         captureAskConversationIntent()
         browserLoginId = state?.getString("browserLoginId"); browserVerifier = state?.getString("browserVerifier"); browserGeneration = state?.getLong("browserGeneration") ?: -1L
         browserDurationMs = state?.getLong("browserDurationMs", 2592000000L) ?: 2592000000L
-        page = state?.getString("centralPage") ?: initialPage
-        pageHistory.addAll(state?.getStringArrayList("pageHistory").orEmpty())
+        page = MoteNavigation.centralRoute(state?.getString("centralPage") ?: initialPage)
+        for (saved in state?.getStringArrayList("pageHistory").orEmpty()) {
+            val route = MoteNavigation.centralRoute(saved)
+            if (pageHistory.lastOrNull() != route) pageHistory.add(route)
+        }
+        if (pageHistory.lastOrNull() == page) pageHistory.removeAt(pageHistory.lastIndex)
         pickerOrigin = state?.getString("pickerOrigin"); pickerChat = state?.getBoolean("pickerChat") ?: false
         pickerGeneration = state?.getLong("pickerGeneration") ?: -1L
         pickerInstruction = state?.getString("pickerInstruction").orEmpty()
@@ -491,7 +495,8 @@ internal class CentralContent(
     internal fun openLibraryMaterials() = localPage("LIBRARY")
 
 
-    internal fun navigate(next: String, remember: Boolean = true) {
+    internal fun navigate(requested: String, remember: Boolean = true) {
+        val next = MoteNavigation.centralRoute(requested)
         if (page == "ask" && next != "ask") screens?.rememberAskScroll()
         cancelAdvancedWeb()
         if (remember && next != page) pageHistory.add(page)

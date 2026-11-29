@@ -24,7 +24,7 @@ export interface MemoryRuntimeRouteDependencies {
   readonly lifecycle:()=>MemoryLifecycle;
   readonly store:Store;
   readonly files:FileStore;
-  readonly evidenceReader:MemoryInputSelection;
+  readonly inputReader:MemoryInputSelection;
   readonly memories:MemoryStore;
   readonly retryTopics:(operationId:string)=>void;
   readonly modelSettings:ModelSettingsStore;
@@ -94,12 +94,12 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         void pipeline.run(job.id).catch(()=>{});return reply.code(202).send({...job,...(selection?{selection}:{})});
       });
       if(bindings&&!scope.evidenceIds){
-        const selected=dependencies.evidenceReader.memoryPlanSelection(scope,bindings,policy);
+        const selected=dependencies.inputReader.memoryPlanSelection(scope,bindings,policy);
         if(!selected.evidenceIds.length&&!selected.manualPlans.length)throw new StoreError('No evidence in this range',409);
         return create(selected.evidenceIds,selected.manualPlans,{unavailable:selected.unavailable});
       }
       const requirements=bindings?.map(binding=>binding.requires);
-      const selection=scope.evidenceIds?undefined:dependencies.evidenceReader.memorySelection(scope,undefined,new EvidenceExposurePolicy(),requirements);
+      const selection=scope.evidenceIds?undefined:dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy(),requirements);
       let ids=scope.evidenceIds??selection!.evidenceIds;
       if(!ids.length)throw new StoreError('No evidence in this range',409);
       ids=[...new Set(ids)];
@@ -120,7 +120,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       }
       ids=[...expanded];if(!ids.length)throw new StoreError('No processed evidence in this range',409);
       if(bindings){
-        const selected=dependencies.evidenceReader.memoryPlanSelection(scope,bindings,policy,ids);
+        const selected=dependencies.inputReader.memoryPlanSelection(scope,bindings,policy,ids);
         if(!selected.evidenceIds.length&&!selected.manualPlans.length)throw new StoreError('No allowed evidence in this range',409);
         return create(selected.evidenceIds,selected.manualPlans,{unavailable:selected.unavailable});
       }

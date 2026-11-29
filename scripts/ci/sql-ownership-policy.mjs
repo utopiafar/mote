@@ -716,6 +716,20 @@ export const sharedObservations=[
 /** Only these formally registered installers use the bounded schema helper proof. */
 export const finiteInstallations=['usageStatisticsSchemaInstallation','executionSchemaInstallation','operationProjectionSchemaInstallation','taskRecordsSchemaInstallation','taskEvidenceSchemaInstallation','runExecutionSchemaInstallation','memorySearchSchemaInstallation','gmailStateSchemaInstallation','larkStateSchemaInstallation','mcpStateSchemaInstallation','recordingMediaSchemaInstallation','recordingSyncSchemaInstallation','assistantTaskRuntimeSchemaInstallation','sourceArchiveSchemaInstallation','sourceContextSchemaInstallation','sourcePipelineSchemaInstallation','memoryInputAuthorizationSchemaInstallation','memoryExtractionDraftsSchemaInstallation','memoryPhaseOutputsSchemaInstallation','pluginControlSchemaInstallation','instanceStateSchemaInstallation','memoryInputPlansSchemaInstallation','actionsSchemaInstallation','actionsExecutionSchemaInstallation','actionsRetirementSchemaInstallation','processingRuntimeSchemaInstallation','processorAdmissionSchemaInstallation','providerAdmissionSchemaInstallation',"backgroundModelAuthorizationSchemaInstallation","pluginReleasePreviewsSchemaInstallation","developerAccessSchemaInstallation","outboundExportSchemaInstallation","delegationJournalSchemaInstallation","delegationSourceContextSchemaInstallation","materialSchemaInstallation","assetSchemaInstallation","archivedFilesSchemaInstallation","evidenceMaterialLineageSchemaInstallation","assetSnapshotInputsReferencesInstallation","assetSnapshotTextReferencesInstallation","assetFileVersionsReferencesInstallation","assetFileAssetsReferencesInstallation","assetCaptureReferencesInstallation","assetArchivedFilesReferencesInstallation","evidenceDependenciesWithoutMaterialsInstallation","evidenceDependenciesWithMaterialsInstallation","insightRunsSchemaInstallation","recordContextSchemaInstallation","memoryBindingSchemaInstallation",'actionCapabilitiesSchemaInstallation'];
 export const schemaMaintenance=[
+ {
+  from:'apps/server/src/plugin-surface-schema.ts',to:'material_heads',kind:'observe',
+  symbol:'6ea016777e31b0db121bf425fda55f85830135203d2c1f6d801350a3d32feb9c',
+  statementFingerprint:'f1f1ec8492400a9c660a307102b157cdcea6ce0b0a64a19761799c3ff4eeca0b',
+  installer:'outboundExportSchemaInstallation',callPath:['outboundExportSchemaInstallation','outboundExportSchema'],
+  sourceRelations:['material_heads'],reason:'Observe Material deletion so the export owner removes its own matching metadata in the same transaction.'
+ },
+ {
+  from:'apps/server/src/plugin-surface-schema.ts',to:'material_heads',kind:'read',
+  symbol:'08fa087745e00b1207eb5c52db3a7bfd20643e44ee5cc82402aaa8ed13f92ba0',
+  statementFingerprint:'e13fb6546b82836b551b636a701a3005a8068d677f97679a9a3a09e42ae876d3',
+  installer:'outboundExportSchemaInstallation',callPath:['outboundExportSchemaInstallation','outboundExportSchema'],
+  sourceRelations:[],reason:'Look up Material IDs once when installing the delete trigger to remove previously orphaned export metadata.'
+ },
  {"from":"apps/server/src/usage-statistics.ts","to":"conversation_turns","kind":"index","symbol":"ed70a25979bb16617b297863498668db97cfcafb1756322eb99821a68d45cf60","statementFingerprint":"7c3c43b8192dfe0db3cacc7958c5c60eb1c7503cba3ca7b82300a5f65b672d0b","installer":"usageStatisticsSchemaInstallation","callPath":["usageStatisticsSchemaInstallation","usageStatisticsSchemaInstallation.install"],"sourceRelations":[],"reason":"Index only the recorded acceptance date for bounded statistics and daily activity reads."},
  {"from":"apps/server/src/usage-statistics.ts","to":"execution_failures","kind":"index","symbol":"ed70a25979bb16617b297863498668db97cfcafb1756322eb99821a68d45cf60","statementFingerprint":"7c3c43b8192dfe0db3cacc7958c5c60eb1c7503cba3ca7b82300a5f65b672d0b","installer":"usageStatisticsSchemaInstallation","callPath":["usageStatisticsSchemaInstallation","usageStatisticsSchemaInstallation.install"],"sourceRelations":[],"reason":"Index only the retained failure timestamp for bounded image failure history reads."},
  {

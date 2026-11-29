@@ -6,7 +6,7 @@ import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
 import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
 import type {IpcRouter} from '../src/plugin-host/ipc-registry.js';
 import {
-  askWorkspaceChannels, captureChannels, capabilityPublisherChannels, chromeChannels,
+  captureChannels, capabilityPublisherChannels, chromeChannels,
   customPageChannels, desktopJobIds, deviceSettingsChannels, hostChannels,
   libraryWorkspaceChannels, localStorageBackupChannels, notesChannels, pushChannels,
   sourcesChannels, systemToolsChannels, workHistoryWorkspaceChannels,
@@ -16,7 +16,7 @@ import {
 } from '../src/plugin-inventory.js';
 
 const allGroups = {
-  askWorkspaceChannels, captureChannels, capabilityPublisherChannels, chromeChannels,
+  captureChannels, capabilityPublisherChannels, chromeChannels,
   customPageChannels, deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
   localStorageBackupChannels, notesChannels, pushChannels, sourcesChannels,
   systemToolsChannels, workHistoryWorkspaceChannels,
@@ -84,6 +84,8 @@ describe('default Mac plugin inventory', () => {
         ...packaged.pushChannels,
       ]);
       expect(loadedChannels).toEqual(new Set(allChannels));
+      expect(loadedChannels.has('mote:ask')).toBe(false);
+      expect(preload).not.toMatch(/\bask\s*:/);
       for (const channel of allChannels)
         expect([...packaged.packages.flatMap(pkg => pkg.channels), ...packaged.hostPrimitives.flatMap(p => p.channels), ...packaged.pushChannels].filter(value => value === channel))
           .toHaveLength(1);

@@ -50,21 +50,24 @@ async function run(){
   writeFileSync(join(out,'failure.json'),JSON.stringify({label,errors,requests,body:await js('document.body.innerText')},null,2));
   throw Error('Timed out: '+label);
  };
- const click=async text=>until(()=>js(`(()=>{const button=[...document.querySelectorAll('button')].find(button=>button.getClientRects().length&&button.textContent.trim()===${JSON.stringify(text)});if(!button||button.disabled)return false;button.click();return true})()`),text);
- const textarea=()=>js(`document.querySelector('.lark-step textarea')?.value`);
+ const click=async text=>until(()=>js(`(()=>{const button=[...document.querySelectorAll('button')].find(button=>button.getClientRects().length&&(button.textContent.trim()===${JSON.stringify(text)}||button.querySelector('h3')?.textContent===${JSON.stringify(text)}));if(!button||button.disabled)return false;button.click();return true})()`),text);
+ const textarea=()=>js(`document.querySelector('.connector-context textarea')?.value`);
  const fillDescription=async description=>{
-  await until(()=>js(`!!document.querySelector('.lark-step textarea')&&!document.querySelector('.lark-step textarea').disabled`),'source description is ready for input');
-  await js(`(()=>{const input=document.querySelector('.lark-step textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(description)});input.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+  await until(()=>js(`!!document.querySelector('.connector-context textarea')&&!document.querySelector('.connector-context textarea').disabled`),'source description is ready for input');
+  await js(`document.querySelector('.connector-context').open=true`);
+  await js(`(()=>{const input=document.querySelector('.connector-context textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(description)});input.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
   await until(()=>js(`!document.querySelector('.recording-save-bar > .button.primary')?.disabled`),'editable source description');
  };
  const saved=()=>until(()=>js(`document.querySelector('.recording-save-bar [role=status]')?.textContent==='设置已保存。'`),'saved settings acknowledgement');
  const selectionRequests=provider=>requests.filter(request=>request.phase==='request'&&request.method==='PUT'&&request.path===`/api/connectors/${provider}-recordings/selection`).length;
  const sourceContext=sourceId=>api('/api/sources/'+encodeURIComponent(sourceId)+'/context');
+ const reload=()=>new Promise(resolve=>{wc.once('did-finish-load',resolve);wc.reload();});
  const openProvider=async(provider,description)=>{
-  await window.loadURL(endpoint+'/#/connections/recordings?provider='+provider);
-  await until(()=>js(`!!document.querySelector('.lark-settings .lark-step')`),provider+' recording detail');
+  await window.loadURL(endpoint+'/#/library?recordings='+encodeURIComponent(provider));
+  await reload();
+  await until(()=>js(`!!document.querySelector('.connector-recording-connection')`),provider+' recording detail');
   if(description!==undefined){
-   await until(async()=>await textarea()===description&&await js(`!document.querySelector('.lark-step textarea').disabled`),provider+' restored source description');
+   await until(async()=>await textarea()===description&&await js(`!document.querySelector('.connector-context textarea').disabled`),provider+' restored source description');
    assert.equal(await js(`document.querySelector('.recording-save-bar > .button.primary').disabled`),true,'saved settings have no pending changes');
   }
  };
@@ -80,31 +83,33 @@ async function run(){
   return material.id;
  };
 
- await window.loadURL(endpoint+'/#/connections/recordings');
+ await window.loadURL(endpoint+'/#/connections/add');
  await click('登录 Mote');
  await until(()=>js(`!!document.querySelector('.connect-modal input[type=password]')`),'management login form');
  await js(`(()=>{const input=document.querySelector('.connect-modal input[type=password]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(fixture.token)});input.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
  await click('登录并继续');
- await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'production browser management session');
+ await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'production browser management session');
  assert.ok(requests.some(request=>request.phase==='response'&&request.method==='POST'&&request.path==='/api/login/session'&&request.status===200),'login creates an acknowledged browser session');
- await until(()=>js(`document.querySelectorAll('.discovery-source-card[href*="/connections/recordings?provider="]').length===2`),'recording source directory');
- await js(`document.querySelector('.discovery-source-card[href="#/connections/recordings?provider=feishu"]').click()`);
- await until(()=>js(`!!document.querySelector('.lark-settings .lark-step')`),'feishu recording detail from directory');
+ await click('录音与转写');
+ await until(()=>js(`document.querySelectorAll('.discovery-source-card[href^="#/library?recordings="]').length===2`),'recording source directory');
+ await js(`document.querySelector('.discovery-source-card[href="#/library?recordings=feishu"]').click()`);
+ await until(()=>js(`!!document.querySelector('.connector-recording-connection')`),'feishu recording detail from directory');
  const summaries=[];
  const descriptions={feishu:'Generated Feishu diary: I recorded these personal notes; anonymous speakers remain uncertain.',dingtalk:'Generated DingTalk interviews: participants describe their own experience; I am the interviewer.'};
  const sourceIds={};
 
  for(const provider of fixture.providers){
   if(provider!=='feishu')await openProvider(provider);
+  await click('连接账号');
   await click('连接已授权账号');
-  await until(()=>js(`!!document.querySelector('.lark-step textarea')&&!document.querySelector('.lark-step textarea').disabled`),provider+' connected source editor');
+  await until(()=>js(`!!document.querySelector('.connector-context textarea')&&!document.querySelector('.connector-context textarea').disabled`),provider+' connected source editor');
   const status=await api(`/api/connectors/${provider}-recordings`);
   sourceIds[provider]=status.sourceId;assert.ok(status.sourceId);
   assert.equal((await sourceContext(status.sourceId)).version,0);
   assert.equal(await textarea(),'','new provider has no inherited source description');
   assert.equal(requests.some(request=>request.path.endsWith('/content')),false,'opening settings must not fetch audio');
   await fillDescription(descriptions[provider]);
-  await js(`document.querySelector('.lark-step .lark-check input[type=checkbox]').click()`);
+  await js(`document.querySelector('.recording-scope-form .lark-check input[type=checkbox]').click()`);
   const from=requests.length;
   await click('保存并开始同步');await saved();
   const saving=requests.slice(from),contextPath='/api/sources/'+status.sourceId+'/context';
@@ -115,11 +120,11 @@ async function run(){
   assert.equal(selectionRequests(provider),1);
   const context=await sourceContext(status.sourceId);
   assert.equal(context.description,descriptions[provider]);assert.equal(context.version,1);
-  await until(()=>js(`document.querySelector('.lark-step > p[role=status]')?.textContent.includes('已归档转写 1 条，音频 1 条')`),provider+' background text and media intake');
+  await until(()=>js(`document.querySelector('.connector-recording-connection > p[role=status]')?.textContent.includes('已归档转写 1 条，音频 1 条')`),provider+' background text and media intake');
   await materialContext(status.sourceId,descriptions[provider],1);
   assert.equal(requests.some(request=>request.path.endsWith('/content')),false,'background audio backup does not trigger browser audio reads');
   assert.ok(await js(`(()=>{const primary=document.querySelector('.recording-save-bar > .button.primary'),secondary=document.querySelector('.lark-buttons');return primary&&secondary&&secondary.getBoundingClientRect().top>=primary.getBoundingClientRect().bottom})()`),'primary save action has its own row before secondary actions');
-  await window.loadURL(wc.getURL());
+  await reload();
   await until(async()=>await textarea()===descriptions[provider],provider+' source description survives refresh');
   assert.equal(await js(`document.querySelector('.recording-save-bar > .button.primary').disabled`),true,'refresh leaves saved settings clean');
   summaries.push({provider,version:1,selectionRequests:1,contextAcknowledgedBeforeIntake:true,formalMaterialContext:true,refreshPreserved:true});

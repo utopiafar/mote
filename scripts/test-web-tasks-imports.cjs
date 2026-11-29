@@ -32,7 +32,7 @@ async function run(){
   const click=label=>js(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(e=>e.textContent.trim()===${JSON.stringify(label)});if(!b||b.disabled)return false;b.click();return true;})()`);
   const browserSession=await request('/api/login/session',{serverUrl:url,deviceId:randomUUID(),deviceName:'Generated import browser',platform:'other',durationMs:0});
   await window.loadURL(url);await js(`localStorage.setItem('mote.record-layout','grid');sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token:browserSession.token,viewScope:randomUUID()}))});location.reload()`);
-  await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'connected UI');
+  await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'connected UI');
   await js(`location.hash='/actions'`);
   await until(()=>js(`!!document.querySelector('[aria-label="待办"] form')`),'tasks');
   await js(`(()=>{const input=document.querySelector('[aria-label="待办"] input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'Generated task without an invented deadline');input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
