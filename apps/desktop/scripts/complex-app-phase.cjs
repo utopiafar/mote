@@ -32,11 +32,15 @@ process.env.MOTE_PROFILE='default';
 for(const key of ['MOTE_URL','MOTE_TOKEN','MOTE_ENV_FILE'])delete process.env[key];
 const timeout = setTimeout(() => { process.stderr.write('Complex app phase timeout: ' + phase + '\n'); app.exit(1); }, phase === 'central' ? 180000 : 45000);
 const nativeFetch = global.fetch;
+const alteredReceipts = new Set();
 if (phase === 'bad-ack') global.fetch = async (url, options) => {
   const response = await nativeFetch(url, options);
-  if (String(url).endsWith('/api/captures') && response.ok) {
-    await response.arrayBuffer();
-    return new Response(JSON.stringify({ id: 'synthetic-wrong-ack' }), { status: 201, headers: { 'content-type': 'application/json' } });
+  if (/\/api\/captures(?:\/batch)?$/.test(String(url)) && response.ok) {
+    const receipt = await response.json();
+    const wrongId = 'synthetic-wrong-ack';
+    const body=Array.isArray(receipt.results)?{...receipt,results:receipt.results.map(result=>({...result,id:wrongId}))}:{...receipt,id:wrongId};
+    for(const result of Array.isArray(receipt.results)?receipt.results:[receipt])alteredReceipts.add(result.id);
+    return new Response(JSON.stringify(body), { status: response.status, headers: { 'content-type': 'application/json' } });
   }
   return response;
 };
@@ -94,8 +98,12 @@ app.on('browser-window-created', (_event, window) => {
         assert.equal(status.queueDepth, corpus.length);
         assert.equal(status.config.tokenConfigured,true,'The generated queue retains its paired Central across turns');
         await js('window.mote.retry()');
-        const failed = await until(async () => { const s = await js('window.mote.status()'); return /确认 ID/.test(s.lastUploadError || '') ? s : false; });
-        assert.match(failed.lastUploadError, /确认 ID/); assert.equal(failed.queueDepth, corpus.length);
+        const failed = await until(async () => {
+          const status = await js('window.mote.status()');
+          return alteredReceipts.size && status.lastUploadError ? status : false;
+        });
+        assert.match(failed.lastUploadError, /Invalid batch receipts|确认格式无效/);
+        assert.deepEqual([...alteredReceipts].sort(),[...state.ids].sort());assert.equal(failed.queueDepth, corpus.length);
         state.phases.push('central-accepted-app-rejected-wrong-ack'); persist(); clearTimeout(timeout); phaseSucceeded = true; app.quit(); return;
       }
       if (phase === 'recovery') {
@@ -104,7 +112,7 @@ app.on('browser-window-created', (_event, window) => {
         for (let i = 0; i < state.ids.length; i++) {
           const response = await nativeFetch(connection.url + '/api/captures/' + state.ids[i], { headers: { Authorization: 'Bearer ' + connection.token } });
           assert.equal(response.status, 200); const evidence = await response.json();
-          assert.equal(evidence.ocrText, corpus[i].text); assert.equal(evidence.metadata?.ownerDescription || '', corpus[i].description); assert.equal(evidence.source, 'note'); assert.equal(evidence.blobHash, null);
+          assert.equal(evidence.ocrText, corpus[i].text); assert.equal(evidence.attributionContext?.recordContextStatements?.find(item=>item.captureId===state.ids[i])?.description ?? '', corpus[i].description); assert.equal(evidence.source, 'note'); assert.equal(evidence.blobHash, null);
         }
         state.phases.push('rebuild-retry-exact-central-evidence'); persist(); clearTimeout(timeout); phaseSucceeded = true; app.quit(); return;
       }

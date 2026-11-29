@@ -180,7 +180,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
    {binding&&<><section className="panel plugin-memory-control"><div className="section-heading"><div><h2>{moteText('自动记忆')}</h2><p role="status">{automaticStatus}</p></div><button type="button" role="switch" aria-checked={admission!.desired} aria-label={moteText('自动记忆')} className={'plugin-memory-switch '+(admission!.desired?'is-on':'')} disabled={busy||!(admission!.desired?memoryActions.includes('pause'):memoryActions.includes('resume'))} onClick={()=>memoryCommand(admission!.desired?'pause':'resume')}>{admission!.desired?moteText('已选择启用'):moteText('已选择暂停')}</button></div>
     {authorization.error!==undefined&&<p className="notice error" role="alert">{errorMessage(authorization.error)}<button className="text-button" onClick={authorization.refresh}>{moteText('重新读取')}</button></p>}{waitingAuthorization&&<p className="plugin-waiting-authorization"><a className="text-button" href="#/system/models?category=processing">{moteText('开启自动处理')}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></p>}
     {admission!.blockedReason&&<p className="notice">{admission!.blockedReason}</p>}
-    {!admission!.desired&&<p>{moteText('暂停期间只归档。补提取时，请选择资料日期和来源。')} <a className="text-button" href="#/library?view=memories">{moteText('手动提取记忆')}</a></p>}
+    {!admission!.desired&&<p>{moteText('暂停期间只归档。可按日期和来源补提取。')} <a className="text-button" href="#/library?view=memories">{moteText('手动提取记忆')}</a></p>}
     {admission!.state==='draining'&&<p>{moteText('停止新增任务。已授权任务按原范围和代次完成。')}</p>}
     {admission!.resultUnknown>0&&<p className="notice">{moteText('停止请求已发送，外部结果仍待确认。')}</p>}
 

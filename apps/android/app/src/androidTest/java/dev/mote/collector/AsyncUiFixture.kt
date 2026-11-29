@@ -38,7 +38,7 @@ fun ActivityScenario<MainActivity>.awaitMainUi(): ActivityScenario<MainActivity>
             val rows = views(activity.window.decorView).toList()
             val titled = rows.any { it.isShown && (it.tag == "local-page-title" || it.tag == "central-title" || it.tag == "home-m-action") }
             val library = activity.intent.getStringExtra("page") == "LIBRARY" && rows.any { it.isShown && it.tag == "library-primary-views" }
-            ready = rows.any { it is MotePrimaryNavigation } && (titled || library)
+            ready = rows.any { it is MoteTabBar } && (titled || library)
         }
         if (!ready) Thread.sleep(25)
     }
