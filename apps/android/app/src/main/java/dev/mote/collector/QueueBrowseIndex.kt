@@ -126,7 +126,6 @@ internal class QueueBrowseIndex(private val dir: File, private val cipher: ByteC
         val count = load(key).size
         if (count == 0) 0L else (rowBytes.getOrDefault(key, 0L) + count + 1L + 64L - file(key).length()).coerceAtLeast(0)
     }
-    fun reservationUpperBound(files: List<File>): Long = 0L
     /** Build once, then maintain reference counts with each committed mutation. */
     fun references(hash: String, files: () -> List<File>, read: (File) -> JSONObject): Int {
         if (blobReferences == null) {

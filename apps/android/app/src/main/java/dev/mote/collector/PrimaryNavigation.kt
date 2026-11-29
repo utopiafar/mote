@@ -357,8 +357,6 @@ object MoteNavigation {
         else -> page
     }
 
-    // Android renders the authored table through MoteTabBar; these route groups remain for deep links.
-    fun primaryTabs(): List<MotePrimaryTab> = emptyList()
     fun initialLocalPage(): String = "ASK"
     fun initialTabId(): String = "chat"
     /** Which bottom tab owns a local page; null means a manage/detail page keeps the current tab. */

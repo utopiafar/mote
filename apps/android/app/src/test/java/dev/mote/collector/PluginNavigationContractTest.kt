@@ -147,7 +147,6 @@ class PluginNavigationContractTest {
     }
 
     @Test fun approvedAndroidNavigationKeepsOneHomeAndStableRoutes() {
-        assertTrue("Management destinations stay in the secondary menu", MoteNavigation.primaryTabs().isEmpty())
         assertEquals("The bottom shell opens the chat tab", "ASK", MoteNavigation.initialLocalPage())
         assertEquals("chat", MoteNavigation.initialTabId())
         assertEquals(MotePrimaryTab.LIBRARY, MoteNavigation.centralTab("archive"))
