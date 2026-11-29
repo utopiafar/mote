@@ -8,7 +8,9 @@ import type {bootstrapCentral,CentralDomainPlugin} from '../bootstrap.js';
 import type {ModelDomain} from '../model-settings.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerResources} from '../server-resources.js';
-import type {EvidenceStore as Store} from '../evidence-store.js';
+import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
+import {AssistantUnderstandingReader,projectWorkPage} from '../assistant-understanding.js';
+import type {EvidenceExposurePolicy} from '../evidence-exposure.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import type {UsageLedger} from '../usage.js';
 import type {FileStore} from '../files.js';
@@ -20,7 +22,7 @@ import type {BackgroundModelAuthorization} from '../background-model-authorizati
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import type {MaterialStore} from '../materials.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
-import {createEvidenceReaderFacade,createEvidenceReaderForAssembly} from '../evidence-reader.js';
+import {createEvidenceReaderFacade,createEvidenceReaderForAssembly,type EvidenceReaderAgentOptions} from '../evidence-reader.js';
 import {createContextTrees,createContextTreesReadCapability,registerContextTreeRoutes} from '../context-trees.js';
 import {navigationScopeSchema} from '../context-navigation.js';
 import {registerContextRoutes} from '../context-routes.js';
@@ -207,7 +209,14 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
   }
   resources.beforeClose(()=>dependencies.disableCatalogChanges());
   backendContext.provide('moteContextTrees',contextTrees);
+  const createMaterialWorkPage=(policy:EvidenceExposurePolicy):NonNullable<EvidenceReaderAgentOptions['materialWorkPage']>=>{
+    const work=new AssistantUnderstandingReader(store,materials,evidenceReader,policy);
+    return (material,scope,ranges)=>{
+      try{return projectWorkPage(work.read({ref:material.ref,scope,limit:10}),ranges);}
+      catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
+    };
+  };
   // materials slice.
-  return Object.freeze({indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,
+  return Object.freeze({indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,
     setMaterialConsumerTick:(callback:(()=>void)|undefined)=>organizerService.setAfterTick(callback)});
 }

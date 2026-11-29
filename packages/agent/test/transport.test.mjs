@@ -211,6 +211,10 @@ test('authenticated bridge reads do not consume the provider response stream bou
 test('oversized final JSON is rejected before normalization and Markdown parsing', () => {
   assert.throws(()=>parseAnswer(JSON.stringify({answer:'> '.repeat(500001),citationIds:[]}),new Map()),AgentResponseError);
   assert.equal(parseAnswer('{"answer":"Generated answer.","citationIds":[]}',new Map()).answer,'Generated answer.');
+  const review='{"reason":"Generated review","cards":[],"activities":[]}';
+  assert.throws(()=>parseAnswer(review,new Map()),{reason:'invalid_shape'});
+  assert.equal(parseAnswer(review,new Map(),{allowBareStructuredAnswer:true}).answer,review);
+  assert.throws(()=>parseAnswer('{"cards":[],"citationIds":[]}',new Map(),{allowBareStructuredAnswer:true}),{reason:'invalid_shape'});
 });
 
 test('real Harness cancels an unbounded synthetic SSE line before its query deadline', {timeout:30000}, async () => {

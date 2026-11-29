@@ -38,6 +38,7 @@ import {memorySchema,type Memory} from './memory-schema.js';
 import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
+import type {projectWorkPage} from './assistant-understanding.js';
 import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadSnapshots,MemoryInputSelection,MemoryReadSnapshot,MemoryReadExposure,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryReadSnapshot,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
@@ -76,6 +77,7 @@ export interface EvidenceReaderAgentOptions {
   currentOwnerChat?:()=>boolean;
   currentProcessingEvidence?:()=>Readonly<Record<string,string>>|undefined;
   currentMaterialInputs?:()=>readonly MaterialInputPin[]|undefined;
+  materialWorkPage?:(material:MaterialRecord,scope:QueryScope,ranges:{id:string;offset:number;length:number}[])=>ReturnType<typeof projectWorkPage>|undefined;
 }
 
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
@@ -1519,7 +1521,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           return [{record,offset:offset!,length}];
         });
         const originalRefsTotal=Math.max(page.originalRefsTotal,new Set([...mappedRefs,...page.originalRefs]).size);
-        return {...page,originalRefs,originalRefsTotal,originalRefsTruncated:page.originalRefsTruncated||originalRefsTotal>originalRefs.length,sourceSpans,disclosureDependencies:this.materialDisclosureDependencies([material.ref])};
+        const originalDependencies=this.materialDisclosureDependencies([material.ref]);
+        const {after,before,deviceId,sourceIds}=args as typeof args&Range;
+        const scope:QueryScope={...(sourceIds===undefined?{kind:'all'}:{kind:'selection',sourceIds:[...sourceIds]}),after,before,deviceId};
+        const work=args.includeWorkRecords&&sourceSpans.length?options.materialWorkPage?.(material,scope,sourceSpans.map(({record,offset,length})=>({id:record.id,offset,length}))):undefined;
+        if(work?.workRecords.length)options.assertEvidence?.(work.disclosureDependencies.ids);
+        return {...page,originalRefs,originalRefsTotal,originalRefsTruncated:page.originalRefsTruncated||originalRefsTotal>originalRefs.length,sourceSpans,
+          ...(work?.workRecords.length?{workRecords:work.workRecords,sourceContextDependencies:work.sourceContextDependencies}:{}),
+          disclosureDependencies:work?.workRecords.length?{version:1 as const,complete:originalDependencies.complete&&work.disclosureDependencies.complete,
+            ids:[...new Set([...originalDependencies.ids,...work.disclosureDependencies.ids])]}:originalDependencies};
       },
       readImage:async (input)=>{
         const {id,attachmentId}=input;

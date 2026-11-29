@@ -15,7 +15,7 @@ test('plain text and malformed JSON request repair instead of completing without
 test('registered insight descriptor assembles a partial snapshot and its report passes host validation',()=>{
  const sourceStates=Array.from({length:32},(_,i)=>({sourceId:'generated-source-'+i,state:'ready'})),snapshot={version:3,seriesId:'generated-series',asOf:'2026-10-01T00:00:00Z',scope:{after:'2026-09-01T00:00:00Z',before:'2026-10-01T00:00:00Z',timeZone:'UTC'},coverage:{sourceStates,limitations:['generated_partial']}};
  const input={question:'Generated review',skill:'personal-insight',responseMode:'personal-insight',insightSnapshot:snapshot},prepared=prepareTaskContext(input),envelope=buildContextEnvelope(input,[]);
- assert.equal(prepared.id,'insight');assert.equal(prepared.version,'1');assert.equal(prepared.responseMode,'personal-insight');assert.equal(prepared.skill?.version,'1.0.5');
+ assert.equal(prepared.id,'insight');assert.equal(prepared.version,'1');assert.equal(prepared.responseMode,'personal-insight');assert.equal(prepared.skill?.version,'1.0.6');
  assert.equal(envelope.taskId,'insight');assert.deepEqual(envelope.taskProfile,{output:'personal-insight',retrieval:'archive'});assert.equal(envelope.hostInsightSnapshot.coverage.sourceStates.length,30);assert.equal(envelope.hostInsightSnapshot.coverage.sourceStatesTotal,32);assert.equal(envelope.hostInsightSnapshot.coverage.sourceStatesTruncated,true);
  const candidate={answer:JSON.stringify({title:'Generated partial review',markdown:'Only the inspected samples are described.',html:'<p>Only the inspected samples are described.</p>'}),citations:[],trace:[],runId:'generated-insight'};
  assert.equal(validateInsightOutput(candidate),undefined);assert.equal(snapshot.coverage.sourceStates.length,32,'assembly never mutates the host snapshot');
@@ -24,6 +24,19 @@ test('stored report provenance identifies the selected insight policy version',(
   const result=insightResult({answer:JSON.stringify({title:'Generated recap',markdown:`A bounded observation [${id}]`,html:`<p>A bounded observation [${id}]</p>`}),citations:[{id,capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:'Generated fixture'}],trace:[],runId:'generated-run'});
   assert.equal(result.artifact?.skillId,'personal-insight');
   assert.equal(result.artifact?.skillVersion,skillCatalog().find(skill=>skill.id==='personal-insight')?.version);
+});
+test('work citations keep exact delivered passage coordinates in saved reports',()=>{
+  const coordinates={id,offset:12,length:28};
+  const report={title:'Generated work',markdown:`Supported [${id}]`,html:`<a href="#evidence-${id}">Original</a>`,citationPassages:[coordinates]};
+  const candidate={answer:JSON.stringify(report),citations:[{id,capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:'Generated fixture'}],
+    trace:[{tool:'material_read',arguments:{includeWorkRecords:true},count:1}],runId:'generated-work',evidenceReadRanges:[coordinates]};
+  assert.deepEqual(insightResult(candidate).citations[0].passage,{offset:12,length:28});
+  for(const ranges of [[],[{id,offset:11,length:29}],[{id:missing,offset:12,length:28}]]){
+    assert.equal(validateInsightOutput({...candidate,evidenceReadRanges:ranges})?.code,'insight_passage');
+  }
+  assert.equal(validateInsightOutput({...candidate,answer:JSON.stringify({...report,citationPassages:[coordinates,coordinates]})})?.code,'insight_passage');
+  assert.equal(validateInsightOutput({...candidate,answer:JSON.stringify({...report,citationPassages:[]})})?.code,'insight_passage');
+  assert.equal(validateInsightOutput({...candidate,trace:[],evidenceReadRanges:[],answer:JSON.stringify({...report,citationPassages:[]})}),undefined);
 });
 test('HTML report citations follow the same retrieved-ID boundary as its Markdown fallback',()=>{
   const result={answer:JSON.stringify({title:'Generated report',markdown:`Supported [${id}]`,html:`<p>Unsupported [${missing}]</p>`}),citations:[{id,capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:'Generated fixture'}],trace:[],runId:'generated-run'};

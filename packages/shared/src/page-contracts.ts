@@ -88,6 +88,11 @@ export const assistantCardFeedbackViewSchema=z.object({
 }).strict();
 export type AssistantCardFeedbackView=z.infer<typeof assistantCardFeedbackViewSchema>;
 
+export const activityUpdateSchema=z.object({
+  kind:z.enum(['milestone','detail']),
+  at:timestamp,
+}).strict();
+
 /** The existing card projection plus the four model-supplied feed fields.
  * A discovery is projected into the same shape so one list can mix both. */
 export const feedItemSchema=z.object({
@@ -117,6 +122,7 @@ export const feedItemSchema=z.object({
   subject:pageText(40).optional(),
   action:pageText(16).optional(),
   gist:pageText(120).optional(),
+  activity:activityUpdateSchema.optional(),
 }).strict();
 export type FeedItem=z.infer<typeof feedItemSchema>;
 

@@ -16,6 +16,7 @@ import type {MemoryWorkPackage} from '../src/memory-work-contract.js';
 import {StoreError} from '../src/evidence-store.js';
 import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
 import {hostRun} from './fixtures/host-run.js';
+import {startBridge} from '../../../packages/agent/dist/bridge.js';
 
 // All conversation content and model results below are generated local fixtures.
 type Node=Awaited<ReturnType<typeof buildApp>>;
@@ -112,6 +113,81 @@ test('clean Coding material runs one authorized understanding and reuses its can
  const receipts=usage(node);assert.equal(receipts.length,2,'the real app query wrapper and producer share one usage owner per actual call');
  assert.deepEqual(receipts.map(receipt=>receipt.operation),['coding-conversation-understanding','memory-strategy']);assert.ok(receipts.every(receipt=>receipt.status==='completed'));assert.deepEqual(receipts.map(receipt=>receipt.tokens?.totalTokens),[118,60]);
  assert.equal((full.metadata.usage as UsageReceipt).id,receipts[0].id);assert.equal(receipts[0].attribution?.agentId,'coding-conversation-understanding');assert.ok(receipts[0].attribution?.operationId?.startsWith('workflow:'));
+});
+
+test('Coding work can appear in Feed and Discovery with the same original while Memory is in review',{timeout:15000},async t=>{
+ const reviewing=deferred(),release=deferred();
+ const at=new Date(Date.now()-60000).toISOString(),headers={authorization:'Bearer '+token};
+ let node!:Node,materialRef:string,activityId:string;
+ let activityProof:{id:string;offset:number;quote:string};
+ node=await appFixture(t,async(input,reader)=>{
+  if(input.skill==='personal-insight'){
+   const bridge=await startBridge(reader,input);
+   try{
+    const call=async(name:string,args:object)=>{
+     const result=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
+     assert.equal(result.status,200);return (await result.json() as any).data;
+    };
+    assert.ok((await call('material_catalog',{sourceId:'coding'})).items.some((item:any)=>item.ref===materialRef));
+    const regular=await call('material_read',{ref:materialRef,length:12000});
+    assert.equal(regular.workRecords,undefined);
+    const page=await call('material_read',{ref:materialRef,length:12000,includeWorkRecords:true});
+    const expected={...activityProof,length:activityProof.quote.length};
+    assert.ok(page.workRecords.some((work:any)=>work.claims.some((claim:any)=>claim.evidence.some((proof:any)=>
+     Object.keys(expected).every(k=>proof[k]===expected[k as keyof typeof expected])))));
+    const {id,offset,length}=expected,markdown=`The owner expressed a workspace preference. [${id}]`;
+    const result={...response(id,expected.quote,{title:'Generated work',markdown,html:`<p>${markdown}</p>`,citationPassages:[{id,offset,length}]}),
+     evidenceDependencies:bridge.evidenceDependencies,evidenceReadRanges:bridge.deliveredRanges,sourceContextDependencies:bridge.sourceContextDependencies,trace:bridge.trace};
+    assert.equal(await input.validateOutput?.(result as any),undefined);return result;
+   }finally{await bridge.close();}
+  }
+  if(input.question.includes('Review this selected historical material')){
+   assert.equal(input.structuredAnswer?.allowBare,true);
+   const deps={version:1 as const,complete:true,ids:input.evidenceIds??[]};
+   if(input.question.includes('Review ideas only'))return {...response(activityProof.id,activityProof.quote,{reason:'No current next step',cards:[],activities:[]}),evidenceDependencies:deps};
+   assert.match(input.question,/Review activities only/);
+   const work=input.taskContext!.workEvidence as (typeof activityProof&{index:number})[];
+   const {index,...proof}=work.find(item=>item.quote===owner)!;activityProof=proof;
+   const proposal={action:'new',cardId:null,relatedCardIds:[],matterId:null,title:'Generated scope decision',body:'A preference was expressed',reason:'Verified wording',evidence:[{workEvidenceIndex:index}]};
+   const invalid=response(proof.id,proof.quote,{reason:'Generated',cards:[],activities:[{...proposal,evidence:[{workEvidenceIndex:100000}]}]});
+   assert.equal((await input.validateOutput?.(invalid as any))?.code,'assistant_output_schema');
+   const result={...response(proof.id,proof.quote,{reason:'Generated',cards:[],activities:[proposal]}),evidenceDependencies:deps};
+   assert.equal(await input.validateOutput?.(result as any),undefined);return result;
+  }
+  const originals=await supplied(input,reader),id=originals[0].id;
+  if(isUnderstanding(input))return response(id,owner,products(id,true));
+  assert.equal(input.traceContext?.phase,'review');reviewing.resolve();await release.promise;
+  return response(id,owner,input.taskContext!.untrustedMemoryDraft);
+ });
+ t.after(()=>release.resolve());
+ const fresh=[event('owner','user',owner),event('assistant','assistant',report)].map(item=>({...item,observedAt:at,document:{...item.document!,recordedAt:at}}));
+ await node.sources.upsertBatch('coding',fresh);await node.sourcePipelines.tick();
+ materialRef=node.materials.list({kind:'mote.coding-session'}).items[0].ref;
+ const start=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload:{sources:['coding'],window:{days:30}}});
+ assert.equal(start.statusCode,202,start.body);const {id}=start.json();
+ const view=()=>node.featureServices.assistantOnboarding.get(id,{kind:'all'}),until=async(predicate:()=>boolean)=>{
+  for(let attempt=0;attempt<160;attempt++){
+   if(predicate())return;
+   await node.featureServices.assistantOnboarding.tick();void node.executor.tick().catch(()=>{});
+   await wait(40);
+  }
+  assert.fail('Generated onboarding did not reach the expected checkpoint');
+ };
+ try{
+  await until(()=>view().counts.feed===1);await reviewing.promise;
+  const pending=view(),job=node.memoryPipeline.get(pending.items[0].memory!.id);
+  assert.equal(pending.items[0].state,'pending');assert.equal(pending.counts.memories,0);
+  assert.ok(job.batches.some(batch=>batch.phase==='review'&&batch.status==='running'));
+  activityId=pending.items[0].result!.activityIds[0];
+  assert.deepEqual(node.featureServices.assistantCards.get(activityId,{kind:'all'}).evidence[0],activityProof!);
+  const report=await node.app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:'Review the generated Coding material'}});
+  assert.equal(report.statusCode,200,report.body);
+  const saved=report.json();assert.equal(saved.citations[0].id,activityProof!.id);
+  assert.deepEqual(saved.citations[0].passage,{offset:activityProof!.offset,length:activityProof!.quote.length});
+ }finally{release.resolve();}
+ await until(()=>view().items[0].state==='completed');
+ assert.deepEqual(view().items[0].result!.activityIds,[activityId!]);
+ assert.equal(view().counts.memories,1);assert.equal(view().counts.feed,1);
 });
 
 for(const failure of ['provider','post-query-parse'] as const)test(`Coding ${failure} failure retains one producer-owned usage receipt per actual call through the real app query wrapper`,async t=>{
@@ -366,6 +442,18 @@ test('a later import observation does not move a source-timed Coding material ou
  const original=view.products[0].sourceEvidence.find(item=>item.quote.includes(owner))!;assert.equal(original.capturedAt,'2020-01-01T00:00:00Z');
  assert.ok(adapter.readOriginal({ref:material.ref,scope:historical,id:original.id,offset:original.offset,length:original.length}).quote.includes(owner));
  assert.throws(()=>adapter.read({ref:material.ref,scope:{kind:'all',after:'2001-01-02T00:00:00Z'}}),{statusCode:404});
+ const bridge=await startBridge(node.featureServices.archiveReader,{question:'Inspect the generated historical conversation',skill:'personal-insight',after:historical.after,before:historical.before});
+ try{
+  const call=async(name:string,args:object)=>{
+   const result=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
+   assert.equal(result.status,200);return (await result.json() as any).data;
+  };
+  assert.equal((await call('material_catalog',{sourceId:'coding'})).items[0].ref,material.ref);
+  const page=await call('material_read',{ref:material.ref,includeWorkRecords:true});
+  assert.ok(page.workRecords[0].claims.some((claim:any)=>claim.evidence.some((entry:any)=>entry.id===original.id&&entry.quote===owner)));
+  assert.equal(page.sourceEvidence[0].capturedAt,'2020-01-01T00:00:00Z');
+  assert.equal(page.sourceEvidence[0].contentAt,'2001-01-01T10:00:00.000Z');
+ }finally{await bridge.close();}
 });
 
 test('revoking the parent Memory grant during understanding prevents semantic and memory commits',{timeout:15000},async t=>{

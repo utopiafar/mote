@@ -133,11 +133,17 @@ export const documentSchema=z.object({
   originalMetadata:originalMetadataSchema.optional(),
 }).strict();
 export type SourceDocument=z.infer<typeof documentSchema>;
-/** A document's explicit event/recording time, otherwise the actual observation time. */
+/** A document's event/recording time, including the start of a dated Coding
+ * block. Keep its observation timestamp independent of the content date. */
 export function sourceContentTime(record:{capturedAt:string;provenance?:{document?:SourceDocument}}):string {
   const document=record.provenance?.document;
   if(document?.timeBasis==='occurred'&&document.occurredAt)return document.occurredAt;
-  return document?.recordedAt??record.capturedAt;
+  if(document?.recordedAt)return document.recordedAt;
+  if(document?.coding?.role==='transcript'&&document.codingMessages?.length){
+    const times=document.codingMessages.map(span=>Date.parse(span.recordedAt??''));
+    if(times.every(Number.isFinite))return new Date(Math.min(...times)).toISOString();
+  }
+  return record.capturedAt;
 }
 export const sourceIdSchema=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
 /** Built-in source kinds remain stable; deployment plugins use a bounded dotted namespace. */

@@ -5,6 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {remarkCjkStrong} from '../../remark-cjk-strong';
 import type { Answer } from '../../api';
+import {evidenceLocation} from '../reader/evidence-route';
 
 interface MarkdownNode { type:string; value?:string; url?:string; children?:MarkdownNode[] }
 const citationHref = (id:string) => '#mote-evidence/' + encodeURIComponent(id);
@@ -46,17 +47,17 @@ export function citationLinks(citations:Answer['citations'],numeric=false) {
 }
 
 export function AnswerMarkdown({answer,onOpen,numericCitations=false,readOnly=false}:{answer:Answer;onOpen:(id:string)=>void;numericCitations?:boolean;readOnly?:boolean}) {
-  const citationIds=JSON.stringify(answer.citations.map(citation=>citation.id));
-  const verified=useMemo(()=>new Map((JSON.parse(citationIds) as string[]).map(id=>[citationHref(id),id])),[citationIds]);
+  const targets=JSON.stringify(answer.citations.map(({id,passage})=>[citationHref(id),{id,passage}]));
+  const verified=useMemo(()=>new Map<string,Pick<Answer['citations'][number],'id'|'passage'>>(JSON.parse(targets)),[targets]);
   // Stable renderer types keep the focused citation mounted when the shared
   // evidence dialog updates its route or switches to a nested reference.
   const components=useMemo<NonNullable<React.ComponentProps<typeof ReactMarkdown>['components']>>(()=>({
     img:()=>null,
     table:({children})=><div className="answer-table-scroll" role="region" aria-label={moteText("回答中的表格")} tabIndex={0}><table>{children}</table></div>,
     a:({href,children})=>{
-      const id=href?verified.get(href):undefined;
-      if(readOnly)return id?<sup className="quoted-citation">{children}</sup>:<span>{children}</span>;
-      return id ? <button type="button" className="inline-citation" onClick={()=>onOpen(formatEvidenceRef('capture',id))} aria-label={moteText("查看证据：{0}", children)}>{children}</button>
+      const target=href?verified.get(href):undefined;
+      if(readOnly)return target?<sup className="quoted-citation">{children}</sup>:<span>{children}</span>;
+      return target ? <button type="button" className="inline-citation" onClick={()=>onOpen(evidenceLocation(formatEvidenceRef('capture',target.id),target.passage))} aria-label={moteText("查看证据：{0}", children)}>{children}</button>
         : <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>;
     },
   }),[verified,onOpen,readOnly]);

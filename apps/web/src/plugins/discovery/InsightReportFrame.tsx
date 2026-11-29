@@ -3,6 +3,7 @@ import {formatEvidenceRef} from '@mote/shared';
 import type {Answer} from '../../api';
 import {reportDocument} from './report-document';
 import {acceptedReportHeight,acceptedReportSource,newReportSizeToken} from './report-sizing';
+import {evidenceLocation} from '../reader/evidence-route';
 
 /** Opaque content keeps all owner controls and credentials outside the frame.
  * The sole host script reports height and current citation indexes; model scripts remain denied. */
@@ -16,7 +17,10 @@ export function InsightReportFrame({html,citations,scheme,title,owner,onOpen}:{h
   // including the commit boundary before listener cleanup.
   const active=current.current;if(active.owner!==owner||active.token!==document.token)return;
   const source=frame.current?.contentWindow??null,index=acceptedReportSource(event,source,document.token,active.citations.length);
-  if(index!==undefined){active.onOpen?.(formatEvidenceRef('capture',active.citations[index].id));return;}
+  if(index!==undefined){
+    const citation=active.citations[index];
+    active.onOpen?.(evidenceLocation(formatEvidenceRef('capture',citation.id),citation.passage));return;
+  }
   const height=acceptedReportHeight(event,source,document.token);if(height!==undefined){const width=frame.current?.clientWidth??0;if(updates.current.token!==document.token||updates.current.width!==width)updates.current={token:document.token,width,count:0,height:-1};if(updates.current.height===height||updates.current.count>=32)return;updates.current.height=height;updates.current.count++;setSize({token:document.token,height});}
  };window.addEventListener('message',receive);return()=>window.removeEventListener('message',receive);},[document.token,owner]);
  const height=size?.token===document.token?size.height:450;

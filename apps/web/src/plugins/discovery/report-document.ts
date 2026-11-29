@@ -15,6 +15,16 @@ function displayReportHtml(html:string,citations:Answer['citations'],token?:stri
   template.innerHTML=html;
   // Model-authored attributes never become host navigation markers.
   template.content.querySelectorAll('[data-mote-report-source],[data-mote-report-index]').forEach(element=>{element.removeAttribute('data-mote-report-source');element.removeAttribute('data-mote-report-index');});
+  const sourceMarker=(index:number,label=String(index))=>{
+    const marker=document.createElement('span');
+    marker.setAttribute('data-mote-report-source',token!);marker.setAttribute('data-mote-report-index',String(index-1));
+    marker.setAttribute('role','button');marker.setAttribute('aria-label',moteText('来源 {0}',index));marker.tabIndex=0;marker.textContent=label;
+    return marker;
+  };
+  if(token)for(const link of template.content.querySelectorAll('a[href^="#evidence-"]')){
+    const id=link.getAttribute('href')!.slice('#evidence-'.length),index=indexes.get(id);
+    if(index!==undefined)link.replaceWith(sourceMarker(index,link.textContent?.trim().replaceAll('['+id+']',String(index))||String(index)));
+  }
   // Central's full-document artifact already contains framework policy metadata.
   // The display document supplies the effective policy before all report content.
   template.content.querySelectorAll('meta[http-equiv="content-security-policy" i]').forEach(meta=>meta.remove());
@@ -24,7 +34,7 @@ function displayReportHtml(html:string,citations:Answer['citations'],token?:stri
   for(const node of nodes) {
     if(!node.nodeValue?.includes('['))continue;
     let ancestor=node.parentElement,skip=false;
-    while(ancestor){if(hidden.has(ancestor.tagName.toUpperCase())){skip=true;break;}ancestor=ancestor.parentElement;}
+    while(ancestor){if(hidden.has(ancestor.tagName.toUpperCase())||ancestor.hasAttribute('data-mote-report-source')){skip=true;break;}ancestor=ancestor.parentElement;}
     if(skip)continue;
     if(!token){node.nodeValue=node.nodeValue.replace(/\[([^\]\n]{1,300})\]/g,(marker,id:string)=>{
       const index=indexes.get(id);
@@ -34,7 +44,7 @@ function displayReportHtml(html:string,citations:Answer['citations'],token?:stri
     for(const match of value.matchAll(/\[([^\]\n]{1,300})\]/g)){
       const index=indexes.get(match[1]);if(index===undefined)continue;
       fragment.append(document.createTextNode(value.slice(offset,match.index)));
-      const marker=document.createElement('span');marker.setAttribute('data-mote-report-source',token);marker.setAttribute('data-mote-report-index',String(index-1));marker.setAttribute('role','button');marker.setAttribute('aria-label',moteText('来源 {0}',index));marker.tabIndex=0;marker.textContent=String(index);fragment.append(marker);offset=match.index!+match[0].length;changed=true;
+      fragment.append(sourceMarker(index));offset=match.index!+match[0].length;changed=true;
     }
     if(changed){fragment.append(document.createTextNode(value.slice(offset)));node.parentNode!.replaceChild(fragment,node);}
   }

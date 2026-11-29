@@ -218,7 +218,7 @@ test('CN2-02 routes nine observations through normal Memory review and counts id
   assert.equal(f.reader.memories.page({status:status==='proposed'?'published':'proposed'}).items.length,0);
   if(status==='published')assert.ok(memories.every(memory=>f.reader.memories.get(memory.id).reviewReceipt?.reviewRunId));
   assert.equal(f.cards.page({scope:all}).items.filter(card=>card.kind==='suggestion').length,inputs.length);
-  const activity=f.cards.feed(feedQuerySchema.parse({scope:JSON.stringify(all),window:'today',kinds:'activity'}));
+  const activity=f.cards.feed(feedQuerySchema.parse({scope:JSON.stringify(all),window:'earlier',kinds:'activity'}));
   assert.equal(activity.items.length,inputs.length);assert.ok(activity.items.every(item=>item.kind==='activity'));
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM assistant_commitments').get()!.n,0);
   await f.restart();

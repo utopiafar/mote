@@ -3,7 +3,7 @@ import {originalEvidenceReceipt} from '../../evidence-receipt.js';
 import {CONTEXT_TOOLS} from '../../context-tools.js';
 import {defineToolDescriptor, toolContractError, type ToolDescriptor, type ToolFields} from '../descriptor.js';
 import type {HostSessionPort} from '../host-session.js';
-import type {ContextRange, ContextRecord} from '../../context-contracts.js';
+import type {ContextRange, ContextRecord,MaterialWorkRecord} from '../../context-contracts.js';
 
 /** Immutable run facts supplied by the parent Host tool session; never a grant or a reader. */
 export interface ReadPackInputs {
@@ -150,7 +150,7 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
       async execute(args, port) {
         const scope = scopedRange(port, {}), offset = args.offset as number, length = args.length as number;
         port.assertCurrent();
-        const page = await port.read('materialRead', {...scope, ref: args.ref as string, offset, length});
+        const page = await port.read('materialRead', {...scope, ref: args.ref as string, offset, length,...(args.includeWorkRecords===true?{includeWorkRecords:true}:{})});
         port.assertCurrent();
         const material = materialMetadata((page as {material?: unknown} | null)?.material, scope);
         const text = (page as {text?: unknown} | null)?.text as string | undefined;
@@ -213,12 +213,20 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
         const range = textRange as {offset: number; total: number; nextOffset: number | null};
         const originalRefsTruncated = Boolean((page as {originalRefsTruncated?: unknown}).originalRefsTruncated) || total > ids.length || (page as {originalRefs: unknown[]}).originalRefs.length > ids.length;
         const delivered = new Set(sourceEvidence.map(record => record.id));
+        const workRecords=args.includeWorkRecords===true?((page as {workRecords?:MaterialWorkRecord[]}).workRecords??[]).flatMap(record=>{
+          const claims=record.claims.filter(claim=>claim.evidence.every(proof=>sourceEvidence.some(original=>{
+            const range=original.textRange as {start:number};
+            const local=proof.offset-range.start;
+            return proof.id===original.id&&local>=0&&original.ocrText.slice(local,local+proof.quote.length)===proof.quote;
+          })));
+          return claims.length?[{title:record.title,claims}]:[];
+        }):undefined;
         return {
           source: 'untrusted_personal_context',
           data: {
             material, text: textValue, textRange: {offset, total: range.total, nextOffset: range.nextOffset}, spans,
             originalRefs: ids.map(id => formatEvidenceRef('capture', id)), originalRefsTotal: total,
-            originalRefsTruncated, sourceEvidence,
+            originalRefsTruncated, sourceEvidence,...(workRecords?{workRecords}:{}),
             sourceCoverage: {references: total, delivered: sourceEvidence.length, partial: total > delivered.size || Boolean((page as {originalRefsTruncated?: unknown}).originalRefsTruncated)},
             pagination: {requestedLength: length, returnedLength: textValue.length},
           },

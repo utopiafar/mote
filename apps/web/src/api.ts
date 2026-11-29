@@ -132,6 +132,7 @@ export interface Answer {
     capturedAt: string;
     appName: string;
     excerpt: string;
+    passage?: {offset:number;length:number};
     contentAt?: string;
     fileEvidence?: FileEvidence;
     provenance?: {sourceId?:string;externalId?:string;revision?:string;layer?:string;document?:import('@mote/shared').SourceDocument};

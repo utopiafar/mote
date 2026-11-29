@@ -19,6 +19,44 @@ const all:QueryScope={kind:'all'};
 const dependencies=(ids:string[]=[]):EvidenceDependencies=>({version:1,complete:true,ids});
 const conflict=(error:unknown)=>Boolean(error&&typeof error==='object'&&'statusCode' in error&&error.statusCode===409);
 
+test('activity details preserve the read headline while later milestones move the same card',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-activity-history-')),store=new Store(directory),sources=new SourceStore(store);
+ const reader=new EvidenceReader(store,sources),cards=new AssistantCards(store,reader,()=> '2026-10-10T12:00:00.000Z');
+ t.after(()=>{reader.dispose();store.close();rmSync(directory,{recursive:true,force:true});});
+ const capture=async(deviceId:string,day:number,quote:string)=>{
+  const id=randomUUID(),at=new Date(Date.UTC(2026,9,day,10)).toISOString();
+  await store.ingest({id,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:at,durationMs:0,ocrText:quote});
+  return {at,evidence:{id,quote,offset:0}};
+ };
+ const primary=await capture('generated-a',1,'Generated access request sent.'),detail=await capture('generated-b',9,'Generated receipt for access request.');
+ const older=await capture('generated-b',0,'Generated rehearsal took place.'),later=await capture('generated-b',10,'Generated access approved.');
+ const id=randomUUID(),publish=(version:string,kind:'milestone'|'detail',event:typeof primary,expectedRevision?:number)=>cards.publish({
+  id,kind:'activity',state:'open',matterId:null,version,title:event.evidence.quote,body:event.evidence.quote,evidence:[event.evidence],
+  activity:{kind,at:event.at},evidenceDependencies:dependencies([event.evidence.id]),
+ },expectedRevision,all,()=>{});
+ const feed=(window:'today'|'earlier',unread?:'1')=>cards.feed({scope:all,window,unread,limit:10,kinds:['activity']}).items;
+ let head=publish('first','milestone',primary);
+ assert.deepEqual(feed('today'),[]);
+ assert.equal(feed('earlier')[0].activity?.at,primary.at);
+ head=cards.feedback(id,{expectedRevision:head.revision,action:'read'},all);
+ const readAt=head.readAt;
+ head=publish('detail','detail',detail,head.revision);
+ assert.deepEqual([head.version,head.readAt,head.activity?.at],['first',readAt,primary.at]);
+ assert.equal(publish('duplicate','detail',detail,head.revision).revision,head.revision);
+ assert.deepEqual(cards.history(id,{scope:{kind:'all',deviceId:'generated-a'}}).items.map(v=>v.version),['first']);
+ head=publish('older','milestone',older,head.revision);
+ assert.equal(head.version,'first');
+ const matter={id:randomUUID()},create=()=>matter;
+ assert.equal(cards.followActivity(id,head.revision,create,create),matter);
+ assert.equal(cards.followActivity(id,head.revision,create,()=>{throw Error('Duplicate owner matter');}),matter);
+ head=cards.get(id,all);
+ const next=publish('approved','milestone',later,head.revision);
+ assert.equal(next.readAt,null);assert.equal(next.id,id);assert.equal(next.activity?.at,later.at);assert.equal(next.matterId,matter.id);
+ assert.deepEqual(feed('earlier'),[]);
+ assert.deepEqual(feed('today','1').map(item=>item.id),[id]);
+ assert.deepEqual(cards.history(id,{scope:all}).items.map(v=>v.evidence[0].id),[later.evidence.id,older.evidence.id,detail.evidence.id,primary.evidence.id]);
+});
+
 test('assistant cards retain scoped versions and feedback, resolve safely, and retire deleted evidence',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-assistant-cards-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-card-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};

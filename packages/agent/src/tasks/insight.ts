@@ -3,7 +3,7 @@ import {TASK_DESCRIPTOR_API_VERSION,TASK_OUTPUT_SCHEMA,type SkillDescriptor,type
 import {defaultTaskRegistry,type TaskRegistry} from './registry.js';
 
 export const INSIGHT_TASK_VERSION = '1';
-export const INSIGHT_SKILL_VERSION = '1.0.5';
+export const INSIGHT_SKILL_VERSION = '1.0.6';
 export const INSIGHT_TASK_PROFILE = {output:'personal-insight',retrieval:'archive'} as const satisfies TaskProfile;
 
 /** Scheduled Insight reviews are advisory readings of the host snapshot. A

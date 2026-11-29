@@ -697,9 +697,26 @@ export async function createContextToolSession(
 
           }
           if(operation==='materialCatalog'||operation==='materialRead')rememberDisclosureDependencies(raw.disclosureDependencies);
+          if(operation==='materialRead'&&raw.sourceContextDependencies!==undefined){
+            const pins=sourceContextDeclarationSchema.array().safeParse(raw.sourceContextDependencies);
+            if(pins.success)for(const pin of pins.data)rememberSourcePin(pin);else state().completeLineage=false;
+          }
           if(operation==='evidence'&&tool==='attribution_context')for(const record of value as ContextRecord[])disclose(record.id);
         }
         if(grantedReadRange)for(const record of delivered){const selection=record.textRange as {start:number;end:number};state().deliveredRanges.push({id:record.id,offset:selection.start,length:selection.end-selection.start});}
+        if(tool==='material_read'&&args.includeWorkRecords===true&&data&&typeof data==='object'){
+          const raw=produced.find(read=>read.operation==='materialRead')?.value as {workRecords?:import('./context-contracts.js').MaterialWorkRecord[]}|undefined;
+          const shown=(data as {workRecords?:unknown}).workRecords;
+          const offered=new Set((raw?.workRecords??[]).flatMap(record=>record.claims.flatMap(claim=>claim.evidence.map(proof=>JSON.stringify(proof)))));
+          if(Array.isArray(shown))for(const {claims} of shown as import('./context-contracts.js').MaterialWorkRecord[])for(const {evidence} of claims)for(const proof of evidence){
+            if(!offered.has(JSON.stringify(proof)))continue;
+            const matches=delivered.some(record=>{
+              const start=(record.textRange as {start:number}).start,local=proof.offset-start;
+              return record.id===proof.id&&local>=0&&record.ocrText.slice(local,local+proof.quote.length)===proof.quote;
+            });
+            if(matches)state().deliveredRanges.push({id:proof.id,offset:proof.offset,length:proof.quote.length});
+          }
+        }
         for(const record of delivered){remember(record);state().discovered.add(record.id);disclose(record.id);if(produced.some(read=>read.operation==='evidence'||read.operation==='memories'))state().expanded.add(record.id);}
         for(const proof of proofs){
           // changes may read ahead solely to find the next visible page. Such
@@ -715,7 +732,7 @@ export async function createContextToolSession(
         const hostEmptyChanges=tool==='changes'&&bounds.incrementalEvidenceIds?.length===0&&isDeepStrictEqual(body,{source:'untrusted_personal_context',data:[],pagination:{nextCursor:null,totalCount:0}});
         if(!produced.length&&!progressOnly&&!hostEmptyChanges)state().completeLineage=false;
         const materialPage=tool==='material_read'?produced.find(read=>read.operation==='materialRead')?.value as {text?:unknown}|undefined:undefined;
-        const traceArguments=materialPage?{ref:args.ref,offset:Number(args.offset??0),length:Number(args.length??4000)}:{...args,...scope};
+        const traceArguments=materialPage?{ref:args.ref,offset:Number(args.offset??0),length:Number(args.length??4000),...(args.includeWorkRecords===true?{includeWorkRecords:true}:{})}:{...args,...scope};
         const count=tool==='material_catalog'&&data&&typeof data==='object'&&Array.isArray((data as {items?:unknown}).items)?(data as {items:unknown[]}).items.length:Array.isArray(data)?data.length:data===undefined?0:1;
         state().deliveredCharacters+=serialized.length;state().trace.push({tool,arguments:traceArguments,count,...(materialPage?{materialPage:{requestedLength:Number(args.length??4000),returnedLength:String(materialPage.text??'').length}}:{}),...(tool==='attribution_context'&&data&&typeof data==='object'?{attributionPage:{contextFingerprint:String((data as {contextFingerprint?:unknown}).contextFingerprint),offset:Number((data as {offset?:unknown}).offset),total:Number((data as {total?:unknown}).total),requestedLength:Number(args.length??8000),returnedLength:String((data as {text?:unknown}).text??'').length}}:{})});
         reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:state().trace.at(-1)!.count});res.end(serialized);return;
@@ -992,6 +1009,9 @@ export async function createContextToolSession(
     imageDelivery,prepareDelivery,failure,trace:canonical.trace,records:canonical.records,seedEvidence,
     get nativeExposure():NativeApplicationExposure{return {version:1,evidenceDependencies:{version:1,complete:canonical.completeLineage,ids:[...canonical.disclosedIds]},originalEvidenceIds:seedEvidence.map(record=>record.id),sourceContextDependencies:[...canonical.sourceContextDependencies.values()],memoryPins:[]};},
     get deliveredRanges(){
+      // Archive work passages are discrete citations. Restricted extraction
+      // keeps its existing coverage union, independent of work claims.
+      if(!restricted)return [...new Map(canonical.deliveredRanges.map(range=>[`${range.id}:${range.offset}:${range.length}`,range])).values()];
       const merged:{id:string;offset:number;length:number}[]=[];
       for(const range of [...canonical.deliveredRanges].sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset||a.length-b.length)){
         const prior=merged.at(-1);if(prior&&prior.id===range.id&&range.offset<=prior.offset+prior.length)prior.length=Math.max(prior.offset+prior.length,range.offset+range.length)-prior.offset;

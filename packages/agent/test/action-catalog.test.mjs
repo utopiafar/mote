@@ -45,7 +45,7 @@ test('real calendar actions input selects the proposal task and exposes no calen
 test('insight accepts a partial host snapshot as bounded context without claiming complete coverage',()=>{
  const sourceStates=Array.from({length:35},(_,i)=>({sourceId:'generated-source-'+i,state:'ready'})),snapshot={version:2,seriesId:'generated-series',asOf:'2026-10-01T00:00:00Z',scope:{after:'2026-09-01T00:00:00Z',before:'2026-10-01T00:00:00Z',timeZone:'UTC'},coverage:{sourceStates,limitations:['generated_partial']}};
  const input={question:'Generated review',skill:'personal-insight',responseMode:'personal-insight',insightSnapshot:snapshot},prepared=prepareTaskContext(input);
- assert.equal(prepared.id,'insight');assert.equal(prepared.version,'1');assert.equal(prepared.responseMode,'personal-insight');assert.equal(prepared.skill.version,'1.0.5');
+ assert.equal(prepared.id,'insight');assert.equal(prepared.version,'1');assert.equal(prepared.responseMode,'personal-insight');assert.equal(prepared.skill.version,'1.0.6');
  const envelope=buildContextEnvelope(input,[]);assert.equal(envelope.taskId,'insight');assert.deepEqual(envelope.taskProfile,{output:'personal-insight',retrieval:'archive'});
  assert.equal(envelope.hostInsightSnapshot.coverage.sourceStates.length,30);assert.equal(envelope.hostInsightSnapshot.coverage.sourceStatesTotal,35);assert.equal(envelope.hostInsightSnapshot.coverage.sourceStatesTruncated,true);assert.match(envelope.snapshotInstruction,/do not claim complete coverage/);
  assert.equal(snapshot.coverage.sourceStates.length,35,'the host snapshot is not mutated by assembly');

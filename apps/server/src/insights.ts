@@ -1,12 +1,18 @@
 import sanitizeHtml from 'sanitize-html';
 import {z} from 'zod';
-import {skillCatalog,validateInlineCitations} from '@mote/agent';
+import {skillCatalog,validateInlineCitations,type AgentAnswer} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {StoreError} from './evidence-store.js';
 
 export type InsightArtifact={id:string;title:string;html:string;createdAt:string;skillId:string;skillVersion:string};
 export type InsightResult=QueryResult&{artifact?:InsightArtifact};
-const reportSchema=z.object({title:z.string().trim().min(1).max(200),markdown:z.string().trim().min(1).max(60000),html:z.string().trim().min(1).max(120000)}).strict();
+const passage=z.object({id:z.string().uuid(),offset:z.number().int().nonnegative().safe(),length:z.number().int().min(1).max(2000)}).strict();
+const reportSchema=z.object({title:z.string().trim().min(1).max(200),markdown:z.string().trim().min(1).max(60000),html:z.string().trim().min(1).max(120000),
+  citationPassages:passage.array().max(100).optional()}).strict();
+type ReportQuery=QueryResult&Pick<Partial<AgentAnswer>,'evidenceReadRanges'>;
+const passageError='Insight passage must match an original work citation delivered by material_read';
+const missingPassage='Insight work citation is missing its original passage';
+export const insightOutputFormat='Return {"title":"...","markdown":"...","html":"..."} inside answer. For every cited ID with workRecords evidence delivered by material_read, include citationPassages:[{id,offset,length}]. Copy the exact three coordinates from the selected supporting work evidence. Use only one passage per ID. Keep other citations as ordinary original links.';
 export const REPORT_CSP="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'";
 
 /** Static presentation only; real references and controls are rendered by the host. */
@@ -29,19 +35,36 @@ export function staticReportHtml(html:string,evidenceIds:string[]):string {
   return clean.includes('<head>')?clean.replace('<head>',`<head>${policy}`):`<!doctype html><html><head>${policy}</head><body>${clean}</body></html>`;
 }
 
-export function insightResult(result:QueryResult):InsightResult {
+export function insightResult(result:ReportQuery):InsightResult {
   let value:unknown;try{value=JSON.parse(result.answer);}catch{throw new StoreError('Insight report has an invalid structure; retry generation',502);}
   const parsed=reportSchema.safeParse(value);
   if(!parsed.success)throw new StoreError('Insight report has an invalid structure; retry generation',502);
   const ids=result.citations.map(c=>c.id);
+  const passages=new Map<string,{offset:number;length:number}>();
+  for(const {id,offset,length} of parsed.data.citationPassages??[]){
+    if(!ids.includes(id)||passages.has(id)||!result.evidenceReadRanges?.some(range=>range.id===id&&range.offset===offset&&range.length===length))
+      throw new StoreError(passageError,502);
+    passages.set(id,{offset,length});
+  }
+  const readWorkRecords=result.trace.some(step=>step.tool==='material_read'&&(step.arguments as {includeWorkRecords?:boolean}|null)?.includeWorkRecords===true);
+  if(readWorkRecords&&result.evidenceReadRanges?.some(range=>ids.includes(range.id)&&!passages.has(range.id)))
+    throw new StoreError(missingPassage,502);
   validateInlineCitations(parsed.data.markdown,ids,ids);
-  return {...result,answer:parsed.data.markdown,artifact:{id:result.runId,title:parsed.data.title,html:staticReportHtml(parsed.data.html,ids),createdAt:new Date().toISOString(),skillId:'personal-insight',skillVersion:skillCatalog().find(skill=>skill.id==='personal-insight')!.version}};
+  const {evidenceReadRanges:_ranges,...answer}=result;
+  const citations=result.citations.map(citation=>{
+    const passage=passages.get(citation.id);return passage?{...citation,passage}:citation;
+  });
+  return {...answer,citations,answer:parsed.data.markdown,artifact:{id:result.runId,title:parsed.data.title,html:staticReportHtml(parsed.data.html,ids),createdAt:new Date().toISOString(),skillId:'personal-insight',skillVersion:skillCatalog().find(skill=>skill.id==='personal-insight')!.version}};
 }
 
 /** Read-only acceptance check, usable while the provider conversation is still open. */
-export function validateInsightOutput(result:QueryResult){
+export function validateInsightOutput(result:ReportQuery){
   try{insightResult(result);}catch(error){
-    if(error instanceof StoreError&&error.statusCode===502)return {code:'insight_shape',feedback:'Return a JSON object in answer with nonempty title (<=200 characters), markdown (<=60000), and html (<=120000). Preserve exact evidence citations in both presentations.'};
+    if(error instanceof StoreError&&error.statusCode===502)return error.message===missingPassage?
+      {code:'insight_passage',feedback:'Include citationPassages for the cited work records. '+insightOutputFormat}:
+      error.message===passageError?
+      {code:'insight_passage',feedback:'Use citationPassages only for exact workRecords evidence from material_read. Copy id, offset and length exactly as provided. Each id must be cited and may appear once. Omit any unverified passage.'}:
+      {code:'insight_shape',feedback:'Return a JSON object in answer with nonempty title (<=200 characters), markdown (<=60000), html (<=120000), and optional citationPassages. Preserve exact evidence citations in both presentations.'};
     throw error;
   }
 }

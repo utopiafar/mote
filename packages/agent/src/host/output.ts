@@ -7,6 +7,7 @@ import {copyEvidencePresentation} from '../evidence-ledger.js';
 
 export function hostOutputPolicy(input: QueryInput): HostOutputInput['policy'] {
   return {responseMode: input.responseMode, skill: input.skill, taskContext: input.taskContext,
+    ...(input.structuredAnswer ? {structuredAnswer:input.structuredAnswer} : {}),
     ...(input.assistantDraft ? {assistantDraft: true} : {}),
     ...(input.assistantCurrentInstruction ? {assistantCurrentInstruction: true} : {}),
     ...(input.ownerActionTargets ? {ownerActionTargets: input.ownerActionTargets} : {}),
@@ -33,7 +34,8 @@ export function snapshotHostEvidence(source: HostEvidenceSnapshot): HostEvidence
 /** The single parse -> coverage restoration -> domain validation pipeline. */
 async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId: string; includeReadRanges?: boolean}): Promise<AgentAnswer> {
   const evidence = snapshotHostEvidence(input.evidence);
-  const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length)});
+  const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),
+    allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput)});
   const result: AgentAnswer = {
     ...parsed,
     answer: restoreMemoryCoverageKeys(parsed.answer, input.policy.taskContext),

@@ -176,7 +176,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   let catalogChangesEnabled=false;
-  const {indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,setMaterialConsumerTick}=await assembleMaterials({bootstrap,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,disableCatalogChanges:()=>{catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({bootstrap,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,disableCatalogChanges:()=>{catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
   const memories=evidenceReader.memories,{conversations}=await prepareConversations({bootstrap,store,resources,backendContext,modelAuthorizationHost});
   const usageStatistics=prepareUsageStatistics(store);
@@ -241,11 +241,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const ids=(modelContext.getStore() as ReaderQueryScope|undefined)?.sourceIds;
     return ids===undefined?undefined:modelEvidenceAuthority.selectedQuerySources(ids);
   };
-  const evidenceAgentReader=evidenceContext.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
-    exposurePolicy:new EvidenceExposurePolicy([],context=>{
+  const queryExposure=new EvidenceExposurePolicy([],context=>{
       const selected=querySources();
       return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
-    }),
+  });
+  const evidenceAgentReader=evidenceContext.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
+    exposurePolicy:queryExposure,
+    materialWorkPage:createMaterialWorkPage(queryExposure),
     assertSources:ids=>{if(readingForModel())modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
     assertEvidence:ids=>{if(readingForModel())modelAuthorizationHost.assertEvidence(ids);},
     currentOperation:()=>modelContext.getStore()?.responseMode==='memory-extraction'?'memory':'query',
@@ -326,10 +328,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   let assistantTasks:AssistantTasks|undefined;
   let assistantFollowup:AssistantFollowup|undefined;
+  let assistantOnboarding:AssistantOnboarding|undefined;
   let tickAssistantFollowup=()=>{};
   const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,input=>{
     const prepared=assistantTasks?assistantTasks.prepareQuery(assistantTasks.withTaskContext(input)):input;
-    const execute=(value:QueryInput)=>query.queryAgent(assistantFollowup?assistantFollowup.prepareQuery(value):value,'query','conversations');
+    const execute=(value:QueryInput)=>{
+      const followup=assistantFollowup?.prepareQuery(value)??value;
+      return query.queryAgent(assistantOnboarding?.prepareQuery(followup)??followup,'query','conversations');
+    };
     return assistantTasks?assistantTasks.execute(prepared,execute,pin=>{
       const select=(id?:string)=>{try{return modelSettings.select('chat',id);}catch(error){if(error instanceof ModelSettingsError&&error.code==='model_profile_missing')throw Object.assign(new ExecutionFailure('blocked','assistant_task_model_unavailable'),{cause:error});throw error;}};
       const profile=select(pin?.profileId??prepared.modelProfileId),model=pin?.model??prepared.modelOverride??profile.settings.model;
@@ -371,7 +377,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const mountGoalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks});
   contributeDomainRoutes(backendContext,{'mote.ask':{mount:(app,scope)=>{
     const owner=(req:FastifyRequest)=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);};
-    registerAssistantMatterRoutes(app,{store,matters:assistantMatters,routines:assistantRoutines,commitments:assistantCommitments,tasks:assistantTasks!,reader:evidenceReader,owner});
+    registerAssistantMatterRoutes(app,{store,matters:assistantMatters,routines:assistantRoutines,commitments:assistantCommitments,tasks:assistantTasks!,reader:evidenceReader,cards:assistantCards,owner});
     registerAssistantFollowupRoutes(app,()=>assistantFollowup!,()=>assistantChanges,owner);
     mountGoalsAndIdeas(app,owner,scope);
   }}});
@@ -381,7 +387,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
   });
-  let assistantOnboarding:AssistantOnboarding|undefined;
   const blockingMonitor=prepareBlockingMonitor(resources,diagnostics);
   // Reuse the existing Central poll; the routine does not depend on a material
   // change, and a change-feed failure cannot suppress a due occurrence.

@@ -91,6 +91,7 @@ async function fixture(t:TestContext){
 test('automatic recording review publishes quiet activities and updates the same goals and sources',async t=>{
  const f=await fixture(t),sourceId='generated-recording-topics';
  const {assistantCards:cards,assistantMatters:matters}=f.node.featureServices;
+ t.mock.method(cards as unknown as {now:()=>string},'now',()=> '2026-10-10T12:00:00.000Z');
  f.node.sources.register({id:sourceId,name:'Generated recordings',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
  f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
  const matter=matters.command({type:'create',requestId:randomUUID(),goal:'Generated delivery review',scope:all},
@@ -155,7 +156,7 @@ test('automatic recording review publishes quiet activities and updates the same
  };
  const items=async()=>(await goals())?.recordingItems as import('@mote/shared').GoalRecordingItem[];
  const feed=async()=>{
-  const response=await f.node.app.inject({url:'/api/assistant-cards?'+new URLSearchParams({kinds:'activity,briefing,artifact,discovery',window:'today',scope:JSON.stringify(all)}),headers});
+  const response=await f.node.app.inject({url:'/api/assistant-cards?'+new URLSearchParams({kinds:'activity,briefing,artifact,discovery',window:'earlier',scope:JSON.stringify(all)}),headers});
   assert.equal(response.statusCode,200,response.body);
   return response.json() as import('@mote/shared').FeedPage;
  };
@@ -166,6 +167,7 @@ test('automatic recording review publishes quiet activities and updates the same
  assert.deepEqual(initial.find(item=>item.id===planId)?.lastProgress,{summary:'The access request was submitted.',at,evidenceId:original.id});
  assert.equal(cards.get(id,all).evidence[0]?.quote,quote);
  const initialFeed=await feed();
+ assert.deepEqual(initialFeed.items[0]?.activity,{kind:'milestone',at});
  assert.deepEqual(initialFeed.items.map(item=>[item.id,item.kind,item.title,item.gist,item.evidence[0].ref,item.readAt]),
   [[activityId,'activity',activityTitle,'Requested access to delivery samples','capture:'+original.id,null]]);
  assert.deepEqual(initialFeed.categories,[{name:'Work',count:1}]);
