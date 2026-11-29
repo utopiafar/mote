@@ -213,7 +213,7 @@ class LibraryRecordsRefreshInstrumentedTest {
             assertEquals(LibraryRefreshPolicy.Action.FULL, policy.recordsChanged(after, queue.inventory().records))
             val retained = LocalStateChanges.revisions.value.records
             queue.acknowledge(seed[2], retentionDays = 1, now = 1)
-            assertEquals(0, queue.pruneUploaded(now = 86_400_002))
+            queue.recoverOrphans()
             assertTrue(queue.capture(seed[2])!!.getBoolean("uploaded")); assertEquals(6, queue.inventory().records)
             assertEquals("only the ACK rewrite mutates the retained original", 1L, LocalStateChanges.revisions.value.records - retained)
             assertEquals(LibraryRefreshPolicy.Action.FULL, policy.recordsChanged(LocalStateChanges.revisions.value.records, queue.inventory().records))

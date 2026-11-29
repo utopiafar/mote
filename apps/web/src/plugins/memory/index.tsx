@@ -3,9 +3,7 @@
  * extraction and integration work pages, deletion confirmation, version
  * history and owner-question conversations. Mounted surfaces share the
  * owner-scoped resource cache; this package exposes the same components to
- * the shell, feature panels and Search detail. Its `memories` collection tab
- * (featureId `mote.memory`) is registered through the library collection
- * registry (`plugins/library/collections.tsx`), which owns tab ordering.
+ * the shell, feature panels and Search detail.
  */
 export {Memories,MemoryDetailPage,memoryStatus} from './Memories';
 export type {Memory} from './Memories';

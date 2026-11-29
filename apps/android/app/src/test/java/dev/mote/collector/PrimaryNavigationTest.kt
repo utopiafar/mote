@@ -120,15 +120,6 @@ class PrimaryNavigationTest {
         assertEquals("a stopped observer is not called again", 2, calls)
     }
 
-    @Test fun theGlobalRecordActionOnlyBelongsToTheLightHome() {
-        for (page in listOf("overview", "actions", "archive", "files", "notes", "ask")) {
-            assertFalse("Secondary content pages do not repeat the home record action: $page", MoteNavigation.centralAllowsAdd(page))
-        }
-        for (page in listOf("settings", "connections", "devices", "plugins", "vault", "processing", "developer", "about")) {
-            assertFalse("Maintenance stays focused on $page", MoteNavigation.centralAllowsAdd(page))
-        }
-    }
-
     @Test fun localAndCentralObjectsStayInTheSamePrimaryDestination() {
         assertEquals(MoteNavigation.localTab("LIBRARY"), MoteNavigation.centralTab("archive"))
         assertEquals(MoteNavigation.localTab("NOTES"), MoteNavigation.centralTab("notes"))

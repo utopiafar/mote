@@ -3641,7 +3641,6 @@ export const english: Readonly<Record<string, string>> = {
   "当前屏幕包含你排除的应用": "The current screen contains an excluded app",
   "节点 URL 不应含路径": "Node URL must not contain a path",
   "端口必须为 1..65535": "Port must be within 1..65535",
-  "本地隐私模型仅允许手机本机 loopback 地址": "Local privacy models require a loopback address on this phone",
   "仅保存在本机 · 连接节点后可同步": "Stored on this device · Connect a node to sync",
   "等待约定同步时间 · 系统省电可能推迟后台运行": "Waiting for the scheduled sync time · Power saving may delay background work",
   "同步间隔为 1..1440 分钟": "Sync interval must be 1..1440 minutes",

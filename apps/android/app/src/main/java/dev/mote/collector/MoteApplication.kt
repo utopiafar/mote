@@ -94,7 +94,7 @@ class MoteApplication : Application() {
                     // they must not race to rebuild the same library under a longer lock.
                     val current = settings.read()
                     transport.restoreHistory(local, settings)
-                    local.pruneUploaded()
+                    // Acknowledged originals remain local until the owner releases them.
                     RetentionWorker.schedule(this@MoteApplication)
                     transport.scheduleUpload(current)
                     sources.schedule()

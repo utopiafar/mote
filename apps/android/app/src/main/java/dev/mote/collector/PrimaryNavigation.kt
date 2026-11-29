@@ -380,7 +380,6 @@ object MoteNavigation {
         MoteNavigationGroup("来源", listOf("sources", "devices", "connections", "lark")),
         MoteNavigationGroup("管理与维护", listOf("statistics", "processing", "plugins", "settings", "usage", "vault", "developer", "about", "help"))
     )
-    fun centralAllowsAdd(@Suppress("UNUSED_PARAMETER") page: String): Boolean = false
     fun centralTab(page: String): MotePrimaryTab = when (centralRoute(page)) {
         "actions", "assistant.feed", "assistant.matters", "assistant.workbench" -> MotePrimaryTab.HOME
         CHAT, "conversations" -> MotePrimaryTab.ASK

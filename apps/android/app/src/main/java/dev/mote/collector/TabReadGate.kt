@@ -109,7 +109,3 @@ internal class TabReadGate(private val steadyMs: Long = 60_000, private val maxB
         return empty
     }
 }
-
-/** The legacy home views stay compiled but unmounted until AN3, AN4 and AN7 delete them. */
-@Deprecated("Use TabReadGate", ReplaceWith("TabReadGate"))
-internal typealias HomeReadGate = TabReadGate

@@ -3641,7 +3641,6 @@ export const french: Readonly<Record<string, string>> = {
   "当前屏幕包含你排除的应用": "L'écran actuel contient une application exclue",
   "节点 URL 不应含路径": "L'URL du nœud ne doit pas contenir de chemin",
   "端口必须为 1..65535": "Le port doit être compris entre 1 et 65535",
-  "本地隐私模型仅允许手机本机 loopback 地址": "Les modèles de confidentialité locaux exigent une adresse de bouclage sur ce téléphone",
   "仅保存在本机 · 连接节点后可同步": "Enregistré sur cet appareil · Connectez un nœud pour synchroniser",
   "等待约定同步时间 · 系统省电可能推迟后台运行": "En attente de l'heure de synchronisation prévue · L'économie d'énergie peut retarder les tâches en arrière-plan",
   "同步间隔为 1..1440 分钟": "L'intervalle de synchronisation doit être de 1 à 1440 minutes",

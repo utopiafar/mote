@@ -589,10 +589,6 @@ class DurableQueue(private val dir: File, private val cipher: ByteCipher, create
         atomic(file, record.put("_uploaded", true).put("_archiveOrigin", acknowledgment.getString("origin")).put("_archiveAcknowledgment", JSONObject(acknowledgment.toString())).toString().toByteArray())
         releaseAcknowledgedStageHead(id); true
     }
-    /** Formal captures remain local after ACK, including old records with a deadline. */
-    fun pruneUploaded(now: Long = System.currentTimeMillis()): Int {
-        return 0
-    }
     /** Owner action only. The durable intent also withdraws any previously cached body. */
     internal fun releaseContent(id: String, expectedVersion: String, libraryVersion: String, authorize: () -> Unit) = guarded {
         authorize(); check(role == Role.ACTIVE)

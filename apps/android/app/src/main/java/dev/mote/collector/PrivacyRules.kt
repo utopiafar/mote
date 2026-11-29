@@ -41,12 +41,4 @@ object PrivacyRules {
         require(uri.scheme == "https" || (uri.scheme == "http" && privateHost && debugHttp && isDebug)) { MoteI18n.text("使用 HTTPS。仅 debug APK 可显式允许私有 IP 的 HTTP") }
         return value.trim().trimEnd('/')
     }
-
-    fun validateLocalReview(value: String) {
-        if (value.isBlank()) return
-        val uri = URI(value)
-        require(uri.host in setOf("localhost", "127.0.0.1", "::1", "[::1]") && uri.scheme in setOf("http", "https") && uri.rawUserInfo == null && uri.rawFragment == null) {
-            MoteI18n.text("本地隐私模型仅允许手机本机 loopback 地址")
-        }
-    }
 }

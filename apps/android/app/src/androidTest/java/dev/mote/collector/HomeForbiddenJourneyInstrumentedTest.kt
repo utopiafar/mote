@@ -100,12 +100,12 @@ class HomeForbiddenJourneyInstrumentedTest {
         check(context.getSharedPreferences("mote", Context.MODE_PRIVATE).edit().putBoolean("debugHttp", true).commit())
     }
     private fun sessionGeneration() = CentralSession.get(context).generation
-    private fun feedRead(home: Activity): Pair<UiTask, HomeReadGate> {
-        var value: Pair<UiTask, HomeReadGate>? = null
+    private fun feedRead(home: Activity): Pair<UiTask, TabReadGate> {
+        var value: Pair<UiTask, TabReadGate>? = null
         instrumentation.runOnMainSync {
             val section = shown(home).single { it.tag == "home-feed" }
             fun field(name: String) = section.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(section)
-            value = (field("task") as UiTask) to (field("gate") as HomeReadGate)
+            value = (field("task") as UiTask) to (field("gate") as TabReadGate)
         }
         return requireNotNull(value)
     }
@@ -536,7 +536,7 @@ class HomeForbiddenJourneyInstrumentedTest {
                 // come from a real re-read, never a fake empty home.
                 assertTrue("the empty-feed read reached the archive probe", fixture.probeEntered.await(15, TimeUnit.SECONDS))
                 val (task, gate) = feedRead(home)
-                val stamp = HomeReadGate::class.java.getDeclaredField("epoch").apply { isAccessible = true }.getLong(gate)
+                val stamp = TabReadGate::class.java.getDeclaredField("epoch").apply { isAccessible = true }.getLong(gate)
                 val generation = sessionGeneration()
                 DeliveryBarrier(task).use { delivery ->
                     fixture.releaseProbe.countDown()

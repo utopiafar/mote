@@ -3641,7 +3641,6 @@ export const german: Readonly<Record<string, string>> = {
   "当前屏幕包含你排除的应用": "Der aktuelle Bildschirm enthält eine ausgeschlossene App",
   "节点 URL 不应含路径": "Knoten-URL darf keinen Pfad enthalten",
   "端口必须为 1..65535": "Port muss zwischen 1 und 65535 liegen",
-  "本地隐私模型仅允许手机本机 loopback 地址": "Lokale Datenschutzmodelle erfordern eine Loopback-Adresse auf diesem Telefon",
   "仅保存在本机 · 连接节点后可同步": "Auf diesem Gerät gespeichert · Knoten verbinden, um zu synchronisieren",
   "等待约定同步时间 · 系统省电可能推迟后台运行": "Warten auf die geplante Synchronisierungszeit · Energiesparen kann Hintergrundarbeit verzögern",
   "同步间隔为 1..1440 分钟": "Synchronisierungsintervall muss 1–1440 Minuten betragen",
