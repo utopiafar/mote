@@ -38,7 +38,8 @@ test('authenticated ingestion, source history, export/import and unavailable AI 
   assert.equal((await app.inject({url:'/api/captures',headers})).json().items.length,1);
   assert.equal((await app.inject({url:'/api/captures?after=oops',headers})).statusCode,400);
   assert.equal((await app.inject({url:'/api/captures?cursor=bad',headers})).statusCode,400);
-  assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'有待办吗'}})).statusCode,503);
+  const legacy=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'有待办吗'}});
+  assert.equal(legacy.statusCode,503);assert.match(String(legacy.headers.link),/query-runs/);assert.match(String(legacy.headers.deprecation),/^@[0-9]+$/);
   const archive=(await app.inject({url:'/api/export',headers})).json();
   assert.equal((await app.inject({method:'POST',url:'/api/import',headers,payload:archive})).json().duplicates,1);
   assert.equal((await app.inject({method:'DELETE',url:`/api/captures/${f.id}`,headers})).json().deleted,1);
@@ -80,4 +81,34 @@ test('queries and insights validate and preserve device and display time zone sc
     assert.equal((await app.inject({method:'POST',url,headers,payload:{...payload,before:payload.after}})).statusCode,400);
   }
   assert.equal(seen.length,2);
+});
+
+test('the legacy Ask route can be retired without affecting durable queries or conversations',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-retired-query-')),config=testConfig(dir);
+  config.initialDocument!.server={...config.initialDocument!.server,legacySynchronousQuery:false};
+  let calls=0;
+  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async()=>{calls++;return {answer:'Generated durable reply',citations:[],trace:[],runId:randomUUID()};},close:async()=>{}}});
+  t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
+  const headers={authorization:'Bearer '+config.privateCredential!.token};
+  const legacy=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated retired query'}});
+  assert.equal(legacy.statusCode,410,legacy.body);assert.equal(legacy.json().error,'legacy_query_retired');assert.equal(calls,0);
+  const id=randomUUID(),durable=await node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated independent question'}}});
+  assert.equal(durable.statusCode,202,durable.body);assert.equal((await node.queryRuns.waitForSettlement(id)).status,'completed');
+  const main=(await node.app.inject({url:'/api/conversations/main',headers})).json().id;
+  const admitted=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:main,clientRequestId:randomUUID(),question:'Generated conversation turn',scope:{kind:'all'}}});
+  assert.equal(admitted.statusCode,202,admitted.body);
+  const messageId=admitted.json().id;
+  const deadline=Date.now()+15_000;
+  for(;;){
+    const settled=await node.app.inject({url:`/api/conversations/${main}/messages/${messageId}`,headers});
+    assert.equal(settled.statusCode,200,settled.body);
+    const message=settled.json();
+    if(message.status==='completed')break;
+    assert.ok(!['failed','cancelled'].includes(message.status),settled.body);
+    assert.ok(Date.now()<deadline,'Durable conversation did not settle');await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  const page=await node.app.inject({url:`/api/conversations/${main}?anchor=${messageId}`,headers});
+  assert.equal(page.statusCode,200,page.body);
+  assert.equal(page.json().turns.find((turn:{id:string})=>turn.id===messageId)?.result?.answer,'Generated durable reply');
+  assert.equal(calls,2);
 });

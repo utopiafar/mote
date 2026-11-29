@@ -15,7 +15,7 @@ import type {AssistantRoutines} from '../assistant-routines.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import type {ServerResources} from '../server-resources.js';
-import {conversationsConfigDomain} from '../config.js';
+import {conversationsConfigDomain,serverConfigDomain} from '../config.js';
 
 export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
   {contribution:conversationsContribution,declaration:conversationsDeclaration,replacement:conversationsReplacement},
@@ -94,6 +94,7 @@ export async function prepareQueryRuns(dependencies:QueryRunsAssemblyDependencie
     queryRuns:()=>platform.port,modelAuthorizationHost:dependencies.modelAuthorizationHost,
     availableModelConnections:dependencies.availableModelConnections,modelSettings:dependencies.modelSettings,agent:dependencies.agent,
     conversations:dependencies.conversations,conversationQueue:()=>platform.conversationQueue,
+    legacySynchronousQuery:dependencies.bootstrap.configService.current(serverConfigDomain).legacySynchronousQuery,
   })}});
   contributeDomainRoutes(dependencies.backendContext,{'mote.ask':{mount:(app:FastifyInstance)=>registerAssistantCommandRoutes(app,dependencies.assistantDrafts,dependencies.assistantTasks,dependencies.assistantOwner,dependencies.assistantRoutines)}});
   const metadata=await dependencies.bootstrap.host.acquire(queryWorkMetadataContract,started!.metadata);

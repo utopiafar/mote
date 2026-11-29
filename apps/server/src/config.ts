@@ -57,6 +57,7 @@ export const serverConfigSchema = z.object({
   profile: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/).default('default'),
   runtime: z.enum(['native', 'docker', 'unknown']).default('unknown'),
   publicUrl: endpoint(true).default(''), allowedOrigins: z.array(origin).max(100).default(['http://localhost:5173', 'http://127.0.0.1:5173']),
+  legacySynchronousQuery: z.boolean().default(true),
   token: line(8192).default(''), hostConfigFile: line().default(''),
   tunnelEnabled: z.boolean().default(false), tunnelProvider: line().default(''), tunnelProtocol: z.enum(['auto', 'http2', 'quic']).default('auto'),
   tls: z.object({ enabled: z.boolean().default(false), domain: line(255).default(''), httpPort: port.default(80), httpsPort: port.default(443) }).strict().default({}),
@@ -170,7 +171,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     };
   };
   return [
-    definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }]),
+    definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }, { path: 'legacySynchronousQuery', effect: 'restart' }]),
     definition(storageConfigDomain.id, storageConfigDomain.schema, true, [{ path: 'dataKey', sensitive: true, effect: 'migration' }, { path: 'dataDir', effect: 'migration' }, { path: 'contentEncryptionEnabled', effect: 'immediate' }]),
     definition(executionConfigDomain.id, executionConfigDomain.schema, false, [
       { path: 'interactiveConcurrency', effect: 'next-admission' }, { path: 'agentConcurrency', effect: 'next-admission' }, { path: 'llmConcurrency', effect: 'next-admission' }, { path: 'memoryConcurrency', effect: 'next-admission' }, { path: 'insightIntervalHours', effect: 'restart' },

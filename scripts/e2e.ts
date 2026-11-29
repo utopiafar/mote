@@ -14,7 +14,7 @@ import {writeMessagesResponse} from './fixtures/messages-provider.js';
 const dir=await mkdtemp(join(tmpdir(),'mote-e2e-'));const id=randomUUID();const noteId=randomUUID();let rounds=0;
 const fixtureModel=createServer(async(req,res)=>{
   let raw='';for await(const c of req)raw+=c;
-  const body=JSON.parse(raw);assert.deepEqual(body.tools.map((t:any)=>t.name).sort(),['attribution_context','capability_discover','capability_execute','delegation_cancel','delegation_capabilities','delegation_read','delegation_results','delegation_retry','delegation_submit','delegation_workspace','delegation_yield','evidence','material_catalog','material_read','memories','progress_update','read_image','search_context','skill','timeline']);
+  const body=JSON.parse(raw);assert.deepEqual(body.tools.map((t:any)=>t.name).sort(),['attribution_context','capability_discover','capability_execute','delegation_cancel','delegation_capabilities','delegation_read','delegation_results','delegation_retry','delegation_submit','delegation_workspace','delegation_yield','evidence','material_catalog','material_read','memories','progress_update','search_context','skill','timeline']);
   assert.equal(req.url,'/v1/messages');assert.equal(req.headers['x-api-key'],'synthetic-fixture');
   assert.equal(body.dsh_session_log,undefined);
   assert.ok(JSON.stringify(body.messages).includes('\\"language\\":\\"en\\"'), 'The selected language must be explicit in every model request');
@@ -57,7 +57,18 @@ try {
   await materialOrganizer.tick(20);
   const savedNote=await call(`/api/notes/${noteId}`);assert.equal(savedNote.ocrText,note.text);assert.equal(savedNote.mood,note.mood);assert.equal(savedNote.source,'note');assert.equal(savedNote.blobHash,null);
   const status=await call('/api/status');assert.equal(status.storage.captures,3);assert.equal(status.storage.blobs,1);
-  const result=await call('/api/query',{question:'What were the synthetic devices reading?'});assert.equal(result.citations[0].id,id);assert.ok(result.citations.some((c:any)=>c.id===noteId));assert.equal(rounds,5);assert.deepEqual(result.trace.map((t:any)=>t.tool),['material_catalog','material_read','material_read','evidence']);
+  const queryId=randomUUID(),admitted=await call('/api/query-runs',{id:queryId,input:{question:'What were the synthetic devices reading?'}});
+  assert.equal(admitted.id,queryId);
+  const queryPath='/api/query-runs/'+queryId,deadline=Date.now()+30_000;
+  let run=await call(queryPath);
+  while(run.status==='running'){
+    assert.ok(Date.now()<deadline,'The generated durable Ask request did not settle');
+    await new Promise(resolve=>setTimeout(resolve,25));run=await call(queryPath);
+  }
+  assert.equal(run.status,'completed',JSON.stringify(run.error));
+  const history=await call(`/api/conversations/${run.conversationId}?anchor=${run.turnId}`);
+  const result=history.turns.find((turn:{id:string})=>turn.id===run.turnId)?.result;
+  assert.ok(result);assert.equal(result.citations[0].id,id);assert.ok(result.citations.some((c:any)=>c.id===noteId));assert.equal(rounds,5);assert.deepEqual(result.trace.map((t:any)=>t.tool),['material_catalog','material_read','material_read','evidence']);
   const recovered=await fetch(base+`/api/captures/${id}/image`,{headers});assert.deepEqual(Buffer.from(await recovered.arrayBuffer()),image);
   const archive=await call('/api/export');assert.equal((await call('/api/import',archive)).duplicates,3);
   assert.equal((await call('/api/activity')).totalDurationMs,30000);
