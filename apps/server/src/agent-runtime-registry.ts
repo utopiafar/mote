@@ -261,15 +261,21 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
           input.archiveImagesEnabled=d.archiveImagesEnabled();
           const operationId=input.traceContext?.operationId??(input.traceContext?.jobId?'job:'+input.traceContext.jobId:'query:'+randomUUID());
           const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
+          // The default tools for scoped background Memory read only the granted originals.
+          const originalOnlyMemory=lane==='background'&&input.responseMode==='memory-extraction'&&
+            input.evidenceIds!==undefined&&input.hostToolSelection===undefined&&input.hostControlChannel===undefined;
           try{
-            d.retainSnapshot(input);
+            if(!originalOnlyMemory)d.retainSnapshot(input);
             const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
               assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
               return d.modelContext.run(input,()=>nativeDsh?dshSelectionBoundary(()=>inner.query(input,lease)):inner.query(input,lease));
             }));
             assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
           }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
-          finally{d.releaseSnapshot(input);d.recordTiming(input,{lane,queueWaitMs,durationMs:performance.now()-admittedAt,status});}
+          finally{
+            if(!originalOnlyMemory)d.releaseSnapshot(input);
+            d.recordTiming(input,{lane,queueWaitMs,durationMs:performance.now()-admittedAt,status});
+          }
         },input.signal?AbortSignal.any([input.signal,stop.signal]):stop.signal,input.traceContext?.operationId);
     };
     this.agents.add(wrapped);return wrapped;

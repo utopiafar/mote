@@ -31,13 +31,17 @@ const reader:ContextReader={
 };
 type FixtureAgent=QueryAgent&{settings:ModelSettings;closes:number};
 interface FixtureOptions {fileSystem?:ConfigServiceOptions['fileSystem'];profiles?:ModelProfile[]}
-function registry(createModelAgent:ModelAgentFactory,nativeDshForProfile?:AgentRuntimeRegistryDependencies['nativeDshForProfile']){
+function registry(
+  createModelAgent:ModelAgentFactory,
+  nativeDshForProfile?:AgentRuntimeRegistryDependencies['nativeDshForProfile'],
+  overrides:Partial<Pick<AgentRuntimeRegistryDependencies,'assertEvidence'|'assertEvidenceAsync'|'retainSnapshot'|'releaseSnapshot'>>={},
+){
   const dependencies:AgentRuntimeRegistryDependencies={
     codex:undefined,createModelAgent,nativeDshForProfile,
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
     agentGate:new ConcurrencyGate(1),interactiveGate:new ConcurrencyGate(1),modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
-    archiveImagesEnabled:()=>false,retainSnapshot(){},releaseSnapshot(){},agentStarted(){},recordTiming(){},
+    archiveImagesEnabled:()=>false,retainSnapshot(){},releaseSnapshot(){},agentStarted(){},recordTiming(){},...overrides,
   };
   return new AgentRuntimeRegistry(dependencies);
 }
@@ -83,6 +87,33 @@ test('the registry selects native packs only for the actual model profile identi
   }
   assert.deepEqual(selections,['selected-profile']);
   assert.deepEqual(received,[{id:'selected-profile',native:true},{id:'probe-id',native:false},{id:'file-id',native:false}]);
+});
+
+test('scoped background Memory reads keep evidence checks without opening a catalog snapshot',async t=>{
+  const events:string[]=[];
+  const runtime=registry(async()=>({
+    configured:true,
+    query:async()=>{events.push('query');return {answer:'Generated result',citations:[],trace:[]};},
+    close:async()=>{},
+  }),undefined,{
+    assertEvidenceAsync:async()=>{events.push('validate scope');},
+    assertEvidence:()=>{events.push('recheck scope');},
+    retainSnapshot:()=>{events.push('retain catalog');},
+    releaseSnapshot:()=>{events.push('release catalog');},
+  });
+  t.after(()=>runtime.close());
+  const agent=await runtime.factory(environment,reader,undefined,{kind:'profile',id:'generated-profile'});
+  const memory:QueryInput={
+    question:'Extract from the generated original',responseMode:'memory-extraction',executionLane:'background',
+    evidenceIds:['generated-original'],evidenceRanges:[{id:'generated-original',offset:0,length:42}],
+  };
+  await agent.query(memory);
+  assert.deepEqual(events.splice(0),['validate scope','recheck scope','query']);
+
+  await agent.query({question:'Find memories',executionLane:'interactive'});
+  await agent.query({...memory,hostToolSelection:['evidence']});
+  const withSnapshot=['validate scope','retain catalog','recheck scope','query','release catalog'];
+  assert.deepEqual(events,[...withSnapshot,...withSnapshot]);
 });
 
 test('a failed prepare keeps the old runtime usable and releases its partial candidate once',async t=>{
