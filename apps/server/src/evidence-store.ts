@@ -1,4 +1,4 @@
-import {retireDelegatedMemoryInputs} from './delegation-store.js';
+import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {retainConversationRoots,retainedConversationResult} from './conversation-retention.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
@@ -454,32 +454,7 @@ export class EvidenceStore {
     const ids=typeof evidence==='string'?[evidence]:evidence;
     if(!ids.length)return;
     this.invalidateConversationAnswers(ids,deleted&&preserveDialogue?'retired':deleted,releasedOriginal?.memoryFingerprints);
-    // The same evidence transaction revokes host visibility and records native
-    // cleanup. A separate process may perform retention; no process-local
-    // callback or remote request can stand in for this durable outbox.
-    const priorRevocation=this.db.prepare('SELECT generation,json,state FROM memory_provider_evidence_revocations WHERE id=?');
-    const writeRevocation=this.db.prepare("INSERT INTO memory_provider_evidence_revocations VALUES(?,?,?,'submitted') ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,json=excluded.json,state='submitted'");
-    const deletedMemories=deleted?this.db.prepare('SELECT memory_id FROM memory_dependencies WHERE evidence_id=?'):undefined;
-    const keep=Object.keys(releasedOriginal?.memoryFingerprints??{}),affectedMemories=new Set<string>();
-    // A revision makes cards stale through the existing Memory state. Preserve
-    // their exact past publication identity for owner history and later forget;
-    // it never authorizes another card or survives strict privacy deletion.
-    for(const id of ids){
-      const prior=priorRevocation.get(id),saved=prior?JSON.parse(String(prior.json)):undefined,retained=prior?.state==='submitted'?saved:undefined;
-      const retainedOriginal=releasedOriginal??(!deleted?saved?.releasedOriginal:undefined);
-      const dependent=deletedMemories?.all(id).map(row=>String(row.memory_id))??[];
-      for(const memoryId of dependent)affectedMemories.add(memoryId);
-      const memoryIds=[...new Set([...(retained?.memoryIds??[]),...dependent])].filter(memoryId=>!keep.includes(memoryId));
-      writeRevocation.run(id,Number(prior?.generation??0)+1,JSON.stringify({evidenceId:id,deleted:deleted||Boolean(retained?.deleted),memoryIds,...(retainedOriginal?{releasedOriginal:retainedOriginal}:{})}));
-    }
-    if(affectedMemories.size)retireDelegatedMemoryInputs(this.db,[...affectedMemories],keep);
-    // A file can retire thousands of anchors in one commit. Evaluate their
-    // shared Memory and checkpoint dependencies once for the whole revision.
-    const selected=JSON.stringify(ids);
-    if(deleted)this.db.prepare('DELETE FROM memories WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?))').run(selected,JSON.stringify(keep));
-    else this.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))").run(new Date().toISOString(),selected);
-    this.db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))').run(selected,selected);
-    this.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode',?) WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))").run(deleted?'evidence_deleted':'evidence_changed',selected);
+    revokeMemoryEvidence(this.db,ids,deleted,releasedOriginal);
   }
   /** Scope revocation still resolves released originals without their bodies. */
   revokeReleasedMemory(scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}}){

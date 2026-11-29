@@ -5,6 +5,7 @@ import type {FastifyInstance} from 'fastify';
 import type {CentralDomainPlugin} from '../domain-activation.js';
 import {StoreError} from '../evidence-store.js';
 import type {OwnerCalendarPort} from '../owner-calendar-instructions.js';
+import {createConversationActionHandoff} from '../owner-calendar-control.js';
 import type {ExternalCalendarPort} from '../external-calendar-contract.js';
 
 /** The input grants one concrete domain factory, never a Store, SQL connection,
@@ -65,10 +66,7 @@ export function createActionsServices(inputs:ActionsServicesInputs){
   });
   return Object.freeze({
     externalCalendar:calendarPort,
-    offerOwnerCalendar:(...args:Parameters<OwnerCalendarPort['offerOwnerCalendar']>)=>ownerCalendar().offerOwnerCalendar(...args),
-    proposeOwnerCalendar:(...args:Parameters<OwnerCalendarPort['proposeOwnerCalendar']>)=>ownerCalendar().proposeOwnerCalendar(...args),
-    acceptOwnerCalendar:(...args:Parameters<OwnerCalendarPort['acceptOwnerCalendar']>)=>ownerCalendar().acceptOwnerCalendar(...args),
-    wakeOwnerCalendar:(...args:Parameters<OwnerCalendarPort['wakeOwnerCalendar']>)=>ownerCalendar().wakeOwnerCalendar(...args),
+    conversationAction:createConversationActionHandoff(ownerCalendar),
     async prepare(){
       if(phase!=='created')throw unavailable();
       try{domain=await inputs.open();phase='prepared';}

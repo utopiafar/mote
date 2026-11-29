@@ -224,7 +224,7 @@ test('files-source factory publishes only the read-only original port and closes
   const host=new PluginHost({kind:'central',id:'generated-host'}),identity:ScopeIdentity={packageId:'generated.files',installationId:'generated-install',instanceId:'generated-files',activationId:'generated-activation',host:{kind:'central',id:'generated-host'}};
   let binding:ServiceBinding|undefined;
   t.after(async()=>{await host.close();await seed.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  const factory=createFilesSourceFactory({store,sources,archivedFiles,rawAccess:{mayReadFileVersion:()=>true,mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false}},{sweepIntervalMs:0});
+  const factory=createFilesSourceFactory(createFilesSource({store,sources,archivedFiles,rawAccess:{mayReadFileVersion:()=>true,mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false}},{sweepIntervalMs:0}));
   await host.install({identity,restartRequired:false,contributions:[filesSourceDeclaration],factory:(context)=>{
     return factory({...context,provide:(id,contract,value,revision)=>{
       const created=context.provide(id,contract,value,revision);
@@ -267,7 +267,7 @@ test('mote.files feature registration never closes the plugin-owned FileStore an
     diagnostics:{} as any,withMediaOwnerIntent:async(_id:string,task:()=>unknown)=>task(),
     withMediaOwnerBatch:async(_ids:readonly string[],task:()=>unknown)=>task(),
     setPlaybackAuthorization:(value:(req:unknown)=>boolean)=>{playback=value;},
-    filesSource:{playback:f.source.assemblyForRoutes().playback},
+    filesSource:f.source,
   }).mount(app,scope);
   await app.ready();
   await scope.close();

@@ -45,7 +45,7 @@ export interface ExecutionHandler {
  /** Trusted identities/stage only; the engine never persists arbitrary errors. */
  failureContext?:(step:ExecutionStep)=>FailureContext;
 }
-type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>boolean;resourceKeys?:string[];admit?:()=>ExecutionFailure|undefined;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>void;read:()=>T|undefined;project:(step:ExecutionStep)=>void;cached?:boolean;requireDurableResult?:boolean;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
+type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>boolean;resourceKeys?:string[];admit?:()=>ExecutionFailure|undefined;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>void;read:()=>T|undefined;project:(step:ExecutionStep)=>void;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
 type Row={id:string;operation_id:string;kind:string;pool:string;input:string;state:ExecutionState;attempts:number;available_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number};
 const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.error?{error:row.error}:{})});
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
@@ -147,6 +147,17 @@ export class ExecutionEngine {
   if(args.cursor!==undefined){clauses.push('e.rowid<?');values.push(args.cursor);}
   const limit=Math.max(1,Math.min(args.limit??50,100)),rows=this.store.db.prepare(`SELECT e.rowid AS rowid,e.* FROM ${from} ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY e.rowid DESC LIMIT ?`).all(...values,limit+1) as (Row&{rowid:number})[];
   return {items:rows.slice(0,limit).map(view),nextCursor:rows.length>limit?rows[limit-1].rowid:null};
+ }
+ /** A domain may reclassify an existing receipt as optional without
+  * recreating the step, updating attempts or scheduling another execution. */
+ reconcileActiveMembership(kinds:readonly string[],optional:(step:ExecutionStep)=>boolean|undefined){
+  const db=this.store.db;
+  const rows=db.prepare('SELECT o.operation_id AS membership_id,o.optional,e.* FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.active=1 AND e.kind IN (SELECT value FROM json_each(?))').all(JSON.stringify(kinds)) as (Row&{membership_id:string;optional:number})[];
+  const update=db.prepare('UPDATE execution_operation_steps SET optional=? WHERE operation_id=? AND step_id=? AND active=1');
+  for(const row of rows){
+   const desired=optional(view(row));
+   if(desired!==undefined&&Number(desired)!==row.optional)update.run(Number(desired),row.membership_id,row.id);
+  }
  }
  project(id:string){const step=this.get(id);if(step)this.handlers.get(step.kind)?.project?.(step);}
  private deferredLocalEffects?:Array<()=>void>;
@@ -470,19 +481,19 @@ export class ExecutionEngine {
    // Reaching a blocked prerequisite again rechecks the current handler's
    // admission (including an issued-call guard). It never reopens cancelled,
    // stale or failed work, whose explicit retry belongs to the domain owner.
-   if(current.state==='succeeded'&&options.requireDurableResult&&options.read()===undefined)throw new ExecutionFailure('permanent','memory_phase_output_missing');
+   if(current.state==='succeeded'&&options.missingDurableResultCode&&options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined)this.retry(options.id,false);
    await this.drain([options.id]);options.signal.throwIfAborted();
    const step=this.get(options.id)!,value=step.state==='succeeded'?options.read():undefined;
    if(value!==undefined)return value;
-   if(step.state==='succeeded'&&options.requireDurableResult)throw new ExecutionFailure('permanent','memory_phase_output_missing');
+   if(step.state==='succeeded'&&options.missingDurableResultCode)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    // The child owns its real retry budget. A replayable parent yields its slot
    // and budget while that child waits, including across host restarts.
    if(step.state==='waiting')throw retainFailureContext(new ExecutionFailure('waiting',step.error??'step_pending',Math.max(1,step.availableAt-this.now())),{causeStepId:step.id,causeCode:step.error??'step_pending',causeState:step.state});
    if(step.state==='stale')throw new ExecutionFailure('stale','input_changed');
    if(step.state==='cancelled')throw new ExecutionFailure('permanent','cancelled');
    if(step.state==='blocked')throw retainFailureContext(new ExecutionFailure('blocked',step.error??'step_blocked'),{causeStepId:step.id,causeCode:step.error??'step_blocked',causeState:step.state});
-   if(step.state==='failed')throw retainFailureContext(new ExecutionFailure('permanent',step.error??'step_failed',options.requireDurableResult?Math.max(0,step.availableAt-this.now()):undefined),{...failureContext(failure),causeStepId:step.id,causeCode:step.error??'step_failed',causeState:step.state});
+   if(step.state==='failed')throw retainFailureContext(new ExecutionFailure('permanent',step.error??'step_failed',options.missingDurableResultCode?Math.max(0,step.availableAt-this.now()):undefined),{...failureContext(failure),causeStepId:step.id,causeCode:step.error??'step_failed',causeState:step.state});
    if(failure)throw failure;
    throw new ExecutionFailure('waiting','step_pending',Math.max(1000,step.availableAt-this.now()));
   }finally{options.signal.removeEventListener('abort',abort);await dispose();}

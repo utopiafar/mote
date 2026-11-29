@@ -1,4 +1,6 @@
 import {randomUUID} from 'node:crypto';
+import type {ServiceBinding} from '@mote/plugin-api/contracts';
+import {centralServices} from '../plugins/central-contracts.js';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {MaterialStore} from '../materials.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
@@ -15,7 +17,7 @@ import {createSourceRuntime,createSourceRuntimeFactory,sourceRuntimeContribution
 import {bindSourceFilesForControl,createC10AuthorizationPort,createSourceRuntimeOwner} from '../source-runtime-storage.js';
 import {createCaptureOwner} from '../capture-storage.js';
 import {codingSourceContribution,codingSourceDeclaration,codingSourceReplacement,createCodingSourceFactory,createCodingSourceRoutes} from '../coding-source-plugin.js';
-import {createFilesSource,filesSourceContribution,filesSourceDeclaration,filesSourceReplacement} from '../plugins/files-source.js';
+import {createFilesSource,createFilesSourceFactory,filesSourceContribution,filesSourceDeclaration,filesSourceReplacement} from '../plugins/files-source.js';
 import {createCaptureIntake,captureIntakeContribution,captureIntakeDeclaration,captureIntakeReplacement} from '../plugins/capture-intake.js';
 import {createNotesSource,notesSourceContribution,notesSourceDeclaration,notesSourceReplacement,unavailableNotesSource} from '../plugins/notes-source.js';
 import {c10IntegrationContribution,c10IntegrationDeclaration,c10IntegrationReplacement} from '../plugins/c10-integration.js';
@@ -79,9 +81,28 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
     mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&!store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted);}catch{return false;}},
     mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false,
   }});
-  resources.defer(()=>filesPlatform.close());
-  await filesPlatform.prepare();filesPlatform.start();
-  const filesAssembly=filesPlatform.assemblyForRoutes(),files=filesAssembly.files,fileEvidence=filesAssembly.evidence,fileRawReader=filesAssembly.originalRead;
+  const filesSelected=bootstrap.selectsPlugin(filesSourceContribution.id);
+  if(!filesSelected&&bootstrap.selectsFeature('mote.files'))throw new StoreError('Required plugin files-source is not selected for mote.files',503);
+  let fileOriginalBinding:ServiceBinding|undefined;
+  if(filesSelected){
+    const handle=await bootstrap.host.install({
+      identity:{packageId:'mote.files-source',installationId:'build:files-source@1.0.0',instanceId:'files-source',activationId:randomUUID(),host:bootstrap.snapshot().host},
+      contributions:[filesSourceDeclaration],factory:createFilesSourceFactory(filesPlatform,binding=>{fileOriginalBinding=binding;}),
+    });
+    resources.defer(()=>handle.close('shutdown'));
+  }else{
+    // Capture/Notes still use the underlying file repository in a build
+    // without the Files feature, but it doesn't publish a plugin service.
+    resources.defer(()=>filesPlatform.close());
+    await filesPlatform.prepare();filesPlatform.start();
+  }
+  const filesAssembly=filesPlatform.assemblyForRoutes(),files=filesAssembly.files,fileEvidence=filesAssembly.evidence;
+  let fileRawReader=filesAssembly.originalRead;
+  if(filesSelected){
+    if(!fileOriginalBinding)throw new StoreError('Files source original-read service was not provided',503);
+    const lease=await bootstrap.host.acquire(centralServices.fileOriginalRead,fileOriginalBinding);
+    resources.defer(()=>lease.release());fileRawReader=lease.value;
+  }
   filesForAccess=files;
   bindSourceFilesForControl(sourceControl,files);
   const captureOwner=createCaptureOwner({store,sources,files,materials,memoryInputs:materialMemoryWork.inputs,memoryWork:materialMemoryWork});

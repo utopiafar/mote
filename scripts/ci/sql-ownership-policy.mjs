@@ -87,6 +87,7 @@ export const consumers={
  'plugin-control-storage.ts':'plugin-control',
  'plugin-instance-state-storage.ts':'plugin-instance-state',
  'assistant-task-steering.ts':'assistant-task-runtime',
+ 'memory-evidence-revocation.ts':'memory',
  'memory-input-authorization.ts':'memory-input-authorization',
  'memory-extraction-drafts.ts':'memory-extraction-drafts',
  'memory-phase-outputs.ts':'memory-phase-outputs',
@@ -140,6 +141,7 @@ export const consumerScopes={
  },
  'execution-engine.ts':{
   'ExecutionEngine.executeWithinTurn':'execution',
+  'ExecutionEngine.reconcileActiveMembership':'execution',
   'ExecutionEngine.preferOperationOnce':'execution',
  },
  'memory.ts':{
@@ -151,7 +153,6 @@ export const consumerScopes={
  'evidence-store.ts':{
   'EvidenceStore.projectOriginalText':'capture',
   'EvidenceStore.retireMaterialEvidenceRevisions':'material',
-  'EvidenceStore.invalidateSemanticEvidence':'memory',
  },
  'owner-questions.ts':{
   'OwnerQuestions.row':'owner-question-services',
@@ -1625,16 +1626,6 @@ export const retainedClassificationScopes=[
   "from": "apps/server/src/file-processing.ts",
   "to": "execution_operation_steps",
   "kind": "read",
-  "symbol": "03b7dbe53e65a1d1c504e26bcd4c1ffd8fdb50a20b38f1eb2adac1a8d7e251f9",
-  "scope": "FileProcessing.reconcileSummaryMembership",
-  "scopeFingerprint": "78ab0673fd68dc61dd920be7407865c0d28d517801e5fa299e52f22b1d48de11",
-  "operation": "read",
-  "completeSql": true
- },
- {
-  "from": "apps/server/src/file-processing.ts",
-  "to": "execution_operation_steps",
-  "kind": "read",
   "symbol": "94b17078e6cfdd68d8c2f040db1130b676ca86462ae31e7782c2ec570f504254",
   "scope": "FileProcessing.retry",
   "scopeFingerprint": "7fcda33af9e0abb04c2a3dcec8f3b924af29ebf14a9778226fd6d0a39029ef41",
@@ -1658,26 +1649,6 @@ export const retainedClassificationScopes=[
   "symbol": "deaeeb01fe813ca41668e997031e08331959b9334922a0d0303939f83c46a351",
   "scope": "FileProcessing.retry",
   "scopeFingerprint": "7fcda33af9e0abb04c2a3dcec8f3b924af29ebf14a9778226fd6d0a39029ef41",
-  "operation": "read",
-  "completeSql": true
- },
- {
-  "from": "apps/server/src/file-processing.ts",
-  "to": "execution_operation_steps",
-  "kind": "write",
-  "symbol": "395581133733dc3a8584136726703f864772d287171a72927cc2b3976db41507",
-  "scope": "FileProcessing.reconcileSummaryMembership",
-  "scopeFingerprint": "78ab0673fd68dc61dd920be7407865c0d28d517801e5fa299e52f22b1d48de11",
-  "operation": "update",
-  "completeSql": true
- },
- {
-  "from": "apps/server/src/file-processing.ts",
-  "to": "execution_steps",
-  "kind": "read",
-  "symbol": "03b7dbe53e65a1d1c504e26bcd4c1ffd8fdb50a20b38f1eb2adac1a8d7e251f9",
-  "scope": "FileProcessing.reconcileSummaryMembership",
-  "scopeFingerprint": "78ab0673fd68dc61dd920be7407865c0d28d517801e5fa299e52f22b1d48de11",
   "operation": "read",
   "completeSql": true
  },
