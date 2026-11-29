@@ -62,6 +62,7 @@ class LibrarySourceJourneyInstrumentedTest {
             fun shown(text:String):Boolean { var answer=false; scenario.onActivity { answer=views(it.window.decorView).filterIsInstance<TextView>().any { view->view.isShown && view.text.contains(text) } }; return answer }
             fun titleCount():Int { var count=0; scenario.onActivity { count=views(it.window.decorView).filterIsInstance<TextView>().count { view->view.isShown && view.text.toString()=="Generated B1 original.txt" } }; return count }
             fun click(text:String) { scenario.onActivity { views(it.window.decorView).filterIsInstance<TextView>().first { view->view.isShown && view.text.toString()==text }.performClick() } }
+            scenario.chooseLibraryLocation("")
             waitFor("actual joined file and distinct material") { titleCount()==1 && shown("Generated B1 organized material") && shown("中央可读") }
             scenario.refreshLibrary(); waitFor("duplicate refresh remains one exact original") { titleCount()==1 && shown("Generated B1 organized material") }
             scenario.recreate(); waitFor("B1 Activity restored") { titleCount()==1 && shown("Generated B1 organized material") }
@@ -193,7 +194,7 @@ class LibrarySourceJourneyInstrumentedTest {
                 fun count():Int { var count=0;scenario.onActivity { count=views(it.window.decorView).filterIsInstance<TextView>().count { view->view.isShown && view.text.startsWith("Generated source ") } };return count }
                 waitFor("local first page before delayed Central") { count()>=20 }
                 assertTrue("local first page waited for Central",SystemClock.elapsedRealtime()-started<2500)
-                scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.isEnabled && it.text.toString()==MoteI18n.text("加载更多来源资料") }.performClick() }
+                scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.isEnabled && it.text.toString()==MoteI18n.text("加载更多") }.performClick() }
                 waitFor("local second page while Central is still pending") { count()==25 }
                 assertTrue("local pagination waited for Central",SystemClock.elapsedRealtime()-started<3000)
             }
@@ -220,7 +221,7 @@ class LibrarySourceJourneyInstrumentedTest {
             waitFor("real offline Central still renders local source original after process restart") { var found=false;scenario.onActivity { activity ->
                 val texts=views(activity.window.decorView).filterIsInstance<TextView>()
                 found=texts.any { view->view.isShown && view.text.toString()=="Generated B1 original.txt" }
-                if(!found)texts.firstOrNull { it.isShown && it.isEnabled && it.text.toString()==MoteI18n.text("加载更多来源资料") }?.performClick()
+                if(!found)texts.firstOrNull { it.isShown && it.isEnabled && it.text.toString()==MoteI18n.text("加载更多") }?.performClick()
             };found }
         }
         ActivityScenario.launch<FileContentActivity>(Intent(context,FileContentActivity::class.java).putExtra("sourceId",source).putExtra("externalId",external).putExtra("sourceRevision",revision)).use { scenario ->
