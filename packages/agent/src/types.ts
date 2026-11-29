@@ -84,6 +84,8 @@ export interface AgentAnswer {
   /** A model-proposed goal only. The host binds identity, scope, revision and
    * capabilities and decides whether any command is available. */
   draftProposal?:import('@mote/shared').AssistantDraftProposal;
+  /** Model selection only. The Memory owner authorizes and processes the original. */
+  rememberCurrentMessage?: true;
   answer: string;
   citations: Citation[];
   trace: ToolTrace[];

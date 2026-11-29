@@ -35,6 +35,7 @@ import {memoryIntegrationImageInputs} from '../memory-image-grants.js';
 import type {MemoryStrategies} from '../memory-strategies.js';
 import type {MemoryRecipeSettings} from '../memory-recipe-settings.js';
 import type {MemoryAutomation} from '../memory-automation.js';
+import {createConversationMemory} from '../conversation-memory.js';
 import {createMemoryAutomationAdmission,memoryAutomationAdmissionContribution,memoryAutomationAdmissionDeclaration,memoryAutomationAdmissionReplacement} from '../plugins/memory-automation-admission.js';
 import {createMemoryProviderAdapters,memoryProviderAdaptersContribution,memoryProviderAdaptersDeclaration,memoryProviderAdaptersReplacement} from '../plugins/memory-provider-adapters.js';
 import {createMemoryStrategySettings,memoryStrategySettingsContribution,memoryStrategySettingsDeclaration,memoryStrategySettingsReplacement,type MemoryStrategySettingsPlatform} from '../plugins/memory-strategy-settings.js';
@@ -167,6 +168,7 @@ export interface MemoryRuntimeDependencies {
   readonly topics:LateBinding<MemoryTopics>;
   /** Publishes catalog changes only during the active lifecycle. */
   readonly topicsCanPublish:()=>boolean;
+  readonly conversationAvailable:()=>boolean;
   readonly scheduleMemoryTopics?:boolean;
   readonly understand?:MemoryPhasePorts['understand'];
   readonly query:(input:QueryInput)=>Promise<QueryResult>;
@@ -273,6 +275,8 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   memoryPhasePipeline.prepare();memoryPhasePipeline.start();
   resources.defer(()=>memoryPhasePipeline.close());
   const memoryPipeline=memoryPhasePipeline.pipeline,reviewExtraction=memoryPhasePipeline.review;
+  const conversationMemory=createConversationMemory({store,pipeline:memoryPipeline,modelAuthorizationHost,diagnostics,
+    enabled:()=>dependencies.conversationAvailable()&&memoryBindingControl.accepting()&&agent.configuredFor(modelSettings.select('memory').id)});
   memoryRecipeSettings.onChange=()=>materialMemoryWork.inputs.revokeDisabled();
   memoryRecipeSettings.onApplied=()=>materialMemoryWork.reconcile(memoryPipeline);
   materialMemoryWork.reconcile(memoryPipeline);
@@ -320,5 +324,5 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       registerMemoryAssociationRoutes(app,assistantCommitments,request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);});
     },
   })});
-  return Object.freeze({memoryBindings,memoryBindingControl,memoryAdapters,memoryProviderAdapters,memoryPublication,memoryPipeline,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryControl,memoryIntegrationSettings,memoryStrategySettings,memoryTopics,memoryTopicsService,memoryLifecycleService,memoryPublicationService:memoryPublicationPlatform});
+  return Object.freeze({memoryBindings,memoryBindingControl,memoryAdapters,memoryProviderAdapters,memoryPublication,memoryPipeline,conversationMemory,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryControl,memoryIntegrationSettings,memoryStrategySettings,memoryTopics,memoryTopicsService,memoryLifecycleService,memoryPublicationService:memoryPublicationPlatform});
 }

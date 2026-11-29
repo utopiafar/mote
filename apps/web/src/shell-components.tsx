@@ -4,11 +4,12 @@ import {originalReferenceRoute,rememberOriginalReturn} from './ask-original-refe
 import {confirmNavigation} from './unsaved';
 import {ActionResults} from './plugins/work/ActionResults';
 import {NoteOrigin,NoteAttachments} from './NoteOrigin';
+import {conversationTurnRoute} from './plugins/ask/conversation-origin';
 import {StructuredObservation} from './StructuredObservation';
 import {ImageProgress} from './ImageProgress';
 import {Loading,MoteMark} from './Loading';
 import {recordDescriptions} from './note-material-render';
-import {formatEvidenceRef} from '@mote/shared';
+import {formatEvidenceRef,moteConversationSourceId,parseDeepLinkHash} from '@mote/shared';
 import {memorySourceRoute} from './memory-source-route';
 import {evidenceLocation,readEvidenceLocation} from './plugins/reader/evidence-route';
 import { decodeSourceText,captureOcrState,parseEvidenceRef,systemEventText,type CapturePreview } from '@mote/shared';
@@ -521,6 +522,8 @@ export function EvidenceDialog({
   const sourceBody=capture?.evidencePresentation==='source-record-json-v1'?decodeSourceText(capture.evidencePresentation,capture.ocrText):undefined;
   const mediaBody=useMediaEvidenceText(api,capture);
   const readableText=mediaBody.body?.text??(sourceBody?.kind==='source'?sourceBody.text:capture?.ocrText);
+  const originalTurn=capture?.source==='message'&&capture.provenance?.sourceId===moteConversationSourceId?
+    parseDeepLinkHash(capture.provenance.uri):undefined;
   const bodyPassage=readableText&&readableText===capture?.ocrText?location?.passage:undefined;
   const passageStart=bodyPassage?.offset??0,passageEnd=passageStart+(bodyPassage?.length??0);
   const splitsPair=(at:number)=>at>0&&at<(readableText?.length??0)&&/[\uD800-\uDBFF]/.test(readableText![at-1])&&/[\uDC00-\uDFFF]/.test(readableText![at]);
@@ -599,7 +602,9 @@ export function EvidenceDialog({
                   {!mediaBody.loading&&mediaBody.body&&(mediaBody.body.speaker!==undefined||mediaBody.body.speakerAttribution)&&<p className="field-note evidence-speaker">{mediaBody.body.speakerAttribution?moteText('已确认说话人：{0}',mediaBody.body.speakerAttribution.name):recordingSpeaker(mediaBody.body.speaker,false)}</p>}
                   {mediaBody.loading?<Loading/>:capture.metadata?.uiPage?.version === 3 ? <StructuredObservation page={capture.metadata.uiPage}/> : <pre>
                     {capture.source==='media'?mediaExplanation:capture.source === 'activity' ? activityExplanation : systemEventText(capture.metadata) || highlighted || readableText || (capture.provenance?.deleted ? moteText("来源已报告删除；本次只保留来源元数据。") : capture.provenance?.layer === 'reference' ? moteText("此来源仅保留引用与元数据，未导入正文。") : presentation?.nativeFile&&capture.provenance?.layer==='original'?moteText("原件单独保存；转写与摘要见上方。"):capture.blobHash ? moteText("暂无文字。") : moteText("此记录没有正文。"))}
-                  </pre>} </>}
+                  </pre>}
+                  {originalTurn?.kind==='conversation'&&<a className="text-button" href={conversationTurnRoute(originalTurn.id,capture.id)}>{moteText('查看原始对话与轮次')}</a>}
+                  </>}
                   <ActionResults api={api} evidenceId={capture.id}/>
                   {(capture.source==='media'||capture.metadata?.media)&&<MediaSnapshot media={capture.metadata?.media} observedAt={capture.metadata?.observedAt??capture.capturedAt} screenLocked={capture.metadata?.state?.screenLocked} collection={capture.privacy.collection}/>}
                   <NoteAttachments api={api} capture={capture} onOpen={onOpen}/>

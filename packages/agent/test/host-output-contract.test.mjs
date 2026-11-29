@@ -61,6 +61,20 @@ function fixture(overrides = {}) {
   return {deps, calls, events, cleanupErrors, assembly, disposers, get port() { return port; }, revoke() { active = false; }, stop() { scope.abort(); }, revokeLease(service) { leaseControllers.get(service).abort({kind: 'revoked'}); }, create: () => createHostRunSession(deps, assembly)};
 }
 
+test('the same answer can nominate an owner message only when the Host requests a Memory selection',async()=>{
+  for(const [selectChatMemory,choice,accepted] of [[true,true,true],[true,false,undefined],[true,'true',undefined],[undefined,true,undefined]]){
+    const input={question:'Generated owner message',selectChatMemory};
+    const schema=assembleHostContext(input,[],1024).outputSchema;
+    assert.equal(schema.required.includes('rememberCurrentMessage'),selectChatMemory===true);
+    const f=fixture({input,run:async()=>outcome(JSON.stringify({answer:'Generated reply',citationIds:[],rememberCurrentMessage:choice}))});
+    const result=await (await f.create()).execute();
+    assert.equal(result.answer,'Generated reply');
+    assert.equal(result.rememberCurrentMessage,accepted);
+    assert.equal(f.calls.filter(call=>call==='run').length,1);
+    assert.ok(!f.calls.includes('repair'));
+  }
+});
+
 test('shared tool and domain authority is checked once per boundary and again after lease release',async()=>{
   const f=fixture();let checks=0,checkedAfterRelease=false;
   f.deps.tools.assertCurrent=()=>{checks++;if(f.calls.includes('release:mote.agent.runtime'))checkedAfterRelease=true;};

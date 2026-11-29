@@ -40,6 +40,7 @@ const singleAnchor=(value:{anchorEvidenceIds?:string[];anchorMaterialRef?:string
 export const conversationMessageInputSchema=z.object(conversationMessageFields).strict().refine(singleAnchor,{message:'Choose one anchor'})
   .refine(value=>!value.supplementTaskId||!(value.attachmentIds?.length||value.anchorEvidenceIds||value.anchorMaterialRef||value.modelProfileId||value.modelOverride),{message:'Task supplements use the original task scope and model'});
 export type ConversationMessageInput=z.infer<typeof conversationMessageInputSchema>;
+export const moteConversationSourceId='mote.conversations';
 export const conversationMessageStateSchema=z.enum(['accepted','queued','running','completed','failed','cancelled']);
 export const conversationSteeringSchema=z.object({targetMessageId:uuid,targetRunId:z.string().min(1).max(200),state:z.enum(['pending','accepted','continuation','unknown','cancelled'])}).strict();
 export const conversationTaskSteeringSchema=z.object({targetTaskId:uuid,targetOperationId:z.string().min(1).max(512),targetRevision:revision,scope:queryScopeSchema,origin:z.object({conversationId:uuid,turnId:uuid}).strict().optional(),state:conversationSteeringSchema.shape.state}).strict();

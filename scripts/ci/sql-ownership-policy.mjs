@@ -145,7 +145,11 @@ export const consumerScopes={
  'memory.ts':{
   'MemoryStore.dependenciesByEvidence':'memory',
  },
+ 'memory-control.ts':{
+  hostAutomaticJobs:'memory',
+ },
  'evidence-store.ts':{
+  'EvidenceStore.projectOriginalText':'capture',
   'EvidenceStore.retireMaterialEvidenceRevisions':'material',
   'EvidenceStore.invalidateSemanticEvidence':'memory',
  },
@@ -246,7 +250,10 @@ export const consumerScopes={
   'AssistantTasks.byConversation':'assistant-task-storage',
   'AssistantTasks.stopInConversation':'assistant-task-storage',
  },
- 'conversations.ts':{'Conversations.newestIndependentScope':'conversation-turn-storage'},
+ 'conversations.ts':{
+  'Conversations.newestIndependentScope':'conversation-turn-storage',
+  'Conversations.deleteOwnerMessageOriginals':'conversation-turn-storage',
+ },
  'processing-runtime.ts':{
   "ProcessingRuntime.enqueue": "processing-runtime",
   "ProcessingRuntime.completePolicy": "processing-runtime",
@@ -2132,9 +2139,9 @@ export const nonSqlCalls=[
    "occurrence": 1,
    "callFingerprint": "a15f54de6ed5c2de279f62007d8cdc008819b82814105588ad9ce4fffbefc438",
    "scopeFingerprint": "cb82a9709a250839c33db996619ec7020da0514600acd65ff64c7983f9892e92",
-   "queryRunsFingerprint": "0020572e46126aa45ba9b48ca4bd473be185d6f355483ac8134243ae4f56ccc5",
+   "queryRunsFingerprint": "540b3728dd1e7e5e73573846c74cfb0370f11ab6577c460544e50fe0f6522f73",
    "queryAssemblyFingerprint": "cc3a3fe08c1ec5c73c1e8727baa45f4dc806c8877cf5ba316da723b346ae2f73",
-   "hostFingerprint": "653e7156cc23a1bb9722144be4dda3c070d7457c6a66491a2dc1c7f977d81367",
+   "hostFingerprint": "2cc13fed60e1109a41b7f0004b799595b6e6ff08bdfae17881ca97243c0b7c99",
    "memoryAssemblyFingerprint": "4e43052f63a33cd9ace516a8fd15a5014f523d996941eebf024611e22dd86705",
    "lifecycleFingerprint": "4f89c902c1471d00c6d7ca0f001894998918aaec22cb047004986cc1d0d7bf18",
    "definitionFingerprint": "2297635951754863c6388ee6a479d3f10c4b425f2a35a905f2a735a9aef352f6",

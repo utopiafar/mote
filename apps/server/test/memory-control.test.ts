@@ -27,12 +27,16 @@ test('Memory control counts real receipt claims separately from manual queued jo
  const receive=(id:string)=>sources.upsert('generated',{externalId:id,revision:'1',observedAt:'2026-09-15T01:00:00Z',text:'Generated original '+id,kind:'message',layer:'original'});
  await receive('unclaimed');const admitted=await receive('admitted');automatic=false;const historical=await receive('manual');automatic=true;
  const job=pipeline.create({evidenceIds:[admitted.id],automaticGrant:{sourceId:'generated',inputKey:admitted.id,scope:DEFAULT_MEMORY_INPUT_SCOPE}}),manual=pipeline.create({evidenceIds:[historical.id]});
+ const hostJob=pipeline.create({evidenceIds:[historical.id]},{activateAutomatically:(_id,enqueue)=>enqueue()});
+ assert.equal(hostJob.activationRequired,false);
+ assert.ok(hostJob.batches.every(batch=>executor.get(batch.id)?.state==='waiting'));
  store.db.exec('BEGIN IMMEDIATE');assert.equal(grants.claim('generated',admitted.id,job.id),true);store.db.exec('COMMIT');
- assert.deepEqual(control.counts(),{queued:2,running:0,checkpointed:0,resultUnknown:0});
- assert.equal(control.pendingTail(),2,'the binding tail retains both durable jobs, not unclaimed receipt count');
+ assert.deepEqual(control.counts(),{queued:3,running:0,checkpointed:0,resultUnknown:0});
+ assert.equal(control.pendingTail(),3,'the binding tail counts durable jobs and excludes unclaimed receipts');
  const stop={expectedRevision:automation.state().revision,operationId:randomUUID()};
  assert.equal(automation.command('stop',stop).state,'paused');
  assert.equal(pipeline.get(job.id).status,'cancelled');assert.equal(pipeline.get(job.id).cancellationCause,'authority');
+ assert.equal(pipeline.get(hostJob.id).status,'cancelled');assert.equal(pipeline.get(hostJob.id).cancellationCause,'authority');
  assert.equal(pipeline.get(manual.id).status,'queued','automatic stop must retain independent manual work');
  assert.deepEqual(control.counts(),{queued:0,running:0,checkpointed:0,resultUnknown:0});assert.equal(control.pendingTail(),1);
  const revision=automation.state().revision;automation.command('stop',stop);assert.equal(automation.state().revision,revision);assert.equal(pipeline.get(manual.id).status,'queued');

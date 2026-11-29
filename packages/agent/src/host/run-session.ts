@@ -9,7 +9,7 @@ import {AgentInputError, AgentProviderError, AgentResponseError, AgentTimeoutErr
 import {AgentYieldError} from '../host-controls.js';
 import {ContextToolError} from '../tool-errors.js';
 import type {HostToolAttemptObservation} from '../query-contracts.js';
-import {systemInstructions} from '../instructions.js';
+import {CHAT_MEMORY_SELECTION_INSTRUCTIONS,systemInstructions} from '../instructions.js';
 import {assembleContext, taskTools} from '../task-context.js';
 import {prepareTaskContext} from '../tasks/context-assembly.js';
 import {contextToolDefinitions} from '../tool-contributions.js';
@@ -67,6 +67,7 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
     ...(input.assistantDraft ? {draft: input.assistantCurrentInstruction
       ? 'Use draft:null, a goal-only proposal, {goal,input:"current-instruction"} for a self-contained owner task, or {goal,input:"current-archive-task",archiveScope:{sourceIds,after,before}} for an explicitly requested, bounded archive task. Use null for unneeded filters and select sources only from the authorized catalog. Follow the current Action contract only for a permitted listed target.'
       : 'The host output schema requires draft: null or one object with exactly goal. Do not add requestId, revision, scope, capability, task or action fields. Set draft to null when no concrete follow-up is warranted.'} : {}),
+    ...(input.selectChatMemory&&responseMode==='answer'?{memorySelection:CHAT_MEMORY_SELECTION_INSTRUCTIONS}:{}),
     ...((input.responseMode ?? (input.skill ? 'other' : 'answer')) === 'answer' ? {presentation: 'The answer string must be the user-facing prose or Markdown itself. Do not serialize a title/markdown/html object inside it, and do not generate a duplicate HTML report.'} : {}),
     ...(error.reason === 'output_limit' ? (requiresToolUse
       ? {outputBudget: maxTokens, recovery: 'The previous response exhausted the output budget. Call read_image for the exact image id first, then return a materially shorter, complete interpretation using only evidence already retrieved. Select fewer supported claims and representative citations rather than enumerating every record. Preserve uncertainty and coverage limits. Do not continue the truncated fragment or abbreviate evidence IDs.'}

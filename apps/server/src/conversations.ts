@@ -5,6 +5,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import type {QueryInput} from '@mote/agent';
 import type {HostSteeringTarget} from '@mote/agent';
 import type {QueryResult,QueryScope} from '@mote/shared';
+import {moteConversationSourceId} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import {combineDependencies,resolveDependencies,historyEvidenceDependencies} from './conversation-lineage.js';
 import {SourceContextStore} from './source-context.js';
@@ -431,9 +432,19 @@ export class Conversations {
     });
   }
 
+  private deleteOwnerMessageOriginals(id:string){
+    const turns=this.store.db.prepare('SELECT id FROM conversation_turns WHERE conversation_id=?').all(id);
+    for(const original of this.store.evidenceMetadata(turns.map(turn=>String(turn.id)))){
+      if(original.source==='message'&&original.provenance?.sourceId===moteConversationSourceId&&original.provenance.externalId===original.id){
+        this.store.deleteInTransaction(original.id);
+      }
+    }
+  }
+
   delete(id:string) {
     const db=this.store.db;db.exec('SAVEPOINT delete_conversation');
     try{
+      this.deleteOwnerMessageOriginals(id);
       // Public status messages can contain derived facts; remove them with the dialogue.
       if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get())db.prepare("DELETE FROM query_runs WHERE json_extract(json,'$.conversationId')=?").run(id);
       const deleted=Number(db.prepare('DELETE FROM conversations WHERE id=?').run(id).changes);
