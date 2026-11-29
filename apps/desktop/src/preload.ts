@@ -1,11 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
-  askWorkspaceChannels, captureChannels, capabilityPublisherChannels, chromeChannels,
+  captureChannels, capabilityPublisherChannels, chromeChannels,
   customPageChannels, deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
   localStorageBackupChannels, notesChannels, pushChannels, sourcesChannels,
   systemToolsChannels, workHistoryWorkspaceChannels,
 } from './desktop-ipc-channels';
-import type { DesktopApi, Status } from './contracts';
+import type { ClientPage, DesktopApi, Status } from './contracts';
 
 /** The renderer bridge names only channels declared by the build inventory;
  * plugin scopes and host primitives enforce sender, frame and capability. */
@@ -23,7 +23,6 @@ const api: DesktopApi = {
   syncHistoryContents: input => ipcRenderer.invoke(workHistoryWorkspaceChannels.syncHistoryContents,input),
   syncHistoryContent: (runId,key,chunkOffset,includeImage) => ipcRenderer.invoke(workHistoryWorkspaceChannels.syncHistoryContent,runId,key,chunkOffset,includeImage),
   syncHistoryPending: () => ipcRenderer.invoke(workHistoryWorkspaceChannels.syncHistoryPending),
-  ask: (command, input) => ipcRenderer.invoke(askWorkspaceChannels.request, command, input),
   storageStatistics: () => ipcRenderer.invoke(hostChannels.storageStatistics),
   language: () => ipcRenderer.invoke(deviceSettingsChannels.language),
   setLanguage: preference => ipcRenderer.invoke(deviceSettingsChannels.setLanguage, preference),
@@ -37,7 +36,7 @@ const api: DesktopApi = {
   setupChromeCapture: () => ipcRenderer.invoke(chromeChannels.setup),
   installedApplications: () => ipcRenderer.invoke(hostChannels.installedApplications),
   onNavigate: callback => {
-    const handler = (_event: Electron.IpcRendererEvent, page: 'overview' | 'notes' | 'sources' | 'settings' | 'central') => callback(page);
+    const handler = (_event: Electron.IpcRendererEvent, page: ClientPage) => callback(page);
     ipcRenderer.on(pushChannels.navigate, handler);
     return () => ipcRenderer.removeListener(pushChannels.navigate, handler);
   },

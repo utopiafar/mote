@@ -1,5 +1,37 @@
 [
   {
+    "rule": "server-plugins-no-store",
+    "from": "apps/server/src/plugins/archive-export.ts",
+    "to": "apps/server/src/evidence-store.ts",
+    "kind": "type",
+    "symbol": "EvidenceStore",
+    "reason": "Existing portable archive route types the Vault dependency as the concrete store pending its Vault facade."
+  },
+  {
+    "rule": "server-plugins-no-store",
+    "from": "apps/server/src/plugins/memory-private-storage.ts",
+    "to": "apps/server/src/evidence-store.ts",
+    "kind": "type",
+    "symbol": "EvidenceStore",
+    "reason": "Existing Memory retirement and private storage code types its persistence dependency as the concrete store."
+  },
+  {
+    "rule": "server-plugins-no-store",
+    "from": "apps/server/src/plugins/memory-publication.ts",
+    "to": "apps/server/src/evidence-store.ts",
+    "kind": "type",
+    "symbol": "EvidenceStore",
+    "reason": "Existing Memory publication transactions type their persistence dependency as the concrete store."
+  },
+  {
+    "rule": "server-plugins-no-store",
+    "from": "apps/server/src/plugins/vault-platform.ts",
+    "to": "apps/server/src/evidence-store.ts",
+    "kind": "runtime",
+    "symbol": "EvidenceStore",
+    "reason": "The built-in Vault platform owns construction and disposal of the shared evidence store."
+  },
+  {
     "rule": "analyzable-module-reference",
     "from": "apps/server/src/file-processors.ts",
     "to": "[dynamic] isAbsolute(specifier)?pathToFileURL(specifier).href:specifier",

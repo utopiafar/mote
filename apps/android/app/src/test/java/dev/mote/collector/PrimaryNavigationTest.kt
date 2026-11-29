@@ -138,11 +138,11 @@ class PrimaryNavigationTest {
     }
 
     @Test fun groupedNavigationKeepsEveryExistingCentralCapabilityReachable() {
-        val registered = setOf("overview", "activity", "archive", "ask", "notes", "materials", "coding", "timeline", "files", "memories", "insights",
+        val registered = setOf("activity", "archive", "ask", "notes", "materials", "coding", "timeline", "files", "memories", "insights",
             "actions", "agentView", "sources", "devices", "connections", "lark", "statistics", "processing", "plugins", "settings",
             "usage", "vault", "developer", "about", "imports", "help", "assistant.workbench", "assistant.feed", "assistant.matters")
         val grouped = MoteNavigation.groups.flatMap { it.pages }
-        assertEquals("Ask has its own destination; legacy Coding status is reached contextually", registered - setOf("ask", "coding"), grouped.toSet())
+        assertEquals("Chat is the home destination; legacy Coding status is reached contextually", registered - "coding", grouped.toSet())
         assertEquals("A capability has one canonical utility menu location", grouped.size, grouped.toSet().size)
         assertFalse(MoteNavigation.libraryBrowsePages.contains("coding"))
         assertEquals(MotePrimaryTab.LIBRARY, MoteNavigation.centralTab("coding"))
@@ -165,13 +165,24 @@ class PrimaryNavigationTest {
             assertEquals("archive", MoteNavigation.centralParent(page))
             assertEquals(MoteNavigation.centralTab(page), MoteNavigation.centralTab(MoteNavigation.centralParent(page)!!))
         }
-        assertEquals("overview", MoteNavigation.centralParent("actions"))
-        assertEquals("overview", MoteNavigation.centralParent("assistant.workbench"))
+        assertEquals(MoteNavigation.CHAT, MoteNavigation.centralParent("actions"))
+        assertEquals(MoteNavigation.CHAT, MoteNavigation.centralParent("assistant.workbench"))
         assertEquals("about", MoteNavigation.centralParent("settings"))
         assertEquals("about", MoteNavigation.centralParent("plugins"))
         assertEquals("about", MoteNavigation.centralParent("extensions"))
         listOf("overview", "archive", "ask", "about").forEach { assertNull(MoteNavigation.centralParent(it)) }
-        assertNull("The conversation list returns to its host home, not Central overview", MoteNavigation.centralParent("conversations"))
+        assertNull("The conversation list returns to its host home", MoteNavigation.centralParent("conversations"))
+    }
+
+    @Test fun retiredOverviewLinksOpenTheCurrentChat() {
+        val pages = CentralScreens.pages.map { it.first }.toSet()
+        assertFalse("overview" in pages)
+        for (route in listOf("overview", "chat", MoteNavigation.CHAT)) {
+            assertEquals(MoteNavigation.CHAT, MoteNavigation.centralRoute(route))
+            assertEquals(MotePrimaryTab.ASK, MoteNavigation.centralTab(route))
+            assertEquals(MoteNavigation.CHAT, CentralWorkPresentation.destination(route, pages))
+        }
+        assertEquals("archive", MoteNavigation.centralRoute("archive"))
     }
 
     @Test fun offlineNotesAndExistingRecordsNeverBecomeAnEmptyFirstUseScreen() {

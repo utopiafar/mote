@@ -244,9 +244,9 @@ document.addEventListener('keydown', event => {
 });
 desktopApi.onNavigate?.(page => {
   if(page==='capture-start'){if(showPage('screen',true,true))byId('start').click();}
-  else if (page === 'central') openCentral('overview');
+  else if (page === 'central') openCentral('ask');
   // The host has already revealed the local window for these requests.
-  else if (page !== 'overview' && page !== localWindowSettings && pageNames.includes(page)) showPage(page);
+  else if (page !== localWindowSettings && pageNames.includes(page)) showPage(page);
 });
 
 function feedback(message: string, success = false): void {

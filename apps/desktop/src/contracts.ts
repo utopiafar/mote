@@ -3,6 +3,7 @@ export type SyncMode = 'realtime' | 'interval' | 'batch' | 'manual';
 export interface SyncStatus { uploadBytesPerSecond?: number; state: 'unconfigured' | 'idle' | 'waiting' | 'uploading' | 'error' | 'manual'; mode: SyncMode; message: string; nextUploadAt?: string; lastUploadAt?: string; pendingRecords: number; localBacklogUnbound?: boolean }
 export interface CollectionMode { duration: boolean; screenshots: boolean; structured: boolean }
 export type Platform = 'macos' | 'windows' | 'linux';
+export type ClientPage = 'notes' | 'sources' | 'settings' | 'capture-sync' | 'central' | 'capture-start' | 'permissions' | 'storage' | 'sync' | 'connection';
 export type Rectangle = { x: number; y: number; width: number; height: number };
 export interface Config {
   uploadGate?: import('./contracts/settings').UploadGateConfig;
@@ -102,8 +103,6 @@ export interface DesktopApi {
   syncHistoryContents(input: import('./contracts/sync-history').SyncHistoryContentQuery): Promise<import('./contracts/sync-history').SyncHistoryContentPage>;
   syncHistoryContent(runId: string, key: string, chunkOffset?: number, includeImage?:boolean): Promise<import('./contracts/content').SyncContent>;
   syncHistoryPending(): Promise<{source:import('./contracts/sync-history').SyncSource;pending:number;review:number;blocked:number;retrying:number}[]>;
-  /** Transitional preload bridge for the removed Ask workspace; MC2 removes it with the old renderer. */
-  ask(command: 'reference' | 'history' | 'runs' | 'main' | 'settings' | 'new-conversation' | 'conversation' | 'run' | 'start' | 'cancel' | 'login' | 'logout' | 'login-browser', input?: {id?: string; question?: string; conversationId?: string; token?: string; cursor?: string; durationMs?: number}): Promise<unknown>;
   permissionStatus(): Promise<import('./contracts/permissions').PermissionStatus>;
   permissionSettings(kind: import('./contracts/permissions').PermissionKind): Promise<void>;
   requestPermission(kind: import('./contracts/permissions').PermissionKind): Promise<void>;
@@ -119,7 +118,7 @@ export interface DesktopApi {
   captureDetail(location: import('./contracts/content').CaptureLocation, id: string): Promise<import('./contracts/content').BrowserDetail>;
   captureImage(location: import('./contracts/content').CaptureLocation, id: string, thumbnail: boolean): Promise<string>;
   installedApplications(): Promise<{ appId: string; appName: string; appVersion?: string }[]>;
-  onNavigate(callback: (page: 'overview' | 'notes' | 'sources' | 'settings' | 'central' | 'capture-start' | 'permissions' | 'storage' | 'sync' | 'connection') => void): () => void;
+  onNavigate(callback: (page: ClientPage) => void): () => void;
   previewConnection(input: string): Promise<import('./contracts/connection').ConnectionPreview>;
   importConnection(kind: 'json' | 'qr'): Promise<{ canceled: boolean; preview?: import('./contracts/connection').ConnectionPreview }>;
   cancelConnection(): Promise<void>;

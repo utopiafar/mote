@@ -39,7 +39,7 @@ async function run(){
   const js=code=>wc.executeJavaScript(code);
   const click=label=>js(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(e=>e.textContent.trim()===${JSON.stringify(label)});if(!b||b.disabled)return false;b.click();return true;})()`);
   await window.loadURL(url);await js(`localStorage.setItem('mote.record-layout','grid');sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({url:'',token}))});location.reload()`);
-  await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'connected UI');
+  await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'connected UI');
   assert.ok(await click('资料库'));await until(()=>js(`!!document.querySelector('.section-tabs')`),'library');assert.ok(await click('片段'));
   await until(()=>js(`location.hash==='#/library?view=segments'&&!!document.querySelector('.timeline-heading')`),'record view selector');
   await js(`Array.from(document.querySelectorAll('[aria-label="记录视图"] button')).find(button=>button.innerText==='全部记录').click()`);

@@ -152,7 +152,7 @@ class PluginNavigationContractTest {
         assertEquals("chat", MoteNavigation.initialTabId())
         assertEquals(MotePrimaryTab.LIBRARY, MoteNavigation.centralTab("archive"))
         assertEquals(MotePrimaryTab.ACTIVITY, MoteNavigation.centralTab("activity"))
-        assertEquals("overview", MoteNavigation.centralParent("actions"))
+        assertEquals(MoteNavigation.CHAT, MoteNavigation.centralParent("actions"))
         assertEquals("archive", MoteNavigation.centralParent("files"))
     }
 }

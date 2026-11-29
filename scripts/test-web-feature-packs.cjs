@@ -24,7 +24,7 @@ async function run(){
  window=new BrowserWindow({width:1360,height:1000,show:false,webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false}});const wc=window.webContents,errors=[];wc.on('console-message',(_e,level,message)=>{if(level>=3)errors.push(message);});const js=code=>wc.executeJavaScript(code);
  const browserSession=await request('/api/login/session',{serverUrl:endpoint,deviceId:require('node:crypto').randomUUID(),deviceName:'Generated browser',platform:'other',durationMs:0});
  await window.loadURL(endpoint);await js(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token:browserSession.token,viewScope:require('node:crypto').randomUUID()}))});location.reload()`);
- await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'authenticated browser');
+ await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'authenticated browser');
  const route=async(path,selector)=>{await js(`location.hash=${JSON.stringify('#/'+path)}`);await until(()=>js(`!!document.querySelector(${JSON.stringify(selector)})`),path);};
  const click=async label=>{await until(()=>js(`(()=>{const b=[...document.querySelectorAll('button,a[href]')].find(b=>b.getClientRects().length&&b.textContent.trim()===${JSON.stringify(label)});if(!b)return false;b.click();return true})()`),label);};
  await request('/api/captures',{id:require('node:crypto').randomUUID(),deviceId:'fixture-activity',deviceName:'Generated',platform:'macos',source:'activity',capturedAt:new Date().toISOString(),durationMs:60000,appId:'generated.activity',appName:'Generated Activity Browser',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}});

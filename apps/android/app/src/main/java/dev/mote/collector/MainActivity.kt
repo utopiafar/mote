@@ -460,7 +460,7 @@ class MainActivity : MoteActivity() {
         addGroupRow(moreGroup, menuOption(MoteI18n.text("设置"), MoteGlyph.GEAR) { showPage(Page.SETTINGS) })
         addGroupRow(moreGroup, MoteComponents.row(this, MoteGlyph.GLOBE, MoteI18n.text("中央工作台"),
             trailing = MoteComponents.icon(this, MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 16),
-            onClick = { openCentral("overview") }).apply { tag = "menu:中央工作台" })
+            onClick = { openCentral(MoteNavigation.CHAT) }).apply { tag = "menu:中央工作台" })
         // Operational inventory remains available under capture and sync, outside the light home/menu.
         ensurePage(Page.SOURCES)
         content = (pages.getValue(Page.SOURCES) as ScrollView).getChildAt(0) as LinearLayout
@@ -498,7 +498,7 @@ class MainActivity : MoteActivity() {
             totalsStatus = text("", NativeFontRole.META, NativeColorRole.MUTED)
             button(MoteI18n.text("活动")) { showPage(Page.ACTIVITY) }
             button(MoteI18n.text("中央工作台")) {
-                startActivity(Intent(this, CentralActivity::class.java).putExtra("page", "overview"))
+                openCentral(MoteNavigation.CHAT)
             }
         } finally { content = pageContent }
     }
@@ -672,7 +672,7 @@ class MainActivity : MoteActivity() {
                 SettingsAction.CENTRAL_WORKBENCH -> addGroupRow(group(entry.group), MoteComponents.row(
                     this, MoteGlyph.GLOBE, label,
                     trailing = MoteComponents.icon(this, MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 16),
-                    onClick = { openCentral("overview") },
+                    onClick = { openCentral(MoteNavigation.CHAT) },
                 ).apply { tag = "menu:" + entry.label })
             }
         }

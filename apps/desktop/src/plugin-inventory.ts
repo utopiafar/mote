@@ -4,7 +4,7 @@
  * development inventory and a packaged manifest so both produce one registry
  * projection instead of a second hard-coded path. */
 import {
-  askWorkspaceChannels, capabilityPublisherChannels, captureChannels, chromeChannels,
+  capabilityPublisherChannels, captureChannels, chromeChannels,
   customPageChannels, desktopJobIds, deviceSettingsChannels, hostChannels,
   libraryWorkspaceChannels, localStorageBackupChannels, notesChannels, pushChannels,
   sourcesChannels, systemToolsChannels, workHistoryWorkspaceChannels,
@@ -41,7 +41,6 @@ const developmentInventory: DesktopPluginInventory = {
   packages: [
     {id: 'mote.notes', capabilities: ['notes.read', 'notes.write'], channels: values(notesChannels), jobs: [desktopJobIds.notesDraft]},
     {id: 'mote.library', capabilities: ['library.read', 'memory.read'], channels: values(libraryWorkspaceChannels), jobs: []},
-    {id: 'mote.ask', capabilities: ['ask.command'], channels: values(askWorkspaceChannels), jobs: []},
     {id: 'mote.chrome', capabilities: ['chrome.read', 'chrome.manage'], channels: values(chromeChannels), jobs: [desktopJobIds.chromeNativeMessaging]},
     {id: 'mote.sources', capabilities: ['sources.read', 'sources.write'], channels: values(sourcesChannels), jobs: [desktopJobIds.sourcesManager]},
     {id: 'mote.capture', capabilities: ['capture.read', 'capture.write'], channels: values(captureChannels), jobs: [desktopJobIds.captureRuntime]},

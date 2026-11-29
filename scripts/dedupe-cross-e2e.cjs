@@ -84,7 +84,7 @@ const adb = (...args) => command(adbPath, ['-s',serial,...args]);
   const js=code=>wc.executeJavaScript(code);
   await window.loadURL(url);
   await js(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token}))});location.reload()`);
-  await until(()=>js(`document.body.innerText.includes('已登录 ·')`),'web auth');
+  await until(()=>js(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'web auth');
   await js(`Array.from(document.querySelectorAll('.sidebar button')).find(b=>b.innerText==='采集记录').click()`);
   await until(()=>js(`document.querySelectorAll('.timeline-group .capture-card').length===24`),'web records');
   assert.equal(await js(`document.querySelectorAll('.timeline-group .capture-card .text-image').length`),9);

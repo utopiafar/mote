@@ -331,26 +331,30 @@ test('actual architecture CLI rejects a new cross-owner SQL read through the pro
   assert.doesNotMatch(failed.stdout,/Architecture boundaries passed/);
 });
 
-test('Server plugins cannot import Store by value or type, and exceptions go stale when only Store is removed',t=>{
+test('Server plugins cannot import EvidenceStore by value or type, and exceptions go stale when only EvidenceStore is removed',t=>{
   const f=fixture(t);
-  f.write('apps/server/src/store.ts','export class Store {} export class StoreError {}');
-  f.write('apps/server/src/plugins/example.ts',"import {StoreError} from '../store.js'; export const error=StoreError;");
+  f.write('apps/server/src/evidence-store.ts','export class EvidenceStore {} export class StoreError {} export const sha256=()=>"";');
+  f.write('apps/server/src/plugins/example.ts',"import {StoreError,sha256} from '../evidence-store.js'; export const helpers=[StoreError,sha256];");
   assert.deepEqual(f.check().violations,[]);
-  f.write('apps/server/src/plugins/example.ts',"import {Store} from '../store.js'; export const store=new Store();");
+  f.write('apps/server/src/plugins/example.ts',"import {EvidenceStore} from '../evidence-store.js'; export const store=new EvidenceStore();");
   let result=f.check();
   assert.deepEqual(rule(result),['server-plugins-no-store']);
   assert.equal(result.violations[0].kind,'runtime');
-  f.write('apps/server/src/plugins/example.ts',"import {Store as Borrowed} from '../store.js'; export const store=new Borrowed();");
+  f.write('apps/server/src/plugins/example.ts',"import {EvidenceStore as Borrowed} from '../evidence-store.js'; export const store=new Borrowed();");
   assert.deepEqual(rule(f.check()),['server-plugins-no-store']);
-  f.write('apps/server/src/plugins/example.ts',"import * as store from '../store.js'; export const concrete=store.Store;");
-  assert.deepEqual(rule(f.check()),['server-plugins-no-store']);
-  f.write('apps/server/src/plugins/example.ts',"import type {Store} from '../store.js'; export type Borrowed=Store;");
+  const failed=f.run();assert.equal(failed.status,1);assert.match(failed.stderr,/server-plugins-no-store.*example.ts.*evidence-store.ts/);
+  f.write('apps/server/src/plugins/example.ts',"import * as store from '../evidence-store.js'; export const concrete=store.EvidenceStore;");
+  assert.equal(f.check().violations[0].symbol,'*');
+  f.write('apps/server/src/plugins/example.ts',"import type {EvidenceStore as Source} from '../evidence-store.js'; export type Borrowed=Source;");
   result=f.check();
   assert.deepEqual(rule(result),['server-plugins-no-store']);
   assert.equal(result.violations[0].kind,'type');
-  f.write('apps/server/src/plugins/example.ts',"import {StoreError,type Store} from '../store.js'; export type Borrowed=Store; export const error=StoreError;");
+  assert.equal(result.violations[0].symbol,'EvidenceStore');
+  f.write('apps/server/src/plugins/example.ts',"export type Borrowed=import('../evidence-store.js').EvidenceStore;");
+  assert.deepEqual(rule(f.check()),['server-plugins-no-store']);
+  f.write('apps/server/src/plugins/example.ts',"import {StoreError,type EvidenceStore} from '../evidence-store.js'; export type Borrowed=EvidenceStore; export const error=StoreError;");
   const exception={...f.check().violations[0],reason:'Existing Vault boundary debt'};
-  f.write('apps/server/src/plugins/example.ts',"import {StoreError} from '../store.js'; export const error=StoreError;");
+  f.write('apps/server/src/plugins/example.ts',"import {StoreError} from '../evidence-store.js'; export const error=StoreError;");
   result=f.check([exception]);
   assert.deepEqual(result.violations,[]);
   assert.deepEqual(result.stale,[exception]);

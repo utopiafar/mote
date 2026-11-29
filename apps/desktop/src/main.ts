@@ -45,12 +45,12 @@ import { failureCode, safeErrorName, type EventStage } from './support';
 import { pathToFileURL } from 'node:url';
 import { readFile, realpath, stat, writeFile, mkdir } from 'node:fs/promises';
 import { currentPlatform, type Collector } from './collector';
-import { CaptureNeedsActionNotifier, captureStatusRowFor, type CaptureNotification } from './capture-notification';
+import { CaptureNeedsActionNotifier, captureNotificationPage, captureStatusRowFor, type CaptureNotification } from './capture-notification';
 import { DesktopAssistantNotifications } from './assistant-notification-native';
 import { signedOutConfig, validateServerUrl } from './config';
 import { DurableQueue } from './queue';
 import { BackgroundJobs } from './background-jobs';
-import type { Config, Status } from './contracts';
+import type { ClientPage, Config, Status } from './contracts';
 import { trayIconName } from './tray-icon';
 import { trayMenuTemplate, type TrayMenuItemId } from './tray-menu';
 import { guardMacSocketTypeOfService } from './socket-type-of-service';
@@ -187,7 +187,7 @@ async function showCentral(page?: string, evidenceId?: string,workId?:string,con
 }
 function showWindow(): void { centralWindow?.show(); centralWindow?.focus(); retryCentralWindow?.(); }
 function showLocalWindow(): void { window?.show(); window?.focus(); }
-function showClientPage(page: 'overview' | 'notes' | 'sources' | 'settings' | 'capture-sync' | 'central' | 'capture-start' | 'permissions' | 'storage' | 'sync' | 'connection'): void {
+function showClientPage(page: ClientPage): void {
   if (page === 'central') { showWindow(); return; }
   if (page === 'notes') { void openQuickNote?.(); return; }
   showLocalWindow(); window?.webContents.send(pushChannels.navigate, page);
@@ -199,14 +199,7 @@ function showCaptureNotification(notice: CaptureNotification): void {
     title: notice.title, body: notice.body,
     actions: notice.action ? [{ type: 'button' as const, text: notice.action }] : undefined,
   });
-  const open = () => {
-    if (notice.operation === 'restart_capture') showClientPage('capture-start');
-    else if (notice.operation === 'open_permissions') showClientPage('permissions');
-    else if (notice.operation === 'open_storage') showClientPage('storage');
-    else if (notice.operation === 'open_sync') showClientPage('sync');
-    else if (notice.operation === 'reconnect') showClientPage('connection');
-    else showClientPage('overview');
-  };
+  const open = () => showClientPage(captureNotificationPage(notice.operation));
   notification.on('click', open);
   notification.on('action', open);
   notification.show();

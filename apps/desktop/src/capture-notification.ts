@@ -6,7 +6,7 @@ import {
   type CaptureStatusOperation,
   type CaptureStatusRow,
 } from '@mote/shared/native-status';
-import type { Status } from './contracts';
+import type { ClientPage, Status } from './contracts';
 
 /** The copy for one native macOS notification, already translated. */
 export type CaptureNotification = {
@@ -51,6 +51,18 @@ const operationLabels: Partial<Record<CaptureStatusOperation, string>> = {
   open_storage: '处理',
   open_sync: '处理',
 };
+
+const operationPages: Partial<Record<CaptureStatusOperation, ClientPage>> = {
+  restart_capture: 'capture-start',
+  open_permissions: 'permissions',
+  open_storage: 'storage',
+  open_sync: 'sync',
+  reconnect: 'connection',
+};
+
+export function captureNotificationPage(operation: CaptureStatusOperation): ClientPage {
+  return operationPages[operation] ?? 'capture-sync';
+}
 
 /** A row sends one notification only when it is a Mac needs-action row. */
 export function captureNotification(row: CaptureStatusRow, context: CaptureNotificationContext = {}): CaptureNotification | undefined {

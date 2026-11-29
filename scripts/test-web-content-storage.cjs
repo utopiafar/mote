@@ -25,7 +25,7 @@ async function freePort(){return new Promise((resolve,reject)=>{const s=net.crea
   window=new BrowserWindow({width:1100,height:900,show:false,webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false}});
   const wc=window.webContents;await window.loadURL(url);
   await wc.executeJavaScript(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token}))});location.reload()`);
-  await until(()=>wc.executeJavaScript(`document.body.innerText.includes('已登录 ·')`),'login');
+  await until(()=>wc.executeJavaScript(`Boolean(document.querySelector('.content[data-session="ready"]'))`),'login');
   await wc.executeJavaScript(`Array.from(document.querySelectorAll('.sidebar button')).find(b=>b.innerText==='系统管理').click()`);
   await until(()=>wc.executeJavaScript(`!!document.querySelector('.section-tabs')`),'settings');
   await wc.executeJavaScript(`Array.from(document.querySelectorAll('.section-tabs button')).find(b=>b.innerText==='存储与索引').click()`);
