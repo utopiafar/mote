@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import {evidenceRefId,formatArtifactRef,formatEvidenceRef,parseArtifactRef,queryScopeSchema,type CaptureRecord,type EvidenceDependencies,type FileCoverage,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {EvidenceExposurePolicy,defaultEvidenceExposurePolicy} from './evidence-exposure.js';
-import {EvidenceReader} from './evidence-reader.js';
+import type {EvidenceReader} from './evidence-reader.js';
 import {parseMaterialRef,type MaterialRecord,type MaterialStore} from './materials.js';
 import {parseSemanticProducts} from './semantic-extraction.js';
 import {validateConversationClaims} from './conversation-understanding.js';
@@ -28,6 +28,42 @@ export type AssistantUnderstandingInput={
   coverage:{extraction:FileCoverage;semantic:FileCoverage;semanticRanges:MaterialRange[]};
   products:AssistantUnderstandingProduct[];nextCursor:string|null;disclosureDependencies:EvidenceDependencies;sourceContextDependencies:SourceContextDeclaration[];
 };
+
+const workClaims=['requirements','constraints','decisions','results','validation','openItems','artifactRefs'] as const;
+
+/** Keep each interpretation paired with the exact source ranges verified by
+ * the understanding reader. Consumers can project a bounded page of claims. */
+export function workRecordsInRanges(products:readonly AssistantUnderstandingProduct[],ranges?:readonly Range[]){
+ const result=[];
+ for(const product of products)for(const {title,...record} of product.workRecords){
+  const claims=workClaims.flatMap(kind=>record[kind].flatMap(({evidence,...claim})=>{
+   const proofs=evidence.flatMap(({id,offset,quote})=>offset!==undefined&&
+    (!ranges||contains(ranges,{id,offset,length:quote.length}))?[{id,offset,quote}]:[]);
+   return proofs.length===evidence.length?[{...claim,kind,evidence:proofs}]:[];
+  }));
+  if(claims.length)result.push({title,claims});
+ }
+ return result;
+}
+export function workEvidenceForProducts(products:readonly AssistantUnderstandingProduct[]){
+ const evidence=workRecordsInRanges(products).flatMap(record=>record.claims.flatMap(claim=>claim.evidence));
+ return [...new Map(evidence.map(proof=>[JSON.stringify(proof),proof])).values()];
+}
+
+/** A page only carries claims whose complete original proofs are on that page. */
+export function projectWorkPage(view:AssistantUnderstandingInput,ranges:readonly Range[]){
+ let remaining=8000;
+ const workRecords=workRecordsInRanges(view.products,ranges).flatMap(({title,claims})=>{
+  remaining-=title.length;
+  const selected=claims.filter(claim=>{
+   const length=JSON.stringify(claim).length;
+   if(length>remaining)return false;
+   remaining-=length;return true;
+  });
+  return selected.length?[{title,claims:selected.map(claim=>({...claim,evidence:claim.evidence.map(proof=>({...proof,length:proof.quote.length}))}))}]:[];
+ });
+ return {workRecords,disclosureDependencies:view.disclosureDependencies,sourceContextDependencies:view.sourceContextDependencies};
+}
 
 const rawRange=z.object({id:z.string().uuid(),offset:z.number().int().nonnegative().safe(),length:z.number().int().positive().safe()}).strict();
 const pageRange=z.object({ref:z.string(),offset:z.number().int().nonnegative().safe(),length:z.number().int().positive().safe(),total:z.number().int().nonnegative().safe()}).strict();

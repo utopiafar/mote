@@ -62,6 +62,9 @@ export interface QueryExecutionContext {
   /** Host-local task contributions and exact selection; never parsed from model or query text. */
   taskRegistry?:import('./tasks/registry.js').TaskRegistry;
   taskSelection?:import('./tasks/descriptor.js').TaskSelection;
+  /** Trusted product contract. Only products with their own complete evidence
+   * validator may accept an object without the ordinary answer envelope. */
+  structuredAnswer?:{instructions:string;allowBare?:true};
   /** Immutable host manifest receipts for a durable query, never read grants. */
   contextCapabilitySnapshot?:readonly {name:string;version:string;fingerprint:string}[];
   /** Revalidate the task's frozen input at each model admission and send. */

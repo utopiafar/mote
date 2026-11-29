@@ -21,7 +21,7 @@ import {retainFailureContext} from '../execution-failures.js';
 import {resolveDependencies,combineDependencies} from '../conversation-lineage.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
 import {moteText,requestLocale} from '../i18n.js';
-import {insightResult,validateInsightOutput} from '../insights.js';
+import {insightOutputFormat,insightResult,validateInsightOutput} from '../insights.js';
 import {contextFailure} from '../model-evidence-authority.js';
 import type {QueryScope} from '../query-scope.js';
 import {safeError,type ServerDiagnostics,type AgentTraceContext} from '../diagnostics.js';
@@ -150,7 +150,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
   function queryAgentAuthorized(input:QueryInput,operation:'query'|'insight'='query',moduleId='conversations',usageOwner:'query'|'caller'='query',externalCalendarReview?:(proposal:AssistantDraftProposal|undefined)=>void) {
     if(lifecycle.isClosing())throw new StoreError('Central node is shutting down',503);
     input=pinProcessingEvidence(input);
-    if(input.skill==='personal-insight'&&!input.validateOutput)input={...input,validateOutput:validateInsightOutput};
+    if(input.skill==='personal-insight'&&!input.validateOutput)input={...input,validateOutput:validateInsightOutput,
+      ...(operation==='insight'?{structuredAnswer:{instructions:insightOutputFormat}}:{})};
     // Ordinary interactive answers can carry a Host-issued draft. The separate
     // current-owner control below only prepares that same proposal.
     let draftScope:ReturnType<typeof assistantDraftScope>;

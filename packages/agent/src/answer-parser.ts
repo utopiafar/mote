@@ -39,8 +39,13 @@ export function readAnswerEnvelope(raw: string): unknown {
   }
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean} = {}) {
-  const value = readAnswerEnvelope(raw) as { answer?: unknown; citationIds?: unknown; draft?: unknown };
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;allowBareStructuredAnswer?:boolean} = {}) {
+  const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown};
+  // The product's validator still owns every field and proof. A bare object
+  // cannot acquire ordinary Chat citations or draft authority from this adapter.
+  const bare=options.allowBareStructuredAnswer&&!options.draft&&decoded&&typeof decoded==='object'&&!Array.isArray(decoded)&&
+    !['answer','citationIds','draft'].some(key=>Object.hasOwn(decoded,key));
+  const value:typeof decoded=bare?{answer:JSON.stringify(decoded),citationIds:[]}:decoded;
   if (
     !value ||
     typeof value.answer !== "string" ||

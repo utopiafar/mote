@@ -1,14 +1,16 @@
-import {formatEvidenceRef,parseEvidenceId,type FeedItem,type FeedPage as FeedPageData,type FeedWindow} from '@mote/shared';
+import {formatEvidenceRef,parseEvidenceId,parseEvidenceRef,type FeedItem,type FeedPage as FeedPageData,type FeedWindow} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {BookOpen,Briefcase,Building2,CircleDot,House,List as ListIcon,Newspaper,Search,Sparkles} from 'lucide-react';
+import {ArrowLeft,BookOpen,Briefcase,Building2,CircleDot,House,List as ListIcon,Newspaper,Search,Sparkles} from 'lucide-react';
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
-import {ago,errorMessage,type Api} from '../../api';
+import {ago,dateTime,errorMessage,type Api} from '../../api';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
 import {NavStateContext} from '../../use-nav-state';
-import {all,scoped,useAssistantCapabilities} from './common';
+import {useHashChoice} from '../../useHashChoice';
+import {all,assistantHref,ReadState,scoped,useAssistantCapabilities,useAssistantCommand,useAssistantRead} from './common';
+import {evidenceLocation} from '../reader/evidence-route';
 
 const windows:readonly {value:FeedWindow;label:string}[]=[
   {value:'today',label:'今天'},
@@ -17,6 +19,8 @@ const windows:readonly {value:FeedWindow;label:string}[]=[
   {value:'earlier',label:'更早'},
 ];
 const feedKinds='activity,briefing,artifact,discovery';
+const itemTime=(item:Pick<FeedItem,'activity'|'createdAt'>)=>item.activity?.at??item.createdAt;
+const readActivity=(hash:string)=>parseEvidenceId(new URLSearchParams(hash.split('?')[1]).get('activity')??'')??null;
 
 /** Model-supplied categories are display labels, not routing rules. Known
  * prototype labels get their matching icon; anything else keeps the generic
@@ -34,9 +38,9 @@ function FeedIcon({item}:{item:FeedItem}){
 /** The first evidence anchor that can actually open the reader. */
 function evidenceTarget(item:FeedItem){
   for(const proof of item.evidence){
-    if(proof.ref)return proof.ref;
     const id=parseEvidenceId(proof.id);
-    if(id)return formatEvidenceRef('capture',id);
+    const ref=proof.ref??(id?formatEvidenceRef('capture',id):undefined);
+    if(ref)return evidenceLocation(ref,proof.offset!==undefined&&parseEvidenceRef(ref)?.id===id?{offset:proof.offset,length:proof.quote.length}:undefined);
   }
   return undefined;
 }
@@ -48,15 +52,18 @@ const owners=new WeakMap<Api,number>();let nextOwner=0;
 function feedOwner(api:Api){if(!owners.has(api))owners.set(api,++nextOwner);return owners.get(api);}
 
 function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
+  const [activityId,chooseActivity]=useHashChoice('activity',readActivity);
   const [window,setWindow]=useState<FeedWindow>('3d');
   const [unread,setUnread]=useState(false);
   const [category,setCategory]=useState<string|undefined>(undefined);
   const [search,setSearch]=useState('');
   const [query,setQuery]=useState('');
   const [grouped,setGrouped]=useState(false);
+  const [page,setPage]=useState<{filter:string;cursor:string}>();
   const [pending,setPending]=useState<string|null>(null);
   const [commandError,setCommandError]=useState('');
   const pendingGuard=useRef(false);
+  const initialWindow=useRef(true);
   const revision=useContext(NavStateContext)?.revisions.cards;
   const can=useAssistantCapabilities(api);
   const canMarkRead=can('http:POST:/api/assistant-cards/:id/feedback');
@@ -66,15 +73,23 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     return ()=>clearTimeout(timer);
   },[search]);
 
-  const path=useMemo(()=>scoped('/api/assistant-cards',all,{
+  const filter=useMemo(()=>scoped('/api/assistant-cards',all,{
     kinds:feedKinds,window,limit:'50',tz:Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...(unread?{unread:'1'}:{}),...(category?{category}:{}),...(query?{q:query}:{}),
   }),[window,unread,category,query]);
+  const cursor=page?.filter===filter?page.cursor:undefined;
+  const path=cursor?filter+'&'+new URLSearchParams({cursor}):filter;
   const read=useResource<FeedPageData>(api,path,undefined,revision);
   useForegroundResources(api,[path]);
   const items=read.error===undefined?read.data?.items:undefined;
   const loading=read.loading&&read.data===undefined;
   const categories=read.error===undefined?read.data?.categories??[]:[];
+
+  useEffect(()=>{
+    if(!initialWindow.current||window!=='3d'||loading||!items||unread||category||query)return;
+    initialWindow.current=false;
+    if(!items.length)setWindow('week');
+  },[window,loading,items,unread,category,query]);
 
   useEffect(()=>{
     if(category&&read.data&&!read.data.categories.some(entry=>entry.name===category))setCategory(undefined);
@@ -86,8 +101,13 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       location.hash='#/library/insights?'+new URLSearchParams({insight:item.id});
       return;
     }
-    const target=evidenceTarget(item);
-    if(target)onOpen(target);
+    if(item.activity){
+      chooseActivity(item.id);
+      requestAnimationFrame(()=>globalThis.window.scrollTo(0,0));
+    }else{
+      const target=evidenceTarget(item);
+      if(target)onOpen(target);
+    }
     if(item.readAt||!canMarkRead||pendingGuard.current)return;
     pendingGuard.current=true;
     setPending(item.id);
@@ -114,12 +134,19 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       const group=bySubject.get(subject);
       if(group)group.push(item);else bySubject.set(subject,[item]);
     }
-    return [...bySubject].map(([subject,group])=>({subject,items:[...group].sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt)||(a.id<b.id?1:a.id>b.id?-1:0))}))
-      .sort((a,b)=>Date.parse(b.items[0].createdAt)-Date.parse(a.items[0].createdAt));
+    return [...bySubject].map(([subject,group])=>({subject,items:group}))
+      .sort((a,b)=>Date.parse(itemTime(b.items[0]))-Date.parse(itemTime(a.items[0])));
   },[items]);
 
-  const resetList=()=>{setCommandError('');};
+  const resetList=()=>{setCommandError('');setPage(undefined);};
   const rows=(values:FeedItem[])=>values.map(item=><FeedRow key={item.id} item={item} pending={pending===item.id} onOpen={open} canMarkRead={canMarkRead}/>);
+
+  if(activityId)return <section className="feed-page">
+    <style>{feedStyles}</style>
+    <button type="button" className="text-button feed-back" onClick={()=>chooseActivity(null)}><ArrowLeft size={16} aria-hidden="true"/>{moteText('返回动态')}</button>
+    <FeedActivity key={activityId} id={activityId} api={api} onOpen={onOpen} revision={revision}
+      canFollow={can('http:POST:/api/assistant/matter-commands')}/>
+  </section>;
 
   return <section className="feed-page" aria-busy={loading}>
     <style>{feedStyles}</style>
@@ -128,7 +155,7 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       <div className="feed-window" role="group" aria-label={moteText('动态')}>
         {windows.map(option=><button key={option.value} type="button" data-window={option.value}
           className={window===option.value?'active':undefined} aria-pressed={window===option.value}
-          onClick={()=>{setWindow(option.value);resetList();}}>{moteText(option.label)}</button>)}
+          onClick={()=>{initialWindow.current=false;setWindow(option.value);resetList();}}>{moteText(option.label)}</button>)}
         <button type="button" className={unread?'feed-unread-toggle active':'feed-unread-toggle'} aria-pressed={unread}
           onClick={()=>{setUnread(value=>!value);resetList();}}>{moteText('未读')}</button>
       </div>
@@ -165,6 +192,10 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
         <ul>{rows(group.items)}</ul>
       </section>)}</div>
       :<ul className="feed-list">{rows(items)}</ul>)}
+    <div className="processing-actions">
+      {cursor&&<button type="button" className="text-button" onClick={()=>setPage(undefined)}>{moteText('返回第一页')}</button>}
+      {read.data?.nextCursor&&<button type="button" className="text-button" onClick={()=>setPage({filter,cursor:read.data!.nextCursor!})}>{moteText('继续展开')}</button>}
+    </div>
   </section>;
 }
 
@@ -187,10 +218,59 @@ function FeedRow({item,pending,onOpen,canMarkRead}:{item:FeedItem;pending:boolea
           <span className={item.kind==='discovery'||target?'feed-gist feed-link':'feed-gist'}>{gist}</span>
         </span>
       </span>
-      <time className="feed-time" dateTime={item.createdAt}>{ago(item.createdAt)}</time>
+      <time className="feed-time" dateTime={itemTime(item)}>{ago(itemTime(item))}</time>
     </button>
     {unread&&<span className="visually-hidden">{moteText('未读')}</span>}
   </li>;
+}
+
+type ActivityVersion=Pick<FeedItem,'version'|'body'|'activity'|'createdAt'|'evidence'|'evidenceOrigins'|'evidenceStale'>;
+function FeedActivity({id,api,onOpen,revision,canFollow}:{id:string;api:Api;onOpen:(ref:string)=>void;revision?:unknown;canFollow:boolean}){
+  const base='/api/assistant-cards/'+encodeURIComponent(id);
+  const detail=useAssistantRead<FeedItem>(api,scoped(base,all),revision);
+  const [cursor,setCursor]=useState<string>();
+  const timeline=useAssistantRead<{items:ActivityVersion[];nextCursor:string|null}>(api,scoped(base+'/history',all,cursor?{cursor}:{}),revision);
+  const command=useAssistantCommand(api,()=>{
+    detail.refresh();
+    resources(api).invalidate(path=>path.startsWith('/api/assistant-cards?')||path.startsWith('/api/assistant/goals'));
+  });
+  const card=detail.data;
+  if(!card)return <ReadState read={detail}/>;
+  const versions=[...timeline.data?.items??[]].sort((a,b)=>Date.parse(itemTime(b))-Date.parse(itemTime(a)));
+  return <article className="feed-activity">
+    <header className="feed-activity-header">
+      <h1>{card.title}</h1>
+      {card.matterId?<a className="text-button" href={assistantHref('matter',card.matterId,location.hash)}>{moteText('查看事项')}</a>:
+        canFollow&&card.state==='open'&&<button type="button" className="button" disabled={command.busy||detail.loading} onClick={()=>{
+          void command.run('/api/assistant/matter-commands',{type:'follow-activity',cardId:id,expectedRevision:card.revision});
+        }}>{moteText('跟进')}</button>}
+    </header>
+    {command.error&&<p className="feed-error" role="alert">{command.error}</p>}
+    {!timeline.data?<ReadState read={timeline}/>:<ol className="feed-activity-timeline">
+      {versions.map(entry=><li key={entry.version} data-activity-kind={entry.activity?.kind??'milestone'}>
+        <div className="feed-activity-meta">
+          <strong>{moteText(entry.activity?.kind==='detail'?'补充材料':'关键进展')}</strong>
+          <time dateTime={itemTime(entry)}>{dateTime(itemTime(entry))}</time>
+        </div>
+        <p>{entry.body}</p>
+        {entry.evidence.map((proof,index)=>{
+          const source=entry.evidenceOrigins.find(origin=>origin.id===proof.id&&origin.offset===proof.offset);
+          const target=formatEvidenceRef('capture',proof.id);
+          const provider=source?.provider&&{codex:'Codex',claude:'Claude',kimi:'Kimi',opencode:'OpenCode'}[source.provider];
+          return <blockquote key={proof.id+':'+index}>
+            <p>{proof.quote}</p>
+            {!entry.evidenceStale&&<button className="text-button" type="button" onClick={()=>onOpen(evidenceLocation(target,proof.offset===undefined?undefined:{offset:proof.offset,length:proof.quote.length}))}>
+              {moteText('查看原文')}{(provider??source?.appName)&&<> · {provider??source?.appName}</>}
+            </button>}
+          </blockquote>;
+        })}
+      </li>)}
+    </ol>}
+    <div className="processing-actions">
+      {cursor&&<button type="button" className="text-button" onClick={()=>setCursor(undefined)}>{moteText('返回第一页')}</button>}
+      {timeline.data?.nextCursor&&<button type="button" className="text-button" onClick={()=>setCursor(timeline.data!.nextCursor!)}>{moteText('更多进展')}</button>}
+    </div>
+  </article>;
 }
 
 const feedStyles=`
@@ -236,6 +316,19 @@ const feedStyles=`
 .feed-group h2 { margin:0; padding:0 4px 8px; color:var(--mote-muted); font-size:var(--mote-font-section); font-weight:600; }
 .feed-empty { margin:48px 0; color:var(--mote-muted); font-size:var(--mote-font-row); }
 .feed-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; color:var(--mote-danger); font-size:var(--mote-font-row); }
+.feed-back { display:inline-flex; align-items:center; gap:6px; margin-bottom:22px; }
+.feed-activity-header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }
+.feed-activity-header h1 { margin:0; font-size:var(--mote-font-title); overflow-wrap:anywhere; }
+.feed-activity-header button { flex:none; }
+.feed-activity-timeline { list-style:none; margin:24px 0; padding:0 0 0 18px; border-left:1px solid var(--mote-border); }
+.feed-activity-timeline li { position:relative; padding-bottom:18px; }
+.feed-activity-timeline li::before { content:''; position:absolute; left:-23px; top:7px; width:8px; height:8px; border-radius:50%; background:var(--mote-accent); }
+.feed-activity-timeline li[data-activity-kind=detail]::before { background:var(--mote-muted); }
+.feed-activity-timeline li p { margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.feed-activity-meta { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+.feed-activity-meta time { color:var(--mote-muted); font-size:var(--mote-font-meta); }
+.feed-activity-timeline blockquote { margin:10px 0; padding:8px 12px; background:var(--mote-surface-sunken); border-radius:var(--mote-radius-control); }
+.feed-activity-timeline blockquote p { display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden; font-size:var(--mote-font-row); }
 @media (max-width:640px) {
   .feed-heading { align-items:flex-start; flex-direction:column; gap:10px; }
   .feed-window { flex-wrap:wrap; }

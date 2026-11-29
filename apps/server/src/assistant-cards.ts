@@ -1,7 +1,7 @@
 import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {Temporal} from '@js-temporal/polyfill';
 import {z} from 'zod';
-import {codingNextStepSchema,evidenceDependenciesSchema,goalRecordingDetailsSchema,ownerQuestionEvidenceSchema,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextDeclarationSchema,type AssistantEvidenceOrigin,type CaptureRecord,type FeedCategoryCount,type FeedItem,type FeedPage,type FeedQuery,type GoalRecordingItem,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goalRecordingDetailsSchema,ownerQuestionEvidenceSchema,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextDeclarationSchema,type AssistantEvidenceOrigin,type CaptureRecord,type FeedCategoryCount,type FeedItem,type FeedPage,type FeedQuery,type GoalRecordingItem,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
@@ -66,6 +66,7 @@ const publishSchema=z.object({
  reminderReason:z.string().min(1).max(2000).refine(value=>value.trim().length>0).optional(),
  codingNextStep:codingNextStepSchema.optional(),
  recording:goalRecordingDetailsSchema.optional(),
+ activity:activityUpdateSchema.optional(),
  category:z.string().max(32000).optional(),subject:z.string().max(32000).optional(),
  action:z.string().max(32000).optional(),gist:z.string().max(32000).optional(),
  evidence:z.array(ownerQuestionEvidenceSchema.extend({id:uuid})).max(100),
@@ -83,7 +84,7 @@ export const assistantCardFeedbackSchema=z.object({
 export type AssistantCardFeedback=z.infer<typeof assistantCardFeedbackSchema>;
 type CardRow={seq:number;id:string;cursor_key:string;kind:z.infer<typeof cardKind>;matter_id:string|null;revision:number;current_version:string;state:'open'|'resolved'|'stale';accepted_task_id:string|null;read_at:string|null;created_at:string;updated_at:string};
 type VersionRow={seq:number;card_id:string;version:string;request_hash:string;state:'open'|'resolved';stale:number;private_json:string|null;created_at:string};
-type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'category'|'subject'|'action'|'gist'>&{historicalEvidenceIds?:string[]};
+type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&{historicalEvidenceIds?:string[]};
 type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[]};
 type ReviewEvidence={current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>};
 type FeedbackRow={seq:number;version:string;action:Exclude<AssistantCardFeedback['action'],'read'>;stale:number;private_json:string|null;created_at:string};
@@ -175,15 +176,16 @@ export class AssistantCards {
  private evidenceOrigins(evidence:Body['evidence'],historical=false):AssistantEvidenceOrigin[]{
   const ids=[...new Set(evidence.map(proof=>proof.id))];
   const originals=historical?this.readEvidence(ids,true)??[]:this.reader.memories.readCurrentEvidence(ids);
-  const records=new Map(originals.map(record=>[record.id,record]));
+  const records=new Map(originals.map(record=>[record.id,record])),sources=new Map(this.reader.sources.listSources().map(source=>[source.id,source.name]));
   return evidence.flatMap(proof=>{
    const record=records.get(proof.id);
    if(!record)return [];
    const source=record.provenance,provider=source?.document?.coding?.provider,message=codingMessageProof(record,proof);
    const speaker=message?.speaker==='user'&&record.attributionContext?.ownerRelation==='owner'?'owner':message?.speaker;
    const recordedAt=message?.recordedAt??source?.document?.recordedAt;
+   const sourceName=source&&sources.get(source.sourceId);
    return [{id:proof.id,offset:proof.offset,...(source?{sourceId:source.sourceId}:{}),...(provider?{provider}:{}),
-    ...(speaker?{speaker}:{}),...(recordedAt?{recordedAt}:{}),...(record.appName&&!provider?{appName:record.appName}:{})}];
+    ...(speaker?{speaker}:{}),...(recordedAt?{recordedAt}:{}),...(!provider&&(sourceName??record.appName)?{appName:sourceName??record.appName}:{})}];
   });
  }
  /** Leave earlier Coding suggestions accessible as history. A previously
@@ -248,6 +250,29 @@ export class AssistantCards {
    evidenceOrigins:this.evidenceOrigins(visible.body.evidence),acceptedTaskId:this.acceptedTask(row,scope)};
  }
  private expect(row:CardRow,expectedRevision:number){if(row.revision!==revision.parse(expectedRevision))throw new StoreError('Assistant card changed; reload before continuing',409);}
+ private writeHead(id:string,matterId:string|null,version:string,state:CardRow['state'],at:string){
+  this.store.db.prepare('UPDATE assistant_cards SET matter_id=?,current_version=?,state=?,revision=revision+1,updated_at=? WHERE id=?').run(matterId,version,state,at,id);
+ }
+ private writeReadAt(id:string,readAt:string|null,at:string){
+  this.store.db.prepare('UPDATE assistant_cards SET read_at=?,revision=revision+1,updated_at=? WHERE id=?').run(readAt,at,id);
+ }
+ private versionHistory(id:string,before:number,batch:number){
+  return this.store.db.prepare('SELECT * FROM assistant_card_versions WHERE card_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,batch) as VersionRow[];
+ }
+ private activityProofsRecorded(id:string,quotes:Body['evidence'],scope:QueryScope){
+  let before=Number.MAX_SAFE_INTEGER;
+  for(;;){
+   const versions=this.versionHistory(id,before,30);
+   for(const version of versions){
+    if(!version.private_json||version.stale)continue;
+    const evidence=this.payload(version).evidence;
+    if(quotes.every(quote=>evidence.some(previous=>previous.id===quote.id&&previous.offset===quote.offset&&previous.quote===quote.quote))&&
+     this.visibleVersion(version,scope))return true;
+   }
+   if(versions.length<30)return false;
+   before=versions.at(-1)!.seq;
+  }
+ }
 
  /** Replaying the same explicitly assigned id/version and complete payload is
   * idempotent. Hashes detect conflicting retries only; no text similarity is used. */
@@ -270,18 +295,26 @@ export class AssistantCards {
     const row=this.row(input.id);return this.view(row,scope);
    }
    const existing=this.store.db.prepare('SELECT * FROM assistant_cards WHERE id=?').get(input.id) as CardRow|undefined;
+   let current:VisibleVersion|undefined;
    if(existing){
     if(expectedRevision===undefined||existing.kind!==input.kind)throw new StoreError('Assistant card changed; reload before continuing',409);
-    this.current(existing,scope);
+    current=this.current(existing,scope);
     this.expect(existing,expectedRevision);
    }else if(expectedRevision!==undefined)throw new StoreError('Assistant card not found',404);
+   if(input.activity&&(input.kind!=='activity'||!input.evidence.length||input.reminderReason||input.activity.kind==='detail'&&!existing))
+    throw new StoreError('Activity progress needs an existing item or supporting milestone evidence',409);
    const ids=taskEvidenceIds(this.store,dependencies),sourceIds=[...new Set(pins.map(pin=>pin.sourceId))];this.assertValid(ids,scope,sourceIds,historical);assertSourceContextDependencies(this.reader.sources.contexts,pins);
    assertPublicationCurrent(assertCurrent,ids);this.assertValid(ids,scope,sourceIds,historical);assertSourceContextDependencies(this.reader.sources.contexts,pins);
    if(existing)this.expect(this.row(input.id),expectedRevision!);
+   if(existing&&input.activity&&this.activityProofsRecorded(input.id,input.evidence,scope))return this.view(existing,scope,current);
+   const advance=input.activity?.kind==='milestone'&&(!current?.body.activity||Date.parse(input.activity.at)>=Date.parse(current.body.activity.at));
+   const keepHeadline=Boolean(input.activity&&existing&&!advance);
    const at=this.now(),body=encodeMemoryPrivate(this.store,{title:input.title,body:input.body,evidence:input.evidence,...(input.reminderReason?{reminderReason:input.reminderReason}:{}),
-     ...(input.codingNextStep?{codingNextStep:input.codingNextStep}:{}),...(input.recording?{recording:input.recording}:{}),...feedFields(input),...(pins.length?{sourceContextDependencies:pins}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})});
-   if(existing)this.store.db.prepare('UPDATE assistant_cards SET matter_id=?,current_version=?,state=?,revision=revision+1,updated_at=? WHERE id=?').run(input.matterId,input.version,input.state,at,input.id);
-   else this.store.db.prepare('INSERT INTO assistant_cards(id,cursor_key,kind,matter_id,revision,current_version,state,accepted_task_id,read_at,created_at,updated_at) VALUES(?,?,?,?,1,?,?,NULL,NULL,?,?)').run(input.id,randomBytes(32).toString('hex'),input.kind,input.matterId,input.version,input.state,at,at);
+     ...(input.codingNextStep?{codingNextStep:input.codingNextStep}:{}),...(input.recording?{recording:input.recording}:{}),...(input.activity?{activity:input.activity}:{}),...feedFields(input),...(pins.length?{sourceContextDependencies:pins}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})});
+   if(existing){
+    this.writeHead(input.id,input.activity?(existing.matter_id??input.matterId):input.matterId,keepHeadline?existing.current_version:input.version,keepHeadline?existing.state:input.state,at);
+    if(advance&&existing.read_at!==null)this.writeReadAt(input.id,null,at);
+   }else this.store.db.prepare('INSERT INTO assistant_cards(id,cursor_key,kind,matter_id,revision,current_version,state,accepted_task_id,read_at,created_at,updated_at) VALUES(?,?,?,?,1,?,?,NULL,NULL,?,?)').run(input.id,randomBytes(32).toString('hex'),input.kind,input.matterId,input.version,input.state,at,at);
    this.store.db.prepare('INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,?,?,?,?,?)').run(input.id,input.version,hash,input.state,body,at);
    const insert=this.store.db.prepare('INSERT INTO assistant_card_evidence(card_id,version,evidence_id) VALUES(?,?,?)');for(const id of ids)insert.run(input.id,input.version,id);
    const insertSource=this.store.db.prepare('INSERT INTO assistant_card_context(card_id,version,source_id) VALUES(?,?,?)');for(const sourceId of sourceIds)insertSource.run(input.id,input.version,sourceId);
@@ -289,6 +322,19 @@ export class AssistantCards {
   });
  }
  get(id:string,rawScope:QueryScope){return this.transaction(()=>this.view(this.row(id),queryScopeSchema.parse(rawScope)));}
+ followActivity<T extends {id:string}>(id:string,expectedRevision:number,readMatter:(id:string)=>T,create:(card:ReturnType<AssistantCards['cardContent']>)=>T){
+  return this.transaction(()=>{
+   const row=this.row(id),visible=this.current(row,{kind:'all'});
+   if(row.kind!=='activity'||row.state!=='open'||visible.snapshot.stale||!visible.body.activity)
+    throw new StoreError('Activity is unavailable',404);
+   if(row.matter_id)return readMatter(row.matter_id);
+   this.expect(row,expectedRevision);
+   const matter=create(this.cardContent(row,visible,[]));
+   this.expect(this.row(id),expectedRevision);
+   this.writeHead(row.id,matter.id,row.current_version,row.state,this.now());
+   return matter;
+  });
+ }
  openRecordingItems(scope:QueryScope,limit:number):Array<GoalRecordingItem&{matterId:string|null}>{
   return this.transaction(()=>{
    const items:Array<GoalRecordingItem&{matterId:string|null}>=[];
@@ -388,7 +434,7 @@ export class AssistantCards {
    if(row.state==='stale')throw new StoreError('Assistant card evidence changed',409);
    if(input.action==='read'&&row.read_at!==null)return this.view(row,scope);
    const at=this.now();
-   if(input.action==='read')this.store.db.prepare('UPDATE assistant_cards SET read_at=?,revision=revision+1,updated_at=? WHERE id=?').run(at,at,id);
+   if(input.action==='read')this.writeReadAt(id,at,at);
    else {
     const value=encodeMemoryPrivate(this.store,{...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
     const stale=this.store.db.prepare('SELECT 1 FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL AND stale=1 LIMIT 1').get(id)?1:0;
@@ -582,10 +628,10 @@ export class AssistantCards {
    if(cardKinds===undefined||cardKinds.size>0){
     for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
      if(cardKinds&&!cardKinds.has(row.kind)||query.unread&&row.read_at!==null)continue;
-     const at=Date.parse(row.created_at);
-     if(!Number.isFinite(at)||from!==undefined&&at<from||to!==undefined&&at>=to)continue;
      const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
      if(!visible||!this.feedEligible(row,visible.body))continue;
+     const at=Date.parse(visible.body.activity?.at??row.created_at);
+     if(!Number.isFinite(at)||from!==undefined&&at<from||to!==undefined&&at>=to)continue;
      const fields=feedFields(visible.body);
      if(query.q&&!feedMatch(query.q,[visible.body.title,fields.gist]))continue;
      candidates.push({row,visible,fields});
@@ -596,7 +642,10 @@ export class AssistantCards {
    const categories:FeedCategoryCount[]=[...counts].map(([name,count])=>({name,count}))
     .sort((a,b)=>b.count-a.count||(a.name<b.name?-1:a.name>b.name?1:0));
    const selected=query.category?candidates.filter(candidate=>candidate.fields.category===query.category):candidates;
-   const entries:FeedEntry[]=selected.map(({row,visible,fields})=>({at:Date.parse(row.created_at),position:{at:row.created_at,id:row.id,cardSeq:row.seq},card:{row,visible,fields}}));
+   const entries:FeedEntry[]=selected.map(({row,visible,fields})=>{
+    const at=visible.body.activity?.at??row.created_at;
+    return {at:Date.parse(at),position:{at,id:row.id,cardSeq:row.seq},card:{row,visible,fields}};
+   });
    if(includeDiscovery&&!query.category)entries.push(...this.feedDiscoveries(from,to,query.q));
    entries.sort((a,b)=>b.at-a.at||(a.position.id<b.position.id?1:a.position.id>b.position.id?-1:0));
    const filter=this.feedFilter(query,timeZone),after=query.cursor?this.feedCursor(query.cursor,filter):undefined,
@@ -655,7 +704,7 @@ export class AssistantCards {
    }
    const found:(ReturnType<AssistantCards['publicBody']>&{version:string;state:'open'|'resolved';evidenceOrigins:AssistantEvidenceOrigin[];evidenceDependencies:{version:1;complete:true;ids:string[]};evidenceStale?:true;createdAt:string})[]=[],batch=Math.max(30,selected.limit+1);
    while(found.length<=selected.limit){
-    const rows=this.store.db.prepare('SELECT * FROM assistant_card_versions WHERE card_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,batch) as VersionRow[];
+    const rows=this.versionHistory(id,before,batch);
     if(!rows.length)break;
     for(const row of rows){
      before=row.seq;const visible=this.visibleVersion(row,selected.scope);

@@ -10,6 +10,7 @@ import {Loading,MoteMark} from './Loading';
 import {recordDescriptions} from './note-material-render';
 import {formatEvidenceRef} from '@mote/shared';
 import {memorySourceRoute} from './memory-source-route';
+import {evidenceLocation,readEvidenceLocation} from './plugins/reader/evidence-route';
 import { decodeSourceText,captureOcrState,parseEvidenceRef,systemEventText,type CapturePreview } from '@mote/shared';
 import { moteText } from '@mote/shared/i18n';
 import {
@@ -410,11 +411,12 @@ export function EvidenceDialog({
   onOpen: (id:string) => void;
   onOpenNested?: (id:string) => void;
 }) {
-  const parsedRef=parseEvidenceRef(id),captureRef=parsedRef?.kind==='capture';
+  const location=readEvidenceLocation(id);
+  const parsedRef=location&&parseEvidenceRef(location.ref),captureRef=parsedRef?.kind==='capture';
   const captureId=captureRef?parsedRef.id:undefined;
   const {data:capture,error:readError,loading:captureLoading}=useResource<Capture>(api,captureRef?`/api/capture-browser/${encodeURIComponent(captureId!)}`:null);
   useOperationUpdates(api);
-  const readerAlive=useRef(true),readerPanel=useRef<HTMLElement>(null);
+  const readerAlive=useRef(true),readerPanel=useRef<HTMLElement>(null),citedPassage=useRef<HTMLElement>(null);
   useEffect(()=>{readerAlive.current=true;return()=>{readerAlive.current=false;};},[]);
   const readerVisit=useRef({api,id});
   if(readerVisit.current.api!==api||readerVisit.current.id!==id)readerVisit.current={api,id};
@@ -519,6 +521,12 @@ export function EvidenceDialog({
   const sourceBody=capture?.evidencePresentation==='source-record-json-v1'?decodeSourceText(capture.evidencePresentation,capture.ocrText):undefined;
   const mediaBody=useMediaEvidenceText(api,capture);
   const readableText=mediaBody.body?.text??(sourceBody?.kind==='source'?sourceBody.text:capture?.ocrText);
+  const bodyPassage=readableText&&readableText===capture?.ocrText?location?.passage:undefined;
+  const passageStart=bodyPassage?.offset??0,passageEnd=passageStart+(bodyPassage?.length??0);
+  const splitsPair=(at:number)=>at>0&&at<(readableText?.length??0)&&/[\uD800-\uDBFF]/.test(readableText![at-1])&&/[\uDC00-\uDFFF]/.test(readableText![at]);
+  const highlighted=bodyPassage&&readableText&&passageEnd<=readableText.length&&!splitsPair(passageStart)&&!splitsPair(passageEnd)?
+    <>{readableText.slice(0,passageStart)}<mark className="evidence-passage" ref={citedPassage}>{readableText.slice(passageStart,passageEnd)}</mark>{readableText.slice(passageEnd)}</>:undefined;
+  useEffect(()=>{citedPassage.current?.scrollIntoView?.({block:'center'});},[id,readableText,capture?.id]);
   const projectedMedia=mediaBody.body!==undefined;
   const ocr = capture ? ocrPresentation(captureOcrState(capture), capture.ocrText, capture.metadata?.capture?.deduplication?.duplicate, capture.perceptionJobs) : null;
   const sourceLabel=capture?(sourceLabels[capture.source]||capture.source):'';
@@ -590,7 +598,7 @@ export function EvidenceDialog({
                   <NoteOrigin api={api} capture={capture} onOpen={openSavedCitation} onSettled={originSettled}/>{!presentation?.nativeFile&&(!capture.metadata?.noteOrigin||capture.metadata.noteOrigin.kind==='manual'||Boolean(readableText))&&<><h3 className="evidence-body-heading">{capture.metadata?.noteOrigin?.kind!==undefined&&capture.metadata.noteOrigin.kind!=='manual'?moteText("我的补充"):presentation?.textLabel}</h3>
                   {!mediaBody.loading&&mediaBody.body&&(mediaBody.body.speaker!==undefined||mediaBody.body.speakerAttribution)&&<p className="field-note evidence-speaker">{mediaBody.body.speakerAttribution?moteText('已确认说话人：{0}',mediaBody.body.speakerAttribution.name):recordingSpeaker(mediaBody.body.speaker,false)}</p>}
                   {mediaBody.loading?<Loading/>:capture.metadata?.uiPage?.version === 3 ? <StructuredObservation page={capture.metadata.uiPage}/> : <pre>
-                    {capture.source==='media'?mediaExplanation:capture.source === 'activity' ? activityExplanation : systemEventText(capture.metadata) || readableText || (capture.provenance?.deleted ? moteText("来源已报告删除；本次只保留来源元数据。") : capture.provenance?.layer === 'reference' ? moteText("此来源仅保留引用与元数据，未导入正文。") : presentation?.nativeFile&&capture.provenance?.layer==='original'?moteText("原件单独保存；转写与摘要见上方。"):capture.blobHash ? moteText("暂无文字。") : moteText("此记录没有正文。"))}
+                    {capture.source==='media'?mediaExplanation:capture.source === 'activity' ? activityExplanation : systemEventText(capture.metadata) || highlighted || readableText || (capture.provenance?.deleted ? moteText("来源已报告删除；本次只保留来源元数据。") : capture.provenance?.layer === 'reference' ? moteText("此来源仅保留引用与元数据，未导入正文。") : presentation?.nativeFile&&capture.provenance?.layer==='original'?moteText("原件单独保存；转写与摘要见上方。"):capture.blobHash ? moteText("暂无文字。") : moteText("此记录没有正文。"))}
                   </pre>} </>}
                   <ActionResults api={api} evidenceId={capture.id}/>
                   {(capture.source==='media'||capture.metadata?.media)&&<MediaSnapshot media={capture.metadata?.media} observedAt={capture.metadata?.observedAt??capture.capturedAt} screenLocked={capture.metadata?.state?.screenLocked} collection={capture.privacy.collection}/>}
@@ -692,7 +700,7 @@ export function AnswerView({
             {answer.citations.map((cite, index) => (
               <button
                 key={cite.id}
-                onClick={() => onOpen(formatEvidenceRef('capture',cite.id))}
+                onClick={() => onOpen(evidenceLocation(formatEvidenceRef('capture',cite.id),cite.passage))}
                 className="citation"
               >
                 <span className="citation-number">{index + 1}</span>

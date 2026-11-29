@@ -10,6 +10,7 @@ import type {EvidenceReader} from './evidence-reader.js';
 import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords} from './task-records.js';
+import type {AssistantCards} from './assistant-cards.js';
 
 const empty=(scope:QueryScope)=>scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
 /** Saved intent with a wider scope must not leak into a narrowed detail read. */
@@ -40,11 +41,12 @@ function visiblePage<T>(args:PageOptions,read:(args:PageOptions)=>{items:T[];nex
 const scopeValue=(value:string)=>{let parsed:unknown;try{parsed=JSON.parse(value);}catch{throw new StoreError('Invalid assistant detail scope');}return queryScopeSchema.parse(parsed);};
 const querySchema=z.object({scope:z.string().max(16000),limit:z.coerce.number().int().min(1).max(100).optional(),cursor:z.string().max(1000).optional(),matterId:z.string().uuid().optional(),personMemoryId:z.string().uuid().optional()}).strict();
 const idOf=(request:FastifyRequest)=>z.object({id:z.string().uuid()}).parse(request.params).id;
+const followActivity=z.object({type:z.literal('follow-activity'),cardId:z.string().uuid(),expectedRevision:z.number().int().positive().safe()}).strict();
 
 /** Only the owner HTTP surface can mutate a matter. All derived links resolve
  * through current evidence/task readers; captured text never reaches commands. */
 export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:Store;matters:AssistantMatters;routines:AssistantRoutines;
- commitments:AssistantCommitments;tasks:AssistantTasks;reader:EvidenceReader;owner:(request:FastifyRequest)=>void}){
+ commitments:AssistantCommitments;tasks:AssistantTasks;reader:EvidenceReader;cards:AssistantCards;owner:(request:FastifyRequest)=>void}){
  const {matters,routines,commitments,tasks,reader,owner}=deps,records=new TaskRecords(deps.store);
  const authority=(scope:QueryScope):MatterAuthority=>({
   currentEvidence:ids=>reader.evidence(ids.map(id=>formatEvidenceRef('capture',id)),scope).flatMap(record=>{
@@ -66,7 +68,15 @@ export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:St
   return matters.detail(id,authority(matters.get(id).scope));
  });
  app.post('/api/assistant/matter-commands',{bodyLimit:65536},async request=>{
-  owner(request);const command=matterCommandSchema.parse(request.body);
+  owner(request);
+  const follow=followActivity.safeParse(request.body);
+  if(follow.success){
+   const {cardId,expectedRevision}=follow.data,scope:QueryScope={kind:'all'};
+   return deps.cards.followActivity(cardId,expectedRevision,id=>matters.get(id),card=>matters.command({
+    type:'create',requestId:cardId,goal:card.title,scope,evidenceIds:[...new Set(card.evidence.map(quote=>quote.id))],
+   },authority(scope)));
+  }
+  const command=matterCommandSchema.parse(request.body);
   const scope=command.type==='create'?command.scope:command.type==='edit'&&command.scope?command.scope:matters.get(command.matterId).scope;
   return matters.command(command,authority(scope));
  });

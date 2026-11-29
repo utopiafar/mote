@@ -45,13 +45,15 @@ export interface MemorySourceSpan {
   length: number;
 }
 
+export type MaterialWorkRecord={title:string;claims:{evidence:{id:string;offset:number;length:number;quote:string}[];[field:string]:unknown}[]};
+
 export interface ContextReader {
   /** Host registry, snapshotted before each model run. */
   contextTools?(facts?:import('./tools/official-read-packs.js').DerivedNavigationInputs):readonly import('./tools/official-read-packs.js').ReadPackRegistration[];
   catalog?(args:ContextRange&{path?:string;query?:string}):Promise<unknown>;
   /** Private host lineage receipt. Recording dependencies never grants model reads. */
   materialCatalog?(args:ContextRange&{sourceId?:string;kind?:string;query?:string}):Promise<{items:{id:string;ref:string;[field:string]:unknown}[];nextCursor:string|null;disclosureDependencies?:import('@mote/shared').EvidenceDependencies}>;
-  materialRead?(args:ContextRange&{ref:string;offset?:number;length?:number}):Promise<{material:{id:string;ref:string;[field:string]:unknown};text:string;textRange:{offset:number;total:number;nextOffset:number|null};spans:{memberIds:string[];[field:string]:unknown}[];originalRefs:string[];originalRefsTotal:number;originalRefsTruncated:boolean;sourceSpans?:{record:ContextRecord;offset:number;length:number}[];disclosureDependencies?:import('@mote/shared').EvidenceDependencies}>;
+  materialRead?(args:ContextRange&{ref:string;offset?:number;length?:number;includeWorkRecords?:boolean}):Promise<{material:{id:string;ref:string;[field:string]:unknown};text:string;textRange:{offset:number;total:number;nextOffset:number|null};spans:{memberIds:string[];[field:string]:unknown}[];originalRefs:string[];originalRefsTotal:number;originalRefsTruncated:boolean;sourceSpans?:{record:ContextRecord;offset:number;length:number}[];workRecords?:MaterialWorkRecord[];disclosureDependencies?:import('@mote/shared').EvidenceDependencies;sourceContextDependencies?:import('@mote/shared').SourceContextDeclaration[]}>;
   segments?(args:ContextRange & {id?:string;query?:string}):Promise<{items:{members:string[];[key:string]:unknown}[];nextCursor:string|null;[key:string]:unknown}>;
   readImage?(args:import('@mote/shared').ImageReadInput):Promise<import('@mote/shared').ImageReadResult>;
   search(args: ContextRange & { query?: string }): Promise<ContextRecord[]>;
