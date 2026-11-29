@@ -1,4 +1,5 @@
 /** Explicit live-model check against generated records. Reads connection settings, never archive records. */
+import {captureQueryOutcome,runInjectedQuery} from './query-run.ts';
 import {mkdtemp,mkdir,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -36,10 +37,9 @@ try{
  }
  console.log(JSON.stringify({phase:'query',fixtureOnly:true,records:400,model:settings.model,maxTokens:settings.maxTokens}));
  const started=Date.now();
- const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'总结我最近都干了啥',timeZone:'Asia/Shanghai'}});
- const result=response.json();
+ const {queryStatus,httpStatus,body:result}=await captureQueryOutcome(runInjectedQuery(node.app,headers,{question:'总结我最近都干了啥',timeZone:'Asia/Shanghai'}));
  let nestedReport=false;try{nestedReport=typeof JSON.parse(result.answer)?.html==='string';}catch{}
- const report={status:response.statusCode,durationMs:Date.now()-started,rounds,citations:result.citations?.length,tools:result.trace?.length,error:result.error,reason:result.reason,nestedReport,maxTokens:settings.maxTokens,fixtureOnly:true};
+ const report={queryStatus,httpStatus,durationMs:Date.now()-started,rounds,citations:result.citations?.length,tools:result.trace?.length,error:result.error,reason:result.reason,nestedReport,maxTokens:settings.maxTokens,fixtureOnly:true};
  console.log(JSON.stringify(report));await writeFile(join(out,'result.json'),JSON.stringify(report,null,2)+'\n');
- if(response.statusCode!==200||nestedReport)process.exitCode=1;
+ if(queryStatus!=='completed'||nestedReport)process.exitCode=1;
 }finally{DeepSeekHarness.prototype.run=original;await node?.app.close();await rm(root,{recursive:true,force:true});}

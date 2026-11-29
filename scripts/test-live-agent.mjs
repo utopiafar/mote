@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Opt-in live tests against an explicitly configured private central node.
 // Inputs and full answers are private files. Stdout contains only numeric test results.
+import {captureQueryOutcome,runQuery} from './query-run.ts';
 import {readFile,writeFile,mkdir,chmod} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import assert from 'node:assert/strict';
@@ -24,6 +25,13 @@ async function call(path,body) {
  const r=await fetch(base.origin+path,{method:body?'POST':'GET',redirect:'error',headers:{Authorization:'Bearer '+connection.token,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(180000)});
  return {status:r.status,body:await r.json()};
 }
+function ask(input){
+ return captureQueryOutcome(runQuery(async(method,path,body)=>{
+  const response=await call(path,body);
+  if(response.status!==(method==='POST'?202:200))throw Object.assign(new Error('Ask request failed'),{httpStatus:response.status,body:response.body});
+  return response.body;
+ },input,{timeoutMs:180_000}));
+}
 let imported=0,duplicates=0;
 for(const fact of facts) {
  const note={id:fact.id,deviceId:'private-fact-validation',deviceName:'Private Fact validation',platform:'import',capturedAt:fact.capturedAt,text:fact.text};
@@ -37,14 +45,15 @@ for(const [index,test] of cases.entries()) {
  if(inWindow>=8){await delay(Math.max(0,62000-(Date.now()-windowStart)));windowStart=Date.now();inWindow=0;}
  const started=Date.now();inWindow++;
  let response;
- try{response=await call(test.path||'/api/query',{question:test.question,timeZone:'Asia/Shanghai',deviceId:'private-fact-validation',...test.range});}
+ const input={question:test.question,timeZone:'Asia/Shanghai',deviceId:'private-fact-validation',...test.range};
+ try{response=test.path&&test.path!=='/api/query'?await call(test.path,input):await ask(input);}
  catch(error){response={status:0,body:{errorType:error.name,message:'Transport failed or request timed out'}};}
  const ids=response.body.citations?.map(item=>item.id)||[];
  const expected=test.requiredEvidenceIds||[];
- const summary={case:index+1,status:response.status,durationMs:Date.now()-started,answerChars:response.body.answer?.length||0,citationCount:ids.length,expectedEvidence:expected.length,expectedEvidenceCited:expected.filter(id=>ids.includes(id)).length,toolCalls:response.body.trace?.length||0,tools:response.body.trace?.map(step=>step.tool)||[]};
+ const summary={case:index+1,status:response.status,queryStatus:response.queryStatus,httpStatus:response.httpStatus,durationMs:Date.now()-started,answerChars:response.body.answer?.length||0,citationCount:ids.length,expectedEvidence:expected.length,expectedEvidenceCited:expected.filter(id=>ids.includes(id)).length,toolCalls:response.body.trace?.length||0,tools:response.body.trace?.map(step=>step.tool)||[]};
  results.push(summary);
  await writeFile(join(output,`case-${String(index+1).padStart(2,'0')}-private.json`),JSON.stringify({caseId:test.id,question:test.question,expectedEvidenceIds:expected,...response,summary},null,2),{mode:0o600});
  await writeFile(join(output,'summary.json'),JSON.stringify({model:connection.model,reasoningEffort:connection.reasoningEffort??"unspecified",imported,duplicates,records:facts.length,results},null,2),{mode:0o600});
  console.info(JSON.stringify(summary));
 }
-if(results.some(r=>r.status!==200))process.exitCode=1;
+if(results.some(r=>r.queryStatus!==undefined?r.queryStatus!=='completed':r.status!==200))process.exitCode=1;

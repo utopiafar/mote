@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 /** Verify only an explicitly generated Android report against its isolated loopback node. */
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -52,7 +53,7 @@ if(process.argv.includes('--live-model')){
  // Wait for all queued source versions before producing durable conclusions, which must be invalidated by later derivations.
  const db=new DatabaseSync(join(directory,'archive','mote.sqlite'),{readOnly:true});
  try{while(Number(db.prepare("SELECT COUNT(*) n FROM file_jobs WHERE state IN ('waiting','running','failed') OR (state='succeeded' AND summary_state IN ('waiting','running','failed'))").get()!.n)>0){if(Date.now()>deadline)throw Error('Other processing layers have not settled');await new Promise(r=>setTimeout(r,2000));}}finally{db.close();}
- report.query=await request('/api/query',{question:'请检索 call.wav，展开它的转写片段，说明谁计划在什么时候交付什么、谁负责评审，以及是否批准了采购。请只根据这份合成电话录音回答，区分计划与完成，引用完整片段 ID。',after:null,before:null,deviceId:connection.deviceId,timeZone:'Asia/Shanghai'});
+ report.query=await runQuery((method,path,body)=>request(path,body,method),{question:'请检索 call.wav，展开它的转写片段，说明谁计划在什么时候交付什么、谁负责评审，以及是否批准了采购。请只根据这份合成电话录音回答，区分计划与完成，引用完整片段 ID。',after:null,before:null,deviceId:connection.deviceId,timeZone:'Asia/Shanghai'});
  save();
  const ids=new Set(chunks.items.map((c:any)=>c.id));assert.ok(report.query.citations.length);assert.ok(report.query.citations.some((c:any)=>ids.has(c.id)));assert.ok(report.query.citations.every((c:any)=>ids.has(c.id)||c.id===audio.captureId));assert.ok(report.query.trace.some((step:any)=>step.tool==='file_chunks'&&step.count===chunks.items.length));
  report.memories=await request('/api/memories/extract',{deviceId:connection.deviceId,timeZone:'Asia/Shanghai'});

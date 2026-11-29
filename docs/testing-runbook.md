@@ -226,4 +226,6 @@ The first read shows loading; same-scope background refresh retains permitted DO
 
 Affected cases live in Web resource-cache/resource-lifecycle, read-state-closure, content/library/settings-background-refresh and archive-pagination-scope tests. `node_modules/.bin/electron apps/web/test/ask-loading-browser.cjs` runs the actual Web entry with generated replies and a private profile after a Central build. Current UI, model semantics, native permissions and deployed-instance results are separate.
 
+Current Ask acceptance scripts use the durable query and conversation endpoints. To reproduce a frozen held-out Memory replay, use the revision and configuration recorded in its manifest. Those replay scripts exercise the synchronous Ask protocol.
+
 Agent protocol fixtures and explicit real-model command options: [runtime checks](testing-agent-runtimes.md).

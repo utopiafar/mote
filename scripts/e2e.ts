@@ -1,3 +1,4 @@
+import {runQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdtemp,rm } from 'node:fs/promises';
@@ -40,7 +41,7 @@ const fixtureModel=createServer(async(req,res)=>{
     text:JSON.stringify({answer:`这是合成测试：阅读了 orbital observatory 的资料。[${id}] 也主动记录了复盘笔记。[${noteId}]`,citationIds:[id,noteId]})});
 });
 await new Promise<void>(r=>fixtureModel.listen(0,'127.0.0.1',r));
-const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:'synthetic-e2e-not-a-real-secret',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,contentEncryptionEnabled:true,dataKey:'3c'.repeat(32),maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-fixture',baseUrl:`http://127.0.0.1:${(fixtureModel.address() as AddressInfo).port}/v1`,apiKey:'synthetic-fixture',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:'synthetic-e2e-not-a-real-secret',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,contentEncryptionEnabled:true,dataKey:'3c'.repeat(32),maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-fixture',baseUrl:`http://127.0.0.1:${(fixtureModel.address() as AddressInfo).port}/v1`,apiKey:'synthetic-fixture',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
 // This provider implements only the foreground query; continuous Memory timers
 // have their own real startup/automatic-processing journey.
 const {app,materialOrganizer}=await buildApp(config,{backgroundWorker:false});await app.listen({port:process.argv.includes('--serve')?47835:0,host:'127.0.0.1'});const base=`http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
@@ -57,17 +58,7 @@ try {
   await materialOrganizer.tick(20);
   const savedNote=await call(`/api/notes/${noteId}`);assert.equal(savedNote.ocrText,note.text);assert.equal(savedNote.mood,note.mood);assert.equal(savedNote.source,'note');assert.equal(savedNote.blobHash,null);
   const status=await call('/api/status');assert.equal(status.storage.captures,3);assert.equal(status.storage.blobs,1);
-  const queryId=randomUUID(),admitted=await call('/api/query-runs',{id:queryId,input:{question:'What were the synthetic devices reading?'}});
-  assert.equal(admitted.id,queryId);
-  const queryPath='/api/query-runs/'+queryId,deadline=Date.now()+30_000;
-  let run=await call(queryPath);
-  while(run.status==='running'){
-    assert.ok(Date.now()<deadline,'The generated durable Ask request did not settle');
-    await new Promise(resolve=>setTimeout(resolve,25));run=await call(queryPath);
-  }
-  assert.equal(run.status,'completed',JSON.stringify(run.error));
-  const history=await call(`/api/conversations/${run.conversationId}?anchor=${run.turnId}`);
-  const result=history.turns.find((turn:{id:string})=>turn.id===run.turnId)?.result;
+  const result=await runQuery((method,path,body)=>call(path,body,method),{question:'What were the synthetic devices reading?'},{timeoutMs:30_000});
   assert.ok(result);assert.equal(result.citations[0].id,id);assert.ok(result.citations.some((c:any)=>c.id===noteId));assert.equal(rounds,5);assert.deepEqual(result.trace.map((t:any)=>t.tool),['material_catalog','material_read','material_read','evidence']);
   const recovered=await fetch(base+`/api/captures/${id}/image`,{headers});assert.deepEqual(Buffer.from(await recovered.arrayBuffer()),image);
   const archive=await call('/api/export');assert.equal((await call('/api/import',archive)).duplicates,3);

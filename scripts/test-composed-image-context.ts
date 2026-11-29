@@ -5,6 +5,7 @@
  * MOTE_COMPOSED_IMAGE_PROTOCOL defaults to one-original; bounded-views requires the region-capable product.
  * The evaluator rubric is hashed, never parsed into model context. Frozen v1 assets stay external.
  */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
@@ -222,8 +223,9 @@ async function liveAsk(){assert.ok(process.env.MOTE_COMPOSED_IMAGE_SEED,'Live re
   agentBridgeAllowed=true;agentBridgeIdentity=undefined;activeImageAudit=imageAudit;activeImageAbort=auditAbort;
   try{const result=await query({...input,contextTime:fixture.contextTime,signal,onTrace:event=>{call.trace.push(event);input.onTrace?.(event);}});call.status='completed';call.result=result;return result;}
   catch(error){call.status='failed';call.error=errorText(error);throw error;}finally{agentBridgeAllowed=false;agentBridgeIdentity=undefined;activeImageAudit=undefined;activeImageAbort=undefined;report.imageDisclosure=imageAudit.snapshot();call.durationMs=Date.now()-Date.parse(call.startedAt);call.visibleModelTurns=call.trace.filter((e:any)=>e.type==='model.started').length;call.visibleRepairTurns=call.trace.filter((e:any)=>e.type==='model.started'&&e.payload?.repair===true).length;await save();}};
- const start=Date.now(),response=await node!.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token,'accept-language':'zh-CN'},payload:{question:fixture.question,deviceId:fixture.deviceId,timeZone:'Asia/Shanghai'}});
- report.httpStatus=response.statusCode;report.durationMs=Date.now()-start;report.result=response.json();await save();assert.equal(response.statusCode,200,'Ask failed; no automatic retry');
+ const start=Date.now();
+ try{report.result=await runInjectedQuery(node!.app,{authorization:'Bearer '+token,'accept-language':'zh-CN'},{question:fixture.question,deviceId:fixture.deviceId,timeZone:'Asia/Shanghai'});report.queryStatus='completed';}
+ finally{report.durationMs=Date.now()-start;await save();}
  report.imageDisclosure=imageAudit.verifyModelDelivery(report.result.trace,report.calls.flatMap((call:any)=>call.trace));report.modelImageReadVerified=true;
  verifySeed();noDerived();assert.equal(report.ocrStubCalls,0);assert.equal(report.realModelCalls,1);assert.equal(sha256(await readFile(join(source,'report.json'))),sha256(original));assert.equal(sha256(await readFile(join(source,'seed-vault/mote.sqlite'))),report.source.sourceDatabaseSha256);
  check('one ordinary Ask completed with source image read; semantic verdict remains pending independent rubric review');}

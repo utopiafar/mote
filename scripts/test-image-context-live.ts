@@ -1,5 +1,6 @@
 /** Offline-by-default reuse of a completed caption/image Material. Private
  * source access and one live Ask require separate explicit host switches. */
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {cp,mkdir,readFile,realpath,stat,writeFile} from 'node:fs/promises';
@@ -137,8 +138,9 @@ try{
   liveQueryActive=true;modelBridgeIdentity=undefined;activeImageAudit=imageAudit;activeImageAbort=auditAbort;try{return await query({...input,signal,onTrace:event=>{report.trace.push(event);input.onTrace?.(event);}});}finally{liveQueryActive=false;activeImageAudit=undefined;activeImageAbort=undefined;modelBridgeIdentity=undefined;report.imageDisclosure=imageAudit.snapshot();report.visibleModelTurns=report.trace.filter((event:any)=>event.type==='model.started').length;report.visibleRepairTurns=report.trace.filter((event:any)=>event.type==='model.started'&&event.payload?.repair===true).length;await save();}
  };
  await node.app.ready();report.question=manifest.question;await save();console.log(JSON.stringify({stage:'query-started',model:report.model,reasoningEffort:report.reasoningEffort}));
- const start=Date.now(),response=await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token,'accept-language':'zh-CN'},payload:{question:manifest.question,...scope}});
- report.durationMs=Date.now()-start;report.httpStatus=response.statusCode;report.result=response.json();await save();assert.equal(response.statusCode,200,'Ask did not complete; preserve the failure without retry');
+ const start=Date.now();
+ try{report.result=await runInjectedQuery(node.app,{authorization:'Bearer '+token,'accept-language':'zh-CN'},{question:manifest.question,...scope},{timeoutMs:manifest.queryTimeoutMs+5_000});report.queryStatus='completed';}
+ finally{report.durationMs=Date.now()-start;await save();}
  report.imageDisclosure=imageAudit.verifyModelDelivery(report.result.trace,report.trace);report.imagePayloads=report.imageDisclosure.imagePayloads;report.modelImageReadVerified=true;assert.equal(report.modelCalls,1);
  }
  assert.equal(report.processorCalls,0);assert.equal(report.stubModelCalls,0);assert.equal(report.externalFetchAttempts,0);assert.equal(report.blockedLoopbackFetchAttempts,0);assert.equal(report.modelCalls,mode==='live'?1:0);

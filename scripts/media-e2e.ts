@@ -1,3 +1,4 @@
+import {runInjectedQuery} from './query-run.js';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -33,7 +34,7 @@ const fixture=createServer(async(req,res)=>{
   res.end('data: [DONE]\n\n');
 });
 await new Promise<void>(resolve=>fixture.listen(0,'127.0.0.1',resolve));
-const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-only-credential',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,contentEncryptionEnabled:true,dataKey:'4a'.repeat(32),maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-provider',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(fixture.address() as AddressInfo).port}/v1`,apiKey:'generated-fixture',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-only-credential',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,contentEncryptionEnabled:true,dataKey:'4a'.repeat(32),maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-provider',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(fixture.address() as AddressInfo).port}/v1`,apiKey:'generated-fixture',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
 const {app}=await buildApp(config,{backgroundWorker:false});
 const headers={authorization:`Bearer ${config.privateCredential!.token}`};
 try {
@@ -41,10 +42,9 @@ try {
   const event={id,deviceId:'generated-phone',deviceName:'Generated Phone',platform:'android',capturedAt:at,durationMs:30000,appId:session.appId,appName:session.appName,source:'media',privacy:{collection:'content',mode:'none'},metadata:{version:1,observedAt:at,collector:{method:'media_session'},state:{screenLocked:true,screenInteractive:false},media:{status:'available',sessions:[session]}}};
   for(const expected of [201,200])assert.equal((await app.inject({method:'POST',url:'/api/captures',headers,payload:event})).statusCode,expected);
   assert.equal((await app.inject({url:'/api/activity',headers})).json().totalDurationMs,0);
-  const result=await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'解释这段合成锁屏音频记录',deviceId:'generated-phone',after:'2026-09-15T02:00:00Z',before:'2026-09-15T02:01:00Z',timeZone:'Asia/Shanghai'}});
-  assert.equal(result.statusCode,200,result.body);const answer=result.json();
+  const answer=await runInjectedQuery(app,headers,{question:'解释这段合成锁屏音频记录',deviceId:'generated-phone',after:'2026-09-15T02:00:00Z',before:'2026-09-15T02:01:00Z',timeZone:'Asia/Shanghai'});
   assert.deepEqual(answer.trace.map((entry:{tool:string})=>entry.tool),['timeline','capability_discover','media_activity','evidence']);
-  for(const entry of answer.trace.filter((entry:{tool:string})=>['timeline','media_activity'].includes(entry.tool))){assert.equal(entry.arguments.deviceId,'generated-phone');assert.equal(entry.arguments.after,'2026-09-15T02:00:00.000Z');assert.equal(entry.arguments.before,'2026-09-15T02:01:00.000Z');}
+  for(const entry of answer.trace.filter((entry:{tool:string})=>['timeline','media_activity'].includes(entry.tool))){assert.equal((entry.arguments as {deviceId:string}).deviceId,'generated-phone');assert.equal((entry.arguments as {after:string}).after,'2026-09-15T02:00:00.000Z');assert.equal((entry.arguments as {before:string}).before,'2026-09-15T02:01:00.000Z');}
   assert.equal(answer.citations[0].id,id);assert.match(answer.citations[0].excerpt,/Generated chapter 7/);assert.equal(rounds,5);
   const archive=(await app.inject({url:'/api/export',headers})).json();
   assert.equal((await app.inject({method:'POST',url:'/api/import',headers,payload:archive})).json().duplicates,1);
