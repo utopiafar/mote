@@ -345,7 +345,8 @@ struct ConnectionView: View {
                     connectionState = .failed; notice = "有待发送记录，无法更换中央"; return
                 }
                 let defaults = UserDefaults.standard
-                let deviceId = defaults.string(forKey: "mote.deviceId") ?? UUID().uuidString.lowercased()
+                let deviceId = existing?.deviceId ?? defaults.string(forKey: "mote.deviceId")
+                    ?? UIDevice.current.identifierForVendor?.uuidString.lowercased() ?? UUID().uuidString.lowercased()
                 defaults.set(deviceId, forKey: "mote.deviceId")
                 let connection = try await ConnectionService.establish(invitation: invitation, deviceId: deviceId, deviceName: name)
                 try store.save(StoredConnection(
@@ -353,11 +354,13 @@ struct ConnectionView: View {
                     token: connection.credential.token,
                     credentialId: connection.credential.credentialId,
                     scope: connection.credential.scope,
+                    deviceId: deviceId,
                     deviceName: name,
                     connectedAt: Date()
                 ))
                 connectionState = .ready
                 connected = true
+                await AppSendPipeline.shared.reconcileAndSend()
             } catch CentralError.unsupportedPlatform {
                 screen = .start; notice = "此中央尚不支持 iOS，升级中央后重试"
             } catch {

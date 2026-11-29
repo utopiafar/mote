@@ -1,3 +1,5 @@
+import Combine
+import MoteCentral
 import MoteCore
 import SwiftUI
 import UIKit
@@ -40,6 +42,9 @@ struct CaptureSyncScreen: View {
             }
         }
         .task {
+            model.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .moteBackgroundUploadAcknowledged).receive(on: RunLoop.main)) { _ in
             model.refresh()
         }
         .alert("此功能将在后续版本提供", isPresented: $showingUnavailable) {

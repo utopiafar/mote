@@ -42,7 +42,7 @@ final class ShareModel: ObservableObject {
         do {
             let queue = try MoteStorage.sendQueue()
             let attachmentStore = try MoteStorage.shareAttachmentStore()
-            let identity = Self.identity()
+            let identity = try Self.identity()
             _ = try ShareSubmission.save(
                 request: request,
                 note: note,
@@ -64,8 +64,8 @@ final class ShareModel: ObservableObject {
         }
     }
 
-    private static func identity() -> (id: String, name: String) {
-        let id = UIDevice.current.identifierForVendor?.uuidString.lowercased() ?? UUID().uuidString.lowercased()
+    private static func identity() throws -> (id: String, name: String) {
+        let id = try MoteStorage.captureDeviceId(fallback: UIDevice.current.identifierForVendor?.uuidString.lowercased()) ?? UUID().uuidString.lowercased()
         return (id, UIDevice.current.name)
     }
 }

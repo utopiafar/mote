@@ -96,6 +96,49 @@ final class ConnectionUITests: XCTestCase {
         XCTAssertEqual(central.requests, ["/api/connections/redeem", "/api/connections/self"])
     }
 
+    func testPairedEditorSendsAndReconcilesLostReplyAfterRelaunch() throws {
+        let central = try ConnectionFixtureServer(loseFirstCaptureReply: true)
+        defer { central.stop() }
+        let service = "dev.mote.ios.send-test.\(UUID().uuidString)"
+        let app = XCUIApplication()
+        app.launchArguments = ["-MoteConnectPreview"]
+        app.launchEnvironment = ["MOTE_TEST_PASTE": try invitation(server: central.origin),
+                                 "MOTE_TEST_QUEUE_ITEMS": "0", "MOTE_TEST_CONNECTION_SERVICE": service,
+                                 "MOTE_TEST_RESET_SEND_QUEUE": "1"]
+        app.launch()
+        app.buttons["粘贴邀请"].tap()
+        app.buttons["确认连接"].tap()
+        XCTAssertTrue(app.alerts["已连接"].waitForExistence(timeout: 20))
+        app.terminate()
+
+        app.launchArguments = ["-MoteEditorPreview"]
+        app.launchEnvironment = ["MOTE_TEST_CONNECTION_SERVICE": service, "MOTE_TEST_RESET_SEND_QUEUE": "1"]
+        app.launch()
+        let editor = app.textFields["mote-editor-text"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        editor.tap()
+        let note = "Generated paired sender note"
+        editor.typeText(note)
+        app.buttons["保存"].tap()
+        XCTAssertTrue(app.buttons["记录"].waitForExistence(timeout: 10))
+        let firstDeadline = Date().addingTimeInterval(20)
+        while central.storedNotes.isEmpty && Date() < firstDeadline { Thread.sleep(forTimeInterval: 0.1) }
+        XCTAssertEqual(central.storedNotes, [note])
+        guard central.storedNotes == [note] else { return }
+        app.terminate()
+
+        app.launchArguments = []
+        app.launchEnvironment = ["MOTE_TEST_CONNECTION_SERVICE": service]
+        app.launch()
+        let replayDeadline = Date().addingTimeInterval(20)
+        while central.requests.filter({ $0 == "/api/capture-browser/reconcile" }).count < 2 && Date() < replayDeadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTAssertGreaterThanOrEqual(central.requests.filter({ $0 == "/api/capture-browser/reconcile" }).count, 2)
+        XCTAssertEqual(central.requests.filter({ $0 == "/api/captures" }).count, 1)
+        XCTAssertEqual(central.storedNotes, [note])
+    }
+
     func testConnectingFromHomeReturnsToConnectedHome() throws {
         let central = try ConnectionFixtureServer()
         defer { central.stop() }

@@ -26,6 +26,11 @@ public enum MoteStorage {
         return SendQueue(directoryURL: directoryURL, archiveOrigin: connection?.serverUrl)
     }
 
+    /// The shared saved identity wins for both the app and its extensions.
+    public static func captureDeviceId(fallback: String?) throws -> String? {
+        try connectionStore().read()?.deviceId ?? fallback
+    }
+
     public static func shortcutSourceStore(fileManager: FileManager = .default) throws -> ShortcutSourceStore {
         ShortcutSourceStore(directoryURL: try containerURL(fileManager: fileManager).appendingPathComponent("Sources", isDirectory: true),
                             fileManager: fileManager)
@@ -123,6 +128,7 @@ public struct StoredConnection: Codable, Equatable, Sendable {
     public let token: String
     public let credentialId: String
     public let scope: String
+    public let deviceId: String?
     public let deviceName: String?
     public let connectedAt: Date?
 
@@ -131,6 +137,7 @@ public struct StoredConnection: Codable, Equatable, Sendable {
         token: String,
         credentialId: String,
         scope: String,
+        deviceId: String? = nil,
         deviceName: String? = nil,
         connectedAt: Date? = nil
     ) {
@@ -138,6 +145,7 @@ public struct StoredConnection: Codable, Equatable, Sendable {
         self.token = token
         self.credentialId = credentialId
         self.scope = scope
+        self.deviceId = deviceId
         self.deviceName = deviceName
         self.connectedAt = connectedAt
     }

@@ -21,10 +21,12 @@ private enum MoteIntentError: LocalizedError {
 @MainActor
 private enum MoteIntentSupport {
     static func identity() throws -> (id: String, name: String) {
-        guard let identifier = UIDevice.current.identifierForVendor else {
+        let fallback = UserDefaults.standard.string(forKey: "mote.deviceId")
+            ?? UIDevice.current.identifierForVendor?.uuidString.lowercased()
+        guard let id = try MoteStorage.captureDeviceId(fallback: fallback) else {
             throw MoteIntentError.deviceIdentityUnavailable
         }
-        return (identifier.uuidString.lowercased(), UIDevice.current.name)
+        return (id, UIDevice.current.name)
     }
 
     static func enqueue(_ capture: CaptureUpload, attachment: Data? = nil) async throws {

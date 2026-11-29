@@ -65,6 +65,10 @@ struct BackgroundSendTransport: BackgroundSendPipelineTransport {
     }
 }
 
+public extension Notification.Name {
+    static let moteBackgroundUploadAcknowledged = Notification.Name("dev.mote.ios.background-upload-acknowledged")
+}
+
 /// Handles task callbacks without needing credentials or a live SendPipeline after relaunch.
 final class BackgroundUploadEvents: @unchecked Sendable {
     private let queue: SendQueue
@@ -86,6 +90,7 @@ final class BackgroundUploadEvents: @unchecked Sendable {
             let receipt: CaptureReceipt = try CentralClient.decode(data: data, response: response)
             guard receipt.id == itemID else { throw SendPipelineError.mismatchedReceipt }
             try queue.acknowledge(id: itemID)
+            NotificationCenter.default.post(name: .moteBackgroundUploadAcknowledged, object: nil)
             #if os(iOS)
             try? MoteStorage.runtimeLog().record(.backgroundUploadCompleted)
             #endif
