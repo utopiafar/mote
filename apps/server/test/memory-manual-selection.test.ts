@@ -1,5 +1,8 @@
 import {testScope} from './fixtures/plugin-scope.js';
 import test from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {buildApp} from '../src/app.js';
+import type {ConfigurationPlatformOptions} from '../src/config.js';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -89,4 +92,44 @@ test('archive-backed selection pins original group contents before a late event 
   assert.equal(materials.get(material.id)!.ref,material.ref,'new event has not been organized yet');
   assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime.archive),false);
   await runtime.tick();assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime.archive),false);
+});
+
+test('the owner can extract a missed date range from one source without restarting automatic Memory',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-missed-memory-')),token='generated-manual-memory-test-token';
+  const settings:ConfigurationPlatformOptions={path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture'},initialDocument:{
+    version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},
+    execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},
+  }};
+  const node=await buildApp(settings,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No external model in this journey');},close:async()=>{}}});
+  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+  const headers={authorization:'Bearer '+token},binding='/api/memory-spaces/default/binding';
+  const state=async()=>(await node.app.inject({url:binding,headers})).json().admission;
+  const pause=await node.app.inject({method:'POST',url:binding+'/pause',headers,payload:{expectedRevision:(await state()).revision,operationId:randomUUID()}});
+  assert.equal(pause.statusCode,200,pause.body);assert.equal((await state()).desired,false);
+  for(const id of ['generated-selected','generated-other'])node.sources.register({id,name:id,kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
+  const receive=(sourceId:string,externalId:string,observedAt:string)=>node.sources.upsert(sourceId,{
+    externalId,revision:'1',observedAt,kind:'message',layer:'original',text:'Generated original '+externalId,
+    document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:externalId,projectKey:'generated-project',eventId:externalId,role:'user',attribution:'human',part:0,parts:1}},
+  });
+  await receive('generated-selected','selected','2026-11-29T04:00:00Z');
+  await receive('generated-other','other','2026-11-29T04:00:00Z');
+  await receive('generated-selected','earlier','2026-11-28T04:00:00Z');
+  await node.sourcePipelines.tick();
+  const chosen=node.materials.list({sourceId:'generated-selected',after:'2026-11-29T00:00:00Z'}).items;
+  assert.equal(chosen.length,1);
+  const anchors=node.materials.evidenceIds(chosen[0].ref);
+  const other=node.materials.list({sourceId:'generated-other'}).items[0];
+  const otherAnchor=node.materials.evidenceIds(other.ref)[0];
+  assert.ok(anchors.length&&otherAnchor);
+  const scope={sourceId:'generated-selected',after:'2026-11-29T00:00:00Z',before:'2026-11-30T00:00:00Z'};
+  const submit=(payload:object)=>node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload});
+  const denied=await submit({...scope,evidenceIds:[otherAnchor]});
+  assert.equal(denied.statusCode,409,denied.body);
+  const selectedInputs=node.featureServices.evidenceReader.memoryInputs.memorySelection(scope);
+  assert.deepEqual(selectedInputs,{evidenceIds:anchors,waiting:[],unavailable:[]});
+  const manual=await submit(scope);
+  assert.equal(manual.statusCode,202,manual.body);assert.ok(anchors.length);assert.deepEqual(manual.json().evidenceIds,anchors);assert.equal((await state()).desired,false);
+  const resumed=await node.app.inject({method:'POST',url:binding+'/resume',headers,payload:{expectedRevision:(await state()).revision,operationId:randomUUID()}});
+  assert.equal(resumed.statusCode,200,resumed.body);assert.equal((await state()).desired,true);
+  assert.deepEqual((await node.app.inject({url:'/api/memory-jobs',headers})).json().items.map((job:{id:string})=>job.id),[manual.json().id]);
 });

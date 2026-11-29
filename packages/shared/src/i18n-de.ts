@@ -5177,7 +5177,7 @@ export const german: Readonly<Record<string, string>> = {
   "排队 {0} · 运行 {1} · 检查点 {2} · 结果待确认 {3}": "In Warteschlange {0} · laufend {1} · mit Prüfpunkt {2} · unbestätigt {3}",
   "当前准入代次 {0} · 绑定代次 {1}": "Zulassungsgeneration {0} · Bindungsgeneration {1}",
   "暂停期间的新资料只归档。恢复只处理新资料，不会自动补跑暂停期间的历史。": "Neue Daten werden während einer Pause nur archiviert. Das Fortsetzen verarbeitet nur neue Daten; pausierte ältere Daten werden nicht automatisch nachgeholt.",
-  "暂停期间只归档。恢复后处理新资料。": "Neue Daten werden während einer Pause nur archiviert. Das Fortsetzen verarbeitet nur neue Daten; pausierte ältere Daten werden nicht automatisch nachgeholt.",
+  "暂停期间只归档。补提取时，请选择资料日期和来源。": "Während einer Pause werden Daten nur archiviert. Wählen Sie für die spätere Extraktion den Zeitraum und die Quelle aus.",
   "已停止新增自动任务；已授权任务保留原范围与代次，完成后停用。": "Die Zulassung neuer automatischer Aufgaben wurde gestoppt. Zuvor autorisierte Aufgaben behalten ihren ursprünglichen Bereich und ihre Generation und werden vor der Deaktivierung abgearbeitet.",
   "停止新增任务。已授权任务按原范围和代次完成。": "Die Zulassung neuer automatischer Aufgaben wurde gestoppt. Zuvor autorisierte Aufgaben behalten ihren ursprünglichen Bereich und ihre Generation und werden vor der Deaktivierung abgearbeitet.",
   "立即停止": "Sofort stoppen",

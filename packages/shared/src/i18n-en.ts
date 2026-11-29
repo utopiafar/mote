@@ -5177,7 +5177,7 @@ export const english: Readonly<Record<string, string>> = {
   "排队 {0} · 运行 {1} · 检查点 {2} · 结果待确认 {3}": "Queued {0} · running {1} · checkpointed {2} · unconfirmed {3}",
   "当前准入代次 {0} · 绑定代次 {1}": "Admission generation {0} · binding generation {1}",
   "暂停期间的新资料只归档。恢复只处理新资料，不会自动补跑暂停期间的历史。": "New data is archived during a pause. Resuming processes only new data; paused history is not replayed automatically.",
-  "暂停期间只归档。恢复后处理新资料。": "New data is archived during a pause. Resuming processes only new data; paused history is not replayed automatically.",
+  "暂停期间只归档。补提取时，请选择资料日期和来源。": "Data is only archived during a pause. To extract it later, choose the dates and source.",
   "已停止新增自动任务；已授权任务保留原范围与代次，完成后停用。": "Admission of new automatic tasks has stopped. Previously authorized tasks retain their original scope and generation and drain before disabling.",
   "停止新增任务。已授权任务按原范围和代次完成。": "Admission of new automatic tasks has stopped. Previously authorized tasks retain their original scope and generation and drain before disabling.",
   "立即停止": "Stop immediately",

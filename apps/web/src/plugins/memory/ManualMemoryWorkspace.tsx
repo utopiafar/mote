@@ -1,6 +1,6 @@
 import {ArrowLeft} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
-import {parseEvidenceRef} from '@mote/shared';
+import {parseEvidenceRef,type SourceConnection} from '@mote/shared';
 import type {ModelSettingsView} from '@mote/shared/models';
 import {moteText} from '@mote/shared/i18n';
 import {type Api,type Range,type Capture,errorMessage,dateTime} from '../../api';
@@ -19,7 +19,7 @@ import { Loading } from '../../Loading';
 export function installMemoryWorkspaceStyles(){if(document.querySelector('link[data-mote-memory-workspace]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('../../memory-workspace-final.css?no-inline',import.meta.url).href;link.dataset.moteMemoryWorkspace='';document.head.append(link);}
 
 export type MemoryWorkLaunch={api:Api;token:number|string;kind:'extract'|'integrate'|'current';choice?:ExtractionChoice;candidate?:IntegrationCandidate;jobId?:string};
-type Scope={kind:'range';after:string;before:string;deviceId?:string}|{kind:'source';choice:ExtractionChoice};
+type Scope={kind:'range';after:string;before:string;deviceId?:string;sourceId?:string}|{kind:'source';choice:ExtractionChoice};
 type Snapshot={body:string;scope:Scope;pin?:string;modelPin:string};
 type Work={api:Api;token:number|string;view:'extract-entry'|'integrate-entry'|'range'|'source'|'integration'|'job';scope:Scope;candidate?:IntegrationCandidate;jobId?:string};
 function initial(api:Api,launch:MemoryWorkLaunch,range:Range):Work {
@@ -47,6 +47,8 @@ export function ManualMemoryWorkspace({api,launch,range,onClose,onOpen,onViewMem
  const source=useResource<Capture&{libraryVersion?:string}>(api,captureId?'/api/capture-browser/'+encodeURIComponent(captureId):null);
  const material=useResource<Material>(api,materialId?'/api/materials/'+encodeURIComponent(materialId):null);
  const models=useResource<ModelSettingsView>(api,'/api/model-settings');
+ const sourceRead=useResource<{items:SourceConnection[]}>(api,active&&(work.view==='range'||work.view==='job'&&work.scope.kind==='range'&&!!work.scope.sourceId)?'/api/sources':null);
+ const sources=Array.isArray(sourceRead.data?.items)?sourceRead.data.items.filter(item=>!chosenRange.deviceId||item.deviceId===chosenRange.deviceId):[];
  const sourcePin=source.data?.libraryVersion;
  const sourceReady=!!captureId&&typeof sourcePin==='string'&&!!sourcePin.trim()&&source.data?.id===captureId&&!source.error&&!source.loading&&(!choice?.revision||sourcePin===choice.revision);
  const materialReady=!!materialId&&!!material.data&&material.data.ref===choice?.ref&&material.data.memorySource?.status==='ready'&&!!material.data.memorySource.evidenceIds.length&&!material.error&&!material.loading;
@@ -56,7 +58,7 @@ export function ManualMemoryWorkspace({api,launch,range,onClose,onOpen,onViewMem
  const allBusy=busy||integrationActivity?.api===api&&integrationActivity.busy;
  const currentJob=job?.id===work.jobId?job:undefined,own=currentJob?owned.current.items.get(currentJob.id):undefined;
  const running=!!currentJob&&(['queued','running','pausing'].includes(currentJob.status)||(currentJob.runningBatches??0)>0);
- const scopeTitle=(scope:Scope)=>scope.kind==='source'?scope.choice.title||moteText('原始记录'):scope.after+' — '+scope.before;
+ const scopeTitle=(scope:Scope)=>scope.kind==='source'?scope.choice.title||moteText('原始记录'):scope.after+' — '+scope.before+(scope.sourceId?' · '+(sources.find(item=>item.id===scope.sourceId)?.name??scope.sourceId):'');
  const freshSnapshot=async(snapshot:Snapshot,signal:AbortSignal)=>{
   const body=JSON.parse(snapshot.body),model=await api.request<ModelSettingsView>('/api/model-settings',{signal});
   if(selectedModelPin(model,body.modelProfileId)!==snapshot.modelPin)throw Error(moteText('配置或方案已变。读取后确认。'));
@@ -83,7 +85,7 @@ export function ManualMemoryWorkspace({api,launch,range,onClose,onOpen,onViewMem
  async function submit(saved?:Snapshot){
   if(!saved&&(choice&&!readable||!models.data||models.error||models.loading||running))return;
   await perform(async(signal,current)=>{
-   const body=saved?.body??JSON.stringify({... (choice?{evidenceIds:choice.kind==='material'?material.data!.memorySource!.evidenceIds:[captureId]}:work.scope.kind==='range'?{...captureDateRange(work.scope.after,work.scope.before),...(work.scope.deviceId?{deviceId:work.scope.deviceId}:{})}:{}),...(options.recipes.length?{recipes:options.recipes}:{}),modelProfileId:options.model||undefined,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone});
+   const body=saved?.body??JSON.stringify({... (choice?{evidenceIds:choice.kind==='material'?material.data!.memorySource!.evidenceIds:[captureId]}:work.scope.kind==='range'?{...captureDateRange(work.scope.after,work.scope.before),...(work.scope.deviceId?{deviceId:work.scope.deviceId}:{}),...(work.scope.sourceId?{sourceId:work.scope.sourceId}:{})}:{}),...(options.recipes.length?{recipes:options.recipes}:{}),modelProfileId:options.model||undefined,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone});
    const snapshot=saved??{body,scope:structuredClone(work.scope),pin:choice?.kind==='capture'?sourcePin:undefined,modelPin:selectedModelPin(models.data!,options.model||undefined)};
    await freshSnapshot(snapshot,signal);if(!current())return;
    const result=await api.request<{id:string}>('/api/memory-jobs',{method:'POST',body:snapshot.body,signal});
@@ -104,6 +106,12 @@ export function ManualMemoryWorkspace({api,launch,range,onClose,onOpen,onViewMem
   {work.view==='integrate-entry'&&<><MemoryWorkChoices api={api} kind="integrate" deviceId={range.deviceId} disabled={allBusy} onMaterial={()=>{}} onMemory={candidate=>change({view:'integration',candidate})}/><button className="text-button" onClick={()=>change({view:'integration'})}>{moteText('查看最近的处理')}</button></>}
   {(work.view==='range'||work.view==='source')&&<form className="memory-work-scope" onSubmit={event=>{event.preventDefault();void submit();}}>
    {work.scope.kind==='range'?<div className="memory-work-dates"><label>{moteText('开始日期')}<input type="date" disabled={allBusy} required value={work.scope.after} max={work.scope.before||undefined} onChange={event=>changeRange({...work.scope as Extract<Scope,{kind:'range'}>,after:event.target.value})}/></label><label>{moteText('结束日期')}<input type="date" disabled={allBusy} required min={work.scope.after||undefined} value={work.scope.before} onChange={event=>changeRange({...work.scope as Extract<Scope,{kind:'range'}>,before:event.target.value})}/></label></div>:<div className="memory-work-scope-notice"><strong>{work.scope.choice.title||material.data?.title||source.data?.windowTitle||source.data?.appName||moteText('原始记录')}</strong><p>{moteText('本次只提取这份资料。')}</p>{!source.data&&!material.data&&(source.loading||material.loading)&&<Loading/>}<button type="button" className="text-button" onClick={()=>onOpen(work.scope.kind==='source'?work.scope.choice.ref:'')}>{moteText('查看原文')}</button>{!readable&&!source.loading&&!material.loading&&<p role="alert">{source.error||material.error?errorMessage(source.error||material.error):!captureId&&!materialId?moteText('所选资料无效，重新打开原始记录。'):choice?.kind==='material'?moteText('所选正式资料已变化或暂不可提取，重新打开当前版本。'):moteText('此版本已变化，返回资料列表重新选择。')}</p>}</div>}
+   {work.view==='range'&&<label>{moteText('资料来源')}<select value={chosenRange.sourceId??''} disabled={allBusy||sourceRead.loading} onChange={event=>changeRange({...chosenRange,sourceId:event.target.value||undefined})}>
+     <option value="">{moteText('所有来源')}</option>
+     {chosenRange.sourceId&&!sources.some(item=>item.id===chosenRange.sourceId)&&<option value={chosenRange.sourceId}>{chosenRange.sourceId}</option>}
+     {sources.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+   </select></label>}
+   {work.view==='range'&&sourceRead.error!==undefined&&<p role="alert">{errorMessage(sourceRead.error)} <button type="button" className="text-button" onClick={sourceRead.refresh}>{moteText('重新读取')}</button></p>}
    <details className="memory-processing-options"><summary>{moteText('处理选项')}</summary><ModelSelector api={api} feature="memory" detachedFromForm value={options.model} onChange={model=>setSettings({...options,model})} disabled={busy||running}/><ManualMemoryRecipes api={api} value={options.recipes} onChange={recipes=>setSettings({...options,recipes})} disabled={busy||running}/></details>
    {Boolean(models.error)&&<p role="alert">{errorMessage(models.error)}<button type="button" className="text-button" onClick={models.refresh}>{moteText('重新读取')}</button></p>}
    <button className="button primary" type="submit" disabled={busy||running||!!choice&&!readable||!models.data||!!models.error||models.loading}>{busy?moteText('正在提交…'):moteText('开始提取')}</button>

@@ -30,6 +30,7 @@ test('manual recipe choices travel only with this extraction request and survive
   const {root,d}=await fixture(t),writes:{path:string;body:Record<string,unknown>}[]=[];
   const api={request:async(path:string,init?:RequestInit)=>{
     if(init?.method==='POST'){writes.push({path,body:JSON.parse(String(init.body))});throw Error('Generated request failure');}
+    if(path==='/api/sources')return {items:[{id:'generated-chosen-source',name:'Generated chosen source',deviceId:'generated-device'}]};
     if(path==='/api/memory-recipes')return {items:[{...personal,available:true},{...coding,available:true}]};
     if(path==='/api/model-settings')return modelView();
     if(path==='/api/memory-settings')return {settings:{consolidation:{enabled:false,maxItems:5}},extensions:[]};
@@ -43,17 +44,19 @@ test('manual recipe choices travel only with this extraction request and survive
   await act(async()=>root.render(React.createElement(Memories,{api,range:{after:'2026-09-01T00:00:00Z'},onOpen:()=>{}})));
   await act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent==='手动提取记忆')!.click());
   await act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent==='按时间范围提取')!.click());
+  const source=d.querySelector<HTMLSelectElement>('.memory-work-scope select')!;
+  await act(async()=>{source.value='generated-chosen-source';source.dispatchEvent(new d.defaultView!.Event('change',{bubbles:true}));});
   const options=d.querySelector<HTMLDetailsElement>('.memory-work-scope .memory-processing-options')!;assert.equal(options.open,false,'processing options start folded independently of the work page');
   await act(async()=>options.querySelector('summary')!.click());assert.equal(options.open,true);
   for(const input of d.querySelectorAll<HTMLInputElement>('.manual-memory-recipes input'))await act(async()=>input.click());
   const submit=()=>act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent==='开始提取')!.click());
   await act(async()=>options.querySelector('summary')!.click());assert.equal(options.open,false);
-  await submit();assert.deepEqual(writes[0].body.recipes,[personal,coding]);assert.equal(writes[0].body.after,captureDateRange(localDateInput(new Date('2026-09-01T00:00:00Z')),localDateInput(new Date())).after);assert.equal(writes[0].path,'/api/memory-jobs');
+  await submit();assert.equal(writes[0].body.sourceId,'generated-chosen-source');assert.deepEqual(writes[0].body.recipes,[personal,coding]);assert.equal(writes[0].body.after,captureDateRange(localDateInput(new Date('2026-09-01T00:00:00Z')),localDateInput(new Date())).after);assert.equal(writes[0].path,'/api/memory-jobs');
   assert.equal(options.open,false,'an unsuccessful request does not expose the advanced options');
   await act(async()=>options.querySelector('summary')!.click());
   assert.equal(d.querySelectorAll('.manual-memory-recipes input:checked').length,2);assert.match(d.body.textContent!,/Generated request failure/);
   await act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent==='恢复默认提取方式')!.click());
-  await submit();assert.equal(writes[1].body.recipes,undefined);assert.ok(writes.every(write=>write.path==='/api/memory-jobs'));
+  await submit();assert.equal(writes[1].body.recipes,undefined);assert.equal(writes[1].body.sourceId,'generated-chosen-source');assert.ok(writes.every(write=>write.path==='/api/memory-jobs'));
 });
 
 test('waiting recipes retain result access, processing links and pause/cancel controls; paused jobs cannot bypass resume',async t=>{
