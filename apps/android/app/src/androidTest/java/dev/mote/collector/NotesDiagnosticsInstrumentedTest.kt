@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -62,8 +63,11 @@ class NotesDiagnosticsInstrumentedTest {
     }
     @Test fun explicitNoteUploadsWithoutScreenshotOrModelDependency() {
         val args = InstrumentationRegistry.getArguments()
-        val url = args.getString("fixtureServer") ?: return
-        val token = args.getString("fixtureToken") ?: error("fixtureToken required")
+        val server = args.getString("fixtureServer")
+        val fixtureToken = args.getString("fixtureToken")
+        assumeTrue("Requires an explicit generated Central fixture", server != null || fixtureToken != null)
+        val url = requireNotNull(server) { "fixtureServer is required when fixtureToken is set" }
+        val token = requireNotNull(fixtureToken) { "fixtureToken is required when fixtureServer is set" }
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val settings = Settings(context); val original = settings.read()
         val config = original.copy(server = url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime", deviceName = "Android generated-note fixture")

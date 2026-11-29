@@ -5,7 +5,7 @@ const {app,BrowserWindow}=require('electron');
 const {spawn,execFileSync}=require('node:child_process');
 const {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,readdirSync}=require('node:fs');
 const {createHash}=require('node:crypto');const {tmpdir}=require('node:os');const {join,resolve}=require('node:path');const assert=require('node:assert/strict');
-const repo=resolve(__dirname,'../../..'),out=resolve(process.env.MOTE_RECORDING_OUTPUT||join(repo,'.mote/web-recording-final')),webRoot=resolve(process.env.MOTE_RECORDING_BUILD_ROOT||join(repo,'.mote/recording-final-build')),temporary=mkdtempSync(join(tmpdir(),'mote-final-web-'));
+const repo=resolve(__dirname,'../../..'),out=resolve(process.env.MOTE_RECORDING_OUTPUT||join(repo,'.mote/web-recording-final')),webRoot=resolve(process.env.MOTE_RECORDING_BUILD_ROOT||join(repo,'apps/web/dist')),temporary=mkdtempSync(join(tmpdir(),'mote-final-web-'));
 mkdirSync(out,{recursive:true});app.setPath('userData',join(temporary,'browser'));app.on('window-all-closed',()=>{});
 let server,window;const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const report={revision:execFileSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).trim(),workingTree:!!execFileSync('git',['status','--porcelain'],{cwd:repo,encoding:'utf8'}).trim(),generatedOnly:true,actualBuiltWeb:true,actualCentralHttp:true,modelCalls:0,sourceRendered:false,manualVisualComparison:false,screenshots:[],checks:[],failures:[]};

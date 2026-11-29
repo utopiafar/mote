@@ -8,8 +8,8 @@ module.exports = function complexInputs(marker) {
   const long = start + '这是一段用于边界验证的合成叙述。'.repeat(1600).slice(0, 20000 - start.length - ending.length) + ending;
   if (long.length !== 20000) throw new Error('Generated long note must be exactly 20,000 UTF-16 units');
   return [
-    { text: first, mood: '复杂但平静 👩🏽‍💻' },
-    { text: correction, mood: '🙂'.repeat(40) },
-    { text: long, mood: '' },
+    { text: first, description: '复杂但平静 👩🏽‍💻' },
+    { text: correction, description: '🙂'.repeat(40) },
+    { text: long, description: '' },
   ];
 };
