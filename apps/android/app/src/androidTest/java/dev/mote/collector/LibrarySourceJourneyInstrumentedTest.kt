@@ -96,11 +96,32 @@ class LibrarySourceJourneyInstrumentedTest {
             }
 
         }
-        val reader=Intent(context,LibrarySourceReaderActivity::class.java).putExtra("origin",config.server).putExtra("type","material").putExtra("source",material.getString("id")).putExtra("revision",material.getString("revision"))
+        val materialId=material.getString("id")
+        val materialRevision=material.getString("revision")
+        val originalText="Generated B1 organized words differ from original"
+        assertTrue(api.get("/api/materials/$materialId/read?revision=$materialRevision").getString("text").contains(originalText))
+        val reader=Intent(context,LibrarySourceReaderActivity::class.java).putExtra("origin",config.server).putExtra("type","material").putExtra("source",materialId).putExtra("revision",materialRevision)
         ActivityScenario.launch<LibrarySourceReaderActivity>(reader).use { scenario ->
-            fun shown(text:String):Boolean { var found=false;scenario.onActivity { found=views(it.window.decorView).filterIsInstance<TextView>().any { view->view.isShown && view.text.contains(text) } };return found }
-            waitFor("real pinned Material reader and actual member") { shown("Generated B1 organized words differ from original") && shown("capture:$firstId") }
+            fun visibleText():List<String> {
+                var labels=emptyList<String>()
+                scenario.onActivity { activity ->
+                    labels=views(activity.window.decorView).filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }
+                }
+                return labels
+            }
+            fun shown(text:String)=visibleText().any { it.contains(text) }
+            fun showMembers() {
+                scenario.onActivity { activity ->
+                    val disclosure=views(activity.window.decorView).single { it.isShown && it.tag=="library-source-details" }
+                    if(!disclosure.isSelected)assertTrue(disclosure.performClick())
+                }
+                waitFor("exact first-version member is visible") { shown("capture:$firstId") }
+            }
+            try { waitFor("real pinned Material reader") { shown(originalText) } }
+            catch (failure: IllegalStateException) { throw AssertionError("Pinned reader after reconnect shows ${visibleText()}",failure) }
+            showMembers()
             scenario.recreate();waitFor("Material pinned version restored") { shown("Generated B1 organized words differ from original") }
+            showMembers()
             val monitor=instrumentation.addMonitor(LibrarySourceReaderActivity::class.java.name,null,false)
             try {
                 scenario.onActivity { activity -> views(activity.window.decorView).filterIsInstance<TextView>().first { it.text.toString()=="capture:$firstId" }.performClick() }

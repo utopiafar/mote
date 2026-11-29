@@ -104,13 +104,13 @@ class LibrarySourceReaderActivity : MoteActivity() {
             // A result assembled under a selection that has since been revoked
             // never reaches the page: only the unreadable notice is published.
             if (reader.unreadable(request())) { renderedAvailability = null; renderedPage = null; unavailable(); return@start }
-            when (result) {
+            when (val outcome = result.getOrElse { LibraryReader.Failed(it) }) {
                 is LibraryReader.Unreadable -> { renderedAvailability = null; renderedPage = null; unavailable() }
-                is LibraryReader.Failed -> { text(result.error.message ?: MoteI18n.text("内容暂不可读取，原数据保留。")); retry() }
+                is LibraryReader.Failed -> { text(outcome.error.message ?: MoteI18n.text("内容暂不可读取，原数据保留。")); retry() }
                 is LibraryReader.Available -> {
-                    renderedPage = pageSignature(result.page)
-                    renderedAvailability = if (key("type") == "original") result.page.fileView?.let { FileViewPresentation.summary(it).signature } else null
-                    render(result.page)
+                    renderedPage = pageSignature(outcome.page)
+                    renderedAvailability = if (key("type") == "original") outcome.page.fileView?.let { FileViewPresentation.summary(it).signature } else null
+                    render(outcome.page)
                 }
             }
             MoteUi.styleTree(body)
@@ -172,15 +172,15 @@ class LibrarySourceReaderActivity : MoteActivity() {
                 if (!isFinishing && !isDestroyed) load()
                 return@start
             }
-            when (result) {
-                is LibraryReader.MemberReference -> open(this, key("origin"), "evidence", result.reference, "", "", "")
+            when (val outcome = result.getOrElse { LibraryReader.MemberFailed(it) }) {
+                is LibraryReader.MemberReference -> open(this, key("origin"), "evidence", outcome.reference, "", "", "")
                 is LibraryReader.MemberCapture -> {
-                    val record = result.record; val provenance = record.optJSONObject("provenance")
-                    if (provenance != null) open(this, result.server, "original", provenance.getString("sourceId"), provenance.getString("externalId"), record.getString("deviceId"), provenance.getString("revision"), record.getString("id"))
-                    else startActivity(Intent(this, CaptureRecordsActivity::class.java).putExtra("recordId", record.getString("id")).putExtra("recordRemote", true).putExtra("recordOrigin", result.server).putExtra("recordDeviceId", record.getString("deviceId")).putExtra("recordVersion", NativeLibraryPlugin.version(record)).putExtra("recordSource", record.getString("source")))
+                    val record = outcome.record; val provenance = record.optJSONObject("provenance")
+                    if (provenance != null) open(this, outcome.server, "original", provenance.getString("sourceId"), provenance.getString("externalId"), record.getString("deviceId"), provenance.getString("revision"), record.getString("id"))
+                    else startActivity(Intent(this, CaptureRecordsActivity::class.java).putExtra("recordId", record.getString("id")).putExtra("recordRemote", true).putExtra("recordOrigin", outcome.server).putExtra("recordDeviceId", record.getString("deviceId")).putExtra("recordVersion", NativeLibraryPlugin.version(record)).putExtra("recordSource", record.getString("source")))
                 }
                 is LibraryReader.MemberUnreadable -> unavailable()
-                is LibraryReader.MemberFailed -> { body.removeAllViews(); text(result.error.message.orEmpty()); retry() }
+                is LibraryReader.MemberFailed -> { body.removeAllViews(); text(outcome.error.message.orEmpty()); retry() }
             }
         }
     }
