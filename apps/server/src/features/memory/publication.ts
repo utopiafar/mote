@@ -28,7 +28,7 @@ export interface MemoryExtractRouteDependencies {
   readonly pipeline:()=>MemoryPipeline;
   readonly store:Store;
   readonly files:FileStore;
-  readonly evidenceReader:MemoryInputSelection;
+  readonly inputReader:MemoryInputSelection;
   readonly memories:MemoryStore;
   readonly modelSettings:ModelSettingsStore;
   readonly query:(input:QueryInput)=>Promise<QueryResult>;
@@ -66,7 +66,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         pipeline.assertNewManualWork();
         const operationId='owner-extract:'+randomUUID();
         const {modelProfileId,...scope}=z.object({...scopeFields,modelProfileId:modelProfileIdSchema.optional()}).strict().refine(validRange).parse(req.body??{}),profile=dependencies.modelSettings.select('memory',modelProfileId);
-        const selected=dependencies.evidenceReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
+        const selected=dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
         const records=dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));

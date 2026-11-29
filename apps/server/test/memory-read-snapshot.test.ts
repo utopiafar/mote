@@ -8,10 +8,11 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
-import {EvidenceReader} from '../src/evidence-reader.js';
+import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
+import {openEvidenceMemoryRecords} from '../src/plugins/memory-record-repository.js';
 import {registerEvidenceRoutes} from '../src/evidence-routes.js';
 import {createContextTrees} from '../src/context-trees.js';
-import {MemoryBindings} from '../src/memory-bindings.js';
+import {createMemoryProviderRead,MemoryBindings} from '../src/memory-bindings.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {PluginCenter} from '../src/plugin-center.js';
@@ -41,8 +42,10 @@ function generatedProvider(){
 }
 
 async function fixture(t:any,count=200){
- const directory=await mkdtemp(join(tmpdir(),'mote-read-snapshot-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
- const executor=new ExecutionEngine(store),plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(directory,'plugins')),testPluginControl(store)),bindings=new MemoryBindings(store,reader.memories,new MemoryAutomation(store),plugins,executor);reader.memoryBindings=bindings;
+ const directory=await mkdtemp(join(tmpdir(),'mote-read-snapshot-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),memories=openEvidenceMemoryRecords(store);
+ const executor=new ExecutionEngine(store),plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(directory,'plugins')),testPluginControl(store)),bindings=new MemoryBindings(store,memories,new MemoryAutomation(store),plugins,executor);
+ const readProvider=createMemoryProviderRead(bindings);
+ const reader=createEvidenceReaderForAssembly({store,sources,memoryRecords:memories,memoryProviderRead:()=>readProvider});
  const app=Fastify();app.setErrorHandler((error,_req,reply)=>reply.code(error instanceof StoreError?error.statusCode:500).send({error:error.message}));registerEvidenceRoutes(app,reader);
  const namespace:MemoryProviderNamespace={ownerId:'generated-owner',instanceId:'generated-provider',bindingRevision:1},provider=generatedProvider();bindings.providerFactory=()=>provider;
  const bind=(ns=namespace)=>store.db.prepare('UPDATE memory_plan_binding SET json=? WHERE id=1').run(JSON.stringify({planId:'instance:'+ns.instanceId,generation:ns.bindingRevision,namespace:ns}));

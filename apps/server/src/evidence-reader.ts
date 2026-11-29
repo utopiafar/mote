@@ -3,12 +3,12 @@ import {retiredConversationRoot} from './conversation-retention.js';
 import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
-import {scopeRecord} from './evidence-scope-record.js';
+import {scopeRecord,withinEvidenceScope} from './evidence-scope-record.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
-import {openMemoryRecords} from './plugins/memory-record-repository.js';
+import {openEvidenceMemoryRecords} from './plugins/memory-record-repository.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
 import type {Indexer} from './indexer.js';
@@ -28,41 +28,22 @@ import {ArchivedFileStore} from './archived-files.js';
 import {readEvidenceImage} from './evidence-image.js';
 import {memoryImageOriginal,type MemoryImageGrant} from './memory-image-grants.js';
 import {fileAttachmentAvailable,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
-import {materialSourcePin,materialSourceCurrent,type MaterialSourcePin} from './material-source-pin.js';
+import {materialSourcePin,materialSourceCurrent} from './material-source-pin.js';
 import {authoredRecordProjection} from './material-organizers.js';
-import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
-import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
-import type {MemoryBindings} from './memory-bindings.js';
-import {MemoryProviderError,memoryProviderKey,memoryProviderRecordSchema,memoryProviderNamespaceSchema,memoryBodyDigest,withMemoryHostState} from './memory-provider-contract.js';
 import {memorySchema,type Memory} from './memory-schema.js';
 import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
-import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadSnapshots,MemoryInputSelection,MemoryReadSnapshot,MemoryReadExposure,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
+import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadSnapshots,MemoryInputAccess,MemoryReadSnapshot,MemoryProviderRead,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
+import {MemoryInputReader} from './memory-input-reader.js';
+import {PublishedMemoryReader,MemoryOriginalWithdrawn,ownerChatMemory,type MemoryExposure,type MemoryPageArgs} from './published-memory-reader.js';
 export type {MemoryReadSnapshot,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
 
 export {parseEvidenceRef} from '@mote/shared';
+export {withinEvidenceScope} from './evidence-scope-record.js';
 type ScreenOriginalGrant={kind:'material'|'segment';ref:string;scope:Range};
-type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range;
-const ownerChatMemory=Symbol('owner chat Memory');
-type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
-class MemoryOriginalWithdrawn extends StoreError {
-  constructor(){super('Memory invalidated by original deletion',410);}
-}
-export function withinEvidenceScope(record:CaptureRecord,scope:Range={}) {
-  const p=record.provenance,coding=p?.document?.coding,at=sourceContentTime(record);
-  if(scope.deviceId&&record.deviceId!==scope.deviceId||scope.source&&record.source!==scope.source||scope.sourceId&&p?.sourceId!==scope.sourceId)return false;
-  if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(p?.sourceId??''))return false;
-  const correction=record.source==='note'?record.metadata?.memoryCorrection:undefined;
-  for(const key of ['projectKey','repositoryKey','provider','sessionId'] as const)if(scope[key]&&(correction?.scopeRefs.length?correction.scopeRefs.some(ref=>ref[key]!==scope[key]):coding?.[key]!==scope[key]))return false;
-  if(scope.after&&Date.parse(record.stateSeries?.samples?.at(-1)?.at??at)<Date.parse(scope.after)||scope.before&&Date.parse(at)>=Date.parse(scope.before))return false;
-  if(scope.appId!==undefined&&(record.source==='media'?!record.metadata?.media?.sessions.some(s=>s.appId===scope.appId):record.appId!==scope.appId))return false;
-  if(scope.collection==='activity'&&record.privacy.collection!=='activity'||scope.collection==='content'&&(record.source==='activity'||record.privacy.collection==='activity'))return false;
-  return !scope.ocrStatus||record.ocr?.status===scope.ocrStatus;
-}
-
 /** Trusted hosting callbacks for one agent view. The view still rechecks
  * exposure, currentness and source authority on every read. */
 export interface EvidenceReaderAgentOptions {
@@ -81,11 +62,10 @@ export interface EvidenceReaderAgentOptions {
 }
 
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
-export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadSnapshots,MemoryInputSelection {
+export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadSnapshots,MemoryInputAccess {
   readonly memories:MemoryStore;
-  memoryBindings?:MemoryBindings;
-  private readonly memorySnapshots=new WeakMap<object,MemoryReadSnapshot>();
-  private readonly retainedSnapshots=new Set<MemoryReadSnapshot>();
+  readonly memoryInputs:MemoryInputAccess;
+  readonly memoryRead:PublishedMemoryReader;
   private readonly archivedFiles:ArchivedFileStore;
   private lifecycleDisposed=false;
   private readonly derivedChecks=new Set<string>();
@@ -96,26 +76,42 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private dependencyTombstoneStatement?:StatementSync;
   private dependencyMemoriesStatement?:StatementSync;
   private memoryOriginalsStatement?:StatementSync;
-  constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store)){
+  constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore;provider?:()=>MemoryProviderRead|undefined}){
     this.archivedFiles=new ArchivedFileStore(store);
     if(materials)installAssistantCardMaterialVisibility(store.db);
-    // Memory dependencies must use the canonical Material anchor. The query
-    // projection below decorates it with source metadata for display and must
-    // not replace its identity when validating a durable dependency.
-    const currentCapture=(id:string)=>files?.readableFile(id)===id||store.isCurrentEvidence(id);
-    this.memories=openMemoryRecords(store,ids=>{
-      const read=()=>{
-        const records=[...store.evidence(ids),...(materials?.evidence(ids)??[]),...(files?.evidence(ids)??[])],contexts=materials?.contextsForEvidence(records);
-        return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
-      };
-      return materials?materials.withReadMetadata(read):read();
-    },id=>Boolean(materials?.isCurrentEvidence(id)||files?.isCurrentEvidence(id)||currentCapture(id)),ids=>{
-      // Reuse the current Material and file selections only for this read.
-      const selected=[...new Set(ids)],current=materials?.currentEvidenceIds(selected)??new Set<string>();
-      const remaining=selected.filter(id=>!current.has(id)),chunks=files?.currentEvidenceIds(remaining);
-      for(const id of remaining)if(chunks?.has(id)||currentCapture(id))current.add(id);
-      return current;
+    this.memories=memory?.records??openEvidenceMemoryRecords(store,materials,files);
+    this.memoryInputs=new MemoryInputReader(this.materials,{
+      readEvidence:ids=>this.memories.readEvidence(ids),
+      isCurrentEvidence:id=>this.memories.isCurrentEvidence(id),
+    },{
+      materialCatalog:scope=>this.materialCatalog(scope),
+      captures:scope=>this.store.list(scope),
+      scopedMaterial:(ref,scope)=>this.scopedMaterial(ref,scope),
+      materialForAnchor:id=>{
+        const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
+        return anchor?this.materials!.get(String(anchor.material_id)):undefined;
+      },
+      sourceItemMaterial:(record,scope)=>this.sourceItemMaterial(record,scope),
+      authoredMaterialOriginal:material=>this.authoredMaterialOriginal(material),
+      registeredSource:id=>Boolean(this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(id)),
+      captureAllowed:(record,policy)=>this.captureExposure(record,'memory',policy,'capture',true),
+      materialAllowed:(material,policy,required,planning,selectionReady)=>this.materialExposure(material,'memory',policy,required,planning,selectionReady),
+      materialSourcePin:material=>materialSourcePin(store,this.materials!,material,this.sourcePipelines?.archive),
+      materialSourceCurrent:(pin,id)=>Boolean(this.materials&&materialSourceCurrent(store,this.materials,pin,id,this.sourcePipelines?.archive)),
+      sourceRequirements:ref=>this.sourcePipelines?.memoryWork.sourceRequirements(ref),
+      deletionContextAllowed:(id,policy)=>this.deletionContextAllowed(id,policy),
     });
+    this.memoryRead=new PublishedMemoryReader({get:id=>this.memories.get(id)},{
+      catalogPage:(args,ownerArchive)=>this.memoryCatalogPage(args,ownerArchive),
+      modelPage:(args,exposure)=>this.agentMemoryPage(args,exposure),
+      detailVisible:(...args)=>this.memoryDetailVisible(...args),
+      pinnedLineageVisible:(id,lineage,scope,exposure)=>this.memoryLineageVisible(id,lineage,scope,false,exposure),
+      ownerListVisible:(...args)=>this.ownerMemoryListVisible(...args),
+      withdrawnIds:ids=>this.withdrawnMemoryIds(ids),
+      stillPresent:(items,ownerArchive)=>this.memoryListStillPresent(items,ownerArchive),
+      originalAvailability:memory=>memoryWithOriginalAvailability(store,memory),
+      assertReadable:(cards,policy)=>this.assertMemoryDisclosure(cards,policy),
+    },memory?.provider??(()=>undefined));
   }
   /** The production Evidence owner binds this once, alongside its real ports. */
   bindDerivedMaterials(){this.releaseDerivedRead??=this.materials?.bindDerivedReadPolicy(material=>this.derivedMaterialAllowed(material,defaultEvidenceExposurePolicy));}
@@ -179,12 +175,25 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       provenance:{...record.provenance,revision:current.revision,
         uri:`${current.ref}#${active?.block_id??record.provenance.uri.slice(oldRef.length+1)}`}};
   }
-  memory(ref:string,scope:Range={},ownerArchive=false){
-    if(this.memoryBindings?.binding().namespace)throw new StoreError('External Memory bodies require an asynchronous provider read',503);
-    const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
-    if(!this.memoryDetailVisible(parsed.id,scope,ownerArchive,{policy:defaultEvidenceExposurePolicy,operation:'expand',reportWithdrawn:true},true))return;
-    return memoryWithOriginalAvailability(this.store,this.memories.get(parsed.id));
-  }
+  // Host entry points compose the same scoped ports for context callers.
+  memory(...args:Parameters<MemoryRead['memory']>){return this.memoryRead.memory(...args);}
+  memoryPage(...args:Parameters<MemoryRead['memoryPage']>){return this.memoryRead.memoryPage(...args);}
+  memoryAsync(...args:Parameters<PublishedMemoryReader['memoryAsync']>){return this.memoryRead.memoryAsync(...args);}
+  memoryPageAsync(...args:Parameters<PublishedMemoryReader['memoryPageAsync']>){return this.memoryRead.memoryPageAsync(...args);}
+  ownerChatMemoryPage(...args:Parameters<PublishedMemoryReader['ownerChatMemoryPage']>){return this.memoryRead.ownerChatMemoryPage(...args);}
+  assertMemoryReadable(...args:Parameters<MemoryRead['assertMemoryReadable']>){return this.memoryRead.assertMemoryReadable(...args);}
+
+  get memoryBindings(){return this.memoryRead.memoryBindings;}
+  retainMemorySnapshot(context:object){return this.memoryRead.retainMemorySnapshot(context);}
+  memorySnapshot(context?:object){return this.memoryRead.memorySnapshot(context);}
+  releaseMemorySnapshot(context:object){this.memoryRead.releaseMemorySnapshot(context);}
+
+  memoryPlanSelection(...args:Parameters<MemoryInputAccess['memoryPlanSelection']>){return this.memoryInputs.memoryPlanSelection(...args);}
+  memorySelection(...args:Parameters<MemoryInputAccess['memorySelection']>){return this.memoryInputs.memorySelection(...args);}
+  materialAllowedForMemory(...args:Parameters<MemoryInputAccess['materialAllowedForMemory']>){return this.memoryInputs.materialAllowedForMemory(...args);}
+  materialPlanAllowed(...args:Parameters<MemoryInputAccess['materialPlanAllowed']>){return this.memoryInputs.materialPlanAllowed(...args);}
+  materialSourceCurrent(...args:Parameters<MemoryInputAccess['materialSourceCurrent']>){return this.memoryInputs.materialSourceCurrent(...args);}
+
   /** The release receipt is written before the original disappears and names
    * the exact affected fingerprints. It also survives portable restore. */
   private withdrawnMemoryIds(ids:readonly string[]){
@@ -224,9 +233,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     for(const record of this.readEvidence(refs,scope,ownerArchive,{scoped:new Map(),heads:new Map()}))counts.set(record.id,(counts.get(record.id)??0)+1);
     return counts;
   }
-  memoryPage(args:MemoryPageArgs={},ownerArchive=false){return this.memoryCatalogPage(args,ownerArchive);}
   private memoryCatalogPage(args:MemoryPageArgs,ownerArchive:boolean,visibility:'available'|'withdrawn'='available'){
-    if((args.level==='detail'||args.query)&&this.memoryBindings?.binding().namespace)throw new StoreError('External Memory bodies and retrieval require an asynchronous provider read',503);
     const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
     if(args.id!==undefined&&!id)return {items:[],nextCursor:null};
     const page=this.memories.page({...args,id,level:'overview'});
@@ -257,22 +264,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(this.lifecycleDisposed)return;
     this.lifecycleDisposed=true;
     this.releaseDerivedRead?.();this.releaseDerivedRead=undefined;
-    for(const snapshot of this.retainedSnapshots){try{snapshot.release();}catch{}}
-    this.retainedSnapshots.clear();
+    this.memoryRead.dispose();
   }
-  retainMemorySnapshot(context:object){
-    if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);
-    let value=this.memorySnapshots.get(context);
-    if(!value&&this.memoryBindings){value=this.memoryBindings.retainSnapshot();this.memorySnapshots.set(context,value);this.retainedSnapshots.add(value);}
-    return value;
-  }
-  memorySnapshot(context?:object){return this.lifecycleDisposed?undefined:(context?this.memorySnapshots.get(context):undefined);}
-  releaseMemorySnapshot(context:object){
-    if(this.lifecycleDisposed)return;
-    const value=this.memorySnapshots.get(context);
-    if(value){this.memorySnapshots.delete(context);this.retainedSnapshots.delete(value);value.release();}
-  }
-  private memoryToolSnapshot(context?:object){const retained=context&&this.memorySnapshots.get(context),owned=retained?undefined:this.memoryBindings?.retainSnapshot();return {snapshot:retained??owned,release:()=>owned?.release()};}
   private memoryLineage(card:Memory){
     const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(card.id).map(row=>String(row.evidence_id));
     return {dependencyIds,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash})),scopeRefs:card.scopeRefs};
@@ -358,7 +351,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return true;
   }
   private ownerMemoryListVisible(items:Memory[],scope:Range,pin?:MemoryReadSnapshot){
-    if(!items.length||!pin&&!this.memoryBindings)return items;
+    if(!items.length)return items;
     const ids=items.map(value=>value.id),dependencies=pin?new Map(ids.map(id=>[id,pin.lineage[id]?.dependencyIds??[]])):this.memoryDependencyIds(ids);
     const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true);
     const facts=new Map(this.store.db.prepare(`SELECT id,json_extract(json,'$.evidence') evidence,json_extract(json,'$.staleReason') stale_reason,
@@ -376,7 +369,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   /** Host preflight/transport check. Reads only the selected card's exact proof;
    * no source route is added, no unused raw body is loaded, and no model is run. */
-  assertMemoryReadable(cards:readonly Memory[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){
+  private assertMemoryDisclosure(cards:readonly Memory[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){
     const check=()=>{
       // Topic and integration guards often receive many exact anchors from
       // one recording. Share its route check only inside this synchronous
@@ -403,73 +396,6 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         JSON.stringify(current.admission)===JSON.stringify(lead.admission)&&
         (!memory.supersededBy||Date.parse(memory.supersededAt??'')>Date.now());
     });
-  }
-  /** Used by trusted owner chat preparation. Shared reads use MemoryRead. */
-  ownerChatMemoryPage(args:MemoryPageArgs={}){
-    return this.memoryPageAsync(args,false,undefined,{policy:defaultEvidenceExposurePolicy,operation:'discover',[ownerChatMemory]:true});
-  }
-  async memoryAsync(ref:string,scope:Range={},ownerArchive=false,snapshot?:MemoryReadSnapshot,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'expand'}):Promise<Memory|undefined>{
-    const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
-    const owned=!snapshot&&this.memoryBindings?this.memoryBindings.retainSnapshot([parsed.id]):undefined,pin=snapshot??owned;
-    try{
-      const visible=()=>this.memoryDetailVisible(parsed.id,scope,ownerArchive,exposure,exposure.operation==='memory',pin?.lineage[parsed.id]);
-      if(!visible())return;const key=pin?.catalog[parsed.id];if(pin&&!key)return;
-      const body=pin?.records?.[parsed.id]??(pin?.binding.namespace?await this.memoryBindings!.read(parsed.id,pin.binding,key):this.memories.get(parsed.id));
-      const memory=memorySchema.parse(body);
-      if(key&&JSON.stringify(memoryProviderKey(memory))!==JSON.stringify(key)||pin&&memoryBodyDigest(memory)!==pin.recordDigests[parsed.id])throw new StoreError('The bound Memory body does not match its pinned revision',502);
-      // An in-flight read retains its old version, but never an old permission.
-      if(!visible())return;return memoryWithOriginalAvailability(this.store,pin?.metadata[parsed.id]?withMemoryHostState(memory,pin.metadata[parsed.id] as Pick<Memory,'status'|'staleReason'|'updatedAt'>):memory);
-    }catch(error){if(error instanceof MemoryProviderError)throw new StoreError(error.message,error.code==='invalid_record'||error.code==='conflict'?502:503);throw error;}finally{owned?.release();}
-  }
-  async memoryPageAsync(args:MemoryPageArgs={},ownerArchive=false,snapshot?:MemoryReadSnapshot,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'discover'}):Promise<ReturnType<MemoryStore['page']>>{
-    const selectedId=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
-    const externalSearch=args.query&&this.memoryBindings?.binding().namespace;
-    let owned=!snapshot&&(externalSearch||args.id!==undefined)?this.memoryBindings?.retainSnapshot(externalSearch?undefined:selectedId?[selectedId]:[]):undefined;
-    let pin=snapshot??owned;
-    try{
-      const catalogPage=(scope:MemoryPageArgs)=>ownerArchive?this.memoryPage({...scope,level:'overview'},true):this.agentMemoryPage({...scope,level:'overview'},exposure);
-      const visibleMetadata=(page:ReturnType<MemoryStore['page']>,scope:MemoryPageArgs)=>({...page,items:ownerArchive?this.ownerMemoryListVisible(page.items,scope,pin):page.items.filter(value=>!pin?.lineage[value.id]||this.memoryLineageVisible(value.id,pin.lineage[value.id],scope,false,exposure))});
-      const metadataPage=(scope:MemoryPageArgs)=>visibleMetadata(catalogPage(scope),scope);
-      const pinnedMetadata=(current:any)=>pin?.metadata[current.id]?{...pin.metadata[current.id],disclosure:current.disclosure}:current;
-      const readBody=async(id:string)=>{
-        try{return await this.memoryAsync(formatEvidenceRef('memory',id),args,ownerArchive,pin,exposure);}
-        catch(error){if(!(error instanceof MemoryOriginalWithdrawn))throw error;}
-      };
-      if(args.query&&pin?.binding.namespace){
-        const withdrawn=this.withdrawnMemoryIds(Object.keys(pin.catalog));
-        const keys=Object.values(pin.catalog).filter(key=>!withdrawn.has(key.memoryId));if(!keys.length)return {items:[],nextCursor:null};
-        const signature=createHash('sha256').update(JSON.stringify({binding:pin.binding,keys,args:{...args,cursor:undefined,limit:undefined,level:undefined}})).digest('hex');let offset=0;
-        if(args.cursor){try{const cursor=JSON.parse(Buffer.from(args.cursor,'base64url').toString());if(cursor.kind!=='provider-memory'||cursor.signature!==signature||!Number.isSafeInteger(cursor.offset)||cursor.offset<0)throw Error();offset=cursor.offset;}catch{throw new StoreError('Memory query binding or catalog changed; restart this search',409);}}
-        const hits=await this.memoryBindings!.provider(pin.binding.namespace.instanceId,pin.binding.namespace).search({namespace:pin.binding.namespace,query:args.query,keys,limit:keys.length});
-        const expectedNamespace=JSON.stringify(memoryProviderNamespaceSchema.parse(pin.binding.namespace));
-        const candidates=hits.map(hit=>memoryProviderRecordSchema.parse({namespace:hit.namespace,key:hit.key,memory:hit.memory})).filter(hit=>{
-          if(JSON.stringify(hit.namespace)!==expectedNamespace)throw new StoreError('Memory retrieval crossed its bound namespace',502);
-          if(!pin!.catalog[hit.key.memoryId]||withdrawn.has(hit.key.memoryId)||JSON.stringify(pin!.catalog[hit.key.memoryId])!==JSON.stringify(hit.key))return false;
-          if(memoryBodyDigest(hit.memory)!==pin!.recordDigests[hit.key.memoryId])throw new StoreError('Memory retrieval did not preserve its pinned immutable body',502);return true;
-        });
-        const selected:Memory[]=[];let scanned=offset;const limit=args.limit??30;
-        for(;scanned<candidates.length&&selected.length<limit;scanned++){
-          const hit=candidates[scanned],scope={...args,query:undefined,cursor:undefined,id:formatEvidenceRef('memory',hit.key.memoryId),level:'overview' as const,limit:1};
-          const metadata=metadataPage(scope).items[0];if(!metadata)continue;
-          const memory=await readBody(hit.key.memoryId);
-          if(memory&&metadataPage(scope).items.length)selected.push(args.level==='detail'?memory:pinnedMetadata(metadata) as Memory);
-        }
-        return {items:this.memoryListStillPresent(selected,ownerArchive||exposure[ownerChatMemory]===true),nextCursor:scanned<candidates.length?Buffer.from(JSON.stringify({kind:'provider-memory',signature,offset:scanned})).toString('base64url'):null};
-      }
-      const candidates=catalogPage(args);
-      // Ordinary pages pin just their candidates. Explicit query snapshots keep
-      // the older version semantics while disclosure is checked against live rows.
-      if(!pin&&(!ownerArchive||args.level==='detail')){owned=this.memoryBindings?.retainSnapshot(candidates.items.map(value=>value.id));pin=owned;}
-      const page=visibleMetadata(candidates,args),items:Memory[]=[];
-      for(const metadata of page.items){
-        if(pin&&!pin.catalog[metadata.id])continue;
-        if(args.level==='detail'){
-          const memory=await readBody(metadata.id);
-          if(memory&&metadataPage({...args,query:undefined,cursor:undefined,id:formatEvidenceRef('memory',metadata.id),limit:1}).items.length)items.push(memory);
-        }else items.push(pinnedMetadata(metadata) as Memory);
-      }
-      return {...page,items:args.level==='detail'?this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true):items};
-    }catch(error){if(error instanceof MemoryProviderError)throw new StoreError(error.message,error.code==='invalid_record'||error.code==='conflict'?502:503);throw error;}finally{owned?.release();}
   }
   /** Final synchronous fence for lists assembled across asynchronous reads. */
   memoryListStillPresent(items:Memory[],ownerArchive:boolean){
@@ -688,93 +614,6 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }
     }
     return {version:1 as const,complete,ids:[...ids]};
-  }
-  /** A manual selection names fixed originals and recipes, including inputs
-   * still being processed. It never authorizes a later range rescan. */
-  memoryPlanSelection(scope:Range,bindings:readonly MemoryRecipeBinding[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,evidenceIds?:readonly string[],maximum=20000){
-    const manualPlans:ManualMemoryInputPlanRequest[]=[],raw=new Set<string>(),unavailable:string[]=[],materialOriginals=new Set<string>();
-    const addMaterial=(material:MaterialRecord,allowList?:string[])=>{
-      const scoped=this.scopedMaterial(material.ref,scope);
-      if(!scoped||!this.materialPlanAllowed(material.id,policy)){unavailable.push(material.ref);return;}
-      const sourcePin=materialSourcePin(this.store,this.materials!,material,this.sourcePipelines?.archive);
-      for(const strategy of bindings){
-        const required=[...(strategy.requires??(allowList?this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
-        manualPlans.push({materialId:material.id,selectedRef:material.ref,sourcePin,strategy,required,...(allowList?{evidenceAllowList:allowList}:{})});
-      }
-      // Only the built-in authored projection is known to represent this one
-      // entire original. Other Materials may cover only part of a member.
-      const original=this.authoredMaterialOriginal(material);
-      if(original)materialOriginals.add(original.id);
-      if(manualPlans.length>2000||manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
-    };
-    if(evidenceIds){
-      const selected=new Map<string,{material:MaterialRecord;ids:string[]}>();
-      for(const id of new Set(evidenceIds)){
-        const record=this.memories.readEvidence([id])[0];
-        if(!record||!withinEvidenceScope(record,scope)||!this.memories.isCurrentEvidence(id))throw new StoreError('Selected evidence is missing or outside the selected range',409);
-        const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
-        const material=anchor?this.materials!.get(String(anchor.material_id)):undefined;
-        if(material){const entry=selected.get(material.id)??{material,ids:[]};entry.ids.push(id);selected.set(material.id,entry);}
-        else raw.add(id);
-      }
-      for(const {material,ids} of selected.values())addMaterial(material,ids);
-      for(const id of materialOriginals)raw.delete(id);
-    }else{
-      let cursor:string|undefined;
-      do{const page=this.materialCatalog({...scope,cursor,limit:100});for(const material of page.items)addMaterial(material);cursor=page.nextCursor??undefined;}while(cursor);
-      // Capture-only records keep their existing admission boundary: ingestion
-      // and Material publication are separate, so catalog entries may not have
-      // a Material yet. Formal materials above must not also be sent as raw items.
-      do{const page=this.store.list({...scope,cursor,limit:200});
-        for(const record of page.items){
-          if(materialOriginals.has(record.id)||this.sourceItemMaterial(record,scope)||record.provenance?.document?.coding)continue;
-          if(record.provenance?.sourceId&&record.source!=='screen'&&record.source!=='ui_page'&&this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(record.provenance.sourceId))continue;
-          if(bindings.every(binding=>binding.requires!==undefined)||record.ocr?.status==='pending'||record.ocr?.status==='failed')continue;
-          if(record.ocrText.length&&this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&this.captureExposure(record,'memory',policy,'capture',true))raw.add(record.id);
-          if(manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range for memory extraction',413);
-        }
-        cursor=page.nextCursor??undefined;
-      }while(cursor);
-    }
-    return {manualPlans,evidenceIds:[...raw],unavailable};
-  }
-  /** Legacy selection admits ready inputs. Explicit manual recipes use the
-   * independent, durable plans above; automatic jobs have their own queue. */
-  memorySelection(scope:Range={}, maximum=20000,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,requirements:readonly (readonly string[]|undefined)[]=[undefined]){
-    const ids=new Set<string>(),waiting:string[]=[],unavailable:string[]=[],materialOriginals=new Set<string>();
-    const add=(id:string)=>{const record=this.memories.readEvidence([id])[0];
-      if(record&&withinEvidenceScope(record,scope)&&this.memories.isCurrentEvidence(id)&&record.ocrText.length&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight')ids.add(id);
-      if(ids.size>maximum)throw new StoreError('Choose a smaller range for memory extraction',413);
-    };
-    let cursor:string|undefined;
-    do{const page=this.materialCatalog({...scope,cursor,limit:100});
-      for(const material of page.items){
-        const selections=requirements.map(required=>({required,input:required?this.materials!.input(material.ref,required):undefined}));
-        if(selections.some(({required})=>!this.materialAllowedForMemory(material.ref,policy,required))){
-          const pending=selections.some(({required,input})=>required?input?.dependencies.some(d=>d.state==='pending'):material.coverage.state!=='complete');
-          (pending?waiting:unavailable).push(material.ref);continue;
-        }
-        const scoped=this.scopedMaterial(material.ref,scope),original=this.authoredMaterialOriginal(material);
-        if(original)materialOriginals.add(original.id);
-        const anchors=[...new Set(selections.flatMap(({input})=>input?.evidenceIds??this.materials!.evidenceIds(material.ref)))];
-        if(anchors.length){anchors.forEach(add);continue;}
-        for(const member of scoped?.members??[]){const id=evidenceRefId(member.ref,'capture');if(id)add(id);}
-      }
-      cursor=page.nextCursor??undefined;
-    }while(cursor);
-    cursor=undefined;
-    do{const page=this.store.list({...scope,cursor,limit:200});
-      for(const record of page.items){
-        if(materialOriginals.has(record.id)||this.sourceItemMaterial(record,scope)||record.provenance?.document?.coding)continue;
-        if(record.provenance?.sourceId&&record.source!=='screen'&&record.source!=='ui_page'&&this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(record.provenance.sourceId))continue;
-        if(requirements.some(required=>required!==undefined)){unavailable.push(record.id);continue;}
-        if(record.ocr?.status==='pending'){waiting.push(record.id);continue;}
-        if(record.ocr?.status==='failed'){unavailable.push(record.id);continue;}
-        if(this.captureExposure(record,'memory',policy,'capture',true))add(record.id);
-      }
-      cursor=page.nextCursor??undefined;
-    }while(cursor);
-    return {evidenceIds:[...ids],waiting,unavailable};
   }
   materialRead(args:Range&{ref:string;offset?:number;length?:number}){
     const scoped=this.scopedMaterial(args.ref,args);if(!scoped||!this.materials)throw new StoreError('Material not found in selected scope',404);
@@ -1165,19 +1004,6 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const phase=planning||readyPageBody?'complete':required&&material.coverage.state==='pending'?'partial':material.coverage.state;
     return this.exposureAllows({sourceKind:this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation,phase},policy);
   }
-  /** Memory runners can inspect a material only after its declared route admits the current phase. */
-  materialAllowedForMemory(ref:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,required?:readonly string[],selectionReady?:boolean){
-    return this.materials?.withReadMetadata(()=>{const material=this.materials!.get(ref);return Boolean(material&&this.materials!.get(material.id)?.ref===material.ref&&this.materialExposure(material,'memory',policy,required,false,selectionReady));})??false;
-  }
-  /** Planning checks permission to derive after readiness; no original content
-   * is disclosed by admitting a waiting plan. Actual batches recheck readiness. */
-  materialPlanAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
-    const material=this.materials?.get(id);
-    return Boolean(material&&this.materialExposure(material,'memory',policy,undefined,true));
-  }
-  materialSourceCurrent(pin:MaterialSourcePin,id:string):boolean {
-    return Boolean(this.materials&&materialSourceCurrent(this.store,this.materials,pin,id,this.sourcePipelines?.archive));
-  }
   private agentSegments(input:Parameters<Store['archive']['page']>[0],policy:EvidenceExposurePolicy,operation:EvidenceOperation='discover'){
     const args=input??{};
     const page=this.segments(args);
@@ -1489,7 +1315,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     return {
       catalog:async args=>{
-        const pin=this.memoryToolSnapshot(options.currentGrantContext?.());
+        const pin=this.memoryRead.snapshotForTool(options.currentGrantContext?.());
         try{
           const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,pin.snapshot,{policy,operation:operation('discover')})},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover'))),ids=new Set<string>();let complete=true;
           for(const value of page.entries){const entry=value as {layer?:string;id?:string;revision?:string};
@@ -1592,7 +1418,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         }
         return page as any;},
       memories:async args=>{
-        const pin=this.memoryToolSnapshot(options.currentGrantContext?.());try{
+        const pin=this.memoryRead.snapshotForTool(options.currentGrantContext?.());try{
         const id=args.id===undefined?undefined:formatEvidenceRef('memory',z.string().uuid().parse(args.id));
         const exposure:MemoryExposure={policy,operation:operation('discover')};
         if(exposure.operation!=='memory'&&options.currentOwnerChat?.())exposure[ownerChatMemory]=true;
@@ -1656,6 +1482,8 @@ export interface EvidenceReaderAssemblyDependencies {
   readonly sourceItemRecipes?:SourceItemRecipeCatalog;
   readonly materialMemoryReady?:(ref:string)=>boolean;
   readonly sourceContexts?:SourceContextStore;
+  readonly memoryRecords?:MemoryStore;
+  readonly memoryProviderRead?:()=>MemoryProviderRead|undefined;
 }
 
 /** Safe retained-binding capability. It exposes only the existing snapshot DTO
@@ -1698,12 +1526,12 @@ export interface EvidenceReaderFacade {
 const evidenceReaderUnavailable=()=>new StoreError('Evidence context reader dependencies are unavailable',503);
 
 /** Validate the borrowed roots and construct the one reader at the original
- * assembly point. memoryBindings remains a later assignment on this instance. */
+ * assembly point, including its fixed Memory read provider. */
 export function createEvidenceReaderForAssembly(deps:EvidenceReaderAssemblyDependencies){
   const {store,sources}=deps;
-  if(sources.store!==store||deps.files&&deps.files.store!==store||deps.materials&&deps.materials.store!==store||deps.sourcePipelines&&deps.sourcePipelines.store!==store)throw evidenceReaderUnavailable();
+  if(sources.store!==store||deps.files&&deps.files.store!==store||deps.materials&&deps.materials.store!==store||deps.sourcePipelines&&deps.sourcePipelines.store!==store||deps.memoryRecords&&deps.memoryRecords.store!==store)throw evidenceReaderUnavailable();
   const sourceContexts=deps.sourceContexts??sources.contexts;
-  const reader=new EvidenceReader(store,sources,deps.files,deps.indexer,deps.fileEvidence,deps.materials,deps.sourcePipelines,deps.sourceItemRecipes,deps.materialMemoryReady,sourceContexts);
+  const reader=new EvidenceReader(store,sources,deps.files,deps.indexer,deps.fileEvidence,deps.materials,deps.sourcePipelines,deps.sourceItemRecipes,deps.materialMemoryReady,sourceContexts,{records:deps.memoryRecords,provider:deps.memoryProviderRead});
   reader.bindDerivedMaterials();
   return reader;
 }
@@ -1733,16 +1561,16 @@ export function createEvidenceReaderFacade(reader:EvidenceReader):EvidenceReader
     catalogAsync:(...args)=>reader.catalogAsync(...args),
     materialCatalog:(...args)=>reader.materialCatalog(...args),
     materialRead:(...args)=>reader.materialRead(...args),
-    memory:(...args)=>reader.memory(...args),
-    memoryPage:(...args)=>reader.memoryPage(...args),
-    memoryAsync:(...args)=>reader.memoryAsync(...args),
-    memoryPageAsync:(...args)=>reader.memoryPageAsync(...args),
-    assertMemoryReadable:(...args)=>reader.assertMemoryReadable(...args),
-    memoryPlanSelection:(...args)=>reader.memoryPlanSelection(...args),
-    memorySelection:(...args)=>reader.memorySelection(...args),
-    retainMemorySnapshot:(...args)=>reader.retainMemorySnapshot(...args),
-    memorySnapshot:(...args)=>reader.memorySnapshot(...args),
-    releaseMemorySnapshot:(...args)=>reader.releaseMemorySnapshot(...args),
+    memory:(...args)=>reader.memoryRead.memory(...args),
+    memoryPage:(...args)=>reader.memoryRead.memoryPage(...args),
+    memoryAsync:(...args)=>reader.memoryRead.memoryAsync(...args),
+    memoryPageAsync:(...args)=>reader.memoryRead.memoryPageAsync(...args),
+    assertMemoryReadable:(...args)=>reader.memoryRead.assertMemoryReadable(...args),
+    memoryPlanSelection:(...args)=>reader.memoryInputs.memoryPlanSelection(...args),
+    memorySelection:(...args)=>reader.memoryInputs.memorySelection(...args),
+    retainMemorySnapshot:(...args)=>reader.memoryRead.retainMemorySnapshot(...args),
+    memorySnapshot:(...args)=>reader.memoryRead.memorySnapshot(...args),
+    releaseMemorySnapshot:(...args)=>reader.memoryRead.releaseMemorySnapshot(...args),
     memoryBindings:bindings,
     agent:(...args)=>reader.agent(...args),
     dispose:()=>reader.dispose(),

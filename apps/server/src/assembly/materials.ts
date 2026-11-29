@@ -22,7 +22,7 @@ import type {BackgroundModelAuthorization} from '../background-model-authorizati
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import type {MaterialStore} from '../materials.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
-import {createEvidenceReaderFacade,createEvidenceReaderForAssembly,type EvidenceReaderAgentOptions} from '../evidence-reader.js';
+import {createEvidenceReaderFacade,createEvidenceReaderForAssembly,type EvidenceReaderAgentOptions,type EvidenceReaderAssemblyDependencies} from '../evidence-reader.js';
 import {createContextTrees,createContextTreesReadCapability,registerContextTreeRoutes} from '../context-trees.js';
 import {navigationScopeSchema} from '../context-navigation.js';
 import {registerContextRoutes} from '../context-routes.js';
@@ -101,7 +101,7 @@ export async function prepareMaterials(dependencies:MaterialInputDependencies){
   return Object.freeze({materials,materialMemoryWork});
 }
 
-export interface MaterialsAssemblyDependencies {
+export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'|'memoryProviderRead'>> {
   readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
   readonly store:Store;
   readonly embedding:Readonly<ModelDomain['embedding']>;
@@ -158,13 +158,14 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
   // receives Store, repositories or the raw class.
   const sourceContexts=sources.contexts;
   const evidenceReader=createEvidenceReaderForAssembly({store,sources,files,indexer,fileEvidence,materials,sourcePipelines,
+    memoryRecords:dependencies.memoryRecords,memoryProviderRead:dependencies.memoryProviderRead,
     sourceItemRecipes:materialOrganizer.sourceItemRecipes,materialMemoryReady:ref=>materialMemoryWork.readyForMemory(ref),sourceContexts});
   const readerFacade=createEvidenceReaderFacade(evidenceReader);
   const contextTrees=createContextTrees();
   const contextTreesRead=createContextTreesReadCapability(contextTrees);
   const mountRoutes=(app:FastifyInstance)=>{
     registerEvidenceRoutes(app,evidenceReader);
-    registerContextTreeRoutes(app,evidenceReader,contextTrees);
+    registerContextTreeRoutes(app,evidenceReader.memoryRead,contextTrees);
     app.get('/api/context/segments',async request=>evidenceReader.segments(z.object({...navigationScopeSchema.shape,id:z.string().max(1600).optional(),query:z.string().max(500).optional(),cursor:z.string().max(4096).optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(request.query)));
     app.get('/api/context-index',async request=>evidenceReader.catalogAsync(z.object({path:z.string().max(100).optional(),query:z.string().max(500).optional(),limit:z.coerce.number().int().min(1).max(12).optional(),...navigationScopeSchema.shape}).strict().parse(request.query)));
     registerContextRoutes(app,createContextQuery(store,sources,evidenceReader));

@@ -1,18 +1,20 @@
 import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
-import {MemoryBindings} from '../memory-bindings.js';
+import {createMemoryProviderRead,MemoryBindings} from '../memory-bindings.js';
+import type {MemoryProviderRead} from '../evidence-read-ports.js';
 import {createMemoryControl,type MemoryControl} from '../memory-control.js';
 import type {MemoryAutomation} from '../memory-automation.js';
 import type {MemoryLifecycle} from '../memory-lifecycle.js';
 import type {MemoryPipeline} from '../memory-pipeline.js';
 import type {MemoryPublication} from './memory-publication.js';
+import {createMemoryBackup,type MemoryBackup} from './memory-backup.js';
 import {StoreError} from '../evidence-store.js';
 import {centralServices,type MemoryBindingControl} from './central-contracts.js';
 
 /** C21D owns the authoritative binding state machine and the local control
- * projections that pause/resume/stop consume. Readers and publication borrow
- * the actual binding object; this factory is the only construction path. */
+ * projections that pause/resume/stop consume. Published reads use a separate
+ * read capability while publication borrows the binding for writes. */
 export const memoryBindingControlContribution={
   id:'memory-binding-control',version:'1.0.0',surface:'data',runtime:'host',
   requires:[
@@ -60,6 +62,8 @@ export interface MemoryBindingControlPlatform extends PluginLifecycle {
   readonly bindings:MemoryBindings;
   readonly control:MemoryControl;
   readonly port:MemoryBindingControl;
+  readonly backup:MemoryBackup;
+  readProvider():MemoryProviderRead|undefined;
   attach(runtime:MemoryBindingControlRuntime):void;
   accepting():boolean;
   references(instanceId:string):string[];
@@ -75,6 +79,7 @@ const unavailable=()=>new StoreError('Memory binding control is unavailable',503
 export function createMemoryBindingControl(dependencies:MemoryBindingControlDependencies):MemoryBindingControlPlatform {
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'='created';
   let runtime:MemoryBindingControlRuntime|undefined,bindings:MemoryBindings|undefined,control:MemoryControl|undefined,closing:Promise<void>|undefined;
+  let readProvider:MemoryProviderRead|undefined;
   const readable=()=>{
     if(!bindings||phase==='created'||phase==='stopped')throw unavailable();
     return bindings;
@@ -98,7 +103,7 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
       if(dependencies.automation.onResume===control.resume)dependencies.automation.onResume=undefined;
       if(dependencies.automation.onStop===control.stop)dependencies.automation.onStop=undefined;
     }
-    bindings=undefined;control=undefined;
+    bindings=undefined;control=undefined;readProvider=undefined;
     if(owned)await owned.close();
   })().finally(()=>{closing=undefined;});
   const port:MemoryBindingControl=Object.freeze({
@@ -112,7 +117,16 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
   });
   const platform:MemoryBindingControlPlatform=Object.freeze({
     port,
+    backup:createMemoryBackup({
+      retainSnapshot:ids=>readable().retainSnapshot(ids),
+      provider:(id,namespace)=>readable().provider(id,namespace),
+    }),
     get bindings(){return readable();},
+    readProvider(){
+      if(phase==='created')return undefined;
+      if(!readProvider)throw unavailable();
+      return readProvider;
+    },
     get control(){if(!control||phase==='created'||phase==='stopped')throw unavailable();return control;},
     accepting,
     references,
@@ -124,10 +138,11 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
       if(phase!=='created'||!runtime)throw unavailable();
       try{
         bindings=new MemoryBindings(dependencies.store,runtime.memories,dependencies.automation,runtime.plugins,runtime.executor);
+        readProvider=createMemoryProviderRead(bindings);
         phase='prepared';
       }catch(error){
         phase='stopped';
-        bindings=undefined;
+        bindings=undefined;readProvider=undefined;
         throw error;
       }
     },

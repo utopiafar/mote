@@ -5,12 +5,13 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import {moteText} from './i18n.js';
 import type {FastifyInstance} from 'fastify';
 import type {MemoryRead,MemoryReadSnapshots} from './evidence-read-ports.js';
-import type {EvidenceReader} from './evidence-reader.js';
 import type {Memory} from './memory-schema.js';
 import {navigationScopeSchema} from './context-navigation.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {formatEvidenceRef} from '@mote/shared';
-export type TreeMemoryRead=Pick<MemoryRead,'memoryPageAsync'> & Pick<MemoryReadSnapshots,'memoryBindings'> & Pick<EvidenceReader,'memoryListStillPresent'>;
+export type TreeMemoryRead=Pick<MemoryRead,'memoryPageAsync'> & Pick<MemoryReadSnapshots,'memoryBindings'> & {
+  memoryListStillPresent(items:Memory[],ownerArchive:boolean):Memory[];
+};
 
 const identity=z.string().regex(/^[a-z][a-z0-9.-]{0,99}$/);
 const selector=z.object({domain:z.enum(['personal','coding']).optional(),kind:z.enum(['episodic','semantic','procedural']).optional(),codingKind:z.enum(['pitfall','decision','principle','preference']).optional(),memoryIds:z.array(z.string().uuid()).max(20000).optional()}).strict();

@@ -9,11 +9,12 @@ import {randomUUID,createHash} from 'node:crypto';
 import {createMemoryProvider} from '../../../examples/worker-plugin/main.mjs';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
-import {EvidenceReader} from '../src/evidence-reader.js';
+import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
+import {openEvidenceMemoryRecords} from '../src/plugins/memory-record-repository.js';
 import {createContextQuery} from '../src/plugins/query-context.js';
 import {registerContextRoutes} from '../src/context-routes.js';
 import {registerEvidenceRoutes} from '../src/evidence-routes.js';
-import {MemoryBindings} from '../src/memory-bindings.js';
+import {createMemoryProviderRead,MemoryBindings} from '../src/memory-bindings.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {PluginCenter} from '../src/plugin-center.js';
@@ -27,8 +28,10 @@ import {exportBoundMemories} from '../src/plugins/memory-backup.js';
 
 const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
 async function fixture(t:any){
- const directory=await mkdtemp(join(tmpdir(),'mote-provider-consumer-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
- const executor=new ExecutionEngine(store),plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(directory,'plugins')),testPluginControl(store)),bindings=new MemoryBindings(store,reader.memories,new MemoryAutomation(store),plugins,executor);reader.memoryBindings=bindings;
+ const directory=await mkdtemp(join(tmpdir(),'mote-provider-consumer-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),memories=openEvidenceMemoryRecords(store);
+ const executor=new ExecutionEngine(store),plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(directory,'plugins')),testPluginControl(store)),bindings=new MemoryBindings(store,memories,new MemoryAutomation(store),plugins,executor);
+ const readProvider=createMemoryProviderRead(bindings);
+ const reader=createEvidenceReaderForAssembly({store,sources,memoryRecords:memories,memoryProviderRead:()=>readProvider});
  const provider=await createMemoryProvider({dataFile:join(directory,'generated-provider.json')}) as MemoryProvider;
  bindings.providerFactory=()=>provider;
  const namespace:MemoryProviderNamespace={ownerId:'generated-owner',instanceId:'generated-provider',bindingRevision:1};

@@ -121,6 +121,7 @@ export function createEvidenceContextReader(deps:EvidenceContextReaderDependenci
       // A caller may retain this capability before disposal. Check the factory
       // lifecycle at invocation, not only when the property is read.
       get memoryBindings(){
+        assertOpen();
         const bindings=reader.memoryBindings();
         return bindings?{retainSnapshot:(ids?:readonly string[])=>fenced(()=>trackBindingSnapshot(bindings.retainSnapshot(ids)))}:undefined;
       },

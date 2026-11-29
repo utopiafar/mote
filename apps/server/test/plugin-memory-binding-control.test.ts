@@ -12,7 +12,7 @@ import {GitHubPluginReleases} from '../src/plugin-release.js';
 import {MemoryStore,memoryEvidenceFingerprint} from '../src/memory.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
 import {MemoryPublication} from '../src/plugins/memory-publication.js';
-import {EvidenceReader} from '../src/evidence-reader.js';
+import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryInputAuthorization} from '../src/memory-input-authorization.js';
 import {memorySchema,type Memory} from '../src/memory-schema.js';
@@ -153,10 +153,11 @@ test('real binding snapshots drive reader and publication with the exact namespa
   store.db.prepare('INSERT INTO plugin_build_instances VALUES(?,?)').run(packageId,JSON.stringify({id:packageId,packageId,version:manifest.version,installationId,revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:randomUUID(),kind:'package',package:{installationId,previewId:randomUUID(),manifest,view:{id:packageId,name:manifest.name,version:manifest.version,source:{repository:'generated-fixture/binding',tag:'v1.0.0',commit:'a'.repeat(40),digest:'b'.repeat(64)},runtime:'worker',state:'installed',desired:false,observed:'installed',issues:[],instanceIds:[instanceId],allowedActions:[],operationId:randomUUID()}}}));
   const instance={configurationId:'generated-configuration-identity',view:{id:instanceId,packageId,name:'Generated binding instance',scope:'default',revision:1,configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'engine',state:'verified'}],desired:false,observed:'disabled',issues:[],allowedActions:[]}};
   store.db.prepare('INSERT INTO plugin_build_instances VALUES(?,?)').run(instanceId,JSON.stringify({id:instanceId,packageId,version:manifest.version,installationId,revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:randomUUID(),kind:'instance',instance}));
-  new MemoryInputAuthorization(store,()=>true);const sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
+  new MemoryInputAuthorization(store,()=>true);const sources=new SourceStore(store);
   let publication:MemoryPublication|undefined;
   let current=platform({store,memories,automation,plugins,executor,publication:()=>publication!});current.prepare();
-  const bindings=current.bindings;bindings.providerFactory=()=>provider.provider;reader.memoryBindings=bindings;
+  const bindings=current.bindings;bindings.providerFactory=()=>provider.provider;
+  const reader=createEvidenceReaderForAssembly({store,sources,memoryRecords:memories,memoryProviderRead:current.readProvider});
   publication=new MemoryPublication(store,memories,bindings);current.start();
   t.after(async()=>{await publication?.close();await current.close();await plugins.close();if(store.db.isOpen){await executor.close();store.close();}});
 
@@ -208,18 +209,23 @@ test('the host factory provides the binding port, fences commands after quiesce 
   const path=directory(t),store=new Store(path),executor=new ExecutionEngine(store),memories=new MemoryStore(store),automation=new MemoryAutomation(store),plugins=generatedPlugins('generated-factory-target');
   new MemoryInputAuthorization(store,()=>true);
   const platform=createMemoryBindingControl({store,automation});platform.attach({memories,plugins,executor,pipeline:stubPipeline,lifecycle:stubLifecycle,publication:()=>({pending:()=>0})});
+  assert.equal(platform.readProvider(),undefined,'the read capability opens when the owner prepares');
   const host=new PluginHost({kind:'central',id:'generated-memory-binding-host'});
   t.after(async()=>{await host.close();await executor.close();store.close();});
   let bindings:MemoryBindingControlBindings|undefined;
   const handle=await host.install({identity:{host:host.identity,packageId:'generated.memory-binding-control',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},
     contributions:[memoryBindingControlDeclaration],factory:createMemoryBindingControlFactory(platform,value=>{bindings=value;})});
   const lease=await host.acquire(centralServices.memoryBindingControl,bindings!.bindings);
+  const readProvider=platform.readProvider()!;
   assert.equal(lease.value.binding().planId,'mote.builtin');
+  assert.equal(readProvider.binding().planId,'mote.builtin');
   assert.equal(memoryBindingControlContribution.provides.map(service=>service.id)[0],centralServices.memoryBindingControl.id);
   await handle.quiesce('upgrade');
+  assert.equal(platform.readProvider(),readProvider,'reading remains available during quiesce');
   assert.throws(()=>lease.value.prepare({operationId:randomUUID(),expectedRevision:lease.value.view().revision,targetPlanId:'mote.builtin',scope:'default',feeAcknowledged:true}),{statusCode:503});
   assert.equal(lease.value.binding().planId,'mote.builtin');
   await handle.close('disabled');
+  assert.throws(()=>platform.readProvider(),{statusCode:503});
   assert.throws(()=>lease.value.view(),{code:'dependency_unavailable'});
   await lease.release();
 
