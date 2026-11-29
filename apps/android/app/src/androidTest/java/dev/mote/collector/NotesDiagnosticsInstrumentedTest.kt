@@ -70,13 +70,21 @@ class NotesDiagnosticsInstrumentedTest {
         val token = requireNotNull(fixtureToken) { "fixtureToken is required when fixtureServer is set" }
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val settings = Settings(context); val original = settings.read()
-        val config = original.copy(server = url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime", deviceName = "Android generated-note fixture")
+        val config = original.copy(server = url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime", metadataEnabled = false, deviceName = "Android generated-note fixture")
         try {
-            assertEquals(0, context.queue().depth()); settings.save(config)
-            val id = QuickNotes.save(context, "合成记录：今天完成了本机模型和离线同步验证。", "平静（合成）")
+            val queue = context.queue()
+            assertEquals(0, queue.pendingSync().count)
+            settings.save(config)
+            val originalText = "合成记录：今天完成了本机模型和离线同步验证。"
+            val mood = "平静（合成）"
+            val id = QuickNotes.save(context, originalText, mood)
             val deadline = System.nanoTime() + 45_000_000_000L
-            while (context.queue().depth() > 0 && System.nanoTime() < deadline) Thread.sleep(100)
-            assertEquals("Central must acknowledge the generated note", 0, context.queue().depth())
+            while (queue.pendingSync().count > 0 && System.nanoTime() < deadline) Thread.sleep(100)
+            assertEquals("Central must acknowledge the generated note", 0, queue.pendingSync().count)
+            val remote = CentralClient(url, token).get("/api/captures/$id")
+            assertEquals(originalText, remote.getString("ocrText"))
+            assertEquals(mood, remote.getString("mood"))
+            assertEquals(originalText, queue.capture(id)!!.getString("ocrText"))
             java.io.File(context.filesDir, "note-fixture-result.txt").writeText(id)
         } finally { if (original.server.isNotBlank()) settings.save(original) }
     }
