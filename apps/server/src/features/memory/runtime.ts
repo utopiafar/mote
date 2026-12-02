@@ -165,7 +165,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           const currentPhase=step.kind.startsWith('memory.phase.')&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
           const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
             step.state==='waiting'&&step.error==='background_model_authorization_required';
-          if(selectingModel||waitingForAuthority||batchId&&(parent||currentPhase))control.renewMemoryRetryAuthority(step);
+          if(selectingModel||waitingForAuthority||batchId&&(parent||currentPhase))control.renewOwnerRetryAuthority(step);
         }
         return pipeline.acceptRetry(id,true,modelProfileId,{quotaOnly,batchId});
       });
