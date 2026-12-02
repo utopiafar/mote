@@ -243,16 +243,20 @@ export class BackgroundModelAuthorization {
     const id=this.stepAuthority(parentId),work=id&&this.saved(id);if(!id||!work)throw pending();this.assert(work);this.bindStep(childId,id);
   }
   bindCurrentStep(step:ExecutionStep){return this.transaction(()=>this.captureStep(step));}
-  /** A fresh owner command can renew an idle Memory retry for the same job. */
-  renewMemoryRetryAuthority(step:ExecutionStep){
+  /** An explicit owner retry can renew only an idle step of the same job. */
+  renewOwnerRetryAuthority(step:ExecutionStep){
     const current=this.context.getStore()?.work;
+    const memory=step.operationId.startsWith('memory:')&&(step.kind==='memory.batch'||step.kind.startsWith('memory.phase.'));
+    const importPhase=typeof step.input.jobId==='string'&&step.operationId==='import:'+step.input.jobId&&
+      (step.input.phase==='prepare'||step.input.phase==='commit')&&step.kind==='imports.'+step.input.phase;
+    const retryable=memory?['failed','blocked','waiting'].includes(step.state):
+      importPhase&&['failed','blocked','waiting','cancelled','stale'].includes(step.state);
     if(!this.store.db.isTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||
-      !step.operationId.startsWith('memory:')||!['failed','blocked','waiting'].includes(step.state)||
-      (step.kind!=='memory.batch'&&!step.kind.startsWith('memory.phase.')))throw new StoreError('Memory retry authority is unavailable',409);
+      !retryable)throw new StoreError('Owner retry authority is unavailable',409);
     const priorId=this.stepAuthority(step.id),prior=priorId?this.saved(priorId):undefined;
-    // The first owner-run grant can be scoped by its step alone. Any explicit
-    // roots must still belong to this same operation. Automatic work keeps its grant.
-    if(prior?.kind!=='manual'||prior.id===current.id||(prior.roots.length&&!same(prior.roots,current.roots)))return;
+    if(prior?.kind!=='manual'||prior.id===current.id)return;
+    // Only Memory can start with an owner grant scoped by its step alone.
+    if(!same(prior.roots,current.roots)&&!(memory&&prior.roots.length===0))return;
     this.store.db.prepare('UPDATE background_model_step_authority SET work_id=? WHERE step_id=? AND work_id=?').run(current.id,step.id,prior.id);
   }
   captureStep(step:ExecutionStep){const id=this.currentId;if(id)this.bindStep(step.id,id);}

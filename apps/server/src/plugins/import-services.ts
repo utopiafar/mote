@@ -105,8 +105,10 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       uploads=new ImportUploads(store,archivedFiles);
       imports=new ImportStore(store,archivedFiles,sources,{executor,intake:processing.runtime.intake,fileStore:files,
         sourcePacks,
-        bindPhaseAuthority:step=>{
-          if(modelAuthorization.ownerIntent(step.operationId)&&!modelAuthorization.stepAuthority(step.id))modelAuthorization.bindCurrentStep(step);
+        bindPhaseAuthority:(step,ownerRetry)=>{
+          if(!modelAuthorization.ownerIntent(step.operationId))return;
+          if(!modelAuthorization.stepAuthority(step.id))modelAuthorization.bindCurrentStep(step);
+          else if(ownerRetry)modelAuthorization.renewOwnerRetryAuthority(step);
         },
         prepare:dependencies.prepareImport??(input=>importHost.prepare(input)),
         onImported:async()=>({}),

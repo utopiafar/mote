@@ -8,24 +8,28 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ImportPreparation} from '../src/imports.js';
 
-for(const scenario of ['initial','retry-after-restart','unbound-retry'] as const)test(`owner import retains model authority on ${scenario} without background approval`,async t=>{
+for(const scenario of ['initial','retry-after-restart','changed-profile-retry','unbound-retry'] as const)test(`owner import retains model authority on ${scenario} without background approval`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-import-owner-authority-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-import-owner-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated-key',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let node:Awaited<ReturnType<typeof buildApp>>,calls=0;
  const dependencies={backgroundWorker:false,prepareImport:async(input:ImportPreparation)=>{
   calls++;
-  const connection=node.featureServices.availableModelConnections().find(value=>value.id==='profile:env:deployment:generated-model');
+  const selected=node.modelSettings.select('import');
+  const connection=node.featureServices.availableModelConnections().find(value=>value.id===`profile:${selected.id}:${selected.settings.model}`);
   assert.ok(connection);
   node.modelAuthorization.assertCurrent(connection);
   assert.equal(node.modelAuthorization.currentKind,'manual');
   assert.ok(node.modelAuthorization.ownerIntent(input.operationId!));
-  if(scenario==='retry-after-restart'&&calls===1)throw Error('Generated parser failure');
+  if((scenario==='retry-after-restart'||scenario==='changed-profile-retry')&&calls===1)throw Error('Generated parser failure');
   writeFileSync(join(input.workspace,'records.jsonl'),JSON.stringify({item:{externalId:'generated-record',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'file',layer:'original',text:'Generated original'},evidencePaths:[input.inputPaths[0]],attachments:[]})+'\n');
   return {summary:'Generated preview'};
  }};
  node=await buildApp(config,dependencies);
  await node.app.ready();t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+config.privateCredential!.token};
+ if(scenario==='changed-profile-retry'){
+  await node.modelSettings.update({revision:node.modelSettings.view().revision,settings:node.modelSettings.select('import').settings});
+ }
  const payload={instruction:'Generated owner context',files:[{name:'generated.custom',dataBase64:Buffer.from('Generated original').toString('base64')}]};
  const denied=await node.app.inject({method:'POST',url:'/api/imports',payload});assert.equal(denied.statusCode,401);
  let id:string;
@@ -43,6 +47,13 @@ for(const scenario of ['initial','retry-after-restart','unbound-retry'] as const
  if(scenario!=='initial'){
   assert.equal(job.status,'failed');assert.match(job.error??'',scenario==='unbound-retry'?/owner authorization/:/Generated parser failure/);
   await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();
+  if(scenario==='changed-profile-retry'){
+   const selected=node.modelSettings.select('import');
+   await node.modelSettings.update({revision:node.modelSettings.view().revision,settings:{...selected.settings,contextWindow:1_000_000}});
+   assert.equal(node.modelSettings.select('import').id,selected.id);
+   const deniedRetry=await node.app.inject({method:'POST',url:`/api/imports/${id}/retry`});
+   assert.equal(deniedRetry.statusCode,401);
+  }
   const retried=await node.app.inject({method:'POST',url:`/api/imports/${id}/retry`,headers});assert.equal(retried.statusCode,202,retried.body);
   await node.importServices.importTasks.get(id);job=node.imports.get(id);
  }
