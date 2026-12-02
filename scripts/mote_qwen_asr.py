@@ -35,6 +35,12 @@ def align(model, samples, text, languages, start_ms, end_ms):
         return None
     try:
         output = model.generate(samples, text=text, language=next(iter(codes)))
+    except ImportError as error:
+        # mlx-audio wraps lazy imports of its optional Japanese and Korean tokenizers.
+        missing = error.__cause__ or error.__context__ or error
+        if isinstance(missing, ModuleNotFoundError) and missing.name in ('nagisa', 'soynlp'):
+            return None
+        raise
     except (ValueError, RuntimeError, IndexError, TypeError):
         return None
     tokens = [(item, canonical_offsets(item.text)[0]) for item in output.items]
