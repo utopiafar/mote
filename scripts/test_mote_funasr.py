@@ -664,6 +664,22 @@ console.log('actual engine bytes -> FileOutputRegistry / Transcript / Diarizatio
 
 
 class MappingAndRuntime(unittest.TestCase):
+    def test_qwen_alignment_falls_back_only_for_missing_optional_tokenizers(self):
+        def generate(_samples, *, text, language):
+            dependency = {'Japanese': 'nagisa', 'Korean': 'soynlp', 'English': 'mlx'}[language]
+            try:
+                raise ModuleNotFoundError(name=dependency)
+            except ModuleNotFoundError:
+                # The pinned aligner wraps the lazy tokenization import.
+                raise ImportError('Generated tokenizer import failure')
+
+        model = SimpleNamespace(generate=generate)
+        for language in ('Japanese', 'Korean'):
+            with self.subTest(language=language):
+                self.assertIsNone(engine.qwen_asr.align(model, (), 'Sample', [language], 100, 900))
+        with self.assertRaisesRegex(ImportError, 'Generated tokenizer import failure'):
+            engine.qwen_asr.align(model, (), 'Sample', ['English'], 100, 900)
+
     def test_qwen_checkpoint_preserves_original_text_and_missing_or_coarse_regions(self):
         with generated_engine(qwen=True) as fixture:
             runtime = GeneratedQwenRuntime([[0, 1000], [1000, 2000], [2000, 4000]],

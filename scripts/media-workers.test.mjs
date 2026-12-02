@@ -99,6 +99,10 @@ sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
 `,fileURLToPath(new URL('.',import.meta.url)),...names],{stdio:'pipe'});
 };
 const asrHttpRegressions = names => audioRegressions(names.map(name=>'test_transcription_server.TranscriptionHTTP.'+name));
+test('Qwen alignment keeps recognized windows when an optional tokenizer is unavailable',()=>audioRegressions([
+  'test_mote_funasr.MappingAndRuntime.test_qwen_alignment_falls_back_only_for_missing_optional_tokenizers',
+  'test_mote_funasr.MappingAndRuntime.test_qwen_checkpoint_preserves_original_text_and_missing_or_coarse_regions',
+]));
 test('local audio keeps every PCM sample through VAD rounding, final padding and long-speech splitting',()=>audioRegressions([
   'test_mote_funasr.FunasrEngine.test_vad_frame_rounding_and_long_speech_keep_every_pcm_sample_without_failing_the_recording',
   'test_mote_funasr.FunasrEngine.test_vad_final_frame_padding_and_subsample_jitter_use_the_original_pcm_boundary',
