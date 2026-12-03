@@ -14,6 +14,35 @@ async function fixture(t:any,options:ConstructorParameters<typeof Store>[1]={}){
 }
 const base:ExecutionHandler={kind:'fixture',pool:'fixture',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{}};
 
+test('owner selection and failed receipts retain precedence over successful continuations and ordinary work',async t=>{
+ const {engine}=await fixture(t),order:string[]=[];
+ engine.register({...base,readyToSettle:()=>[{id:'published',childState:'succeeded'},{id:'rejected',childState:'failed'}],
+  execute:async step=>{order.push(step.id);}});
+ const ids=['ordinary','published','rejected','selected'];
+ for(const id of ids)engine.enqueue(id,base.kind,{},{id});
+ engine.preferOperationOnce(base.pool,'selected');
+ await engine.drain(ids);
+ assert.deepEqual(order,['selected','rejected','published','ordinary']);
+});
+
+test('a coordinator can yield a queued child while its pool is full and the scheduler is yielding between pools',async t=>{
+ const {engine}=await fixture(t);
+ let enter!:()=>void,release!:()=>void;
+ const entered=new Promise<void>(done=>{enter=done;}),held=new Promise<void>(done=>{release=done;});
+ engine.register({...base,execute:async step=>{if(step.id==='holder'){enter();await held;}}});
+ const holder=engine.enqueue('holder',base.kind,{},{id:'holder'}),holding=engine.drain([holder]);await entered;
+ const queued=engine.enqueue('queued',base.kind,{});
+ // A long admission turn can yield between every pool. Simulate the elapsed
+ // budgets without delaying the test or depending on the speed of this host.
+ let elapsed=0,yielded=false;const clock=t.mock.method(performance,'now',()=>elapsed+=60);
+ const draining=engine.drain([queued]).then(()=>{yielded=true;});
+ try{
+  for(let turn=0;turn<8&&!yielded;turn++)await new Promise<void>(done=>setImmediate(done));
+  assert.ok(yielded,'another running operation owns the only slot');assert.equal(engine.get(queued)?.attempts,0);
+ }finally{clock.mock.restore();release();await Promise.all([holding,draining]);}
+ await engine.drain([queued]);assert.equal(engine.get(queued)?.state,'succeeded');
+});
+
 test('cancellation facts project an unexecuted obligation once without acquiring model authority',async t=>{
  const {engine,store}=await fixture(t,{contentEncryptionEnabled:true,dataKey:'7'.repeat(64)}),operations=new Operations(store);let captures=0,executions=0;
  engine.bindModelAuthority({captureStep:()=>{captures++;},assertStep:()=>{},commitStep:(_step,task)=>task(),runStep:(_step,task,signal)=>task(signal)});

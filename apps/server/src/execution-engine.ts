@@ -34,7 +34,7 @@ export interface ExecutionHandler {
  resourceKeys?:(step:ExecutionStep)=>string[];
  /** Waiting coordinators that can collect an existing terminal child. Normal
   * admission, resource checks, and the owner's next-turn selection still apply. */
- readyToSettle?:(now:number)=>readonly string[];
+ readyToSettle?:(now:number)=>readonly {id:string;childState:'failed'|'succeeded'}[];
  admit?:(step:ExecutionStep)=>ExecutionFailure|undefined;
  execute:(step:ExecutionStep,signal:AbortSignal,grant:ExecutionGrant)=>Promise<unknown>;
  /** Host-only, synchronous commit runs in the engine's fenced transaction. */
@@ -250,7 +250,13 @@ export class ExecutionEngine {
  async drain(ids:string[]){
   for(;;){void this.tick().catch(()=>{});const tasks=ids.flatMap(id=>{const task=this.active.get(id)?.task;return task?[task]:[];});
    if(!tasks.length){
-    if((this.pumping||this.scheduled)&&ids.some(id=>this.get(id)?.state==='waiting')){await yieldTurn();continue;}
+    // A yielding admission pass can still start a requested step. If other
+    // work holds every lease in its lane, the coordinator must release its slot.
+    if((this.pumping||this.scheduled)&&ids.some(id=>{
+     const step=this.get(id);
+     if(step?.state!=='waiting'||step.availableAt>this.now()||!this.handlers.has(step.kind))return false;
+     const lane=this.lane(step);return this.running(step.pool,lane)<this.limit(step.pool,lane);
+    })){await yieldTurn();continue;}
     return;
    }
    await Promise.all(tasks);
@@ -304,13 +310,14 @@ export class ExecutionEngine {
     // validate a complete recording and prepare its model input; filling every
     // slot in one pass compounds those guards before HTTP can run.
      if([...this.active.values()].filter(a=>a.pool===pool&&a.lane===lane).length>=limit||this.running(pool,lane)>=limit)continue;
-     const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(id=>[handler.kind,id]));
+     const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const parameters:(string|number)[]=[pool,now,JSON.stringify(handlers.map(h=>h.kind)),now];
      let settlementOrder='';
      if(settlements.length){
-      settlementOrder=`CASE WHEN f.last_started=-1 THEN 0 WHEN (e.kind,e.id) IN
-        (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)) THEN 1 ELSE 2 END,`;
-      parameters.push(JSON.stringify(settlements));
+      // Failure receipts take a short turn. A successful preparation can start a full review.
+      const listed=`(e.kind,e.id) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`;
+      settlementOrder=`CASE WHEN f.last_started=-1 THEN 0 WHEN ${listed} THEN 1 WHEN ${listed} THEN 2 ELSE 3 END,`;
+      for(const state of ['failed','succeeded'])parameters.push(JSON.stringify(settlements.filter(entry=>entry.childState===state).map(entry=>[entry.kind,entry.id])));
      }
      const candidates=this.store.db.prepare(`SELECT e.* FROM execution_steps e
        LEFT JOIN execution_fairness f ON f.pool=e.pool AND f.operation_id=e.operation_id

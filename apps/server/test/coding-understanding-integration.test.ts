@@ -596,20 +596,43 @@ test('600k hidden analysis stays excluded while a long final reply remains reada
  assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='coding_conversation_contexts'").get(),undefined);
 });
 
-test('a child queued behind the semantic pool retains authority after its Memory parent yields',{timeout:15000},async t=>{
- const entered=deferred(),release=deferred();t.after(()=>release.resolve());let calls=0;
- const node=await appFixture(t,async(input,reader)=>{calls++;const originals=await supplied(input,reader);return response(originals[0].id,owner,isUnderstanding(input)?products(originals[0].id,false):input.taskContext!.untrustedMemoryDraft);});
+for(const scenario of ['preparation wait','old authorization wait','missing output'] as const)
+test(`a queued Coding child keeps authority and a retained product resumes its Memory parent before unrelated work (${scenario})`,{timeout:15000},async t=>{
+ const entered=deferred(),release=deferred();t.after(()=>release.resolve());let understanding=0,review=0;
+ const node=await appFixture(t,async(input,reader)=>{
+  const [original]=await supplied(input,reader);
+  if(isUnderstanding(input)){understanding++;return response(original.id,owner,products(original.id,true));}
+  assert.equal(input.traceContext?.phase,'review');review++;return response(original.id,owner,input.taskContext!.untrustedMemoryDraft);
+ });
+ node.executor.configurePool('memory.batch',{concurrency:{background:()=>1,interactive:()=>1},lane:()=>'background'});
  const f=await receive(node);
  node.workflows.registry.register({id:'generated.pool-holder',version:'1',lane:'semantic',async process(){entered.resolve();await release.promise;return [{kind:'semantic',text:'Generated holder',metadata:{complete:true}}];}});
  const holder=node.workflows.enqueue([{name:'holder',processor:'generated.pool-holder',materialInputs:[{ref:f.material.ref,offset:0,length:100}]}]);
  const holding=node.executor.drain([holder.holder]);await entered.promise;
  const created=manualJob(node,f.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  for(let n=0;n<100&&!node.store.db.prepare("SELECT 1 FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").get();n++)await new Promise(r=>setTimeout(r,10));
- assert.equal(node.memoryPipeline.get(created.id).status,'queued');assert.equal(calls,0);
+ assert.equal(node.memoryPipeline.get(created.id).status,'queued');assert.equal(understanding,0);
+ const batch=node.memoryPipeline.get(created.id).batches[0],db=node.store.db;
+ db.prepare("UPDATE execution_steps SET available_at=? WHERE id=? AND state='waiting'").run(Date.now()+60000,batch.id);
  const child=node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").get()!;
  assert.equal(node.executor.get(String(child.id))!.state,'waiting');release.resolve();await holding;await node.workflows.tick();
  for(let n=0;n<100&&node.executor.get(String(child.id))!.state==='running';n++)await new Promise(r=>setTimeout(r,10));
  assert.equal(node.executor.get(String(child.id))!.state,'succeeded','waiting parent must not cause input_changed');
- node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND state='waiting'").run('memory:'+created.id);
- assert.equal((await running).status,'completed');assert.equal(calls,2);
+ const artifact=db.prepare("SELECT json_extract(json,'$.outputs[0]') id FROM processing_jobs WHERE id=?").get(child.id)!.id;
+ assert.equal(typeof artifact,'string');assert.ok(node.store.archive.revision(String(artifact)));
+ if(scenario==='missing output')db.prepare("UPDATE processing_jobs SET json=json_insert(json,'$.outputs[#]',?) WHERE id=?").run('generated-missing-artifact',child.id);
+ const claimed=deferred(),unblock=deferred();let collected:unknown;
+ const unregister=node.executor.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
+  execute:async()=>{collected=db.prepare("SELECT json_extract(json,'$.artifactRefs[0].id') id FROM memory_batches WHERE id=?").get(batch.id)?.id;claimed.resolve();await unblock.promise;},commit:()=>{}});
+ db.prepare("UPDATE execution_steps SET available_at=0,error=? WHERE id=? AND state='waiting'").run(scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id);
+ node.executor.enqueue('generated-normal-operation','generated.normal-memory-work',{});
+ try{
+  void node.executor.tick();await claimed.promise;
+  if(scenario==='missing output'){assert.equal(collected,null);node.memoryPipeline.cancel(created.id);}
+  else assert.equal(collected,artifact,'the next eligible Memory turn should attach its already published Coding artifact');
+ }
+ finally{unblock.resolve();await unregister();}
+ assert.equal((await running).status,scenario==='missing output'?'cancelled':'completed');assert.equal(understanding,1);
+ assert.equal(review,scenario==='missing output'?0:1);assert.equal(node.memories.list().length,review);
+ assert.equal(usage(node).filter(row=>row.operation==='coding-conversation-understanding').length,1);
 });
