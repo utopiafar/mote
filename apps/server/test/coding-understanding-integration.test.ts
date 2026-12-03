@@ -197,6 +197,55 @@ for(const failure of ['provider','post-query-parse'] as const)test(`Coding ${fai
  const fixture=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,fixture.ids).id));assert.equal(job.status,'failed');assert.equal(calls,1);const receipts=usage(node);assert.equal(receipts.length,calls,'each actual provider attempt has exactly one producer-owned receipt');assert.ok(receipts.every(receipt=>receipt.operation==='coding-conversation-understanding'&&receipt.status==='failed'&&receipt.tokens?.totalTokens===50&&receipt.tokens.complete===(failure!=='provider')));assert.equal(node.store.archive.page({kind:'semantic'}).items.length,0);assert.equal(node.memories.list().length,0);
 });
 
+for(const scenario of ['preparation wait','old authorization wait','changed generation','active sibling','owner-selected work'] as const)
+test(`a queued Memory coordinator observes a rejected Coding preparation in the correct order: ${scenario}`,async t=>{
+ let calls=0;
+ const node=await appFixture(t,async(input,reader)=>{
+  calls++;assert.ok(isUnderstanding(input));
+  const [record]=await supplied(input,reader),output=products(record.id,false);
+  return response(record.id,owner,{...output,events:output.events.map(event=>({...event,sourceTime:'2001-02-01T10:00:00Z'}))});
+ });
+ const source=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,source.ids).id));
+ const batch=job.batches[0],engine=node.executor,db=node.store.db;
+ const child=String(db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(batch.id)!.id);
+ assert.equal(engine.get(child)?.error,'invalid_model_output');
+ const originalFailure=engine.failure(child)!;
+ assert.equal(originalFailure.causeCode,'unsupported_source_time');assert.ok(originalFailure.runId);
+ // Restore the durable state of a parent that yielded before its child's final receipt.
+ // Other queued operations have never held the shared slot.
+ engine.configurePool('memory.batch',{concurrency:{background:()=>1,interactive:()=>1},lane:()=>'background'});
+ engine.retry(batch.id,false);
+ const waitCode=scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending';
+ db.prepare("UPDATE execution_steps SET error=? WHERE id=?").run(waitCode,batch.id);
+ db.prepare('DELETE FROM execution_failures WHERE step_id=?').run(batch.id);
+ engine.project(batch.id);
+ if(scenario==='changed generation')db.prepare("UPDATE processing_jobs SET json=json_set(json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child);
+ if(scenario==='active sibling'){
+  const sibling=randomUUID();
+  db.prepare("INSERT INTO processing_jobs(id,lane,state,json) SELECT ?,lane,'waiting',json_set(json,'$.id',?) FROM processing_jobs WHERE id=?").run(sibling,sibling,child);
+  db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state,available_at,created_at,updated_at) SELECT ?,operation_id,kind,pool,json_set(input,'$.jobId',?),'waiting',?,created_at,updated_at FROM execution_steps WHERE id=?").run(sibling,sibling,Date.now()+60000,child);
+ }
+ const first=deferred(),release=deferred();let parentAtOtherClaim:string|undefined;
+ const unregister=engine.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
+  execute:async()=>{parentAtOtherClaim=engine.get(batch.id)?.state;first.resolve();await release.promise;},commit:()=>{}});
+ engine.enqueue('generated-normal-operation','generated.normal-memory-work',{});
+ if(scenario==='owner-selected work')engine.preferOperationOnce('memory.batch','generated-normal-operation');
+ try{
+  void engine.tick();await first.promise;
+  if(scenario==='preparation wait'||scenario==='old authorization wait'){
+   assert.equal(parentAtOtherClaim,'failed','the parent should settle before an unrelated operation takes the only slot');
+   const receipt=engine.failure(batch.id)!;
+   assert.equal(receipt.phase,'understanding');assert.equal(receipt.causeStepId,child);
+   assert.equal(receipt.runId,originalFailure.runId);assert.equal(receipt.causeCode,originalFailure.causeCode);
+   assert.equal(node.memoryPipeline.get(job.id).batches[0].status,'failed');
+  }else assert.equal(parentAtOtherClaim,'waiting');
+  assert.equal(calls,1);assert.equal(usage(node).filter(r=>r.operation==='coding-conversation-understanding').length,1);
+ }finally{
+  if(engine.get(batch.id)?.state==='waiting')node.memoryPipeline.cancel(job.id);
+  release.resolve();await unregister();
+ }
+});
+
 for(const [failure,code] of [[()=>Error('Generated unknown preparation failure'),'permanent'],[()=>new AgentTimeoutError(),'provider_timeout']] as const)test(`an explicit Memory HTTP retry reopens its failed Coding preparation (${code}) while background observation leaves it terminal`,async t=>{
  let understanding=0,review=0,fail=true;
  const node=await appFixture(t,async(input,reader)=>{
