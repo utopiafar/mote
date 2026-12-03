@@ -11,7 +11,7 @@ import {SourceStore} from '../src/sources.js';
 import {MemoryStore,MemoryOutputValidationError,queryWithMemoryValidationFeedback} from '../src/memory.js';
 import {MemoryPipeline,type MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
-import type {MemoryWorkMember} from '../src/memory-work-contract.js';
+import {readMemoryWorkCoverage,type MemoryWorkMember} from '../src/memory-work-contract.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {fixtureMemoryPlan} from './fixtures/memory-planning.js';
@@ -118,8 +118,9 @@ test('repairing an overlong candidate evidence list also repairs its linked cove
   const staleLinks=await input.validateOutput!({...draft,runId:randomUUID(),answer:JSON.stringify(excessive)});
   assert.ok(staleLinks instanceof MemoryOutputValidationError);
   assert.equal(staleLinks.details.problem,'unsupported_candidate_for_target');
-  assert.equal(staleLinks.memoryRepair?.section,'coverage','an independently incorrect coverage row still has a scoped correction');
-  assert.match(staleLinks.feedback,/Remove the reported index/);
+  assert.equal(staleLinks.memoryRepair,undefined,'thirty incorrect rows need a correction that can update them together');
+  assert.equal(staleLinks.details.coverageLinks?.length,30);
+  assert.match(staleLinks.feedback,/coverage\[30\] remove candidate 0/);
   assert.equal(f.memories.list().length,0);
 
   const repaired={...draft,runId:randomUUID()};
@@ -138,8 +139,8 @@ test('repairing an overlong candidate evidence list also repairs its linked cove
  assert.equal(f.reviews.length,1);
 });
 
-test('successive coverage errors in one extraction each identify the existing row to repair',async t=>{
- const f=await fixture(t,facts(3));
+test('one repair identifies all four incorrect coverage links and the remaining single row stays scoped',async t=>{
+ const f=await fixture(t,facts(5));
  f.setGenerate(async input=>{
   const [first,shared,unrelated]=work(input).members;
   const read=(member:MemoryWorkMember)=>f.memories.readEvidence([member.id])[0].ocrText;
@@ -149,12 +150,21 @@ test('successive coverage errors in one extraction each identify the existing ro
   body.memories[0].evidenceIds.push(shared.id);
   body.memories[0].evidence.push({id:shared.id,quote:read(shared)});
   assert.equal(body.coverage[2].key,unrelated.key);
-  const original=body.coverage[2];
-  body.coverage[2]={...original,state:'checked',candidateIndexes:[0]};
+  const originals=body.coverage.slice(2);
+  for(const [i,row] of originals.entries())body.coverage[i+2]={...row,state:'checked',candidateIndexes:[i===2?1:0]};
   const wrongLink=await input.validateOutput!({...valid,answer:JSON.stringify(body)});
   assert.ok(wrongLink instanceof MemoryOutputValidationError);
-  assert.equal(wrongLink.memoryRepair?.index,2);
-  body.coverage[2]=original;
+  assert.equal(wrongLink.memoryRepair,undefined,'a single-row patch cannot repair four different rows');
+  assert.deepEqual(wrongLink.details.coverageLinks,[
+   {rowIndex:2,action:'remove',candidateIndex:0},{rowIndex:3,action:'remove',candidateIndex:0},
+   {rowIndex:4,action:'remove',candidateIndex:1},{rowIndex:1,action:'add',candidateIndex:0},
+  ]);
+  for(const [row,action,index] of [[2,'remove',0],[3,'remove',0],[4,'remove',1],[1,'add',0]]){
+   assert.ok(wrongLink.feedback.includes('coverage['+row+'] '+action+' candidate '+index));
+  }
+  assert.ok(work(input).members.every(member=>!wrongLink.feedback.includes(member.key)&&!wrongLink.feedback.includes(read(member))));
+  assert.equal(f.memories.list().length,0);
+  body.coverage.splice(2,originals.length,...originals);
 
   const missingLink=await input.validateOutput!({...valid,answer:JSON.stringify(body)});
   assert.ok(missingLink instanceof MemoryOutputValidationError);
@@ -177,6 +187,28 @@ test('successive coverage errors in one extraction each identify the existing ro
  assert.deepEqual(done.batches[0].validationFailures?.map(failure=>failure.details?.fieldPath),[
   'coverage[2].candidateIndexes[0]','coverage[1].candidateIndexes',
  ]);
+});
+
+test('ownership repair stays scoped to a single affected row and bounds diagnostics for many rows',()=>{
+ const targets:MemoryWorkMember[]=facts(40).map((_,index)=>({key:index.toString(16).padStart(64,'0'),id:randomUUID(),offset:0,length:5,fingerprint:'a'.repeat(64),state:'pending',memoryIds:[]}));
+ const proof={evidenceIds:[targets[0].id],evidence:[{id:targets[0].id,quote:'proof'}]};
+ const validate=(badRows:number[])=>{
+  const coverage=targets.map((m,i)=>({key:m.key,state:i===0||badRows.includes(i)?'checked':'no_candidates',candidateIndexes:i===0||badRows.includes(i)?[0,1]:[]}));
+  return readMemoryWorkCoverage({answer:JSON.stringify({memories:[proof,proof],coverage}),citations:[],runId:'generated-coverage',trace:[]},targets,()=> 'proof');
+ };
+ assert.throws(()=>validate([1]),error=>{
+  assert.ok(error instanceof MemoryOutputValidationError);
+  assert.equal(error.memoryRepair?.index,1);assert.match(error.memoryRepair.feedback,/coverage\[1\] remove candidate 1/);
+  return true;
+ });
+ assert.throws(()=>validate(targets.map((_,i)=>i)),error=>{
+  assert.ok(error instanceof MemoryOutputValidationError);
+  assert.equal(error.memoryRepair,undefined);
+  assert.equal(error.details.coverageLinks?.length,32);assert.equal(error.details.omittedCoverageLinks,46);
+  assert.match(error.feedback,/46 additional incorrect links/);
+  return true;
+ });
+ assert.equal(validate([]).incomplete,false);
 });
 
 test('oversized candidate evidence receives the actual schema limit while retaining complete range accounting',async t=>{
@@ -407,7 +439,7 @@ test('raw extraction and independent review repairs retain exact scope within th
  f.setGenerate(async input=>{assertRequestFits(input);const draft=result(input,[{member:work(input).members[0],quote}]);if(++generation===1){const value=JSON.parse(draft.answer);value.memories[0].admission.attribution='generated-invalid-enum';return {...draft,answer:JSON.stringify(value)};}assert.match(input.question,/Host validation rejected the previous output/);return draft;});
  f.setReview(async(input,draft)=>{assertRequestFits(input);assert.doesNotMatch(input.question,/Host validation rejected the previous output/,'extraction repair does not become repeated independent-review policy');
   if(++reviewAttempt===1)throw new MemoryOutputValidationError('schema','Generated reviewer schema failure',{workContract:contract,fieldPath:'memories[0].admission.attribution',problem:'invalid_enum_value'});
-  assert.ok(input.memoryReviewRepair);assert.ok(input.question.includes(input.memoryReviewRepair));assert.deepEqual(input.evidenceRanges,f.extracts[0].evidenceRanges);return {...draft,runId:'generated-two-stage-repaired-review'};
+  assert.ok(input.memoryReviewRepair);assert.match(input.memoryReviewRepair,/attribution user\|third_party\|observed\|inferred/);assert.ok(input.question.includes(input.memoryReviewRepair));assert.deepEqual(input.evidenceRanges,f.extracts[0].evidenceRanges);return {...draft,runId:'generated-two-stage-repaired-review'};
  });
  const done=await f.pipeline.run(f.pipeline.create({evidenceIds:f.ids}).id);assert.equal(done.status,'completed');assert.equal(f.extracts.length,2);assert.equal(f.reviews.length,2);assert.equal(done.memoryIds.length,1);
  assert.deepEqual(done.batches[0].validationFailures!.map(failure=>failure.phase),['extract','review']);assert.equal(f.memories.get(done.memoryIds[0]).evidence![0].quote,quote);

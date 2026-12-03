@@ -2,7 +2,7 @@ import {z} from 'zod';
 import {hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.js';
 import {AgentResponseError} from '@mote/agent';
 import {MemoryOutputValidationError} from './memory.js';
-import {validationLocation,validationProblem} from './memory-validation.js';
+import {validationLocation,validationProblem,type MemoryCoverageLinkChange,type MemoryValidationDetails} from './memory-validation.js';
 import type {AttributionContext,QueryResult} from '@mote/shared';
 
 export const memoryWorkPackageSchema=z.object({id:z.string().min(1).max(200),goal:z.string().min(1).max(2000),instruction:z.string().min(1).max(4000),inputs:z.array(z.object({materialId:z.string().max(128),ref:z.string().max(256),sourceId:z.string().max(256),inputKey:z.string().max(256),scope:z.string().max(128),contextTime:z.string().datetime({offset:true}),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).max(8).optional()}).strict();
@@ -36,6 +36,32 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
  const parsed=memoryRangeEvaluationCoverageSchema.safeParse(value.coverage);
  if(!Array.isArray(value.memories)||!parsed.success){const issue=!parsed.success?parsed.error.issues[0]:undefined,field=!Array.isArray(value.memories)?'memories':'coverage';throw new MemoryOutputValidationError('coverage','Memory work requires member coverage',{fieldPath:validationLocation([field,...(issue?.path??[])]),problem:issue?validationProblem(issue):'invalid_type',workContract:'range-evaluation@1'});}
  const coverageRowIndexes=new Map<string,number>();
+ const texts=new Map<string,string|undefined>();
+ function originalText(id:string){
+  if(!texts.has(id))texts.set(id,readText?.(id));
+  return texts.get(id);
+ }
+ function hasExactSupport(candidate:any,member:MemoryWorkMember){
+  return Array.isArray(candidate?.evidence)&&candidate.evidence.some((span:any)=>{
+   if(span?.id!==member.id)return false;
+   const text=originalText(member.id);
+   if(typeof text!=='string')return false;
+   if(hasMemoryImageProof(imageReads,span))return true;
+   if(typeof span.quote!=='string'||!span.quote.length)return false;
+   if(Number.isSafeInteger(span.offset))return span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote;
+   return text.slice(member.offset,member.offset+member.length).includes(span.quote);
+  });
+ }
+ let firstIssue:MemoryValidationDetails|undefined,linkCount=0,invalidDisposition=false;
+ const corrections:MemoryCoverageLinkChange[]=[];
+ function recordLink(rowIndex:number,candidateIndex:number,position?:number){
+  const field=['coverage',rowIndex,'candidateIndexes'];
+  firstIssue??={workContract:'range-evaluation@1',fieldPath:validationLocation(position===undefined?field:[...field,position]),
+   problem:position===undefined?'missing_candidate_for_supporting_target':'unsupported_candidate_for_target',candidateIndex};
+  linkCount++;
+  // Bound both persisted diagnostics and the size of a repair prompt.
+  if(corrections.length<32)corrections.push({rowIndex,action:position===undefined?'add':'remove',candidateIndex});
+ }
  for(const [rowIndex,row] of parsed.data.entries()){
   const member=members.find(member=>member.key===row.key);
   if(!member||coverageRowIndexes.has(row.key)){
@@ -49,41 +75,29 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   if(row.question)for(const span of row.question.evidence){
    if(span.id!==member.id)throw new MemoryOutputValidationError('coverage','Owner question evidence must belong to its target member',{workContract:'range-evaluation@1'});
    if(!readText)continue;
-   const text=readText(span.id),inRange=typeof text==='string'&&(span.offset!==undefined?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote));
+   const text=originalText(span.id),inRange=typeof text==='string'&&(span.offset!==undefined?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote));
    if(!inRange)throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range');
   }
-  const supportsMember=(index:number)=>{const candidate=value.memories[index];if(index>=value.memories.length||!candidate?.evidenceIds?.includes(member.id))return false;if(!readText)return true;
-   const text=readText(member.id);return typeof text==='string'&&Array.isArray(candidate.evidence)&&candidate.evidence.some((span:any)=>span.id===member.id&&(hasMemoryImageProof(imageReads,span)||typeof span.quote==='string'&&span.quote.length>0&&(Number.isSafeInteger(span.offset)?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote))));
-  };
-  const unsupportedPosition=row.candidateIndexes.findIndex(index=>!supportsMember(index));
-  if(unsupportedPosition!==-1){
-   throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',{
-    workContract:'range-evaluation@1',
-    fieldPath:validationLocation(['coverage',rowIndex,'candidateIndexes',unsupportedPosition]),
-    problem:'unsupported_candidate_for_target',
-    candidateIndex:row.candidateIndexes[unsupportedPosition],
-   });
+  for(const [position,index] of row.candidateIndexes.entries()){
+   const candidate=value.memories[index];
+   if(!candidate?.evidenceIds?.includes(member.id)||readText&&!hasExactSupport(candidate,member))recordLink(rowIndex,index,position);
   }
-  if(new Set(row.candidateIndexes).size!==row.candidateIndexes.length||row.state==='checked'&&!row.candidateIndexes.length||row.state==='no_candidates'&&row.candidateIndexes.length||row.state==='needs_context'&&row.candidateIndexes.length)throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',{workContract:'range-evaluation@1'});
+  if(new Set(row.candidateIndexes).size!==row.candidateIndexes.length||row.state==='checked'&&!row.candidateIndexes.length||row.state==='no_candidates'&&row.candidateIndexes.length||row.state==='needs_context'&&row.candidateIndexes.length)invalidDisposition=true;
  }
  // Coverage is also the candidate context vector: every supporting target
  // range must declare the candidate, including cross-member conclusions.
  if(readText)for(const [index,candidate] of value.memories.entries())for(const member of members){
-  const text=readText(member.id);if(typeof text!=='string'||!Array.isArray(candidate.evidence))continue;
-  const supports=candidate.evidence.some((span:any)=>span.id===member.id&&(hasMemoryImageProof(imageReads,span)||typeof span.quote==='string'&&span.quote.length>0&&(Number.isSafeInteger(span.offset)?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote))));
-  if(!supports)continue;
+  if(!hasExactSupport(candidate,member))continue;
   const rowIndex=coverageRowIndexes.get(member.key);
-  if(rowIndex===undefined||!parsed.data[rowIndex]!.candidateIndexes.includes(index)){
-   throw new MemoryOutputValidationError('coverage','Every supporting target must declare the candidate context ownership',{
-    workContract:'range-evaluation@1',
-    ...(rowIndex===undefined?{}:{
-     fieldPath:validationLocation(['coverage',rowIndex,'candidateIndexes']),
-     problem:'missing_candidate_for_supporting_target',
-     candidateIndex:index,
-    }),
-   });
-  }
+  if(rowIndex===undefined)throw new MemoryOutputValidationError('coverage','Every supporting target must declare the candidate context ownership',{workContract:'range-evaluation@1'});
+  if(!parsed.data[rowIndex]!.candidateIndexes.includes(index))recordLink(rowIndex,index);
  }
+ if(firstIssue){
+  if(linkCount>1)firstIssue.coverageLinks=corrections;
+  if(linkCount>corrections.length)firstIssue.omittedCoverageLinks=linkCount-corrections.length;
+  throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',firstIssue);
+ }
+ if(invalidDisposition)throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',{workContract:'range-evaluation@1'});
  const consumed=new Set(parsed.data.flatMap(row=>row.candidateIndexes));if(value.memories.some((_candidate:unknown,index:number)=>!consumed.has(index)))throw new MemoryOutputValidationError('coverage','Every candidate must be supported by a target coverage member',{workContract:'range-evaluation@1'});
  const missing=members.filter(member=>!coverageRowIndexes.has(member.key));
  return {coverage:parsed.data,missing,needsOwnerInput:parsed.data.filter(row=>row.state==='needs_owner_input'),notAssessed:parsed.data.filter(row=>row.state==='incomplete'),incomplete:missing.length>0||parsed.data.some(row=>row.state==='needs_context'||row.state==='needs_owner_input'||row.state==='incomplete')};
