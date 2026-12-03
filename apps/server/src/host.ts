@@ -145,6 +145,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     bootstrap,resources,serverVersion,
     availableModelConnections:()=>availableModelConnections(),connections:dependencies?.connections,
     assertModelEvidence:input=>assertModelEvidence(input)});
+  const startDispatch=executor.deferStartupDispatch();
   const {memoryStrategies,memoryRecipeSettings,memoryStrategySettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService});
   const {materials,materialMemoryWork}=await prepareMaterials({bootstrap,store,authorization:authorizationPlatform.commits,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
   // Backend registrations share the bootstrap root and retain their own owner.
@@ -709,6 +710,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Rebuilding built-in registrations before readers exist is not a change.
   // Shutdown disables notifications before any registration is disposed.
   catalogChangesEnabled=true;
+  startDispatch();
   return {app,bootstrap,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,startSourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,sourceRuntime,notesSource,evidenceContext,modelAuthorization,modelAuthorizationHost,get automaticActivity(){return workDomains.automaticActivity;},configService,featureServices,featureRoutes,get insightServices(){return workDomains.insightServices;},materialContext,pluginCenter,memoryBindings,memoryAdapters,memoryPublication,memoryPublicationService,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,memoryStrategySettings,processingServices,sourcePipelines,executor,workflows,perception,get actions(){return workDomains.actions;},get actionsServices(){return workDomains.actionsServices;},store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,get insightRuns(){return workDomains.insightRuns;},lifecycle,working,get activity(){return workDomains.activity;},get activityServices(){return workDomains.activityServices;},conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];

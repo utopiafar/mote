@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {buildApp} from '../src/app.js';
+import {FileProcessing} from '../src/file-processing.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {seedSourceMemoryBacklog} from './fixtures/source-memory-backlog.js';
@@ -33,14 +34,15 @@ test('source-owned Memory drain and resumed claims observe state without repeate
  assert.equal(detail.mock.callCount(),0,'periodic source drain/rejoin must not load frozen job details or queue positions');
 });
 
-test('Memory waiting for its existing semantic preparation keeps frozen batches unchanged across executor polls',async t=>{
+test('Memory waiting for its existing semantic preparation keeps frozen batches and pending Coding steps through polls and restart',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-memory-preparation-state-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-memory-preparation-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let calls=0;
- const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
+ const start=()=>buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
   calls++;assert.ok(input.signal);input.signal.throwIfAborted();
   return new Promise((_resolve,reject)=>input.signal!.addEventListener('abort',()=>reject(input.signal!.reason),{once:true}));
  }}});
+ let node=await start();
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  await node.app.ready();await authorizeFixtureModels(node);await seedSourceMemoryBacklog(node,12);
  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
@@ -83,4 +85,28 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  assert.equal(Number(node.store.db.prepare('SELECT count(*) n FROM processing_jobs').get()!.n),12,'rejoin retains the exact original preparation identity');
  node.memoryPipeline.cancel(String(parent.job_id),{cause:'authority'});
  assert.equal(node.memoryPipeline.state(String(parent.job_id)).status,'cancelled');assert.equal(node.executor.isCurrentInputAuthority(batchId),false,'withdrawal revokes a waiting child even when its old execution fence remains persisted');
+ const pendingChild=String(node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(ids[1])!.id);
+ assert.equal(node.executor.get(pendingChild)?.state,'waiting');
+ await node.app.close();
+
+ // File processing is mounted before the Memory batch handler. A scheduler
+ // poll in this window must not retire a child whose owner is still starting.
+ const initialize=FileProcessing.prototype.initializeConfiguration;
+ const startupPoll=t.mock.method(FileProcessing.prototype,'initializeConfiguration',async function(this:FileProcessing){
+  await initialize.call(this);
+  const pending=this.engine.get(pendingChild)!;
+  assert.equal(this.engine.isCurrentInputAuthority(ids[1]),false,'the Memory handler has not registered yet');
+  this.engine.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id=? AND state='waiting'").run(pendingChild);
+  this.engine.preferOperationOnce(pending.pool,pending.operationId);
+  await this.engine.drain([pendingChild]);
+  assert.equal(this.engine.get(pendingChild)?.state,'waiting','a startup poll preserves the pending Coding step');
+  assert.equal(this.engine.get(pendingChild)?.attempts,pending.attempts);
+ });
+ node=await start();await node.app.ready();
+ assert.ok(startupPoll.mock.callCount()>0);
+ assert.ok(node.executor.isCurrentInputAuthority(ids[1]),'the original waiting parent resumes its input authority');
+ assert.equal(node.executor.isCurrentInputAuthority(batchId),false,'restart preserves the revoked parent');
+ const resumeUntil=Date.now()+10000;
+ while(node.executor.get(pendingChild)?.state==='waiting'&&Date.now()<resumeUntil)await yieldTurn();
+ assert.equal(node.executor.get(pendingChild)?.state,'running','the deferred poll runs after startup without another wake-up');
 });

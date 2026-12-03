@@ -62,6 +62,19 @@ export class ExecutionEngine {
  private active=new Map<string,{controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane}>();
  private stopping=false;
  private quiescing=false;
+ private startup?:{tickRequested:boolean};
+
+ /** Persist submissions during Central assembly. A poll can only validate
+  * dependent work after its owning handlers and configuration are available. */
+ deferStartupDispatch(){
+  if(this.startup)throw Error('Execution startup is already pending');
+  const startup={tickRequested:false};this.startup=startup;
+  return ()=>{
+   if(this.startup!==startup)return;
+   this.startup=undefined;
+   if(startup.tickRequested)this.scheduleTick();
+  };
+ }
  /** Private accepted-lease provenance. Context carries a verifier, never authority by itself. */
  private readonly continuation=new AsyncLocalStorage<()=>void>();
  private assertAdmission(){
@@ -262,6 +275,7 @@ export class ExecutionEngine {
  /** Start available slots. Return only work admitted by this call; slow older work is independent. */
  async tick(){
   if(this.stopping||this.quiescing)return;
+  if(this.startup){this.startup.tickRequested=true;return;}
   if(this.pumping){this.pumpAgain=true;return;}
   this.pumping=true;const started:Promise<void>[]=[];
   let turnStarted=performance.now();
