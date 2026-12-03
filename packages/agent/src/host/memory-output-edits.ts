@@ -1,13 +1,19 @@
 import {readAnswerEnvelope} from '../answer-parser.js';
 import {restoreMemoryCoverageKeys} from '../tasks/memory-context.js';
 
-/** Scope for a correction to one existing row or quote. */
-export interface MemoryRepairScope {
+/** Only the host can choose the part of a rejected answer that may change. */
+export type MemoryRepairScope = {
   readonly section: 'memories' | 'coverage';
   readonly index: number;
   readonly spanIndex?: number;
   readonly feedback: string;
-}
+} | {
+  readonly section: 'evidence';
+  readonly maxItems: number;
+  readonly feedback: string;
+  readonly index?: never;
+  readonly spanIndex?: never;
+};
 
 export interface MemoryReviewDraft {
   readonly answer: string;
@@ -41,8 +47,15 @@ function work(text: string): MemoryOutput | undefined {
 /** Reference existing rows only. */
 export function prepareMemoryRepair(text: string, scope: MemoryRepairScope): RepairBase | undefined {
   const reply = readReply(text);
-  const value = reply && work(reply.answer);
-  if (!reply || !value || !['memories','coverage'].includes(scope.section) || !indexIn(scope.index,value[scope.section])) return;
+  if (!reply) return;
+  if (scope.section === 'evidence') {
+    const value = json(reply.answer);
+    if (Number.isSafeInteger(scope.maxItems) && scope.maxItems > 0 && Array.isArray(value?.evidence) &&
+        value.evidence.length > scope.maxItems && Array.isArray(value.workRecords) && Array.isArray(value.memoryCandidates)) return {scope, reply};
+    return;
+  }
+  const value = work(reply.answer);
+  if (!value || !indexIn(scope.index,value[scope.section])) return;
   const row = object(value[scope.section][scope.index]);
   if (!row) return;
   if (scope.spanIndex !== undefined && (scope.section !== 'memories' || !Array.isArray(row.evidence) || !indexIn(scope.spanIndex,row.evidence) || typeof object(row.evidence[scope.spanIndex])?.id !== 'string')) return;
@@ -75,8 +88,20 @@ function envelope(value: MemoryOutput, baseCitationIds: readonly string[], suppl
 export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<string, unknown>): string {
   const reply = readReply(text);
   const patch = reply && json(reply.answer);
-  const replacement = object(patch?.replacement);
-  if (!reply || !patch || Object.keys(patch).length !== 1 || !replacement) return text;
+  if (!reply || !patch || Object.keys(patch).length !== 1) return text;
+  if (base.scope.section === 'evidence') {
+    const keep = patch.keepEvidence;
+    const value = json(base.reply.answer)!;
+    const evidence = value.evidence as unknown[];
+    if (!Array.isArray(keep) || !keep.length || keep.length > base.scope.maxItems ||
+        !keep.every(index => indexIn(index,evidence)) || new Set(keep).size !== keep.length ||
+        reply.citationIds.some(id => !base.reply.citationIds.includes(id))) return text;
+    const selected = new Set(keep);
+    value.evidence = evidence.filter((_,index) => selected.has(index));
+    return JSON.stringify({answer: JSON.stringify(value), citationIds: reply.citationIds});
+  }
+  const replacement = object(patch.replacement);
+  if (!replacement) return text;
   const value = work(base.reply.answer)!;
   const {section,index,spanIndex} = base.scope;
   const row = object(value[section][index])!;

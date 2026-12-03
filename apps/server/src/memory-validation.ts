@@ -22,6 +22,15 @@ export const validationFeedback={
 } as const;
 export type MemoryOutputValidationCode=keyof typeof validationFeedback;
 
+/** Cross-field rules have no Zod issue. Use the host rule in both the receipt and the model correction. */
+export const candidateSchemaRules={
+  missing_admission_or_evidence:'Admission and exact evidence are required. Supply the missing field from the authorized originals.',
+  standing_observation:'Standing context requires selected memory. Omit contextPriority for an observation.',
+  episode_lineage:'Episode cannot declare consolidation lineage. Omit relatedMemoryIds for an episode.',
+  reversed_validity:'Memory validity dates are reversed. Use an evidenced start before the end, or omit unsupported validity dates.',
+  invalid_shared_kind:'Only principles and preferences can be shared. Use the evidenced project or session scope for other coding kinds.',
+} as const;
+
 /** Content-free locations and measurements, safe for ordinary diagnostics. Indices are zero-based. */
 export type MemoryCoverageLinkChange={rowIndex:number;action:'add'|'remove';candidateIndex:number};
 type QuoteIssueCode='quote_length_mismatch'|'quote_offset_mismatch'|'quote_not_found'|'quote_ambiguous'|'quote_range';
@@ -75,7 +84,9 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
   const omitted=details.omittedCoverageLinks?' Check the remaining rows against their original support as well ('+details.omittedCoverageLinks+' additional incorrect links).':'';
   return 'Correct these zero-based candidateIndexes together: '+changes+'.'+omitted+' Preserve the target keys, exact candidate evidence and other supported links. Reassess each affected row after editing its links: checked requires a supported candidate, no_candidates requires a fully inspected target with no selected candidates, and an unassessed target needs incomplete with its reason.'+(complete?' Return the complete corrected object.':'');
  }
- const feedback=candidateEvidenceLimitAffectsCoverage(code,details)?
+ const candidateRule=code==='schema'&&details.problem&&Object.hasOwn(candidateSchemaRules,details.problem)
+  ?candidateSchemaRules[details.problem as keyof typeof candidateSchemaRules]:undefined;
+ const feedback=candidateRule??(candidateEvidenceLimitAffectsCoverage(code,details)?
   'Revise the reported candidate together with every coverage row that references this candidate. Keep a sufficient set of exact original evidence within the limit and make the statement, evidenceIds, evidence entries and outer citations agree. Remove its candidate index from targets that no longer have exact verified support. Preserve other supported links and unrelated candidates. Keep a row for every target with an accurate assessment state. A fully inspected target with no selected candidates can use no_candidates. An unassessed target requires incomplete.':
  code==='coverage'&&details.problem==='unsupported_candidate_for_target'?
   'The reported candidate lacks verified original evidence within this target range. Remove the reported index from this row and preserve its exact target key and other supported links. A fully inspected target with no selected candidates can use no_candidates. An unassessed target requires incomplete.':
@@ -83,7 +94,7 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
   'This coverage row omits a candidate whose verified evidence is within its target range. Add the reported candidate index to this row while preserving its exact target key and existing supported links. Keep the state consistent with the range-evaluation contract.':
  code==='schema'&&/^memories\[\d+\]\.admission(?:\.|$)/.test(details.fieldPath??'')?MEMORY_SCHEMA_FEEDBACK:
  details.workContract==='range-evaluation@1'&&(code==='coverage'||code==='schema')?
-  'The range-evaluation@1 output is {memories:[...],coverage:[{key,state:checked|no_candidates|incomplete|needs_context|needs_owner_input,candidateIndexes:[zero-based indices],reason,contextRefs:[],question?}]}. Do not return capacity or saturated. There is no candidate-count quota. Every target must be fully assessed and independently reviewed before checked/no_candidates; deliberate selection is permitted. Unassessed ranges require incomplete with a concrete reason; needs_context identifies useful additional authorized interpretation evidence. Preserve exact keys, candidate ownership and the owner-question contract. '+MEMORY_SCHEMA_FEEDBACK+' '+CODING_MEMORY_CONTRACT:code==='scope'&&details.problem==='missing_target_support'?'Every candidate needs an exact supporting quote wholly within a listed target range. Successfully read context may explain or complete a target claim, but a context-only claim cannot become an independent candidate. Remove that candidate or provide genuine target support; do not invent a target quote.':validationFeedback[code];
+  'The range-evaluation@1 output is {memories:[...],coverage:[{key,state:checked|no_candidates|incomplete|needs_context|needs_owner_input,candidateIndexes:[zero-based indices],reason,contextRefs:[],question?}]}. Do not return capacity or saturated. There is no candidate-count quota. Every target must be fully assessed and independently reviewed before checked/no_candidates; deliberate selection is permitted. Unassessed ranges require incomplete with a concrete reason; needs_context identifies useful additional authorized interpretation evidence. Preserve exact keys, candidate ownership and the owner-question contract. '+MEMORY_SCHEMA_FEEDBACK+' '+CODING_MEMORY_CONTRACT:code==='scope'&&details.problem==='missing_target_support'?'Every candidate needs an exact supporting quote wholly within a listed target range. Successfully read context may explain or complete a target claim, but a context-only claim cannot become an independent candidate. Remove that candidate or provide genuine target support; do not invent a target quote.':validationFeedback[code]);
  return feedback+(details.fieldPath?' Host field: '+details.fieldPath+'.':'')+(details.problem?' Host issue: '+details.problem+'.':'')+(details.maxItems===undefined?'':' Use at most '+details.maxItems+' entries in this field.')+(details.candidateIndex===undefined?'':' Candidate index: '+details.candidateIndex+'.')+(details.spanIndex===undefined?'':' Evidence entry index: '+details.spanIndex+'.')+(complete?' Return the complete corrected object; preserve all required fields and exact target keys.':'')+' Do not repair an evidence ID by guessing.';
 }
 

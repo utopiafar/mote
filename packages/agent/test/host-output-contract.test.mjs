@@ -194,6 +194,46 @@ test('a scoped Memory quote correction keeps the sibling and revalidates the ass
  assert.deepEqual(result.citations.map(c=>c.id),[id]);
 });
 
+test('summary evidence selection changes only existing summary supports and revalidates the whole conversation',async()=>{
+ const ledger=empty();ledger.records.set(id,record);
+ const encode=(answer,citationIds=[id])=>JSON.stringify({answer:JSON.stringify(answer),citationIds});
+ const evidence=Array.from({length:21},(_,i)=>({id,quote:'Generated support '+i}));
+ const before={summary:'Generated summary',evidence,workRecords:[{evidence:[evidence[3]]}],events:[],
+  memoryCandidates:[{evidence:[evidence[9]]}],actionCues:[],coverage:[{key:'generated',candidateIndexes:[0]}]};
+ const issue={code:'conversation_products',feedback:'Maximum 20.',memoryRepair:{section:'evidence',maxItems:20,feedback:'Select summary supports.'}};
+ let validations=0;
+ const input={responseMode:'memory-extraction',validateOutput(result){
+  validations++;
+  const value=JSON.parse(result.answer);
+  if(value.evidence?.length>20)return issue;
+  assert.deepEqual(result.citations.map(c=>c.id),[id]);
+  assert.deepEqual(value,{...before,evidence:[evidence[2],evidence[20]]});
+ }};
+ const f=fixture({input,evidence:()=>ledger,run:async()=>outcome(encode(before)),repair:async request=>{
+  const prompt=JSON.parse(request.prompt);assert.deepEqual(prompt.location,{section:'evidence',maxItems:20});
+  assert.match(prompt.instruction,/keepEvidence/);
+  return outcome(encode({keepEvidence:[20,2]}));
+ }});
+ const result=await (await f.create()).execute();
+ assert.equal(validations,2);assert.deepEqual(JSON.parse(result.answer),{...before,evidence:[evidence[2],evidence[20]]});
+});
+
+test('invalid selections cannot edit other fields, add citations or bypass the full-output fallback',async()=>{
+ const {prepareMemoryRepair,applyMemoryRepair}=await import('../dist/host/memory-output-edits.js');
+ const encode=(answer,citationIds=[id])=>JSON.stringify({answer:JSON.stringify(answer),citationIds});
+ const original={evidence:[{id,quote:'A'},{id,quote:'B'}],workRecords:[],memoryCandidates:[]};
+ const scope={section:'evidence',maxItems:1,feedback:'Choose one.'};
+ const base=prepareMemoryRepair(encode(original),scope);
+ assert.ok(base);assert.equal(prepareMemoryRepair(encode({memories:[],coverage:[]}),scope),undefined);
+ const full=encode({...original,evidence:original.evidence.slice(0,1)});
+ for(const reply of [full,encode({keepEvidence:[]}),encode({keepEvidence:[0,1]}),encode({keepEvidence:[2]}),
+    encode({keepEvidence:[-1]}),encode({keepEvidence:['0']}),encode({keepEvidence:[0],events:[]}),encode({keepEvidence:[0]},[unread])]){
+  assert.equal(applyMemoryRepair(reply,base),reply);
+ }
+ const multiple=prepareMemoryRepair(encode({...original,evidence:[...original.evidence,{id,quote:'C'}]}),{...scope,maxItems:2});
+ const duplicate=encode({keepEvidence:[0,0]});assert.equal(applyMemoryRepair(duplicate,multiple),duplicate);
+});
+
 test('compact independent review must have received the original evidence for retained rows',async()=>{
  const encode=(answer,citationIds=[])=>JSON.stringify({answer:JSON.stringify(answer),citationIds});
  const before={memories:[{title:'Generated context',statement:'Owner note ['+id+']',evidenceIds:[id],evidence:[{id,quote:'READ_ONLY'}]}],
