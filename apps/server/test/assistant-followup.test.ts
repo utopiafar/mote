@@ -922,6 +922,61 @@ test('a current catalog original already reviewed with a due group is claimed on
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,2);
 });
 
+test('follow-up repairs conflicting same-issue identity before accepting a model answer',async t=>{
+ const f=await fixture(t),note=await f.add('Generated original for a continuing issue.'),refs=[note.material.ref];
+ const first=await f.run(refs,context=>answer([card(evidence(context,note.text))])),id=first.cardIds[0];
+ const corrected=await f.run(refs,async(context,input)=>{
+  const proof=evidence(context,note.text);
+  const check=(cards:unknown[])=>input.validateOutput!({answer:JSON.stringify(answer(cards)),citations:[],trace:[],runId:randomUUID()});
+  const other=card(proof,{title:'Generated independent suggestion'});
+  const duplicate=await check([other,card(proof,{relatedCardIds:[id]})]);
+  assert.match(duplicate!.feedback,/cards\[1\].*same-issue/);
+  assert.ok(!duplicate!.feedback.includes(note.text));
+  const unknown=await check([card(proof,{relatedCardIds:[randomUUID()]})]);
+  assert.match(unknown!.feedback,/unavailable card/);
+  const update=card(proof,{action:'update',cardId:id,relatedCardIds:[id],body:'Generated supported update.'});
+  assert.equal(await check([update,other]),undefined);return answer([update,other]);
+ });
+ assert.equal(corrected.cardIds.length,2);assert.equal(corrected.cardIds[0],id);
+ assert.equal(f.node.featureServices.assistantCards.get(id,all).body.split('\n')[0],'Generated supported update.');
+});
+
+test('an owner can resume independent cards from a saved duplicate proposal without repeating inference',async t=>{
+ const f=await fixture(t);let now=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ const note=await f.add('Generated source with two independent issues.');
+ const first=await f.run([note.material.ref],context=>answer([card(evidence(context,note.text))])),id=first.cardIds[0];
+ const prior=f.node.featureServices.assistantCards.get(id,all);
+ f.node.assistantChanges.tick(100);now+=60001;
+ f.programs.push(context=>{
+  assert.ok(context.cards.some(c=>c.id===id));const proof=evidence(context,note.text);
+  return answer([card(proof,{relatedCardIds:[id]}),card(proof,{title:'Generated independent suggestion'})]);
+ });
+ // The previous publisher rejected the whole stored answer after its model batch succeeded.
+ const legacy=t.mock.method(f.service,'finish',async()=>{throw new StoreError('Assistant card identity is inconsistent',409);});
+ paused.mock.restore();await f.service.tick(f.node.assistantChanges);
+ const row=f.node.store.db.prepare("SELECT f.id FROM assistant_change_work w JOIN task_records b ON b.id=w.started_batch JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'").get(note.id);
+ assert.ok(row);const task=f.tasks.get(String(row.id));await f.wait(task);await f.service.tick(f.node.assistantChanges);legacy.mock.restore();
+ assert.equal(f.tasks.get(task.id).state,'blocked');
+ const calls=f.seen.length,change=f.node.assistantChanges,batch=f.service.progress(task.id).batch!,path='/api/assistant/followups/'+task.id;
+ const read=async()=>{const response=await f.node.app.inject({url:path+'?'+new URLSearchParams({scope:JSON.stringify(all)}),headers});assert.equal(response.statusCode,200);return response.json();};
+ assert.equal(batch.task.state,'succeeded');assert.equal(batch.items.length,1);
+ f.node.modelAuthorization.command({action:'off',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ assert.deepEqual((await read()).allowedActions,[]);
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const view=await read();assert.deepEqual(view.allowedActions,['retry']);
+ const payload={expectedRevision:view.task.revision,scope:view.scope};
+ const accepted=await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload});assert.equal(accepted.statusCode,202,accepted.body);
+ await f.service.tick(change);const result=await f.service.finish(task.id);
+ assert.equal(result.cardIds.length,1);assert.equal(f.node.featureServices.assistantCards.get(result.cardIds[0],all).title,'Generated independent suggestion');
+ assert.equal(f.node.featureServices.assistantCards.get(id,all).revision,prior.revision);
+ assert.equal(f.tasks.get(task.id).state,'succeeded');assert.equal(f.batch.progress(batch.task.id).items[0].attempts,batch.items[0].attempts);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?').get(batch.task.id)!.state,'succeeded');
+ assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload})).statusCode,409);
+ assert.equal(f.seen.length,calls);
+});
+
 test('a blocked automatic analysis does not keep processing the same finished batch',async t=>{
  const f=await fixture(t);let now=Date.now();
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
@@ -936,11 +991,17 @@ test('a blocked automatic analysis does not keep processing the same finished ba
  const task=f.tasks.get(String(analysis.id));await f.wait(task);
  await f.service.tick(f.node.assistantChanges);
  assert.equal(f.tasks.get(task.id).state,'blocked');
+ assert.deepEqual(f.service.retryView(task.id,all).allowedActions,[]);
  assert.equal(f.node.store.db.prepare("SELECT state FROM task_records WHERE kind='assistant.change'").get()!.state,'blocked');
  await f.service.tick(f.node.assistantChanges);
  await f.service.tick(f.node.assistantChanges);
  assert.equal(finish.mock.callCount(),1);
  assert.equal(f.seen.length,1);
+ const blocked=f.tasks.get(task.id);f.tasks.setState(blocked.id,blocked.revision,'stale');
+ await f.service.tick(f.node.assistantChanges);
+ const linked=f.node.store.db.prepare("SELECT state,input_json,result_json FROM task_records WHERE kind='assistant.change'").get()!;
+ assert.equal(linked.state,'stale');assert.equal(linked.input_json,null);assert.equal(linked.result_json,null);
+ assert.equal(finish.mock.callCount(),1);assert.equal(f.seen.length,1);
 });
 
 test('automatic follow-up keeps a prior card’s Memory artifact in lineage without granting it as an original',async t=>{

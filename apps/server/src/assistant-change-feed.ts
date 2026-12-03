@@ -395,7 +395,8 @@ export class AssistantChangeFeed {
  settle(batchId:string,state:'blocked'|'cancelled'|'stale'){
   this.transaction(()=>{
    for(const row of this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId)){
-    const task=this.tasks.get(String(row.task_id));if(task.state==='running')this.tasks.setState(task.id,task.revision,state);
+    const task=this.tasks.get(String(row.task_id));
+    if(task.state==='running'||task.state==='blocked'&&state!=='blocked')this.tasks.setState(task.id,task.revision,state);
    }
   });
  }
