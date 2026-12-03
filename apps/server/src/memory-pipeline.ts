@@ -237,7 +237,7 @@ export class MemoryPipeline {
     this.nativeRuntime=new MemoryNativeStages(this.store,this.engine,options.nativeStages);this.nativeStages=this.nativeRuntime;
     this.recover();
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
-      readyToSettle:options.phases.understand?now=>this.failedPreparationParents(now):undefined,
+      readyToSettle:options.phases.understand?now=>this.terminalPreparationParents(now):undefined,
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
       validate:step=>this.validateStep(step),validateGrant:step=>{try{const job=this.storedJob(String(step.input.jobId));if(['cancelled','paused'].includes(job.status))return false;this.assertAutomatic(job);return true;}catch{return false;}},admit:step=>{
         const job=this.storedJob(String(step.input.jobId));
@@ -871,15 +871,16 @@ export class MemoryPipeline {
   }
   /** A yielded coordinator can observe its terminal preparation on the next
    * available turn. Only the normal re-entry can decide the parent's outcome. */
-  private failedPreparationParents(now:number):string[]{
+  private terminalPreparationParents(now:number):{id:string;childState:'failed'|'succeeded'}[]{
     const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_jobs'").get())return [];
-    const rows=db.prepare(`SELECT DISTINCT parent.id
+    if(!db.prepare("SELECT 1 FROM execution_steps WHERE pool='memory.batch' AND state='waiting' AND available_at<=? LIMIT 1").get(now)||
+       !db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_jobs'").get())return [];
+    const rows=db.prepare(`SELECT DISTINCT parent.id,child.state AS childState
       FROM execution_steps child INDEXED BY execution_ready
       JOIN processing_jobs p ON p.id=child.id
       JOIN execution_steps parent ON parent.id=json_extract(p.json,'$.parentGrant.stepId')
       JOIN memory_batches b ON b.id=parent.id JOIN memory_jobs j ON j.id=b.job_id
-      WHERE child.pool='semantic' AND child.state='failed' AND child.kind='context-dag.semantic'
+      WHERE child.pool='semantic' AND child.state IN ('failed','succeeded') AND child.kind='context-dag.semantic'
         AND json_extract(p.json,'$.processor')='mote.coding-conversation-understanding'
         AND json_extract(p.json,'$.config.memoryPreparation')=1
         AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
@@ -889,13 +890,16 @@ export class MemoryPipeline {
         AND json_extract(p.json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
         AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
         AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
+        AND (child.state='failed' OR (json_array_length(p.json,'$.outputs')>0 AND NOT EXISTS(
+          SELECT 1 FROM json_each(p.json,'$.outputs') output LEFT JOIN context_artifacts artifact ON artifact.id=output.value AND artifact.group_key=p.id
+          WHERE artifact.id IS NULL)))
         AND NOT EXISTS(SELECT 1 FROM processing_jobs other JOIN execution_steps sibling ON sibling.id=other.id
           WHERE json_extract(other.json,'$.parentGrant.stepId')=json_extract(p.json,'$.parentGrant.stepId')
             AND json_extract(other.json,'$.config.generationContract')=json_extract(p.json,'$.config.generationContract')
             AND coalesce(json_extract(other.json,'$.config.modelFingerprint'),'')=json_extract(p.json,'$.config.modelFingerprint')
             AND json_extract(other.json,'$.processor')=json_extract(p.json,'$.processor')
-            AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
-    return rows.map(row=>String(row.id));
+            AND other.id!=p.id AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
+    return rows as {id:string;childState:'failed'|'succeeded'}[];
   }
   private pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){
     const db=this.store.db;
