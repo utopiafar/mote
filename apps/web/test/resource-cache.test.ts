@@ -77,3 +77,54 @@ test('dirty in-flight reads keep scope and authenticated-session cancellation fe
  const stop=b.subscribe(()=>{});old.calls[0].resolve({secret:'old session'});fresh.calls[0].resolve({value:'current session'});await turn();
  assert.equal(a.getSnapshot().data,undefined);assert.deepEqual(b.getSnapshot().data,{value:'current session'});assert.equal(old.calls.length,1);stop();
 });
+
+test('nav-managed collections survive tab-switch unmount without refetching until their revision changes, while detail endpoints always revalidate',async()=>{
+ const {invalidateNavigationResources}=await import('../src/resource-cache.js');
+ const {api,calls}=fake(),cache=resources(api);
+ cache.setNavManaged(true);
+ const list=cache.get<{page:number}>('/api/library/browse?limit=24');
+ const detail=cache.get<{id:string}>('/api/capture-browser/11111111-1111-4111-8111-111111111111');
+ const offList=list.subscribe(()=>{});
+ const offDetail=detail.subscribe(()=>{});
+ assert.equal(calls.length,2);
+ calls[0].resolve({page:1});
+ calls[1].resolve({id:'d1'});
+ await turn();
+ offList();
+ offDetail();
+
+ // Re-subscribing to the nav-managed collection reuses cached data with zero extra reads.
+ const offListAgain=list.subscribe(()=>{});
+ assert.equal(calls.length,2,'nav-managed collection must not refetch when revision is unchanged');
+ assert.deepEqual(list.getSnapshot().data,{page:1});
+ offListAgain();
+
+ // Re-subscribing to a single-item detail endpoint always revalidates.
+ const offDetailAgain=detail.subscribe(()=>{});
+ assert.equal(calls.length,3,'detail endpoints must still revalidate on reopen');
+ calls[2].resolve({id:'d1-fresh'});
+ await turn();
+ offDetailAgain();
+
+ // When NavState reports a library revision change while unmounted, next subscribe refetches.
+ const base={revisions:{library:'l1',cards:'c1',commitments:'k1',matters:'m1',memory:'mem1',sources:'s1',plugins:'p1'},badges:{ideas:0,connections:false}};
+ const next={...base,revisions:{...base.revisions,library:'l2'}};
+ invalidateNavigationResources(api,base,next);
+ const offAfterRevision=list.subscribe(()=>{});
+ assert.equal(calls.length,4,'changed library revision must invalidate unobserved collection');
+ calls[3].resolve({page:2});
+ await turn();
+ assert.deepEqual(list.getSnapshot().data,{page:2});
+ offAfterRevision();
+
+ // Disabling navManaged restores eager revalidation on unmount/remount.
+ cache.setNavManaged(false);
+ const offUnmanaged=list.subscribe(()=>{});
+ assert.equal(calls.length,4);
+ offUnmanaged();
+ const offUnmanagedAgain=list.subscribe(()=>{});
+ assert.equal(calls.length,5,'unmanaged cache must revalidate after unmount');
+ calls[4].resolve({page:3});
+ await turn();
+ offUnmanagedAgain();
+});

@@ -1,7 +1,4 @@
-import { pages } from '../features/materials';
 import type { BuiltinWebPlugin } from './types';
 
-export const coding: BuiltinWebPlugin = {
-  id: 'mote.coding',
-  pages: pages.filter(entry => entry.featureId === 'mote.coding'),
-};
+/** Coding sessions are a Library source and type; there is no separate page. */
+export const coding: BuiltinWebPlugin = { id: 'mote.coding', pages: [] };

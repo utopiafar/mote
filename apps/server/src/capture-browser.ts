@@ -5,12 +5,13 @@ import {registerDeviceLibrary} from './device-library.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import {navigationScopeSchema} from './context-navigation.js';
 import { moteText } from './i18n.js';
+import {join} from 'node:path';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import sharp from 'sharp';
 import {sourceSchema,formatEvidenceRef} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import {Connections,ConnectionError,type ConnectionCredential} from './connections.js';
+import {appendVaryHeader,createFileThumbnails,etagMatches,negotiateThumbnailFormat,renderCaptureThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 
 const rangeFields={
   after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),
@@ -31,7 +32,11 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   const {store,connections,credential,evidenceReader,deletion}=context;
   const timeline=new CaptureTimeline(store);
   registerDeviceLibrary(app,context);
-  const thumbnails=new Map<string,Buffer>();let cachedBytes=0;
+  const thumbnails=createFileThumbnails({
+    diskCache:store.directory&&store.contentEncryption
+      ?{directory:join(store.directory,'cache','thumbnails'),encryption:store.contentEncryption}
+      :undefined,
+  });
   const ownRecord=(req:FastifyRequest)=>{
     const id=z.string().uuid().parse((req.params as {id:string}).id);
     const record=id?evidenceReader.archivedEvidence([formatEvidenceRef('capture',id)],navigationScopeSchema.parse(req.query))[0]:undefined,c=credential(req);
@@ -116,25 +121,32 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     const {thumbnail,deviceId,source}=z.object({...navigationScopeSchema.shape,thumbnail:z.enum(['1','true']).optional()}).strict().parse(req.query);
     if((deviceId && record.deviceId!==deviceId)||(source && record.source!==source))throw new ConnectionError('capture_not_found',404,moteText('采集记录不存在或已被清理。'));
     if(!record.blobHash)throw new StoreError('Capture has no image',404);
-    if(!thumbnail){const image=store.image(record.id);return reply.type(image.mime!).send(image.bytes);}
-    let bytes=thumbnails.get(record.blobHash);
-    if(bytes){thumbnails.delete(record.blobHash);thumbnails.set(record.blobHash,bytes);}
-    else {
-      bytes=await sharp(store.image(record.id).bytes,{limitInputPixels:24_000_000}).resize({width:480,height:480,fit:'inside',withoutEnlargement:true}).jpeg({quality:72}).toBuffer();
-      ownImage(req); // Re-check access and retention after asynchronous image processing.
-      while(thumbnails.size>=200||cachedBytes+bytes.length>16*1024*1024){
-        const oldest=thumbnails.keys().next().value;if(oldest===undefined)break;
-        cachedBytes-=thumbnails.get(oldest)!.length;thumbnails.delete(oldest);
-      }
-      const prior=thumbnails.get(record.blobHash);if(prior)cachedBytes-=prior.length;
-      thumbnails.set(record.blobHash,bytes);cachedBytes+=bytes.length;
+    if(!thumbnail){
+      const etag=`"img-${record.blobHash.slice(0,24)}"`;
+      reply.header('ETag',etag);
+      if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
+      const image=store.image(record.id);
+      return reply.type(image.mime!).send(image.bytes);
     }
-    return reply.type('image/jpeg').send(bytes);
+    const format=negotiateThumbnailFormat(req.headers.accept);
+    const cacheKey=`capture:${record.blobHash}:${format}`;
+    const etag=thumbnailEtag(cacheKey,format);
+    reply.header('Vary',appendVaryHeader(reply.getHeader('vary'),'Accept'));
+    reply.header('ETag',etag);
+    if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
+    const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
+    req.raw.once('aborted',abort);reply.raw.once('close',abort);
+    try{
+      let bytes:Buffer;
+      try{bytes=await thumbnails.get(cacheKey,async()=>renderCaptureThumbnail(store.image(record.id).bytes,format),controller.signal);}
+      finally{ownImage(req);} // Re-check access and retention after asynchronous image processing.
+      return reply.type(thumbnailContentType(format)).send(bytes);
+    }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });
   // 100,000 valid characters may expand to 600,000 bytes through JSON escaping.
   app.post('/api/capture-browser/:id/ocr',{bodyLimit:1024*1024},async req=>{
     const record=ownRecord(req);
     return store.completeOcr(record.id,update.parse(req.body));
   });
-  app.addHook('onClose',async()=>{thumbnails.clear();cachedBytes=0;});
+  app.addHook('onClose',async()=>{thumbnails.clear();});
 }

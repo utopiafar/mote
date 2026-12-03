@@ -112,3 +112,45 @@ test('facets reuse only live generation, source names, registry and owner creden
  const paired=redeemed.json(),auth={...f.headers,authorization:'Bearer '+paired.token};await f.read({},200,auth);assert.equal(reads.facets,11,'A different owner credential cannot reuse the cached identity');
  const revoked=await f.node.app.inject({method:'DELETE',url:'/api/connections/'+paired.credentialId,headers:f.headers});assert.equal(revoked.statusCode,200);await f.read({},401,auth);assert.equal(reads.facets,11,'Revoked credentials fail before a cached projection is read');
 });
+
+test('browse includes inline material excerpts and file thumbnail metadata without leaking private descriptions or deleted files',async t=>{
+ const f=await fixture(t),original=await f.note(1);
+ const noteMaterial=f.material('inline-note',original,{blocks:[{id:'body',kind:'text',format:'plain',text:'Visible plain excerpt body',memberIds:[original.id]},{id:'meta',kind:'text',format:'json',text:'{"secret":"METADATA_MUST_NOT_APPEAR"}',memberIds:[original.id]}]});
+ const sourceRes=await f.node.app.inject({method:'POST',url:'/api/sources',headers:f.headers,payload:{id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated-file-device',platform:'android',retention:'archive'}});
+ assert.equal(sourceRes.statusCode,200,sourceRes.body);
+ const {default:sharp}=await import('sharp'),{sha256}=await import('../src/evidence-store.js');
+ const png=await sharp({create:{width:64,height:48,channels:3,background:{r:10,g:90,b:180}}}).png().toBuffer();
+ const uploadStart=await f.node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers:f.headers,payload:{sourceId:'generated-files',previousRevision:null,item:{externalId:'content://generated/inline.png',revision:'v1',observedAt:'2026-10-21T02:00:00Z',title:'inline.png',kind:'file',layer:'original',text:'',mimeType:'image/png',deleted:false},relativePath:'inline.png',sizeBytes:png.length,sha256:sha256(png)}});
+ assert.equal(uploadStart.statusCode,200,uploadStart.body);
+ const uploadSession=uploadStart.json();
+ assert.equal((await f.node.app.inject({method:'PUT',url:`/api/file-sync/v1/uploads/${uploadSession.uploadId}/parts/0`,headers:{...f.headers,'content-type':'application/octet-stream'},payload:png})).statusCode,200);
+ const committed=await f.node.app.inject({method:'POST',url:`/api/file-sync/v1/uploads/${uploadSession.uploadId}/commit`,headers:f.headers,payload:{}});
+ assert.equal(committed.statusCode,200,committed.body);
+ const fileCaptureId=committed.json().id;
+ const fileMaterial=f.node.materials.publish({
+  id:materialId('generated-files','content://generated/inline.png'),
+  kind:'mote.file',
+  schemaVersion:2,
+  title:'inline.png',
+  origin:{sourceId:'generated-files',externalId:'content://generated/inline.png',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z',deviceId:'generated-file-device'},
+  members:[{id:fileCaptureId,kind:'capture',ref:'capture:'+fileCaptureId}],
+  blocks:[{id:'image:original',kind:'text',format:'json',text:'{"captureId":"'+fileCaptureId+'"}',memberIds:[fileCaptureId],locator:{memoryImageOriginal:{captureId:fileCaptureId}}},{id:'caption',kind:'text',format:'plain',text:'Inline file caption excerpt',memberIds:[fileCaptureId]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+
+ const page=await f.read({limit:'20'});
+ const noteEntry=page.items.find((entry:any)=>entry.ref===noteMaterial.ref);
+ assert.ok(noteEntry?.preview);
+ assert.equal(noteEntry.preview.excerpt,'Visible plain excerpt body\n');
+ assert.doesNotMatch(JSON.stringify(noteEntry.preview),/METADATA_MUST_NOT_APPEAR|PRIVATE DESCRIPTION/);
+
+ const fileEntry=page.items.find((entry:any)=>entry.ref===fileMaterial.ref);
+ assert.ok(fileEntry?.preview);
+ assert.equal(fileEntry.preview.sourceExcerpt,'Inline file caption excerpt');
+ assert.deepEqual(fileEntry.preview.file,{captureId:fileCaptureId,hasOriginal:true,mimeType:'image/png'});
+
+ assert.equal((await f.node.app.inject({method:'DELETE',url:`/api/files/${fileCaptureId}`,headers:f.headers})).statusCode,200);
+ const afterDelete=await f.read({limit:'20'});
+ const deletedFileEntry=afterDelete.items.find((entry:any)=>entry.ref===fileMaterial.ref);
+ if(deletedFileEntry?.preview)assert.equal(deletedFileEntry.preview.file,null);
+});

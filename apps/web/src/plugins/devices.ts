@@ -1,4 +1,4 @@
-import { pages } from '../features/devices';
 import type { BuiltinWebPlugin } from './types';
 
-export const devices: BuiltinWebPlugin = { id: 'mote.devices', pages };
+/** Device settings open from the Library source bar; the old page no longer exists. */
+export const devices: BuiltinWebPlugin = { id: 'mote.devices', pages: [] };

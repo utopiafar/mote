@@ -171,3 +171,51 @@ test('image-only permission still reaches the shared inventory for thumbnails wi
  assert.ok(f.d.querySelector('img'));
  assert.equal(reads.some(path=>path.includes('/read?')||path.includes('/source-view?')),false,'text reads stay gated on canRead');
 });
+
+test('inline browsePreview skips metadata waterfall, negotiates WebP, and reuses cached thumbnail Blob across scroll-out/in',async t=>{
+ const f=await fixture(t),vp=installViewport(t);
+ const reads:string[]=[],rawCalls:{path:string;accept?:string}[]=[];
+ const api={
+  request:async(path:string)=>{
+   reads.push(path);
+   if(path==='/api/features')return {schemaVersion:1,revision:1,features:[],capabilities:[
+    {id:'http:GET:/api/files/:id/thumbnail',version:'1',state:'active',surface:'data',featureId:'mote.files'},
+    {id:'http:GET:/api/materials/:id/source-view',version:'1',state:'active',surface:'data',featureId:'mote.sources'},
+   ]};
+   throw new Error('Unexpected metadata waterfall request: '+path);
+  },
+  raw:async(path:string,init?:RequestInit)=>{
+   const headers=new Headers(init?.headers);
+   rawCalls.push({path,accept:headers.get('accept')??undefined});
+   return new Response(new Uint8Array([9,8,7,6]),{headers:{'Content-Type':'image/webp'}});
+  },
+ } as Api;
+ const browsePreview={sourceExcerpt:'Inline file excerpt without source-view',file:{captureId:capture,hasOriginal:true,mimeType:'image/png'}};
+ await act(async()=>f.root.render(React.createElement(LibraryMaterialRow,{api,item,browsePreview,selected:false,preview:{image:true,read:true},onSelect:()=>{}})));
+ const row=f.d.querySelector('.library-catalog-row')!;
+ await act(async()=>vp.set(row,true));
+ assert.equal(reads.filter(p=>p!=='/api/features').length,0,'inline browsePreview must avoid /members, /files/:id, /read and /source-view');
+ assert.equal(rawCalls.length,1);
+ assert.match(rawCalls[0].accept??'',/image\/webp/i);
+ assert.equal(f.d.querySelector('.library-record-preview')!.textContent,'Inline file excerpt without source-view');
+ assert.ok(f.d.querySelector('img'));
+
+ // Scroll out: ObjectURL is revoked and <img> is removed.
+ await act(async()=>vp.set(row,false));
+ assert.equal(f.d.querySelector('img'),null);
+ assert.equal(f.revoked.length,1);
+
+ // Scroll back in: recreated synchronously from Blob LRU cache with zero additional network requests.
+ await act(async()=>vp.set(row,true));
+ assert.equal(rawCalls.length,1,'scrolling back in must reuse cached thumbnail Blob without refetching');
+ assert.ok(f.d.querySelector('img'));
+
+ // Permission gates still apply to inline browsePreview.
+ await act(async()=>f.root.render(React.createElement(LibraryMaterialRow,{api,item,browsePreview,selected:false,preview:{image:false,read:false},onSelect:()=>{}})));
+ assert.equal(f.d.querySelector('.library-record-preview'),null);
+ assert.equal(f.d.querySelector('img'),null);
+
+ const created=f.urls.length;
+ await act(async()=>f.root.unmount());
+ assert.equal(f.revoked.length,created,'all ObjectURLs including reused ones must be revoked on unmount');
+});

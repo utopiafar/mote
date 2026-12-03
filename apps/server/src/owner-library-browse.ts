@@ -7,13 +7,17 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {storedCaptureLibraryVersion} from './capture-library-version.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import type {MaterialStore,MaterialRecord} from './materials.js';
+import {browseFilePreviewMetadata,type BrowseFilePreview} from './file-evidence.js';
+import type {FileStore} from './files.js';
+import {sourceMaterialFileExcerpt} from './source-material-view.js';
 import type {FastifyInstance} from 'fastify';
 
 const querySchema=z.object({query:z.string().min(1).max(500).optional(),sourceId:z.string().min(1).max(128).optional(),kind:z.string().min(1).max(128).optional(),type:z.enum(libraryMaterialTypes).optional(),origin:z.literal('notes').optional(),deviceId:z.string().min(1).max(128).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),limit:z.coerce.number().int().min(1).max(100).default(24),cursor:z.string().max(8192).optional()}).strict().refine(value=>!value.origin||!value.sourceId&&!value.kind,{message:'Note origin cannot be combined with a material source or kind'});
 type Query=z.infer<typeof querySchema>;
 const positionSchema=z.object({material:z.string().optional(),notes:z.string().optional(),materialDone:z.boolean(),notesDone:z.boolean()}).strict();
 type Position=z.infer<typeof positionSchema>;
-export type OwnerBrowseEntry={entryType:'material';ref:string;contentAt:string;material:MaterialRecord}|{entryType:'capture';ref:string;contentAt:string;revision:string;capture:CapturePreview};
+export type OwnerBrowseMaterialPreview={excerpt?:string;sourceExcerpt?:string;file?:BrowseFilePreview|null};
+export type OwnerBrowseEntry={entryType:'material';ref:string;contentAt:string;material:MaterialRecord;preview?:OwnerBrowseMaterialPreview}|{entryType:'capture';ref:string;contentAt:string;revision:string;capture:CapturePreview};
 const materialTime=(value:MaterialRecord)=>new Date(value.origin.lastAt??value.origin.firstAt??value.updatedAt).toISOString();
 const encode=(value:unknown)=>Buffer.from(JSON.stringify(value)).toString('base64url');
 
@@ -22,7 +26,7 @@ const encode=(value:unknown)=>Buffer.from(JSON.stringify(value)).toString('base6
 export class OwnerLibraryBrowse {
  private representedStatement?:StatementSync;
  private facets?:{generation:string;ownerIdentity:string;registryRevision:number;sourceNames:string;value:Pick<ReturnType<MaterialStore['catalog']['list']>,'types'|'sources'|'sourcesTruncated'>};
- constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>){}
+ constructor(private materials:MaterialStore,private reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,private files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){}
  private get store():Store{return this.materials.store;}
  private generation(){return this.materials.catalog.generation()+':'+String(this.store.db.prepare('SELECT COALESCE(MAX(seq),0) version FROM changes').get()!.version);}
  private represented(record:{id:string;provenance?:{revision?:string}},query:Query,version:string){
@@ -81,7 +85,21 @@ export class OwnerLibraryBrowse {
    notesExhausted=!page.nextCursor;noteCursor=page.nextCursor??noteCursor;
   }
   const items:OwnerBrowseEntry[]=[...materialEntries,...notes.map(value=>value.entry)].sort((a,b)=>b.contentAt.localeCompare(a.contentAt)||b.ref.localeCompare(a.ref)).slice(0,query.limit);
-  const usedMaterials=items.filter(value=>value.entryType==='material'),usedNotes=items.filter(value=>value.entryType==='capture');
+  const usedMaterials=items.filter((value):value is Extract<OwnerBrowseEntry,{entryType:'material'}>=>value.entryType==='material'),usedNotes=items.filter(value=>value.entryType==='capture');
+  if(usedMaterials.length){
+   const previews=this.materials.browsePreviews(usedMaterials.map(entry=>entry.material),sourceMaterialFileExcerpt);
+   const captureIds=[...previews.values()].flatMap(value=>value.captureId?[value.captureId]:[]);
+   const fileMeta=this.files&&captureIds.length?browseFilePreviewMetadata(this.files,this.reader,captureIds):new Map<string,BrowseFilePreview>();
+   for(const entry of usedMaterials){
+    const raw=previews.get(entry.material.ref);
+    const preview:OwnerBrowseMaterialPreview={
+     ...(raw?.excerpt!==undefined?{excerpt:raw.excerpt}:{}),
+     ...(raw?.sourceExcerpt!==undefined?{sourceExcerpt:raw.sourceExcerpt}:{}),
+     ...(entry.material.kind==='mote.file'&&this.files?{file:raw?.captureId?fileMeta.get(raw.captureId)??null:null}:{}),
+    };
+    if(preview.excerpt!==undefined||preview.sourceExcerpt!==undefined||preview.file!==undefined)entry.preview=preview;
+   }
+  }
   const lastMaterial=usedMaterials.at(-1),lastNote=usedNotes.at(-1);
   const next:Position={...position,
    ...(lastMaterial?.entryType==='material'?{material:encode({u:materialTime(lastMaterial.material),id:lastMaterial.material.id})}:{}),
@@ -94,4 +112,4 @@ export class OwnerLibraryBrowse {
  }
 }
 /** Mounted behind the same default-deny owner route hook as Material browsing. */
-export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>){const browse=new OwnerLibraryBrowse(materials,reader);app.get('/api/library/browse',async req=>browse.list(querySchema.parse(req.query),String(req.headers.authorization??'')));}
+export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){const browse=new OwnerLibraryBrowse(materials,reader,files);app.get('/api/library/browse',async req=>browse.list(querySchema.parse(req.query),String(req.headers.authorization??'')));}

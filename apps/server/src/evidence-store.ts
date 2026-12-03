@@ -83,7 +83,7 @@ export class EvidenceStore {
         throw new StoreError('Unsupported Mote vault epoch. Backend epoch 7 requires a new empty data directory; existing data is retained.',409);
       }
     }
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON');
+    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON');
     // A failed first installation must not leave a populated, epoch-less vault.
     // Closing this connection rolls back its own unfinished schema transaction.
     if(!priorTable)this.db.exec('BEGIN IMMEDIATE');
@@ -115,18 +115,52 @@ export class EvidenceStore {
       throw error;
     }
   }
-  private record(row:Row,metadataOnly=false):CaptureRecord {
-    const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(json,'$.text','$.transcript')":"json"} json FROM perception_results WHERE capture_id=? AND kind='ocr' AND current=1`).get(row.id);
-    const ocr=ocrRow?JSON.parse(String(ocrRow.json)):undefined;
-    const jobs=row.blob_hash?this.db.prepare("SELECT kind,state,error FROM perception_jobs WHERE capture_id=? AND kind='ocr'").all(row.id):[];
+  private assembleRecord(row:Row,metadataOnly:boolean,ocrJson:string|undefined,jobs:Array<{kind:unknown;state:unknown;error:unknown}>,snapshotIndexJson:string|undefined,perceptionEnabled:boolean):CaptureRecord {
+    const ocr=ocrJson?JSON.parse(ocrJson):undefined;
     const original=JSON.parse(row.json);
     original.ocrText=notificationEvidenceText(original);
-    const snapshotIndex=this.db.prepare('SELECT json FROM file_snapshot_index WHERE capture_id=?').get(row.id);
-    if(snapshotIndex&&original.provenance?.document)original.provenance.document.fileIndex=JSON.parse(String(snapshotIndex.json));
+    if(snapshotIndexJson&&original.provenance?.document)original.provenance.document.fileIndex=JSON.parse(snapshotIndexJson);
     const ocrJob=!original.ocrText&&captureOcrState(original).status==='disabled'?jobs.find(j=>j.kind==='ocr'):undefined;
-    const enabled=this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;
     const {transcript:_,text:ocrText,...ocrMetadata}=ocr??{};
-    return {...original,...(ocr?{ocrText:ocr.text,ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},enabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
+    return {...original,...(ocr?{ocrText:ocr.text,ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
+  }
+  private perceptionEnabled():boolean {
+    return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;
+  }
+  private record(row:Row,metadataOnly=false,enabled?:boolean):CaptureRecord {
+    const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(json,'$.text','$.transcript')":"json"} json FROM perception_results WHERE capture_id=? AND kind='ocr' AND current=1`).get(row.id);
+    const jobs=row.blob_hash?this.db.prepare("SELECT kind,state,error FROM perception_jobs WHERE capture_id=? AND kind='ocr'").all(row.id).map(job=>({kind:job.kind,state:job.state,error:job.error})):[];
+    const snapshotIndex=this.db.prepare('SELECT json FROM file_snapshot_index WHERE capture_id=?').get(row.id);
+    return this.assembleRecord(row,metadataOnly,ocrRow?String(ocrRow.json):undefined,jobs,snapshotIndex?String(snapshotIndex.json):undefined,enabled??this.perceptionEnabled());
+  }
+  private records(rows:readonly Row[],metadataOnly=false):CaptureRecord[] {
+    if(!rows.length)return [];
+    const enabled=this.perceptionEnabled();
+    if(rows.length===1)return [this.record(rows[0],metadataOnly,enabled)];
+    const ocrById=new Map<string,string>();
+    const jobsById=new Map<string,Array<{kind:unknown;state:unknown;error:unknown}>>();
+    const snapshotById=new Map<string,string>();
+    const uniqueIds=[...new Set(rows.map(row=>row.id))];
+    const blobRowIds=[...new Set(rows.filter(row=>Boolean(row.blob_hash)).map(row=>row.id))];
+    const ocrStmt=this.db.prepare(`SELECT capture_id,${metadataOnly?"json_remove(json,'$.text','$.transcript')":"json"} json FROM perception_results WHERE capture_id IN (SELECT value FROM json_each(?)) AND kind='ocr' AND current=1`);
+    const snapshotStmt=this.db.prepare('SELECT capture_id,json FROM file_snapshot_index WHERE capture_id IN (SELECT value FROM json_each(?))');
+    for(let offset=0;offset<uniqueIds.length;offset+=500){
+      const chunk=JSON.stringify(uniqueIds.slice(offset,offset+500));
+      for(const row of ocrStmt.all(chunk))ocrById.set(String(row.capture_id),String(row.json));
+      for(const row of snapshotStmt.all(chunk))snapshotById.set(String(row.capture_id),String(row.json));
+    }
+    if(blobRowIds.length){
+      const jobsStmt=this.db.prepare("SELECT capture_id,kind,state,error FROM perception_jobs WHERE capture_id IN (SELECT value FROM json_each(?)) AND kind='ocr'");
+      for(let offset=0;offset<blobRowIds.length;offset+=500){
+        const chunk=JSON.stringify(blobRowIds.slice(offset,offset+500));
+        for(const row of jobsStmt.all(chunk)){
+          const id=String(row.capture_id);
+          let list=jobsById.get(id);if(!list){list=[];jobsById.set(id,list);}
+          list.push({kind:row.kind,state:row.state,error:row.error});
+        }
+      }
+    }
+    return rows.map(row=>this.assembleRecord(row,metadataOnly,ocrById.get(row.id),row.blob_hash?jobsById.get(row.id)??[]:[],snapshotById.get(row.id),enabled));
   }
   private clauses(range:Range={}) {
     const clauses:string[]=["(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0) OR id IN (SELECT capture_id FROM file_heads))"]; const values:(string|number)[]=[];
@@ -376,14 +410,14 @@ export class EvidenceStore {
     const rows=this.db.prepare(`SELECT * FROM captures${where}${seek} ORDER BY ${time} DESC,id DESC LIMIT ?`).all(...values,...(position?[position.t,position.t,position.id]:[]),limit+1) as unknown as Row[];
     const totalScope=this.clauses(scope);
     const totalCount=range.includeTotal===false?undefined:Number((this.db.prepare(`SELECT COUNT(*) AS count FROM captures${totalScope.where}`).get(...totalScope.values) as {count:number}).count);
-    const more=rows.length>limit;const items=rows.slice(0,limit).map(r=>this.record(r));const last=items.at(-1);
+    const more=rows.length>limit;const items=this.records(rows.slice(0,limit));const last=items.at(-1);
     return {items,nextCursor:more&&last?Buffer.from(JSON.stringify({t:new Date(range.capturedOrder?last.capturedAt:sourceContentTime(last)).toISOString(),id:last.id})).toString('base64url'):null,totalCount};
   }
   evidence(ids:string[]) {
     if(!ids.length)return [];
     const rows=this.db.prepare('SELECT * FROM captures WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify([...new Set(ids)])) as Row[];
     const byId=new Map(rows.map(row=>[row.id,row]));
-    return ids.map(id=>byId.get(id)).filter((row):row is Row=>Boolean(row)).map(row=>this.record(row));
+    return this.records(ids.map(id=>byId.get(id)).filter((row):row is Row=>Boolean(row)));
   }
   /** Resolve existing original identities without reading their bodies. */
   existingCaptureIds(ids:readonly string[]):string[] {
@@ -397,7 +431,7 @@ export class EvidenceStore {
     const rows=this.db.prepare(`SELECT c.id,c.received_at,c.blob_hash,c.mime,c.index_status,NULL summary,
       json_set(json_remove(c.json,'$.ocrText','$.summary'),'$.ocrText',CASE WHEN length(json_extract(c.json,'$.ocrText'))>0 THEN 'x' ELSE '' END) json
       FROM captures c JOIN json_each(?) selected ON selected.value=c.id`).all(JSON.stringify([...new Set(ids)])) as Row[];
-    return rows.map(row=>this.record(row,true));
+    return this.records(rows,true);
   }
   isCurrentEvidence(id:string):boolean {
     return Boolean(this.db.prepare('SELECT id FROM captures WHERE id=? AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))').get(id));
@@ -467,7 +501,13 @@ export class EvidenceStore {
   }
   previews(range:Range={}) {
     const page=this.list(range);
-    const items=page.items.map(record=>this.preview(record));
+    const hashes=[...new Set(page.items.map(record=>record.blobHash).filter((hash):hash is string=>Boolean(hash)))];
+    const blobBytes=new Map<string,number>();
+    if(hashes.length){
+      const stmt=this.db.prepare('SELECT hash,bytes FROM blobs WHERE hash IN (SELECT value FROM json_each(?))');
+      for(const row of stmt.all(JSON.stringify(hashes)))blobBytes.set(String(row.hash),Number(row.bytes??0));
+    }
+    const items=page.items.map(record=>this.preview(record,blobBytes));
     return {...page,items};
   }
   /** Shared existing raw-browse visibility and filters for a read-only projection. */
@@ -477,10 +517,10 @@ export class EvidenceStore {
     const start=new Date(after).toISOString(),end=new Date(before).toISOString();
     return {where:base.where+` AND ((captured_at>=? AND captured_at<?) OR EXISTS(SELECT 1 FROM json_each(captures.json,'$.stateSeries.samples') observation WHERE unixepoch(json_extract(observation.value,'$.at'),'subsec')>=unixepoch(?,'subsec') AND unixepoch(json_extract(observation.value,'$.at'),'subsec')<unixepoch(?,'subsec')))`,values:[...base.values,start,end,start,end]};
   }
-  preview(record:CaptureRecord):CapturePreview {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
+  preview(record:CaptureRecord,blobBytes?:ReadonlyMap<string,number>):CapturePreview {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
       capturedAt:record.capturedAt,source:record.source,appId:record.appId,appName:record.appName,windowTitle:record.windowTitle.slice(0,300),
       ...(record.stateSeries?{stateSummary:{count:record.stateSeries.samples.length,lastAt:record.stateSeries.samples.at(-1)!.at}}:{}),durationMs:record.durationMs,hasImage:Boolean(record.blobHash),ocr:captureOcrState(record),
-      sizeBytes:Buffer.byteLength(record.ocrText)+(record.blobHash?Number(this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(record.blobHash)?.bytes??0):Number(record.provenance?.metadata?.file?.sizeBytes??0)),
+      sizeBytes:Buffer.byteLength(record.ocrText)+(record.blobHash?(blobBytes?blobBytes.get(record.blobHash)??0:Number(this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(record.blobHash)?.bytes??0)):Number(record.provenance?.metadata?.file?.sizeBytes??0)),
       ...(record.metadata?.media?{media:record.metadata.media}:{}),
       textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
   gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number}, albums:boolean) {
@@ -601,7 +641,7 @@ export class EvidenceStore {
     ), page AS MATERIALIZED (SELECT id,context_at FROM matches ORDER BY context_at DESC,id DESC LIMIT ?)
     SELECT captures.* FROM page JOIN captures ON captures.id=page.id ORDER BY page.context_at DESC,page.id DESC`)
       .all(...values,...lexical.values,...(position?[position.t,position.t,position.id]:[]),Math.min((range.limit??50)+1,201)) as unknown as Row[];
-    const limit=Math.min(range.limit??50,200),items=rows.slice(0,limit).map(r=>this.record(r)),last=items.at(-1);
+    const limit=Math.min(range.limit??50,200),items=this.records(rows.slice(0,limit)),last=items.at(-1);
     const totalScope=this.clauses(scope);
     const totalCount=range.includeTotal===false?undefined:Number(this.db.prepare(`SELECT COUNT(*) AS count FROM captures${totalScope.where}${totalScope.where?' AND ':' WHERE '}${lexical.sql}`).get(...totalScope.values,...lexical.values)!.count);
     return {items,totalCount,nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:new Date(sourceContentTime(last)).toISOString(),id:last.id})).toString('base64url'):null,retrieval:{mode:'lexical' as const,degraded:false}};
@@ -639,7 +679,7 @@ export class EvidenceStore {
     const apps=new Map<string,Counts&{appId:string;appName:string}>(),devices=new Map<string,Counts&{deviceId:string;deviceName:string}>(),ends=new Map<string,number>();
     const lower=range.after?Date.parse(range.after):-Infinity,upper=range.before?Date.parse(range.before):Infinity;
     let totalDurationMs=0,captures=0,activityEvents=0,contentCaptures=0;
-    const observations=rows.flatMap(row=>{const c=this.record(row);return stateSamples(c).map(s=>({...c,capturedAt:s.at,durationMs:s.durationMs}));}).sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)||a.id.localeCompare(b.id));
+    const observations=this.records(rows).flatMap(c=>stateSamples(c).map(s=>({...c,capturedAt:s.at,durationMs:s.durationMs}))).sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)||a.id.localeCompare(b.id));
     for(const c of observations) {
       if(c.source!=='screen'&&c.source!=='activity')continue;
       const t=Date.parse(c.capturedAt),end=Math.min(t,upper),start=Math.max(t-c.durationMs,lower,ends.get(c.deviceId)??-Infinity),durationMs=Math.max(0,end-start);
@@ -667,7 +707,8 @@ export class EvidenceStore {
     const {where,values}=this.clauses({deviceId:range.deviceId,sourceIds:range.sourceIds,source:'media',after:range.after,before:range.before?new Date(Date.parse(range.before)+60000).toISOString():undefined});
     // SQLite sorts interval starts before streaming; rich session metadata is parsed one row at a time.
     const rows=this.db.prepare(`SELECT * FROM captures${where} ORDER BY unixepoch(captured_at,'subsec')*1000-json_extract(json,'$.durationMs') ASC,captured_at ASC,id ASC`).iterate(...values);
-    const record=this.record.bind(this);
+    const enabled=this.perceptionEnabled();
+    const record=(row:Row)=>this.record(row,false,enabled);
     return mediaActivity((function*(){for(const row of rows)yield record(row as unknown as Row);})(),range,onContributor);
   }
   logicalBytes() { return this.ledger.bytes(); }
@@ -844,7 +885,7 @@ export class EvidenceStore {
     this.db.exec('DELETE FROM blobs WHERE hash NOT IN (SELECT blob_hash FROM captures WHERE blob_hash IS NOT NULL)');
     this.assets.sweep();
   }
-  pending(limit=10) {return (this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT capture_id FROM file_versions) AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]).map(r=>this.record(r));}
+  pending(limit=10) {return this.records(this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT capture_id FROM file_versions) AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]);}
   indexCounts() {
     const result={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of this.db.prepare('SELECT index_status AS status,SUM(n) AS count FROM capture_counts GROUP BY index_status').all() as {status:string;count:number}[]) {

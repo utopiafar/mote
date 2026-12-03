@@ -5,4 +5,9 @@ const locale = preference === 'system' ? negotiateLocale(navigator.languages) : 
 configureLocale(() => locale);
 
 // Module-level presentation strings in main's imports must see the loaded catalogs.
-void loadLocale(locale).catch(() => undefined).then(() => import('./main'));
+// zh-CN is authored inline and needs no catalog chunk fetch before booting main.
+if (locale === 'zh-CN') {
+  void import('./main');
+} else {
+  void loadLocale(locale).catch(() => undefined).then(() => import('./main'));
+}

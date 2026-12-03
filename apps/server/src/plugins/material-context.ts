@@ -6,6 +6,7 @@ import type {CentralDomainPlugin} from '../domain-activation.js';
 import type {MaterialStore} from '../materials.js';
 import type {MaterialOrganizerRuntime} from '../material-organizers.js';
 import type {EvidenceReader} from '../evidence-reader.js';
+import type {FileStore} from '../files.js';
 import {registerOwnerLibraryBrowse} from '../owner-library-browse.js';
 import {registerMaterialRoutes} from '../material-routes.js';
 import {registerSourceMaterialView} from '../source-material-view.js';
@@ -29,7 +30,8 @@ export const materialContextReplacement='hot' as const;
 export interface MaterialContextDependencies {
   readonly materials:MaterialStore;
   readonly organizer:MaterialOrganizerRuntime;
-  readonly reader:Pick<EvidenceReader,'archivedEvidence'>;
+  readonly reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>;
+  readonly files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>;
 }
 
 const unavailable=()=>new StoreError('Material context is unavailable',503);
@@ -37,7 +39,7 @@ const unavailable=()=>new StoreError('Material context is unavailable',503);
 /** Owns the materials HTTP table over borrowed domain reads. It never closes the
  * MaterialStore, organizer or EvidenceReader; their own owners retain lifetime. */
 export function createMaterialContext(dependencies:MaterialContextDependencies){
-  const {materials,organizer,reader}=dependencies;
+  const {materials,organizer,reader,files}=dependencies;
   if(!materials||!organizer||!reader)throw unavailable();
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'='created';
   const mounted=new WeakSet<FastifyInstance>();
@@ -63,7 +65,7 @@ export function createMaterialContext(dependencies:MaterialContextDependencies){
           if(request.method!=='GET'&&request.method!=='HEAD'&&!active())return reply.code(503).send({error:'feature_unavailable'});
         });
         registerMaterialRoutes(child,materials,organizer);
-        registerOwnerLibraryBrowse(child,materials,reader);
+        registerOwnerLibraryBrowse(child,materials,reader,files);
         registerSourceMaterialView(child,materials);
       });
     },

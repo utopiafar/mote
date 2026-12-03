@@ -10,29 +10,30 @@ export interface DefaultWebPluginSource {
   readonly load: () => Promise<Record<string, unknown>>;
 }
 
-/** First-install order from the previous registry. Loading stays lazy per
- * package so a disabled optional plugin is never imported by the shell. */
+/** First-install order from the previous registry. Each source points to a
+ * lightweight descriptor module whose page/view components load lazily on
+ * first render rather than eagerly during cold boot. */
 export const defaultWebPluginSources: readonly DefaultWebPluginSource[] = [
-  { packageId: 'mote.agent-view', exportName: 'agentAccess', load: () => import('./agent-access') },
+  { packageId: 'mote.agent-view', exportName: 'agentAccess', load: () => import('./agent-access/plugin') },
   { packageId: 'mote.assistant', exportName: 'assistant', load: () => import('./assistant') },
-  { packageId: 'mote.notes', exportName: 'notes', load: () => import('./notes') },
+  { packageId: 'mote.notes', exportName: 'notes', load: () => import('./notes/plugin') },
   { packageId: 'mote.system', exportName: 'system', load: () => import('./system') },
-  { packageId: 'mote.search', exportName: 'search', load: () => import('./search') },
-  { packageId: 'mote.ask', exportName: 'ask', load: () => import('./ask') },
+  { packageId: 'mote.search', exportName: 'search', load: () => import('./search/plugin') },
+  { packageId: 'mote.ask', exportName: 'ask', load: () => import('./ask/plugin') },
   { packageId: 'mote.devices', exportName: 'devices', load: () => import('./devices') },
-  { packageId: 'mote.storage', exportName: 'storage', load: () => import('./maintenance') },
-  { packageId: 'mote.sources', exportName: 'sources', load: () => import('./sources') },
-  { packageId: 'mote.imports', exportName: 'intake', load: () => import('./intake') },
-  { packageId: 'mote.work', exportName: 'work', load: () => import('./work') },
-  { packageId: 'mote.processing', exportName: 'processing', load: () => import('./models-processing') },
+  { packageId: 'mote.storage', exportName: 'storage', load: () => import('./maintenance/plugin') },
+  { packageId: 'mote.sources', exportName: 'sources', load: () => import('./sources/plugin') },
+  { packageId: 'mote.imports', exportName: 'intake', load: () => import('./intake/plugin') },
+  { packageId: 'mote.work', exportName: 'work', load: () => import('./work/plugin') },
+  { packageId: 'mote.processing', exportName: 'processing', load: () => import('./models-processing/plugin') },
   { packageId: 'mote.features', exportName: 'features', load: () => import('./features') },
-  { packageId: 'mote.usage', exportName: 'usage', load: () => import('./maintenance') },
-  { packageId: 'mote.insights', exportName: 'discovery', load: () => import('./discovery') },
-  { packageId: 'mote.models', exportName: 'models', load: () => import('./models-processing') },
+  { packageId: 'mote.usage', exportName: 'usage', load: () => import('./maintenance/plugin') },
+  { packageId: 'mote.insights', exportName: 'discovery', load: () => import('./discovery/plugin') },
+  { packageId: 'mote.models', exportName: 'models', load: () => import('./models-processing/plugin') },
   { packageId: 'mote.coding', exportName: 'coding', load: () => import('./coding') },
-  { packageId: 'mote.library', exportName: 'library', load: () => import('./library') },
-  { packageId: 'mote.reader', exportName: 'reader', load: () => import('./reader') },
-  { packageId: 'mote.connections', exportName: 'connections', load: () => import('./sources') },
+  { packageId: 'mote.library', exportName: 'library', load: () => import('./library/plugin') },
+  { packageId: 'mote.reader', exportName: 'reader', load: () => import('./reader/plugin') },
+  { packageId: 'mote.connections', exportName: 'connections', load: () => import('./sources/plugin') },
   { packageId: 'mote.diagnostics', exportName: 'diagnostics', load: () => import('./diagnostics') },
   { packageId: 'mote.saved-record-views', exportName: 'savedRecordViews', load: () => import('./saved-record-views') },
   { packageId: 'mote.source-material-views', exportName: 'sourceMaterialViewsPlugin', load: () => import('./source-material') },
@@ -49,15 +50,18 @@ export function pluginContributions(plugin: BuiltinWebPlugin): WebContribution[]
   ];
 }
 
-/** Load every default package through its declared loader. A package whose
- * module or export is missing fails the whole default inventory; it is never
- * skipped, and a package id mismatch cannot silently replace another owner. */
+/** Load every default package in parallel through its declared loader while
+ * preserving exact install order. A package whose module or export is missing
+ * fails the whole default inventory; it is never skipped, and a package id
+ * mismatch cannot silently replace another owner. */
 export async function loadDefaultWebPlugins(): Promise<readonly BuiltinWebPlugin[]> {
+  const modules = await Promise.all(defaultWebPluginSources.map(source => source.load()));
   const plugins: BuiltinWebPlugin[] = [];
   const owners = new Map<string, string>();
   const contributions = new Map<string, string>();
-  for (const source of defaultWebPluginSources) {
-    const module = await source.load();
+  for (let i = 0; i < defaultWebPluginSources.length; i++) {
+    const source = defaultWebPluginSources[i];
+    const module = modules[i];
     const plugin = parseBuiltinPlugin(module[source.exportName], source.packageId);
     if (owners.has(plugin.id)) throw new Error(`Duplicate default Web plugin: ${plugin.id}`);
     owners.set(plugin.id, plugin.id);

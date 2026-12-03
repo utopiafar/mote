@@ -1,13 +1,13 @@
 import {featureRequirementsAvailable,type FeatureInventory} from '@mote/shared';
 import { moteText } from '@mote/shared/i18n';
 import React,{ useSyncExternalStore } from 'react';
-import { AnswerMarkdown } from '../plugins/ask/AnswerMarkdown';
 import { useResource } from '../useResource';
 import {webFeatures} from './registry';
-import {ErrorNotice} from '../shell-components';
+import {ErrorNotice} from '../shell-primitives';
 import {errorMessage} from '../api';
 import {PluginCenterRescue} from '../plugins/plugin-center/rescue';
 import type { PageProps,ViewProps } from './types';
+const AnswerMarkdown = React.lazy(() => import('../plugins/ask/AnswerMarkdown').then(module => ({ default: module.AnswerMarkdown })));
 class ViewBoundary extends React.Component<{fallback:React.ReactNode;children:React.ReactNode},{failed:boolean}>{
   state={failed:false};static getDerivedStateFromError(){return {failed:true};}
   render(){return this.state.failed?this.props.fallback:this.props.children;}
@@ -34,7 +34,7 @@ export function FeaturePage({page,props}:{page:string;props:PageProps}){
 }
 export function FeatureView(props:ViewProps){
   useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
-  const fallback=props.fallback??<AnswerMarkdown answer={{answer:props.value.text,runId:props.value.ref,trace:[],citations:[]}} onOpen={props.onOpen}/>;
+  const fallback=props.fallback??<React.Suspense fallback={<Loading/>}><AnswerMarkdown answer={{answer:props.value.text,runId:props.value.ref,trace:[],citations:[]}} onOpen={props.onOpen}/></React.Suspense>;
   const renderers=webFeatures.views('renderer',props.value).filter(entry=>!props.catalog?.detail||entry.id===props.catalog.detail);
   // Ambiguous providers never win by installation order. Keep the safe default.
   return <><ViewBoundary key={props.value.ref+props.value.revision} fallback={fallback}>{renderers.length===1?<ViewContent entry={renderers[0]} props={{...props,fallback}}/>:fallback}</ViewBoundary><FeaturePanels {...props}/></>;

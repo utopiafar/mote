@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
@@ -317,5 +317,79 @@ test('file thumbnail discards disconnected queued HTTP work and retains coalesce
     for(const client of clients)client.cancel();
     await Promise.allSettled(clients.map(client=>client.response));
     app.server.off('request',observe);restore();
+  }
+});
+
+test('file thumbnails negotiate WebP, support ETag 304 with live access checks, and persist encrypted on disk across restart',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-thumbs-persist-')),configFile=join(dir,'mote.yaml'),token='generated-thumbs-persist-token-12345';
+  writeFileSync(configFile,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token},storage:{dataDir:dir,contentEncryptionEnabled:true},models:{deployment:{model:''}},diagnostics:{level:'silent'}}),{mode:0o600});
+  t.after(()=>{rmSync(dir,{recursive:true,force:true});});
+  const headers={authorization:`Bearer ${token}`};
+  const open=async()=>{
+    const config=configurationFromFile(configFile);
+    return await buildApp(config,{agent:{configured:false,query:async()=>{throw Error();},close:async()=>{}}});
+  };
+
+  let ackId='';
+  let webpBytes:Buffer;
+  let webpEtag='';
+  const firstRun=await open();
+  try{
+    assert.equal((await firstRun.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:'phone',name:'Generated',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'}})).statusCode,200);
+    const png=await sharp({create:{width:900,height:600,channels:3,background:{r:30,g:120,b:200}}}).png().toBuffer();
+    const ack=await upload(firstRun.app,headers,manifest(png,'image/png','persist.png','content://generated/persist'),png);
+    ackId=ack.id;
+
+    const webp=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp,image/*;q=0.8'}});
+    assert.equal(webp.statusCode,200,webp.body);
+    assert.match(String(webp.headers['content-type']),/^image\/webp/);
+    assert.match(String(webp.headers.vary),/Accept/i);
+    assert.equal(webp.headers['cache-control'],'no-store');
+    webpEtag=String(webp.headers.etag);
+    assert.match(webpEtag,/^"thumb-[a-f0-9]{24}"$/);
+    webpBytes=webp.rawPayload;
+    assert.equal((await sharp(webpBytes).metadata()).format,'webp');
+
+    const jpegFallback=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp;q=0, image/jpeg'}});
+    assert.equal(jpegFallback.statusCode,200);
+    assert.match(String(jpegFallback.headers['content-type']),/^image\/jpeg/);
+    assert.notEqual(String(jpegFallback.headers.etag),webpEtag);
+
+    const notModified=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp', 'if-none-match':webpEtag}});
+    assert.equal(notModified.statusCode,304);
+    assert.equal(notModified.rawPayload.length,0);
+
+    // Disk cache entries must be sealed (.aes) when content encryption is enabled.
+    const cacheDir=join(dir,'cache','thumbnails');
+    const files=readdirSync(cacheDir);
+    assert.ok(files.length>=2,'expected cached webp and jpeg files on disk');
+    assert.ok(files.every(name=>/^[a-f0-9]{64}\.aes$/.test(name)),'encrypted vault must only store .aes thumbnails');
+    for(const name of files){
+      const raw=readFileSync(join(cacheDir,name));
+      assert.notEqual(raw.subarray(0,4).toString('ascii'),'RIFF','cached webp must be encrypted on disk');
+      assert.notEqual(raw[0]===0xff&&raw[1]===0xd8,true,'cached jpeg must be encrypted on disk');
+    }
+  }finally{
+    await firstRun.app.close();
+  }
+
+  // Reopen server: disk cache serves the thumbnail without reading the original file stream.
+  const secondRun=await open();
+  try{
+    let originalReads=0;
+    const origStream=secondRun.files.stream.bind(secondRun.files);
+    secondRun.files.stream=((id:string,start?:number,end?:number)=>{originalReads++;return origStream(id,start,end);}) as typeof secondRun.files.stream;
+
+    const fromDisk=await secondRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp'}});
+    assert.equal(fromDisk.statusCode,200);
+    assert.equal(originalReads,0,'restarted server should hit encrypted disk thumbnail cache without reading original');
+    assert.deepEqual(fromDisk.rawPayload,webpBytes);
+
+    // Deleting the file revokes access even when sending a matching If-None-Match.
+    assert.equal((await secondRun.app.inject({method:'DELETE',url:`/api/files/${ackId}`,headers})).statusCode,200);
+    const afterDelete=await secondRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp','if-none-match':webpEtag}});
+    assert.equal(afterDelete.statusCode,404,'live access check must override 304 after deletion');
+  }finally{
+    await secondRun.app.close();
   }
 });

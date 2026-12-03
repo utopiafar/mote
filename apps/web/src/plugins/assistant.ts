@@ -2,12 +2,12 @@ import type {BuiltinWebPlugin} from './types';
 import React,{createElement,lazy} from 'react';
 import {assistantEntrypoints,assistantWorkbenchEntrypoint} from '../assistant-entrypoints';
 import {moteText} from '@mote/shared/i18n';
-import {AssistantWorkbenchPage} from './assistant-workbench';
-import {AssistantMatters} from './assistant/AssistantMatters';
-import {FeedPage} from './assistant/FeedPage';
-import {IdeasPage} from './assistant/IdeasPage';
-import {GoalsPage} from './assistant/GoalsPage';
 
+const FeedPage=lazy(()=>import('./assistant/FeedPage').then(module=>({default:module.FeedPage})));
+const IdeasPage=lazy(()=>import('./assistant/IdeasPage').then(module=>({default:module.IdeasPage})));
+const GoalsPage=lazy(()=>import('./assistant/GoalsPage').then(module=>({default:module.GoalsPage})));
+const AssistantWorkbenchPage=lazy(()=>import('./assistant-workbench').then(module=>({default:module.AssistantWorkbenchPage})));
+const AssistantMatters=lazy(()=>import('./assistant/AssistantMatters').then(module=>({default:module.AssistantMatters})));
 const MemoryPage=lazy(()=>import('./memory/MemoryPage').then(module=>({default:module.MemoryPage})));
 const memory=assistantEntrypoints.find(entry=>entry.pageId==='assistantMemory')!;
 const memoryStyles=[
