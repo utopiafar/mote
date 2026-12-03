@@ -5,18 +5,19 @@ import type {buildApp} from '../../src/app.js';
 import type {ModelConnection} from '../../src/background-model-authorization.js';
 
 type Node=Pick<Awaited<ReturnType<typeof buildApp>>,'app'|'featureServices'|'bootstrap'|'modelAuthorizationHost'>;
-/** Explicit test-owner consent through the production HTTP boundary. Turn the
- * background model switch on once, after configuring fixture connections and
- * before original intake; sources in `excludedSourceIds` then stay out until a
- * later exclude command re-includes them. To observe the closed switch, do not
- * call this helper. */
-export async function authorizeFixtureModels(node:Node,options:{excludedSourceIds?:string[]}={}){
- const headers={authorization:'Bearer '+node.bootstrap.configurationBootstrap.owner.token};
+const ownerHeaders=(node:Node)=>({authorization:'Bearer '+node.bootstrap.configurationBootstrap.owner.token});
+/** Set the generated owner's background-processing choice through the production route. */
+export async function setFixtureModelProcessing(node:Node,action:'on'|'off'){
+ const headers=ownerHeaders(node);
  const view=(await node.app.inject({url:'/api/model-authorization',headers})).json();
- const command=await node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload:{revision:view.authorization.revision,operationId:randomUUID(),action:'on'}});
+ const command=await node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload:{revision:view.authorization.revision,operationId:randomUUID(),action}});
  assert.equal(command.statusCode,200,command.body);
- const current=command.json();
+ return command.json();
+}
+export async function authorizeFixtureModels(node:Node,options:{excludedSourceIds?:string[]}={}){
+ const current=await setFixtureModelProcessing(node,'on');
  if(options.excludedSourceIds===undefined)return current;
+ const headers=ownerHeaders(node);
  const exclude=await node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers,payload:{revision:current.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:options.excludedSourceIds}});
  assert.equal(exclude.statusCode,200,exclude.body);return exclude.json();
 }

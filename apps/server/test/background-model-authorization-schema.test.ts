@@ -21,6 +21,13 @@ function denyLastTable(store:Store){
  store.db.setAuthorizer((code,name)=>code===constants.SQLITE_CREATE_TABLE&&name==='background_model_step_authority'?constants.SQLITE_DENY:constants.SQLITE_OK);
 }
 
+test('opening a vault with the previous revision-zero seed preserves its saved switch',t=>{
+ const f=fixture(t),existing={revision:0,state:'off',excludedSourceIds:[]};
+ f.store.db.exec('CREATE TABLE background_model_authorization(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)');
+ f.store.db.prepare('INSERT INTO background_model_authorization(id,json) VALUES(1,?)').run(JSON.stringify(existing));
+ assert.deepEqual(f.open().view(),existing);
+});
+
 for(const nested of [false,true])test(`background constructor last-table denial rolls back its owner${nested?' within a caller savepoint':''}`,t=>{
  const f=fixture(t),{store}=f,db=store.db;
  db.exec('CREATE TABLE generated_outer(value TEXT)');
@@ -30,7 +37,7 @@ for(const nested of [false,true])test(`background constructor last-table denial 
  assert.deepEqual(schema(store),before);assert.equal(db.isTransaction,nested);assert.equal(exists(store,'background_model_authorization'),false);
  if(nested){db.exec("INSERT INTO generated_outer VALUES('after');ROLLBACK TO generated_caller;RELEASE generated_caller");assert.deepEqual(db.prepare('SELECT value FROM generated_outer').all().map(row=>row.value),['before']);}
  const control=f.open(),installed=schema(store);
- assert.deepEqual(control.view(),{revision:0,state:'off',excludedSourceIds:[]});assert.equal(db.isTransaction,nested);
+ assert.deepEqual(control.view(),{revision:0,state:'on',excludedSourceIds:[]});assert.equal(db.isTransaction,nested);
  assert.equal(db.prepare('SELECT count(*) n FROM background_model_authorization').get()?.n,1);
  assert.equal(exists(store,'material_heads'),false);assert.equal(exists(store,'assistant_routines'),false);
  if(nested){db.exec('ROLLBACK');assert.deepEqual(schema(store),before);assert.deepEqual(f.open().view(),control.view());assert.deepEqual(schema(store),installed);}
@@ -45,8 +52,8 @@ for(const nested of [false,true])test(`background constructor seed denial preser
  assert.deepEqual(schema(store),before);assert.equal(db.isTransaction,nested);
  assert.equal(db.prepare('SELECT count(*) n FROM background_model_authorization').get()?.n,0);assert.equal(exists(store,'background_model_work'),false);
  if(nested){db.exec("INSERT INTO generated_outer VALUES('after');ROLLBACK TO generated_caller;RELEASE generated_caller");assert.deepEqual(db.prepare('SELECT value FROM generated_outer').all().map(row=>row.value),['before']);}
- db.exec('DROP TRIGGER generated_seed_refusal');assert.deepEqual(f.open().view(),{revision:0,state:'off',excludedSourceIds:[]});
- if(nested){db.exec('ROLLBACK');assert.deepEqual(schema(store),before);db.exec('DROP TRIGGER generated_seed_refusal');assert.deepEqual(f.open().view(),{revision:0,state:'off',excludedSourceIds:[]});}
+ db.exec('DROP TRIGGER generated_seed_refusal');assert.deepEqual(f.open().view(),{revision:0,state:'on',excludedSourceIds:[]});
+ if(nested){db.exec('ROLLBACK');assert.deepEqual(schema(store),before);db.exec('DROP TRIGGER generated_seed_refusal');assert.deepEqual(f.open().view(),{revision:0,state:'on',excludedSourceIds:[]});}
  assert.equal(db.prepare('SELECT count(*) n FROM background_model_authorization').get()?.n,1);
 });
 
@@ -59,6 +66,6 @@ test('authorization prepare publishes control only after schema and singleton in
  assert.deepEqual(schema(store),before);assert.throws(()=>failed.assembly,{code:'authorization_unavailable',statusCode:503});
  const platform=createAuthorizationPlatform(options,dependencies);t.after(()=>platform.close());
  assert.throws(()=>platform.assembly,{code:'authorization_unavailable',statusCode:503});await platform.prepare();
- assert.deepEqual(platform.assembly.modelAuthorization.view(),{revision:0,state:'off',excludedSourceIds:[]});assert.equal(platform.assembly.connections,undefined);
+ assert.deepEqual(platform.assembly.modelAuthorization.view(),{revision:0,state:'on',excludedSourceIds:[]});assert.equal(platform.assembly.connections,undefined);
  assert.equal(exists(store,'background_model_step_authority'),true);assert.equal(exists(store,'material_heads'),false);
 });

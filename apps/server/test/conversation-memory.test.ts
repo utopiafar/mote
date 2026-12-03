@@ -144,6 +144,7 @@ test('ordinary chats respect the background switch, source exclusion and selecte
     return {answer:'Generated acknowledgement.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies,rememberCurrentMessage:true};
   });
   const main=(await fixture.api('GET','/api/conversations/main')).id;
+  await fixture.authorize('off');
   const disabled=await fixture.send(main,statement);
   await fixture.finish(main,disabled.id);
   await fixture.authorize('on');

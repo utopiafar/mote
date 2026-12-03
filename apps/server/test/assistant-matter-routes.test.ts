@@ -1,3 +1,4 @@
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -13,6 +14,7 @@ test('owner matter routes preserve revision conflicts, explicit empty scope and 
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}});
  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});await node.app.ready();
+ await setFixtureModelProcessing(node,'off');
  const id=randomUUID(),created=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:'2026-11-01T00:00:00Z',text:'Generated U2 original'}});
  assert.equal(created.statusCode,201,created.body);
  const service=new AssistantMatters(node.store),matter=service.command({type:'create',requestId:randomUUID(),goal:'Generated meeting preparation and follow-up',scope:{kind:'all'},evidenceIds:[id]},

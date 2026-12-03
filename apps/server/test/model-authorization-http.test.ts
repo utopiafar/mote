@@ -32,12 +32,14 @@ test('A1-01/A1-36: a new vault exposes only the switch and installs the receipt 
  let calls=0;
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{calls++;throw Error('No model call expected');}}));
  const view=await f.get();assert.deepEqual(Object.keys(view.authorization).sort(),['excludedSourceIds','revision','state']);
- assert.equal(view.authorization.state,'off');assert.equal(view.authorization.revision,0);assert.deepEqual(view.authorization.excludedSourceIds,[]);assert.equal('connections' in view,false);
+ assert.equal(view.authorization.state,'on');assert.equal(view.authorization.revision,0);assert.deepEqual(view.authorization.excludedSourceIds,[]);assert.equal('connections' in view,false);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='background_model_connections_used'").get()!.n,0);
  const columns=(f.node.store.db.prepare('PRAGMA table_info(background_model_receipts)').all() as {name:string}[]).map(row=>row.name);
  assert.deepEqual(columns,['seq','identity','source_id','eligible']);
+ assert.equal(f.node.memoryAutomation.view().desired,true);
+ await f.command('off');
  await f.intake('Generated closed intake');await f.node.processing.tick();await f.node.executor.tick();await f.node.lifecycle.tick();
- assert.equal(calls,0,'a fresh closed vault sends nothing to a model');
+ assert.equal(calls,0,'an explicitly closed vault sends nothing to a model');
 });
 
 test('A1-02: on accepts only the revision and operation id, advances once and survives restart',async t=>{
@@ -51,7 +53,7 @@ test('A1-03: non-owner credentials cannot read or change the switch',async t=>{
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No model call expected');}}));
  const restricted=await readAgentCredential(f.node.connections);
  for(const method of ['GET','POST'] as const){const url='/api/model-authorization'+(method==='POST'?'/commands':'');assert.equal((await f.node.app.inject({method,url,payload:method==='POST'?{}:undefined})).statusCode,401);assert.equal((await f.node.app.inject({method,url,headers:{authorization:'Bearer '+restricted.token},payload:method==='POST'?{}:undefined})).statusCode,403);}
- const view=await f.get();assert.equal(view.authorization.state,'off');assert.equal(view.authorization.revision,0);
+ const view=await f.get();assert.equal(view.authorization.state,'on');assert.equal(view.authorization.revision,0);
 });
 
 test('A1-04: stale revisions reject every action without changing the switch',async t=>{
@@ -91,7 +93,7 @@ test('A1-06: old actions, old fields and misplaced exclusion lists are rejected 
   {revision,operationId:randomUUID(),action:'on',scope:{sourceIds:null}},
   {revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:'generated-a'},
  ])assert.equal((await f.raw(payload)).statusCode,400,JSON.stringify(payload));
- const after=await f.get();assert.equal(after.authorization.state,'off');assert.equal(after.authorization.revision,revision);
+ const after=await f.get();assert.equal(after.authorization.state,'on');assert.equal(after.authorization.revision,revision);
 });
 
 test('A1-07: two concurrent commands on one revision admit exactly one',async t=>{
@@ -105,6 +107,7 @@ test('A1-07: two concurrent commands on one revision admit exactly one',async t=
 test('opening the switch backfills query work received while off and survives restart',async t=>{
  const observed:string[][]=[];
  const f=await fixture(t,async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{const records=await reader.evidence({ids:input.evidenceIds??[]});observed.push(records.map(record=>record.ocrText));return {answer:'Generated answer',citations:[],trace:[],runId:'generated'};}}));
+ await f.command('off');
  const old=await f.intake('Generated historical context');
  const query=(ids:string[])=>f.node.featureServices.queryAgent({question:'Generated task',evidenceIds:ids,traceContext:{operationId:randomUUID()}},'query','working');
  await assert.rejects(query([old]));assert.equal(observed.length,0,'closed switch admits no foreground model work');
@@ -133,6 +136,7 @@ test('assembled media host admits audio received while off and keeps explicit ow
  await new Promise<void>(resolve=>service.listen(0,'127.0.0.1',resolve));const address=service.address();assert.ok(address&&typeof address!=='string');
  t.after(async()=>{service.closeAllConnections();await new Promise<void>(resolve=>service.close(()=>resolve()));});
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No language model call expected');}}));
+ await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
  f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
@@ -153,6 +157,7 @@ test('historical audio batch confirmation authorizes only previewed originals ac
  await new Promise<void>(resolve=>service.listen(0,'127.0.0.1',resolve));const address=service.address();assert.ok(address&&typeof address!=='string');
  t.after(async()=>{service.closeAllConnections();await new Promise<void>(resolve=>service.close(()=>resolve()));});
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No language model call expected');}}));
+ await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
  f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
@@ -194,6 +199,7 @@ test('denied audio stays pending without repeatedly rebuilding materials, while 
  await new Promise<void>(resolve=>service.listen(0,'127.0.0.1',resolve));const address=service.address();assert.ok(address&&typeof address!=='string');
  t.after(async()=>{service.closeAllConnections();await new Promise<void>(resolve=>service.close(()=>resolve()));});
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No language model call expected');}}));
+ await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,audioProcessor:'audio.http',endpoint:'http://127.0.0.1:'+address.port+'/transcribe',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
  f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'});
@@ -218,6 +224,7 @@ test('assembled embedding transport requires the switch and stop fences its late
  await new Promise<void>(resolve=>service.listen(0,'127.0.0.1',resolve));const address=service.address();assert.ok(address&&typeof address!=='string');
  t.after(async()=>{release();service.closeAllConnections();await new Promise<void>(resolve=>service.close(()=>resolve()));});
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No language model call expected');}}),{model:'generated-vector',baseUrl:'http://127.0.0.1:'+address.port,apiKey:'generated-vector-key'});
+ await f.command('off');
  const old=await f.intake('Generated historical embedding');await f.node.indexer.tick();assert.equal(inputs.length,0);
  await f.command('on');const fresh=await f.intake('Generated approved embedding');await f.node.indexer.tick();assert.equal(inputs.length,1);assert.match(inputs[0],/Generated approved embedding/);
  f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind='embedding.capture' AND json_extract(input,'$.evidenceId')=?").run(old);await f.node.indexer.tick();assert.equal(inputs.length,2);assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(old)!.index_status,'indexed','opening backfills the withheld embedding once');
@@ -231,6 +238,7 @@ test('historical image confirmation persists only frozen owner intents and execu
  await new Promise<void>(resolve=>service.listen(0,'127.0.0.1',resolve));const address=service.address();assert.ok(address&&typeof address!=='string');
  t.after(async()=>{service.closeAllConnections();await new Promise<void>(resolve=>service.close(()=>resolve()));});
  const f=await fixture(t,async()=>({configured:true,close:async()=>{},query:async()=>{throw Error('No language model expected');}}));
+ await f.command('off');
  const settings={...f.node.processing.currentSettings(),enabled:true,imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:'+address.port+'/ocr',summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
  await f.node.perception.save({revision:f.node.perception.view().revision,settings:{...f.node.perception.settings(),enabled:true,understandingEnabled:false}});

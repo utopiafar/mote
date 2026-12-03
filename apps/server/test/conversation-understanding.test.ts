@@ -273,7 +273,8 @@ import {randomUUID} from 'node:crypto';
 const meteringConnection={id:'generated-metering-connection',fingerprint:'b'.repeat(64)};
 function metering(f:Awaited<ReturnType<typeof fixture>>,outcome:'wait'|'usage-wait'|'admitted-wait'|'trace-wait'){
  const ledger=new UsageLedger(f.store),authorization=new BackgroundModelAuthorization(f.store,()=>[meteringConnection]);
- if(outcome==='usage-wait'||outcome==='admitted-wait')authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action:'on'});
+ const action=outcome==='usage-wait'||outcome==='admitted-wait'?'on':'off';
+ authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action});
  f.store.db.exec('BEGIN IMMEDIATE');authorization.receive(f.anchor,{sourceId:'fixture'});f.store.db.exec('COMMIT');
  let sawOnTrace=false;
  const query=async(input:QueryInput):Promise<QueryResult>=>{

@@ -17,9 +17,7 @@ type Outcome='success'|'failure'|'cancel'|'usage-wait'|'admitted-wait'|'trace-wa
 async function fixture(t:import('node:test').TestContext,{authorize,outcome}:{authorize:boolean;outcome:Outcome}){
   const directory=mkdtempSync(join(tmpdir(),'mote-usage-wait-')),store=new Store(directory),ledger=new UsageLedger(store),memories=new MemoryStore(store);
   const authorization=new BackgroundModelAuthorization(store,()=>[connection]);
-  // Opening the switch first lets the allowed cases exercise a genuinely
-  // admitted receipt; the closed case keeps the original withheld.
-  if(authorize)authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action:'on'});
+  authorization.command({revision:authorization.view().revision,operationId:randomUUID(),action:authorize?'on':'off'});
   store.db.exec('BEGIN IMMEDIATE');authorization.receive('generated-original',{sourceId:'generated-source'});store.db.exec('COMMIT');
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   let sawOnTrace=false;

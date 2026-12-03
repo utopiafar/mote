@@ -46,7 +46,7 @@ import type {HostDependencies} from '../src/host.js';
 import {} from '../src/config.js';
 import {MediaAssets,MEDIA_CATALOG,dialogueCatalog,mediaModelIdentities} from '../src/media-assets.js';
 import {FUNASR_PINS,FUNASR_PROTOCOL,parseFunasrRequest,parseFunasrResponse,parseFunasrArchive,funasrDialogueOutput,type FunasrRequest} from '../src/funasr-contract.js';
-import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+import {authorizeFixtureModels,setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import type {FileDialogueCleanup} from '../src/file-recipes.js';
 
 const raw:Transcript={durationMs:3000,segments:[{startMs:0,endMs:1000,text:'使用扣迪斯插件。',words:[{startMs:0,endMs:300,text:'使用'},{startMs:300,endMs:700,text:'扣迪斯'},{startMs:700,endMs:1000,text:'插件。'}]},{startMs:1500,endMs:2500,text:'嗯，对，尚未完成。'}]};
@@ -475,11 +475,12 @@ test('A1-25: an image file received while off waits for the switch and processes
    return control.run(id,async authorizedSignal=>{const check=()=>{authorizedSignal.throwIfAborted();control.assertCurrent(request.connection);};check();const result=await task(authorizedSignal,check);check();return result;},signal);
   }) as ModelProcessingAuthority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
+ control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated image text'}]};};
  f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
  await f.processing.tick();assert.equal(calls,0,'closed switch sends no OCR or understanding request');assert.equal(f.files.detail(f.id).job?.error,'background_model_authorization_required');
  const due=()=>{f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+f.id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(f.id);};
- control.command({action:'on',revision:0,operationId:randomUUID()});due();await f.processing.tick();
+ control.command({action:'on',revision:control.view().revision,operationId:randomUUID()});due();await f.processing.tick();
  assert.equal(calls,1);assert.equal(f.files.detail(f.id).job?.state,'succeeded');assert.equal(f.files.chunks(f.id)[0].ocrText,'Generated image text');
 });
 
@@ -495,6 +496,7 @@ test('A1-26: an explicit owner retry processes one file immediately while the sw
  authority.ownerIntent=captureId=>{const id=control.currentId;if(id&&control.currentKind==='manual'){control.assertOwnerIntent(id,'capture:'+captureId);return id;}return undefined;};
  const f=await fixture(t,{file:{name:'generated-retry.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},modelAuthority:authority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
+ control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated explicit retry text'}]};};
  f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
  await f.processing.tick();assert.equal(calls,0);
@@ -1109,7 +1111,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  t.after(async()=>{held?.release();releasePreparation();releaseModels();try{await node.app.close();}finally{worker.closeAllConnections();await new Promise<void>(resolve=>worker.close(()=>resolve()));MEDIA_CATALOG.dialogue=previous;rmSync(directory,{recursive:true,force:true});}assert.deepEqual(errors,[],'worker boundary assertions must surface');});
  for(const file of files){mkdirSync(join(bundle,file.name.split('/')[0]),{recursive:true});writeFileSync(join(bundle,file.name),modelBytes);}
  if(!options.deferModels)await node.featureServices.mediaAssets.importBundle('dialogue',bundle);
- if(options.authorize!==false)await authorizeFixtureModels(node);
+ await setFixtureModelProcessing(node,options.authorize===false?'off':'on');
  node.sources.register({id:'generated-native-audio',name:'Generated native audio',kind:'upload',deviceId:'generated-native',platform:'import',retention:'archive'});
  const headers={authorization:'Bearer '+configuration.privateCredential.token};
  const save=async(change:(policy:any)=>void)=>{const v=node.processing.view(),policy=structuredClone(v.policy);change(policy);const response=await node.app.inject({method:'PUT',url:'/api/file-processing',headers,payload:{revision:v.revision,settings:v.settings,policy}});assert.equal(response.statusCode,200,response.body);};

@@ -26,7 +26,7 @@ import {createPluginControlPlatform,pluginControlDeclaration,type PluginCenter} 
 import {GitHubPluginReleases} from '../src/plugin-release.js';
 import {type PluginControlStore} from '../src/plugins/plugin-control-store.js';
 import {agentModelConnection} from '../src/model-authorization-host.js';
-import {authorizeFixtureModels,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
+import {authorizeFixtureModels,setFixtureModelProcessing,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 
 const scripts=fileURLToPath(new URL('../../../scripts/',import.meta.url));
 const token='generated-img03-worker-token-at-least-32-characters',revision='generated-img03-weights';
@@ -123,7 +123,7 @@ async function fixture(t:TestContext,options:{enabled?:boolean;authorize?:boolea
   central.perception.configurationChanged();
  };
  if(options.enabled!==false)await enable(true);
- if(options.authorize!==false)await authorizeFixtureModels(central);
+ await setFixtureModelProcessing(central,options.authorize===false?'off':'on');
  for(const sourceId of ['generated-import','generated-sync','generated-parent'])central.sources.register({id:sourceId,name:sourceId,kind:sourceId==='generated-sync'?'local-files':'upload',deviceId:'generated-img03-device',platform:'import',retention:'archive'});
  const image=async(text=true,orientation=1):Promise<Image>=>{
   const base=sharp({create:{width:160,height:80,channels:3,background:images.length%2?'#aabbcc':'#bbccdd'}});
