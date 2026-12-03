@@ -21,6 +21,13 @@ function denyLastTable(store:Store){
  store.db.setAuthorizer((code,name)=>code===constants.SQLITE_CREATE_TABLE&&name==='background_model_step_authority'?constants.SQLITE_DENY:constants.SQLITE_OK);
 }
 
+test('opening a vault with the previous revision-zero seed preserves its saved switch',t=>{
+ const f=fixture(t),existing={revision:0,state:'off',excludedSourceIds:[]};
+ f.store.db.exec('CREATE TABLE background_model_authorization(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)');
+ f.store.db.prepare('INSERT INTO background_model_authorization(id,json) VALUES(1,?)').run(JSON.stringify(existing));
+ assert.deepEqual(f.open().view(),existing);
+});
+
 for(const nested of [false,true])test(`background constructor last-table denial rolls back its owner${nested?' within a caller savepoint':''}`,t=>{
  const f=fixture(t),{store}=f,db=store.db;
  db.exec('CREATE TABLE generated_outer(value TEXT)');
