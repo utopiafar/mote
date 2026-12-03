@@ -24,7 +24,37 @@ export type MemoryOutputValidationCode=keyof typeof validationFeedback;
 
 /** Content-free locations and measurements, safe for ordinary diagnostics. Indices are zero-based. */
 export type MemoryCoverageLinkChange={rowIndex:number;action:'add'|'remove';candidateIndex:number};
-export type MemoryValidationDetails={workContract?:'range-evaluation@1';candidateIndex?:number;spanIndex?:number;evidenceId?:string;declaredOffset?:number;declaredLength?:number;quoteLength?:number;sourceLength?:number;authorizedMatches?:number;maxItems?:number;fieldPath?:string;problem?:string;coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number};
+type QuoteIssueCode='quote_length_mismatch'|'quote_offset_mismatch'|'quote_not_found'|'quote_ambiguous'|'quote_range';
+export type MemoryQuoteIssue={candidateIndex:number;spanIndex:number;code:QuoteIssueCode};
+export type MemoryValidationDetails={
+  workContract?:'range-evaluation@1';candidateIndex?:number;spanIndex?:number;evidenceId?:string;
+  declaredOffset?:number;declaredLength?:number;quoteLength?:number;sourceLength?:number;authorizedMatches?:number;
+  maxItems?:number;fieldPath?:string;problem?:string;
+  coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number;quoteIssues?:MemoryQuoteIssue[];omittedQuoteIssues?:number;
+};
+
+/** A quote without an offset must occur at exactly one authorized UTF-16 position. */
+export function locateMemoryQuote(text:string,quote:string,offset:number|undefined,length:number,ranges:readonly {offset:number;length:number}[]):
+  {offset:number}|{code:QuoteIssueCode;message:string;authorizedMatches?:number} {
+  if(length!==quote.length)return {code:'quote_length_mismatch',message:'Memory quote length differs from its UTF-16 length'};
+  if(offset===undefined){
+    const positions=new Set<number>();
+    for(const range of ranges){
+      for(let at=text.indexOf(quote,range.offset);at>=0&&at+length<=range.offset+range.length;at=text.indexOf(quote,at+1)){
+        positions.add(at);
+        if(positions.size>1)return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:2};
+      }
+    }
+    if(!positions.size)return {code:text.includes(quote)?'quote_range':'quote_not_found',message:'Memory quote has no exact match within the supplied segment',authorizedMatches:0};
+    return {offset:[...positions][0]};
+  }
+  if(text.slice(offset,offset+length)!==quote){
+    if(!text.includes(quote))return {code:'quote_not_found',message:'Memory quote is not an exact substring of original evidence'};
+    return {code:'quote_offset_mismatch',message:'Memory quote does not match original evidence at the declared offset'};
+  }
+  if(!ranges.some(range=>range.offset<=offset&&offset+length<=range.offset+range.length))return {code:'quote_range',message:'Memory quote is outside the supplied segment'};
+  return {offset};
+}
 
 /** Schema-owned locations only; never echo arbitrary keys, bad values or model text. */
 const fields=new Set('memories domain relations admission layer reason scope attribution relatedMemoryIds coding kind applicability validation validFrom validUntil title statement uncertainty evidenceIds evidence id offset length quote citationIds coverage key state candidateIndexes contextRefs question prompt choices label answer capacity saturated memoryId fingerprint version summary memoryCandidates workRecords requirements constraints decisions results openItems artifactRefs events occurredAt actor status basis sourceTime ref actionCues'.split(' '));
@@ -34,6 +64,12 @@ function candidateEvidenceLimitAffectsCoverage(code:MemoryOutputValidationCode,d
   /^memories\[\d+\]\.(?:evidenceIds|evidence)$/.test(details.fieldPath??'');
 }
 export function memoryValidationInstruction(code:MemoryOutputValidationCode,details:MemoryValidationDetails,complete=true){
+ if(details.quoteIssues?.length){
+  const locations=details.quoteIssues.map(issue=>'memories['+issue.candidateIndex+'].evidence['+issue.spanIndex+'] ('+issue.code+')');
+  const guidance=[...new Set(details.quoteIssues.map(issue=>issue.code))].map(issue=>validationFeedback[issue]).join(' ');
+  const omitted=details.omittedQuoteIssues?' Check the remaining quotes as well ('+details.omittedQuoteIssues+' additional errors).':'';
+  return 'Correct the following exact quote entries together. '+locations.join(', ')+'.'+omitted+' '+guidance+(complete?' Return the complete corrected object with all required fields and target keys.':'');
+ }
  if(code==='coverage'&&details.coverageLinks?.length){
   const changes=details.coverageLinks.map(link=>'coverage['+link.rowIndex+'] '+link.action+' candidate '+link.candidateIndex).join(', ');
   const omitted=details.omittedCoverageLinks?' Check the remaining rows against their original support as well ('+details.omittedCoverageLinks+' additional incorrect links).':'';
@@ -54,6 +90,12 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
 /** Only a host-owned existing row or exact quote can be repaired in isolation.
  * An identity change or a missing/cross-row contract goes through full validation. */
 export function memoryRepairScope(code:MemoryOutputValidationCode,details:MemoryValidationDetails):MemoryRepairScope|undefined {
+ const quotes=details.quoteIssues;
+ if(quotes?.length){
+  const index=quotes[0].candidateIndex;
+  if(details.omittedQuoteIssues||quotes.some(issue=>issue.candidateIndex!==index))return;
+  return {section:'memories',index,feedback:memoryValidationInstruction(code,details,false)};
+ }
  // A scoped patch can replace only one existing row in the previous answer.
  const links=details.coverageLinks;
  if(details.omittedCoverageLinks||links?.some(link=>link.rowIndex!==links[0].rowIndex))return;

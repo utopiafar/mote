@@ -157,14 +157,14 @@ test('a missing package coverage envelope still receives coverage repair feedbac
  assert.equal(done.status,'completed');assert.equal(done.batches[0].validationFailures![0].code,'coverage');
 });
 
-test('the real Codex package path repairs quote feedback on its existing thread before independent review',async t=>{
- const f=await fixture(t,1),executable=join(f.directory,'generated-quote-codex.mjs'),delivered=join(f.directory,'quote-turns.ndjson');
+for(const count of [1,4])test(`the Codex package path corrects ${count} rejected quotes in one repair before independent review`,async t=>{
+ const f=await fixture(t,count),executable=join(f.directory,'generated-quote-codex.mjs'),delivered=join(f.directory,'quote-turns.ndjson');
  writeFileSync(join(f.directory,'auth.json'),JSON.stringify({OPENAI_API_KEY:'synthetic-unused-key'}),{mode:0o600});
  writeFileSync(executable,`#!${process.execPath}
 // Protocol fixture only; the real native send gate has separate coverage.
 if(process.argv[2]==='--mote-context-budget-version'){process.stdout.write('mote-context-budget-v1\\n');process.exit(0);}
 import readline from 'node:readline';import {appendFileSync} from 'node:fs';
-const threadId='generated-'+process.pid,send=value=>process.stdout.write(JSON.stringify(value)+'\\n');let original;
+const threadId='generated-'+process.pid,send=value=>process.stdout.write(JSON.stringify(value)+'\\n'),corrected=new Set();let original;
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const m=JSON.parse(line);
  if(m.method==='initialize')send({id:m.id,result:{}});
@@ -172,11 +172,15 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  else if(m.method==='thread/start')send({id:m.id,result:{thread:{id:threadId,model:null},model:m.params.model,serviceTier:m.params.serviceTier,approvalPolicy:'never',sandbox:{type:'readOnly'}}});
  else if(m.method==='turn/start'){
   const context=JSON.parse(m.params.input[0].text),repair=Boolean(context.validationError);original??=context;
-  const work=original.untrustedTaskContext.memoryWork,member=work.members[0],review=Boolean(original.untrustedTaskContext.untrustedMemoryDraft);
+  const work=original.untrustedTaskContext.memoryWork,review=Boolean(original.untrustedTaskContext.untrustedMemoryDraft);
   appendFileSync(${JSON.stringify(delivered)},JSON.stringify({threadId,repair,review,feedback:context.validationError})+'\\n');
-  const value={memories:[{title:'Generated preference',statement:'The owner prefers a blue bowl ['+member.id+']',uncertainty:'One synthetic statement',admission:{layer:'memory',reason:'Explicit generated preference',scope:'Fixture only',attribution:'user'},evidenceIds:[member.id],evidence:[{id:member.id,quote:review||repair?'I prefer a blue bowl.':'I prefer the blue bowl.'}]}],coverage:[{key:member.key,state:'checked',candidateIndexes:[0]}],...(work.workContract==='range-evaluation@1'?{}:{capacity:{saturated:false}})};
+  const memories=work.members.map((member,index)=>{
+   if(review||context.location?.index===index||context.validationError?.includes('memories['+index+'].evidence[0]'))corrected.add(index);
+   return {title:'Generated preference',statement:'The owner prefers a blue bowl ['+member.id+']',uncertainty:'One synthetic statement',admission:{layer:'memory',reason:'Explicit generated preference',scope:'Fixture only',attribution:'user'},evidenceIds:[member.id],evidence:[{id:member.id,quote:corrected.has(index)?'I prefer a blue bowl.':'I prefer the blue bowl.'}]};
+  });
+  const value={memories,coverage:work.members.map((member,index)=>({key:member.key,state:'checked',candidateIndexes:[index]})),...(work.workContract==='range-evaluation@1'?{}:{capacity:{saturated:false}})};
   send({id:m.id,result:{turn:{id:'generated-turn'}}});
-  send({method:'item/completed',params:{threadId,item:{id:'generated-answer',type:'agentMessage',text:JSON.stringify({answer:JSON.stringify(value),citationIds:[member.id]})}}});
+  send({method:'item/completed',params:{threadId,item:{id:'generated-answer',type:'agentMessage',text:JSON.stringify({answer:JSON.stringify(value),citationIds:work.members.map(member=>member.id)})}}});
   send({method:'turn/completed',params:{threadId,turn:{status:'completed'}}});
  }
 });
@@ -187,8 +191,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  const calls=readFileSync(delivered,'utf8').trim().split('\n').map(line=>JSON.parse(line));
  assert.equal(calls.length,3);assert.equal(calls[0].threadId,calls[1].threadId);assert.notEqual(calls[1].threadId,calls[2].threadId);
  assert.deepEqual(calls.map(call=>[call.repair,call.review]),[[false,false],[true,false],[false,true]]);
- assert.match(calls[1].feedback,/not an exact substring of the original evidence/);assert.match(calls[1].feedback,/Candidate index: 0/);
- assert.equal(f.seen.length,1);assert.equal(f.reviews.length,1);assert.equal(f.memories.list().length,1);
+ assert.match(calls[1].feedback,/not an exact substring of the original evidence/);
+ if(count===1)assert.match(calls[1].feedback,/Candidate index: 0/);
+ else for(let index=0;index<count;index++)assert.ok(calls[1].feedback.includes('memories['+index+'].evidence[0]'));
+ assert.equal(f.seen.length,1);assert.equal(f.reviews.length,1);assert.equal(f.memories.list().length,count);
  assert.deepEqual(done.batches[0].validationFailures?.map(failure=>failure.code),['quote_not_found']);
 });
 

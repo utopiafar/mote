@@ -22,7 +22,7 @@ const spanSchema=z.object({id:z.string().uuid(),offset:z.number().int().min(0).m
 });
 export const claimSchema=z.object({domain:z.enum(['personal','coding']).optional(),relations:z.array(memoryRelationSchema).max(20).optional(),admission:memoryAdmissionSchema.optional(),contextPriority:z.literal('standing').optional(),relatedMemoryIds:z.array(z.string().uuid()).max(50).optional(),coding:codingMemorySchema.optional(),kind:z.enum(['episodic','semantic','procedural']).optional(),validFrom:z.string().datetime({offset:true}).optional(),validUntil:z.string().datetime({offset:true}).optional(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:z.string(),evidenceIds:z.array(z.string().uuid()).min(1).max(30),evidence:z.array(spanSchema).min(1).max(30).optional()}).strict();
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
+import {locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
@@ -274,6 +274,9 @@ export class MemoryStore {
         const record=evidenceById.get(id);
         if(!record||!current.get(id)||memoryEvidenceFingerprint(record)!==expected)throw new StoreError('Memory evidence changed during extraction',409);
       }
+      const quoteIssues:MemoryQuoteIssue[]=[];
+      let omittedQuoteIssues=0;
+      let firstQuoteFailure:MemoryOutputValidationError|undefined;
       const validateClaims=()=>parsed.data.memories.map((m,candidateIndex)=>{
         if((!m.admission||!m.evidence))throw new MemoryOutputValidationError('schema','Admission and exact evidence are required');
         if(m.contextPriority&&m.admission.layer!=='memory')throw new MemoryOutputValidationError('schema','Standing context requires selected memory, not an observation');
@@ -300,8 +303,9 @@ export class MemoryStore {
         if(m.coding?.scope==='shared'&&!['principle','preference'].includes(m.coding.kind))throw new MemoryOutputValidationError('schema','Only principles and preferences can be shared');
         const scopeRefs=[...new Map([...records.values()].flatMap(r=>{const c=r.provenance?.document?.coding;if(r.source==='note'&&r.metadata?.memoryCorrection)return r.metadata.memoryCorrection.scopeRefs.map(scope=>[JSON.stringify(scope),scope] as const);return c?[[JSON.stringify([r.provenance?.sourceId,r.deviceId,c.provider,c.sessionId,c.projectKey,c.branch]),{sourceId:r.provenance?.sourceId,deviceId:r.deviceId,provider:c.provider,sessionId:c.sessionId,projectKey:c.projectKey,...(c.projectName?{projectName:c.projectName}:{}),...(c.projectIdentity?{projectIdentity:c.projectIdentity}:{}),...(c.repositoryKey?{repositoryKey:c.repositoryKey}:{}),...(c.branch?{branch:c.branch}:{})}] as const]:[]})).values()];
         const evidence:MemoryEvidence[]=[];
-        if(m.evidence){
-          for(const [spanIndex,span] of m.evidence.entries()){
+        const spans=m.evidence;
+        if(spans){
+          for(const [spanIndex,span] of spans.entries()){
             const record=records.get(span.id);
             if(span.image){
               const selector=span.image,locator=memoryImageLocator(this.store,span.id);
@@ -311,29 +315,20 @@ export class MemoryStore {
             }
             if(memoryImageLocator(this.store,span.id)||memoryImageInterpretation(this.store,span.id))throw new MemoryOutputValidationError('image_evidence','Image locators and model interpretations are navigation, not verbatim original text',{candidateIndex,spanIndex,evidenceId:span.id});
             const quote=span.quote!,length=span.length??quote.length;
-            let offset=span.offset;
             const details:MemoryValidationDetails={candidateIndex,spanIndex,evidenceId:span.id,declaredOffset:span.offset,declaredLength:span.length,quoteLength:quote.length,sourceLength:record?.ocrText.length};
-            const reject=(code:MemoryOutputValidationCode,message:string):never=>{throw new MemoryOutputValidationError(code,message,details);};
-            if(!record)reject('quote_evidence_undeclared','Memory quote references evidence not declared by this candidate');
-            if(length!==quote.length)reject('quote_length_mismatch','Memory quote length differs from its UTF-16 length');
-            const text=record!.ocrText,ranges=options.evidenceRanges?.filter(r=>r.id===span.id)??[{offset:0,length:text.length}];
-            if(offset===undefined){
-              // Exact, scope-limited addressing only; never fuzzy matching or semantic repair.
-              const positions=new Set<number>();
-              for(const range of ranges){for(let at=text.indexOf(quote,range.offset);at>=0&&at+length<=range.offset+range.length;at=text.indexOf(quote,at+1)){positions.add(at);if(positions.size>1)break;}if(positions.size>1)break;}
-              details.authorizedMatches=positions.size; // Capped at 2 (multiple).
-              if(!positions.size)reject(text.includes(quote)?'quote_range':'quote_not_found','Memory quote has no exact match within the supplied segment');
-              if(positions.size>1)reject('quote_ambiguous','Memory quote matches multiple authorized positions');
-              offset=[...positions][0];
+            if(!record)throw new MemoryOutputValidationError('quote_evidence_undeclared','Memory quote references evidence not declared by this candidate',details);
+            const ranges=options.evidenceRanges?.filter(range=>range.id===span.id)??[{offset:0,length:record.ocrText.length}];
+            const match=locateMemoryQuote(record.ocrText,quote,span.offset,length,ranges);
+            if('code' in match){
+              if(match.authorizedMatches!==undefined)details.authorizedMatches=match.authorizedMatches;
+              firstQuoteFailure??=new MemoryOutputValidationError(match.code,match.message,details);
+              if(quoteIssues.length<32)quoteIssues.push({candidateIndex,spanIndex,code:match.code});
+              else omittedQuoteIssues++;
+              continue;
             }
-            if(text.slice(offset,offset+length)!==quote){
-              if(!text.includes(quote))reject('quote_not_found','Memory quote is not an exact substring of original evidence');
-              reject('quote_offset_mismatch','Memory quote does not match original evidence at the declared offset');
-            }
-            if(!ranges.some(range=>range.offset<=offset!&&offset!+length<=range.offset+range.length))reject('quote_range','Memory quote is outside the supplied segment');
-            evidence.push(reference(record!,{offset,length,quote}));
+            evidence.push(reference(record,{offset:match.offset,length,quote}));
           }
-          const missingId=ids.find(id=>!evidence.some(e=>e.id===id));
+          const missingId=ids.find(id=>!spans.some(span=>span.id===id));
           if(missingId)throw new MemoryOutputValidationError('missing_quote','Every memory evidence ID needs a matching quote',{candidateIndex,evidenceId:missingId});
         }else for(const id of ids){const ranges=options.evidenceRanges?.filter(range=>range.id===id);if(ranges?.length)for(const range of ranges)evidence.push(reference(records.get(id)!,{offset:range.offset,length:range.length}));else evidence.push(reference(records.get(id)!));}
         for(const relation of m.relations??[]){
@@ -347,6 +342,11 @@ export class MemoryStore {
         return {...m,admission:m.admission!,evidenceIds:ids,evidence,domain,...(scopeRefs.length?{scopeRefs}:{})};
       });
       const claims=(this.validatedClaims.get(cacheKey) as ReturnType<typeof validateClaims>|undefined)??validateClaims();
+      if(firstQuoteFailure){
+        if(quoteIssues.length>1)firstQuoteFailure.details.quoteIssues=quoteIssues;
+        if(omittedQuoteIssues)firstQuoteFailure.details.omittedQuoteIssues=omittedQuoteIssues;
+        throw firstQuoteFailure;
+      }
       if(!this.validatedClaims.has(cacheKey)){
         if(this.validatedClaims.size>=16)this.validatedClaims.delete(this.validatedClaims.keys().next().value!);
         this.validatedClaims.set(cacheKey,claims);
