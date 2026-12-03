@@ -86,7 +86,10 @@ type CardRow={seq:number;id:string;cursor_key:string;kind:z.infer<typeof cardKin
 type VersionRow={seq:number;card_id:string;version:string;request_hash:string;state:'open'|'resolved';stale:number;private_json:string|null;created_at:string};
 type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&{historicalEvidenceIds?:string[]};
 type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[]};
-type ReviewEvidence={current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>};
+type ReviewEvidence={
+ current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>;
+ checks?:{groups:Map<string,boolean>;referenceSources:Set<string>;contentSources:Set<string>};
+};
 type FeedbackRow={seq:number;version:string;action:Exclude<AssistantCardFeedback['action'],'read'>;stale:number;private_json:string|null;created_at:string};
 type NotificationCandidate={id:string;revision:number;title:string;reason:string;state:CardRow['state'];readAt:string|null;
  feedback:{action:FeedbackRow['action'];until?:string;createdAt:string}[];origin:string;currentVersionAt:string};
@@ -128,6 +131,17 @@ export class AssistantCards {
   return ids.flatMap(id=>records.get(id)??[]);
  }
  private valid(ids:readonly string[],scope:QueryScope,historical=false,sourceIds:readonly string[]=[],review?:ReviewEvidence):boolean{
+  // The internal review owns one scope and one SQLite snapshot. Authority
+  // can depend on the complete group of originals, including its source pins.
+  if(!review?.checks)return this.validateEvidence(ids,scope,historical,sourceIds,review);
+  const key=JSON.stringify([historical,ids,sourceIds]);
+  const previous=review.checks.groups.get(key);
+  if(previous!==undefined)return previous;
+  const allowed=this.validateEvidence(ids,scope,historical,sourceIds,review);
+  review.checks.groups.set(key,allowed);
+  return allowed;
+ }
+ private validateEvidence(ids:readonly string[],scope:QueryScope,historical:boolean,sourceIds:readonly string[],review?:ReviewEvidence):boolean{
   // Empty selections remain empty, including cards with no evidence.
   if(scope.kind==='selection'&&((scope.sourceIds&&scope.sourceIds.length===0)||(scope.evidenceIds&&scope.evidenceIds.length===0)))return false;
   if(this.reader.hasWithdrawnMemory(ids))return false;
@@ -147,9 +161,13 @@ export class AssistantCards {
   for(const record of records){
    if(record.privacy?.excluded||!withinEvidenceScope(record,scope))return false;
    const sourceId=record.provenance?.sourceId;
-   if(sourceId&&this.store.db.prepare(`SELECT 1 FROM source_connections WHERE id=? AND
-    (json_extract(json,'$.enabled')=0 OR (json_extract(json,'$.retention')='reference' AND ? IS NOT 'reference'))`)
-    .get(sourceId,record.provenance?.layer??null))return false;
+   const checked=record.provenance?.layer==='reference'?review?.checks?.referenceSources:review?.checks?.contentSources;
+   if(sourceId&&!checked?.has(sourceId)){
+    if(this.store.db.prepare(`SELECT 1 FROM source_connections WHERE id=? AND
+     (json_extract(json,'$.enabled')=0 OR (json_extract(json,'$.retention')='reference' AND ? IS NOT 'reference'))`)
+     .get(sourceId,record.provenance?.layer??null))return false;
+    checked?.add(sourceId);
+   }
    if(scope.kind==='selection'&&scope.sourceIds!==undefined&&(!record.provenance?.sourceId||!scope.sourceIds.includes(record.provenance.sourceId)))return false;
    if(selected&&!selected.has(record.id))return false;
   }
@@ -663,7 +681,7 @@ export class AssistantCards {
   return this.transaction(()=>{
    // Cards and earlier feedback often share originals. Keep their canonical
    // reads within this transaction and scope, with separate historical reads.
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map()};
+   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set()}};
    const items:(ReturnType<AssistantCards['cardContent']>&{disclosureDependencies:{version:1;complete:true;ids:string[]};sourceContextDependencies:SourceContextDeclaration[]})[]=[];let before=Number.MAX_SAFE_INTEGER;
    const result=(hasMore:boolean)=>({items:limit===undefined?items:items.slice(0,limit),hasMore,
     disclosureDependencies:{version:1 as const,complete:true as const,ids:[...new Set(items.flatMap(card=>card.disclosureDependencies.ids))].sort()},
