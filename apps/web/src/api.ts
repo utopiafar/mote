@@ -182,11 +182,26 @@ export async function readApiJson<T>(response:Response):Promise<T> {
   try{return await response.json() as T;}
   catch(error){if(error instanceof SyntaxError)throw new ApiError(moteText('中央响应格式无效，刷新后重试。'),response.status,undefined,'invalid_response');throw error;}
 }
+export type ConditionalReadResult<T> = { status: 200; data: T; etag?: string } | { status: 304; etag?: string };
 export function createApi(connection: Connection, onUnauthorized?: () => void, isCurrentConnection: () => boolean = () => true) {
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await raw(path, init);
     try { return await readApiJson<T>(response); }
     catch(error) { log('api.response_invalid','warn',{route:routeCategory(path),errorName:safeErrorName(error),status:response.status});throw error; }
+  }
+  async function requestConditional<T>(path: string, init: RequestInit & { etag?: string } = {}): Promise<ConditionalReadResult<T>> {
+    const { etag, ...rest } = init;
+    const headers = etag ? { ...rest.headers, 'If-None-Match': etag } : rest.headers;
+    const response = await raw(path, { ...rest, ...(headers ? { headers } : {}) });
+    const nextEtag = response.headers.get('ETag') ?? undefined;
+    if (response.status === 304) return { status: 304, ...(nextEtag ? { etag: nextEtag } : {}) };
+    try {
+      const data = await readApiJson<T>(response);
+      return { status: 200, data, ...(nextEtag ? { etag: nextEtag } : {}) };
+    } catch (error) {
+      log('api.response_invalid', 'warn', { route: routeCategory(path), errorName: safeErrorName(error), status: response.status });
+      throw error;
+    }
   }
   async function raw(path: string, init: RequestInit = {}) {
     const modelOperation = init.method?.toUpperCase() === 'POST' && ['/api/insights', '/api/memories/extract'].includes(path);
@@ -225,7 +240,7 @@ export function createApi(connection: Connection, onUnauthorized?: () => void, i
     log('api.request_completed','debug',{route,method,status:response.status,elapsedMs:performance.now()-started});
     return response;
   }
-  return { request, raw };
+  return { request, raw, requestConditional };
 }
 export type Api = ReturnType<typeof createApi>;
 export function queryString(

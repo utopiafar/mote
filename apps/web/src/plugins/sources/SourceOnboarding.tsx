@@ -4,7 +4,7 @@ import {moteText} from '@mote/shared/i18n';
 import {ApiError,errorMessage,type Api} from '../../api';
 import {failureMessage} from '../../failure-message';
 import {Loading} from '../../Loading';
-import {resources} from '../../resource-cache';
+import {FEATURE_INVENTORY_POLL_MS,resources} from '../../resource-cache';
 import {useResource} from '../../useResource';
 import type {Material} from '../../Materials';
 import {FileRetentionNote,fileRetentionLabel} from '../reader/FileStatus';
@@ -66,7 +66,7 @@ function sourceCanProvideBody(source:SourceConnection|undefined){
 }
 /** Starts an onboarding run through the owner's existing command route. */
 export function SourceOnboarding({api,sources,onAdd,loading=false}:{api:Api;sources:SourceConnection[];onAdd?:()=>void;loading?:boolean}){
- const features=useResource<FeatureInventory>(api,'/api/features',5000);
+ const features=useResource<FeatureInventory>(api,'/api/features',FEATURE_INVENTORY_POLL_MS);
  const supported=features.error===undefined&&typeof features.data!=='undefined'&&featureRequirementsAvailable(onboardingCapabilities,features.data);
  const authorization=useResource<{authorization:{state:'on'|'off';excludedSourceIds:string[]}}>(api,supported?'/api/model-authorization':null);
  const [sourceFilter,setSourceFilter]=useState('');

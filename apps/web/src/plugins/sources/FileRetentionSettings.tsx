@@ -3,13 +3,13 @@ import {featureRequirementsAvailable,type FeatureInventory,type SourceConnection
 import {moteText} from '@mote/shared/i18n';
 import {type Api,errorMessage} from '../../api';
 import {useResource} from '../../useResource';
-import {resources} from '../../resource-cache';
+import {FEATURE_INVENTORY_POLL_MS,resources} from '../../resource-cache';
 import {FileRetentionNote,fileRetentionLabel} from '../reader/FileStatus';
 
 /** Keep an explicit draft attached to this Api/source, rather than resetting
  * it whenever status polling returns a fresh source object. */
 export function FileRetentionSettings({api,source}:{api:Api;source:SourceConnection}){
- const inventory=useResource<FeatureInventory>(api,'/api/features',5000);
+ const inventory=useResource<FeatureInventory>(api,'/api/features',FEATURE_INVENTORY_POLL_MS);
  const [draft,setDraft]=useState<{api:Api;sourceId:string;retention:SourceConnection['retention']}>(),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const request=useRef<AbortController|null>(null);
  useEffect(()=>{setBusy(false);setError('');return()=>{request.current?.abort();request.current=null;};},[api,source.id]);

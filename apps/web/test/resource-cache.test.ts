@@ -149,3 +149,74 @@ test('nav-managed collections survive tab-switch unmount without refetching unti
  await turn();
  offUnmanagedAgain();
 });
+
+test('Resource reuses cached data on 304 via requestConditional, drops ETag on retire/revocation, and plugins revision invalidates features',async t=>{
+ const {ApiError,createApi}=await import('../src/api.js');
+ const {invalidateNavigationResources}=await import('../src/resource-cache.js');
+ const sentEtags:(string|undefined)[]=[];
+ let mode:'v1'|'304'|'v2'|'403'='v1';
+ const api={
+  request:async()=>{throw Error('requestConditional should be used when available');},
+  requestConditional:async(_path:string,init?:RequestInit&{etag?:string})=>{
+   sentEtags.push(init?.etag);
+   if(mode==='403')throw new ApiError('forbidden',403);
+   if(mode==='304')return {status:304 as const,etag:'W/"e1"'};
+   if(mode==='v2')return {status:200 as const,data:{revision:2},etag:'W/"e2"'};
+   return {status:200 as const,data:{revision:1},etag:'W/"e1"'};
+  },
+ } as unknown as Api;
+
+ const cache=resources(api),features=cache.get<{revision:number}>('/api/features'),presentation=cache.get<{revision:number}>('/api/plugins/presentation');
+ const offFeatures=features.subscribe(()=>{}),offPres=presentation.subscribe(()=>{});
+ await turn();
+ const firstRef=features.getSnapshot().data;
+ assert.deepEqual(firstRef,{revision:1});
+ assert.deepEqual(sentEtags,[undefined,undefined]);
+
+ // 304 keeps exact object reference and sends stored ETag.
+ mode='304';
+ features.refresh();
+ await turn();
+ assert.equal(features.getSnapshot().data,firstRef,'304 must preserve cached object reference');
+ assert.equal(sentEtags.at(-1),'W/"e1"');
+
+ // Plugins revision change invalidates both /api/features and /api/plugins/presentation.
+ mode='v2';
+ const base={revisions:{library:'l1',cards:'c1',commitments:'k1',matters:'m1',memory:'mem1',sources:'s1',plugins:'p1'},badges:{ideas:0,connections:false}};
+ invalidateNavigationResources(api,base,{...base,revisions:{...base.revisions,plugins:'p2'}});
+ await turn();
+ assert.deepEqual(features.getSnapshot().data,{revision:2});
+ assert.deepEqual(presentation.getSnapshot().data,{revision:2});
+
+ // Retire drops stored ETag so the next refresh is unconditional.
+ features.invalidate(true);
+ await turn();
+ assert.equal(sentEtags.at(-1),undefined,'retire must drop stored ETag');
+
+ // Revocation (403) clears both cached data and stored ETag.
+ mode='403';
+ features.refresh();
+ await turn();
+ assert.equal(features.getSnapshot().data,undefined);
+ mode='v1';
+ features.refresh();
+ await turn();
+ assert.equal(sentEtags.at(-1),undefined,'403 revocation must clear stored ETag');
+ offFeatures();offPres();
+
+ // Wire-level createApi.requestConditional forwards If-None-Match and decodes 200 vs 304.
+ const seenHeaders:Record<string,string>[]=[];
+ let wireCall=0;
+ t.mock.method(globalThis,'fetch',async(_url:unknown,init?:RequestInit)=>{
+  seenHeaders.push((init?.headers??{}) as Record<string,string>);
+  if(++wireCall===1)return new Response(JSON.stringify({ok:true}),{status:200,headers:{'content-type':'application/json',ETag:'W/"wire-1"'}});
+  return new Response(null,{status:304,headers:{ETag:'W/"wire-1"'}});
+ });
+ const realApi=createApi({token:'generated-owner-token'});
+ const r1=await realApi.requestConditional<{ok:boolean}>('/api/features');
+ assert.deepEqual(r1,{status:200,data:{ok:true},etag:'W/"wire-1"'});
+ assert.equal(seenHeaders[0]!['If-None-Match'],undefined);
+ const r2=await realApi.requestConditional<{ok:boolean}>('/api/features',{etag:r1.etag});
+ assert.deepEqual(r2,{status:304,etag:'W/"wire-1"'});
+ assert.equal(seenHeaders[1]!['If-None-Match'],'W/"wire-1"');
+});

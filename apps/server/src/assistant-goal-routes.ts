@@ -2,6 +2,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {goalCreateInputSchema,queryScopeSchema} from '@mote/shared';
 import {z} from 'zod';
 import type {AssistantGoals} from './assistant-goals.js';
+import {sendConditionalJson} from './http-etag.js';
 
 const scopeParam=z.string().max(16000).transform((raw,context)=>{
  try{return queryScopeSchema.parse(JSON.parse(raw));}
@@ -20,8 +21,7 @@ export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick
  app.get('/api/assistant/goals',async(request,reply)=>{
   owner(request);
   const query=z.object({group:z.enum(['matter','person']),scope:scopeParam,tz:timeZone.optional()}).strict().parse(request.query);
-  reply.header('Cache-Control','no-store');
-  return goals.view({group:query.group,scope:query.scope,...(query.tz?{timeZone:query.tz}:{})});
+  return sendConditionalJson(request,reply,goals.view({group:query.group,scope:query.scope,...(query.tz?{timeZone:query.tz}:{})}));
  });
  app.get('/api/assistant/goals/todos/:id',async(request,reply)=>{
   owner(request);

@@ -5,10 +5,11 @@ import type {HomeEntry,PageEntry,PageProps} from '../../features/types';
 import type {BuiltinWebPlugin} from '../types';
 import {agentInspectorRoute} from './routes';
 
-const AgentAccessPage=React.lazy(()=>import('./index').then(module=>({default:module.AgentAccessPage})));
+const loadAgentAccess=()=>import('./index').then(module=>({default:module.AgentAccessPage}));
+const AgentAccessPage=React.lazy(loadAgentAccess);
 
 const pages:PageEntry[]=[
-  {id:'agentView',route:agentInspectorRoute,aliases:['agent'],section:'connections',label:moteText('Agent 视角'),featureId:'mote.agent-view',render:(props:PageProps)=><AgentAccessPage {...props}/>},
+  {id:'agentView',route:agentInspectorRoute,aliases:['agent'],section:'connections',label:moteText('Agent 视角'),featureId:'mote.agent-view',preload:()=>{void loadAgentAccess().catch(()=>undefined);},render:(props:PageProps)=><AgentAccessPage {...props}/>},
 ];
 
 // Keep this small, read-only entry in the home bundle. An already-open home

@@ -3,6 +3,7 @@ import {featureRequirementsAvailable,type FeatureInventory,type QueryScope} from
 import {moteText} from '@mote/shared/i18n';
 import {ApiError,dateTime,errorMessage,type Api} from '../../api';
 import {useResource} from '../../useResource';
+import {FEATURE_INVENTORY_POLL_MS} from '../../resource-cache';
 import {ErrorNotice} from '../../shell-components';
 import {Loading} from '../../Loading';
 import {useForegroundResources} from '../../useForegroundResources';
@@ -24,7 +25,7 @@ export function useAssistantRead<T>(api:Api,path:string|null,revision?:unknown){
  return {...read,data:validity.current.failed?undefined:read.data};
 }
 export function useAssistantCapabilities(api:Api){
- const read=useResource<FeatureInventory>(api,'/api/features',5000);useForegroundResources(api,['/api/features']);
+ const read=useResource<FeatureInventory>(api,'/api/features',FEATURE_INVENTORY_POLL_MS);useForegroundResources(api,['/api/features']);
  return (id:string)=>read.error===undefined&&Array.isArray(read.data?.capabilities)&&featureRequirementsAvailable([id],read.data);
 }
 export function useAssistantCommand(api:Api,onSaved:()=>void){

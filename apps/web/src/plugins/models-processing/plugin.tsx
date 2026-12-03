@@ -3,8 +3,10 @@ import React from 'react';
 import type {PageEntry,PageProps} from '../../features/types';
 import type {BuiltinWebPlugin} from '../types';
 
-const ServerSettings=React.lazy(()=>import('../../ServerSettings').then(module=>({default:module.ServerSettings})));
-const LazyProcessing=React.lazy(()=>import('./Processing').then(module=>({default:module.Processing})));
+const loadServerSettings=()=>import('../../ServerSettings').then(module=>({default:module.ServerSettings}));
+const loadProcessing=()=>import('./Processing').then(module=>({default:module.Processing}));
+const ServerSettings=React.lazy(loadServerSettings);
+const LazyProcessing=React.lazy(loadProcessing);
 const modelSettingsStyles=new URL('../../model-settings.css?no-inline',import.meta.url).href;
 const processingStyles=new URL('../../processing.css?no-inline',import.meta.url).href;
 const modelStyles=[
@@ -22,6 +24,7 @@ const pages:PageEntry[]=[
     section:'system',
     order:4,
     featureId:'mote.models',
+    preload:()=>{void loadServerSettings().catch(()=>undefined);},
     render:({api,onPage,refresh}:PageProps)=><><link rel="stylesheet" href={modelSettingsStyles} precedence="default"/><ModelStyles/><ServerSettings api={api} onNavigate={onPage} onModelApplied={refresh}/></>,
   },
 ];
@@ -32,6 +35,7 @@ const processingPages:PageEntry[]=[
     route:'system/processing',
     label:moteText('技术执行记录'),
     featureId:'mote.processing',
+    preload:()=>{void loadProcessing().catch(()=>undefined);},
     render:({api,onPage}:PageProps)=><><link rel="stylesheet" href={processingStyles} precedence="default"/><ModelStyles/><LazyProcessing api={api} onNavigate={onPage}/></>,
   },
 ];

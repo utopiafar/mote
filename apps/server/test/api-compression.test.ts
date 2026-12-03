@@ -63,3 +63,48 @@ test('API responses >= 1 KiB negotiate zstd, br and gzip while keeping small and
  assert.equal(conn.statusCode,200);
  assert.equal(conn.headers['content-encoding'],undefined);
 });
+
+test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None-Match with bodyless 304, and change ETag after writes',async t=>{
+ const {app,headers}=await fixture(t);
+ const scope=encodeURIComponent(JSON.stringify({kind:'all'}));
+ const endpoints=[
+  '/api/features',
+  '/api/plugins/presentation',
+  '/api/plugins',
+  '/api/plugin-builds',
+  `/api/assistant/goals?scope=${scope}&group=matter`,
+  `/api/assistant/matters?scope=${scope}&limit=100`,
+ ];
+
+ for(const url of endpoints){
+  const first=await app.inject({url,headers:{...headers,'accept-encoding':'br'}});
+  assert.equal(first.statusCode,200,url);
+  assert.equal(first.headers['cache-control'],'no-store',url);
+  const etag=String(first.headers.etag??'');
+  assert.ok(etag.length>4,`expected ETag on ${url}, got ${etag}`);
+
+  const notModified=await app.inject({url,headers:{...headers,'accept-encoding':'br','if-none-match':etag}});
+  assert.equal(notModified.statusCode,304,`${url} should return 304 for matching ETag ${etag}`);
+  assert.equal(notModified.headers['cache-control'],'no-store',url);
+  assert.equal(notModified.rawPayload.byteLength,0,`${url} 304 must be bodyless`);
+ }
+
+ // Mutating goals must invalidate the previous ETag and return 200 with updated data.
+ const goalsUrl=`/api/assistant/goals?scope=${scope}&group=matter`;
+ const before=await app.inject({url:goalsUrl,headers});
+ assert.equal(before.statusCode,200);
+ const beforeEtag=String(before.headers.etag);
+
+ const created=await app.inject({
+  method:'POST',
+  url:'/api/assistant/goals',
+  headers:{...headers,'content-type':'application/json'},
+  payload:JSON.stringify({title:'Generated conditional goal'}),
+ });
+ assert.equal(created.statusCode,201,created.body);
+
+ const after=await app.inject({url:goalsUrl,headers:{...headers,'if-none-match':beforeEtag}});
+ assert.equal(after.statusCode,200,'mutated goals must not return 304');
+ assert.notEqual(String(after.headers.etag),beforeEtag);
+ assert.match(after.body,/Generated conditional goal/);
+});
