@@ -346,6 +346,33 @@ test('assistant cards retain scoped versions and feedback, resolve safely, and r
   assert.deepEqual(restricted.disclosureDependencies.ids,[current]);
   assert.deepEqual(reads,[[current,previous].sort()]);
  });
+ await t.test('one card review validates each shared evidence group once for each historical policy',async t=>{
+  const ids=[await capture('Generated shared review A'),await capture('Generated shared review B')].sort();
+  const selected=new Set<string>();
+  for(let index=0;index<6;index++){
+   const id=randomUUID(),card=publish(item(id,'shared-review',ids,'Generated grouped review'),undefined,all);
+   selected.add(id);
+   if(index<3)node.store.db.prepare('UPDATE assistant_card_versions SET stale=1 WHERE card_id=? AND version=?').run(id,card.version);
+  }
+  const original=EvidenceReader.prototype.contextDependenciesAllowed,checks:boolean[]=[];
+  let currentAllowed=true;
+  t.mock.method(EvidenceReader.prototype,'contextDependenciesAllowed',function(this:EvidenceReader,...args:Parameters<typeof original>){
+   if(args[0].length===ids.length&&ids.every((id,index)=>id===args[0][index])){
+    checks.push(Boolean(args[2]));
+    if(!args[2]&&!currentAllowed)return false;
+   }
+   return original.apply(this,args);
+  });
+  const reviewed=(scope:QueryScope)=>cards.review(scope).items.filter(card=>selected.has(card.id));
+  assert.equal(reviewed(all).length,6);
+  assert.deepEqual(checks.sort(),[false,true]);
+  checks.length=0;currentAllowed=false;
+  const available=reviewed(all);
+  assert.equal(available.length,3);assert.ok(available.every(card=>card.evidenceStale));
+  assert.deepEqual(checks.sort(),[false,true],'a new review rechecks denial, separately from historical access');
+  currentAllowed=true;
+  assert.equal(reviewed({kind:'selection',evidenceIds:[ids[0]]}).length,0);
+ });
 });
 
 test('PF2-03 a page checks at most its size plus one among ten thousand cards',async t=>{
