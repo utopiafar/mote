@@ -1167,15 +1167,25 @@ export class MaterialStore {
       }
     }
 
-    // 3. File source-view excerpts pinned to exact requested (material_id, revision) and first 16 blocks in SQL.
+    // 3. File source-view excerpts pinned to exact requested (material_id, revision) with bounded payload projection.
     if(fileSourceItems.length&&extractFileExcerpt){
-      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
-        SELECT b.material_id,b.revision,b.idx,b.block_id,b.kind,b.format,b.member_ids,b.locator,b.mime_type,p.text payload
-        FROM req
-        JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
-        JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.idx<16
-        ORDER BY b.material_id,b.idx`).all(JSON.stringify(fileSourceItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;block_id:string;kind:'text'|'asset';format:string|null;member_ids:string;locator:string|null;mime_type:string|null;payload:string}[];
+      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?)),
+        ranked AS (
+          SELECT b.material_id,b.revision,b.idx,b.block_id,b.kind,b.format,b.member_ids,b.locator,b.mime_type,b.payload_hash,
+            ROW_NUMBER() OVER (PARTITION BY b.material_id ORDER BY b.idx) AS rn
+          FROM req
+          JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
+          WHERE b.idx<16 AND b.kind='text'
+        )
+        SELECT r.material_id,r.revision,r.idx,r.block_id,r.kind,r.format,r.member_ids,r.locator,r.mime_type,r.rn,
+          CASE
+            WHEN r.format IN ('json','speech-text') THEN CASE WHEN length(p.text)<=4096 THEN p.text ELSE NULL END
+            ELSE substr(p.text,1,256)
+          END AS payload
+        FROM ranked r
+        JOIN material_block_payloads p ON p.hash=r.payload_hash
+        WHERE r.rn<=4
+        ORDER BY r.material_id,r.idx`).all(JSON.stringify(fileSourceItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;block_id:string;kind:'text'|'asset';format:string|null;member_ids:string;locator:string|null;mime_type:string|null;rn:number;payload:string|null}[];
       const grouped=new Map<string,typeof rows>();
       for(const row of rows){
         const item=byId.get(row.material_id);
@@ -1185,17 +1195,23 @@ export class MaterialStore {
       }
       for(const item of fileSourceItems){
         const group=grouped.get(item.id)??[];
-        const excerpt=extractFileExcerpt(group.map(row=>({
-          id:row.block_id,
-          kind:row.kind,
-          ...(row.format?{format:row.format}:{}),
-          text:row.payload,
-          memberIds:JSON.parse(row.member_ids) as string[],
-          ...(row.locator?{locator:JSON.parse(row.locator) as Record<string,unknown>}:{}),
-          ...(row.mime_type?{asset:{hash:'',mimeType:row.mime_type}}:{}),
-        })));
+        let excerpt:string|undefined;
+        let unboundedStructured=false;
+        for(const row of group){
+          if(row.payload===null){unboundedStructured=true;break;}
+          excerpt=extractFileExcerpt([{
+            id:row.block_id,
+            kind:row.kind,
+            ...(row.format?{format:row.format}:{}),
+            text:row.payload,
+            memberIds:JSON.parse(row.member_ids) as string[],
+            ...(row.locator?{locator:JSON.parse(row.locator) as Record<string,unknown>}:{}),
+            ...(row.mime_type?{asset:{hash:'',mimeType:row.mime_type}}:{}),
+          }]);
+          if(excerpt!==undefined)break;
+        }
         if(excerpt!==undefined)ensure(item.ref).sourceExcerpt=excerpt;
-        else if(item.blockCount<=16)ensure(item.ref).sourceExcerpt='';
+        else if(!unboundedStructured&&group.length<4&&item.blockCount<=16)ensure(item.ref).sourceExcerpt='';
       }
     }
 

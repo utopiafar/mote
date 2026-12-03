@@ -194,4 +194,42 @@ test('browsePreviews filters material blocks by requested revision in SQL instea
   assert.equal(returnedBlockRows.length,1,'SQL query must load only the requested revision block row');
   assert.equal(returnedBlockRows[0]?.revision,current.revision);
  }finally{spy.mock.restore();}
+
+ // Large plain-text blocks must stay bounded in SQL (never loading megabytes for a 240-char excerpt),
+ // and oversized structured JSON blocks must omit sourceExcerpt so Web falls back lazily.
+ const hugePlain=f.node.materials.publish({
+  id:materialId('generated-source','huge-plain-file'),kind:'mote.file',schemaVersion:2,title:'huge.txt',
+  origin:{sourceId:'generated-source',externalId:'huge-plain-file',firstAt:'2026-10-21T03:00:00Z',lastAt:'2026-10-21T03:00:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:Array.from({length:16},(_,idx)=>({id:`chunk-${idx}`,kind:'text' as const,format:'plain',text:`Chunk ${idx}: `+'A'.repeat(40_000),memberIds:[original.id]})),
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ const hugeJson=f.node.materials.publish({
+  id:materialId('generated-source','huge-json-file'),kind:'mote.file',schemaVersion:2,title:'huge.json',
+  origin:{sourceId:'generated-source',externalId:'huge-json-file',firstAt:'2026-10-21T03:01:00Z',lastAt:'2026-10-21T03:01:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:[{id:'speech-0',kind:'text',format:'speech-text',text:JSON.stringify({text:'Speech '.repeat(1200)}),memberIds:[original.id]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ let totalPayloadChars=0;
+ const payloadSpy=t.mock.method(f.node.store.db,'prepare',(sql:string)=>{
+  const stmt=origPrepare(sql);
+  if(sql.includes('ranked')&&sql.includes('material_block_payloads')){
+   const origAll=stmt.all.bind(stmt);
+   stmt.all=((...args:Parameters<typeof origAll>)=>{
+    const rows=origAll(...args) as Array<{payload:string|null}>;
+    for(const row of rows)totalPayloadChars+=row.payload?.length??0;
+    return rows;
+   }) as typeof origAll;
+  }
+  return stmt;
+ });
+ try{
+  const {sourceMaterialFileExcerpt}=await import('../src/source-material-view.js');
+  const previews=f.node.materials.browsePreviews([hugePlain,hugeJson],sourceMaterialFileExcerpt);
+  assert.equal(previews.get(hugePlain.ref)?.sourceExcerpt?.length,240);
+  assert.match(previews.get(hugePlain.ref)!.sourceExcerpt!,/^Chunk 0: A+$/);
+  assert.equal(previews.get(hugeJson.ref)?.sourceExcerpt,undefined,'oversized structured JSON must defer to lazy /source-view');
+  assert.ok(totalPayloadChars<=1024,`expected bounded SQL payload <= 1024 chars, got ${totalPayloadChars}`);
+ }finally{payloadSpy.mock.restore();}
 });

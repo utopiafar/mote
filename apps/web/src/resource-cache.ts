@@ -17,9 +17,9 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
 /** Collection endpoints whose every mutation is deterministically reflected in
  * NavStateReader's revisions. Collections whose backing tables can mutate
  * independently (e.g. material_heads publications in /api/library/browse,
- * /api/library/catalog, /api/materials, background jobs) and single-item
- * details stay eagerly revalidated on remount so tab switches never show stale rows. */
-const navManagedCollectionPattern=/^\/api\/(?:capture-browser(?:\/(?:timeline|albums|album-images|sessions))?|captures|activity|source-items|memories|assistant-cards|assistant\/(?:commitments|matters)|sources|connectors|source-connectors|plugins|plugin-instances|plugin-center)(?:\?|$)/;
+ * /api/library/catalog, /api/materials, status-only /api/memories invalidations,
+ * background jobs) and single-item details stay eagerly revalidated on remount. */
+const navManagedCollectionPattern=/^\/api\/(?:capture-browser(?:\/(?:timeline|albums|album-images|sessions))?|captures|activity|source-items|assistant-cards|assistant\/(?:commitments|matters)|sources|connectors|source-connectors|plugins|plugin-instances|plugin-center)(?:\?|$)/;
 
 export function isNavManagedCollectionKey(key:string):boolean{
  return navManagedCollectionPattern.test(key);
