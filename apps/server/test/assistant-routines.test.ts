@@ -175,6 +175,7 @@ test('a failure after enqueue rolls back receipt, task and due advancement befor
 
 test('off, pause and empty selections admit no unauthorized model calls; admitted work drains on off',async t=>{
  const calls:QueryInput[]=[];const f=await fixture(t,async input=>{calls.push(input);return answer(input);});
+ f.command('off');
  await f.note('generated-scope');const rule=await f.create();f.setClock('2026-11-01T09:00:00Z');
  assert.equal(f.node.assistantRoutines.tick(),0);assert.equal(calls.length,0);
  f.command('on');const task=f.node.assistantRoutines.admit({ruleId:rule.id,revision:rule.revision,scheduledAt:rule.nextDue});f.command('off');

@@ -306,7 +306,7 @@ test('archive checkpoint intake reaches K4 through the current Material evidence
 });
 
 test('off withholds new work, and stop cancels admitted K4 work without re-admission',async t=>{
- const f=await fixture(t);await f.createSource();const id=await f.upsert('off','1');f.feed.tick();f.advance(11);
+ const f=await fixture(t);f.command('off');await f.createSource();const id=await f.upsert('off','1');f.feed.tick();f.advance(11);
  assert.equal(f.feed.ready().length,0);f.command('on');const task=f.feed.ready()[0].task;
  const job=f.feed.submit(task.id,{operationId:'generated-stop',requestId:'generated-stop',items:[{question:'Inspect generated input',evidenceIds:[id]}]},f.node.batchProcessing);
  f.command('stop');assert.equal(f.node.batchProcessing.progress(job.id).task.state,'cancelled');

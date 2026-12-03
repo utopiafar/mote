@@ -475,11 +475,12 @@ test('A1-25: an image file received while off waits for the switch and processes
    return control.run(id,async authorizedSignal=>{const check=()=>{authorizedSignal.throwIfAborted();control.assertCurrent(request.connection);};check();const result=await task(authorizedSignal,check);check();return result;},signal);
   }) as ModelProcessingAuthority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
+ control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated image text'}]};};
  f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
  await f.processing.tick();assert.equal(calls,0,'closed switch sends no OCR or understanding request');assert.equal(f.files.detail(f.id).job?.error,'background_model_authorization_required');
  const due=()=>{f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+f.id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(f.id);};
- control.command({action:'on',revision:0,operationId:randomUUID()});due();await f.processing.tick();
+ control.command({action:'on',revision:control.view().revision,operationId:randomUUID()});due();await f.processing.tick();
  assert.equal(calls,1);assert.equal(f.files.detail(f.id).job?.state,'succeeded');assert.equal(f.files.chunks(f.id)[0].ocrText,'Generated image text');
 });
 
@@ -495,6 +496,7 @@ test('A1-26: an explicit owner retry processes one file immediately while the sw
  authority.ownerIntent=captureId=>{const id=control.currentId;if(id&&control.currentKind==='manual'){control.assertOwnerIntent(id,'capture:'+captureId);return id;}return undefined;};
  const f=await fixture(t,{file:{name:'generated-retry.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},modelAuthority:authority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
+ control.command({action:'off',revision:control.view().revision,operationId:randomUUID()});
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated explicit retry text'}]};};
  f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
  await f.processing.tick();assert.equal(calls,0);

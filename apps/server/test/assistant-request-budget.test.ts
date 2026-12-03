@@ -52,6 +52,7 @@ async function fixture(t:TestContext,window=272000){
  t.after(async()=>{await node?.app.close();server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));rmSync(root,{recursive:true,force:true});});
  node=await buildApp(config,{backgroundWorker:false});
  await node.app.ready();
+ node.modelAuthorization.command({action:'off',revision:node.modelAuthorization.view().revision,operationId:randomUUID()});
  const configuration=await node.app.inject({method:'GET',url:'/api/configuration',headers}),models=node.featureServices.configService.current(modelsConfigDomain);
  const fast=await node.app.inject({method:'PUT',url:'/api/configuration/models',headers,payload:{revision:configuration.json().revision,value:{...models,deployment:{...models.deployment,serviceTier:'fast'}}}});assert.equal(fast.statusCode,200,fast.body);
  if(window!==272000){const settings=await node.app.inject({method:'GET',url:'/api/configuration',headers});const changed=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:window,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);}
