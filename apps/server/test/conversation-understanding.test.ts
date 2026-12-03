@@ -115,6 +115,31 @@ test('source-time normalization rejects any different instant and does not borro
  await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,body,originalTime))).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
 });
 
+test('source-time repair identifies every affected claim and keeps valid times and exact original evidence',async t=>{
+ const f=await fixture(t),output=products(f.anchor,false);
+ const bodyQuote='Keep the monorepo and release each client independently.';
+ const unsupported=[output.events[0],output.workRecords[0].requirements[0]];
+ for(const claim of unsupported)claim.evidence=[{id:f.anchor,quote:bodyQuote}];
+ await assert.rejects(processor(f,async()=>result(f.anchor,output)).process(input(f.page())),error=>{
+  const receipt=failureContext(error);assert.equal(receipt.causeCode,'unsupported_source_time');
+  assert.match(receipt.errorDetail!,/events\[0\]\.sourceTime/);assert.match(receipt.errorDetail!,/responseBytes=/);
+  assert.ok(!receipt.errorDetail!.includes(bodyQuote));return true;
+ });
+ const artifacts=await processor(f,async request=>{
+  const rejected=await request.validateOutput!(result(f.anchor,output));
+  assert.equal(rejected?.code,'conversation_products');
+  assert.ok(rejected.feedback.includes('{"events":[0],"workRecords[0].requirements":[0]}'));
+  assert.match(rejected.feedback,/sourceTime to JSON null/);assert.ok(!rejected.feedback.includes(bodyQuote));
+  Object.assign(output.events[0],{sourceTime:null});
+  output.workRecords[0].requirements[0].evidence.push({id:f.anchor,quote:'## user · Recorded: '+userTime});
+  const corrected=result(f.anchor,output);assert.equal(await request.validateOutput!(corrected),undefined);return corrected;
+ }).process(input(f.page()));
+ const saved=artifacts[0].metadata as ReturnType<typeof products>;
+ assert.equal(saved.events[0].sourceTime,null);assert.equal(saved.events[0].evidence[0].quote,bodyQuote);
+ assert.equal(saved.workRecords[0].requirements[0].sourceTime,userTime);
+ assert.equal(saved.workRecords[0].results[0].sourceTime,assistantTime);
+});
+
 test('assistant reports cannot be promoted to confirmed outcomes or owner confirmation in work or events',async t=>{
  const f=await fixture(t);
  for(const product of ['work','event'] as const)for(const change of [{status:'confirmed_outcome'},{basis:'user_confirmed'}]){
