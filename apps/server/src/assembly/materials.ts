@@ -199,7 +199,7 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
       identity:{host:bootstrap.snapshot().host,packageId:'mote.material-context-inputs',installationId:'build:material-context-inputs@1.0.0',instanceId:'materials',activationId:randomUUID()},
       contributions:[materialContextInputsDeclaration],restartRequired:true,
       factory(context){
-        const value:MaterialContextInputs={materials,organizer:materialOrganizer,reader:evidenceReader,onStarted(platform){materialContext=platform;}};
+        const value:MaterialContextInputs={materials,organizer:materialOrganizer,reader:evidenceReader,files,onStarted(platform){materialContext=platform;}};
         bootstrap.registerDomainService(context.provide(materialContextInputsContribution.id,materialContextInputsContract,value));
         return lifecycle;
       },

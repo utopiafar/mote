@@ -2,7 +2,7 @@ import {createContext,useCallback,useMemo,useSyncExternalStore} from 'react';
 import {moteText} from '@mote/shared/i18n';
 import type {NavState} from '@mote/shared';
 import {ApiError,type Api} from './api';
-import {invalidateNavigationResources} from './resource-cache';
+import {invalidateNavigationResources,resources} from './resource-cache';
 
 export const NAV_STATE_POLL_MS=30_000;
 export type NavStateRead={value:NavState|undefined;loading:boolean;error:unknown;refresh:()=>void};
@@ -33,6 +33,7 @@ class NavStateReader {
  private stop(){
   document.removeEventListener('visibilitychange',this.visibility);
   clearTimeout(this.timer);this.controller?.abort();this.controller=undefined;
+  resources(this.api).setNavManaged(false);
  }
  private visibility=()=>{
   if(document.hidden){clearTimeout(this.timer);this.controller?.abort();this.controller=undefined;return;}
@@ -53,6 +54,7 @@ class NavStateReader {
    const response=await this.api.raw('/api/nav-state',{signal:controller.signal,...(this.etag?{headers:{'If-None-Match':this.etag}}:{})});
    if(controller.signal.aborted)return;
    if(response.status===304){
+    resources(this.api).setNavManaged(true);
     if(this.snapshot.loading||this.snapshot.error!==undefined)this.publish({...this.snapshot,loading:false,error:undefined});
     return;
    }
@@ -60,6 +62,7 @@ class NavStateReader {
    if(controller.signal.aborted)return;
    if(!raw||typeof raw!=='object'||typeof (raw as NavState).revisions!=='object'||typeof (raw as NavState).badges!=='object')throw new ApiError(moteText('中央响应格式无效，刷新后重试。'),502,undefined,'invalid_response');
    const value=raw as NavState;
+   resources(this.api).setNavManaged(true);
    invalidateNavigationResources(this.api,previous,value);
    const etag=response.headers.get('ETag');
    if(etag)this.etag=etag;

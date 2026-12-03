@@ -10,7 +10,7 @@ export function useInsightHistory(api:Api,revision?:unknown){
  const boundary=first.data?JSON.stringify([first.data.items.map(item=>item.runId),first.data.nextCursor]):'';
  const [extra,setExtra]=useState<{api:Api;boundary:string;pages:InsightPage[];loading:boolean;error?:unknown}>({api,boundary,pages:[],loading:false});
  const pending=useRef<AbortController|null>(null);
- useEffect(()=>{pending.current?.abort();pending.current=null;setExtra(current=>({api,boundary,pages:current.api===api&&current.boundary===boundary?current.pages:[],loading:false}));return()=>{pending.current?.abort();pending.current=null;};},[api,boundary,first.data]);
+ useEffect(()=>{pending.current?.abort();pending.current=null;setExtra(current=>({api,boundary,pages:current.api===api&&current.boundary===boundary?current.pages:[],loading:false}));return()=>{pending.current?.abort();pending.current=null;};},[api,boundary]);
  const current=extra.api===api&&extra.boundary===boundary?extra:undefined;
  const denied=(error:unknown)=>error instanceof ApiError&&[401,403].includes(error.status);
  const accessDenied=denied(first.error)||denied(current?.error);

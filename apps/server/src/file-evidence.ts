@@ -1,6 +1,47 @@
 import {z} from 'zod';
+import {formatEvidenceRef} from '@mote/shared';
+import type {CaptureRead} from './evidence-read-ports.js';
 import {StoreError} from './evidence-store.js';
+import type {FileStore} from './files.js';
 import type {SourceStore} from './sources.js';
+
+export type BrowseFilePreview={captureId:string;hasOriginal:boolean;mimeType?:string};
+
+/** Batch-read minimal file thumbnail eligibility for a bounded owner browse page,
+ * enforcing the exact readableHistoricalFile + reader visibility checks as GET /api/files/:id. */
+export function browseFilePreviewMetadata(
+  files:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>,
+  reader:Pick<CaptureRead,'archivedEvidence'>&Partial<Pick<CaptureRead,'evidence'>>,
+  captureIds:readonly string[],
+):Map<string,BrowseFilePreview> {
+  const result=new Map<string,BrowseFilePreview>();
+  const unique=[...new Set(captureIds)];
+  if(!unique.length)return result;
+  const rows=files.store.db.prepare("SELECT capture_id,object_hash,json_extract(manifest,'$.item.mimeType') mime_type FROM file_versions WHERE capture_id IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify(unique)) as {capture_id:string;object_hash:string|null;mime_type:string|null}[];
+  const eligible=new Map<string,{hasOriginal:boolean;mimeType?:string}>();
+  const currentRefs:string[]=[];
+  const historicalRefs:string[]=[];
+  for(const row of rows){
+    if(!files.readableHistoricalFile(row.capture_id))continue;
+    eligible.set(row.capture_id,{hasOriginal:Boolean(row.object_hash),...(row.mime_type?{mimeType:row.mime_type}:{})});
+    const ref=formatEvidenceRef('capture',row.capture_id);
+    if(files.readableFile(row.capture_id)===row.capture_id&&reader.evidence)currentRefs.push(ref);
+    else historicalRefs.push(ref);
+  }
+  const visible=new Set<string>();
+  if(currentRefs.length&&reader.evidence){
+    for(const record of reader.evidence(currentRefs))visible.add(record.id);
+  }
+  if(historicalRefs.length){
+    for(const record of reader.archivedEvidence(historicalRefs))visible.add(record.id);
+  }
+  for(const id of visible){
+    const meta=eligible.get(id);
+    if(meta)result.set(id,{captureId:id,...meta});
+  }
+  return result;
+}
 
 // The existing tool contract uses bounded UTF-16 text ranges.
 const rangeSchema=z.object({offset:z.number().int().min(0).max(10000000),length:z.number().int().min(1).max(16000)});

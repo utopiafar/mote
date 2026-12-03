@@ -112,3 +112,124 @@ test('facets reuse only live generation, source names, registry and owner creden
  const paired=redeemed.json(),auth={...f.headers,authorization:'Bearer '+paired.token};await f.read({},200,auth);assert.equal(reads.facets,11,'A different owner credential cannot reuse the cached identity');
  const revoked=await f.node.app.inject({method:'DELETE',url:'/api/connections/'+paired.credentialId,headers:f.headers});assert.equal(revoked.statusCode,200);await f.read({},401,auth);assert.equal(reads.facets,11,'Revoked credentials fail before a cached projection is read');
 });
+
+test('browse includes inline material excerpts and file thumbnail metadata without leaking private descriptions or deleted files',async t=>{
+ const f=await fixture(t),original=await f.note(1);
+ const noteMaterial=f.material('inline-note',original,{blocks:[{id:'body',kind:'text',format:'plain',text:'Visible plain excerpt body',memberIds:[original.id]},{id:'meta',kind:'text',format:'json',text:'{"secret":"METADATA_MUST_NOT_APPEAR"}',memberIds:[original.id]}]});
+ const sourceRes=await f.node.app.inject({method:'POST',url:'/api/sources',headers:f.headers,payload:{id:'generated-files',name:'Generated files',kind:'local-files',deviceId:'generated-file-device',platform:'android',retention:'archive'}});
+ assert.equal(sourceRes.statusCode,200,sourceRes.body);
+ const {default:sharp}=await import('sharp'),{sha256}=await import('../src/evidence-store.js');
+ const png=await sharp({create:{width:64,height:48,channels:3,background:{r:10,g:90,b:180}}}).png().toBuffer();
+ const uploadStart=await f.node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers:f.headers,payload:{sourceId:'generated-files',previousRevision:null,item:{externalId:'content://generated/inline.png',revision:'v1',observedAt:'2026-10-21T02:00:00Z',title:'inline.png',kind:'file',layer:'original',text:'',mimeType:'image/png',deleted:false},relativePath:'inline.png',sizeBytes:png.length,sha256:sha256(png)}});
+ assert.equal(uploadStart.statusCode,200,uploadStart.body);
+ const uploadSession=uploadStart.json();
+ assert.equal((await f.node.app.inject({method:'PUT',url:`/api/file-sync/v1/uploads/${uploadSession.uploadId}/parts/0`,headers:{...f.headers,'content-type':'application/octet-stream'},payload:png})).statusCode,200);
+ const committed=await f.node.app.inject({method:'POST',url:`/api/file-sync/v1/uploads/${uploadSession.uploadId}/commit`,headers:f.headers,payload:{}});
+ assert.equal(committed.statusCode,200,committed.body);
+ const fileCaptureId=committed.json().id;
+ const fileMaterial=f.node.materials.publish({
+  id:materialId('generated-files','content://generated/inline.png'),
+  kind:'mote.file',
+  schemaVersion:2,
+  title:'inline.png',
+  origin:{sourceId:'generated-files',externalId:'content://generated/inline.png',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z',deviceId:'generated-file-device'},
+  members:[{id:fileCaptureId,kind:'capture',ref:'capture:'+fileCaptureId}],
+  blocks:[{id:'image:original',kind:'text',format:'json',text:'{"captureId":"'+fileCaptureId+'"}',memberIds:[fileCaptureId],locator:{memoryImageOriginal:{captureId:fileCaptureId}}},{id:'caption',kind:'text',format:'plain',text:'Inline file caption excerpt',memberIds:[fileCaptureId]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+
+ const page=await f.read({limit:'20'});
+ const noteEntry=page.items.find((entry:any)=>entry.ref===noteMaterial.ref);
+ assert.ok(noteEntry?.preview);
+ assert.equal(noteEntry.preview.excerpt,'Visible plain excerpt body\n');
+ assert.doesNotMatch(JSON.stringify(noteEntry.preview),/METADATA_MUST_NOT_APPEAR|PRIVATE DESCRIPTION/);
+
+ const fileEntry=page.items.find((entry:any)=>entry.ref===fileMaterial.ref);
+ assert.ok(fileEntry?.preview);
+ assert.equal(fileEntry.preview.sourceExcerpt,'Inline file caption excerpt');
+ assert.deepEqual(fileEntry.preview.file,{captureId:fileCaptureId,hasOriginal:true,mimeType:'image/png'});
+
+ assert.equal((await f.node.app.inject({method:'DELETE',url:`/api/files/${fileCaptureId}`,headers:f.headers})).statusCode,200);
+ const afterDelete=await f.read({limit:'20'});
+ const deletedFileEntry=afterDelete.items.find((entry:any)=>entry.ref===fileMaterial.ref);
+ if(deletedFileEntry?.preview)assert.equal(deletedFileEntry.preview.file,null);
+});
+
+test('browsePreviews filters material blocks by requested revision in SQL instead of loading historical revisions',async t=>{
+ const f=await fixture(t),original=await f.note(1);
+ const id=materialId('generated-source','multi-rev-file');
+ let current=f.node.materials.publish({
+  id,kind:'mote.file',schemaVersion:2,title:'multi-rev.txt',
+  origin:{sourceId:'generated-source',externalId:'multi-rev-file',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:[{id:'b1',kind:'text',format:'plain',text:'Historical revision 1 payload',memberIds:[original.id]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ for(let rev=2;rev<=6;rev++){
+  current=f.node.materials.publish({
+   id,kind:'mote.file',schemaVersion:2,title:'multi-rev.txt',
+   origin:{sourceId:'generated-source',externalId:'multi-rev-file',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z'},
+   members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+   blocks:[{id:`b${rev}`,kind:'text',format:'plain',text:`Revision ${rev} payload`,memberIds:[original.id]}],
+   coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+  },{expectedRevision:current.revision});
+ }
+ const origPrepare=f.node.store.db.prepare.bind(f.node.store.db);
+ const returnedBlockRows:Array<{revision:string}>=[];
+ const spy=t.mock.method(f.node.store.db,'prepare',(sql:string)=>{
+  const stmt=origPrepare(sql);
+  if(sql.includes('FROM req')&&sql.includes('material_blocks')){
+   const origAll=stmt.all.bind(stmt);
+   stmt.all=((...args:Parameters<typeof origAll>)=>{
+    const rows=origAll(...args) as Array<{revision:string}>;
+    returnedBlockRows.push(...rows);
+    return rows;
+   }) as typeof origAll;
+  }
+  return stmt;
+ });
+ try{
+  const previews=f.node.materials.browsePreviews([current],blocks=>blocks[0]?.text);
+  assert.equal(previews.get(current.ref)?.sourceExcerpt,'Revision 6 payload');
+  assert.equal(returnedBlockRows.length,1,'SQL query must load only the requested revision block row');
+  assert.equal(returnedBlockRows[0]?.revision,current.revision);
+ }finally{spy.mock.restore();}
+
+ // Large plain-text blocks must stay bounded in SQL (never loading megabytes for a 240-char excerpt),
+ // and oversized structured JSON blocks must omit sourceExcerpt so Web falls back lazily.
+ const hugePlain=f.node.materials.publish({
+  id:materialId('generated-source','huge-plain-file'),kind:'mote.file',schemaVersion:2,title:'huge.txt',
+  origin:{sourceId:'generated-source',externalId:'huge-plain-file',firstAt:'2026-10-21T03:00:00Z',lastAt:'2026-10-21T03:00:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:Array.from({length:16},(_,idx)=>({id:`chunk-${idx}`,kind:'text' as const,format:'plain',text:`Chunk ${idx}: `+'A'.repeat(40_000),memberIds:[original.id]})),
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ const hugeJson=f.node.materials.publish({
+  id:materialId('generated-source','huge-json-file'),kind:'mote.file',schemaVersion:2,title:'huge.json',
+  origin:{sourceId:'generated-source',externalId:'huge-json-file',firstAt:'2026-10-21T03:01:00Z',lastAt:'2026-10-21T03:01:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:[{id:'speech-0',kind:'text',format:'speech-text',text:JSON.stringify({text:'Speech '.repeat(1200)}),memberIds:[original.id]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ let totalPayloadChars=0;
+ const payloadSpy=t.mock.method(f.node.store.db,'prepare',(sql:string)=>{
+  const stmt=origPrepare(sql);
+  if(sql.includes('ranked')&&sql.includes('material_block_payloads')){
+   const origAll=stmt.all.bind(stmt);
+   stmt.all=((...args:Parameters<typeof origAll>)=>{
+    const rows=origAll(...args) as Array<{payload:string|null}>;
+    for(const row of rows)totalPayloadChars+=row.payload?.length??0;
+    return rows;
+   }) as typeof origAll;
+  }
+  return stmt;
+ });
+ try{
+  const {sourceMaterialFileExcerpt}=await import('../src/source-material-view.js');
+  const previews=f.node.materials.browsePreviews([hugePlain,hugeJson],sourceMaterialFileExcerpt);
+  assert.equal(previews.get(hugePlain.ref)?.sourceExcerpt?.length,240);
+  assert.match(previews.get(hugePlain.ref)!.sourceExcerpt!,/^Chunk 0: A+$/);
+  assert.equal(previews.get(hugeJson.ref)?.sourceExcerpt,undefined,'oversized structured JSON must defer to lazy /source-view');
+  assert.ok(totalPayloadChars<=1024,`expected bounded SQL payload <= 1024 chars, got ${totalPayloadChars}`);
+ }finally{payloadSpy.mock.restore();}
+});

@@ -3,6 +3,7 @@ import {moteText} from '@mote/shared/i18n';
 import {useEffect,useLayoutEffect,useMemo,useState,useSyncExternalStore,type RefObject} from 'react';
 import type {Api} from './api';
 import type {Material} from './Materials';
+import type {OwnerBrowseMaterialPreview} from './plugins/library/owner-library-browse';
 import {materialKind} from './material-presentation';
 import {materialTextExcerpt,type MaterialExcerpt} from './material-preview-text';
 import {sourceMaterialExcerpt} from './material-source-preview';
@@ -30,12 +31,15 @@ interface EntryState {
   readonly image?:ImageState;
 }
 
-interface Params {canRead:boolean;canPreview:boolean;near:boolean}
+interface Params {canRead:boolean;canPreview:boolean;near:boolean;browsePreview?:OwnerBrowseMaterialPreview}
 
 const EMPTY_INVENTORY:ResourceSnapshot<FeatureInventory>={loading:false};
+const MAX_THUMBNAIL_BLOBS=128;
+const MAX_THUMBNAIL_BLOB_BYTES=8*1024*1024;
 const identity=(api:Api,item:Pick<Material,'ref'|'revision'>):KeyIdentity=>({api,ref:item.ref,revision:item.revision});
 const same=(a:KeyIdentity|undefined,b:KeyIdentity):boolean=>Boolean(a&&a.api===b.api&&a.ref===b.ref&&a.revision===b.revision);
 const itemKey=(item:Pick<Material,'ref'|'revision'>):string=>item.ref+'\u0000'+item.revision;
+const blobCacheKey=(capture:string,revision:string):string=>capture+'\u0000'+revision;
 
 const thumbnailLimit=4;
 let thumbnailActive=0;
@@ -97,7 +101,7 @@ class MaterialPreviewEntry {
     if(this.#disposed)return;
     const previous=this.#params;
     this.#params=params;
-    if(previous.canRead!==params.canRead||previous.canPreview!==params.canPreview||previous.near!==params.near)this.#refresh();
+    if(previous.canRead!==params.canRead||previous.canPreview!==params.canPreview||previous.near!==params.near||previous.browsePreview!==params.browsePreview)this.#refresh();
   }
 
   refresh():void{this.#refresh();}
@@ -141,7 +145,24 @@ class MaterialPreviewEntry {
     else if(this.#imageObjectUrl){URL.revokeObjectURL(this.#imageObjectUrl);this.#imageObjectUrl=undefined;}
   }
 
-  clearImage=():void=>{this.#thumbnailController?.abort();this.#thumbnailController=undefined;this.#dropImage();};
+  clearImage=():void=>{
+    const capture=this.#state.image?.capture??this.#effectiveFile()?.capture;
+    if(capture)this.#cache.evictThumbnailBlob(blobCacheKey(capture,this.item.revision));
+    this.#thumbnailController?.abort();this.#thumbnailController=undefined;this.#dropImage();
+  };
+
+  #effectiveFile():{capture?:string;hasOriginal:boolean;mimeType?:string}|undefined{
+    const inline=this.#params.browsePreview?.file;
+    if(inline!==undefined){
+      if(!inline)return {hasOriginal:false};
+      return {capture:inline.captureId,hasOriginal:inline.hasOriginal,...(inline.mimeType?{mimeType:inline.mimeType}:{})};
+    }
+    const key=identity(this.api,this.item);
+    const members=this.#state.members&&same(this.#state.members,key)?this.#state.members:undefined;
+    const file=this.#state.file&&same(this.#state.file,key)?this.#state.file:undefined;
+    if(!file)return;
+    return {capture:members?.capture,hasOriginal:file.hasOriginal,...(file.mimeType?{mimeType:file.mimeType}:{})};
+  }
 
   #needsInventory():boolean{return(this.#params.canRead||this.#params.canPreview)&&this.item.kind==='mote.file';}
 
@@ -152,7 +173,7 @@ class MaterialPreviewEntry {
 
   #refresh():void{
     if(this.#disposed||!this.#refs)return;
-    const {canRead,canPreview,near}=this.#params,visible=this.#cache.visible;
+    const {canRead,canPreview,near,browsePreview}=this.#params,visible=this.#cache.visible;
     const needsInventory=this.#needsInventory();
     this.#cache.observeInventory(this,needsInventory);
     const inventory=this.#cache.inventorySnapshot();
@@ -161,10 +182,13 @@ class MaterialPreviewEntry {
     if(this.#state.inventory!==inventory||this.#state.sourceView!==sourceView||this.#state.thumbnails!==thumbnails)this.#patch({inventory,sourceView,thumbnails});
     if(visible&&near){
       if(canRead&&this.item.textLength>0){
-        if(sourceView)this.#startSource();
-        else this.#startPreview();
+        if(sourceView){
+          if(browsePreview?.sourceExcerpt===undefined)this.#startSource();
+        }else if(browsePreview?.excerpt===undefined){
+          this.#startPreview();
+        }
       }
-      if(canPreview&&this.item.kind==='mote.file')this.#startMembers();
+      if(canPreview&&this.item.kind==='mote.file'&&browsePreview?.file===undefined)this.#startMembers();
     }
     if(!near||!visible){
       this.#sourceController?.abort();this.#sourceController=undefined;
@@ -235,20 +259,30 @@ class MaterialPreviewEntry {
   }
 
   #maybeThumbnail():void{
-    const {near,canPreview}=this.#params,file=this.#state.file,members=this.#state.members;
-    if(!this.#cache.visible||!near||!canPreview||!this.#state.thumbnails||!file?.hasOriginal||!members?.capture)return;
+    const {near,canPreview}=this.#params,file=this.#effectiveFile();
+    if(!this.#cache.visible||!near||!canPreview||!this.#state.thumbnails||!file?.hasOriginal||!file.capture)return;
+    if(file.mimeType&&!['image/png','image/jpeg','image/webp','image/gif'].includes(file.mimeType))return;
     if(this.#state.image||this.#thumbnailController)return;
     const key=identity(this.api,this.item);
-    if(!same(file,key))return;
-    const capture=members.capture;
+    const capture=file.capture;
+    const cacheKey=blobCacheKey(capture,this.item.revision);
+    const cachedBlob=this.#cache.getThumbnailBlob(cacheKey);
+    if(cachedBlob){
+      const url=URL.createObjectURL(cachedBlob);
+      if(this.#disposed){URL.revokeObjectURL(url);return;}
+      this.#imageObjectUrl=url;
+      this.#patch({image:{...key,capture,url}});
+      return;
+    }
     const controller=new AbortController();this.#thumbnailController=controller;
     controller.signal.addEventListener('abort',()=>{if(this.#thumbnailController===controller)this.#thumbnailController=undefined;},{once:true});
     enqueueThumbnail(controller.signal,async()=>{
       try{
-        const response=await this.api.raw(`/api/files/${encodeURIComponent(capture)}/thumbnail`,{signal:controller.signal});
+        const response=await this.api.raw(`/api/files/${encodeURIComponent(capture)}/thumbnail`,{signal:controller.signal,headers:{Accept:'image/webp,image/*;q=0.8'}});
         if(controller.signal.aborted||!this.observed)return;
         const blob=await response.blob();
         if(controller.signal.aborted||!this.observed)return;
+        this.#cache.putThumbnailBlob(cacheKey,blob);
         const url=URL.createObjectURL(blob);
         if(this.#disposed||controller.signal.aborted){URL.revokeObjectURL(url);return;}
         this.#imageObjectUrl=url;
@@ -263,6 +297,8 @@ class MaterialPreviewEntry {
  * once and lets each visible row continue one exact revision. */
 class MaterialPreviewCache {
   readonly #entries=new Map<string,MaterialPreviewEntry>();
+  readonly #blobs=new Map<string,Blob>();
+  #blobBytes=0;
   #inventory?:Resource<FeatureInventory>;
   #unsubscribeInventory?:()=>void;
   #inventoryPoller?:()=>void;
@@ -358,10 +394,42 @@ class MaterialPreviewCache {
     else{this.#detachInventory();for(const entry of [...this.#entries.values()])entry.refresh();}
   };
 
+  getThumbnailBlob(key:string):Blob|undefined{
+    const blob=this.#blobs.get(key);
+    if(!blob)return;
+    this.#blobs.delete(key);
+    this.#blobs.set(key,blob);
+    return blob;
+  }
+
+  putThumbnailBlob(key:string,blob:Blob):void{
+    if(blob.size>MAX_THUMBNAIL_BLOB_BYTES)return;
+    const prior=this.#blobs.get(key);
+    if(prior){this.#blobBytes-=prior.size;this.#blobs.delete(key);}
+    while(this.#blobs.size>=MAX_THUMBNAIL_BLOBS||this.#blobBytes+blob.size>MAX_THUMBNAIL_BLOB_BYTES){
+      const oldest=this.#blobs.keys().next().value;
+      if(oldest===undefined)break;
+      const evicted=this.#blobs.get(oldest)!;
+      this.#blobBytes-=evicted.size;
+      this.#blobs.delete(oldest);
+    }
+    this.#blobs.set(key,blob);
+    this.#blobBytes+=blob.size;
+  }
+
+  evictThumbnailBlob(key:string):void{
+    const prior=this.#blobs.get(key);
+    if(!prior)return;
+    this.#blobBytes-=prior.size;
+    this.#blobs.delete(key);
+  }
+
   #clearEntries():void{
     this.#inventoryNeeds.clear();
     for(const entry of this.#entries.values())entry.dispose();
     this.#entries.clear();
+    this.#blobs.clear();
+    this.#blobBytes=0;
     this.#detachInventory();
   }
 }
@@ -382,25 +450,27 @@ interface MaterialPreview {
 
 /** The list preview for one exact Material revision. Every value is
  * gated by the current permission, node, revision and membership identity. */
-export function useMaterialPreview(api:Api,item:Material,canRead:boolean,canPreview:boolean,near:boolean):MaterialPreview{
+export function useMaterialPreview(api:Api,item:Material,canRead:boolean,canPreview:boolean,near:boolean,browsePreview?:OwnerBrowseMaterialPreview):MaterialPreview{
   const cache=sharedMaterials(api);
   useEffect(()=>{
     cache.retain();
     return()=>cache.release();
   },[cache]);
   const entry=useMemo(()=>cache.entry(api,item),[cache,api,item.id,item.ref,item.revision]);
-  useLayoutEffect(()=>entry.attach({canRead,canPreview,near}),[entry]);
-  useLayoutEffect(()=>entry.update({canRead,canPreview,near}),[entry,canRead,canPreview,near]);
+  useLayoutEffect(()=>entry.attach({canRead,canPreview,near,browsePreview}),[entry]);
+  useLayoutEffect(()=>entry.update({canRead,canPreview,near,browsePreview}),[entry,canRead,canPreview,near,browsePreview]);
   const state=useSyncExternalStore(entry.subscribe,entry.getSnapshot,entry.getSnapshot);
   const key=identity(api,item);
-  const members=state.members&&same(state.members,key)?state.members:undefined,capture=members?.capture;
-  const file=state.file&&same(state.file,key)?state.file:undefined,mime=file?.mimeType;
+  const inlineFile=browsePreview?.file;
+  const members=inlineFile!==undefined?{capture:inlineFile?.captureId}:state.members&&same(state.members,key)?state.members:undefined,capture=members?.capture;
+  const file=inlineFile!==undefined?(inlineFile?{hasOriginal:inlineFile.hasOriginal,mimeType:inlineFile.mimeType}:{hasOriginal:false,mimeType:undefined}):state.file&&same(state.file,key)?state.file:undefined,mime=file?.mimeType;
   const imageFile=Boolean(mime&&['image/png','image/jpeg','image/webp','image/gif'].includes(mime));
   const kindLabel=imageFile?moteText('图片'):mime?.startsWith('text/')?moteText('文档'):mime?.startsWith('audio/')?moteText('音频'):materialKind(item.kind);
   const image=canPreview&&near&&imageFile&&file?.hasOriginal&&state.image&&same(state.image,key)&&state.image.capture===capture?state.image.url:undefined;
-  const source=state.sourceView&&state.source&&same(state.source,key)?state.source.text:undefined;
+  const source=state.sourceView?(browsePreview?.sourceExcerpt!==undefined?(browsePreview.sourceExcerpt||undefined):state.source&&same(state.source,key)?state.source.text:undefined):undefined;
   const preview=state.preview&&same(state.preview,key)?state.preview.value:undefined;
-  const text=!canRead?undefined:state.sourceView?source:item.kind==='mote.note'?preview?.material?.ref===item.ref?materialTextExcerpt(preview):undefined:item.kind==='mote.file'?preview?.material?.ref===item.ref?materialTextExcerpt({...preview,spans:preview.spans?.filter(span=>span.format==='plain'||span.format==='transcript')}):undefined:preview?.text;
+  const inlineExcerpt=browsePreview?.excerpt!==undefined?(browsePreview.excerpt||undefined):undefined;
+  const text=!canRead?undefined:state.sourceView?source:inlineExcerpt!==undefined?inlineExcerpt:item.kind==='mote.note'?preview?.material?.ref===item.ref?materialTextExcerpt(preview):undefined:item.kind==='mote.file'?preview?.material?.ref===item.ref?materialTextExcerpt({...preview,spans:preview.spans?.filter(span=>span.format==='plain'||span.format==='transcript')}):undefined:preview?.text;
   return {image,kindLabel,text,clearImage:entry.clearImage};
 }
 

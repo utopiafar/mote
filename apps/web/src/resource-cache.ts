@@ -14,14 +14,25 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
  sources:key=>/^\/api\/(sources|connections|connectors|source-connectors|discovery)(\/|\?|$)/.test(key),
  plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center)(\/|\?|$)/.test(key),
 };
+/** Collection endpoints whose every mutation is deterministically reflected in
+ * NavStateReader's revisions. Collections whose backing tables can mutate
+ * independently (e.g. material_heads publications in /api/library/browse,
+ * /api/library/catalog, /api/materials, status-only /api/memories invalidations,
+ * background jobs) and single-item details stay eagerly revalidated on remount. */
+const navManagedCollectionPattern=/^\/api\/(?:capture-browser(?:\/(?:timeline|albums|album-images|sessions))?|captures|activity|source-items|assistant-cards|assistant\/(?:commitments|matters)|sources|connectors|source-connectors|plugins|plugin-instances|plugin-center)(?:\?|$)/;
+
+export function isNavManagedCollectionKey(key:string):boolean{
+ return navManagedCollectionPattern.test(key);
+}
+
 /** Read resources belong to one authenticated Api instance. Aborted generations
  * cannot publish, even when the underlying transport ignores cancellation. */
 export class Resource<T>{
  private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private dirty=true;private followup=false;
  private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;
- constructor(readonly key:string,private api:Api){}
+ constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false){}
  getSnapshot=()=>this.snapshot;
- subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.dirty&&!this.controller)this.refresh();return()=>{this.listeners.delete(listener);if(!this.listeners.size){this.dirty=true;this.followup=false;}if(!this.listeners.size&&this.controller){this.controller.abort();this.controller=undefined;this.generation++;this.dirty=true;this.snapshot={...this.snapshot,loading:false};}};};
+ subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.dirty&&!this.controller)this.refresh();return()=>{this.listeners.delete(listener);if(!this.listeners.size){const keepFresh=!this.controller&&!this.followup&&this.isNavManaged()&&isNavManagedCollectionKey(this.key)&&this.snapshot.data!==undefined&&this.snapshot.error===undefined;if(!keepFresh)this.dirty=true;this.followup=false;}if(!this.listeners.size&&this.controller){this.controller.abort();this.controller=undefined;this.generation++;this.dirty=true;this.snapshot={...this.snapshot,loading:false};}};};
  get observed(){return this.listeners.size>0;}
  poll=(interval:number)=>{this.pollers.set(interval,(this.pollers.get(interval)??0)+1);this.schedule();return()=>{const count=this.pollers.get(interval)??0;if(count<=1)this.pollers.delete(interval);else this.pollers.set(interval,count-1);this.schedule();};};
  private schedule(){clearTimeout(this.timer);if(!this.pollers.size)return;this.timer=setTimeout(()=>{if(this.observed&&!this.snapshot.loading&&(typeof document==='undefined'||!document.hidden))this.refresh();this.schedule();},Math.max(250,Math.min(...this.pollers.keys())));}
@@ -38,12 +49,15 @@ export class Resource<T>{
 }
 export class ResourceCache {
  private entries=new Map<string,Resource<unknown>>();
+ private navManaged=false;
  constructor(private api:Api){}
- get<T>(key:string):Resource<T>{let entry=this.entries.get(key);if(!entry){for(const [old,value] of this.entries){if(this.entries.size<100)break;if(!value.observed)this.entries.delete(old);}entry=new Resource(key,this.api);this.entries.set(key,entry);}return entry as Resource<T>;}
+ get isNavManaged():boolean{return this.navManaged;}
+ setNavManaged(active:boolean){this.navManaged=active;}
+ get<T>(key:string):Resource<T>{let entry=this.entries.get(key);if(!entry){for(const [old,value] of this.entries){if(this.entries.size<100)break;if(!value.observed)this.entries.delete(old);}entry=new Resource(key,this.api,()=>this.navManaged);this.entries.set(key,entry);}return entry as Resource<T>;}
  invalidate(matches:(key:string)=>boolean,retire=false){for(const [key,entry] of this.entries)if(matches(key))entry.invalidate(retire);}
  /** Drop this owner's cached entries. Used when an authenticated owner
   * changes; a later reader must not resolve an old owner's page from cache. */
- clear(){this.entries.clear();}
+ clear(){this.navManaged=false;this.entries.clear();}
 }
 const caches=new WeakMap<Api,ResourceCache>();
 export function resources(api:Api){let cache=caches.get(api);if(!cache){cache=new ResourceCache(api);caches.set(api,cache);}return cache;}

@@ -53,7 +53,8 @@ import { ProviderFailure,type CaptureRecord,type QueryResult } from '@mote/share
 import { negotiateLocale } from '@mote/shared/i18n';
 import Fastify,{ type FastifyInstance,type FastifyReply,type FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import {isDeepStrictEqual} from 'node:util';
+import {isDeepStrictEqual,promisify} from 'node:util';
+import {brotliCompress,gzip,zstdCompress,constants as zlibConstants} from 'node:zlib';
 import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
@@ -107,6 +108,51 @@ import { UsageLedger } from './usage.js';
 
 export type {QueryAgent} from './query-agent.js';
 const serverVersion=(JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')) as {version:string}).version;
+type ApiEncoding='zstd'|'br'|'gzip';
+const API_COMPRESS_MIN_BYTES=1024;
+const COMPRESSIBLE_API_TYPE=/^(?:text\/|application\/(?:json|javascript|xml|x-ndjson)\b|image\/svg\+xml\b|application\/[^;]+\+(?:json|xml)\b)/i;
+const zstdCompressAsync=typeof zstdCompress==='function'?promisify(zstdCompress):undefined;
+const brotliCompressAsync=promisify(brotliCompress);
+const gzipCompressAsync=promisify(gzip);
+const supportedApiEncodings:readonly ApiEncoding[]=zstdCompressAsync?['zstd','br','gzip']:['br','gzip'];
+function negotiateApiEncoding(header:string|string[]|undefined):ApiEncoding|undefined{
+  const raw=Array.isArray(header)?header.join(','):header;
+  if(!raw)return undefined;
+  const explicit=new Map<string,number>();
+  let wildcard:number|undefined;
+  for(const part of raw.split(',')){
+    const [token,...params]=part.trim().split(';');
+    const coding=token.trim().toLowerCase();
+    if(!coding)continue;
+    let q=1;
+    for(const param of params){
+      const [key,value]=param.trim().split('=');
+      if(key?.trim().toLowerCase()==='q'){
+        const parsed=Number(value);
+        q=Number.isFinite(parsed)&&parsed>=0&&parsed<=1?parsed:-1;
+      }
+    }
+    if(q<0)continue;
+    if(coding==='*')wildcard=q;
+    else explicit.set(coding,Math.max(explicit.get(coding)??-1,q));
+  }
+  let best:ApiEncoding|undefined,bestQ=0;
+  for(const coding of supportedApiEncodings){
+    const q=explicit.has(coding)?explicit.get(coding)!:(wildcard??0);
+    if(q>bestQ){bestQ=q;best=coding;}
+  }
+  return best;
+}
+function appendVaryHeader(reply:FastifyReply,field:string){
+  const current=reply.getHeader('vary');
+  const existing=(Array.isArray(current)?current.join(','):String(current??'')).split(',').map(value=>value.trim()).filter(Boolean);
+  if(!existing.some(value=>value.toLowerCase()===field.toLowerCase()))reply.header('Vary',[...existing,field].join(', '));
+}
+async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer>{
+  if(encoding==='zstd'&&zstdCompressAsync)return zstdCompressAsync(raw,{params:{[zlibConstants.ZSTD_c_compressionLevel]:3}});
+  if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
+  return gzipCompressAsync(raw,{level:6});
+}
 export type HostDependencies={distribution?:CentralDistribution;configService?:ConfigService;webRoot?:string;connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
@@ -599,6 +645,35 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   }
 
 
+  app.addHook('onSend',async(req,reply,payload)=>{
+    if(!req.url.startsWith('/api/')||req.method==='HEAD')return payload;
+    if(reply.statusCode<200||reply.statusCode>=300||reply.statusCode===204||reply.statusCode===205)return payload;
+    if(req.url.startsWith('/api/login/')||req.url.startsWith('/api/connections/'))return payload;
+    if(reply.getHeader('content-encoding'))return payload;
+    const contentType=String(reply.getHeader('content-type')??'');
+    if(!COMPRESSIBLE_API_TYPE.test(contentType))return payload;
+    let raw:Buffer;
+    if(typeof payload==='string'){
+      if(Buffer.byteLength(payload,'utf8')<API_COMPRESS_MIN_BYTES)return payload;
+      raw=Buffer.from(payload,'utf8');
+    }else if(Buffer.isBuffer(payload)){
+      if(payload.byteLength<API_COMPRESS_MIN_BYTES)return payload;
+      raw=payload;
+    }else if(payload instanceof Uint8Array){
+      if(payload.byteLength<API_COMPRESS_MIN_BYTES)return payload;
+      raw=Buffer.from(payload.buffer,payload.byteOffset,payload.byteLength);
+    }else return payload;
+    appendVaryHeader(reply,'Accept-Encoding');
+    const encoding=negotiateApiEncoding(req.headers['accept-encoding']);
+    if(!encoding)return payload;
+    const compressed=await compressApiBuffer(raw,encoding);
+    if(compressed.byteLength>=raw.byteLength)return payload;
+    reply.header('Content-Encoding',encoding);
+    reply.removeHeader('content-length');
+    const etag=reply.getHeader('etag');
+    if(typeof etag==='string'&&etag.startsWith('"'))reply.header('ETag',`W/${etag}`);
+    return compressed;
+  });
   let webVersion:string|null=null;
   try {webVersion=JSON.parse(readFileSync(join(web,'build-info.json'),'utf8')).version??null;} catch {}
   if(hasWeb) {

@@ -21,6 +21,9 @@ import {materialTypePredicate} from './material-type-filter.js';
 import {materialDerivationSchema,type MaterialDerivation} from './material-derivation.js';
 import {codingMessages,codingSessionRef,codingSessionRelationsSchema,type CodingSessionRelation} from './coding-session-context.js';
 
+export type MaterialBrowsePreview={excerpt?:string;sourceExcerpt?:string;captureId?:string};
+export type MaterialBrowseFileBlock=Pick<MaterialStoredBlock,'id'|'kind'|'format'|'text'|'memberIds'|'locator'|'asset'>;
+
 const MATERIAL_PREFIX='mat_';
 const materialIdSchema=z.string().regex(/^mat_[a-f0-9]{64}$/);
 const revisionSchema=z.string().regex(/^[a-f0-9]{64}$/);
@@ -1081,6 +1084,160 @@ export class MaterialStore {
     const page=rows.slice(0,limit).map(row=>this.record(row,row,false)).filter(material=>!args.query||this.derivedAllowed(material));
     const last=rows.length>limit?rows[limit-1]:undefined;
     return {items:page,nextCursor:last?Buffer.from(JSON.stringify({u:last.sort_at,id:last.id})).toString('base64url'):null};
+  }
+
+  /** Batch-extract bounded list excerpts and file capture identities for a page of materials. */
+  browsePreviews(items:readonly MaterialRecord[],extractFileExcerpt?:(blocks:readonly MaterialBrowseFileBlock[])=>string|undefined):Map<string,MaterialBrowsePreview> {
+    const result=new Map<string,MaterialBrowsePreview>();
+    if(!items.length)return result;
+    const byId=new Map<string,MaterialRecord>();
+    for(const item of items)byId.set(item.id,item);
+    const ensure=(ref:string)=>{let entry=result.get(ref);if(!entry){entry={};result.set(ref,entry);}return entry;};
+
+    // 1. Resolve first capture member (idx=0) for mote.file materials at their exact requested revision.
+    const fileItems=items.filter(item=>item.kind==='mote.file');
+    if(fileItems.length){
+      const memberRows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
+        SELECT m.material_id,m.revision,m.ref
+        FROM req JOIN material_members m ON m.material_id=req.id AND m.revision=req.rev AND m.idx=0 AND m.kind='capture'`)
+        .all(JSON.stringify(fileItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;ref:string}[];
+      for(const row of memberRows){
+        const item=byId.get(row.material_id);
+        if(!item||item.revision!==row.revision)continue;
+        if(/^capture:[a-f0-9-]{36}$/i.test(row.ref))ensure(item.ref).captureId=row.ref.slice(8);
+      }
+    }
+
+    const readable=items.filter(item=>item.textLength>0&&item.coverage.reason!=='source_evidence_changed'&&this.derivedAllowed(item));
+    if(!readable.length)return result;
+
+    const regularItems:MaterialRecord[]=[];
+    const fileSourceItems:MaterialRecord[]=[];
+    const codingItems:MaterialRecord[]=[];
+    for(const item of readable){
+      if(this.codingLayout(item.id,item.revision))codingItems.push(item);
+      else if(item.kind==='mote.file'&&[1,2].includes(item.schemaVersion))fileSourceItems.push(item);
+      else regularItems.push(item);
+    }
+
+    const buildReadExcerpt=(item:MaterialRecord,rows:{kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[])=>{
+      const limit=Math.min(item.textLength,240);
+      let cursor=0;
+      const parts:string[]=[];
+      for(const row of rows){
+        const start=Math.max(0,row.start_offset);
+        let stop=Math.min(limit,row.end_offset);
+        if(stop<=start)continue;
+        const rendered=row.payload+(row.format==='markdown-fragment'?'':'\n');
+        const sliceStart=start-row.start_offset;
+        let sliceStop=Math.min(rendered.length,stop-row.start_offset);
+        if(sliceStop>sliceStart&&sliceStop<rendered.length&&/[\uD800-\uDBFF]/.test(rendered[sliceStop-1])&&/[\uDC00-\uDFFF]/.test(rendered[sliceStop]))sliceStop--;
+        if(sliceStop<=sliceStart)continue;
+        const slice=rendered.slice(sliceStart,sliceStop);
+        cursor=start+(sliceStop-sliceStart);
+        if(item.kind==='mote.note'){
+          if(row.kind==='text'&&row.format!=='json')parts.push(slice);
+        }else{
+          parts.push(slice);
+        }
+        if(cursor>=limit)break;
+      }
+      return item.kind==='mote.note'?parts.join('\n'):parts.join('');
+    };
+
+    // 2. Non-coding regular materials pinned to their exact requested (material_id, revision) in SQL.
+    if(regularItems.length){
+      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
+        SELECT b.material_id,b.revision,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
+        FROM req
+        JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
+        JOIN material_block_payloads p ON p.hash=b.payload_hash
+        WHERE b.start_offset<240 AND b.end_offset>0
+        ORDER BY b.material_id,b.idx`).all(JSON.stringify(regularItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
+      const grouped=new Map<string,typeof rows>();
+      for(const row of rows){
+        const item=byId.get(row.material_id);
+        if(!item||item.revision!==row.revision)continue;
+        let list=grouped.get(item.id);if(!list){list=[];grouped.set(item.id,list);}
+        if(list.length<64)list.push(row);
+      }
+      for(const item of regularItems){
+        const group=grouped.get(item.id);
+        ensure(item.ref).excerpt=group?buildReadExcerpt(item,group):'';
+      }
+    }
+
+    // 3. File source-view excerpts pinned to exact requested (material_id, revision) with bounded payload projection.
+    if(fileSourceItems.length&&extractFileExcerpt){
+      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?)),
+        ranked AS (
+          SELECT b.material_id,b.revision,b.idx,b.block_id,b.kind,b.format,b.member_ids,b.locator,b.mime_type,b.payload_hash,
+            ROW_NUMBER() OVER (PARTITION BY b.material_id ORDER BY b.idx) AS rn
+          FROM req
+          JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
+          WHERE b.idx<16 AND b.kind='text'
+        )
+        SELECT r.material_id,r.revision,r.idx,r.block_id,r.kind,r.format,r.member_ids,r.locator,r.mime_type,r.rn,
+          CASE
+            WHEN r.format IN ('json','speech-text') THEN CASE WHEN length(p.text)<=4096 THEN p.text ELSE NULL END
+            ELSE substr(p.text,1,256)
+          END AS payload
+        FROM ranked r
+        JOIN material_block_payloads p ON p.hash=r.payload_hash
+        WHERE r.rn<=4
+        ORDER BY r.material_id,r.idx`).all(JSON.stringify(fileSourceItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;block_id:string;kind:'text'|'asset';format:string|null;member_ids:string;locator:string|null;mime_type:string|null;rn:number;payload:string|null}[];
+      const grouped=new Map<string,typeof rows>();
+      for(const row of rows){
+        const item=byId.get(row.material_id);
+        if(!item||item.revision!==row.revision)continue;
+        let list=grouped.get(item.id);if(!list){list=[];grouped.set(item.id,list);}
+        list.push(row);
+      }
+      for(const item of fileSourceItems){
+        const group=grouped.get(item.id)??[];
+        let excerpt:string|undefined;
+        let unboundedStructured=false;
+        for(const row of group){
+          if(row.payload===null){unboundedStructured=true;break;}
+          excerpt=extractFileExcerpt([{
+            id:row.block_id,
+            kind:row.kind,
+            ...(row.format?{format:row.format}:{}),
+            text:row.payload,
+            memberIds:JSON.parse(row.member_ids) as string[],
+            ...(row.locator?{locator:JSON.parse(row.locator) as Record<string,unknown>}:{}),
+            ...(row.mime_type?{asset:{hash:'',mimeType:row.mime_type}}:{}),
+          }]);
+          if(excerpt!==undefined)break;
+        }
+        if(excerpt!==undefined)ensure(item.ref).sourceExcerpt=excerpt;
+        else if(!unboundedStructured&&group.length<4&&item.blockCount<=16)ensure(item.ref).sourceExcerpt='';
+      }
+    }
+
+    // 4. Coding-session materials filtered by requested (material_id, sequence) in SQL.
+    if(codingItems.length){
+      const rows=this.store.db.prepare(`WITH req(id,seq) AS (SELECT json_extract(value,'$.id'),CAST(json_extract(value,'$.seq') AS INTEGER) FROM json_each(?))
+        SELECT b.material_id,b.from_sequence,b.until_sequence,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
+        FROM req
+        JOIN material_block_versions b ON b.material_id=req.id AND b.from_sequence<=req.seq AND (b.until_sequence IS NULL OR b.until_sequence>req.seq)
+        JOIN material_block_payloads p ON p.hash=b.payload_hash
+        WHERE b.start_offset<240 AND b.end_offset>0
+        ORDER BY b.material_id,b.idx`).all(JSON.stringify(codingItems.map(item=>({id:item.id,seq:item.sequence})))) as {material_id:string;from_sequence:number;until_sequence:number|null;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
+      const grouped=new Map<string,typeof rows>();
+      for(const row of rows){
+        const item=byId.get(row.material_id);
+        if(!item||row.from_sequence>item.sequence||(row.until_sequence!==null&&row.until_sequence<=item.sequence))continue;
+        let list=grouped.get(item.id);if(!list){list=[];grouped.set(item.id,list);}
+        if(list.length<64)list.push(row);
+      }
+      for(const item of codingItems){
+        const group=grouped.get(item.id);
+        ensure(item.ref).excerpt=group?buildReadExcerpt(item,group):'';
+      }
+    }
+
+    return result;
   }
 
   /** Read a pinned revision through a bounded character window and at most 64 blocks. */

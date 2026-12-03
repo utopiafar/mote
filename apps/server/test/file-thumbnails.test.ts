@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
@@ -205,6 +205,9 @@ test('file thumbnail re-checks access when a held render finishes after revocati
   const deleteResponse=await deleteRequest;
   assert.equal(deleteResponse.statusCode,(await app.inject({url:`/api/files/${ack2.id}/content`,headers})).statusCode);
   assert.equal(deleteResponse.statusCode,404,'a deleted original must not return the rendered JPEG');
+  const cacheDir=join(files.store.directory,'cache','thumbnails');
+  const remaining=existsSync(cacheDir)?readdirSync(cacheDir):[];
+  assert.equal(remaining.some(name=>name.startsWith(`a-${ack2.sha256}-`)),false,'in-flight render finishing after deletion must not write a thumbnail to disk');
 });
 
 test('file thumbnail re-checks each requester after a held render fails',async t=>{
@@ -317,5 +320,93 @@ test('file thumbnail discards disconnected queued HTTP work and retains coalesce
     for(const client of clients)client.cancel();
     await Promise.allSettled(clients.map(client=>client.response));
     app.server.off('request',observe);restore();
+  }
+});
+
+test('file thumbnails negotiate WebP, support ETag 304 with live access checks, and persist encrypted on disk across restart',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-thumbs-persist-')),configFile=join(dir,'mote.yaml'),token='generated-thumbs-persist-token-12345';
+  writeFileSync(configFile,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token},storage:{dataDir:dir,contentEncryptionEnabled:true},models:{deployment:{model:''}},diagnostics:{level:'silent'}}),{mode:0o600});
+  t.after(()=>{rmSync(dir,{recursive:true,force:true});});
+  const headers={authorization:`Bearer ${token}`};
+  const open=async()=>{
+    const config=configurationFromFile(configFile);
+    return await buildApp(config,{agent:{configured:false,query:async()=>{throw Error();},close:async()=>{}}});
+  };
+
+  let ackId='';
+  let webpBytes:Buffer;
+  let webpEtag='';
+  const firstRun=await open();
+  try{
+    assert.equal((await firstRun.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:'phone',name:'Generated',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'}})).statusCode,200);
+    const png=await sharp({create:{width:900,height:600,channels:3,background:{r:30,g:120,b:200}}}).png().toBuffer();
+    const ack=await upload(firstRun.app,headers,manifest(png,'image/png','persist.png','content://generated/persist'),png);
+    ackId=ack.id;
+
+    const webp=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp,image/*;q=0.8'}});
+    assert.equal(webp.statusCode,200,webp.body);
+    assert.match(String(webp.headers['content-type']),/^image\/webp/);
+    assert.match(String(webp.headers.vary),/Accept/i);
+    assert.equal(webp.headers['cache-control'],'no-store');
+    webpEtag=String(webp.headers.etag);
+    assert.match(webpEtag,/^"thumb-[a-f0-9]{24}"$/);
+    webpBytes=webp.rawPayload;
+    assert.equal((await sharp(webpBytes).metadata()).format,'webp');
+
+    const jpegFallback=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp;q=0, image/jpeg'}});
+    assert.equal(jpegFallback.statusCode,200);
+    assert.match(String(jpegFallback.headers['content-type']),/^image\/jpeg/);
+    assert.notEqual(String(jpegFallback.headers.etag),webpEtag);
+
+    const notModified=await firstRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp', 'if-none-match':webpEtag}});
+    assert.equal(notModified.statusCode,304);
+    assert.equal(notModified.rawPayload.length,0);
+
+    // Disk cache entries must be sealed (.aes) when content encryption is enabled.
+    const cacheDir=join(dir,'cache','thumbnails');
+    const files=readdirSync(cacheDir);
+    assert.ok(files.length>=2,'expected cached webp and jpeg files on disk');
+    assert.ok(files.every(name=>/^a-[a-f0-9]{64}-png-(?:webp|jpeg)\.aes$/.test(name)),'encrypted vault must only store self-describing .aes thumbnails');
+    for(const name of files){
+      const raw=readFileSync(join(cacheDir,name));
+      assert.notEqual(raw.subarray(0,4).toString('ascii'),'RIFF','cached webp must be encrypted on disk');
+      assert.notEqual(raw[0]===0xff&&raw[1]===0xd8,true,'cached jpeg must be encrypted on disk');
+    }
+  }finally{
+    await firstRun.app.close();
+  }
+
+  // Reopen server: disk cache serves the thumbnail without reading the original file stream.
+  const secondRun=await open();
+  try{
+    let originalReads=0;
+    const origStream=secondRun.files.stream.bind(secondRun.files);
+    secondRun.files.stream=((id:string,start?:number,end?:number)=>{originalReads++;return origStream(id,start,end);}) as typeof secondRun.files.stream;
+
+    const fromDisk=await secondRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp'}});
+    assert.equal(fromDisk.statusCode,200);
+    assert.equal(originalReads,0,'restarted server should hit encrypted disk thumbnail cache without reading original');
+    assert.deepEqual(fromDisk.rawPayload,webpBytes);
+
+    // Also render a capture screenshot thumbnail so we verify capture blob purge too.
+    const capPng=await sharp({create:{width:640,height:360,channels:3,background:{r:120,g:40,b:80}}}).png().toBuffer();
+    const capId='11111111-2222-4333-8444-555555555555';
+    await secondRun.store.ingest({id:capId,deviceId:'phone',deviceName:'Phone',platform:'android',source:'screen',capturedAt:'2026-10-20T00:00:00Z',durationMs:0,appId:'com.test',appName:'Test',windowTitle:'Shot',ocrText:'',privacy:{excluded:false,redacted:false,mode:'none'},imageBase64:capPng.toString('base64'),imageMime:'image/png'});
+    const capThumb=await secondRun.app.inject({url:`/api/capture-browser/${capId}/image?thumbnail=1`,headers:{...headers,accept:'image/webp'}});
+    assert.equal(capThumb.statusCode,200);
+    const cacheDir=join(dir,'cache','thumbnails');
+    assert.ok(readdirSync(cacheDir).some(name=>/^b-[a-f0-9]{64}-webp\.aes$/.test(name)),'capture thumbnail persisted on disk');
+
+    // Deleting the file immediately purges its persisted thumbnails from disk and revokes 304.
+    assert.equal((await secondRun.app.inject({method:'DELETE',url:`/api/files/${ackId}`,headers})).statusCode,200);
+    assert.equal(readdirSync(cacheDir).some(name=>name.startsWith('a-')),false,'file deletion must purge all file thumbnails from disk');
+    const afterDelete=await secondRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp','if-none-match':webpEtag}});
+    assert.equal(afterDelete.statusCode,404,'live access check must override 304 after deletion');
+
+    // Deleting the capture immediately purges its persisted blob thumbnails from disk too.
+    secondRun.store.delete(capId);
+    assert.equal(readdirSync(cacheDir).length,0,'capture deletion must purge remaining capture thumbnails from disk');
+  }finally{
+    await secondRun.app.close();
   }
 });

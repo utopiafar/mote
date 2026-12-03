@@ -2,7 +2,6 @@
 
 import {associateChatScope,clearChatReloadDraft} from './plugins/ask/chat-drafts';
 import {initializeBrowserLogging,installGlobalErrorLogging,log} from './logger';
-import { ClientLoginApproval } from './plugins/agent-access/ClientLoginApproval';
 import {consumeLoginTicket,loginRequestId,removeLoginParameter} from './login-handoff';
 import {pageHash,pageRoutes} from '@mote/shared';
 import { getLocale,moteText } from '@mote/shared/i18n';
@@ -37,7 +36,7 @@ import { featuresReady, featureScopes } from './features/bootstrap';
 import { attachBootstrapLifetime } from './plugin-host/bootstrap';
 import { webFeatures,installedWebPlugins } from './features/registry';
 import { PresentationSurface } from './presentation';
-import { GlobalRetrieval } from './plugins/search';
+import { GlobalRetrieval } from './plugins/search/GlobalRetrieval';
 import { WorkspaceMenu,WorkspaceSidebar } from './WorkspaceSidebar';
 import { NavStateContext,useNavStateRead } from './use-nav-state';
 import { pageLabels,readPage,routes,workspaceNavigation,type Page } from './navigation';
@@ -45,17 +44,20 @@ import { redirectDeviceRoute } from './device-route';
 import { canonicalDestination,readWorkspaceRoute,workspaceHash } from './workspace-route';
 import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
-import { readResource,resources,invalidateLibraryResources } from './resource-cache';
+import { isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
 import {useResource} from './useResource';
-import { intakePlugin } from './plugins/intake';
+import { intakePlugin } from './plugins/intake/lifecycle';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
-import { ErrorNotice,EvidenceDialog,LoginDialog } from './shell-components';
+import { ErrorNotice,LoginDialog } from './shell-primitives';
 import { Loading,LoadingLine,LoadingMark } from './Loading';
 import "./styles.css";
-import {QuickNoteDialog} from './plugins/notes';
 import {QuickNoteContext} from './quick-note-context';
 import { confirmNavigation,hasUnsavedChanges } from './unsaved';
 import {ImportNavigationContext,clearImportReturn,importOrigin,importOriginOpener,markImportReturn,refreshImportOrigin,rememberImportOrigin,type ImportOrigin} from './import-navigation';
+
+const ClientLoginApproval = React.lazy(() => import('./plugins/agent-access/ClientLoginApproval').then(module => ({ default: module.ClientLoginApproval })));
+const QuickNoteDialog = React.lazy(() => import('./plugins/notes/QuickNoteDialog').then(module => ({ default: module.QuickNoteDialog })));
+const EvidenceDialog = React.lazy(() => import('./shell-components').then(module => ({ default: module.EvidenceDialog })));
 
 const ChatStyles = React.lazy(async () => {
   await import('./chat-page.css');
@@ -284,8 +286,8 @@ function App() {
       const resumed = hidden && !document.hidden;
       hidden = document.hidden;
       if (resumed) {
-        // The foreground navigation read drives the timeline and its sealed groups.
-        resources(api).invalidate(key=>!/^\/api\/capture-browser\/timeline(?:\/members)?\?/.test(key));
+        // The foreground navigation read drives revision-tracked collections and sealed timeline groups.
+        resources(api).invalidate(key=>!isNavManagedCollectionKey(key)&&!/^\/api\/capture-browser\/timeline(?:\/members)?\?/.test(key));
         setShellRevision(value => value + 1);
       }
     };
@@ -497,6 +499,7 @@ function App() {
     </PresentationSurface>
     </QuickNoteContext.Provider>
     </NavStateContext.Provider>
+    <React.Suspense fallback={null}>
     {notesAvailable&&quickNoteApi===api&&api&&verified&&<QuickNoteDialog api={api} namespace={window.location.origin} revision={timelineRevision} onSaved={refresh} onClose={closeQuickNote}/>}
       {showConnect && (
         <LoginDialog
@@ -514,6 +517,7 @@ function App() {
           onDeleted={refresh}
         />
       )}
+    </React.Suspense>
     </>
   );
 }

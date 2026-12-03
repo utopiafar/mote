@@ -211,6 +211,14 @@ TLS overlay 使用固定 Caddy 2.11.4 Alpine 镜像；与中央在独立 Compose
 
 已有反向代理可以保持 TLS overlay 关闭，将请求代理到 `127.0.0.1:47832`。`tls --disable` 只调整配置；已有 Caddy 容器需用该 profile 的 `compose -- down --remove-orphans` 后再 `start`，保留卷即可。自定义宿主端口可设置 `server.tls.httpPort`、`server.tls.httpsPort`，但公共 ACME 验证仍需正确转发到标准 80/443。项目不会修改 DNS、防火墙或购买域名。
 
+### 可选 FRP 边缘静态托管（加速 Web 首屏）
+
+通过公网 VPS + FRP 访问家中中央节点时，可将构建产物 `apps/web/dist/` 同步到 VPS，并使用仓库自带的 [deploy/Caddyfile.frp-edge](../deploy/Caddyfile.frp-edge) 由 VPS 直接提供 Web 静态资源（复用 Vite 预压缩的 `.br`/`.gz` 和 `/assets/*` 长期不可变缓存），仅把 `/api/*`、`/mcp`、`/.well-known/oauth-*`、`/plugin-pages/*`、`/oauth/*` 动态请求经 FRP 转发到内网中央节点：
+
+- 每次升级中央节点时，同步更新 VPS 上的 `MOTE_WEB_DIST`（保持与 `build-info.json` / 中央版本一致）；缺失的旧 `/assets/*` 返回 `404` 而非 SPA HTML 回退。
+- `frpc` 侧建议开启多路复用（`transport.tcpMux = true`）；中央节点已原生对 `/api/*` 响应协商 `zstd` / `br` / `gzip` 压缩，且静态资源与图片已压缩，FRP 代理规则无需额外开启 `useCompression = true`，避免重复压缩带来的延迟开销。
+- 中央 API 继续由中央返回 `Cache-Control: no-store` 与实时鉴权结果，不在 VPS 侧缓存任何私密 API 响应或图片。
+
 旧 profile 不会被自动转换。配置改造本身不删除资料；当前 epoch 7 不能打开 epoch 6 的库，需要新的空数据目录。不要把旧 JSON/SQLite 设置作为新版本的覆盖来源。手改文件与设置页共用主 YAML；端口、目录、插件模块、媒体 worker 资源、TLS/Tunnel 启停仍需重启或对应明确 CLI 操作。
 
 ## 升级与回退

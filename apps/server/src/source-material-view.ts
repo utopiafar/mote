@@ -98,6 +98,23 @@ function fileDisplay(block:MaterialStoredBlock):Display|undefined {
   return display(block);
 }
 
+function safeSlice(text:string,limit:number):string{
+  if(text.length<=limit)return text;
+  let end=limit;
+  if(end>0&&/[\uD800-\uDBFF]/.test(text[end-1])&&/[\uDC00-\uDFFF]/.test(text[end]))end--;
+  return text.slice(0,end);
+}
+
+/** Extract the first owner-visible file source excerpt from pre-fetched blocks,
+ * matching the exact presentation rules of /api/materials/:id/source-view. */
+export function sourceMaterialFileExcerpt(blocks:readonly Pick<MaterialStoredBlock,'id'|'kind'|'format'|'text'|'memberIds'|'locator'|'asset'>[]):string|undefined{
+  for(const block of blocks){
+    const entry=fileDisplay(block as MaterialStoredBlock);
+    if(entry&&(entry.type==='text'||entry.type==='source')&&entry.text.length)return safeSlice(entry.text,240);
+  }
+  return undefined;
+}
+
 const query=z.object({revision:z.string().regex(/^[a-f0-9]{64}$/),block:z.coerce.number().int().nonnegative().default(0),offset:z.coerce.number().int().nonnegative().max(250000).default(0),length:z.coerce.number().int().min(2).max(8000).default(4000)}).strict();
 export function sourceMaterialView(materials:MaterialStore,id:string,input:unknown){
   const args=query.parse(input),ref=formatMaterialRef(id,args.revision),material=materials.get(ref);

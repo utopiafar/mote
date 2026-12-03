@@ -1,4 +1,4 @@
-import {OriginalNoteRow,type OwnerBrowseEntry,type OwnerBrowsePage} from './owner-library-browse';
+import {OriginalNoteRow,type OwnerBrowseEntry,type OwnerBrowseMaterialPreview,type OwnerBrowsePage} from './owner-library-browse';
 import {ActionResults} from '../work/ActionResults';
 import {NoteOrigin,NoteAttachments} from '../../NoteOrigin';
 import {StructuredObservation} from '../../StructuredObservation';
@@ -146,7 +146,7 @@ export function LibraryMaterials({ api, revision, selected, onSelect, onBrowseCh
     {browseNavigation}
     {page.error !== undefined && <ErrorNotice text={page.error instanceof ApiError && page.error.status === 409 && page.error.code === 'invalid_cursor' ? moteText('资料目录已变化，返回第一页继续浏览。') : errorMessage(page.error)} retry={() => current.cursor ? update({ cursor: undefined }) : page.refresh()}/>}
     {page.loading && !page.data && <Loading/>}
-    {returnReadReady && page.error === undefined && page.data && <>{[...groups].map(([day,items])=><section className="library-material-day" key={day}><div className="library-day-heading"><h2>{libraryDayLabel(day)}</h2></div><div className="library-record-list">{items.map(entry=>entry.entryType==='capture'?<OriginalNoteRow key={entry.ref} entry={entry} onOpen={onSelect}/>:<LibraryMaterialRow key={entry.ref} api={api} item={entry.material} type={page.data!.types.find(type=>type.kind===entry.material.kind&&type.schemaVersion===entry.material.schemaVersion)} source={page.data!.sources.find(source=>source.id===entry.material.origin.sourceId)?.label} device={devices.find(device=>device.deviceId===entry.material.origin.deviceId)?.deviceName} selected={selected===entry.ref} onSelect={onSelect} preview={materialPreview}/>)}</div></section>)}{!page.data.items.length && <Empty icon={FileText} title={moteText('还没有资料')}>
+    {returnReadReady && page.error === undefined && page.data && <>{[...groups].map(([day,items])=><section className="library-material-day" key={day}><div className="library-day-heading"><h2>{libraryDayLabel(day)}</h2></div><div className="library-record-list">{items.map(entry=>entry.entryType==='capture'?<OriginalNoteRow key={entry.ref} entry={entry} onOpen={onSelect}/>:<LibraryMaterialRow key={entry.ref} api={api} item={entry.material} browsePreview={entry.preview} type={page.data!.types.find(type=>type.kind===entry.material.kind&&type.schemaVersion===entry.material.schemaVersion)} source={page.data!.sources.find(source=>source.id===entry.material.origin.sourceId)?.label} device={devices.find(device=>device.deviceId===entry.material.origin.deviceId)?.deviceName} selected={selected===entry.ref} onSelect={onSelect} preview={materialPreview}/>)}</div></section>)}{!page.data.items.length && <Empty icon={FileText} title={moteText('还没有资料')}>
       {(sourceBar||onAddDevice||onImport)&&<div className="button-row">
         {(sourceBar||onAddDevice)&&<button type="button" className="button" onClick={()=>{setPairingRequest(value=>value+1);onAddDevice?.();}}>{moteText('添加设备')}</button>}
         {onImport&&<button type="button" className="button" onClick={event=>onImport(event.currentTarget)}>{moteText('导入')}</button>}
@@ -155,9 +155,9 @@ export function LibraryMaterials({ api, revision, selected, onSelect, onBrowseCh
   </section></>;
 }
 
-export function LibraryMaterialRow({api,item,type,source,device,selected,onSelect,preview,presentationText}:{api:Api;item:Material;type?:LibraryTypeDescriptor;source?:string;device?:string;selected:boolean;onSelect:(ref:string)=>void;preview?:{read:boolean;image:boolean};presentationText?:string}){
+export function LibraryMaterialRow({api,item,browsePreview,type,source,device,selected,onSelect,preview,presentationText}:{api:Api;item:Material;browsePreview?:OwnerBrowseMaterialPreview;type?:LibraryTypeDescriptor;source?:string;device?:string;selected:boolean;onSelect:(ref:string)=>void;preview?:{read:boolean;image:boolean};presentationText?:string}){
     const rowRef=useRef<HTMLDivElement>(null),near=useNearViewport(rowRef);
-    const {image,clearImage,kindLabel,text}=useMaterialPreview(api,item,Boolean(preview?.read),Boolean(preview?.image),near);
+    const {image,clearImage,kindLabel,text}=useMaterialPreview(api,item,Boolean(preview?.read),Boolean(preview?.image),near,browsePreview);
     const value={kind:item.kind,schemaVersion:item.schemaVersion,representation:'owner-material',ref:item.ref,revision:item.revision,title:item.title,text:''};
     const at=item.origin.lastAt??item.origin.firstAt??item.updatedAt;
     const sourceLabel=sourceDisplay(item.origin.sourceId,source);

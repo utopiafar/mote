@@ -7,7 +7,8 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {FILE_PART_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema} from '@mote/shared';
 import {FileStore} from './files.js';
-import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,createFileThumbnails,readAll,renderFileThumbnail} from './file-thumbnails.js';
+import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,appendVaryHeader,createFileThumbnails,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
+import {join} from 'node:path';
 import {FileReviews} from './file-reviews.js';
 import {fileExportEntries,exportTar} from './file-export.js';
 import {isLoopback,requestLocalJson} from './local-http.js';
@@ -24,7 +25,11 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   const measure=<T>(operation:Operation,task:()=>T|Promise<T>)=>diagnostics?diagnostics.measure('file',operation,task):Promise.resolve().then(task);
   const reviews=new FileReviews(files,processing);
   const attachments=new FileAttachments(files);
-  const thumbnails=createFileThumbnails();
+  const thumbnails=createFileThumbnails({
+    diskCache:files.store?.directory&&files.store?.contentEncryption
+      ?{directory:join(files.store.directory,'cache','thumbnails'),encryption:files.store.contentEncryption}
+      :undefined,
+  });
   // The files-source plugin owns the grant scope. The local registry is only
   // for current callers that have not migrated to the plugin assembly yet.
   const grants:FilePlaybackGrants=playback??new PlaybackGrants();
@@ -78,13 +83,23 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     const v=file(req),mime=v.item.mimeType??'';
     if(!v.hasOriginal||!FILE_THUMBNAIL_TYPES.has(mime))throw new StoreError('Thumbnail is unavailable',404);
     if(v.sizeBytes>FILE_THUMBNAIL_MAX_ORIGINAL_BYTES)throw new StoreError('Original is too large for a thumbnail',413);
+    const currentId=fileId(req),objectHash=files.version(currentId).object_hash;
+    if(!objectHash)throw new StoreError('Thumbnail is unavailable',404);
+    const format=negotiateThumbnailFormat(req.headers.accept);
+    const mimeTag=mime.slice(6).replace(/[^a-z0-9]/gi,'').toLowerCase();
+    const cacheKey=`a-${objectHash}-${mimeTag}-${format}`;
+    const etag=thumbnailEtag(cacheKey,format);
+    reply.header('Vary',appendVaryHeader(reply.getHeader('vary'),'Accept'));
+    reply.header('ETag',etag);
+    if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
     const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
+    const stillRetained=()=>{try{return files.version(currentId).object_hash===objectHash&&files.store.assets.retained(objectHash);}catch{return false;}};
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(`${v.captureId}:${v.sha256??v.item.revision}`,async()=>renderFileThumbnail(await readAll(files.stream(fileId(req),0,v.sizeBytes-1)),mime),controller.signal);}
+      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(currentId,0,v.sizeBytes-1)),mime,format),controller.signal,stillRetained);}
       finally{file(req);} // Fresh access overrides both cached results and read/render failures.
-      return reply.type('image/jpeg').send(bytes);
+      return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });
   app.addHook('onClose',async()=>{thumbnails.clear();if(ownsGrants)grants.retire();});
