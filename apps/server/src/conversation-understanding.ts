@@ -15,7 +15,7 @@ import {memoryRangeEvaluationCoverageSchema,memoryWorkInstruction,readMemoryWork
 import {claimSchema,MemoryOutputValidationError,type MemoryStore,type EvidenceRange} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
-import {conversationClaimContext,parseSemanticProducts,semanticProductsSchema} from './semantic-extraction.js';
+import {conversationClaimContext,parseSemanticProducts,semanticProductsSchema,workClaimFields} from './semantic-extraction.js';
 import {failureContext,retainErrorIdentity,retainFailureContext,type FailureContext} from './execution-failures.js';
 import {validationLocation,validationProblem} from './memory-validation.js';
 
@@ -132,8 +132,6 @@ function supportedSourceTime(value:string,evidence:{id:string;quote:string}[],re
   return quoted.some(time=>sourceInstant(time)===expected);
  });
 }
-
-const workClaimFields=['requirements','constraints','decisions','results','validation','openItems','artifactRefs'] as const;
 
 /** Check declared attribution, never infer meaning from captured words. Both
  * publication and assistant disclosure enforce the same Coding contract. */
