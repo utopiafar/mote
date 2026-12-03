@@ -30,6 +30,7 @@ export class MemoryTopicsHost {
    const context=this.context.getStore();if(!context)throw new ExecutionFailure('blocked','topic_admission_missing');
    context.assert();host.assertEvidence(memories.flatMap(memory=>memory.evidenceIds));
    const input:QueryInput={question:TOPIC_CLASSIFICATION_INSTRUCTION+'\n'+JSON.stringify(memories.map(memory=>({id:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,attribution:memory.admission?.attribution}))),modelProfileId:context.input.selection.profileId,modelOverride:context.input.selection.model,signal,assertContextAuthority:context.assert,
+    responseMode:'other',structuredAnswer:{allowBare:true,instructions:'Return the topic object with its trees array. Use only supplied Memory IDs for membership.'},
     validateOutput:result=>{
      context.assert();
      try{parseTopicClassification(JSON.parse(result.answer),memories.map(memory=>memory.id));}
