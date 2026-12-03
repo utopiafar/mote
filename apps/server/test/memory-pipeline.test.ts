@@ -536,6 +536,49 @@ test('quote diagnostics distinguish exact failure modes without retaining source
   assert.equal(saved.evidence![0].offset,text.indexOf('repeat'));
 });
 
+test('Memory reports invalid exact quotes together and rechecks the complete correction before saving',async t=>{
+  const {sources,memories}=fixture(t);
+  const text='🌱 generated repeat repeat unique 🐦 end | outside';
+  const {id}=await sources.upsert('generated',item('quote-repair',text));
+  const base=result(id),candidate=JSON.parse(base.answer).memories[0];
+  const ranges=[{id,offset:0,length:text.indexOf(' |')}];
+  type Span={quote:string;offset?:number;length?:number};
+  const extract=(rows:Span[][])=>memories.extract(fixtureMemoryResult(memories,{...base,answer:JSON.stringify({
+    memories:rows.map((entries,index)=>({...candidate,title:'Generated '+index,evidence:entries.map(span=>({id,...span}))})),
+  })}),'fixture',{evidenceRanges:ranges});
+  const rejected=(rows:Span[][])=>{
+    try{extract(rows);}catch(error){assert.ok(error instanceof MemoryOutputValidationError);return error;}
+    assert.fail('The full answer must be rejected before any candidate is saved');
+  };
+  const rows=[[{quote:'generated'},{quote:'invented-private-fixture'},{quote:'repeat'}],
+    [{quote:'unique',offset:0},{quote:'🐦',length:1},{quote:'outside'}]];
+  const error=rejected(rows);
+  const issues=[
+    {candidateIndex:0,spanIndex:1,code:'quote_not_found'},{candidateIndex:0,spanIndex:2,code:'quote_ambiguous'},
+    {candidateIndex:1,spanIndex:0,code:'quote_offset_mismatch'},{candidateIndex:1,spanIndex:1,code:'quote_length_mismatch'},
+    {candidateIndex:1,spanIndex:2,code:'quote_range'},
+  ];
+  assert.deepEqual(error.details.quoteIssues,issues);
+  assert.equal(error.details.evidenceId,id);assert.equal(error.details.authorizedMatches,0);
+  assert.equal(error.memoryRepair,undefined,'a correction spanning candidates needs a complete answer');
+  for(const issue of issues)assert.ok(error.feedback.includes('memories['+issue.candidateIndex+'].evidence['+issue.spanIndex+']'));
+  assert.ok(!error.feedback.includes(id));assert.ok(!error.feedback.includes('invented-private-fixture'));
+  const sameRow=rejected(rows.slice(0,1));
+  assert.equal(sameRow.memoryRepair?.section,'memories');assert.equal(sameRow.memoryRepair?.index,0);
+  assert.equal(sameRow.memoryRepair?.spanIndex,undefined,'both entries in the same candidate must be editable');
+  const remaining=rejected([[{quote:'generated'},{quote:'invented-private-fixture'},{quote:'repeat',offset:text.indexOf('repeat')}]]);
+  assert.equal(remaining.memoryRepair?.spanIndex,1);assert.equal(remaining.details.quoteIssues,undefined);
+  const crowded=rejected(Array.from({length:3},()=>Array.from({length:13},()=>({quote:'invented-private-fixture'}))));
+  assert.equal(crowded.details.quoteIssues?.length,32);assert.equal(crowded.details.omittedQuoteIssues,7);
+  assert.equal(crowded.memoryRepair,undefined);assert.equal(memories.list().length,0);
+  const saved=extract([[{quote:'generated'},{quote:'repeat',offset:text.indexOf('repeat')}],[{quote:'🐦'}]]);
+  assert.equal(saved.items.length,2);
+  for(const memory of saved.items)for(const entry of memory.evidence){
+    assert.equal(text.slice(entry.offset!,entry.offset!+entry.length!),entry.quote);
+    assert.ok(entry.offset!+entry.length!<=ranges[0].length);
+  }
+});
+
 test('review quote failure persists run and attempt locations and emits an ordinary safe diagnostic',async t=>{
   const {directory,store,sources,memories}=fixture(t),a=await sources.upsert('generated',item('review-diagnostic','synthetic exact source'));
   const {ServerDiagnostics}=await import('../src/diagnostics.js');
