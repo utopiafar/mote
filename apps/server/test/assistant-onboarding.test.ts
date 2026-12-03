@@ -1,3 +1,4 @@
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -366,6 +367,7 @@ test('assembled server mounts owner-only onboarding commands without enabling au
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-onboarding-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('An unconfigured production guard must not send');},close:async()=>{}}});
  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
+ await setFixtureModelProcessing(node,'off');
  const unauthorized=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',payload:{}});assert.equal(unauthorized.statusCode,401);
  const {invitation}=node.connections.invite({serverUrl:'https://generated.invalid',label:'Generated collector'},'collector');
  const collector=await node.connections.redeem({code:invitation.code,deviceId:'generated-collector',deviceName:'Generated collector',platform:'android'});

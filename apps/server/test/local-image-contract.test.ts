@@ -17,7 +17,7 @@ import {sha256} from '../src/evidence-store.js';
 import {memoryImageGrants} from '../src/memory-image-grants.js';
 import {LOCAL_IMAGE_ERRORS,LOCAL_IMAGE_PROTOCOL,localImagePluginStateSchema,localImageRequestSchema,parseLocalImageResponse,type LocalImageSuccess} from '../src/local-image-contract.js';
 import {generatedLocalImages,startLocalImageFixtureWorker,type LocalImageFixture,type LocalImageWorkerFault} from './fixtures/local-image.js';
-import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 
 const generated=generatedLocalImages();
 type Node=Awaited<ReturnType<typeof buildApp>>;
@@ -68,7 +68,7 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
   return structuredClone(image.ocr);
  };
  await appNode.perception.save({revision:appNode.configService.revision,settings:{...appNode.perception.settings(),allowQueryImages:true}});
- if(options.authorize!==false)await authorizeFixtureModels(appNode);
+ await setFixtureModelProcessing(appNode,options.authorize===false?'off':'on');
  appNode.sources.register({id:sourceId,name:'Generated image contract',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});
  return {node:appNode,headers,worker,responses,images,setEnabled(value:boolean){enabled=value;},calls:()=>({ocr:ocrCalls,configured:configuredCalls,local:worker.requests.length}),async upload(image:LocalImageFixture,profile?:'archive'){
   const response=await appNode.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers,payload:{sourceId,processingProfileId:profile,item:{externalId:`${++serial}-${image.id}.png`,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',mimeType:image.mimeType,title:`Generated ${image.id}`,text:'',document:{contentRole:'reference',timeBasis:'unknown'}},sha256:sha256(image.bytes),sizeBytes:image.bytes.length}});

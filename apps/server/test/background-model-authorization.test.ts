@@ -33,6 +33,7 @@ function fixture(t:import('node:test').TestContext){
 
 test('A1-08: work received while the switch is off runs once when it opens and does not rerun after restart',async t=>{
   const f=fixture(t),sends={count:0};
+  f.command('off');
   f.receive('first');f.receive('second');f.receive('third');
   await f.drain(sends);assert.equal(sends.count,0,'closed switch admits no automatic work');
   f.command('on');await f.drain(sends);assert.equal(sends.count,3,'every withheld original runs exactly once');
@@ -44,7 +45,7 @@ test('A1-09: duplicate delivery and derived publication add no receipt and trigg
   f.receive('input');f.receive('input');
   f.store.db.exec('BEGIN IMMEDIATE');f.control.derive('derived-projection',['input']);f.store.db.exec('COMMIT');
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n,1);
-  f.command('on');await f.drain(sends);assert.equal(sends.count,1);
+  await f.drain(sends);assert.equal(sends.count,1,'new vaults process eligible originals by default');
   await f.drain(sends);assert.equal(sends.count,1,'the derived identity cannot mint a second trigger');
 });
 
@@ -75,7 +76,7 @@ test('A1-12: a 25-item backlog drains completely with no missed or duplicate tri
 });
 
 test('A1-13: an automatic step waits 60 seconds while off and executes once after the switch opens',async t=>{
-  const f=fixture(t);f.receive('input');
+  const f=fixture(t);f.command('off');f.receive('input');
   let now=10000,executions=0,sends=0,engine=new ExecutionEngine(f.store,()=>now);
   const register=()=>engine.register({kind:'generated-authorization-wait',pool:'generated',concurrency:()=>1,validate:()=>true,
     execute:async()=>{executions++;const id=f.control.automatic('waiting-job',['input'],'working');await f.control.run(id,async()=>{f.control.assertCurrent(f.connection);sends++;});},commit:()=>{}});

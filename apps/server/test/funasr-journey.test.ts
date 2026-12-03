@@ -22,7 +22,7 @@ import {readDialogueCleanup} from '../src/file-dialogue.js';
 import {FUNASR_PINS,parseFunasrArchive,parseFunasrRequest,type FunasrRequest} from '../src/funasr-contract.js';
 import {runFunasr} from '../src/funasr-client.js';
 import type {ProcessorInput} from '../src/file-processors.js';
-import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
 type Central=Awaited<ReturnType<typeof buildApp>>;
@@ -134,7 +134,7 @@ async function fixture(t:TestContext,options:{cleanup?:boolean;authorize?:boolea
   await request('PUT','/api/file-processing',{revision:view.revision,settings:view.settings,policy});
  };
  if(options.cleanup===false)await saveCleanup(false);
- if(options.authorize!==false)await authorizeFixtureModels(node!);
+ await setFixtureModelProcessing(node!,options.authorize===false?'off':'on');
  node!.sources.register({id:sourceId,name:'Generated journey',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
  const audio=readFileSync(join(runtime,'generated.wav'));
  const calls=():FunasrRequest[]=>existsSync(join(runtime,'calls.jsonl'))?readFileSync(join(runtime,'calls.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(parseFunasrRequest):[];

@@ -22,7 +22,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import {generatedLocalImages,startLocalImageFixtureWorker} from './fixtures/local-image.js';
-import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+import {authorizeFixtureModels,setFixtureModelProcessing} from './fixtures/model-authorization.js';
 
 const generated=generatedLocalImages();
 const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
@@ -302,7 +302,7 @@ async function intake(t:TestContext,options:{installed?:boolean;authorize?:boole
     const image=f.images.find(image=>sha256(image.bytes)===sha256(Buffer.concat(parts)))!;assert.ok(image);return structuredClone(image.ocr);
   };
   const sourceId='generated-local-image-plugin';central.sources.register({id:sourceId,name:'Generated image plugin input',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
-  if(options.authorize!==false)await authorizeFixtureModels(central);
+  await setFixtureModelProcessing(central,options.authorize===false?'off':'on');
   return {...f,get worker(){return f.worker;},get runtime(){return f.runtime;},node:central,calls:()=>({configured:configuredCalls,local:localCalls,ocr:ocrCalls}),async upload(image=f.images[1]){
     const headers={authorization:'Bearer '+config.privateCredential!.token};
     const begun=await central.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers,payload:{sourceId,item:{externalId:randomUUID()+'.png',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',mimeType:image.mimeType,title:'Generated plugin image',text:'',document:{contentRole:'reference',timeBasis:'unknown'}},sha256:sha256(image.bytes),sizeBytes:image.bytes.length}});

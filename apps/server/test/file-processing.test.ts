@@ -46,7 +46,7 @@ import type {HostDependencies} from '../src/host.js';
 import {} from '../src/config.js';
 import {MediaAssets,MEDIA_CATALOG,dialogueCatalog,mediaModelIdentities} from '../src/media-assets.js';
 import {FUNASR_PINS,FUNASR_PROTOCOL,parseFunasrRequest,parseFunasrResponse,parseFunasrArchive,funasrDialogueOutput,type FunasrRequest} from '../src/funasr-contract.js';
-import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+import {authorizeFixtureModels,setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import type {FileDialogueCleanup} from '../src/file-recipes.js';
 
 const raw:Transcript={durationMs:3000,segments:[{startMs:0,endMs:1000,text:'使用扣迪斯插件。',words:[{startMs:0,endMs:300,text:'使用'},{startMs:300,endMs:700,text:'扣迪斯'},{startMs:700,endMs:1000,text:'插件。'}]},{startMs:1500,endMs:2500,text:'嗯，对，尚未完成。'}]};
@@ -1109,7 +1109,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  t.after(async()=>{held?.release();releasePreparation();releaseModels();try{await node.app.close();}finally{worker.closeAllConnections();await new Promise<void>(resolve=>worker.close(()=>resolve()));MEDIA_CATALOG.dialogue=previous;rmSync(directory,{recursive:true,force:true});}assert.deepEqual(errors,[],'worker boundary assertions must surface');});
  for(const file of files){mkdirSync(join(bundle,file.name.split('/')[0]),{recursive:true});writeFileSync(join(bundle,file.name),modelBytes);}
  if(!options.deferModels)await node.featureServices.mediaAssets.importBundle('dialogue',bundle);
- if(options.authorize!==false)await authorizeFixtureModels(node);
+ await setFixtureModelProcessing(node,options.authorize===false?'off':'on');
  node.sources.register({id:'generated-native-audio',name:'Generated native audio',kind:'upload',deviceId:'generated-native',platform:'import',retention:'archive'});
  const headers={authorization:'Bearer '+configuration.privateCredential.token};
  const save=async(change:(policy:any)=>void)=>{const v=node.processing.view(),policy=structuredClone(v.policy);change(policy);const response=await node.app.inject({method:'PUT',url:'/api/file-processing',headers,payload:{revision:v.revision,settings:v.settings,policy}});assert.equal(response.statusCode,200,response.body);};

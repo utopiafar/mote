@@ -37,10 +37,11 @@ test('file journey gives explicit owner consent after processing setup and befor
     const response=await node.app.inject({method,url,headers:{...headers,...(Buffer.isBuffer(payload)?{'content-type':'application/octet-stream'}:{})},...(payload===undefined?{}:{payload})});
     assert.ok(response.statusCode>=200&&response.statusCode<300,response.body);return response.json();
   };
-  const closed=await request('GET','/api/model-authorization');
-  assert.equal(closed.authorization.state,'off','a generated profile retains the closed product default');
+  const initial=await request('GET','/api/model-authorization');
+  assert.equal(initial.authorization.state,'on');
+  const closed=await request('POST','/api/model-authorization/commands',{revision:initial.authorization.revision,operationId:randomUUID(),action:'off'});
   assert.equal((await node.app.inject({url:'/api/model-authorization'})).statusCode,401);
-  await request('POST','/api/model-authorization/commands',{revision:closed.authorization.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:['generated-excluded']});
+  await request('POST','/api/model-authorization/commands',{revision:closed.revision,operationId:randomUUID(),action:'exclude',excludedSourceIds:['generated-excluded']});
   const processing=await request('GET','/api/file-processing');
   await request('PUT','/api/file-processing',{revision:processing.revision,settings:{...processing.settings,enabled:true,summarize:false,semanticTurns:false,timeoutMs:600000},policy:processing.policy});
   const events=[],inject=node.app.inject.bind(node.app);

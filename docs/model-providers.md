@@ -55,6 +55,8 @@ Codex Memory 独立复核可用部署配置 `models.codex.memoryReviewContextWin
 
 ## 后台模型授权
 
+新节点默认开启「自动处理新资料」和「自动记忆」。已有节点沿用保存的开关状态和来源排除设置。
+
 `GET /api/model-authorization`返回`{authorization:{revision,state,excludedSourceIds}}`，state为`off|on`。所有者通过`POST /api/model-authorization/commands`提交`{revision,operationId,action}`；operationId是UUID，action为`on|off|stop|exclude`，只有exclude携带完整替换的`excludedSourceIds`。陈旧revision、未知字段及同一operationId的不同内容被拒绝。
 
 | 操作 | 当前语义 |

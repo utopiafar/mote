@@ -49,17 +49,17 @@ async function fixture(t:import('node:test').TestContext){
 }
 
 test('A2-01 opening the switch sends one on command with the current revision and reads it back',async t=>{
- const f=await fixture(t);await f.render();
+ const f=await fixture(t);const closed=f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});await f.render();
  assert.equal(f.container.querySelectorAll('[role=switch]').length,1);assert.equal(switchOf(f.container)!.getAttribute('aria-checked'),'false');assert.match(f.container.textContent!,/已关闭/);assert.equal(f.writes.length,0);
  assert.ok(f.container.querySelector('.automatic-source-options'));assert.equal(f.container.querySelector('[role=dialog]'),null);assert.doesNotMatch(f.container.textContent!,/授权范围|内容类型|新设置|费用/);assert.equal(f.reads.some(read=>read.path==='/api/model-settings'),false,'model settings no longer gate the one switch');
  await f.clickSwitch();await f.settle(()=>f.writes.length===1&&switchOf(f.container)!.getAttribute('aria-checked')==='true','on receipt');
- const body=f.writes[0].body;assert.deepEqual(Object.keys(body).sort(),['action','operationId','revision']);assert.equal(body.action,'on');assert.equal(body.revision,0);assert.match(body.operationId,/^[0-9a-f-]{36}$/);
+ const body=f.writes[0].body;assert.deepEqual(Object.keys(body).sort(),['action','operationId','revision']);assert.equal(body.action,'on');assert.equal(body.revision,closed.revision);assert.match(body.operationId,/^[0-9a-f-]{36}$/);
  assert.equal(f.node.modelAuthorization.view().state,'on');assert.equal((await f.direct(path)).authorization.state,'on');
  assert.ok(f.reads.some(read=>read.path===path&&read.method==='GET'&&read.status===200),'the component re-reads the confirmed state');
 });
 
 test('A2-02 closing the switch sends one off command and shows off',async t=>{
- const f=await fixture(t);f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'on'});await f.render();
+ const f=await fixture(t);await f.render();
  assert.equal(switchOf(f.container)!.getAttribute('aria-checked'),'true');
  await f.clickSwitch();await f.settle(()=>f.writes.length===1&&switchOf(f.container)!.getAttribute('aria-checked')==='false','off receipt');
  assert.deepEqual(Object.keys(f.writes[0].body).sort(),['action','operationId','revision']);assert.equal(f.writes[0].body.action,'off');assert.equal(f.node.modelAuthorization.view().state,'off');
@@ -69,14 +69,14 @@ test('A2-03 a held command cannot be sent twice by a second switch click',async 
  const f=await fixture(t);await f.render();f.hold(true);
  await act(async()=>{const control=switchOf(f.container)!;control.click();control.click();});await f.advance();
  await f.settle(()=>f.writes.length===1,'held command');
- assert.equal(f.writes.length,1,'only one command leaves the page');f.release();await f.settle(()=>switchOf(f.container)!.getAttribute('aria-checked')==='true','held command receipt');
+ assert.equal(f.writes.length,1,'only one command leaves the page');f.release();await f.settle(()=>switchOf(f.container)!.getAttribute('aria-checked')==='false','held command receipt');
  assert.equal(f.writes.length,1);
 });
 
 test('A2-04 a stale revision is rejected once, re-read from Central and never automatically resent',async t=>{
- const f=await fixture(t);await f.render();f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'on'});
- await f.clickSwitch();await f.settle(()=>f.writes.length===1&&f.writes[0].status===409&&switchOf(f.container)!.getAttribute('aria-checked')==='true','stale revision recovery');
- assert.equal(f.node.modelAuthorization.view().state,'on');assert.match(f.container.querySelector('[role=alert]')!.textContent!,/操作未完成.*重试/);assert.match(f.container.textContent!,/资料状态已变化.*刷新后重试/);
+ const f=await fixture(t);await f.render();f.node.modelAuthorization.command({revision:0,operationId:randomUUID(),action:'off'});
+ await f.clickSwitch();await f.settle(()=>f.writes.length===1&&f.writes[0].status===409&&switchOf(f.container)!.getAttribute('aria-checked')==='false','stale revision recovery');
+ assert.equal(f.node.modelAuthorization.view().state,'off');assert.match(f.container.querySelector('[role=alert]')!.textContent!,/操作未完成.*重试/);assert.match(f.container.textContent!,/资料状态已变化.*刷新后重试/);
  assert.equal(f.writes.length,1,'a conflict is not retried automatically');
 });
 
@@ -93,7 +93,7 @@ test('A2-05 excluding a source sends the exact exclusion list and re-including s
 });
 
 test('A2-06 immediate stop is behind More, asks nothing and sends one stop command',async t=>{
- const f=await fixture(t);await f.render();await f.clickSwitch();await f.settle(()=>switchOf(f.container)!.getAttribute('aria-checked')==='true','switch on');
+ const f=await fixture(t);await f.render();assert.equal(switchOf(f.container)!.getAttribute('aria-checked'),'true');
  assert.equal(f.container.querySelector('[role=dialog]'),null);
  await act(async()=>f.container.querySelector<HTMLElement>('.automatic-control-more summary')!.click());await f.advance();
  assert.equal(f.container.querySelector('[role=dialog]'),null);

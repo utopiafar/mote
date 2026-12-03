@@ -1,3 +1,4 @@
+import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
@@ -26,6 +27,7 @@ for(const scenario of ['initial','retry-after-restart','changed-profile-retry','
  }};
  node=await buildApp(config,dependencies);
  await node.app.ready();t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ await setFixtureModelProcessing(node,'off');
  const headers={authorization:'Bearer '+config.privateCredential!.token};
  if(scenario==='changed-profile-retry'){
   await node.modelSettings.update({revision:node.modelSettings.view().revision,settings:node.modelSettings.select('import').settings});
