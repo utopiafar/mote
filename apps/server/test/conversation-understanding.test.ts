@@ -115,6 +115,31 @@ test('source-time normalization rejects any different instant and does not borro
  await assert.rejects(processor(f,async()=>result(f.anchor,timedProducts(f.anchor,body,originalTime))).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
 });
 
+test('Coding repair distinguishes missing citations, unknown originals, ambiguous quotes and wrong offsets by evidence path',async t=>{
+ const f=await fixture(t),valid=products(f.anchor);
+ const fabricated='Generated private fabricated support',unknown='00000000-0000-4000-8000-000000000456';
+ const artifacts=await processor(f,async request=>{
+  const invalid=structuredClone(valid);
+  invalid.evidence[0].quote='Generated fixture:'; // Appears in both messages.
+  invalid.events[0].evidence[0].id=unknown;
+  Object.assign(invalid.workRecords[0].results[0].evidence[0],{offset:0});
+  invalid.memoryCandidates[0].evidence[0].quote=fabricated;
+  const quotes=await request.validateOutput!(result(f.anchor,invalid));
+  assert.equal(quotes?.code,'conversation_products');
+  assert.match(quotes.feedback,/evidence\[0\]\.quote.*multiple authorized positions/i);
+  assert.match(quotes.feedback,/events\[0\]\.evidence\[0\]\.id.*supplied original/i);
+  assert.match(quotes.feedback,/workRecords\[0\]\.results\[0\]\.evidence\[0\]\.offset.*UTF-16/);
+  assert.match(quotes.feedback,/memoryCandidates\[0\]\.evidence\[0\]\.quote.*exact substring/i);
+  assert.ok(!quotes.feedback.includes(unknown)&&!quotes.feedback.includes(fabricated)&&!quotes.feedback.includes(f.anchor));
+  const uncited=await request.validateOutput!({...result(f.anchor,valid),citations:[]});
+  assert.equal(uncited?.code,'conversation_products');
+  assert.match(uncited.feedback,/events\[0\]\.evidence\[0\]\.id.*outer citationIds/);
+  assert.equal(await request.validateOutput!(result(f.anchor,valid)),undefined);
+  return result(f.anchor,valid);
+ }).process(input(f.page()));
+ assert.equal(artifacts.length,1);assert.equal(f.memories.list().length,0);
+});
+
 test('source-time repair identifies every affected claim and keeps valid times and exact original evidence',async t=>{
  const f=await fixture(t),output=products(f.anchor,false);
  const bodyQuote='Keep the monorepo and release each client independently.';
@@ -209,9 +234,12 @@ test('conversation failure context keeps the final rejection and excludes model-
    throw new AgentResponseError('Generated private provider feedback',final==='transport'?'invalid_shape':'host_validation');
   }).process(input(f.page())),error=>{
    const context=failureContext(error);
-   assert.equal(context.causeCode,final==='schema'?'schema':final==='quote'?'conversation_products':'invalid_shape');
+   assert.equal(context.causeCode,final==='schema'?'schema':final==='quote'?'quote_not_found':'invalid_shape');
    if(final==='schema')assert.match(context.errorDetail!,/unrecognized_keys/);
-   if(final==='quote')assert.match(context.errorDetail!,/Every semantic quote must exactly match/);
+   if(final==='quote'){
+    assert.match(context.errorDetail!,/fieldPath=workRecords\[0\]\.results\[0\]\.evidence\[0\]\.quote; problem=quote_not_found/);
+    assert.match(context.errorDetail!,/responseBytes=/);
+   }
    if(final==='transport')assert.equal(context.errorDetail,undefined);
    assert.doesNotMatch(JSON.stringify(context),/private|sourceTime|provider feedback/);
    return true;
@@ -235,10 +263,17 @@ test('model changes and cancellation fence results; usage follows the executing 
 });
 
 test('shared quote resolver uses only authorized positions and rejects cross-window or ambiguous support',async t=>{
- const f=await fixture(t),record={...f.records[0],ocrText:'duplicate | duplicate'},value={summary:'Generated',evidence:[{id:f.anchor,quote:'duplicate'}],events:[],memoryCandidates:[],actionCues:[]};
- const parsed=parseSemanticProducts(JSON.stringify(value),[record],[f.anchor],[{id:f.anchor,offset:12,length:9}]);assert.equal(parsed.evidence[0].offset,12);
- assert.throws(()=>parseSemanticProducts(JSON.stringify(value),[record],[f.anchor]),/uniquely/);
- assert.throws(()=>parseSemanticProducts(JSON.stringify({...value,evidence:[{id:f.anchor,quote:'duplicate',offset:0}]}),[record],[f.anchor],[{id:f.anchor,offset:12,length:9}]),/authorized range/);
+ const f=await fixture(t),quote='duplicate',record={...f.records[0],ocrText:'duplicate | 🤖 duplicate'};
+ const last=record.ocrText.lastIndexOf(quote);
+ const value=(offset?:number)=>JSON.stringify({summary:'Generated',evidence:[{id:f.anchor,quote,offset}],events:[],memoryCandidates:[],actionCues:[]});
+ const range=(offset:number,length:number)=>({id:f.anchor,offset,length});
+ const scope=[range(last-1,quote.length+1),range(last,quote.length)];
+ assert.equal(parseSemanticProducts(value(),[record],[f.anchor],scope).evidence[0].offset,last);
+ assert.equal(parseSemanticProducts(value(0),[record],[f.anchor]).evidence[0].offset,0);
+ assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor]),/evidence\[0\]\.quote.*multiple authorized positions/);
+ assert.throws(()=>parseSemanticProducts(value(0),[record],[f.anchor],scope),/evidence\[0\]\.offset.*within one supplied range/);
+ assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[range(last,3),range(last+3,6)]),/evidence\[0\]\.quote.*not an exact substring/);
+ assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[]),/evidence\[0\]\.id.*supplied original/);
 });
 
 test('the pinned extraction policy governs only memory candidates and retains its validation profile and receipt',async t=>{
