@@ -32,6 +32,9 @@ export interface ExecutionHandler {
  /** Extra authority check for a running parent's dependent publication. */
  validateGrant?:(step:ExecutionStep)=>boolean;
  resourceKeys?:(step:ExecutionStep)=>string[];
+ /** Waiting coordinators that can collect an existing terminal child. Normal
+  * admission, resource checks, and the owner's next-turn selection still apply. */
+ readyToSettle?:(now:number)=>readonly string[];
  admit?:(step:ExecutionStep)=>ExecutionFailure|undefined;
  execute:(step:ExecutionStep,signal:AbortSignal,grant:ExecutionGrant)=>Promise<unknown>;
  /** Host-only, synchronous commit runs in the engine's fenced transaction. */
@@ -301,7 +304,22 @@ export class ExecutionEngine {
     // validate a complete recording and prepare its model input; filling every
     // slot in one pass compounds those guards before HTTP can run.
      if([...this.active.values()].filter(a=>a.pool===pool&&a.lane===lane).length>=limit||this.running(pool,lane)>=limit)continue;
-     const candidates=this.store.db.prepare(`SELECT e.* FROM execution_steps e LEFT JOIN execution_fairness f ON f.pool=e.pool AND f.operation_id=e.operation_id WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND e.kind IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM execution_dependencies d JOIN execution_steps parent ON parent.id=d.dependency_id WHERE d.step_id=e.id AND parent.state!='succeeded') AND NOT EXISTS(SELECT 1 FROM execution_resources requested JOIN execution_resources held ON held.resource_key=requested.resource_key JOIN execution_steps owner ON owner.id=held.step_id WHERE requested.step_id=e.id AND owner.id!=e.id AND owner.state='running' AND owner.lease_until>?) ORDER BY coalesce(f.last_started,0),e.created_at,e.rowid`).iterate(pool,this.now(),JSON.stringify(handlers.map(h=>h.kind)),this.now());
+     const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(id=>[handler.kind,id]));
+     const parameters:(string|number)[]=[pool,now,JSON.stringify(handlers.map(h=>h.kind)),now];
+     let settlementOrder='';
+     if(settlements.length){
+      settlementOrder=`CASE WHEN f.last_started=-1 THEN 0 WHEN (e.kind,e.id) IN
+        (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)) THEN 1 ELSE 2 END,`;
+      parameters.push(JSON.stringify(settlements));
+     }
+     const candidates=this.store.db.prepare(`SELECT e.* FROM execution_steps e
+       LEFT JOIN execution_fairness f ON f.pool=e.pool AND f.operation_id=e.operation_id
+       WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND e.kind IN (SELECT value FROM json_each(?))
+         AND NOT EXISTS(SELECT 1 FROM execution_dependencies d JOIN execution_steps parent ON parent.id=d.dependency_id
+                        WHERE d.step_id=e.id AND parent.state!='succeeded')
+         AND NOT EXISTS(SELECT 1 FROM execution_resources requested JOIN execution_resources held ON held.resource_key=requested.resource_key
+                        JOIN execution_steps owner ON owner.id=held.step_id WHERE requested.step_id=e.id AND owner.id!=e.id AND owner.state='running' AND owner.lease_until>?)
+       ORDER BY ${settlementOrder}coalesce(f.last_started,0),e.created_at,e.rowid`).iterate(...parameters);
      let row:Row|undefined;for(const candidate of candidates){if(!this.active.has(String(candidate.id))&&this.lane(view(candidate as Row))===lane){row=candidate as Row;break;}}
      if(!row)continue;
      const handler=this.handlers.get(row.kind)!;

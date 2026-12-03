@@ -237,6 +237,7 @@ export class MemoryPipeline {
     this.nativeRuntime=new MemoryNativeStages(this.store,this.engine,options.nativeStages);this.nativeStages=this.nativeRuntime;
     this.recover();
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
+      readyToSettle:options.phases.understand?now=>this.failedPreparationParents(now):undefined,
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
       validate:step=>this.validateStep(step),validateGrant:step=>{try{const job=this.storedJob(String(step.input.jobId));if(['cancelled','paused'].includes(job.status))return false;this.assertAutomatic(job);return true;}catch{return false;}},admit:step=>{
         const job=this.storedJob(String(step.input.jobId));
@@ -867,6 +868,34 @@ export class MemoryPipeline {
     this.completions.set(id,{resolve,reject});this.active.set(id,task);
     try{this.prepareJob(id,job);}catch(error){this.completions.delete(id);this.active.delete(id);reject(error);}
     this.wake();return task;
+  }
+  /** A yielded coordinator can observe its terminal preparation on the next
+   * available turn. Only the normal re-entry can decide the parent's outcome. */
+  private failedPreparationParents(now:number):string[]{
+    const db=this.store.db;
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_jobs'").get())return [];
+    const rows=db.prepare(`SELECT DISTINCT parent.id
+      FROM execution_steps child INDEXED BY execution_ready
+      JOIN processing_jobs p ON p.id=child.id
+      JOIN execution_steps parent ON parent.id=json_extract(p.json,'$.parentGrant.stepId')
+      JOIN memory_batches b ON b.id=parent.id JOIN memory_jobs j ON j.id=b.job_id
+      WHERE child.pool='semantic' AND child.state='failed' AND child.kind='context-dag.semantic'
+        AND json_extract(p.json,'$.processor')='mote.coding-conversation-understanding'
+        AND json_extract(p.json,'$.config.memoryPreparation')=1
+        AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+        AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
+        AND json_extract(b.json,'$.status')='pending' AND json_extract(j.json,'$.status') IN ('queued','running')
+        AND coalesce(json_array_length(b.json,'$.artifactRefs'),0)=0 AND json_type(b.json,'$.extractionConfiguration') IS NULL
+        AND json_extract(p.json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
+        AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
+        AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
+        AND NOT EXISTS(SELECT 1 FROM processing_jobs other JOIN execution_steps sibling ON sibling.id=other.id
+          WHERE json_extract(other.json,'$.parentGrant.stepId')=json_extract(p.json,'$.parentGrant.stepId')
+            AND json_extract(other.json,'$.config.generationContract')=json_extract(p.json,'$.config.generationContract')
+            AND coalesce(json_extract(other.json,'$.config.modelFingerprint'),'')=json_extract(p.json,'$.config.modelFingerprint')
+            AND json_extract(other.json,'$.processor')=json_extract(p.json,'$.processor')
+            AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
+    return rows.map(row=>String(row.id));
   }
   private pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){
     const db=this.store.db;
