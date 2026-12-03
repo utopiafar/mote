@@ -22,7 +22,7 @@ const spanSchema=z.object({id:z.string().uuid(),offset:z.number().int().min(0).m
 });
 export const claimSchema=z.object({domain:z.enum(['personal','coding']).optional(),relations:z.array(memoryRelationSchema).max(20).optional(),admission:memoryAdmissionSchema.optional(),contextPriority:z.literal('standing').optional(),relatedMemoryIds:z.array(z.string().uuid()).max(50).optional(),coding:codingMemorySchema.optional(),kind:z.enum(['episodic','semantic','procedural']).optional(),validFrom:z.string().datetime({offset:true}).optional(),validUntil:z.string().datetime({offset:true}).optional(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:z.string(),evidenceIds:z.array(z.string().uuid()).min(1).max(30),evidence:z.array(spanSchema).min(1).max(30).optional()}).strict();
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
+import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
@@ -278,12 +278,15 @@ export class MemoryStore {
       let omittedQuoteIssues=0;
       let firstQuoteFailure:MemoryOutputValidationError|undefined;
       const validateClaims=()=>parsed.data.memories.map((m,candidateIndex)=>{
-        if((!m.admission||!m.evidence))throw new MemoryOutputValidationError('schema','Admission and exact evidence are required');
-        if(m.contextPriority&&m.admission.layer!=='memory')throw new MemoryOutputValidationError('schema','Standing context requires selected memory, not an observation');
+        const schemaError=(field:string,problem:keyof typeof candidateSchemaRules)=>new MemoryOutputValidationError('schema',candidateSchemaRules[problem],{
+          candidateIndex,fieldPath:`memories[${candidateIndex}].${field}`,problem,workContract:options.workContract,
+        });
+        if(!m.admission||!m.evidence)throw schemaError(!m.admission?'admission':'evidence','missing_admission_or_evidence');
+        if(m.contextPriority&&m.admission.layer!=='memory')throw schemaError('contextPriority','standing_observation');
         if(options.tier==='consolidated'&&(m.admission?.layer!=='memory'||!m.relatedMemoryIds?.length))throw new MemoryOutputValidationError('schema','Consolidation requires selected memory and precise input lineage');
         if(m.relatedMemoryIds?.some(id=>!options.relatedMemoryIds?.includes(id)))throw new MemoryOutputValidationError('scope','Related memory is outside supplied candidates');
-        if(options.tier!=='consolidated'&&m.relatedMemoryIds?.length)throw new MemoryOutputValidationError('schema','Episode cannot declare consolidation lineage');
-        if(m.validFrom&&m.validUntil&&Date.parse(m.validFrom)>=Date.parse(m.validUntil))throw new MemoryOutputValidationError('schema','Memory validity dates are reversed');
+        if(options.tier!=='consolidated'&&m.relatedMemoryIds?.length)throw schemaError('relatedMemoryIds','episode_lineage');
+        if(m.validFrom&&m.validUntil&&Date.parse(m.validFrom)>=Date.parse(m.validUntil))throw schemaError('validUntil','reversed_validity');
         const ids=[...new Set(m.evidenceIds)],records=new Map<string,MemoryRecord>();
         for(const id of ids){
           if(!allowed.has(id))throw new MemoryOutputValidationError('citations','Memory evidence was not retrieved or declared in the outer citations');
@@ -300,7 +303,7 @@ export class MemoryStore {
         if(domain==='coding'&&!m.evidence)throw new MemoryOutputValidationError('coding_contract','Coding memories require exact original quotes and applicability',{candidateIndex});
         if(m.coding?.scope==='project'&&[...records.values()].some(r=>!r.provenance?.document?.coding&&!r.metadata?.memoryCorrection?.scopeRefs.length))throw new MemoryOutputValidationError('coding_scope','Project scope requires host-owned project identity',{candidateIndex});
         if(m.coding?.scope==='project'&&[...records.values()].some(r=>{const c=r.provenance?.document?.coding;return c&&(c.projectIdentity!==undefined||c.projectKey===sha256(`${c.provider}:${c.sessionId}`))&&codingProjectIdentity(c)!=='workspace';}))throw new MemoryOutputValidationError('scope','Unresolved or session-only project identity requires session scope');
-        if(m.coding?.scope==='shared'&&!['principle','preference'].includes(m.coding.kind))throw new MemoryOutputValidationError('schema','Only principles and preferences can be shared');
+        if(m.coding?.scope==='shared'&&!['principle','preference'].includes(m.coding.kind))throw schemaError('coding.scope','invalid_shared_kind');
         const scopeRefs=[...new Map([...records.values()].flatMap(r=>{const c=r.provenance?.document?.coding;if(r.source==='note'&&r.metadata?.memoryCorrection)return r.metadata.memoryCorrection.scopeRefs.map(scope=>[JSON.stringify(scope),scope] as const);return c?[[JSON.stringify([r.provenance?.sourceId,r.deviceId,c.provider,c.sessionId,c.projectKey,c.branch]),{sourceId:r.provenance?.sourceId,deviceId:r.deviceId,provider:c.provider,sessionId:c.sessionId,projectKey:c.projectKey,...(c.projectName?{projectName:c.projectName}:{}),...(c.projectIdentity?{projectIdentity:c.projectIdentity}:{}),...(c.repositoryKey?{repositoryKey:c.repositoryKey}:{}),...(c.branch?{branch:c.branch}:{})}] as const]:[]})).values()];
         const evidence:MemoryEvidence[]=[];
         const spans=m.evidence;

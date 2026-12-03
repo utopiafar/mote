@@ -140,6 +140,53 @@ test('Coding repair distinguishes missing citations, unknown originals, ambiguou
  assert.equal(artifacts.length,1);assert.equal(f.memories.list().length,0);
 });
 
+test('only an isolated oversized summary list offers evidence selection; incomplete artifact references request their full claim',async t=>{
+ const f=await fixture(t),valid=products(f.anchor);
+ const oversized={...valid,evidence:Array.from({length:21},()=>valid.evidence[0])};
+ const incompleteWork=[{...valid.workRecords[0],artifactRefs:[{ref:'PR #123'}]}];
+ await processor(f,async request=>{
+  const check=(value:unknown)=>request.validateOutput!(result(f.anchor,value));
+  const rejected=await check(oversized);
+  assert.equal(rejected?.memoryRepair?.section,'evidence');
+  assert.equal(rejected.memoryRepair.maxItems,20);
+  assert.match(rejected.feedback,/nested|their own supporting quotes/);
+  assert.equal(await check({...valid,evidence:oversized.evidence.slice(0,20)}),undefined);
+  for(const value of [{...valid,workRecords:incompleteWork},{...oversized,workRecords:incompleteWork}]){
+   const issue=await check(value);assert.ok(issue);assert.equal(issue.memoryRepair,undefined);
+   assert.match(issue.feedback,/workRecords\[0\]\.artifactRefs\[0\] requires a complete claim with statement/);
+   assert.ok(!issue.feedback.includes('PR #123'));
+  }
+  return result(f.anchor,valid);
+ }).process(input(f.page()));
+});
+
+test('episode schema failures expose the exact candidate and host rule in repairs and terminal receipts',async t=>{
+ const f=await fixture(t),valid=products(f.anchor),candidate=valid.memoryCandidates[0];
+ const changes=[
+  {value:{admission:undefined},field:'admission',rule:'missing_admission_or_evidence'},
+  {value:{evidence:undefined},field:'evidence',rule:'missing_admission_or_evidence'},
+  {value:{contextPriority:'standing',admission:{...candidate.admission,layer:'observation'}},field:'contextPriority',rule:'standing_observation'},
+  {value:{validFrom:assistantTime,validUntil:userTime},field:'validUntil',rule:'reversed_validity'},
+  {value:{domain:'coding',coding:{kind:'decision',scope:'shared',applicability:'Generated only',validation:'observed'}},field:'coding.scope',rule:'invalid_shared_kind'},
+ ];
+ for(const {value,field,rule} of changes){
+  const invalid=result(f.anchor,{...valid,memoryCandidates:[candidate,{...candidate,...value}]});
+  let feedback='';
+  await assert.rejects(processor(f,async request=>{
+   feedback=(await request.validateOutput!(invalid))?.feedback??'';
+   throw new AgentResponseError('Generated terminal failure','host_validation');
+  }).process(input(f.page())),error=>{
+   const receipt=failureContext(error);assert.equal(receipt.causeCode,'schema',field);
+   assert.ok(receipt.errorDetail?.includes('fieldPath=memoryCandidates[1].'+field),receipt.errorDetail);
+   assert.ok(receipt.errorDetail.includes('problem='+rule)&&receipt.errorDetail.includes('candidateIndex=1'));
+   return true;
+  });
+  assert.ok(feedback.includes('memoryCandidates[1].'+field)&&feedback.includes(rule));
+  assert.ok(!feedback.includes(candidate.statement));
+ }
+ assert.equal(f.memories.list().length,0);
+});
+
 test('source-time repair identifies every affected claim and keeps valid times and exact original evidence',async t=>{
  const f=await fixture(t),output=products(f.anchor,false);
  const bodyQuote='Keep the monorepo and release each client independently.';
