@@ -5,6 +5,7 @@ import type {Readable} from 'node:stream';
 import sharp from 'sharp';
 import type {ContentEncryption} from './content-encryption.js';
 import {sha256,StoreError} from './evidence-store.js';
+import {isManagedThumbnailFilename,parseThumbnailKey,registerThumbnailPurgeHook,type ThumbnailNamespace} from './thumbnail-cache-purge.js';
 
 export const FILE_THUMBNAIL_TYPES=new Set(['image/png','image/jpeg','image/webp','image/gif']);
 export const FILE_THUMBNAIL_MAX_ORIGINAL_BYTES=32*1024*1024;
@@ -99,7 +100,7 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
       if(!initialized){
         initialized=true;
         for(const name of readdirSync(options.directory)){
-          if(!/^[a-f0-9]{64}\.(?:plain|aes)$/.test(name))continue;
+          if(!isManagedThumbnailFilename(name))continue;
           try{
             const filePath=join(options.directory,name);
             const info=lstatSync(filePath);
@@ -153,10 +154,12 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
     }
   };
 
+  const diskBase=(key:string)=>parseThumbnailKey(key)?key:sha256(key);
+
   return {
     read(key:string):Buffer|undefined{
       if(!ensureDir())return;
-      const hash=sha256(key),plain=`${hash}.plain`,sealed=`${hash}.aes`;
+      const base=diskBase(key),plain=`${base}.plain`,sealed=`${base}.aes`;
       if(options.encryption.enabled){
         if(existsSync(join(options.directory,plain)))removeFile(plain);
         return safeReadFile(sealed,true);
@@ -165,11 +168,11 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
     },
     write(key:string,bytes:Buffer):void{
       if(!ensureDir()||bytes.length>maxBytes)return;
-      const hash=sha256(key),encrypted=options.encryption.enabled;
-      const targetName=encrypted?`${hash}.aes`:`${hash}.plain`;
-      const staleName=encrypted?`${hash}.plain`:`${hash}.aes`;
+      const base=diskBase(key),encrypted=options.encryption.enabled;
+      const targetName=encrypted?`${base}.aes`:`${base}.plain`;
+      const staleName=encrypted?`${base}.plain`:`${base}.aes`;
       const targetPath=join(options.directory,targetName);
-      const tempPath=join(options.directory,`${hash}.${randomUUID()}.tmp`);
+      const tempPath=join(options.directory,`${base}.${randomUUID()}.tmp`);
       try{
         const payload=encrypted?options.encryption.seal(bytes):bytes;
         writeFileSync(tempPath,payload,{mode:0o600,flag:'wx'});
@@ -187,21 +190,54 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
         try{if(existsSync(tempPath))unlinkSync(tempPath);}catch{/* Ignore cleanup failures. */}
       }
     },
+    remove(key:string):void{
+      if(!usable||!existsSync(options.directory))return;
+      const base=diskBase(key);
+      removeFile(`${base}.plain`);
+      removeFile(`${base}.aes`);
+    },
+    forgetByNamespace(namespace:ThumbnailNamespace,liveHashes:ReadonlySet<string>):void{
+      for(const name of [...index.keys()]){
+        const dot=name.lastIndexOf('.');
+        const parsed=dot>0?parseThumbnailKey(name.slice(0,dot)):undefined;
+        if(!parsed||(parsed.namespace===namespace&&!liveHashes.has(parsed.hash))){
+          const prior=index.get(name);
+          if(prior){totalBytes=Math.max(0,totalBytes-prior.size);index.delete(name);}
+        }
+      }
+    },
   };
 }
 
-type Job={key:string;produce:()=>Promise<Buffer>;live:number;started:boolean;promise:Promise<Buffer>;resolve:(bytes:Buffer)=>void;reject:(error:unknown)=>void};
+type Job={key:string;produce:()=>Promise<Buffer>;isRetained?:()=>boolean;live:number;started:boolean;promise:Promise<Buffer>;resolve:(bytes:Buffer)=>void;reject:(error:unknown)=>void};
 
 /** In-memory + optional private disk thumbnail cache keyed by original identity and output format.
  * Concurrent misses for the same key share one render, and every render holds one of
  * FILE_THUMBNAIL_MAX_CONCURRENT slots for the whole read+decode so in-flight originals stay bounded.
  * A queued job is removed once every requester sharing it has disconnected; a started render
- * always finishes so its result still lands in the cache. */
+ * checks retention before caching in memory or on disk so erased originals are never republished. */
 export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_THUMBNAIL_MAX_CONCURRENT){
   const maxConcurrent=typeof options==='number'?options:(options.maxConcurrent??FILE_THUMBNAIL_MAX_CONCURRENT);
-  const disk=typeof options==='number'||!options.diskCache?undefined:createDiskCache(options.diskCache);
+  const diskCacheOptions=typeof options==='number'?undefined:options.diskCache;
+  const disk=diskCacheOptions?createDiskCache(diskCacheOptions):undefined;
   const cache=new Map<string,Buffer>(),inflight=new Map<string,Job>(),queue:Job[]=[];
-  let cachedBytes=0,running=0;
+  let cachedBytes=0,running=0,purgeGeneration=0;
+  const evictMemory=(key:string)=>{
+    const prior=cache.get(key);
+    if(!prior)return;
+    cachedBytes-=prior.length;
+    cache.delete(key);
+  };
+  const unregisterPurge=diskCacheOptions
+    ?registerThumbnailPurgeHook(diskCacheOptions.directory,(namespace,liveHashes)=>{
+      purgeGeneration++;
+      for(const key of [...cache.keys()]){
+        const parsed=parseThumbnailKey(key);
+        if(parsed&&parsed.namespace===namespace&&!liveHashes.has(parsed.hash))evictMemory(key);
+      }
+      disk?.forgetByNamespace(namespace,liveHashes);
+    })
+    :undefined;
   const store=(key:string,bytes:Buffer)=>{
     while(cache.size>=MAX_ITEMS||cachedBytes+bytes.length>MAX_BYTES){
       const oldest=cache.keys().next().value;if(oldest===undefined)break;
@@ -213,11 +249,18 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
   const unavailable=()=>new StoreError('Thumbnail is unavailable',404);
   const admit=(job:Job)=>{
     job.started=true;running++;
+    const genBefore=purgeGeneration;
     void (async()=>{
       try{
         const bytes=await job.produce();
-        store(job.key,bytes);
-        disk?.write(job.key,bytes);
+        const stillRetained=job.isRetained?job.isRetained():genBefore===purgeGeneration;
+        if(stillRetained){
+          store(job.key,bytes);
+          disk?.write(job.key,bytes);
+        }else{
+          evictMemory(job.key);
+          disk?.remove(job.key);
+        }
         job.resolve(bytes);
       }
       catch(error){job.reject(error);}
@@ -229,7 +272,7 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
     })();
   };
   return {
-    async get(key:string,produce:()=>Promise<Buffer>,signal?:AbortSignal){
+    async get(key:string,produce:()=>Promise<Buffer>,signal?:AbortSignal,isRetained?:()=>boolean){
       if(signal?.aborted)throw unavailable();
       const hit=cache.get(key);
       if(hit){cache.delete(key);cache.set(key,hit);return hit;}
@@ -239,8 +282,10 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
       if(!job){
         let resolve!:(bytes:Buffer)=>void,reject!:(error:unknown)=>void;
         const promise=new Promise<Buffer>((res,rej)=>{resolve=res;reject=rej;});
-        job={key,produce,live:0,started:false,promise,resolve,reject};
+        job={key,produce,isRetained,live:0,started:false,promise,resolve,reject};
         inflight.set(key,job);queue.push(job);
+      }else if(isRetained&&!job.isRetained){
+        job.isRetained=isRetained;
       }
       const pending=job;pending.live++;
       return new Promise<Buffer>((resolve,reject)=>{
@@ -262,7 +307,7 @@ export function createFileThumbnails(options:number|ThumbnailCacheOptions=FILE_T
         if(running<maxConcurrent){const next=queue.shift();if(next)admit(next);}
       });
     },
-    clear(){cache.clear();cachedBytes=0;},
+    clear(){unregisterPurge?.();cache.clear();cachedBytes=0;},
   };
 }
 

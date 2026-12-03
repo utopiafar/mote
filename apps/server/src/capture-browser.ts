@@ -129,7 +129,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       return reply.type(image.mime!).send(image.bytes);
     }
     const format=negotiateThumbnailFormat(req.headers.accept);
-    const cacheKey=`capture:${record.blobHash}:${format}`;
+    const cacheKey=`b-${record.blobHash}-${format}`;
     const etag=thumbnailEtag(cacheKey,format);
     reply.header('Vary',appendVaryHeader(reply.getHeader('vary'),'Accept'));
     reply.header('ETag',etag);
@@ -138,7 +138,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async()=>renderCaptureThumbnail(store.image(record.id).bytes,format),controller.signal);}
+      try{bytes=await thumbnails.get(cacheKey,async()=>renderCaptureThumbnail(store.image(record.id).bytes,format),controller.signal,()=>store.hasRetainedBlob(record.blobHash!));}
       finally{ownImage(req);} // Re-check access and retention after asynchronous image processing.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}

@@ -83,17 +83,21 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     const v=file(req),mime=v.item.mimeType??'';
     if(!v.hasOriginal||!FILE_THUMBNAIL_TYPES.has(mime))throw new StoreError('Thumbnail is unavailable',404);
     if(v.sizeBytes>FILE_THUMBNAIL_MAX_ORIGINAL_BYTES)throw new StoreError('Original is too large for a thumbnail',413);
+    const currentId=fileId(req),objectHash=files.version(currentId).object_hash;
+    if(!objectHash)throw new StoreError('Thumbnail is unavailable',404);
     const format=negotiateThumbnailFormat(req.headers.accept);
-    const cacheKey=`file:${v.captureId}:${v.sha256??v.item.revision}:${format}`;
+    const mimeTag=mime.slice(6).replace(/[^a-z0-9]/gi,'').toLowerCase();
+    const cacheKey=`a-${objectHash}-${mimeTag}-${format}`;
     const etag=thumbnailEtag(cacheKey,format);
     reply.header('Vary',appendVaryHeader(reply.getHeader('vary'),'Accept'));
     reply.header('ETag',etag);
     if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
     const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
+    const stillRetained=()=>{try{return files.version(currentId).object_hash===objectHash&&files.store.assets.retained(objectHash);}catch{return false;}};
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(fileId(req),0,v.sizeBytes-1)),mime,format),controller.signal);}
+      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(currentId,0,v.sizeBytes-1)),mime,format),controller.signal,stillRetained);}
       finally{file(req);} // Fresh access overrides both cached results and read/render failures.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}

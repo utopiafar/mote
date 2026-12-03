@@ -1094,11 +1094,13 @@ export class MaterialStore {
     for(const item of items)byId.set(item.id,item);
     const ensure=(ref:string)=>{let entry=result.get(ref);if(!entry){entry={};result.set(ref,entry);}return entry;};
 
-    // 1. Resolve first capture member (idx=0) for mote.file materials in one query.
+    // 1. Resolve first capture member (idx=0) for mote.file materials at their exact requested revision.
     const fileItems=items.filter(item=>item.kind==='mote.file');
     if(fileItems.length){
-      const memberRows=this.store.db.prepare("SELECT material_id,revision,ref FROM material_members WHERE idx=0 AND kind='capture' AND material_id IN (SELECT value FROM json_each(?))")
-        .all(JSON.stringify(fileItems.map(item=>item.id))) as {material_id:string;revision:string;ref:string}[];
+      const memberRows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
+        SELECT m.material_id,m.revision,m.ref
+        FROM req JOIN material_members m ON m.material_id=req.id AND m.revision=req.rev AND m.idx=0 AND m.kind='capture'`)
+        .all(JSON.stringify(fileItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;ref:string}[];
       for(const row of memberRows){
         const item=byId.get(row.material_id);
         if(!item||item.revision!==row.revision)continue;
@@ -1143,12 +1145,15 @@ export class MaterialStore {
       return item.kind==='mote.note'?parts.join('\n'):parts.join('');
     };
 
-    // 2. Non-coding regular materials (notes, emails, calendar, screen segments, etc.).
+    // 2. Non-coding regular materials pinned to their exact requested (material_id, revision) in SQL.
     if(regularItems.length){
-      const rows=this.store.db.prepare(`SELECT b.material_id,b.revision,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
-        FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.material_id IN (SELECT value FROM json_each(?)) AND b.start_offset<240 AND b.end_offset>0
-        ORDER BY b.material_id,b.idx`).all(JSON.stringify(regularItems.map(item=>item.id))) as {material_id:string;revision:string;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
+      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
+        SELECT b.material_id,b.revision,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
+        FROM req
+        JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
+        JOIN material_block_payloads p ON p.hash=b.payload_hash
+        WHERE b.start_offset<240 AND b.end_offset>0
+        ORDER BY b.material_id,b.idx`).all(JSON.stringify(regularItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
       const grouped=new Map<string,typeof rows>();
       for(const row of rows){
         const item=byId.get(row.material_id);
@@ -1162,12 +1167,15 @@ export class MaterialStore {
       }
     }
 
-    // 3. File source-view excerpts (bounded to first 16 blocks; deep metadata-only prefixes fall back cleanly).
+    // 3. File source-view excerpts pinned to exact requested (material_id, revision) and first 16 blocks in SQL.
     if(fileSourceItems.length&&extractFileExcerpt){
-      const rows=this.store.db.prepare(`SELECT b.material_id,b.revision,b.idx,b.block_id,b.kind,b.format,b.member_ids,b.locator,b.mime_type,p.text payload
-        FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.material_id IN (SELECT value FROM json_each(?)) AND b.idx<16
-        ORDER BY b.material_id,b.idx`).all(JSON.stringify(fileSourceItems.map(item=>item.id))) as {material_id:string;revision:string;idx:number;block_id:string;kind:'text'|'asset';format:string|null;member_ids:string;locator:string|null;mime_type:string|null;payload:string}[];
+      const rows=this.store.db.prepare(`WITH req(id,rev) AS (SELECT json_extract(value,'$.id'),json_extract(value,'$.rev') FROM json_each(?))
+        SELECT b.material_id,b.revision,b.idx,b.block_id,b.kind,b.format,b.member_ids,b.locator,b.mime_type,p.text payload
+        FROM req
+        JOIN material_blocks b ON b.material_id=req.id AND b.revision=req.rev
+        JOIN material_block_payloads p ON p.hash=b.payload_hash
+        WHERE b.idx<16
+        ORDER BY b.material_id,b.idx`).all(JSON.stringify(fileSourceItems.map(item=>({id:item.id,rev:item.revision})))) as {material_id:string;revision:string;idx:number;block_id:string;kind:'text'|'asset';format:string|null;member_ids:string;locator:string|null;mime_type:string|null;payload:string}[];
       const grouped=new Map<string,typeof rows>();
       for(const row of rows){
         const item=byId.get(row.material_id);
@@ -1191,12 +1199,15 @@ export class MaterialStore {
       }
     }
 
-    // 4. Coding-session materials using versioned block ranges.
+    // 4. Coding-session materials filtered by requested (material_id, sequence) in SQL.
     if(codingItems.length){
-      const rows=this.store.db.prepare(`SELECT b.material_id,b.from_sequence,b.until_sequence,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
-        FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.material_id IN (SELECT value FROM json_each(?)) AND b.start_offset<240 AND b.end_offset>0
-        ORDER BY b.material_id,b.idx`).all(JSON.stringify(codingItems.map(item=>item.id))) as {material_id:string;from_sequence:number;until_sequence:number|null;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
+      const rows=this.store.db.prepare(`WITH req(id,seq) AS (SELECT json_extract(value,'$.id'),CAST(json_extract(value,'$.seq') AS INTEGER) FROM json_each(?))
+        SELECT b.material_id,b.from_sequence,b.until_sequence,b.idx,b.kind,b.format,b.start_offset,b.end_offset,substr(p.text,1,256) payload
+        FROM req
+        JOIN material_block_versions b ON b.material_id=req.id AND b.from_sequence<=req.seq AND (b.until_sequence IS NULL OR b.until_sequence>req.seq)
+        JOIN material_block_payloads p ON p.hash=b.payload_hash
+        WHERE b.start_offset<240 AND b.end_offset>0
+        ORDER BY b.material_id,b.idx`).all(JSON.stringify(codingItems.map(item=>({id:item.id,seq:item.sequence})))) as {material_id:string;from_sequence:number;until_sequence:number|null;idx:number;kind:string;format:string|null;start_offset:number;end_offset:number;payload:string}[];
       const grouped=new Map<string,typeof rows>();
       for(const row of rows){
         const item=byId.get(row.material_id);

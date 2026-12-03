@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
@@ -205,6 +205,9 @@ test('file thumbnail re-checks access when a held render finishes after revocati
   const deleteResponse=await deleteRequest;
   assert.equal(deleteResponse.statusCode,(await app.inject({url:`/api/files/${ack2.id}/content`,headers})).statusCode);
   assert.equal(deleteResponse.statusCode,404,'a deleted original must not return the rendered JPEG');
+  const cacheDir=join(files.store.directory,'cache','thumbnails');
+  const remaining=existsSync(cacheDir)?readdirSync(cacheDir):[];
+  assert.equal(remaining.some(name=>name.startsWith(`a-${ack2.sha256}-`)),false,'in-flight render finishing after deletion must not write a thumbnail to disk');
 });
 
 test('file thumbnail re-checks each requester after a held render fails',async t=>{
@@ -363,7 +366,7 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
     const cacheDir=join(dir,'cache','thumbnails');
     const files=readdirSync(cacheDir);
     assert.ok(files.length>=2,'expected cached webp and jpeg files on disk');
-    assert.ok(files.every(name=>/^[a-f0-9]{64}\.aes$/.test(name)),'encrypted vault must only store .aes thumbnails');
+    assert.ok(files.every(name=>/^a-[a-f0-9]{64}-png-(?:webp|jpeg)\.aes$/.test(name)),'encrypted vault must only store self-describing .aes thumbnails');
     for(const name of files){
       const raw=readFileSync(join(cacheDir,name));
       assert.notEqual(raw.subarray(0,4).toString('ascii'),'RIFF','cached webp must be encrypted on disk');
@@ -385,10 +388,24 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
     assert.equal(originalReads,0,'restarted server should hit encrypted disk thumbnail cache without reading original');
     assert.deepEqual(fromDisk.rawPayload,webpBytes);
 
-    // Deleting the file revokes access even when sending a matching If-None-Match.
+    // Also render a capture screenshot thumbnail so we verify capture blob purge too.
+    const capPng=await sharp({create:{width:640,height:360,channels:3,background:{r:120,g:40,b:80}}}).png().toBuffer();
+    const capId='11111111-2222-4333-8444-555555555555';
+    await secondRun.store.ingest({id:capId,deviceId:'phone',deviceName:'Phone',platform:'android',source:'screen',capturedAt:'2026-10-20T00:00:00Z',durationMs:0,appId:'com.test',appName:'Test',windowTitle:'Shot',ocrText:'',privacy:{excluded:false,redacted:false,mode:'none'},imageBase64:capPng.toString('base64'),imageMime:'image/png'});
+    const capThumb=await secondRun.app.inject({url:`/api/capture-browser/${capId}/image?thumbnail=1`,headers:{...headers,accept:'image/webp'}});
+    assert.equal(capThumb.statusCode,200);
+    const cacheDir=join(dir,'cache','thumbnails');
+    assert.ok(readdirSync(cacheDir).some(name=>/^b-[a-f0-9]{64}-webp\.aes$/.test(name)),'capture thumbnail persisted on disk');
+
+    // Deleting the file immediately purges its persisted thumbnails from disk and revokes 304.
     assert.equal((await secondRun.app.inject({method:'DELETE',url:`/api/files/${ackId}`,headers})).statusCode,200);
+    assert.equal(readdirSync(cacheDir).some(name=>name.startsWith('a-')),false,'file deletion must purge all file thumbnails from disk');
     const afterDelete=await secondRun.app.inject({url:`/api/files/${ackId}/thumbnail`,headers:{...headers,accept:'image/webp','if-none-match':webpEtag}});
     assert.equal(afterDelete.statusCode,404,'live access check must override 304 after deletion');
+
+    // Deleting the capture immediately purges its persisted blob thumbnails from disk too.
+    secondRun.store.delete(capId);
+    assert.equal(readdirSync(cacheDir).length,0,'capture deletion must purge remaining capture thumbnails from disk');
   }finally{
     await secondRun.app.close();
   }

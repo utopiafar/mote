@@ -78,31 +78,42 @@ test('dirty in-flight reads keep scope and authenticated-session cancellation fe
  assert.equal(a.getSnapshot().data,undefined);assert.deepEqual(b.getSnapshot().data,{value:'current session'});assert.equal(old.calls.length,1);stop();
 });
 
-test('nav-managed collections survive tab-switch unmount without refetching until their revision changes, while detail endpoints always revalidate',async()=>{
+test('nav-managed collections survive tab-switch unmount without refetching until their revision changes, while untracked browse/detail endpoints always revalidate',async()=>{
  const {invalidateNavigationResources}=await import('../src/resource-cache.js');
  const {api,calls}=fake(),cache=resources(api);
  cache.setNavManaged(true);
- const list=cache.get<{page:number}>('/api/library/browse?limit=24');
+ const timeline=cache.get<{page:number}>('/api/capture-browser/timeline?limit=24');
+ const browse=cache.get<{page:number}>('/api/library/browse?limit=24');
  const detail=cache.get<{id:string}>('/api/capture-browser/11111111-1111-4111-8111-111111111111');
- const offList=list.subscribe(()=>{});
+ const offTimeline=timeline.subscribe(()=>{});
+ const offBrowse=browse.subscribe(()=>{});
  const offDetail=detail.subscribe(()=>{});
- assert.equal(calls.length,2);
+ assert.equal(calls.length,3);
  calls[0].resolve({page:1});
- calls[1].resolve({id:'d1'});
+ calls[1].resolve({page:10});
+ calls[2].resolve({id:'d1'});
  await turn();
- offList();
+ offTimeline();
+ offBrowse();
  offDetail();
 
- // Re-subscribing to the nav-managed collection reuses cached data with zero extra reads.
- const offListAgain=list.subscribe(()=>{});
- assert.equal(calls.length,2,'nav-managed collection must not refetch when revision is unchanged');
- assert.deepEqual(list.getSnapshot().data,{page:1});
- offListAgain();
+ // Re-subscribing to a NavState-tracked collection reuses cached data with zero extra reads.
+ const offTimelineAgain=timeline.subscribe(()=>{});
+ assert.equal(calls.length,3,'nav-managed collection must not refetch when revision is unchanged');
+ assert.deepEqual(timeline.getSnapshot().data,{page:1});
+ offTimelineAgain();
 
- // Re-subscribing to a single-item detail endpoint always revalidates.
+ // Re-subscribing to /api/library/browse (whose material_heads updates bypass changes.seq)
+ // or a single-item detail endpoint always revalidates.
+ const offBrowseAgain=browse.subscribe(()=>{});
+ assert.equal(calls.length,4,'browse collection must revalidate while material publications bypass changes.seq');
+ calls[3].resolve({page:11});
+ await turn();
+ offBrowseAgain();
+
  const offDetailAgain=detail.subscribe(()=>{});
- assert.equal(calls.length,3,'detail endpoints must still revalidate on reopen');
- calls[2].resolve({id:'d1-fresh'});
+ assert.equal(calls.length,5,'detail endpoints must still revalidate on reopen');
+ calls[4].resolve({id:'d1-fresh'});
  await turn();
  offDetailAgain();
 
@@ -110,21 +121,21 @@ test('nav-managed collections survive tab-switch unmount without refetching unti
  const base={revisions:{library:'l1',cards:'c1',commitments:'k1',matters:'m1',memory:'mem1',sources:'s1',plugins:'p1'},badges:{ideas:0,connections:false}};
  const next={...base,revisions:{...base.revisions,library:'l2'}};
  invalidateNavigationResources(api,base,next);
- const offAfterRevision=list.subscribe(()=>{});
- assert.equal(calls.length,4,'changed library revision must invalidate unobserved collection');
- calls[3].resolve({page:2});
+ const offAfterRevision=timeline.subscribe(()=>{});
+ assert.equal(calls.length,6,'changed library revision must invalidate unobserved collection');
+ calls[5].resolve({page:2});
  await turn();
- assert.deepEqual(list.getSnapshot().data,{page:2});
+ assert.deepEqual(timeline.getSnapshot().data,{page:2});
  offAfterRevision();
 
  // Disabling navManaged restores eager revalidation on unmount/remount.
  cache.setNavManaged(false);
- const offUnmanaged=list.subscribe(()=>{});
- assert.equal(calls.length,4);
+ const offUnmanaged=timeline.subscribe(()=>{});
+ assert.equal(calls.length,6);
  offUnmanaged();
- const offUnmanagedAgain=list.subscribe(()=>{});
- assert.equal(calls.length,5,'unmanaged cache must revalidate after unmount');
- calls[4].resolve({page:3});
+ const offUnmanagedAgain=timeline.subscribe(()=>{});
+ assert.equal(calls.length,7,'unmanaged cache must revalidate after unmount');
+ calls[6].resolve({page:3});
  await turn();
  offUnmanagedAgain();
 });

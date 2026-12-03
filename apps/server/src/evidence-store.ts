@@ -35,6 +35,7 @@ import {invalidateTaskEvidence} from './task-evidence.js';
 import {installAssistantCards,invalidateAssistantCardEvidence} from './assistant-card-storage.js';
 import {installAssistantCommitments,invalidateAssistantCommitmentEvidence} from './assistant-commitment-storage.js';
 import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,releasedMemoryOriginal,releasedMemoryOriginalsSchema,type ReleasedMemoryOriginal} from './memory-original-retention.js';
+import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
 
 export class StoreError extends Error { constructor(message:string, public statusCode=400, options?:ErrorOptions) {super(message,options);} }
 export const sha256 = (v:Buffer|string) => createHash('sha256').update(v).digest('hex');
@@ -881,8 +882,13 @@ export class EvidenceStore {
       for(const row of conversations)this.db.prepare("UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(row.conversation_id);
     }
   }
+  hasRetainedBlob(hash:string):boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM blobs WHERE hash=?').get(hash)&&this.db.prepare('SELECT 1 FROM captures WHERE blob_hash=? LIMIT 1').get(hash));
+  }
   sweep() {
     this.db.exec('DELETE FROM blobs WHERE hash NOT IN (SELECT blob_hash FROM captures WHERE blob_hash IS NOT NULL)');
+    const liveBlobs=new Set((this.db.prepare('SELECT hash FROM blobs').all() as {hash:string}[]).map(row=>row.hash));
+    purgeThumbnailCache(join(this.directory,'cache','thumbnails'),'b',liveBlobs);
     this.assets.sweep();
   }
   pending(limit=10) {return this.records(this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT capture_id FROM file_versions) AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]);}

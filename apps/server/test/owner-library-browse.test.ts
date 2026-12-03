@@ -154,3 +154,44 @@ test('browse includes inline material excerpts and file thumbnail metadata witho
  const deletedFileEntry=afterDelete.items.find((entry:any)=>entry.ref===fileMaterial.ref);
  if(deletedFileEntry?.preview)assert.equal(deletedFileEntry.preview.file,null);
 });
+
+test('browsePreviews filters material blocks by requested revision in SQL instead of loading historical revisions',async t=>{
+ const f=await fixture(t),original=await f.note(1);
+ const id=materialId('generated-source','multi-rev-file');
+ let current=f.node.materials.publish({
+  id,kind:'mote.file',schemaVersion:2,title:'multi-rev.txt',
+  origin:{sourceId:'generated-source',externalId:'multi-rev-file',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z'},
+  members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+  blocks:[{id:'b1',kind:'text',format:'plain',text:'Historical revision 1 payload',memberIds:[original.id]}],
+  coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+ });
+ for(let rev=2;rev<=6;rev++){
+  current=f.node.materials.publish({
+   id,kind:'mote.file',schemaVersion:2,title:'multi-rev.txt',
+   origin:{sourceId:'generated-source',externalId:'multi-rev-file',firstAt:'2026-10-21T02:00:00Z',lastAt:'2026-10-21T02:00:00Z'},
+   members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+   blocks:[{id:`b${rev}`,kind:'text',format:'plain',text:`Revision ${rev} payload`,memberIds:[original.id]}],
+   coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+  },{expectedRevision:current.revision});
+ }
+ const origPrepare=f.node.store.db.prepare.bind(f.node.store.db);
+ const returnedBlockRows:Array<{revision:string}>=[];
+ const spy=t.mock.method(f.node.store.db,'prepare',(sql:string)=>{
+  const stmt=origPrepare(sql);
+  if(sql.includes('FROM req')&&sql.includes('material_blocks')){
+   const origAll=stmt.all.bind(stmt);
+   stmt.all=((...args:Parameters<typeof origAll>)=>{
+    const rows=origAll(...args) as Array<{revision:string}>;
+    returnedBlockRows.push(...rows);
+    return rows;
+   }) as typeof origAll;
+  }
+  return stmt;
+ });
+ try{
+  const previews=f.node.materials.browsePreviews([current],blocks=>blocks[0]?.text);
+  assert.equal(previews.get(current.ref)?.sourceExcerpt,'Revision 6 payload');
+  assert.equal(returnedBlockRows.length,1,'SQL query must load only the requested revision block row');
+  assert.equal(returnedBlockRows[0]?.revision,current.revision);
+ }finally{spy.mock.restore();}
+});

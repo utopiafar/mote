@@ -9,6 +9,7 @@ import {privateDirectory,privateFile} from './private-storage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {prepareAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine,type AssetPart} from './asset-part-metadata.js';
+import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
 
 export type Asset={hash:string;bytes:number;parts:number;format:'chunks'};
 const hashOf=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -149,7 +150,10 @@ export class AssetStore {
    this.store.db.prepare('DELETE FROM assets WHERE hash=?').run(row.hash);rmSync(join(this.directory,row.hash),{recursive:true,force:true});removed++;
   }
   for(const name of readdirSync(this.directory))if(/^[a-f0-9]{64}(?:\.[a-f0-9-]+\.tmp)?$/.test(name)&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)&&!this.store.db.prepare('SELECT 1 FROM asset_pins WHERE hash=?').get(name.split('.')[0])){const path=join(this.directory,name);if(/^[a-f0-9]{64}$/.test(name)||now-statSync(path).mtimeMs>3600000)rmSync(path,{recursive:true,force:true});}
-  if(own)db.exec('COMMIT');return removed;
+  if(own)db.exec('COMMIT');
+  const liveAssets=new Set((this.store.db.prepare('SELECT hash FROM assets').all() as {hash:string}[]).map(row=>row.hash));
+  purgeThumbnailCache(join(this.store.directory,'cache','thumbnails'),'a',liveAssets);
+  return removed;
   }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
  }
 }

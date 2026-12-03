@@ -14,10 +14,12 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
  sources:key=>/^\/api\/(sources|connections|connectors|source-connectors|discovery)(\/|\?|$)/.test(key),
  plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center)(\/|\?|$)/.test(key),
 };
-/** Collection endpoints whose freshness is tracked by NavState revisions (plus
- * stable shell descriptors). Single-item detail paths (e.g. /api/captures/:id)
- * and sealed timeline member groups are excluded so reopening always revalidates. */
-const navManagedCollectionPattern=/^\/api\/(?:library\/browse|library\/catalog|capture-browser(?:\/(?:timeline|albums|album-images|sessions))?|captures|materials|files|activity|work-activity|source-items|imports|memories|memory-jobs|memory-spaces|memory-recipes|memory-integrations|context-trees|assistant-cards|assistant-notifications|assistant\/(?:commitments|goals|ideas|matters|routines|workbench|tasks)|todos|actions|sources|connections|connectors|source-connectors|discovery|plugins|plugin-instances|plugin-center|features|conversations\/main)(?:\?|$)/;
+/** Collection endpoints whose every mutation is deterministically reflected in
+ * NavStateReader's revisions. Collections whose backing tables can mutate
+ * independently (e.g. material_heads publications in /api/library/browse,
+ * /api/library/catalog, /api/materials, background jobs) and single-item
+ * details stay eagerly revalidated on remount so tab switches never show stale rows. */
+const navManagedCollectionPattern=/^\/api\/(?:capture-browser(?:\/(?:timeline|albums|album-images|sessions))?|captures|activity|source-items|memories|assistant-cards|assistant\/(?:commitments|matters)|sources|connectors|source-connectors|plugins|plugin-instances|plugin-center)(?:\?|$)/;
 
 export function isNavManagedCollectionKey(key:string):boolean{
  return navManagedCollectionPattern.test(key);
