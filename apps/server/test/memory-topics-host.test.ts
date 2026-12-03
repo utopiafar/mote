@@ -4,7 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {AgentResponseError,AgentTimeoutError,validateHostOutput} from '@mote/agent';
+import {AgentResponseError,AgentTimeoutError,parseAnswer,validateHostOutput} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {TOPIC_CLASSIFICATION_INSTRUCTION} from '../src/automatic-topics.js';
@@ -22,11 +22,19 @@ async function fixture(t:TestContext){
    const failure=topicFailures.shift();if(failure)throw failure;
    const answer={answer:JSON.stringify({trees:[{id:'generated',label:'Generated quiet work',nodes:[{id:'focus',label:'Focused mornings',memoryIds:records.map((record:any)=>record.id)}]}]}),citations:[],trace:[],runId:randomUUID()};
    if(checkTopicValidation){
+    const parseWire=(raw:string)=>parseAnswer(raw,new Map(),{allowBareStructuredAnswer:input.structuredAnswer?.allowBare===true&&Boolean(input.validateOutput)});
+    const direct=parseWire(answer.answer);
+    const wrapped=parseWire(JSON.stringify({answer:answer.answer,citationIds:[]}));
+    assert.equal(direct.answer,answer.answer);
+    assert.deepEqual(direct,wrapped);
+    assert.equal(input.responseMode,'other');
     const invalid={...answer,answer:JSON.stringify({trees:[{id:'generated',label:'Generated navigation',nodes:[{id:'empty',label:'Empty generated node',memoryIds:[]}]}]})};
     await assert.rejects(validateHostOutput(input,invalid),error=>error instanceof AgentResponseError&&error.reason==='host_validation');
     const unknownMemory={...answer,answer:JSON.stringify({trees:[{id:'generated',label:'Generated navigation',nodes:[{id:'unknown',label:'Unknown generated member',memoryIds:[randomUUID()]}]}]})};
     await assert.rejects(validateHostOutput(input,unknownMemory),error=>error instanceof AgentResponseError&&error.reason==='host_validation');
-    await validateHostOutput(input,answer);validatedTopics++;
+    const accepted={...answer,...direct};
+    await validateHostOutput(input,accepted);validatedTopics++;
+    return accepted;
    }
    return answer;
   }
@@ -61,7 +69,7 @@ test('actual fresh Memory publication schedules durable topics under its origina
  assert.match((await f.node.app.inject({url:'/api/context-trees',headers:f.headers})).body,/Generated quiet work/);
 });
 
-test('topic output reaches the Agent repair validator before a corrected classification publishes',async t=>{
+test('bare and wrapped topic output reach Agent validation before a corrected classification publishes',async t=>{
  const f=await fixture(t);f.checkTopicValidation();await f.command('on');
  const done=await f.intake();assert.equal(done.status,'completed');await f.settle();
  assert.equal(f.validatedTopics,1,'invalid topic structure and membership must be rejected within the model conversation');
