@@ -37,7 +37,49 @@ WORKDIR /app
 ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_DOWNLOAD=1
 # Deployment/import code and public contracts stay available without installing
 # optional inference environments or third-party connector CLI binaries.
-COPY scripts ./scripts/
+COPY \
+  scripts/backup.ts \
+  scripts/backup-schedule.mjs \
+  scripts/central-runner.mjs \
+  scripts/connector-runtime.mjs \
+  scripts/deployment-contract.mjs \
+  scripts/docker-cli-entry.mjs \
+  scripts/docker-media.mjs \
+  scripts/docker-runtime-probe.mjs \
+  scripts/extract-fact-archive.py \
+  scripts/funasr-models.json \
+  scripts/media-import.mjs \
+  scripts/media-worker-entry.mjs \
+  scripts/media-worker-health.mjs \
+  scripts/media-workers.mjs \
+  scripts/mote.mjs \
+  scripts/mote-options.mjs \
+  scripts/mote_asr_contract.py \
+  scripts/mote_audio.py \
+  scripts/mote_execution_facts.py \
+  scripts/mote_funasr.py \
+  scripts/mote_ocr.py \
+  scripts/mote_qwen_asr.py \
+  scripts/mote_vlm.py \
+  scripts/native-application-backup.mjs \
+  scripts/ocr-server.py \
+  scripts/plugin-dev.mjs \
+  scripts/plugin-dev-package.mjs \
+  scripts/plugin-dev-server.mjs \
+  scripts/plugin-memory-backup.mjs \
+  scripts/profile-lib.mjs \
+  scripts/qwen-asr-models.json \
+  scripts/requirements-audio.txt \
+  scripts/requirements-ocr.txt \
+  scripts/storage-owner-entry.mjs \
+  scripts/transcription-server.py \
+  scripts/tunnel-lib.mjs \
+  scripts/update-archive.mjs \
+  scripts/update-deploy.mjs \
+  scripts/update-private.mjs \
+  scripts/update-release.mjs \
+  scripts/vlm-server.py \
+  ./scripts/
 COPY package.json package-lock.json ./
 COPY packages/plugin-api/package.json ./packages/plugin-api/package.json
 COPY packages/plugin-host/package.json ./packages/plugin-host/package.json
@@ -90,7 +132,25 @@ WORKDIR /app
 COPY --from=docker-client /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-client /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY --from=production-deps /app/node_modules/yaml ./node_modules/yaml
-COPY scripts ./scripts
+COPY \
+  scripts/backup.ts \
+  scripts/backup-schedule.mjs \
+  scripts/deployment-contract.mjs \
+  scripts/docker-cli-entry.mjs \
+  scripts/docker-media.mjs \
+  scripts/docker-runtime-probe.mjs \
+  scripts/mote.mjs \
+  scripts/mote-options.mjs \
+  scripts/native-application-backup.mjs \
+  scripts/plugin-memory-backup.mjs \
+  scripts/profile-lib.mjs \
+  scripts/storage-owner-entry.mjs \
+  scripts/tunnel-lib.mjs \
+  scripts/update-archive.mjs \
+  scripts/update-deploy.mjs \
+  scripts/update-private.mjs \
+  scripts/update-release.mjs \
+  ./scripts/
 COPY compose*.yaml ./
 COPY deploy/empty.env ./deploy/empty.env
 COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts

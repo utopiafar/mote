@@ -85,7 +85,7 @@ import {installCaptureMemoryIntake} from './capture-memory-intake.js';
 import type {LifecycleExtension,LifecycleSettings } from './memory-lifecycle.js';
 import type {WorkingMemory} from './working-memory.js';
 import {createPluginControlPlatform,pluginControlDeclaration} from './plugin-center.js';
-import {GitHubPluginReleases} from './plugin-release.js';
+import {GitHubPluginReleases,type OfficialPluginCatalogEntry} from './plugin-release.js';
 import {OutboundExportHost} from './plugins/outbound-export-host.js';
 import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {prepareDeveloperAccessRoute} from './features/developer-access.js';
@@ -153,7 +153,7 @@ async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer
   if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
   return gzipCompressAsync(raw,{level:6});
 }
-export type HostDependencies={distribution?:CentralDistribution;configService?:ConfigService;webRoot?:string;connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
+export type HostDependencies={distribution?:CentralDistribution;configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
   let startupApp:FastifyInstance|undefined;
@@ -232,7 +232,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
-  const pluginControl=createPluginControlPlatform({store,executor,host:bootstrap.host,controlForScope:bootstrap.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'))});
+  const pluginControl=createPluginControlPlatform({store,executor,host:bootstrap.host,controlForScope:bootstrap.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'),undefined,undefined,dependencies?.officialCatalog)});
   const pluginControlHandle=await bootstrap.host.install({
     identity:{host:bootstrap.snapshot().host,packageId:'mote.plugin-control',installationId:'build:plugin-control@1.0.0',instanceId:'control',activationId:randomUUID()},
     contributions:[pluginControlDeclaration],factory:pluginControl.factory,

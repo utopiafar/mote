@@ -32,17 +32,6 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginCatalogEntry[] = Ob
     hidden: true,
   },
   {
-    repository: 'mote/official-fixture-connector',
-    tag: 'v0.1.0',
-    localDirectory: 'test-fixtures/official-fixture-connector',
-    name: moteText('官方连接器夹具'),
-    description: moteText('验收用最小官方连接器'),
-    group: 'connectors',
-    runtime: 'service',
-    packageId: 'mote.official.fixture-connector',
-    hidden: true,
-  },
-  {
     repository: 'mote/official-notion-connector',
     tag: 'v0.1.0',
     localDirectory: 'official-plugins/notion',
@@ -93,10 +82,10 @@ export function officialPluginCatalog(): PluginCatalogEntry[] {
 /** Exact identity match for an in-repository official artifact. A wrong tag is
  * deliberately not matched: callers must reject it instead of falling through
  * to a same-named GitHub repository. */
-export function officialLocalPluginEntry(repository:string,tag:string|undefined):(OfficialPluginCatalogEntry&{localDirectory:string})|undefined {
-  return OFFICIAL_PLUGIN_CATALOG.find(value=>value.repository===repository&&value.localDirectory&&value.tag===tag) as (OfficialPluginCatalogEntry&{localDirectory:string})|undefined;
+export function officialLocalPluginEntry(repository:string,tag:string|undefined,extraCatalog:readonly OfficialPluginCatalogEntry[]=[]):(OfficialPluginCatalogEntry&{localDirectory:string})|undefined {
+  return [...OFFICIAL_PLUGIN_CATALOG,...extraCatalog].find(value=>value.repository===repository&&value.localDirectory&&value.tag===tag) as (OfficialPluginCatalogEntry&{localDirectory:string})|undefined;
 }
 
-export function isOfficialLocalPluginRepository(repository:string):boolean {
-  return OFFICIAL_PLUGIN_CATALOG.some(value=>value.repository===repository&&Boolean(value.localDirectory));
+export function isOfficialLocalPluginRepository(repository:string,extraCatalog:readonly OfficialPluginCatalogEntry[]=[]):boolean {
+  return [...OFFICIAL_PLUGIN_CATALOG,...extraCatalog].some(value=>value.repository===repository&&Boolean(value.localDirectory));
 }
