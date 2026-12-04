@@ -44,14 +44,6 @@ const origin = endpoint().refine(value => {
 }, 'An HTTP(S) origin is required');
 const port = z.number().int().min(1).max(65535);
 
-export const importPythonPackSchema = z.object({
-  id: z.string().regex(/^[a-z][a-z0-9.-]{2,127}$/), version: z.string().min(1).max(64), description: z.string().trim().min(1).max(200).optional(),
-  packRoot: z.string().min(1).max(2000).refine(isAbsolute), script: z.string().min(1).max(500).refine(value => !isAbsolute(value) && !value.split(/[\\/]/).some(part => !part || part === '.' || part === '..')),
-  scriptSha256: z.string().regex(/^[a-f0-9]{64}$/), pythonExecutable: z.string().min(1).max(2000).refine(isAbsolute),
-  timeoutMs: z.number().int().min(1).max(120000).optional(), maxInputFiles: z.number().int().min(1).max(4000).optional(), maxInputBytes: z.number().int().min(1).max(32 * 1024 * 1024).optional(), maxOutputBytes: z.number().int().min(1).max(4 * 1024 * 1024).optional(),
-  config: z.record(z.unknown()).refine(value => Buffer.byteLength(JSON.stringify(value)) <= 8192, 'Parser configuration exceeds 8 KiB').optional(),
-}).strict();
-export type ImportPythonPackConfig = z.infer<typeof importPythonPackSchema>;
 export const serverConfigSchema = z.object({
   host: line(255, 1).default('127.0.0.1'), port: z.number().int().min(0).max(65535).default(47832),
   profile: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/).default('default'),
@@ -88,7 +80,6 @@ export const connectorsConfigSchema = z.object({
 });
 export const pluginsConfigSchema = z.object({
   configuration: z.record(z.unknown()).default({}),
-  importPythonPacks: z.array(importPythonPackSchema).max(16).refine(value => new Set(value.map(pack => pack.id)).size === value.length).default([]),
 }).strict();
 export const updatesConfigSchema = z.object({ repository: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/).default('utopiafar/mote'), channel: z.enum(['stable', 'preview']).default('stable') }).strict();
 export const mediaConfigSchema = z.object({
@@ -190,7 +181,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(connectorsConfigDomain.id, connectorsConfigDomain.schema, false, [
       { path: 'syncIntervalMs', effect: 'immediate' }, ...['directory', 'mcpEnabled', 'mcpReadToken', 'mcpWriteEnabled', 'mcpWriteToken', 'mcpWriteSourceIds', 'allowLocalMcp', 'googleClientId', 'googleClientSecret', 'googleRedirectUri'].map(path => ({ path, effect: 'restart' as const, ...(['mcpReadToken', 'mcpWriteToken', 'googleClientId', 'googleClientSecret'].includes(path) ? { sensitive: true } : {}) })),
     ]),
-    definition(pluginsConfigDomain.id, pluginsConfigDomain.schema, false, [{ path: 'importPythonPacks', effect: 'restart' }, { path: 'configuration', sensitive: true }]), definition(updatesConfigDomain.id, updatesConfigDomain.schema, true),
+    definition(pluginsConfigDomain.id, pluginsConfigDomain.schema, false, [{ path: 'configuration', sensitive: true }]), definition(updatesConfigDomain.id, updatesConfigDomain.schema, true),
     definition(mediaConfigDomain.id, mediaConfigDomain.schema, true, [{ path: 'workerToken', sensitive: true }]),
     definition(processingConfigDomain.id, processingConfigDomain.schema, false, [{ path: 'settings.apiKey', sensitive: true }, { path: 'settings.localWorkerApiKey', sensitive: true }, { path: 'policy.services.*.apiKey', sensitive: true }, { path: 'settings', effect: 'next-request' }, { path: 'policy', effect: 'next-request' }]),
     definition(perceptionConfigDomain.id, perceptionConfigDomain.schema, false, [{ path: 'enabled', effect: 'immediate' }, { path: 'concurrency', effect: 'next-admission' }, { path: 'providerRevision', effect: 'next-request' }, { path: 'allowExternalProcessing', effect: 'next-request' }, { path: 'allowQueryImages', effect: 'next-request' }, { path: 'understandingEnabled', effect: 'next-request' }]),

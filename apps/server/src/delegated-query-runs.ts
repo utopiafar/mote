@@ -38,7 +38,7 @@ type QueryCallbacks={
 /** Replayable request receipts. Durable coordination owns model fragments;
  * this facade does not hold another execution/model slot while children run. */
 export class DelegatedQueryRuns {
-  private timer:ReturnType<typeof setInterval>;
+  private timer?:ReturnType<typeof setInterval>;
   private results=new Map<string,QueryResult&Receipt>();
   private errors=new Map<string,unknown>();
   private foreground=new Set<string>();
@@ -89,7 +89,20 @@ export class DelegatedQueryRuns {
       validate:work=>this.exists(work.id.slice('query:'.length)),
     }).register();
     this.recoverGenerationPins();
-    this.timer=setInterval(()=>{for(const id of new Set([...this.waiters.keys(),...this.errors.keys()])){try{if(this.get(id).status!=='running')this.notify(id);}catch{if(!this.exists(id))this.errors.delete(id);this.notify(id);}}},50);this.timer.unref();
+  }
+  private ensureTimer(){
+    if(this.timer||this.interrupted||(!this.waiters.size&&!this.errors.size))return;
+    this.timer=setInterval(()=>{
+      for(const id of new Set([...this.waiters.keys(),...this.errors.keys()])){
+        try{if(this.get(id).status!=='running')this.notify(id);}
+        catch{if(!this.exists(id))this.errors.delete(id);this.notify(id);}
+      }
+      this.stopTimerIfIdle();
+    },50);
+    this.timer.unref();
+  }
+  private stopTimerIfIdle(){
+    if(this.timer&&!this.waiters.size&&!this.errors.size){clearInterval(this.timer);this.timer=undefined;}
   }
   /** A restart cannot rebuild a retired model generation. Resume only when the
    * current profile still matches the request's exact fingerprint; otherwise
@@ -130,7 +143,7 @@ export class DelegatedQueryRuns {
       if(this.runtime.engine.isCurrentInputGrant(stepId,fence)){
         const saved=this.runtime.journal.payload<SavedInput>(work.id),failure=safeError(error),name=error&&typeof error==='object'?(error as {name?:unknown}).name:undefined;
         saved.lastFailure={...failure,...(name==='AgentProviderError'?{kind:'provider' as const}:name==='AgentResponseError'?{kind:'response' as const}:{})};
-        this.runtime.journal.savePayload(work.id,saved);this.errors.set(id,error);
+        this.runtime.journal.savePayload(work.id,saved);this.errors.set(id,error);this.ensureTimer();
       }
       if(own)this.store.db.exec('COMMIT');
     }catch{if(own&&this.store.db.isTransaction)this.store.db.exec('ROLLBACK');}
@@ -183,7 +196,7 @@ export class DelegatedQueryRuns {
     const next:AgentProgress&{at:string}={stage:event.stage,at:new Date().toISOString(),...(event.tool?{tool:event.tool.slice(0,80)}:{}),...(event.phase?{phase:event.phase}:{}),...(Number.isSafeInteger(event.step)?{step:event.step}:{}),...(Number.isSafeInteger(event.count)?{count:event.count}:{})};
     run.events.push(next);run.events=run.events.slice(-120);run.updatedAt=next.at;this.save(run);
   }
-  private notify(id:string){for(const resolve of this.waiters.get(id)??[])resolve();this.waiters.delete(id);}
+  private notify(id:string){for(const resolve of this.waiters.get(id)??[])resolve();this.waiters.delete(id);this.stopTimerIfIdle();}
   get(id:string):QueryRun{
     const run=this.raw(id);let work:DelegationWork;
     const before=JSON.stringify({...run,operationUsage:undefined}),beforeUsage=JSON.stringify(run.operationUsage);
@@ -242,7 +255,7 @@ export class DelegatedQueryRuns {
     for(;;){
       if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);
       const run=this.get(id);if(run.status!=='running')return run;
-      await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);});
+      await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);this.ensureTimer();});
     }
   }
   async perform<T extends Receipt>(id:string,input:unknown,deadline:RunDeadline={}):Promise<T>{
@@ -251,7 +264,7 @@ export class DelegatedQueryRuns {
     if(typeof (input as {question?:unknown})?.question==='string')this.foregroundRequests.set(id,{hostRequest:structuredClone(input)});
     this.start(id,input,deadline);
     const read=()=>{if(!this.exists(id))throw new StoreError('Query was deleted while running',409);return this.get(id);};
-    while(read().status==='running'){if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);});}
+    while(read().status==='running'){if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);this.ensureTimer();});}
     const run=read(),savedResult=run.status==='completed'?this.runtime.result<QueryResult>('query:'+id):undefined,result=this.results.get(id)??(savedResult&&run.conversationId&&run.turnId?{...savedResult,conversationId:run.conversationId,turnId:run.turnId}:undefined);this.results.delete(id);
     if(run.status==='completed'&&result)return {...result,...(run.operationUsage?{operationUsage:run.operationUsage}:{})} as unknown as T;
     if(run.error?.code==='timeout')throw new AgentTimeoutError();
@@ -260,9 +273,9 @@ export class DelegatedQueryRuns {
     if(code==='source_context_changed'||code==='context_evidence_restricted')Object.assign(error,{code,reason:run.error?.reason});
     if(run.conversationId&&run.turnId)Object.assign(error,{conversation:{conversationId:run.conversationId,turnId:run.turnId}});
     throw error;
-    }finally{this.foreground.delete(id);this.foregroundRequests.delete(id);this.results.delete(id);this.errors.delete(id);}
+    }finally{this.foreground.delete(id);this.foregroundRequests.delete(id);this.results.delete(id);this.errors.delete(id);this.stopTimerIfIdle();}
   }
-  async close(){clearInterval(this.timer);for(const id of this.waiters.keys())this.notify(id);}
+  async close(){if(this.timer){clearInterval(this.timer);this.timer=undefined;}for(const id of this.waiters.keys())this.notify(id);}
   /** Stop admitting new receipts while accepted runs keep their fixed runtime. */
   quiesce(){this.stopped=true;}
   interrupt(){this.interrupted=true;for(const id of this.waiters.keys())this.notify(id);}

@@ -20,7 +20,7 @@ import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun, type CodexModelAd
 import {contextToolPayload} from './runtime/dsh/context-plugin.js';
 import {ContextToolError} from './tool-errors.js';
 import {codexImageMetadata, type ImagePayload} from './tools/image-result.js';
-import {startBridge} from './bridge.js';
+import {createContextToolSession} from './context-tool-session.js';
 import {displayTime} from './time.js';
 import {CODEX_CONSERVATIVE_CONTEXT_WINDOW,codexContextCapacity} from './runtime/codex/launch.js';
 import {harnessPrivacyEntries, resolveModelCapabilities, validateModelOptions} from './models/provider-registry.js';
@@ -300,7 +300,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       if(performance.now()-preparationTurn>=50){await yieldTurn();preparationTurn=performance.now();}
     };
     const trace = (event: Parameters<typeof reportTrace>[1]) => reportTrace(input, {...event, runId});
-    let session: HostRunSession | undefined, bridge: Awaited<ReturnType<typeof startBridge>> | undefined,releaseControl:(()=>void)|void;
+    let session: HostRunSession | undefined, bridge: (Awaited<ReturnType<typeof createContextToolSession>>['session'] & {close(): Promise<void>}) | undefined,releaseControl:(()=>void)|void;
     let bridgeClosing: Promise<void> | undefined;
     const closeBridge = () => bridge ? bridgeClosing ??= bridge.close() : Promise.resolve();
     let primary = false;
@@ -330,7 +330,8 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
         requirements: {taskKind: 'query', capabilities: ['tools']},
         ...(launch ? {launch} : {}),
       });
-      bridge = await startBridge(options.reader, {...input, signal, onTrace: trace}, options.maxToolCalls);await yieldPreparation();assertCurrent();
+      const openedSession = await createContextToolSession(options.reader, {...input, signal, onTrace: trace}, options.maxToolCalls);
+      bridge = Object.assign(openedSession.session, {async close() { openedSession.close(); }});await yieldPreparation();assertCurrent();
       await nativeAssembly?.application?.prepare(bridge.nativeExposure);await yieldPreparation();assertCurrent();
       const toolSnapshot=contextToolSnapshot(input);
       const assertToolPins=()=>{assertCurrent();try{toolSnapshot.assertAllActive();}catch{throw new ContextToolError('stale_tool_pin','The registered tool was revoked or replaced.','stop');}};

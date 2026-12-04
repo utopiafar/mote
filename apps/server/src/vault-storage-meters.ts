@@ -119,7 +119,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   }),
   'memory-lifecycle':Object.freeze({
     memory_lifecycle_effective:'length(CAST(json AS BLOB))',
-    memory_lifecycle_settings:'length(CAST(json AS BLOB))',
     memory_lifecycle_state:'length(CAST(json AS BLOB))',
     memory_phase_outputs:'length(CAST(json AS BLOB))+256',
     memory_recipe_settings:'length(CAST(json AS BLOB))',
@@ -168,6 +167,5 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   }),
   'vault-platform':Object.freeze({
     assets:'bytes',
-    coding_conversation_contexts:'length(CAST(json AS BLOB))',
   }),
 });
