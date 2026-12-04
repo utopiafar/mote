@@ -12,7 +12,7 @@ const navigate=(page:string)=>document.querySelector<HTMLButtonElement>(`[data-n
 const input=(id:string,value:string)=>{const field=el<HTMLInputElement>(id);field.value=value;field.dispatchEvent(new dom.window.Event('input',{bubbles:true}));};
 
 beforeEach(async()=>{
- vi.doUnmock('@mote/shared/ui-builtins');vi.resetModules();loader.load.mockReset();loader.load.mockImplementation(()=>vi.importActual('@mote/shared/ui-builtins'));vi.doMock('@mote/shared/ui-builtins',()=>loader.load());
+ vi.doUnmock('../src/ui-builtins');vi.resetModules();loader.load.mockReset();loader.load.mockImplementation(()=>vi.importActual('../src/ui-builtins'));vi.doMock('../src/ui-builtins',()=>loader.load());
  dom=new JSDOM(readFileSync(new URL('../src/index.html',import.meta.url),'utf8'),{url:'https://generated.invalid',pretendToBeVisual:true});
  for(const key of ['window','document','location','localStorage','sessionStorage','HTMLElement','HTMLDialogElement','HTMLDetailsElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','HTMLFormElement','HTMLButtonElement','Element','Node','Option','Event','CustomEvent','AbortController','AbortSignal','getComputedStyle'])vi.stubGlobal(key,(dom.window as any)[key]);
  vi.stubGlobal('ResizeObserver',class{observe(){}disconnect(){}});vi.useFakeTimers({toFake:['setInterval','clearInterval']});
@@ -52,7 +52,7 @@ for(const change of ['edit','reset','leave','owner'] as const)it(`discards a lat
  loader.load.mockImplementationOnce(async()=>{
   started.resolve();
   await release.promise;
-  return vi.importActual('@mote/shared/ui-builtins');
+  return vi.importActual('../src/ui-builtins');
  });
  if(change==='reset')input('device-name','Generated unsaved device name');
  el<HTMLButtonElement>('ui-page-builtins').click();

@@ -1,9 +1,20 @@
 import { build } from 'esbuild';
+import { readFileSync } from 'node:fs';
 import { copyFile, cp, mkdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 
 await mkdir('dist', { recursive: true });
-await build({entryPoints:['src/ui-bootstrap.ts'],outfile:'dist/ui-bundle.js',bundle:true,platform:'browser',target:'chrome130',format:'iife',charset:'utf8',minifyWhitespace:true,minifySyntax:true});
+const builtinUiRulesJson = JSON.stringify(JSON.parse(readFileSync('../../adapters/ui/builtin.json', 'utf8')));
+const builtinUiRulesPlugin = {
+  name: 'mote-builtin-ui-rules',
+  setup(b) {
+    b.onLoad({ filter: /[\\/]src[\\/]ui-builtins\.ts$/ }, () => ({
+      contents: `import { uiRulesSchema } from '@mote/shared';\nexport const builtinUiRules = uiRulesSchema.parse(${builtinUiRulesJson});\n`,
+      loader: 'ts',
+    }));
+  },
+};
+await build({entryPoints:['src/ui-bootstrap.ts'],outfile:'dist/ui-bundle.js',bundle:true,platform:'browser',target:'chrome130',format:'iife',charset:'utf8',minifyWhitespace:true,minifySyntax:true,plugins:[builtinUiRulesPlugin]});
 // A sandboxed preload cannot require arbitrary relative modules. Bundle the
 // inventory-backed bridge so the channel constants stay one source while the
 // renderer still receives only the declared owner API.

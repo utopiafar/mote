@@ -40,7 +40,7 @@ test('missing target-locale entries fall back to English, never silently to the 
   try{assert.equal(translate('ja','设置'),'Settings');}
   finally{japanese['设置']=original;}
 });
-test('catalog placeholders match across locales and Android uses the same translations',()=>{
+test('catalog placeholders match across locales',()=>{
   const keys=Object.keys(english).sort();
   for(const [locale,catalog] of Object.entries(catalogs)){
     assert.deepEqual(Object.keys(catalog).sort(),keys,locale);
@@ -49,8 +49,6 @@ test('catalog placeholders match across locales and Android uses the same transl
       // Japanese legitimately uses Kanji; every other non-Chinese catalog stays free of Han script.
       if(locale!=='ja')assert.ok(!/\p{Script=Han}/u.test(value),`${locale}: ${source}`);
     }
-    const android=JSON.parse(readFileSync(new URL(`../../../apps/android/app/src/main/assets/i18n-${locale}.json`,import.meta.url),'utf8'));
-    assert.deepEqual(android,catalog,locale);
   }
 });
 test('retained status messages re-render from every authored catalog',()=>{

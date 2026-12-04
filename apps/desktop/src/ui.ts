@@ -39,7 +39,7 @@ document.getElementById('ui-page-builtins')!.addEventListener('click',()=>void(a
   const owner=()=>JSON.stringify([currentStatus?.authorizationGeneration,currentStatus?.config.deviceId,currentStatus?.config.serverUrl,currentStatus?.config.tokenConfigured,currentStatus?.config.authSignedOut,currentStatus?.config.authExpiresAt,currentStatus?.config.authSourceBinding]);
   const scope=owner(),current=()=>!busy&&revision===pageRevision&&epoch===statusReadEpoch&&draftRevision===builtinRulesDraftRevision&&editor.value===draft&&scope===owner();
   try{
-    const {builtinUiRules}=await import('@mote/shared/ui-builtins');
+    const {builtinUiRules}=await import('./ui-builtins');
     if(!current())return;
     editor.value=JSON.stringify(builtinUiRules,null,2);appCaptureUi.refreshRules();markSettingsDirty();
   }catch(error){if(current())renderReadableFailure(byId('feedback'),moteText('操作未完成。检查权限和配置后重试。'),error instanceof Error?error.message:String(error));}
