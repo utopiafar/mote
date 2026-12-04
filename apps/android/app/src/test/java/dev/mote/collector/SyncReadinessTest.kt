@@ -17,7 +17,7 @@ class SyncReadinessTest {
     private val translations = listOf("en", "de", "es", "fr", "ja", "ru").map { language ->
         JSONObject().apply {
             for (ns in listOf("shared", "android")) {
-                val part = JSONObject(File("../../packages/shared/i18n/$language/$ns.json").readText())
+                val part = JSONObject(File("../../../packages/shared/i18n/$language/$ns.json").readText())
                 part.keys().forEach { key -> put(key, part.getString(key)) }
             }
         }

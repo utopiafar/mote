@@ -23,11 +23,11 @@ async function bootFixture(scenario: string) {
   const hook = registerHooks({load(url, context, next) {
     if (url.endsWith('.css')) return {format: 'module', source: 'export {};', shortCircuit: true};
     if (/\/main\.tsx$/.test(url)) mainLoaded = true;
-    const catalog = /\/i18n-(en|ja|fr|de|es|ru)\.js$/.exec(url)?.[1];
+    const catalog = /\/i18n\/web-(en|ja|fr|de|es|ru)\.mjs$/.exec(url)?.[1];
     if (catalog) {
       catalogs.push(catalog);
       if (catalog === 'ja' && scenario === 'failed-target') return {format: 'module', source: 'throw Error("Generated unavailable Japanese chunk");', shortCircuit: true};
-      if (catalog === 'ja' && scenario === 'missing-entry') return {format: 'module', source: 'export const japanese = {};', shortCircuit: true};
+      if (catalog === 'ja' && scenario === 'missing-entry') return {format: 'module', source: 'export default {};', shortCircuit: true};
       const loaded = next(url, context);
       if (catalog === 'en') return {...loaded, source: 'await globalThis.generatedEnglishGate;\n' + loaded.source};
       return loaded;

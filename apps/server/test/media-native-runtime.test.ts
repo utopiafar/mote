@@ -119,7 +119,7 @@ test('audio runtime survives release relocation, probes the current scripts and 
  const probeRuntime=[
   'import sys,types,importlib.metadata,pathlib',
   'probe=sys.argv.pop(1); ffmpeg=sys.argv.pop(); sys.version_info=(3,11)',
-  "for name in ('funasr','torch','numpy','imageio_ffmpeg'): sys.modules[name]=types.ModuleType(name)",
+  "for name in ('funasr','torch','numpy','imageio_ffmpeg','mlx','mlx.core','mlx_audio','mlx_audio.stt','mlx_audio.stt.utils'): sys.modules[name]=types.ModuleType(name)",
   "importlib.metadata.version=lambda name:'generated-sdk'",
   "sys.modules['imageio_ffmpeg'].get_ffmpeg_exe=lambda:ffmpeg",
   'exec(probe)',

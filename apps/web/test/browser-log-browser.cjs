@@ -15,7 +15,7 @@ async function run(){
   const result=await build({stdin:{resolveDir:join(repository,'apps/web/src'),sourcefile:'log-fixture.tsx',loader:'tsx',contents:`
     import React from 'react';
     import {createRoot} from 'react-dom/client';
-    import {BrowserLogSettings} from './BrowserLogSettings';
+    import {BrowserLogSettings} from './features/BrowserLogSettings';
     import {RuntimeSettings} from './RuntimeSettings';
     import {initializeBrowserLogging,saveBrowserLogPolicy,readBrowserLogPolicy,log} from './logger';
     import {readStoredBrowserLogs} from './browser-log-store';
