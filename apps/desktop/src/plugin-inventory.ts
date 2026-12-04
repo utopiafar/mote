@@ -5,7 +5,7 @@
  * projection instead of a second hard-coded path. */
 import {
   capabilityPublisherChannels, captureChannels, chromeChannels,
-  customPageChannels, desktopJobIds, deviceSettingsChannels, hostChannels,
+  desktopJobIds, deviceSettingsChannels, hostChannels,
   libraryWorkspaceChannels, localStorageBackupChannels, notesChannels, pushChannels,
   sourcesChannels, systemToolsChannels, workHistoryWorkspaceChannels,
 } from './desktop-ipc-channels';
@@ -40,7 +40,7 @@ const developmentInventory: DesktopPluginInventory = {
   platform: 'mac',
   packages: [
     {id: 'mote.notes', capabilities: ['notes.read', 'notes.write'], channels: values(notesChannels), jobs: [desktopJobIds.notesDraft]},
-    {id: 'mote.library', capabilities: ['library.read', 'memory.read'], channels: values(libraryWorkspaceChannels), jobs: []},
+    {id: 'mote.library', capabilities: ['library.read'], channels: values(libraryWorkspaceChannels), jobs: []},
     {id: 'mote.chrome', capabilities: ['chrome.read', 'chrome.manage'], channels: values(chromeChannels), jobs: [desktopJobIds.chromeNativeMessaging]},
     {id: 'mote.sources', capabilities: ['sources.read', 'sources.write'], channels: values(sourcesChannels), jobs: [desktopJobIds.sourcesManager]},
     {id: 'mote.capture', capabilities: ['capture.read', 'capture.write'], channels: values(captureChannels), jobs: [desktopJobIds.captureRuntime]},
@@ -53,7 +53,6 @@ const developmentInventory: DesktopPluginInventory = {
   ],
   hostPrimitives: [
     {id: 'host.shell', channels: values(hostChannels)},
-    {id: 'host.custom-pages', channels: values(customPageChannels)},
   ],
   pushChannels: values(pushChannels),
   nativeProviders: [

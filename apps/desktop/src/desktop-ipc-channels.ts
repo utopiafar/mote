@@ -21,10 +21,6 @@ export const libraryWorkspaceChannels = {
   capturesImage: 'mote:captures-image',
   sourceArchivedContent: 'mote:source-archived-content',
   sourcePendingContent: 'mote:source-pending-content',
-  memoryTopics: 'mote:memory-topics',
-  memoryTopicPage: 'mote:memory-topic-page',
-  memoryTopicDetail: 'mote:memory-topic-detail',
-  memoryTopicEvidence: 'mote:memory-topic-evidence',
 } as const;
 
 export const sourcesChannels = {
@@ -122,11 +118,6 @@ export const capabilityPublisherChannels = {
   calendarConnect: 'mote:action-calendar-connect',
 } as const;
 
-export const customPageChannels = {
-  prepare: 'mote:custom-page-prepare',
-  claim: 'mote:custom-page-claim',
-} as const;
-
 /** Host primitives: shell/window/status/appearance transport. They still pass
  * through the plugin host's caller, frame and capability checks. */
 export const hostChannels = {
@@ -148,13 +139,12 @@ export const hostChannels = {
   quickNoteSize: 'mote:quick-note-size',
 } as const;
 
-/** Main-to-renderer pushes and custom page events. These are not invokable
+/** Main-to-renderer pushes. These are not invokable
  * services; preload only subscribes to them. */
 export const pushChannels = {
   appearance: 'mote:appearance',
   navigate: 'mote:navigate',
   status: 'mote:status',
-  customPageRevoked: 'mote:custom-page-revoked',
 } as const;
 
 /** Durable jobs registered by plugin scopes. The inventory test stops each

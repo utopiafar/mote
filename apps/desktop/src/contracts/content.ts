@@ -24,9 +24,4 @@ export interface SyncContent {
   processing?: boolean; metadataOnly?: boolean; nextChunkOffset?: number;
   metadata?: string; captureId?: string;
 }
-export type TopicDirectory={items:{id:string;label:string;nodes:{id:string;label:string;parentId?:string}[]}[];classification?:{state:string}};
-export type TopicMemory={id:string;title:string;statement?:string;status:string;version:number;fingerprint?:string;supersededBy?:string;uncertainty?:string;evidenceIds?:string[]};
-export type TopicPage={items:TopicMemory[];nextCursor?:string|null};
-export type TopicQuery={treeId?:string;nodeId?:string;cursor?:string};
-export type TopicEvidence={id:string;text:string;metadata:string};
 export type WorkActivityQuery={state?:'active'|'attention'|'completed';cursor?:number};

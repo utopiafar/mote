@@ -1,4 +1,3 @@
-import type {CustomPageFrameTarget, CustomPageFrameClaim, CustomPageFrameGrant, CustomPageFrameRevocation} from './contracts/custom-page';
 export type SyncMode = 'realtime' | 'interval' | 'batch' | 'manual';
 export interface DiagnosticsOptions { enabled: boolean; intervalMs: number; maxSamples?: number }
 export interface DeviceSnapshot { queueBytes: number; modelBytes: number; batteryPercent?: number; charging?: boolean; onBattery?: boolean }
@@ -158,10 +157,6 @@ export interface DesktopApi {
   selectSourceFiles(mode: 'files' | 'directory'): Promise<{canceled:boolean;selectionId?:string;names?:string[]}>;
   confirmSourceFiles(selectionId:string, options: import('./contracts/sources').SourceOptions): Promise<{sourceIds:string[]}>;
   cancelSourceFiles(selectionId:string): Promise<void>;
-  memoryTopics(): Promise<import('./contracts/content').TopicDirectory>;
-  memoryTopicPage(input?:import('./contracts/content').TopicQuery): Promise<import('./contracts/content').TopicPage>;
-  memoryTopicEvidence(memoryId:string,evidenceId:string): Promise<import('./contracts/content').TopicEvidence>;
-  memoryTopicDetail(id:string): Promise<import('./contracts/content').TopicMemory>;
   centralContent(cursor?:string,query?:string): Promise<import('./contracts/content').CentralContentPage>;
   centralContentDetail(id:string,offset?:number,image?:boolean): Promise<import('./contracts/content').SyncContent>;
   localContent(offset?:number,query?:string,pendingOnly?:boolean,limit?:number): Promise<import('./contracts/content').LocalContentPage>;
@@ -179,13 +174,6 @@ export interface DesktopApi {
   status(): Promise<Status>;
   openQuickNote?(): Promise<void>;
   resizeQuickNote?(expanded: boolean): Promise<void>;
-  /** Main-owned trusted guard: register a nonce before the host creates the
-   * custom-page iframe, then bind exactly one direct child after it loads. */
-  customPagePrepare(target: CustomPageFrameTarget): Promise<{epoch: number}>;
-  customPageClaim(claim: CustomPageFrameClaim): Promise<CustomPageFrameGrant>;
-  /** Subscribe before claim; a matching revocation means the granted epoch is
-   * dead and the consumer must end its channel. */
-  onCustomPageRevoked(callback: (value: CustomPageFrameRevocation) => void): () => void;
   noteDraft(): Promise<import('./contracts/note').NoteDraft>;
   updateNoteDraft(input: import('./contracts/note').NoteDraft): Promise<import('./contracts/note').NoteDraft>;
   saveNote(input: import('./contracts/note').NoteDraft): Promise<{ id: string; draft: import('./contracts/note').NoteDraft }>;

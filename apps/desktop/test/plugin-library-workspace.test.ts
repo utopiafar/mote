@@ -11,11 +11,11 @@ import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
 import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
 import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
 import {
-  createLibraryWorkspacePlugin,libraryReadCapability,libraryWorkspaceChannels,memoryReadCapability,
+  createLibraryWorkspacePlugin,libraryReadCapability,libraryWorkspaceChannels,
 } from '../src/plugins/library-workspace';
 import type {BuiltinPluginContext} from '../src/plugins/index';
 import type {LocalSourceManager} from '../src/source-manager';
-import type {CentralContentPage,TopicDirectory,TopicPage} from '../src/contracts/content';
+import type {CentralContentPage} from '../src/contracts/content';
 import {event} from './fixtures';
 
 const makeRouter = () => {
@@ -45,7 +45,7 @@ let directories: string[] = [];
 beforeEach(() => { directories = []; });
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, {recursive: true, force: true}))); });
 
-it('projects real Central content and topic responses through the restricted desktop services', async () => {
+it('projects real Central content responses through the restricted desktop services', async () => {
   const serverDirectory = await mkdtemp(join(tmpdir(), 'mote-library-workspace-central-'));
   directories.push(serverDirectory);
   const token = 'generated-library-workspace-' + randomUUID();
@@ -58,8 +58,8 @@ it('projects real Central content and topic responses through the restricted des
   await queue.initialize();
   const fake = makeRouter();
   const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [libraryReadCapability, memoryReadCapability]);
-  host.registerWindow(8, 'quick-note', [libraryReadCapability, memoryReadCapability]);
+  host.registerWindow(7, 'main', [libraryReadCapability]);
+  host.registerWindow(8, 'quick-note', [libraryReadCapability]);
   const plugin = createLibraryWorkspacePlugin({
     settings: () => config,
     queue,
@@ -69,48 +69,30 @@ it('projects real Central content and topic responses through the restricted des
     syncHistory: {receivedCapture: () => undefined},
   });
   await plugin.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+    host, pageUrl, appVersion: 'generated',
+  });
   try {
-    const dispose = node.featureServices.contextTrees.register({
-      id: 'generated.library', version: '1', label: 'Generated topics',
-      nodes: [{id: 'generated.all', label: 'Generated all', select: {}}],
-    });
-    try {
-      const id = randomUUID();
-      const capture = {
-        ...event(id), deviceId: config.deviceId, deviceName: 'Generated library Mac', platform: 'macos' as const,
-        capturedAt: new Date().toISOString(), source: 'note' as const, imageMime: undefined, durationMs: 0,
-        appName: 'Generated Library App', windowTitle: 'Generated library title', ocrText: 'Generated library body',
-        privacy: {excluded: false, redacted: false, mode: 'none' as const},
-      };
-      const receipts = await uploadCaptureBatch(config, [{event: capture}]);
-      expect(receipts.get(id)).toBe(201);
+    const id = randomUUID();
+    const capture = {
+      ...event(id), deviceId: config.deviceId, deviceName: 'Generated library Mac', platform: 'macos' as const,
+      capturedAt: new Date().toISOString(), source: 'note' as const, imageMime: undefined, durationMs: 0,
+      appName: 'Generated Library App', windowTitle: 'Generated library title', ocrText: 'Generated library body',
+      privacy: {excluded: false, redacted: false, mode: 'none' as const},
+    };
+    const receipts = await uploadCaptureBatch(config, [{event: capture}]);
+    expect(receipts.get(id)).toBe(201);
 
-      const content = await okValue(fake.invoke(libraryWorkspaceChannels.contentCentral, view(7, 'main'))) as CentralContentPage;
-      expect(content.items).toEqual(expect.arrayContaining([
-        expect.objectContaining({key: `capture:${id}`, source: 'note', preview: 'Generated library body'}),
-      ]));
+    const content = await okValue(fake.invoke(libraryWorkspaceChannels.contentCentral, view(7, 'main'))) as CentralContentPage;
+    expect(content.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({key: `capture:${id}`, source: 'note', preview: 'Generated library body'}),
+    ]));
 
-      const directory = await okValue(fake.invoke(libraryWorkspaceChannels.memoryTopics, view(7, 'main'))) as TopicDirectory;
-      expect(directory.items).toEqual(expect.arrayContaining([
-        expect.objectContaining({id: 'generated.library', label: 'Generated topics'}),
-      ]));
-      const topicPage = await okValue(fake.invoke(libraryWorkspaceChannels.memoryTopicPage, view(7, 'main'), [{
-        treeId: 'generated.library', nodeId: 'generated.all',
-      }])) as TopicPage;
-      expect(topicPage.items).toEqual([]);
-
-      // The quick-note window holds the same capabilities but is not an allowed
-      // role for the reader surface; the exact frame URL is also enforced.
-      expect(await fake.invoke(libraryWorkspaceChannels.contentCentral, view(8, 'quick-note')))
-        .toEqual({ok: false, denial: 'wrong-window'});
-      expect(await fake.invoke(libraryWorkspaceChannels.memoryTopics, {...view(7, 'main'), frameUrl: 'file:///generated/other.html'}))
-        .toEqual({ok: false, denial: 'wrong-window'});
-    } finally {
-      dispose();
-    }
+    // The quick-note window holds the same capabilities but is not an allowed
+    // role for the reader surface; the exact frame URL is also enforced.
+    expect(await fake.invoke(libraryWorkspaceChannels.contentCentral, view(8, 'quick-note')))
+      .toEqual({ok: false, denial: 'wrong-window'});
+    expect(await fake.invoke(libraryWorkspaceChannels.contentLocal, {...view(7, 'main'), frameUrl: 'file:///generated/other.html'}))
+      .toEqual({ok: false, denial: 'wrong-window'});
   } finally {
     await host.requestQuit();
     await node.app.close();

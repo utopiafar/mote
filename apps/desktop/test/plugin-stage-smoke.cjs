@@ -317,7 +317,7 @@ async function run(){
   assert.deepEqual(stageHost.stopScope('mote.library-workspace'),[],'library scope stops without cleanup errors');
   assert.deepEqual(disposedChannels.get('mote.library-workspace'),[...registeredChannels.get('mote.library-workspace')].sort(),'the stopped plugin disposed exactly its declared IPC channels');
   await assert.rejects(js('window.mote.localContent(0)'),'stopped library contribution is gone');
-  await assert.rejects(js('window.mote.memoryTopics()'),'other contributions from the stopped plugin are gone');
+  await assert.rejects(js('window.mote.centralContent()'),'other contributions from the stopped plugin are gone');
   const replacementTitle='阶段替换内容';
   const replacement={
     id:'stage.library-replacement',
