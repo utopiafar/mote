@@ -7,7 +7,7 @@ import { Check, ExternalLink, KeyRound, LoaderCircle, RotateCcw, Save, SlidersHo
 import { DEFAULT_MODEL_MAX_TOKENS, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
 import { ApiError, errorMessage, type Api } from '../../api';
 import { createModelDraft, modelDraftChanged, modelSettingsRequest, retainedCredentialsNeedConfirmation, type CredentialAction, type ModelSettingsDraft } from './model-settings-form';
-import { codexReasoningChoices, type CatalogModel } from '../../model-reasoning';
+import { codexReasoningChoices, type CatalogModel } from './model-reasoning';
 import { Loading, LoadingRing } from '../../Loading';
 /** A provider catalog probe must not keep the editor loading forever. */
 const MODEL_CATALOG_PROBE_TIMEOUT_MS = 20_000;

@@ -5,10 +5,10 @@ import type {BuiltinWebPlugin} from '../types';
 
 const loadMaintenance=()=>import('./index');
 const preloadMaintenance=()=>{void loadMaintenance().catch(()=>undefined);};
-const VaultView=React.lazy(()=>loadMaintenance().then(module=>({default:({api,status,refresh,disconnect}:PageProps)=>module.storage.pages![0].render({api,status,refresh,disconnect} as PageProps)})));
-const StatisticsView=React.lazy(()=>loadMaintenance().then(module=>({default:(props:PageProps)=>module.storage.pages![1].render(props)})));
-const UsageStatisticsView=React.lazy(()=>loadMaintenance().then(module=>({default:(props:PageProps)=>module.usage.pages![0].render(props)})));
-const UsageView=React.lazy(()=>loadMaintenance().then(module=>({default:(props:PageProps)=>module.usage.pages![1].render(props)})));
+const VaultView=React.lazy(()=>loadMaintenance().then(module=>({default:module.VaultView})));
+const StatisticsView=React.lazy(()=>loadMaintenance().then(module=>({default:module.StatisticsView})));
+const UsageStatisticsView=React.lazy(()=>loadMaintenance().then(module=>({default:module.UsageStatisticsView})));
+const UsageView=React.lazy(()=>loadMaintenance().then(module=>({default:module.UsageView})));
 
 const storagePages:PageEntry[]=[
   {id:'vault',route:'system/storage',get label(){return moteText('存储与备份');},section:'system',order:6,featureId:'mote.storage',preload:preloadMaintenance,render:(props:PageProps)=><VaultView {...props}/>},

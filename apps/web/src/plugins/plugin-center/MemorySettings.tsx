@@ -1,13 +1,13 @@
 import {ChevronRight} from 'lucide-react';
-import {invalidateConfiguration} from './configuration-cache';
-import { useResource } from './useResource';
-import { MemoryRecipeSelection } from './plugins/memory/MemoryRecipeSelection';
-import { ApiError } from './api';
-import { useUnsavedChanges } from './unsaved';
+import {invalidateConfiguration} from '../../configuration-cache';
+import { useResource } from '../../useResource';
+import { MemoryRecipeSelection } from '../memory/MemoryRecipeSelection';
+import { ApiError } from '../../api';
+import { useUnsavedChanges } from '../../unsaved';
 import { moteText } from '@mote/shared/i18n';
 import { useEffect, useRef, useState } from 'react';
-import { type Api, errorMessage, dateTime } from './api';
-import { Loading } from './Loading';
+import { type Api, errorMessage, dateTime } from '../../api';
+import { Loading } from '../../Loading';
 type Policy = {
     enabled: boolean;
     intervalHours: number;

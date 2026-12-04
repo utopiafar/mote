@@ -1,7 +1,7 @@
 import { moteText } from '@mote/shared/i18n';
 import { ExternalLink, MessageSquare } from 'lucide-react';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
-import { version } from '../package.json';
+import { version } from '../../package.json';
 
 export function Feedback({profile, runtime}: {profile?: string; runtime?: string}) {
   // Only generic deployment labels may leave the private node in the issue URL.

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {agentRuntimeFeatureState,agentRuntimeReadiness} from '@mote/shared/agent-runtime-status';
 import {ApiError} from '../src/api';
-import {parseAgentRuntimeStatus} from '../src/agent-runtime-status';
+import {parseAgentRuntimeStatus} from '../src/plugins/models-processing/agent-runtime-status';
 import {modelView,runtimeReceipt} from './fixtures/model-settings';
 
 test('the Web production parser accepts the shared receipt and keeps unknown runtime and capability values displayable', () => {

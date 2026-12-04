@@ -7,7 +7,7 @@ import {configureLocale} from '@mote/shared/i18n';
 import {Sources} from '../src/plugins/sources/Sources.js';
 import {FileProcessingSettings} from '../src/FileProcessingSettings.js';
 import {ModelProfiles} from '../src/plugins/models-processing/ModelProfiles.js';
-import {Diagnostics} from '../src/Diagnostics.js';
+import {Diagnostics} from '../src/features/DiagnosticsView.js';
 import {ApiError,type Api} from '../src/api.js';
 import {resources} from '../src/resource-cache.js';
 import {modelView} from './fixtures/model-settings.js';

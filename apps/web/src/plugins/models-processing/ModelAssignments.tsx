@@ -7,7 +7,7 @@ import {commonFailureMessage,httpStatusMessage} from '@mote/shared';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {MODEL_FEATURES,MODEL_FEATURE_LABELS,type ModelFeature,type ModelFeatureDefaults,type ModelFeatureModels,type ModelSettingsView} from '@mote/shared/models';
 import {type AgentRuntimeStatusReceipt} from '@mote/shared/agent-runtime-status';
-import {parseAgentRuntimeStatus} from '../../agent-runtime-status';
+import {parseAgentRuntimeStatus} from './agent-runtime-status';
 import { Loading } from '../../Loading';
 
 function moduleFailure(error:unknown){return error instanceof ApiError?(commonFailureMessage(error.code??'',error.status)??httpStatusMessage(error.status)):errorMessage(error);}

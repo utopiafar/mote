@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
-import {MemorySettings} from '../src/MemorySettings';
+import {MemorySettings} from '../src/plugins/plugin-center/MemorySettings';
 import {ApiError,type Api} from '../src/api';
 import {resources} from '../src/resource-cache';
 import {configureLocale} from '@mote/shared/i18n';

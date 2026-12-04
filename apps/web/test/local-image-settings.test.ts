@@ -10,7 +10,7 @@ import Fastify from 'fastify';
 import {PluginHost} from '@mote/plugin-host';
 import {configureLocale} from '@mote/shared/i18n';
 import type {MediaModelStatus,PluginBuildView} from '@mote/shared';
-import {LocalImageSettings,type LocalImageSettingsProps,type LocalImageSettingsCopy} from '../src/LocalImageSettings.js';
+import {LocalImageSettings,type LocalImageSettingsProps,type LocalImageSettingsCopy} from '../src/plugins/models-processing/LocalImageSettings.js';
 import {MediaPreparation} from '../src/MediaPreparation.js';
 import {ApiError,readApiJson,readApiError,type Api} from '../src/api.js';
 import {resources,readResource} from '../src/resource-cache.js';

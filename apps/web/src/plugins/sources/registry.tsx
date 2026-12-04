@@ -4,7 +4,7 @@ import type { LucideIcon } from 'lucide-react';
 import { CalendarDays, FileText, Link2, Mail } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { errorMessage, type Api } from '../../api';
-import { McpImportSettings } from '../../McpImportSettings';
+import { McpImportSettings } from './McpImportSettings';
 import { recordingSourceStatus } from '../../recording-status';
 import { RecordingConnection } from '../../RecordingsSettings';
 import { useResource } from '../../useResource';

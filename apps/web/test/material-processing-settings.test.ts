@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import {randomUUID} from 'node:crypto';
-import {PerceptionSettings} from '../src/PerceptionSettings';
+import {PerceptionSettings} from '../src/plugins/models-processing/PerceptionSettings';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';

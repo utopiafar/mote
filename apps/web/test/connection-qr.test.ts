@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import QRCode from 'qrcode';
 import {connectionUri} from '@mote/shared';
-import {connectionQrDataUrl} from '../src/connection-qr.js';
+import {connectionQrDataUrl} from '../src/plugins/sources/connection-qr.js';
 
 test('the actual connection QR renderer emits scannable dark modules with a white quiet zone',async()=>{
     const uri=connectionUri({format:'mote.connection',version:1,serverUrl:'https://generated.invalid',code:'A'.repeat(43),expiresAt:new Date(Date.now()+600000).toISOString()});

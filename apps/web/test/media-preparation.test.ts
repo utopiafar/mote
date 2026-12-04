@@ -12,7 +12,7 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {LocalImageSettings} from '../src/LocalImageSettings.js';
+import {LocalImageSettings} from '../src/plugins/models-processing/LocalImageSettings.js';
 import {generatedLocalImageSetup} from '../../server/test/fixtures/media-setup.js';
 import {buildApp} from '../../server/src/app.js';
 import {MEDIA_CATALOG} from '../../server/src/media-assets.js';

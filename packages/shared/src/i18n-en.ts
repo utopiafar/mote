@@ -4324,7 +4324,6 @@ export const english: Readonly<Record<string, string>> = {
   "已发布资料": "Published materials",
   "暂无处理任务": "No processing work yet",
   "查看聚合正文": "Read assembled transcript",
-  "功能插件": "Feature plugins",
   "关闭展示后，资料和模型权限保留。": "These capabilities come from active host registrations. Disabling a view does not delete materials or change model permissions.",
   "正文": "Content",
   "来源与处理": "Origin and processing",

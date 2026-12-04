@@ -1,8 +1,8 @@
 import {useState,useSyncExternalStore} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {webAppearance} from './appearance';
-import {installedWebPlugins} from './features/registry';
-import {webPresentation} from './presentation';
+import {webAppearance} from '../appearance';
+import {installedWebPlugins} from './registry';
+import {webPresentation} from '../presentation';
 export function AppearanceSelector() {
   const {preference}=useSyncExternalStore(webAppearance.subscribe,webAppearance.getSnapshot,webAppearance.getSnapshot);
   const choices=useSyncExternalStore(installedWebPlugins.subscribe,installedWebPlugins.getSnapshot,installedWebPlugins.getSnapshot);

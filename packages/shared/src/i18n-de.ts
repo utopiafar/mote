@@ -4324,7 +4324,6 @@ export const german: Readonly<Record<string, string>> = {
   "已发布资料": "Veröffentlichte Materialien",
   "暂无处理任务": "Noch keine Verarbeitungsaufgaben",
   "查看聚合正文": "Zusammengesetztes Transkript lesen",
-  "功能插件": "Funktions-Plugins",
   "关闭展示后，资料和模型权限保留。": "Diese Funktionen stammen aus aktiven Host-Registrierungen. Das Deaktivieren einer Ansicht löscht keine Materialien und ändert keine Modellberechtigungen.",
   "正文": "Inhalt",
   "来源与处理": "Herkunft und Verarbeitung",

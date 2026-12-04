@@ -1,12 +1,12 @@
-import {useMaintenanceTransfer,provideMaintenanceDownload,maintenanceFailure,maintenanceTechnicalFailure} from './plugins/maintenance/maintenance-transfer';
-import {useResource} from './useResource';
+import {useMaintenanceTransfer,provideMaintenanceDownload,maintenanceFailure,maintenanceTechnicalFailure} from '../plugins/maintenance/maintenance-transfer';
+import {useResource} from '../useResource';
 import { moteText } from '@mote/shared/i18n';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {RefreshCw,ArrowRight,ChevronRight} from 'lucide-react';
-import {type Api, bytes, duration, dateTime, errorMessage} from './api';
+import {type Api, bytes, duration, dateTime, errorMessage} from '../api';
 import {BrowserLogSettings} from './BrowserLogSettings';
 import type {ServerConfiguration} from '@mote/shared';
-import { LoadingText } from './Loading';
+import { LoadingText } from '../Loading';
 
 interface Snapshot {
   enabled:boolean;level:string;instanceId:string;lastSeq:number;retainedEvents:number;

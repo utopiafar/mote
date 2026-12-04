@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codexReasoningChoices} from '../src/model-reasoning';
+import {codexReasoningChoices} from '../src/plugins/models-processing/model-reasoning';
 
 test('Codex choices follow the selected model catalog and preserve legacy off as none',()=>{
   const first=codexReasoningChoices({id:'first',name:'First',defaultReasoningEffort:'medium',reasoningEfforts:['none','low','medium','xhigh','max']});

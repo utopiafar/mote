@@ -1,11 +1,11 @@
 import {useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import type {MediaModelsView,PluginBuildSelection,PluginBuildView} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {ApiError,errorMessage,type Api} from './api';
-import {failureMessage} from './failure-message';
-import {resources} from './resource-cache';
-import {useResource} from './useResource';
-import {LoadingText} from './Loading';
+import {ApiError,errorMessage,type Api} from '../../api';
+import {failureMessage} from '../../failure-message';
+import {resources} from '../../resource-cache';
+import {useResource} from '../../useResource';
+import {LoadingText} from '../../Loading';
 
 /** CORE-03 supplies translated copy and the registered build/state route. The
  * shared settings entry composes MediaPreparation here; this view never owns an

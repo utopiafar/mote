@@ -9,7 +9,7 @@ import {Insights} from '../src/plugins/discovery/Insights.js';
 import {Connections} from '../src/plugins/sources/Connections.js';
 import {RuntimeSettings,ExecutionQueueOverview} from '../src/RuntimeSettings.js';
 import {ImageProgress} from '../src/ImageProgress.js';
-import {PerceptionSettings} from '../src/PerceptionSettings.js';
+import {PerceptionSettings} from '../src/plugins/models-processing/PerceptionSettings.js';
 import {ApiError,type Api} from '../src/api.js';
 import {resources} from '../src/resource-cache.js';
 import {configureLocale} from '@mote/shared/i18n';
@@ -155,7 +155,7 @@ test('perception refresh retains owner draft and revoked settings never remain e
 });
 
 test('Memory settings preserve edited policy on refresh, save current draft, and isolate a new session',async t=>{
- const {MemorySettings}=await import('../src/MemorySettings.js'),{root,d}=await fixture(t);const policy={enabled:true,intervalHours:6,maxWaitHours:6,minChanges:1,maxItems:10};let revoked=false,writes:any[]=[];
+ const {MemorySettings}=await import('../src/plugins/plugin-center/MemorySettings.js'),{root,d}=await fixture(t);const policy={enabled:true,intervalHours:6,maxWaitHours:6,minChanges:1,maxItems:10};let revoked=false,writes:any[]=[];
  const settings={drainWindows:5,extraction:policy,consolidation:policy,insights:policy,working:policy,batchCharacters:500,recentTurns:2,contextCharacters:4000,summaryCharacters:1000};let current=structuredClone(settings);
  const recipeRead=(path:string)=>path==='/api/memory-recipe-settings'?{sourceId:null,inherited:false,items:[]}:['/api/memory-recipes','/api/sources'].includes(path)?{items:[]}:undefined;
  const api=apiWith((path,init)=>{if(revoked)throw new ApiError('generated Memory revoked',403);const extra=recipeRead(path);if(extra)return extra;assert.equal(path,'/api/memory-settings');if(init?.method==='PUT'){const payload=JSON.parse(String(init.body));current=payload.settings;writes.push(payload);}return {revision:7,settings:structuredClone(current),extensions:[]};});
@@ -166,7 +166,7 @@ test('Memory settings preserve edited policy on refresh, save current draft, and
  const next=apiWith(path=>recipeRead(path)??{settings,extensions:[]});await act(async()=>root.render(React.createElement(MemorySettings,{api:next})));assert.equal(d.querySelector<HTMLInputElement>('input[type=checkbox]')!.checked,true);assert.doesNotMatch(d.body.textContent!,/generated Memory revoked/);
 });
 test('terminal legacy extraction offers an explicit retry without claiming automatic recovery',async t=>{
- const {MemorySettings}=await import('../src/MemorySettings.js'),{root,d}=await fixture(t),windowId='123e4567-e89b-42d3-a456-426614174000';
+ const {MemorySettings}=await import('../src/plugins/plugin-center/MemorySettings.js'),{root,d}=await fixture(t),windowId='123e4567-e89b-42d3-a456-426614174000';
  const policy={enabled:true,intervalHours:6,maxWaitHours:6,minChanges:1,maxItems:10},settings={drainWindows:5,extraction:policy,consolidation:policy,insights:policy,working:policy,batchCharacters:500,recentTurns:2,contextCharacters:4000,summaryCharacters:1000};
  let status='failed',requests=0;
  const api=apiWith((path,init)=>{

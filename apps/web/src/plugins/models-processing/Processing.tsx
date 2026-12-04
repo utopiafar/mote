@@ -9,7 +9,7 @@ import {useResource} from '../../useResource';
 import {operationFeed} from '../work/operation-feed';
 import {ListPagination,useCursorPages} from '../../ListPagination';
 import {containDialogFocus} from '../../dialog-focus';
-import {WorkflowProcessing} from '../../WorkflowProcessing';
+import {WorkflowProcessing} from './WorkflowProcessing';
 import { Loading, LoadingText } from '../../Loading';
 const states:Record<OperationState,string>={waiting:'等待处理',running:'运行中',blocked:'受阻',failed:'失败',cancelled:'已取消',succeeded:'完成',stale:'来源变化待重验',skipped:'已跳过'};
 const kinds:Record<string,string>={'recording-sync':'录音同步','material-organizer':'资料整理','memory-provider-reconcile':'记忆供应商核对',image:'图片处理',file:'文件处理',capture:'截图处理',memory:'记忆整理',workflow:'上下文处理',import:'资料导入',query:'问答',insight:'洞察',embedding:'检索向量计算','material-index':'资料检索索引'};
