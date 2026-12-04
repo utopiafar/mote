@@ -1,10 +1,7 @@
-import {moteText} from '@mote/shared/i18n';
-import {pageRoutes} from '@mote/shared';
 import {useEffect,useMemo} from 'react';
 import type {Api} from '../../api';
 import {modelSetupHref} from '../models-processing/ModelStartGuide';
-import type {PageEntry,PageProps} from '../../features/types';
-import type {BuiltinWebPlugin} from '../types';
+import type {PageProps} from '../../features/types';
 import {Ask} from './Ask';
 import {AskController,createAskController} from './controller';
 
@@ -65,18 +62,3 @@ export function AskPage(props:PageProps){
   useEffect(()=>{plugin.activate();return()=>plugin.deactivate();},[plugin]);
   return props.status?<Ask api={props.api} devices={props.devices} status={props.status} controller={plugin.controller} onOpen={props.onOpen} onInsights={()=>props.onPage('insights')} onSettings={()=>{window.location.hash=modelSetupHref('providers',window.location.hash);}}/>:null;
 }
-
-export const pages: PageEntry[] = [
-  {
-    id: 'ask',
-    route: pageRoutes.chat,
-    label: moteText('聊天'),
-    navItem: 'chat',
-    featureId: 'mote.ask',
-    render: (props: PageProps) => <AskPage {...props}/>,
-  },
-];
-
-/** The Ask package owns query runs, conversation history, citations, turn
- * saving and the per-owner drafts/recovery state those surfaces read. */
-export const ask: BuiltinWebPlugin = {id: 'mote.ask', pages};

@@ -44,7 +44,8 @@ export function connectionTarget(service: ServiceItem, sources: readonly SourceC
   const kinds = new Set([...serviceKinds, ...(contribution?.kinds ?? [])]);
   const matching = sources.filter(source => kinds.has(source.kind) && source.platform === 'import' && source.id !== 'manual-references');
   if (!matching.length && !contribution) return;
-  const settings = contribution ? hashHref(contribution.target?.href) : matching.length === 1 ? pageHash('connections', {sourceId: matching[0].id}) : undefined;
+  const settings = (contribution ? hashHref(contribution.target?.href) : undefined)
+    ?? (matching.length === 1 ? pageHash('connections', {sourceId: matching[0].id}) : undefined);
   const control: ConnectionControl | undefined = contribution
     ? {packageId: contribution.packageId, contributionId: contribution.contributionId}
     : matching.length === 1 ? {sourceId: matching[0].id} : undefined;

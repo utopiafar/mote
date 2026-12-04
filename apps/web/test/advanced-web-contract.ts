@@ -8,8 +8,8 @@ import {readStoredSession,connectionStorageKey} from '../src/session';
 import {createApi} from '../src/api';
 import {readEvidenceRoute} from '../src/plugins/reader/evidence-route';
 import {EvidenceDialog} from '../src/shell-components';
-import {pages as modelPages} from '../src/plugins/models-processing';
-import {pages as libraryPages} from '../src/plugins/library';
+import {pages as modelPages} from '../src/plugins/models-processing/plugin';
+import {pages as libraryPages} from '../src/plugins/library/plugin';
 import type {PageProps} from '../src/features/types';
 
 export async function advancedBrowser(url:string){

@@ -352,7 +352,7 @@ test('full record uses a visible heading and unnamed text content without losing
  assert.equal(body.querySelector('b, img, script'),null);assert.equal(body.closest('[aria-hidden=true], [inert]'),null);
  assert.equal((d.defaultView as unknown as {__evidenceExecuted?:boolean}).__evidenceExecuted,undefined);
  await act(async()=>d.querySelector<HTMLButtonElement>('.reader-more-button')!.click());
- assert.match(d.querySelector<HTMLAnchorElement>('.evidence-source-actions a')!.href,/library\?view=memories&memorySource=capture%3Aaaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/);
+ assert.match(d.querySelector<HTMLAnchorElement>('.evidence-source-actions a')!.href,/assistant\/memory\?memorySource=capture%3Aaaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/);
 });
 test('registered source originals navigate through verified Material mapping and never offer raw Memory input',async t=>{
  const {EvidenceDialog}=await import('../src/shell-components.js');const {root,document:d}=await fixture(t),opened:string[]=[];

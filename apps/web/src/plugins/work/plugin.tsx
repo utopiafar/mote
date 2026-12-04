@@ -19,7 +19,7 @@ const actionStyles=[
 function ActivityStyles(){return <>{activityStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 function ActionStyles(){return <>{actionStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
-const pages:PageEntry[]=[
+export const pages:PageEntry[]=[
   {
     id:'activity',
     route:'activity',

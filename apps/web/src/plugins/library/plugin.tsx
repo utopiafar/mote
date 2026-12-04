@@ -43,7 +43,7 @@ function ActivityCollection({api,range,revision,rangeSelectionKey}:CollectionPro
   return <ActivitySummary activity={activity.data}/>;
 }
 
-const collections:CollectionEntry[]=[
+export const collections:CollectionEntry[]=[
   {id:'coding-status',featureId:'mote.coding',get label(){return moteText('Coding 会话同步状态');},order:7,group:'processing',layout:'standalone',usesTimeRange:false,requires:['http:GET:/api/coding/uploads'],preload:preload(loadCodingUploads),render:props=><CodingUploads api={props.api} embedded onOpen={props.onOpen}/>},
   {id:'records',usesTimeRange:false,featureId:'mote.capture',label:moteText('原始采集记录'),order:1,group:'records',layout:'browser',requires:['http:GET:/api/capture-browser/timeline','http:GET:/api/capture-browser/timeline/members'],preload:preload(loadRecordTimeline),render:props=><RecordTimeline {...props} library onOpen={props.onOpen} selectedReference={props.selectedReference} onBrowseChanged={props.onBrowseChanged}/>},
   {id:'materials',usesTimeRange:false,featureId:'mote.materials',label:moteText('全部资料'),order:0,group:'browse',layout:'browser',requires:['http:GET:/api/library/browse'],preload:preload(loadLibraryMaterials),render:props=><LibraryMaterials {...props} selected={props.selectedReference} onSelect={props.onOpen} sourceBar={props.sourceBar} onImport={props.onImport} onAddDevice={props.onAddDevice}/>},
@@ -54,7 +54,7 @@ const collections:CollectionEntry[]=[
   {id:'media',featureId:'mote.media',label:moteText('媒体播放'),order:5,group:'views',preload:preload(loadMedia),render:props=><MediaActivitySummary {...props}/>},
 ];
 
-const pages:PageEntry[]=[
+export const pages:PageEntry[]=[
   {
     id:'archive',
     route:pageRoutes.library,
@@ -69,4 +69,5 @@ const pages:PageEntry[]=[
   },
 ];
 
+export const builtinCollections=collections;
 export const library:BuiltinWebPlugin={id:'mote.library',pages,collections};

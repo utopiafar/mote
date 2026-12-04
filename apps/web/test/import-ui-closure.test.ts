@@ -9,7 +9,7 @@ import {Imports} from '../src/plugins/intake/Imports.js';
 import {ApiError,type Api} from '../src/api.js';
 import {resources} from '../src/resource-cache.js';
 import {confirmNavigation} from '../src/unsaved.js';
-import {pages as importPages} from '../src/plugins/intake/index.js';
+import {pages as importPages} from '../src/plugins/intake/plugin.js';
 configureLocale(()=> 'zh-CN');
 const fixtureApis=new Set<Api>();
 async function fixture(t:any){

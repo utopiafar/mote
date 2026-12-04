@@ -13,7 +13,9 @@ import {buildApp} from '../../server/src/app.js';
 import {ApiError,type Api,type Capture} from '../src/api.js';
 import {captureDateRange,localDateInput} from '../src/capture-presentation.js';
 import {featuresReady} from '../src/features/bootstrap.js';
-import {Archive,LibraryTimeline,builtinCollections,library} from '../src/plugins/library/index.js';
+import {Archive} from '../src/plugins/library/Archive.js';
+import {LibraryTimeline} from '../src/plugins/library/LibraryTimeline.js';
+import {builtinCollections,library} from '../src/plugins/library/plugin.js';
 
 configureLocale(()=> 'zh-CN');
 const when='2026-10-20T10:00:00.000Z';

@@ -1,11 +1,12 @@
-import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
+import React,{useContext,useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
 import {moteText} from '@mote/shared/i18n';
 import {Check,Circle,CircleAlert,CircleHelp,FolderHeart,LoaderCircle,RefreshCw,Search,Sparkles,Star,UserRound} from 'lucide-react';
 import {errorMessage,type Api} from '../../api';
 import {assistantWorkbenchEntrypoint} from '../../assistant-entrypoints';
 import {NavStateContext} from '../../use-nav-state';
 import {useResource} from '../../useResource';
-import {ManualMemoryWorkspace,installMemoryWorkspaceStyles} from './ManualMemoryWorkspace';
+import {currentMemoryMaterial,currentMemorySource,subscribeMemorySource} from '../../memory-source-route';
+import {ManualMemoryWorkspace,installMemoryWorkspaceStyles,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
 import {MemoryDetailPage,type Memory} from './Memories';
 import {useMemoryJob} from './MemoryProgress';
 import {refreshMemoryResources} from './memory-resources';
@@ -61,7 +62,8 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [query,setQuery]=useState('');
   const [cursor,setCursor]=useState<string|undefined>();
   const [filter,setFilter]=useState<Filter>('all');
-  const [selectedId,setSelectedId]=useState<string|null>(null);
+  const [selectedId,setSelectedId]=useState<string|null>(()=>typeof window==='undefined'?null:new URLSearchParams(window.location.hash.split('?')[1]??'').get('memory'));
+  const [routeSelected,setRouteSelected]=useState<boolean>(()=>typeof window!=='undefined'&&new URLSearchParams(window.location.hash.split('?')[1]??'').has('memory'));
   const [online,setOnline]=useState(()=>typeof navigator==='undefined'||navigator.onLine!==false);
   const [quick,setQuick]=useState<{text:string;noteId:string;jobId?:string;state:'saving'|'running'|'saved'|'failed'}>();
   const [manualEvidence,setManualEvidence]=useState<string[]>([]);
@@ -70,12 +72,18 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [error,setError]=useState('');
   const [pending,setPending]=useState<{id:string;action:'confirm'|'deny'}>();
   const [work,setWork]=useState<{token:number;open:boolean}>();
+  const requestedSource=useSyncExternalStore(subscribeMemorySource,()=>typeof window==='undefined'?null:currentMemorySource(),()=>null);
+  const requestedMaterial=useSyncExternalStore(subscribeMemorySource,()=>typeof window==='undefined'?null:currentMemoryMaterial(),()=>null);
+  const explicitWorkKey=requestedSource||requestedMaterial?JSON.stringify([requestedSource,requestedMaterial]):undefined;
+  const routeLaunch:MemoryWorkLaunch|undefined=explicitWorkKey?{api,token:'route:'+explicitWorkKey,kind:'extract',choice:requestedMaterial?{kind:'material',ref:requestedMaterial,title:''}:{kind:'capture',ref:requestedSource!,title:''}}:undefined;
+  const activeWork:MemoryWorkLaunch|undefined=work?.open?{api,token:work.token,kind:'integrate'}:routeLaunch;
   const request=useRef<AbortController|undefined>(undefined);
   const alive=useRef(true);
 
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;request.current?.abort();};},[]);
   useEffect(()=>{if(typeof window==='undefined')return;const change=()=>setOnline(navigator.onLine!==false);window.addEventListener('online',change);window.addEventListener('offline',change);return()=>{window.removeEventListener('online',change);window.removeEventListener('offline',change);};},[]);
-  useEffect(()=>{if(work?.open)installMemoryWorkspaceStyles();},[work?.open]);
+  useEffect(()=>{if(typeof window==='undefined')return;const sync=()=>{const params=new URLSearchParams(window.location.hash.split('?')[1]??'');const id=params.get('memory');if(id){setSelectedId(id);setRouteSelected(true);}else if(params.has('memorySource')||params.has('memoryMaterial')){setSelectedId(null);setRouteSelected(false);}};window.addEventListener('hashchange',sync);return()=>window.removeEventListener('hashchange',sync);},[]);
+  useEffect(()=>{if(activeWork)installMemoryWorkspaceStyles();},[Boolean(activeWork)]);
 
   const list=useResource<Page<Memory>>(api,memoryPath('',cursor),undefined,revision);
   const commitments=useResource<Page<Commitment>>(api,commitmentsPath(),10000,commitmentRevision);
@@ -103,10 +111,22 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
 
   useEffect(()=>{if(!quick?.noteId||!job)return;if(job.status==='completed'){setManualMemoryIds(ids=>[...new Set([...ids,...job.memoryIds])]);setQuick(value=>value?{...value,state:'saved'}:value);refreshMemoryResources(api);}else if(job.status==='failed'||job.status==='cancelled'){setQuick(value=>value?{...value,state:'failed'}:value);}},[api,quick?.noteId,job?.id,job?.status]);
   useEffect(()=>{if(quick?.state!=='saved')return;const timer=setTimeout(()=>setQuick(undefined),1200);return()=>clearTimeout(timer);},[quick?.state]);
-  useEffect(()=>{if(selectedId&&!items.some(item=>item.id===selectedId)&&list.data!==undefined&&!list.loading){const found=(memorySearch.data?.items??[]).some(item=>item.id===selectedId);if(!found)setSelectedId(null);}},[items,list.data,list.loading,memorySearch.data,selectedId]);
+  useEffect(()=>{if(selectedId&&!routeSelected&&!items.some(item=>item.id===selectedId)&&list.data!==undefined&&!list.loading){const found=(memorySearch.data?.items??[]).some(item=>item.id===selectedId);if(!found)setSelectedId(null);}},[items,list.data,list.loading,memorySearch.data,routeSelected,selectedId]);
 
   const refresh=()=>{setError('');refreshMemoryResources(api,true);list.refresh();commitments.refresh();memorySearch.refresh();chatSearch.refresh();};
-  const open=(id:string)=>{setError('');setNotice('');setSelectedId(id);};
+  const open=(id:string)=>{setError('');setNotice('');setRouteSelected(false);setSelectedId(id);};
+  const closeDetail=()=>{
+    setSelectedId(null);
+    setRouteSelected(false);
+    if(typeof window!=='undefined'){
+      const [route,text]=window.location.hash.split('?'),params=new URLSearchParams(text??'');
+      if(params.has('memory')){params.delete('memory');window.history.replaceState(window.history.state,'',route+(params.size?'?'+params:''));}
+    }
+  };
+  const closeWork=()=>{
+    setWork(undefined);
+    if(explicitWorkKey&&typeof window!=='undefined'){window.location.hash='#/assistant/memory';}
+  };
   const clearSearch=()=>{setSearch('');setQuery('');};
 
   async function remember(event:React.FormEvent){
@@ -149,7 +169,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     finally{if(alive.current)setPending(undefined);}
   }
 
-  if(selectedId)return <MemoryDetailPage api={api} id={selectedId} scope={{}} onOpen={onOpen} onBack={()=>setSelectedId(null)}/>;
+  if(selectedId)return <MemoryDetailPage api={api} id={selectedId} scope={{}} onOpen={onOpen} onBack={closeDetail}/>;
 
   const showSearch=Boolean(query);
   const memoryResults=memorySearch.error===undefined?memorySearch.data?.items??[]:[];
@@ -162,7 +182,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
 
   return <section className="memory-page" aria-busy={list.loading&&list.data===undefined}>
     <style>{styles}</style>
-    {work?.open?<ManualMemoryWorkspace api={api} active launch={{api,token:work.token,kind:'integrate'}} range={{}} onClose={()=>setWork(undefined)} onOpen={onOpen} onViewMemory={id=>{setWork(undefined);open(id);}}/>:<>
+    {activeWork?<ManualMemoryWorkspace api={api} active launch={activeWork} range={{}} onClose={closeWork} onOpen={onOpen} onViewMemory={id=>{closeWork();open(id);}}/>:<>
       <header className="memory-page-heading">
         <h1>{moteText('记忆')}</h1>
         <button type="button" className="text-button memory-page-tidy" onClick={()=>setWork({token:Date.now(),open:true})}><RefreshCw size={14}/>{moteText('重新整理')}</button>

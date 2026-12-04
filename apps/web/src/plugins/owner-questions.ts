@@ -13,6 +13,8 @@ const panels:ViewEntry[]=[
   {id:'owner-questions.material',kind:'mote.material.context',schemaVersion:1,representation:'source-context',requires:['http:GET:/api/owner-questions'],render:({api,value})=>createElement(React.Suspense,{fallback:null},createElement(OwnerQuestionLinks,{api,materialId:value.ref.split('@')[0].replace(/^material:/,'')}))},
 ];
 
+export const ownerQuestionPanels:ViewEntry[]=panels;
+
 export const ownerQuestions:BuiltinWebPlugin={
   id:'mote.owner-questions',
   panels,

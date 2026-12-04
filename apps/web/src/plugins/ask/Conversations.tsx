@@ -628,7 +628,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
           {reference.ids.map((id, index) => <button type="button" className="text-button" key={id}
             onClick={() => onOpen('capture:' + id)}>{moteText('查看原文依据')} {index + 1}</button>)}
           <a className="text-button" href={reference.returnRoute ?? (referenceOrigin.kind === 'memory'
-            ? pageHash('library', {view: 'memories', memory: referenceOrigin.id})
+            ? '#/assistant/memory?' + new URLSearchParams({memory: referenceOrigin.id})
             : pageHash('library', {view: 'materials', selected: referenceOrigin.kind === 'material'
               ? referenceOrigin.id : 'capture:' + referenceOrigin.id}))}>
             {referenceOrigin.kind === 'memory' ? moteText('返回记忆') : moteText('返回资料')}

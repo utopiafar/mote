@@ -10,7 +10,7 @@ import {configureLocale} from '@mote/shared/i18n';
 import {buildApp} from '../../server/src/app.js';
 import {materialId,type MaterialDraft} from '../../server/src/materials.js';
 import {ApiError,type Api} from '../src/api.js';
-import {SearchController,clearSearchCache} from '../src/plugins/search/index.js';
+import {SearchController,clearSearchCache} from '../src/plugins/search/controller.js';
 import {SearchWorkspace} from '../src/plugins/search/SearchWorkspace.js';
 import {resources} from '../src/resource-cache.js';
 
