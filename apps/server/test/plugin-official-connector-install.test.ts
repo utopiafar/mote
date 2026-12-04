@@ -10,7 +10,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {GitHubPluginReleases,officialPluginLocalDirectory,type PluginReleaseTransport} from '../src/plugin-release.js';
 import {PluginCenter} from '../src/plugin-center.js';
-import {OFFICIAL_PLUGIN_CATALOG,officialPluginCatalog} from '../src/official-plugin-catalog.js';
+import {OFFICIAL_PLUGIN_CATALOG,officialPluginCatalog,type OfficialPluginCatalogEntry} from '../src/official-plugin-catalog.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 
@@ -19,6 +19,8 @@ const fixtureRoot=join(repoRoot,'test-fixtures/official-fixture-connector');
 const fixtureManifest=JSON.parse(readFileSync(join(fixtureRoot,'mote-plugin.json'),'utf8')) as {id:string;entry:string};
 const fixtureEntry=fixtureManifest.entry;
 const official={repository:'mote/official-fixture-connector',tag:'v0.1.0',packageId:fixtureManifest.id,localDirectory:'test-fixtures/official-fixture-connector'};
+const fixtureCatalogEntry:OfficialPluginCatalogEntry={...official,name:'Fixture connector',description:'Minimal connector fixture',group:'connectors',runtime:'service',hidden:true};
+const fixtureCatalog:readonly OfficialPluginCatalogEntry[]=[fixtureCatalogEntry];
 const sha256=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 
 function waitFor(check:()=>boolean,description:string){
@@ -30,22 +32,20 @@ function rejectingGitHub(calls:string[]):PluginReleaseTransport{
   return async url=>{calls.push(url);throw new Error('GitHub transport must not be used for an in-repository official fixture: '+url);};
 }
 
-test('the public official catalog excludes fixtures and unverified upstream recipes while retaining private fixture resolution',()=>{
+test('the public official catalog excludes fixtures and unverified upstream recipes',()=>{
   const catalog=officialPluginCatalog();
   assert.equal(catalog.some(entry=>entry.packageId===official.packageId),false);
   assert.equal(catalog.some(entry=>entry.name==='Mem0'||entry.name==='Hindsight'),false);
   assert.deepEqual(catalog.map(entry=>entry.packageId),['mote.official.notion','mote.official.slack','mote.official.feishu-session','mote.official.markdown-export']);
   assert.equal(catalog.some(entry=>'localDirectory' in entry||'hidden' in entry),false);
-  const internal=OFFICIAL_PLUGIN_CATALOG.find(entry=>entry.packageId===official.packageId);
-  assert.equal(internal?.localDirectory,official.localDirectory);
-  assert.equal(internal?.hidden,true);
+  assert.equal(OFFICIAL_PLUGIN_CATALOG.some(entry=>entry.packageId===official.packageId),false,'production catalog must not hardcode test-fixtures');
 });
 
 test('production resolver packages the in-repo fixture without GitHub, then install, configure, check and enable reach ConnectorHost',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-official-connector-')),githubCalls:string[]=[];
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   const store=new Store(directory),executor=new ExecutionEngine(store);
-  const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot);
+  const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot,fixtureCatalog);
   const plugins=new PluginCenter(store,executor,releases,testPluginControl(store));
   t.after(()=>plugins.close());
   const installedConnectors:string[]=[];
@@ -140,7 +140,7 @@ test('production resolver packages the in-repo fixture without GitHub, then inst
 test('official local identity rejects wrong tags and arbitrary local paths without falling through to GitHub',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-official-security-')),githubCalls:string[]=[];
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
-  const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot);
+  const releases=new GitHubPluginReleases(join(directory,'packages'),rejectingGitHub(githubCalls),repoRoot,fixtureCatalog);
   await assert.rejects(releases.resolve({repository:official.repository,tag:'v9.9.9'}),/pinned catalog release/);
   await assert.rejects(releases.resolve({repository:official.repository}),/pinned catalog release/);
   assert.equal(githubCalls.length,0,'a wrong local identity never queries a same-named GitHub repository');
@@ -162,7 +162,7 @@ test('a local official artifact mutated after review is refused by install',asyn
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   mkdirSync(join(root,'test-fixtures'),{recursive:true});
   cpSync(fixtureRoot,join(root,'test-fixtures','official-fixture-connector'),{recursive:true});
-  const releases=new GitHubPluginReleases(join(root,'packages'),rejectingGitHub([]),root);
+  const releases=new GitHubPluginReleases(join(root,'packages'),rejectingGitHub([]),root,fixtureCatalog);
   const release=await releases.resolve({repository:official.repository,tag:official.tag});
   appendFileSync(join(root,'test-fixtures','official-fixture-connector',fixtureEntry),'\n// changed after review\n');
   await assert.rejects(releases.install(release),/changed after review/);
@@ -186,7 +186,7 @@ test('official local directory resolution confines realpaths to the repository a
   writeFileSync(join(fileRoot,'test-fixtures','official-fixture-connector','mote-plugin.json'),readFileSync(join(fixtureRoot,'mote-plugin.json')));
   writeFileSync(join(fileRoot,'outside.mjs'),'export const escaped = true;\n');
   symlinkSync(join(fileRoot,'outside.mjs'),join(fileRoot,'test-fixtures','official-fixture-connector',fixtureEntry));
-  return new GitHubPluginReleases(join(fileRoot,'packages'),rejectingGitHub([]),fileRoot).resolve({repository:official.repository,tag:official.tag}).then(
+  return new GitHubPluginReleases(join(fileRoot,'packages'),rejectingGitHub([]),fileRoot,fixtureCatalog).resolve({repository:official.repository,tag:official.tag}).then(
     ()=>assert.fail('a symlinked executable must not be packed'),
     error=>assert.match(String(error),/escapes its official directory/),
   );
@@ -195,7 +195,7 @@ test('official local directory resolution confines realpaths to the repository a
 test('production HTTP resolve accepts only {repository, tag} and drives the in-repo fixture through the real connector host',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-official-http-')),owner='generated-official-owner-'+randomUUID();
   const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'owner-token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1024*1024},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'https://api.deepseek.com',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'},connectors:{directory:join(directory,'connectors'),mcpEnabled:false,mcpReadToken:'',mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[]}}};
-  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model request belongs in this fixture');},async close(){}}});
+  const node=await buildApp(config,{backgroundWorker:false,officialCatalog:fixtureCatalog,agent:{configured:false,async query(){throw Error('No model request belongs in this fixture');},async close(){}}});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   const headers={authorization:'Bearer '+owner},githubCalls:string[]=[];
   Object.defineProperty(node.pluginCenter.releases,'transport',{value:rejectingGitHub(githubCalls)});

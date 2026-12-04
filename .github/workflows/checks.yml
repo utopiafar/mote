@@ -94,6 +94,7 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p "test_fact_archive.py"
       - run: python3 -m unittest discover -s scripts -p "test_mote_audio.py"
       - run: python3 -m unittest discover -s scripts -p "test_mote_ocr.py"
+      - run: PYTHONPATH=scripts python3 -m unittest discover -s scripts -p "test_mote_funasr.py"
   docker-integration:
     needs: selection
     if: inputs.suite == 'docker' || inputs.suite == 'all'

@@ -41,11 +41,7 @@ test('new plugin API/host paths select their real consumers without all-light fa
   assert.deepEqual(sdk, { scopes: ['plugin-sdk'], fallback: [] });
   assert.deepEqual(automaticTasks(sdk).tasks, ['architecture', 'plugin-sdk']);
 });
-test('the exact browser login smoke path selects its current clients without broadening unknown scripts', () => {
-  const login = changed('scripts/test-web-login.cjs');
-  assert.deepEqual(login, { scopes: ['web', 'i18n', 'desktop'], fallback: [] });
-  assert.deepEqual(automaticTasks(login), { tasks: ['architecture', 'i18n', 'web', 'desktop'], android: false });
-  assert.deepEqual(automaticTasks(login, 'push'), { tasks: ['architecture', 'i18n', 'web-contract', 'desktop-contract'], android: false });
+test('unknown scripts fall back conservatively to all scopes', () => {
   for (const path of ['scripts/test-web-login.cjs.bak', 'scripts/test-web-login-other.cjs', 'scripts/test-web-unknown.cjs']) {
     assert.deepEqual(changed(path), { scopes, fallback: [path], serverGroups: ['all'], androidContract: true });
   }

@@ -14,6 +14,7 @@ import {
 } from '@mote/plugin-api';
 import {StoreError} from './evidence-store.js';
 import {isOfficialLocalPluginRepository,officialLocalPluginEntry,type OfficialPluginCatalogEntry} from './official-plugin-catalog.js';
+export type {OfficialPluginCatalogEntry};
 
 /** The one current package Manifest is owned by @mote/plugin-api. This wrapper
  * adds host-validated action declarations; the archive/source identity remains
@@ -128,7 +129,7 @@ export function validatePluginArchive(bytes:Uint8Array,manifest:PluginManifest){
 }
 
 export class GitHubPluginReleases {
-  constructor(readonly directory:string,private transport:PluginReleaseTransport=publicTransport,readonly repoRoot=repositoryRoot()){}
+  constructor(readonly directory:string,private transport:PluginReleaseTransport=publicTransport,readonly repoRoot=repositoryRoot(),private readonly extraCatalog:readonly OfficialPluginCatalogEntry[]=[]){}
   private resolveLocal(entry:OfficialPluginCatalogEntry&{localDirectory:string}):ResolvedPluginRelease{
     const directory=officialPluginLocalDirectory(this.repoRoot,entry.localDirectory),stored=readOfficialLocalManifest(directory);
     if(entry.packageId&&stored.id!==entry.packageId)throw new StoreError('The official plugin manifest identity does not match its catalog entry',422);
@@ -137,7 +138,7 @@ export class GitHubPluginReleases {
     return {manifest,localDirectory:entry.localDirectory,archiveUrl:localSourcePrefix+entry.localDirectory,preview:{id:randomUUID(),name:manifest.name,version:manifest.version,source:{repository:entry.repository,tag:entry.tag!,commit:digest.slice(0,40),digest},runtime:manifest.runtime,restartRequired:false,capabilities:manifest.capabilities.map(id=>({id,state:'unknown',reason:'Requires an instance capability check'})),dependencies:manifest.dependencies.map(dependencyLabel),access:[...manifest.access],issues:[],installable:true}};
   }
   private localReleaseArchive(release:ResolvedPluginRelease){
-    const entry=officialLocalPluginEntry(release.preview.source.repository,release.preview.source.tag);
+    const entry=officialLocalPluginEntry(release.preview.source.repository,release.preview.source.tag,this.extraCatalog);
     if(!entry||entry.localDirectory!==release.localDirectory)throw new StoreError('The official plugin source is no longer in the catalog',409);
     const directory=officialPluginLocalDirectory(this.repoRoot,entry.localDirectory),stored=readOfficialLocalManifest(directory);
     if(entry.packageId&&stored.id!==entry.packageId)throw new StoreError('The official plugin manifest identity does not match its catalog entry',422);
@@ -146,11 +147,11 @@ export class GitHubPluginReleases {
     return bytes;
   }
   async resolve(raw:{repository:string;tag?:string}):Promise<ResolvedPluginRelease>{
-    const repo=repository(raw.repository),tag=raw.tag?.trim(),local=officialLocalPluginEntry(repo,tag);
+    const repo=repository(raw.repository),tag=raw.tag?.trim(),local=officialLocalPluginEntry(repo,tag,this.extraCatalog);
     // The in-repository official artifact is addressed by its pinned synthetic
     // identity. A wrong tag is rejected here, never forwarded to GitHub.
     if(local)return this.resolveLocal(local);
-    if(isOfficialLocalPluginRepository(repo))throw new StoreError('This official plugin source only resolves its pinned catalog release',422);
+    if(isOfficialLocalPluginRepository(repo,this.extraCatalog))throw new StoreError('This official plugin source only resolves its pinned catalog release',422);
     const path=`https://api.github.com/repos/${repo}`;
     const release=z.object({tag_name:z.string(),draft:z.boolean(),assets:z.array(z.object({id:z.number().int().positive().optional(),name:z.string(),browser_download_url:z.string().url()}))}).passthrough().parse(parseJson((await this.transport(`${path}/releases/${tag?'tags/'+encodeURIComponent(tag):'latest'}`)).bytes));
     if(release.draft)throw new StoreError('Choose a published, fixed GitHub release');

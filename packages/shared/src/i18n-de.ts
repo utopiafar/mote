@@ -7188,8 +7188,6 @@ export const german: Readonly<Record<string, string>> = {
   "模型输出未通过业务校验，当前对话内修复后仍不合规。": "Die Modellausgabe hat die fachliche Prüfung auch nach der Reparatur im Gespräch nicht bestanden.",
   "外部正文与检索模块（官方 Memory 配方）": "Externes Text- und Suchmodul (offizielles Memory-Rezept)",
   "外部完整引擎（官方 Memory 配方）": "Externe vollständige Engine (offizielles Memory-Rezept)",
-  "官方连接器夹具": "Offizieller Konnektor-Fixture",
-  "验收用最小官方连接器": "Minimaler offizieller Konnektor für die Abnahme",
   "Notion 只读": "Notion schreibgeschützt",
   "只读归档已选择的页面或数据库（官方连接器）": "Schreibgeschütztes Archiv ausgewählter Seiten oder Datenbanken (offizieller Konnektor)",
   "Slack 归档": "Slack-Archiv",

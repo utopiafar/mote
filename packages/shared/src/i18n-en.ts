@@ -7188,8 +7188,6 @@ export const english: Readonly<Record<string, string>> = {
   "模型输出未通过业务校验，当前对话内修复后仍不合规。": "The model output failed business validation after in-conversation repair.",
   "外部正文与检索模块（官方 Memory 配方）": "External text and retrieval module (official Memory recipe)",
   "外部完整引擎（官方 Memory 配方）": "External full engine (official Memory recipe)",
-  "官方连接器夹具": "Official connector fixture",
-  "验收用最小官方连接器": "Minimal official connector for acceptance",
   "Notion 只读": "Notion read-only",
   "只读归档已选择的页面或数据库（官方连接器）": "Read-only archive of selected pages or databases (official connector)",
   "Slack 归档": "Slack archive",
