@@ -24,7 +24,7 @@ test('shared workspace changes traverse actual npm dependencies', () => {
   assert.deepEqual(groups(changed('packages/agent/src/index.ts')), ['central']);
   assert.deepEqual(groups(changed('packages/diagnostics/src/index.ts')), ['desktop']);
   const actual = workspaceGraph(fileURLToPath(new URL('../../', import.meta.url)));
-  assert.deepEqual(groups(affectedComponents(['packages/diagnostics/src/index.ts'], actual)), ['desktop']);
+  assert.deepEqual(groups(affectedComponents(['apps/desktop/src/diagnostics.ts'], actual)), ['desktop']);
   assert.deepEqual(groups(changed('packages/shared/src/connection.ts')), ['central', 'desktop', 'android']);
   assert.equal(changed('packages/shared/src/connection.ts').protocol, true);
 });

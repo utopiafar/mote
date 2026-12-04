@@ -260,7 +260,7 @@ export function dependencyGraph(root){
   files.forEach(load);
   const browserEntries=[];
   // These are the established browser API entries, not every shared subpath.
-  const browserExports=['.','./actions','./connection','./metadata','./feedback','./models','./capture-sessions','./i18n','./state-series','./execution','./native-status','./document-decoder','./protocol','./collector-receipt'];
+  const browserExports=['.','./actions','./connection','./metadata','./feedback','./models','./capture-sessions','./i18n','./state-series','./execution','./native-status','./protocol','./collector-receipt'];
   const shared=manifests.get('@mote/shared');
   if(shared)for(const entry of browserExports){
     if(!shared.value.exports?.[entry])throw Error(`Missing declared browser export @mote/shared${entry==='.'?'':entry.slice(1)}`);

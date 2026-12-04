@@ -8,7 +8,7 @@ import {extractWechatPages,WECHAT_APP_ID,WECHAT_VERSION} from './wechat-page';
 import { reviewUpload, uploadGateConfig } from './upload-gate';
 import { uploadMeter } from './upload-meter';
 import { moteText, statusMessage } from '@mote/shared/i18n';
-import type { DiagnosticsRecorder } from '@mote/diagnostics';
+import type { DiagnosticsRecorder } from './diagnostics';
 import { randomUUID, createHash } from 'node:crypto';
 import { desktopCapturer, nativeImage, powerMonitor, screen, systemPreferences } from 'electron';
 import type { NativeImage } from 'electron';

@@ -1,5 +1,5 @@
 import {ProviderFailure,transcriptSchema} from '@mote/shared';
-import type {DecodedDocument} from '@mote/shared/document-decoder';
+import type {DecodedDocument} from './document-decoder.js';
 import {ZodError} from 'zod';
 import {decodeOriginal,pdfLibrary,pdfOptions} from './document-decoder.js';
 import {isLoopback,requestLocalJson} from './local-http.js';

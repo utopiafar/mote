@@ -113,12 +113,6 @@
       "require": "./dist/plugin-view-lifetime.js",
       "default": "./dist/plugin-view-lifetime.js"
     },
-    "./document-decoder": {
-      "types": "./dist/document-decoder.d.ts",
-      "import": "./dist/document-decoder.js",
-      "require": "./dist/document-decoder.js",
-      "default": "./dist/document-decoder.js"
-    },
     "./protocol": {
       "types": "./dist/protocol.d.ts",
       "import": "./dist/protocol.js",
@@ -200,9 +194,6 @@
       ],
       "plugin-view-lifetime": [
         "dist/plugin-view-lifetime.d.ts"
-      ],
-      "document-decoder": [
-        "dist/document-decoder.d.ts"
       ],
       "protocol": [
         "dist/protocol.d.ts"

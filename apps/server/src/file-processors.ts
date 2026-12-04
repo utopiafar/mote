@@ -1,6 +1,6 @@
 import {PluginResourceScope,PluginEpochs,type HostScope} from '@mote/plugin-host';
 import {ProviderFailure,providerHttpFailure} from '@mote/shared';
-import {DOCUMENT_MIME_TYPES} from '@mote/shared/document-decoder';
+import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import {extractDocument,extractUtf8} from './format-work.js';
 import { moteText } from './i18n.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';

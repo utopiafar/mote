@@ -45,7 +45,6 @@ export function selectScopes(paths) {
     if (path.startsWith('apps/desktop/')) { add('desktop', 'i18n'); continue; }
     if (path.startsWith('apps/android/')) { add('android', 'i18n'); continue; }
     if (path.startsWith('apps/ios/')) { add('ios'); continue; }
-    if (path.startsWith('packages/diagnostics/')) { add('desktop', 'i18n'); continue; }
     // Public plugin API/host changes follow their real workspace consumers:
     // Shared/Agent/Web/Desktop import or depend on the API; the host is consumed
     // by Central. Keep server shards and tooling without Android/heavy fallback.

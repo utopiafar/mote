@@ -7,9 +7,6 @@
   },
   "references": [
     {
-      "path": "../../packages/diagnostics"
-    },
-    {
       "path": "../../packages/shared"
     }
   ]

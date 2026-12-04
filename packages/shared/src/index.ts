@@ -1,7 +1,6 @@
 export * from './usage.js';
 export * from './opencode-usage.js';
 export * from './usage-statistics.js';
-export * from './owner-questions.js';
 export * from './ui-page.js';
 import {uiPageText} from './ui-page.js';
 import { z } from 'zod';
@@ -10,10 +9,8 @@ import {stateOnly,stateSeriesSchema} from './state-series.js';
 export * from './state-series.js';
 import {recordMetadataSchema,ocrSchema,type OcrState,type MediaMetadata} from './metadata.js';
 export * from './sources.js';
-export * from './file-index.js';
 export * from './source-presentation.js';
 export * from './metadata.js';
-export * from './meeting-recording.js';
 export * from './imports.js';
 export type { ServerConfiguration, ConfigurationSource, ConfigurationEffect, ConfigFieldMetadata, ConfigDomainView, ConfigServiceView } from './configuration.js';
 
@@ -132,7 +129,21 @@ export type CapturePreview = Pick<CaptureRecord,'id'|'deviceId'|'deviceName'|'pl
   stateSummary?: {count:number;lastAt:string}; hasImage: boolean; ocr: OcrState; textPreview: string; sizeBytes?: number;
   media?: MediaMetadata;
 };
-export type {CaptureTimelineGroup,CaptureTimelineRecord,CaptureTimelinePage,CaptureTimelineMember,CaptureTimelineMembers} from './capture-timeline.js';
+/** Owner browsing projections. These locators never grant original access. */
+export interface CaptureTimelineGroup {
+  type:'group'; id:string; kind:'screen-session'|'source';
+  source:CapturePreview['source']; deviceId:string; deviceName:string; day:string;
+  firstAt:string; lastAt:string; recordCount:number; imageCount:number;
+  /** Complete only when every member carries its actual stateSeries. */
+  sampleCount:number|null;
+  /** Only screen sessions have an observed common application identity. */
+  appId?:string; appName?:string;
+}
+/** id identifies this dated projection; record.id retains the exact original. */
+export interface CaptureTimelineRecord {type:'record';id:string;day:string;firstAt:string;lastAt:string;sampleCount:number|null;record:CapturePreview}
+export interface CaptureTimelinePage {revision:string;items:(CaptureTimelineGroup|CaptureTimelineRecord)[];nextCursor:string|null}
+export interface CaptureTimelineMember {record:CapturePreview;firstAt:string;lastAt:string;sampleCount:number|null}
+export interface CaptureTimelineMembers {revision:string;group:CaptureTimelineGroup;items:CaptureTimelineMember[];nextCursor:string|null}
 export const heartbeatSchema = z.object({
   deviceId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/), deviceName: z.string().min(1).max(200), platform: platformSchema,
   status: z.enum(['capturing','paused','permission_required','error','offline']),
@@ -162,10 +173,28 @@ export const rangeSchema = z.object({
   collection: z.enum(['content','activity']).optional(),
 }).refine(v => !v.after || !v.before || Date.parse(v.after)<Date.parse(v.before), {message:'after must be earlier than before'});
 export type TimeRange = z.input<typeof rangeSchema>;
-export type {EvidenceDependencies} from './evidence-dependencies.js';
-export {evidenceDependenciesSchema} from './evidence-dependencies.js';
-import type {EvidenceDependencies} from './evidence-dependencies.js';
-export type QueryResult = {/** Host-computed original context roles, including confirmed reads and explicit original selections. Never trust an Agent-supplied empty receipt. */originalEvidenceDependencies?:EvidenceDependencies;imageReadReceipts?:{id:string;imageView:import('./image-views.js').ImageView}[];evidenceDependencies?:EvidenceDependencies;sourceContextDependencies?:import('./material-context.js').SourceContextDeclaration[];snapshot?:import('./insight-snapshot.js').InsightSnapshot;configuration?:import('./model-providers.js').ModelConfigurationReceipt;modelSelection?:import('./model-providers.js').ModelSelection;usage?:import('./usage.js').UsageReceipt;draft?:import('./assistant-contracts.js').AssistantDraft;currentAction?:import('./assistant-contracts.js').CurrentActionReference;answer:string; citations:{id:string;capturedAt:string;appName:string;excerpt:string;passage?:{offset:number;length:number}}[]; trace:{tool:string;arguments:unknown;count:number;imageView?:import('./image-views.js').ImageViewTrace}[];runId:string};
+import type {EvidenceDependencies} from './assistant-contracts.js';
+export const IMAGE_MAX_BYTES=8*1024*1024;
+export const IMAGE_MAX_PIXELS=40_000_000;
+export const IMAGE_REGION_MAX_SIDE=2048;
+export const imageRegionSchema=z.object({x:z.number().int().nonnegative().max(IMAGE_MAX_PIXELS),y:z.number().int().nonnegative().max(IMAGE_MAX_PIXELS),width:z.number().int().positive().max(IMAGE_REGION_MAX_SIDE),height:z.number().int().positive().max(IMAGE_REGION_MAX_SIDE)}).strict();
+const imageDigest=z.string().regex(/^[a-f0-9]{64}$/);
+const imageMime=z.enum(['image/png','image/jpeg','image/webp']);
+export const imageReadSchema=z.object({id:z.string().min(1).max(200),attachmentId:z.string().min(1).max(200).optional(),view:z.enum(['image','metadata']).optional(),expectedImageSha256:imageDigest.optional(),region:imageRegionSchema.optional()}).strict().superRefine((value,ctx)=>{
+ if(value.region&&(value.view==='metadata'||!value.expectedImageSha256))ctx.addIssue({code:'custom',message:'A region requires expectedImageSha256 and image view'});
+});
+export const imageViewSchema=z.object({
+ original:z.object({sha256:imageDigest,width:z.number().int().positive().max(IMAGE_MAX_PIXELS),height:z.number().int().positive().max(IMAGE_MAX_PIXELS),mimeType:imageMime,orientation:z.number().int().min(1).max(8),pages:z.number().int().positive()}).strict(),
+ coordinateSpace:z.literal('encoded-raster-pixels-v1'),region:imageRegionSchema.nullable(),
+ transform:z.enum(['original-bytes@1','crop-encoded-raster-png@1','metadata@1']),viewId:imageDigest,
+ output:z.object({sha256:imageDigest,width:z.number().int().positive(),height:z.number().int().positive(),mimeType:imageMime,sizeBytes:z.number().int().positive().max(IMAGE_MAX_BYTES)}).strict().optional(),
+}).strict().refine(value=>value.original.width*value.original.height<=IMAGE_MAX_PIXELS,'Original decoded pixel limit exceeded');
+export type ImageReadInput=z.infer<typeof imageReadSchema>;
+export type ImageView=z.infer<typeof imageViewSchema>;
+/** A view identifies delivered pixels, never an independent citation or grant. */
+export type ImageViewTrace=ImageView&{id:string;attachmentId?:string;delivery:'metadata'|'pending'|'prepared'|'failed'|'already_disclosed'};
+export type ImageReadResult={mimeType:string;data?:string;imageView?:ImageView};
+export type QueryResult = {/** Host-computed original context roles, including confirmed reads and explicit original selections. Never trust an Agent-supplied empty receipt. */originalEvidenceDependencies?:EvidenceDependencies;imageReadReceipts?:{id:string;imageView:ImageView}[];evidenceDependencies?:EvidenceDependencies;sourceContextDependencies?:import('./material-context.js').SourceContextDeclaration[];snapshot?:import('./page-contracts.js').InsightSnapshot;configuration?:import('./model-providers.js').ModelConfigurationReceipt;modelSelection?:import('./model-providers.js').ModelSelection;usage?:import('./usage.js').UsageReceipt;draft?:import('./assistant-contracts.js').AssistantDraft;currentAction?:import('./assistant-contracts.js').CurrentActionReference;answer:string; citations:{id:string;capturedAt:string;appName:string;excerpt:string;passage?:{offset:number;length:number}}[]; trace:{tool:string;arguments:unknown;count:number;imageView?:ImageViewTrace}[];runId:string};
 export type ActivityCounts = {activityEvents?:number;contentCaptures?:number};
 export type Activity = ActivityCounts & {apps:(ActivityCounts & {appId?:string;appName:string;durationMs:number;captures:number})[];devices:(ActivityCounts & {deviceId:string;deviceName:string;durationMs:number;captures:number})[];totalDurationMs:number;captures:number};
 export * from './connection.js';
@@ -174,40 +203,25 @@ export * from './page-routes.js';
 export * from './protocol.js';
 
 export * from './files.js';
-export * from './image-views.js';
 export * from './file-policy.js';
 
 export * from './capture-sessions.js';
 
 export * from './actions.js';
 export * from './execution.js';
-export type {LarkSelection,LarkJob,LarkStatus,LarkCalendar,LarkDocumentSyncStatus} from './lark.js';
-
-
-export type {ProcessingJobView,ProcessingView} from './ui-contracts.js';
 
 export * from './source-capabilities.js';
 
-export * from './operations.js';
-export * from './provider-failure.js';
 export * from './failure-diagnostics.js';
 export * from './evidence-ref.js';
-export type {InsightSnapshot} from './insight-snapshot.js';
 export * from './feature-packs.js';
 export * from './ui-presentation.js';
 export * from './ui-navigation.js';
-export * from './recordings.js';
 
-export * from './activity.js';
-export * from './query-scope.js';
 export * from './model-budget.js';
 export * from './assistant-contracts.js';
-export * from './assistant-views.js';
 export * from './page-contracts.js';
-export * from './file-view.js';
 export * from './workspace-template.js';
-
-export * from './library-catalog.js';
 
 export * from './material-context.js';
 export type {PluginAction,CapabilityState,PluginCapability,PluginSource,PluginConfigurationField,PluginCatalogGroup,PluginCatalogEntry,PluginSourceContribution,PluginPackageView,PluginInstanceView,PluginReleasePreview,PluginCenterView,PluginBuildSelection,PluginBuildObserved,PluginBuildView,MemoryControlAction,MemoryModuleBinding,MemoryPlanView,MemoryPreparationView,MemoryBindingView,PluginCommand} from './plugin-center.js';
@@ -221,4 +235,3 @@ export * from './http-failure.js';
 export * from './action-capabilities.js';
 export * from './action-grants.js';
 export * from './agent-runtime-status.js';
-export * from './nav-state.js';

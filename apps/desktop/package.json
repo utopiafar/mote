@@ -19,7 +19,6 @@
     "test:central": "vitest run --maxWorkers=2 --testTimeout=15000 test/central-navigation.test.ts test/central-browser.test.ts"
   },
   "dependencies": {
-    "@mote/diagnostics": "0.1.0",
     "@mote/shared": "0.1.0",
     "sharp": "^0.35.4"
   },

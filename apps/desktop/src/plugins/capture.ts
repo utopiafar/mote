@@ -4,7 +4,7 @@
  * watcher or handler behind while the durable queue checkpoint stays reusable
  * after a process restart. */
 import { moteText } from '@mote/shared/i18n';
-import type { DiagnosticsRecorder } from '@mote/diagnostics';
+import type { DiagnosticsRecorder } from '../diagnostics';
 import type { BrowserCaptureProvider } from '../browser-capture';
 import { builtInCaptureStages, type CaptureStageRegistry } from '../capture-stages';
 import { Collector } from '../collector';

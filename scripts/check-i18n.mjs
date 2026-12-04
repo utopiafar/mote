@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 
 const locales={en:'i18n-en.ts',ja:'i18n-ja.ts',fr:'i18n-fr.ts',de:'i18n-de.ts',es:'i18n-es.ts',ru:'i18n-ru.ts'};
-export const defaultSourceDirs=['apps/web/src','apps/desktop/src','apps/server/src','packages/shared/src','packages/diagnostics/src'];
+export const defaultSourceDirs=['apps/web/src','apps/desktop/src','apps/server/src','packages/shared/src'];
 export const defaultAndroidDir='apps/android/app/src/main/java';
 export const defaultHtmlFile='apps/desktop/src/index.html';
 export const defaultCatalogDir='packages/shared/src';

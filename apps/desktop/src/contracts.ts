@@ -1,5 +1,14 @@
 import type {CustomPageFrameTarget, CustomPageFrameClaim, CustomPageFrameGrant, CustomPageFrameRevocation} from './contracts/custom-page';
 export type SyncMode = 'realtime' | 'interval' | 'batch' | 'manual';
+export interface DiagnosticsOptions { enabled: boolean; intervalMs: number; maxSamples?: number }
+export interface DeviceSnapshot { queueBytes: number; modelBytes: number; batteryPercent?: number; charging?: boolean; onBattery?: boolean }
+export interface CaptureMeasurement { outcome: 'saved' | 'blocked' | 'failed'; imageBytes?: number; inferenceMs?: number; ocrMs?: number; durationMs?: number }
+export interface Counters { saved: number; blocked: number; failed: number; imageBytes: number; uploadedBytes: number; inferenceMs: number; ocrMs: number; captureMs: number }
+export interface DiagnosticSample extends DeviceSnapshot {
+  at: string; processId: number; rssBytes: number; cpuUserMicros: number; cpuSystemMicros: number;
+  deviceBatteryDeltaPct?: number; queueDeltaBytes?: number; counters: Counters;
+}
+export interface DiagnosticsStatus { enabled: boolean; sampleCount: number; fileBytes: number; counters: Counters; latest?: DiagnosticSample; error?: string }
 export interface SyncStatus { uploadBytesPerSecond?: number; state: 'unconfigured' | 'idle' | 'waiting' | 'uploading' | 'error' | 'manual'; mode: SyncMode; message: string; nextUploadAt?: string; lastUploadAt?: string; pendingRecords: number; localBacklogUnbound?: boolean }
 export interface CollectionMode { duration: boolean; screenshots: boolean; structured: boolean }
 export type Platform = 'macos' | 'windows' | 'linux';
@@ -85,7 +94,7 @@ export interface Status {
   encryptedTokenStorage: boolean;
   credentialStorage?: 'system' | 'json';
   config: PublicConfig;
-  diagnostics?: import('@mote/diagnostics').DiagnosticsStatus;
+  diagnostics?: DiagnosticsStatus;
 }
 export interface DesktopApi {
   checkChromePermissions(id:string):Promise<import('./contracts/chrome').ChromePermissionStatus>;

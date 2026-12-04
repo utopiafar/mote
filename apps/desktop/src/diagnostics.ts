@@ -2,16 +2,24 @@ import { moteText } from '@mote/shared/i18n';
 import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import type {
+  CaptureMeasurement,
+  Counters,
+  DeviceSnapshot,
+  DiagnosticSample,
+  DiagnosticsOptions,
+  DiagnosticsStatus,
+} from './contracts';
 
-export interface DiagnosticsOptions { enabled: boolean; intervalMs: number; maxSamples?: number }
-export interface DeviceSnapshot { queueBytes: number; modelBytes: number; batteryPercent?: number; charging?: boolean; onBattery?: boolean }
-export interface CaptureMeasurement { outcome: 'saved' | 'blocked' | 'failed'; imageBytes?: number; inferenceMs?: number; ocrMs?: number; durationMs?: number }
-export interface Counters { saved: number; blocked: number; failed: number; imageBytes: number; uploadedBytes: number; inferenceMs: number; ocrMs: number; captureMs: number }
-export interface DiagnosticSample extends DeviceSnapshot {
-  at: string; processId: number; rssBytes: number; cpuUserMicros: number; cpuSystemMicros: number;
-  deviceBatteryDeltaPct?: number; queueDeltaBytes?: number; counters: Counters;
-}
-export interface DiagnosticsStatus { enabled: boolean; sampleCount: number; fileBytes: number; counters: Counters; latest?: DiagnosticSample; error?: string }
+export type {
+  CaptureMeasurement,
+  Counters,
+  DeviceSnapshot,
+  DiagnosticSample,
+  DiagnosticsOptions,
+  DiagnosticsStatus,
+};
+
 const initialCounters = (): Counters => ({ saved:0, blocked:0, failed:0, imageBytes:0, uploadedBytes:0, inferenceMs:0, ocrMs:0, captureMs:0 });
 const nonnegative = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 function cleanCounters(value: unknown): Counters {

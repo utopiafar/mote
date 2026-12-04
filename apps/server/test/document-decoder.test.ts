@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {decodeDocument,documentChunks} from '../dist/document-decoder.js';
+import {decodeDocument,documentChunks} from '../src/document-decoder.js';
 const none=async()=>{throw Error('Unexpected library load');};
 test('PDF text layer gaps retain explicit coverage and original page locations',async()=>{
  let destroyed=0;const libraries={docx:none,pdf:async()=>({getDocument:()=>({promise:Promise.resolve({numPages:3,getPage:async n=>({getTextContent:async()=>({items:n===2?[]:[{str:'page '+n}]}),cleanup(){}}),destroy:async()=>{destroyed++;}})})})};

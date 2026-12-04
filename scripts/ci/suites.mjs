@@ -59,7 +59,7 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (task === 'central-units') return Object.values(centralChecks).flatMap(checks => checks(root));
   if (Object.hasOwn(centralChecks, task)) return centralChecks[task](root);
   if (task === 'integration-units') return [
-    npm('test', '-w', '@mote/shared', '-w', '@mote/agent', '-w', '@mote/diagnostics', '-w', '@mote/desktop', '-w', '@mote/web'),
+    npm('test', '-w', '@mote/shared', '-w', '@mote/agent', '-w', '@mote/desktop', '-w', '@mote/web'),
     ...[1, 2, 3, 4].map(shard => server(serverFiles(shard, root), '--test-skip-pattern', automaticSkipPattern)),
     node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root), 'scripts/media-workers.test.mjs', 'scripts/security-tests.mjs', 'scripts/reset-mvp-vault.test.mjs', 'scripts/journey-network-proxy.test.mjs'),
     node('--import', 'tsx', '--test', 'scripts/client.test.ts'), imageAuditTests(), node('scripts/test-central-runner.mjs'),
@@ -75,8 +75,8 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (/^server-[1-4]$/.test(task)) return [...serverLibs(), server(serverFiles(Number(task.at(-1)), root, selectedServer), '--test-skip-pattern', automaticSkipPattern)];
   if (task === 'server-contract') return [...serverLibs(), npm('build', '-w', '@mote/server'), server(['apps/server/test/connections.test.ts', 'apps/server/test/runtime-listener.test.ts']), node('--test', 'scripts/update-tests.mjs', 'scripts/update-deployment-tests.mjs'), node('scripts/test-central-runner.mjs')];
   if (task === 'desktop' || task === 'desktop-contract') {
-    const plan = [npm('build', '-w', '@mote/plugin-host'), ...libs(), npm('build', '-w', '@mote/diagnostics')];
-    if (task === 'desktop') plan.push(npm('typecheck', '-w', '@mote/desktop'), npm('test', '-w', '@mote/diagnostics'), npm('test', '-w', '@mote/desktop'));
+    const plan = [npm('build', '-w', '@mote/plugin-host'), ...libs()];
+    if (task === 'desktop') plan.push(npm('typecheck', '-w', '@mote/desktop'), npm('test', '-w', '@mote/desktop'));
     else plan.push(npm('test', '-w', '@mote/desktop', '--', 'test/connection-binding.test.ts', 'test/coding-transport-compatibility.test.ts', 'test/central-navigation.test.ts'));
     return plan;
   }

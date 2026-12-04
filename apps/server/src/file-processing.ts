@@ -3,7 +3,7 @@ import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOption
 import {installEvidenceDependencies,invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {fileSummaryInputFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
-import {DOCUMENT_MIME_TYPES} from '@mote/shared/document-decoder';
+import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ModelAgentIdentity} from './model-agent.js';
 import {fileConfiguration,processorContract,processorSettingsFingerprint} from './file-configuration.js';
