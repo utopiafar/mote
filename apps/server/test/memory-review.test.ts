@@ -14,7 +14,7 @@ import {SourceStore} from '../src/sources.js';
 import {MemoryStore,MEMORY_ADMISSION_PROMPT,MEMORY_EXTRACTION_PROMPT} from '../src/memory.js';
 import {CONSOLIDATION_RELATION_POLICY} from '../src/memory-policy.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
-import {defaultMemoryReviewStrategy} from '../src/memory-review-policy.js';
+import {defaultMemoryReviewStrategy} from '../src/memory-integration-policy.js';
 import {memoryStrategyPin} from '../src/memory-strategy-contract.js';
 import {memorySchema,memoryReviewReceiptSchema} from '../src/memory-schema.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';

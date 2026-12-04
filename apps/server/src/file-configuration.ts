@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import type {FileProcessingSettings,FilePolicy} from '@mote/shared';
 import {effectiveFileSettings,selectFilePolicy,type AppliedFilePolicy} from './file-policy.js';
 import type {FileProcessor,ProcessorRegistry} from './file-processors.js';
-import {effectiveProcessorParameters} from './processor-parameters.js';
+import {effectiveProcessorParameters} from './file-processors.js';
 
 export type FileConfiguration={revision:string;settings:FileProcessingSettings;policy:FilePolicy};
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value,(_key,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(key=>[key,v[key]])):v)).digest('hex');

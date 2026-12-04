@@ -17,7 +17,7 @@ import {
   createObservabilityPlatform,createObservabilityPlatformFactory,observabilityPlatformContribution,
   observabilityPlatformDeclaration,observabilityPlatformReplacement,type ObservabilityRouteViews,
 } from '../src/plugins/observability-platform.js';
-import {healthFeature} from '../src/features/system.js';
+import {healthFeature} from '../src/plugins/system-domain.js';
 import {FeatureScope} from '../src/features/index.js';
 import type {ReleaseCheck} from '../src/updates.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';

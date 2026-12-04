@@ -2,6 +2,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ManifestContribution} from '@mote/plugin-api';
 import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin-api/contracts';
 import type {CentralDomainPlugin} from '../domain-activation.js';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {HostPluginContext} from '@mote/plugin-host';
 import {ActivityProjection,registerActivity,type ActivityDelegationReader} from '../activity.js';
 import {AutomaticActivity} from '../automatic-activity.js';
@@ -61,7 +62,7 @@ export function createActivityServices(dependencies:ActivityServicesDependencies
   const pollIntervalMs=dependencies.pollIntervalMs??5000;
   if(!Number.isFinite(pollIntervalMs)||pollIntervalMs<=0)throw new RangeError('Invalid activity poll interval');
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
-  let projection:ActivityProjection|undefined,automatic:AutomaticActivity|undefined,poll:ReturnType<typeof setInterval>|undefined,runningPoll=false;
+  let projection:ActivityProjection|undefined,automatic:AutomaticActivity|undefined,stopTimer:(()=>void)|undefined,runningPoll=false;
   let closing:Promise<void>|undefined,stopping:Promise<void>|undefined,ownsConnection=false,generation=0;
   const claim=()=>{if(activityOwners.has(dependencies.store))throw new StoreError('Activity already has an active owner',409);activityOwners.add(dependencies.store);ownsConnection=true;};
   const release=()=>{if(ownsConnection){activityOwners.delete(dependencies.store);ownsConnection=false;}};
@@ -70,16 +71,14 @@ export function createActivityServices(dependencies:ActivityServicesDependencies
     if(!projection||!automatic||phase==='created'||phase==='stopped'||phase==='disposed')throw unavailable();
     return {projection,automatic};
   };
-  const stopPoll=()=>{if(poll)clearInterval(poll);poll=undefined;};
+  const stopPoll=()=>{stopTimer?.();stopTimer=undefined;};
   const startPoll=()=>{
-    if(poll)return;
-    poll=setInterval(()=>{
+    if(stopTimer)return;
+    stopTimer=schedulePeriodicTask(pollIntervalMs,()=>{
       if(phase!=='active'||runningPoll)return;
       const owned=automatic!,pin=generation;runningPoll=true;
-      void owned.tick().catch(()=>{}).finally(()=>{if(generation===pin)runningPoll=false;});
-    },pollIntervalMs);
-    const timer=poll as unknown as {unref?:()=>unknown};
-    timer.unref?.();
+      return owned.tick().catch(()=>{}).finally(()=>{if(generation===pin)runningPoll=false;});
+    });
   };
   const openAutomatic=()=>{
     if(automatic)throw unavailable();

@@ -3,6 +3,7 @@ import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/c
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {FastifyInstance} from 'fastify';
 import type {QueryInput} from '@mote/agent';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {QueryResult} from '@mote/shared';
 import {MemoryPipeline,type MemoryPhasePorts,type MemoryPipelineOptions} from '../memory-pipeline.js';
 import {reviewMemory,type MemoryDraftOrigin,type MemoryReviewInput,type PrepareMemoryReviewRequest} from '../memory-review.js';
@@ -116,18 +117,17 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
   let phase:'created'|'preparing'|'prepared'|'active'|'quiescing'|'stopped'='created';
   let pipeline:MemoryPipeline|undefined,reviews:MemoryReviewCache|undefined,continuations:MemoryOwnerContinuationPort|undefined,closing:Promise<void>|undefined;
   let disposeQuestions:(()=>void)|undefined,delegation:ReturnType<typeof registerMemoryDelegation>|undefined,delegationDependencies:MemoryPhaseDelegationDependencies|undefined;
-  let poll:ReturnType<typeof setInterval>|undefined,draining=false;
+  let stopTimer:(()=>void)|undefined,draining=false;
   const mounted=new WeakSet<FastifyInstance>();
-  const clearPoll=()=>{if(poll)clearInterval(poll);poll=undefined;};
+  const clearPoll=()=>{stopTimer?.();stopTimer=undefined;};
   const startPoll=()=>{
     const scheduling=dependencies.scheduling;
-    if(!scheduling?.automatic||!scheduling.drain||poll)return;
-    poll=setInterval(()=>{
+    if(!scheduling?.automatic||!scheduling.drain||stopTimer)return;
+    stopTimer=schedulePeriodicTask(scheduling.intervalMs??5000,()=>{
       if(phase!=='active'||draining)return;
       draining=true;
-      void scheduling.drain().catch(()=>{}).finally(()=>{draining=false;});
-    },scheduling.intervalMs??5000);
-    poll.unref?.();
+      return scheduling.drain().catch(()=>{}).finally(()=>{draining=false;});
+    });
   };
   const readable=()=>{
     if(!pipeline||!reviews||!continuations||phase==='created'||phase==='stopped')throw unavailable();

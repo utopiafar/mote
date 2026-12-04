@@ -16,6 +16,7 @@ import {activityServicesInputsContract} from '../src/plugins/activity-services.j
 import {defaultDistribution} from '../src/distribution/default.js';
 import type {ServiceBinding,ServiceContract} from '@mote/plugin-api/contracts';
 import {ExecutionEngine,type ExecutionHandler} from '../src/execution-engine.js';
+import {periodicPoller} from '../src/periodic-poller.js';
 
 function fixture(t:TestContext){
   const dataDir=mkdtempSync(join(tmpdir(),'mote-activity-domain-')),nodes:Awaited<ReturnType<typeof buildApp>>[]=[];
@@ -109,11 +110,11 @@ test('the selected Activity declaration owns its actual routes, factory and proj
 });
 
 test('a failed Activity start releases its registered handler, intake hook and projection subscriptions before the profile reopens',async t=>{
-  const f=fixture(t),failure=Error('Generated Activity timer failure'),interval=globalThis.setInterval;
+  const f=fixture(t),failure=Error('Generated Activity timer failure'),schedule=periodicPoller.schedule;
   let opens=0,releases=0,closed=false;
   const register=ExecutionEngine.prototype.register;
   t.mock.method(ExecutionEngine.prototype,'register',function(this:ExecutionEngine,handler:ExecutionHandler){const release=register.call(this,handler);if(handler.kind!=='activity.understand')return release;opens++;return async()=>{await release();releases++;};});
-  const fail=t.mock.method(globalThis,'setInterval',function(callback:Parameters<typeof setInterval>[0],delay?:number,...args:unknown[]){if(delay===5000&&new Error().stack?.includes('/plugins/activity-services.ts:'))throw failure;return interval(callback,delay,...args);});
+  const fail=t.mock.method(periodicPoller,'schedule',function(delay:number,work:()=>unknown|Promise<unknown>){if(delay===5000&&new Error().stack?.includes('/plugins/activity-services.ts:'))throw failure;return schedule(delay,work);});
   await assert.rejects(f.build({distribution:{...defaultDistribution,foundations:defaultDistribution.foundations.map(provider=>provider.kind==='storage'?{...provider,async create(context,input){const value=await provider.create(context,input);const close=value.store.close.bind(value.store);value.store.close=()=>{closed=true;return close();};return value;}}:provider)}}),error=>error===failure);
   assert.equal(opens,1);assert.equal(releases,1);assert.equal(closed,true);
   fail.mock.restore();const restored=await f.build(),request=await http(restored,f.headers);

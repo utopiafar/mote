@@ -15,8 +15,15 @@ import {textSearch} from './text-search.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSchema,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
-import {notificationEvidenceText} from './notification-evidence.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
+
+/** Exact provider-field projection. Original transport JSON stays immutable;
+ * all textual readers share this surface and its stable quotation offsets.
+ * Notification contents remain untrusted third-party evidence. */
+function notificationEvidenceText(record:Pick<CaptureInput,'source'|'ocrText'|'metadata'>){
+  if(record.source!=='notification'||!record.metadata?.notification)return record.ocrText;
+  return JSON.stringify({notification:record.metadata.notification,...(record.ocrText?{capturedText:record.ocrText}:{})});
+}
 import {memorySchema} from './memory-schema.js';
 import type { DatabaseSync } from 'node:sqlite';
 import {StoreDatabase} from './sqlite-database.js';

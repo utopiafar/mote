@@ -3,6 +3,7 @@ import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/c
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {FastifyInstance} from 'fastify';
 import {EXECUTION_POLICIES} from '../execution-policy.js';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {QueryResult} from '@mote/shared';
 import type {MemoryStore,MemoryExtractOptions} from '../memory.js';
 import {memoryProviderKey,memoryBodyDigest,withMemoryHostState,type MemoryProvider,type MemoryProviderKey,type MemoryProviderNamespace,type MemoryProviderReceipt} from '../memory-provider-contract.js';
@@ -54,7 +55,7 @@ export interface MemoryPublicationBindingPort extends MemoryBackupBindingPort {
 export class MemoryPublication implements MemoryStagePublication,MemoryOwnerPublication {
   private activeOwnerWork=0;
   private dispose?:()=>Promise<void>;
-  private poll?:ReturnType<typeof setInterval>;
+  private stopPoll?:()=>void;
   private stopped=false;
   private closed=false;
   revokeEvidence?:(ids:string[])=>Promise<void>;
@@ -96,13 +97,12 @@ export class MemoryPublication implements MemoryStagePublication,MemoryOwnerPubl
   start(){
     if(this.closed||!this.executor)return;
     this.stopped=false;
-    if(this.poll)return;
+    if(this.stopPoll)return;
     this.scheduleReconcile();
-    this.poll=setInterval(()=>this.scheduleReconcile(),5000);
-    this.poll.unref();
+    this.stopPoll=schedulePeriodicTask(5000,()=>this.scheduleReconcile());
   }
   /** Stop accepting newly scheduled reconciliation while accepted work drains. */
-  quiesce(){this.stopped=true;if(this.poll)clearInterval(this.poll);this.poll=undefined;}
+  quiesce(){this.stopped=true;this.stopPoll?.();this.stopPoll=undefined;}
   private register(operationId:string,dependencies:MemoryPublicationDependencies){registerMemoryPublicationDependencies(this.store,operationId,dependencies);}
   private assertRetained(operationId:string){if(memoryPublicationRetired(this.store,operationId))throw new StoreError('Memory publication input was deleted or revoked',409);}
   private hasTable(name:string){return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));}

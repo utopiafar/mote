@@ -1,11 +1,12 @@
 import {randomUUID} from 'node:crypto';
+import type {FastifyInstance} from 'fastify';
+import type {FeatureScope} from '../features/index.js';
 import type {ManifestContribution} from '@mote/plugin-api';
 import {serviceContract} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {CentralDomainPlugin,DomainActivation} from '../domain-activation.js';
 import type {bootstrapCentral} from '../bootstrap.js';
 import type {ServerResources} from '../server-resources.js';
-import {devicesFeature} from '../features/devices.js';
 import {createDevicesSource,devicesSourceContribution,devicesSourceDeclaration,devicesSourceReplacement,type DeviceSourceOptions,type DeviceSourceDependencies,type DeviceRouteContext} from './devices-source.js';
 
 /** One private constructor capability; raw repositories are never published. */
@@ -17,9 +18,9 @@ export const devicesFactoryDeclaration={id:devicesFactoryContribution.id,apiVers
 /** Opening, start and disposal all belong to the actual consumer activation. */
 export function createDevicesDomainFactory(options:DeviceSourceOptions,dependencies:DeviceSourceDependencies,routeContext:DeviceRouteContext):DevicesDomainFactory {
  return context=>{
-  const source=createDevicesSource(options,dependencies,context.scope),route=devicesFeature(source,routeContext);
+  const source=createDevicesSource(options,dependencies,context.scope);
   context.scope.defer(()=>source.close());
-  return {route:{...route,mount(app,scope){route.mount(app,scope);scope.defer(()=>context.scope.cordis.fiber.dispose());}},prepare(){},start:()=>source.start(),quiesce:reason=>source.quiesce(reason),stop:reason=>source.stop(reason),dispose:()=>source.close()};
+  return {route:Object.freeze({id:'mote.devices',mount(app:FastifyInstance,scope:FeatureScope){source.routes(app,routeContext);scope.defer(()=>context.scope.cordis.fiber.dispose());}}),prepare(){},start:()=>source.start(),quiesce:reason=>source.quiesce(reason),stop:reason=>source.stop(reason),dispose:()=>source.close()};
  };
 }
 

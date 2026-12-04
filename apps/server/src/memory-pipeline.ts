@@ -17,7 +17,7 @@ import {AgentProviderError,AgentResponseError,AgentTimeoutError,SYSTEM_PROMPT,sk
 import {memoryProfile,memoryRangeSelectionProfile} from './memory-profiles.js';
 import {conversationMemoryInstruction} from './conversation-memory.js';
 import {MemoryStrategies} from './memory-strategies.js';
-import {defaultMemoryReviewStrategy} from './memory-review-policy.js';
+import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryStrategyRefSchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryWorkContract,type MemoryStrategyRef,type MemoryRecipeBinding,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {randomUUID} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
