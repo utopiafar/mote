@@ -19,7 +19,7 @@ import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {imageSettingsSchema,perceptionConfigurationSchema,defaultPerceptionConfiguration,type PerceptionConfiguration} from './perception-configuration.js';
 import type {ConfigService} from './config-service.js';
 import {perceptionConfigDomain} from './config.js';
-import {effectiveProcessorParameters} from './processor-parameters.js';
+import {effectiveProcessorParameters} from './file-processors.js';
 import {MEDIA_CATALOG,type MediaAssets} from './media-assets.js';
 import {requestLocalJson,isLoopback} from './local-http.js';
 import type {MediaExecutionCall} from './plugins/media-execution-facts.js';

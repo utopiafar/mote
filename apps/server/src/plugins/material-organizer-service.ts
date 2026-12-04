@@ -3,6 +3,7 @@ import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {ExecutionEngine} from '../execution-engine.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {MaterialStore} from '../materials.js';
 import {StoreError} from '../evidence-store.js';
 import {MaterialOrganizerRuntime,type MaterialOrganizer} from '../material-organizers.js';
@@ -35,11 +36,7 @@ export interface MaterialOrganizerServiceDependencies {
 }
 
 export type OrganizerInterval=(ms:number,work:()=>unknown|Promise<unknown>)=>()=>void;
-const localInterval:OrganizerInterval=(ms,work)=>{
-  let running=false;
-  const timer=setInterval(()=>{if(running)return;running=true;void Promise.resolve().then(work).catch(()=>{}).finally(()=>{running=false;});},ms);
-  timer.unref();return()=>clearInterval(timer);
-};
+const localInterval:OrganizerInterval=schedulePeriodicTask;
 const unavailable=()=>new StoreError('Material organizer is unavailable',503);
 
 /** Owns one runtime generation. Quiesce fences both the poll and every accepted

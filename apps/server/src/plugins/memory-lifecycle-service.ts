@@ -3,6 +3,7 @@ import {setImmediate as yieldTurn} from 'node:timers/promises';
 import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {QueryInput} from '@mote/agent';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {QueryResult} from '@mote/shared';
 import type {ConfigService} from '../config-service.js';
 import type {ExecutionEngine} from '../execution-engine.js';
@@ -102,7 +103,7 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
   if(!Number.isFinite(recoveryIntervalMs)||recoveryIntervalMs<=0)throw new RangeError('Invalid Memory recovery poll interval');
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
   let lifecycle:MemoryLifecycle|undefined,working:WorkingMemory|undefined;
-  let poll:ReturnType<typeof setInterval>|undefined,recovery:ReturnType<typeof setInterval>|undefined;
+  let stopPollTimer:(()=>void)|undefined,stopRecoveryTimer:(()=>void)|undefined;
   let inflight:Promise<void>|undefined,recoveryWork:Promise<void>|undefined,closing:Promise<void>|undefined;
   let ready=!dependencies.whenReady,readyRequested=false;
   const recovering=new Set<string>();
@@ -110,7 +111,7 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
     if(!lifecycle||!working||phase==='created'||phase==='disposed')throw unavailable();
     return {lifecycle,working};
   };
-  const clearTimers=()=>{if(poll)clearInterval(poll);poll=undefined;if(recovery)clearInterval(recovery);recovery=undefined;};
+  const clearTimers=()=>{stopPollTimer?.();stopPollTimer=undefined;stopRecoveryTimer?.();stopRecoveryTimer=undefined;};
   const recover=()=>{
     if(!ready||phase!=='active'||recoveryWork)return;
     const current=readable().lifecycle;
@@ -184,10 +185,8 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
       current.start();
       phase='active';
       if(dependencies.automatic!==false){
-        poll=setInterval(()=>{void tick().catch(()=>{});},pollIntervalMs);
-        poll.unref?.();
-        recovery=setInterval(recover,recoveryIntervalMs);
-        recovery.unref?.();
+        stopPollTimer=schedulePeriodicTask(pollIntervalMs,()=>tick());
+        stopRecoveryTimer=schedulePeriodicTask(recoveryIntervalMs,recover);
       }
       requestReady();
     },

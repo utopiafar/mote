@@ -3,6 +3,7 @@ import type {FastifyInstance} from 'fastify';
 import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext,HostScope} from '@mote/plugin-host';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ConfigService} from '../config-service.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
@@ -96,7 +97,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
   const pollIntervalMs=dependencies.pollIntervalMs??5000;
   if(!Number.isFinite(pollIntervalMs)||pollIntervalMs<=0)throw new RangeError('Invalid processing poll interval');
   let phase:ProcessingServicesPhase='created',workflows:ProcessingRuntime|undefined,processing:FileProcessing|undefined;
-  let poll:ReturnType<typeof setInterval>|undefined,inflight:Promise<void>|undefined,closing:Promise<void>|undefined;
+  let stopTimer:(()=>void)|undefined,inflight:Promise<void>|undefined,closing:Promise<void>|undefined;
   let previousSourceContextChanged:MaterialStore['onSourceContextChanged'];
   let contributionsInstalled=false,routesContributed=false;
   const mounted=new WeakSet<FastifyInstance>();
@@ -109,7 +110,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
     if(!readable()||!workflows)throw unavailable();
     return workflows;
   };
-  const stopPoll=()=>{if(poll)clearInterval(poll);poll=undefined;};
+  const stopPoll=()=>{stopTimer?.();stopTimer=undefined;};
   const runPoll=()=>{
     if(phase!=='active'||inflight)return inflight??Promise.resolve();
     const task=(async()=>{processing!.prepare();await dependencies.executor.tick();})();
@@ -118,9 +119,8 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
     return task;
   };
   const startPoll=()=>{
-    if(poll)return;
-    poll=setInterval(()=>{void runPoll().catch(()=>{});},pollIntervalMs);
-    poll.unref?.();
+    if(stopTimer)return;
+    stopTimer=schedulePeriodicTask(pollIntervalMs,()=>runPoll());
   };
   const relay=(sourceId:string)=>{
     previousSourceContextChanged?.(sourceId);

@@ -5,7 +5,7 @@ import {StoreError,sha256} from './evidence-store.js';
 import type {MemoryReviewReceipt} from './memory-schema.js';
 import type {MemoryDeletions} from './plugins/memory-deletions.js';
 import type {MemoryReviewCache} from './memory-review-cache.js';
-import {defaultMemoryReviewStrategy} from './memory-review-policy.js';
+import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryRecipeBindingSchema,memoryReviewStrategySchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryRecipeBinding,type MemoryWorkContract,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {validationFeedback,type MemoryOutputValidationCode} from './memory-validation.js';
 import {memoryReadRanges} from './memory-read-context.js';

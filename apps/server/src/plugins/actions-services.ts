@@ -3,6 +3,7 @@ import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {FastifyInstance} from 'fastify';
 import type {CentralDomainPlugin} from '../domain-activation.js';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import {StoreError} from '../evidence-store.js';
 import type {OwnerCalendarPort} from '../owner-calendar-instructions.js';
 import {createConversationActionHandoff} from '../owner-calendar-control.js';
@@ -41,10 +42,10 @@ const writeMethod=(method:string)=>method==='POST'||method==='PUT'||method==='PA
 
 export function createActionsServices(inputs:ActionsServicesInputs){
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'='created';
-  let domain:ActionsDomain|undefined,timer:ReturnType<typeof setInterval>|undefined;
+  let domain:ActionsDomain|undefined,stopTimer:(()=>void)|undefined;
   let inflight:Promise<void>|undefined,closing:Promise<void>|undefined;
   const mounted=new WeakSet<FastifyInstance>();
-  const clearTimer=()=>{if(timer){clearInterval(timer);timer=undefined;}};
+  const clearTimer=()=>{stopTimer?.();stopTimer=undefined;};
   const close=()=>closing??=(async()=>{
     phase='stopped';clearTimer();
     // Abort extraction before joining its accepted poll, so a model waiting for
@@ -74,7 +75,7 @@ export function createActionsServices(inputs:ActionsServicesInputs){
     },
     start(){
       if(phase!=='prepared')throw unavailable();
-      phase='active';timer=setInterval(()=>{if(phase==='active')void poll().catch(()=>{});},pollIntervalMs);timer.unref?.();
+      phase='active';stopTimer=schedulePeriodicTask(pollIntervalMs,()=>{if(phase==='active')return poll();});
     },
     quiesce(_reason?:StopReason){if(phase==='active')phase='quiescing';clearTimer();domain?.quiesce?.();},
     stop:async(_reason?:StopReason)=>{await close();},dispose:close,close,poll,

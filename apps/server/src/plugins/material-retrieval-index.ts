@@ -3,6 +3,7 @@ import type {AsyncLocalStorage} from 'node:async_hooks';
 import type {ManifestContribution} from '@mote/plugin-api';
 import {serviceContract,type PluginLifecycle,type ServiceBinding,type StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
+import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {CentralDomainPlugin} from '../domain-activation.js';
 import type {QueryInput} from '@mote/agent';
 import type {TokenUsage} from '@mote/shared';
@@ -53,11 +54,7 @@ export interface MaterialRetrievalIndexDependencies {
 
 const unavailable=()=>new StoreError('Material retrieval index is unavailable',503);
 type Interval=(ms:number,work:()=>unknown|Promise<unknown>)=>()=>void;
-const localInterval:Interval=(ms,work)=>{
-  let running=false;
-  const timer=setInterval(()=>{if(running)return;running=true;void Promise.resolve().then(work).catch(()=>{}).finally(()=>{running=false;});},ms);
-  timer.unref();return()=>clearInterval(timer);
-};
+const localInterval:Interval=schedulePeriodicTask;
 
 /** Owns the Indexer and the bound material FTS index runtime on the shared
  * engine. Search/index reads stay live while prepared; accepting new work is an

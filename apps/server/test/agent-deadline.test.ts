@@ -10,7 +10,7 @@ import {join} from 'node:path';
 import {AgentTimeoutError,type QueryInput} from '@mote/agent';
 import type {QueryResult,UsageReceipt} from '@mote/shared';
 import {buildApp} from '../src/app.js';
-import {agentDeadline} from '../src/agent-deadline.js';
+import {agentDeadline} from '../src/plugins/query-runtime.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {hostRun} from './fixtures/host-run.js';
 

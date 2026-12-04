@@ -41,7 +41,7 @@ import type {ConfigService} from './config-service.js';
 import {processingConfigDomain} from './config.js';
 import {processingConfigurationSchema,defaultProcessingConfiguration,type ProcessingConfiguration} from './processing-configuration.js';
 import {isDeepStrictEqual} from 'node:util';
-import {effectiveProcessorParameters} from './processor-parameters.js';
+import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
 import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,type ModelConnection} from './background-model-authorization.js';
 import type {ModelProcessingAuthority,ModelProcessingRequest} from './model-processing-authority.js';

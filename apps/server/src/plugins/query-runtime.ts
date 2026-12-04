@@ -4,7 +4,7 @@ import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
 import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
-import {AgentNotConfiguredError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type ContextReader,type QueryInput} from '@mote/agent';
+import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type ContextReader,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type AssistantDraftProposal,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
 import type {DelegationRuntime} from '../delegation-runtime.js';
@@ -16,8 +16,20 @@ import {modelConfiguration} from '../model-configuration.js';
 import {queryModelBudget} from '../query-model-budget.js';
 import {createMemoryModelAuthorityJobReader} from '../memory-model-authority.js';
 import {createHostRunUsageObserver} from '../agent-runtime-events.js';
-import {agentDeadline} from '../agent-deadline.js';
 import {retainFailureContext} from '../execution-failures.js';
+
+/** Own only this host deadline; an earlier caller cancellation keeps its reason. */
+export function agentDeadline(parent:AbortSignal|undefined,timeoutMs:number|null):{signal:AbortSignal|undefined;dispose:()=>void}{
+  const control=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined;
+  const dispose=()=>{if(timer!==undefined){clearTimeout(timer);timer=undefined;}parent?.removeEventListener('abort',cancel);};
+  const cancel=()=>{dispose();control.abort(parent!.reason);};
+  if(parent?.aborted)cancel();
+  else {
+    parent?.addEventListener('abort',cancel,{once:true});
+    if(timeoutMs!==null){timer=setTimeout(()=>{dispose();control.abort(new AgentTimeoutError());},timeoutMs);timer.unref();}
+  }
+  return {signal:control.signal,dispose};
+}
 import {resolveDependencies,combineDependencies} from '../conversation-lineage.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
 import {moteText,requestLocale} from '../i18n.js';

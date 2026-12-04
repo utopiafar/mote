@@ -4,7 +4,7 @@ import {filePolicySchema,fileProcessingSchema,resolveFileRule,matchesFileType,ty
 import {type ProcessorRegistry,isLoopback} from './file-processors.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {DEFAULT_MEDIA_OCR_ENDPOINT} from './media-configuration.js';
-import {effectiveProcessorParameters} from './processor-parameters.js';
+import {effectiveProcessorParameters} from './file-processors.js';
 
 export function createDefaultFilePolicy(_registry:ProcessorRegistry|undefined,endpoint:string,ocrEndpoint=DEFAULT_MEDIA_OCR_ENDPOINT):FilePolicy{
   const profile=(processorId:string,serviceId?:string):ProcessingProfile=>({id:processorId==='archive'?'archive':`profile.${processorId}`,name:processorId,processorId,parameters:processorId==='audio.local-dialogue'?{speakerCount:null,deduplicate:true,semanticTurns:false}:{},diarizationProcessor:'audio.diarize',...(serviceId?{serviceId}:{}),summarize:false});
