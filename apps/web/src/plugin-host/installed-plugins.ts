@@ -7,6 +7,7 @@ import {bootstrapPlugins} from './bootstrap';
 import type {PluginContributionScope} from './contributions';
 
 export const installedPresentationPath='/api/plugins/presentation';
+export const INSTALLED_PRESENTATION_POLL_MS=15_000;
 type Choice={key:string;label:string;reference:UiReference};
 type Choices={theme:readonly Choice[];layout:readonly Choice[]};
 type Mounted={fingerprint:string;epoch:number;scope:PluginContributionScope;choices:Choices};
@@ -62,7 +63,7 @@ export class InstalledWebPlugins {
       else if(!snapshot.loading&&snapshot.data)void this.reconcile(snapshot.data,api,epoch);
     };
     resource.invalidate(true);
-    const unsubscribe=resource.subscribe(update),stopPoll=resource.poll(1500);
+    const unsubscribe=resource.subscribe(update),stopPoll=resource.poll(INSTALLED_PRESENTATION_POLL_MS);
     update();
     let connected=true;
     const disconnect=()=>{

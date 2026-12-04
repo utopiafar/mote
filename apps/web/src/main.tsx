@@ -3,7 +3,7 @@
 import {associateChatScope,clearChatReloadDraft} from './plugins/ask/chat-drafts';
 import {initializeBrowserLogging,installGlobalErrorLogging,log} from './logger';
 import {consumeLoginTicket,loginRequestId,removeLoginParameter} from './login-handoff';
-import {pageHash,pageRoutes} from '@mote/shared';
+import {pageHash,pageRoutes,type FeatureInventory} from '@mote/shared';
 import { getLocale,moteText } from '@mote/shared/i18n';
 import {Plus, Info, Link2, X} from "lucide-react";
 import React,{
@@ -44,7 +44,7 @@ import { redirectDeviceRoute } from './device-route';
 import { canonicalDestination,readWorkspaceRoute,workspaceHash } from './workspace-route';
 import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
-import { isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
+import { FEATURE_INVENTORY_POLL_MS,isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
 import {useResource} from './useResource';
 import { intakePlugin } from './plugins/intake/lifecycle';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
@@ -242,6 +242,25 @@ function App() {
   );
   apiRef.current=api;
   const navState=useNavStateRead(api);
+  const activePageEntry=webFeatures.page(page);
+  const activeCollectionEntry=page==='archive'?webFeatures.collections().find(entry=>entry.id===archiveTab):undefined;
+  const needsServerCapabilities=Boolean(
+    activePageEntry?.requires?.some(dep=>typeof dep==='string'||dep.host==='server')||
+    activeCollectionEntry?.requires?.some(dep=>typeof dep==='string'||dep.host==='server'),
+  );
+  // Preload the active route's lazy bundle and server capability inventory in
+  // parallel with session verification so authenticated reloads flatten the
+  // nav-state -> features -> lazy-chunk -> data waterfall.
+  useEffect(()=>{
+    if(!connection||(!verified&&navState.error))return;
+    activePageEntry?.preload?.();
+    activeCollectionEntry?.preload?.();
+  },[connection,verified,navState.error,activePageEntry,activeCollectionEntry]);
+  useResource<FeatureInventory>(
+    api,
+    needsServerCapabilities&&(verified||!navState.error)?'/api/features':null,
+    verified?FEATURE_INVENTORY_POLL_MS:undefined,
+  );
   const devicesRead=useResource<{items: Device[]; disconnectedDeviceIds?: string[]}>(api,verified?'/api/devices':null);
   const devices=useMemo(()=>{
     const disconnected=new Set(devicesRead.data?.disconnectedDeviceIds);
@@ -438,7 +457,7 @@ function App() {
       footer={null}
     >
         <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
-          {settingsContext&&<SettingsSurfaceStyles/>}
+          <React.Suspense fallback={null}>{settingsContext&&<SettingsSurfaceStyles/>}</React.Suspense>
           <div className="workspace-tools">
           {connection&&verified&&<WorkspaceNavigation page={page} onPage={onPage}/> }
           <div className="workspace-range">
@@ -487,7 +506,7 @@ function App() {
                   )
                 : api && (
                     <>
-                      {page==='ask'&&status&&<ChatStyles/>}
+                      <React.Suspense fallback={null}>{page==='ask'&&status&&<ChatStyles/>}</React.Suspense>
                       {!["notes","devices","connections","settings","sources","archive","memories","imports","insights","about"].includes(page) && !status && !error && <LoadingLine label={moteText("正在读取节点状态…")}/>}
                       <ImportNavigationContext.Provider value={page==='imports'?importNavigation:null}><FeaturePage page={page} props={{api,viewScope:connection.viewScope,status,devices,activity,insights:emptyInsights,onPage,onOpen:setEvidenceId,range,rangeSelectionKey:period,archiveTab,setArchiveTab,timelineRevision:timelineRevision,refresh,disconnect,sessionLifetime,changeSessionLifetime}}/></ImportNavigationContext.Provider>
                     </>

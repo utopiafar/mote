@@ -1,7 +1,8 @@
 import type {NavRevisionKey,NavState} from '@mote/shared';
-import {ApiError,type Api} from './api';
+import {ApiError,type Api,type ConditionalReadResult} from './api';
 export type ResourceSnapshot<T>={data?:T;error?:unknown;loading:boolean};
 
+export const FEATURE_INVENTORY_POLL_MS=60_000;
 /** Which cached reads belong to each owner-visible navigation revision. A
  * revision change retires only that collection; unrelated pages keep their
  * in-memory data until a later revision actually names them. */
@@ -12,7 +13,7 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
  matters:key=>/^\/api\/(assistant\/(matters|routines|workbench|tasks)|actions)(\/|\?|$)/.test(key),
  memory:key=>/^\/api\/(memories|memory-jobs|memory-spaces|memory-recipes|memory-integrations|context-trees)(\/|\?|$)/.test(key),
  sources:key=>/^\/api\/(sources|connections|connectors|source-connectors|discovery)(\/|\?|$)/.test(key),
- plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center)(\/|\?|$)/.test(key),
+ plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center|features)(\/|\?|$)/.test(key),
 };
 /** Collection endpoints whose every mutation is deterministically reflected in
  * NavStateReader's revisions. Collections whose backing tables can mutate
@@ -28,7 +29,7 @@ export function isNavManagedCollectionKey(key:string):boolean{
 /** Read resources belong to one authenticated Api instance. Aborted generations
  * cannot publish, even when the underlying transport ignores cancellation. */
 export class Resource<T>{
- private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private dirty=true;private followup=false;
+ private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private dirty=true;private followup=false;private etag?:string;
  private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;
  constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false){}
  getSnapshot=()=>this.snapshot;
@@ -39,11 +40,22 @@ export class Resource<T>{
  // Change notifications are hints, not ownership changes. Let a slow read finish
  // and coalesce all in-flight hints into one follow-up instead of starving it.
  invalidate(retire=false){
-  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.publish({loading:this.observed});}
+  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.etag=undefined;this.publish({loading:this.observed});}
   this.dirty=true;if(!this.observed)return;if(this.controller){this.followup=true;return;}this.refresh();
  }
- refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;this.publish({...this.snapshot,error:undefined,loading:true});
-  void this.api.request<T>(this.key,{signal:controller.signal}).then(data=>{if(this.generation===generation&&!controller.signal.aborted)this.publish({data,loading:false});}).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){this.dirty=true;this.publish({...(error instanceof ApiError&&[401,403,404,410].includes(error.status)?{}:this.snapshot),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
+ refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;const conditionalEtag=this.snapshot.data!==undefined?this.etag:undefined;this.publish({...this.snapshot,error:undefined,loading:true});
+  const read:Promise<ConditionalReadResult<T>>=typeof this.api.requestConditional==='function'
+   ?this.api.requestConditional<T>(this.key,{signal:controller.signal,...(conditionalEtag?{etag:conditionalEtag}:{})})
+   :this.api.request<T>(this.key,{signal:controller.signal}).then(data=>({status:200,data}));
+  void read.then(result=>{
+   if(this.generation!==generation||controller.signal.aborted)return;
+   if(result.status===304){
+    if(this.snapshot.data!==undefined){if(result.etag)this.etag=result.etag;this.publish({data:this.snapshot.data,loading:false});}
+    else{this.etag=undefined;this.dirty=true;this.followup=true;}
+    return;
+   }
+   this.etag=result.etag;this.publish({data:result.data,loading:false});
+  }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked)this.etag=undefined;this.dirty=true;this.publish({...(revoked?{}:this.snapshot),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
  };
  private publish(value:ResourceSnapshot<T>){this.snapshot=value;this.listeners.forEach(listener=>listener());}
 }

@@ -52,21 +52,74 @@ const hashAppearanceInit = (): Plugin => {
 
 const MARKDOWN_VENDOR_RE = /\/node_modules\/(?:react-markdown|remark-[^/]+|rehype-[^/]+|micromark[^/]*|mdast-[^/]+|unist-[^/]+|hast-[^/]+|vfile[^/]*|unified|property-information|space-separated-tokens|comma-separated-tokens|decode-named-character-reference|character-entities[^/]*|bail|trough|is-plain-obj|devlop|estree-[^/]+|html-url-attributes|trim-lines|ccount|escape-string-regexp|markdown-table|longest-streak|zwitch)\//;
 const REACT_VENDOR_RE = /\/node_modules\/(?:react|react-dom|scheduler)\//;
-const ICONS_VENDOR_RE = /\/node_modules\/lucide-react\//;
-const PLUGIN_MANIFEST_RE = /\/apps\/web\/src\/plugins\/(?:[^/]+\/plugin\.tsx|(?:assistant|coding|devices|diagnostics|features|owner-questions|saved-record-views|source-material|system)\.tsx?)$/;
+const BOOT_RE = /(?:\/(?:apps\/web\/src\/boot\.ts|packages\/shared\/(?:dist|src)\/i18n\.(?:js|ts))$|vite\/modulepreload-polyfill)/;
+const SHELL_RE = new RegExp(
+  [
+    String.raw`\/node_modules\/lucide-react\/`,
+    String.raw`\/apps\/web\/src\/(?:main|api|logger|login-handoff|session|resource-cache|useResource|use-nav-state|navigation|pinned-pages|workspace-route|device-route|deep-link|WorkspaceSidebar|WorkspaceNavigation|presentation|shell-primitives|Loading|quick-note-context|unsaved|import-navigation|failure-message|appearance|dialog-focus|assistant-entrypoints)\.tsx?$`,
+    String.raw`\/apps\/web\/src\/features\/(?:runtime|bootstrap|registry|host|types)\.tsx?$`,
+    String.raw`\/apps\/web\/src\/plugin-host\/`,
+    String.raw`\/apps\/web\/src\/plugins\/default-inventory\.ts$`,
+    String.raw`\/apps\/web\/src\/plugins\/ask\/chat-drafts\.ts$`,
+    String.raw`\/apps\/web\/src\/plugins\/reader\/evidence-route\.ts$`,
+    String.raw`\/apps\/web\/src\/plugins\/intake\/(?:lifecycle|import-queue|upload-part)\.ts$`,
+    String.raw`\/apps\/web\/src\/plugins\/search\/GlobalRetrieval\.tsx$`,
+    String.raw`\/apps\/web\/src\/plugins\/plugin-center\/rescue\.tsx$`,
+    String.raw`\/apps\/web\/src\/plugins\/(?:[^/]+\/plugin\.tsx|(?:assistant|coding|devices|diagnostics|features|owner-questions|saved-record-views|source-material|system)\.tsx?)$`,
+  ].join('|'),
+);
 
 function manualChunks(id: string): string | undefined {
   const normalized = id.replaceAll('\\', '/');
+  if (BOOT_RE.test(normalized)) return 'index';
   if (REACT_VENDOR_RE.test(normalized)) return 'react-vendor';
-  if (ICONS_VENDOR_RE.test(normalized)) return 'icons-vendor';
   if (MARKDOWN_VENDOR_RE.test(normalized)) return 'markdown-vendor';
-  if (PLUGIN_MANIFEST_RE.test(normalized)) return 'plugin-manifests';
+  if (SHELL_RE.test(normalized)) return 'shell';
   return undefined;
 }
+
+/** Preload the dynamically-imported shell chunk and its base stylesheet in
+ * index.html so cold loads fetch them in round-trip 1 while still deferring
+ * shell execution until boot.ts has initialized the active locale catalog. */
+const preloadShell = (): Plugin => ({
+  name: 'mote-preload-shell',
+  apply: 'build',
+  transformIndexHtml: {
+    order: 'post',
+    handler(html, ctx) {
+      if (!ctx.bundle) return [];
+      const tags: Array<{ tag: string; attrs: Record<string, string | boolean>; injectTo: 'head' }> = [];
+      for (const item of Object.values(ctx.bundle)) {
+        if (item.type !== 'chunk' || item.name !== 'shell') continue;
+        const jsHref = `/${item.fileName}`;
+        if (!html.includes(`href="${jsHref}"`)) {
+          tags.push({ tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: jsHref }, injectTo: 'head' });
+        }
+        const importedCss = (item as { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata?.importedCss;
+        if (importedCss) {
+          for (const css of importedCss) {
+            const cssHref = `/${css}`;
+            if (!html.includes(`href="${cssHref}"`)) {
+              tags.push({ tag: 'link', attrs: { rel: 'stylesheet', crossorigin: true, href: cssHref }, injectTo: 'head' });
+            }
+          }
+        }
+        for (const dep of item.imports) {
+          const depHref = `/${dep}`;
+          if (!html.includes(`href="${depHref}"`) && !html.includes(`src="${depHref}"`)) {
+            tags.push({ tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: depHref }, injectTo: 'head' });
+          }
+        }
+      }
+      return tags;
+    },
+  },
+});
 
 const plugins = () => [
   react(),
   hashAppearanceInit(),
+  preloadShell(),
   {name:'mote-build-identity', generateBundle(this: {emitFile: (file: {type:'asset';fileName:string;source:string})=>void}) {this.emitFile({type:'asset',fileName:'build-info.json',source:JSON.stringify({version})});}},
   precompress(),
 ];

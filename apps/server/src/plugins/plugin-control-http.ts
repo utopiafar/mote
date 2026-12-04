@@ -6,6 +6,7 @@ import type {MemoryAutomation} from '../memory-automation.js';
 import {PluginHostError} from '@mote/plugin-host';
 import {StoreError} from '../evidence-store.js';
 import {PLUGIN_PAGE_CSP} from './presentation-plugin-loader.js';
+import {sendConditionalJson} from '../http-etag.js';
 
 export interface PluginControlHttpDeps {
   plugins: PluginCenter;
@@ -20,9 +21,9 @@ export interface PluginControlHttpDeps {
  * treated as enabled. */
 export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindings, automation, owner}: PluginControlHttpDeps) {
   const id = (request: FastifyRequest) => z.object({id: z.string().min(1)}).parse(request.params).id;
-  app.get('/api/plugins', async request => { owner(request); return plugins.view(); });
+  app.get('/api/plugins', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.view()); });
   app.get('/api/plugins/host-capabilities', async request => { owner(request); return plugins.hostCapabilities(); });
-  app.get('/api/plugins/presentation', async request => { owner(request); return plugins.presentationInventory(); });
+  app.get('/api/plugins/presentation', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.presentationInventory()); });
   app.post('/api/plugin-instances/:id/pages/:pageId/invoke',async request=>{
     owner(request);const {pageId}=z.object({pageId:z.string().min(1)}).passthrough().parse(request.params);
     return plugins.invokePresentation(id(request),pageId,request.body);
@@ -45,7 +46,7 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
 
   // Trusted build views are separate from package/instance views: no
   // restartPlan/blockedActions fields are invented here.
-  app.get('/api/plugin-builds', async request => { owner(request); return plugins.buildViews(); });
+  app.get('/api/plugin-builds', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.buildViews()); });
   app.get('/api/plugin-builds/:id', async request => { owner(request); return plugins.buildView(id(request)); });
   app.patch('/api/plugin-builds/:id', async request => {
     owner(request);

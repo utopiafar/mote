@@ -11,6 +11,7 @@ import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords} from './task-records.js';
 import type {AssistantCards} from './assistant-cards.js';
+import {sendConditionalJson} from './http-etag.js';
 
 const empty=(scope:QueryScope)=>scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
 /** Saved intent with a wider scope must not leak into a narrowed detail read. */
@@ -56,10 +57,10 @@ export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:St
   currentTask:id=>{try{tasks.get(id,scope);const task=records.get(id);return {id:task.id,state:task.state,revision:task.revision,updatedAt:task.updatedAt};}
    catch(error){if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return;throw error;}},
  });
- app.get('/api/assistant/matters',async request=>{
+ app.get('/api/assistant/matters',async(request,reply)=>{
   owner(request);const {scope:raw,...args}=querySchema.omit({matterId:true}).parse(request.query),scope=scopeValue(raw);
-  if(empty(scope))return {items:[],nextCursor:null};
-  return visiblePage(args,options=>matters.page(options),item=>contains(scope,item.scope));
+  const value=empty(scope)?{items:[],nextCursor:null}:visiblePage(args,options=>matters.page(options),item=>contains(scope,item.scope));
+  return sendConditionalJson(request,reply,value);
  });
  app.get('/api/assistant/matters/:id',async request=>{
   owner(request);const {scope:raw}=querySchema.pick({scope:true}).parse(request.query),scope=scopeValue(raw),id=idOf(request);

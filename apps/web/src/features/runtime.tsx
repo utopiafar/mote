@@ -2,6 +2,7 @@ import {featureRequirementsAvailable,type FeatureInventory} from '@mote/shared';
 import { moteText } from '@mote/shared/i18n';
 import React,{ useSyncExternalStore } from 'react';
 import { useResource } from '../useResource';
+import { FEATURE_INVENTORY_POLL_MS } from '../resource-cache';
 import {webFeatures} from './registry';
 import {ErrorNotice} from '../shell-primitives';
 import {errorMessage} from '../api';
@@ -15,7 +16,7 @@ class ViewBoundary extends React.Component<{fallback:React.ReactNode;children:Re
 function PageContent({entry,props}:{entry:import('./types').PageEntry;props:PageProps}){return entry.render(props);}
 function ViewContent({entry,props}:{entry:import('./types').ViewEntry;props:ViewProps}){
   const remote=entry.requires?.filter(dep=>typeof dep==='string'||dep.host==='server')??[];
-  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,5000);
+  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
   if(remote.length&&capabilities.error!==undefined)return <ErrorNotice text={errorMessage(capabilities.error)} retry={capabilities.refresh}/>;
   if(remote.length&&!capabilities.data)return <Loading/>;
   if(remote.length&&(!Array.isArray(capabilities.data?.capabilities)||!featureRequirementsAvailable(remote,capabilities.data)))return <>{props.fallback}</>;
@@ -25,7 +26,7 @@ export function FeaturePage({page,props}:{page:string;props:PageProps}){
   useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
   const entry=webFeatures.page(page);
   const remote=entry?.requires?.filter(dep=>typeof dep==='string'||dep.host==='server')??[];
-  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,5000);
+  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
   const unavailable=page==='extensions'?<PluginCenterRescue onPage={props.onPage}/>:<p role="status">{moteText('专用视图暂不可用，查看资料库或重试。')}</p>;
   if(remote.length&&capabilities.error)return page==='extensions'?unavailable:<ErrorNotice text={errorMessage(capabilities.error)} retry={capabilities.refresh}/>;
   if(remote.length&&!capabilities.data)return <Loading/>;
@@ -47,7 +48,7 @@ export function FeaturePanels({unavailable,...props}:ViewProps&{unavailable?:Rea
 
 export function CollectionContent({entry,props}:{entry:import('./types').CollectionEntry;props:import('./types').CollectionProps}){
   const remote=entry.requires?.filter(dep=>typeof dep==='string'||dep.host==='server')??[];
-  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,5000);
+  const capabilities=useResource<FeatureInventory>(props.api,remote.length?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
   if(remote.length&&capabilities.error!==undefined)return <ErrorNotice text={errorMessage(capabilities.error)} retry={capabilities.refresh}/>;
   if(remote.length&&!capabilities.data)return <Loading/>;
   if(remote.length&&!featureRequirementsAvailable(remote,capabilities.data))return <p role="status">{moteText('专用视图暂不可用，查看资料库或重试。')}</p>;

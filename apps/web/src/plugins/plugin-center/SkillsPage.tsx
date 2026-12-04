@@ -53,7 +53,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   /** A page contribution keeps its declaring package ID even when an external
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);
-  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/plugins/presentation'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances'));
+  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/plugins/presentation'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances'));
   const refreshRoutines=()=>resources(api).invalidate(key=>key===routinesPath);
 
   async function command(key:string,path:string,init:RequestInit,after:()=>void){
@@ -74,7 +74,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     const action=instance.desired?'disable':'enable';
     void command('instance:'+instance.id,'/api/plugin-instances/'+encodeURIComponent(instance.id)+'/'+action,{method:'POST',body:JSON.stringify({expectedRevision:instance.revision,operationId:crypto.randomUUID()})},refreshPlugins);
   }
-  function retryPackage(){resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/plugins/presentation'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/'));}
+  function retryPackage(){resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/plugins/presentation'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/'));}
   async function togglePin(pageId:string){
     const current=configuration.data;
     if(busy||!current)return;

@@ -4,8 +4,10 @@ import {pageHash,pageRoutes} from '@mote/shared';
 import React,{useEffect,useState} from 'react';
 import type {PageEntry,PageProps} from '../../features/types';
 
-const PluginCenter=React.lazy(()=>import('./PluginCenter').then(module=>({default:module.PluginCenter})));
-const SkillsPage=React.lazy(()=>import('./SkillsPage').then(module=>({default:module.SkillsPage})));
+const loadPluginCenter=()=>import('./PluginCenter').then(module=>({default:module.PluginCenter}));
+const loadSkillsPage=()=>import('./SkillsPage').then(module=>({default:module.SkillsPage}));
+const PluginCenter=React.lazy(loadPluginCenter);
+const SkillsPage=React.lazy(loadSkillsPage);
 const skillsStyles=[
   new URL('../../plugin-center.css?no-inline',import.meta.url).href,
   new URL('../../settings-ui.css?no-inline',import.meta.url).href,
@@ -29,6 +31,7 @@ function PluginCenterRoute({api,onPage}:Pick<PageProps,'api'|'onPage'>){
 
 export const pluginCenterPage:PageEntry={
   id:'extensions',route:pageRoutes.skills,aliases:['system/extensions'],navItem:'skills',label:moteText('技能'),section:'system',order:3,featureId:'mote.features',
+  preload:()=>{const loader=new URLSearchParams(window.location.hash.split('?')[1]??'').has('tab')?loadPluginCenter:loadSkillsPage;void loader().catch(()=>undefined);},
   render:({api,onPage})=><PluginCenterRoute api={api} onPage={onPage}/>,
 };
 export const pages:PageEntry[]=[pluginCenterPage];

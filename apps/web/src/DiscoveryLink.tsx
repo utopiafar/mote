@@ -4,13 +4,14 @@ import {moteText} from '@mote/shared/i18n';
 import type {FeatureInventory} from '@mote/shared';
 import {type Api} from './api';
 import {useResource} from './useResource';
+import {FEATURE_INVENTORY_POLL_MS} from './resource-cache';
 import {webFeatures} from './features/registry';
 import {resolveDiscoveryTarget,type DiscoveryState,type DiscoveryTarget} from './discovery-availability';
 
 const DiscoveryContext=createContext<DiscoveryState|undefined>(undefined);
 export function useDiscoveryState(api:Api):DiscoveryState{
  useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
- const inventory=useResource<FeatureInventory>(api,'/api/features',5000);
+ const inventory=useResource<FeatureInventory>(api,'/api/features',FEATURE_INVENTORY_POLL_MS);
  return {pages:webFeatures.pages(),collections:webFeatures.collections(),inventory:inventory.data??undefined,inventoryError:inventory.error,inventoryLoading:inventory.loading};
 }
 export function DiscoveryProvider({state,children}:{state:DiscoveryState;children:ReactNode}){return <DiscoveryContext.Provider value={state}>{children}</DiscoveryContext.Provider>;}

@@ -69,6 +69,9 @@ test('default Web inventory owns every current page, collection, home and view e
   }
   for (const page of expectedPages)
     assert.ok(contributions.has(`page:${page}`), `page ${page} has no default plugin owner`);
+  for (const pageId of ['ask', 'archive', 'assistantGoals', 'assistantFeed', 'assistantIdeas', 'assistantMemory', 'extensions', 'sources', 'about']) {
+    assert.equal(typeof webFeatures.page(pageId)?.preload, 'function', `page ${pageId} exposes a preload hook`);
+  }
   for (const collection of expectedCollections)
     assert.ok(contributions.has(`collection:${collection}`), `collection ${collection} has no default plugin owner`);
   for (const home of expectedHomes)

@@ -6,11 +6,17 @@ import type {BuiltinWebPlugin} from '../types';
 import {aiAccessRoute} from '../agent-access/routes';
 
 const connectionCatalogRoute=pageRoutes.connections+'/add';
-const SourceCatalog=React.lazy(()=>import('./SourceCatalog').then(module=>({default:module.SourceCatalog})));
-const LarkSettings=React.lazy(()=>import('./LarkSettings').then(module=>({default:module.LarkSettings})));
-const Connections=React.lazy(()=>import('./Connections').then(module=>({default:module.Connections})));
-const DevicePairing=React.lazy(()=>import('./Connections').then(module=>({default:module.DevicePairing})));
-const ConnectionWorkspace=React.lazy(()=>import('./index').then(module=>({default:(props:PageProps)=>module.sources.pages!.find(entry=>entry.id==='sources')!.render(props)})));
+const loadSourceCatalog=()=>import('./SourceCatalog').then(module=>({default:module.SourceCatalog}));
+const loadLarkSettings=()=>import('./LarkSettings').then(module=>({default:module.LarkSettings}));
+const loadConnections=()=>import('./Connections').then(module=>({default:module.Connections}));
+const loadDevicePairing=()=>import('./Connections').then(module=>({default:module.DevicePairing}));
+const loadConnectionWorkspace=()=>import('./index').then(module=>({default:(props:PageProps)=>module.sources.pages!.find(entry=>entry.id==='sources')!.render(props)}));
+const preload=(loader:()=>Promise<unknown>)=>()=>{void loader().catch(()=>undefined);};
+const SourceCatalog=React.lazy(loadSourceCatalog);
+const LarkSettings=React.lazy(loadLarkSettings);
+const Connections=React.lazy(loadConnections);
+const DevicePairing=React.lazy(loadDevicePairing);
+const ConnectionWorkspace=React.lazy(loadConnectionWorkspace);
 
 const connectionStyles=[
   new URL('../../source-workspace.css?no-inline',import.meta.url).href,
@@ -28,6 +34,7 @@ const pages:PageEntry[]=[
     section:'connections',
     order:0.5,
     featureId:'mote.sources',
+    preload:preload(loadSourceCatalog),
     render:({api,onPage}:PageProps)=><><PageStyles/><SourceCatalog api={api} onPage={onPage}/></>,
   },
   {
@@ -38,6 +45,7 @@ const pages:PageEntry[]=[
     section:'connections',
     order:0,
     featureId:'mote.sources',
+    preload:preload(loadConnectionWorkspace),
     render:(props:PageProps)=><ConnectionWorkspace {...props}/>,
   },
   {
@@ -47,6 +55,7 @@ const pages:PageEntry[]=[
     section:'connections',
     order:3,
     featureId:'mote.sources',
+    preload:preload(loadLarkSettings),
     render:({api,onPage}:PageProps)=><><PageStyles/><LarkSettings api={api} onSources={()=>onPage('sources')}/></>,
   },
 ];
@@ -61,6 +70,7 @@ const connectionsPages:PageEntry[]=[
     section:'connections',
     order:2,
     featureId:'mote.connections',
+    preload:preload(loadConnections),
     render:({api,devices}:PageProps)=><><PageStyles/><Connections key="chatbot" mode="chatbot" api={api} serverUrl={window.location.origin} devices={devices}/></>,
   },
   {
@@ -70,6 +80,7 @@ const connectionsPages:PageEntry[]=[
     section:'library',
     order:1,
     featureId:'mote.connections',
+    preload:preload(loadDevicePairing),
     render:({api,devices}:PageProps)=><><PageStyles/><DevicePairing key="device" api={api} serverUrl={window.location.origin} devices={devices}/></>,
   },
 ];
