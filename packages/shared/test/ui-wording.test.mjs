@@ -20,7 +20,6 @@ const sourceDirectories=[
   'apps/ios',
   'packages/shared/src',
   'packages/plugin-api/src',
-  'packages/diagnostics/src',
 ];
 const sourceExtensions=/\.(ts|tsx|mts|cts|mjs|cjs|js|jsx|kt|swift|html|css|xml|strings)$/;
 

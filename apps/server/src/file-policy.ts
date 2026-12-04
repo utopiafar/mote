@@ -1,4 +1,4 @@
-import {DOCUMENT_MIME_TYPES} from '@mote/shared/document-decoder';
+import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import { moteText } from './i18n.js';
 import {filePolicySchema,fileProcessingSchema,resolveFileRule,matchesFileType,type FilePolicy,type FileProcessingSettings,type ProcessingProfile,type ProcessingService,type PolicyRule} from '@mote/shared';
 import {type ProcessorRegistry,isLoopback} from './file-processors.js';

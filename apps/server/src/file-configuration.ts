@@ -1,4 +1,4 @@
-import {DOCUMENT_MIME_TYPES} from '@mote/shared/document-decoder';
+import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import {createHash} from 'node:crypto';
 import type {FileProcessingSettings,FilePolicy} from '@mote/shared';
 import {effectiveFileSettings,selectFilePolicy,type AppliedFilePolicy} from './file-policy.js';

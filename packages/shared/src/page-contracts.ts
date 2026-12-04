@@ -1,10 +1,6 @@
 import {z} from 'zod';
-import {codingNextStepSchema} from './assistant-contracts.js';
-import {evidenceDependenciesSchema} from './evidence-dependencies.js';
+import {codingNextStepSchema,evidenceDependenciesSchema,operationStateSchema,ownerQuestionEvidenceSchema,queryScopeSchema} from './assistant-contracts.js';
 import {sourceContextDeclarationSchema} from './material-context.js';
-import {operationStateSchema} from './operations.js';
-import {ownerQuestionEvidenceSchema} from './owner-questions.js';
-import {queryScopeSchema} from './query-scope.js';
 import {sourceIdSchema} from './sources.js';
 
 /** Browser page contracts for the owner's central instance. These describe
@@ -425,3 +421,54 @@ export function parseAboutRef(text:string):AboutRef|null{
     default:return null;
   }
 }
+
+/** Presentation contracts keep independent facts separate and preserve backend action authority. */
+export type ProcessingJobView = {
+  id:string;
+  engine:'context-dag';
+  title:string;
+  state:string;
+  lane:string;
+  reason?:string;
+  attempts:number;
+  availableAt:number;
+  dependencies:string[];
+  outputs:string[];
+  products?:Record<string,string>;
+  allowedActions:('retry-step'|'cancel')[];
+};
+export type ProcessingView = {
+  jobs:ProcessingJobView[];
+  nextCursor?:number|null;
+  limit:number;
+  processors:{id:string;version:string;lane:string}[];
+  queues:{lane:string;state:string;count:number}[];
+};
+
+/** Immutable host measurements accompanying one generated review. Gaps describe
+ * absent sampling only; they never establish inactivity or actual work time. */
+export type InsightSnapshot={
+ schemaVersion:1;id:string;seriesId:string;version:number;previousRunId?:string;asOf:string;
+ scope:{after?:string;before:string;deviceId?:string;timeZone:string};watermark:number;scopeFingerprint:string;
+ coverage:{records:number;materialRecords?:number;referenceOnlyRecords:number;pendingProcessing:number;
+  sourceStates:{id:string;state:string;lastSyncAt?:string}[];
+  measured:{observedDurationMs:number;deviceDurationMs:number;overlapDurationMs:number;unobservedDurationMs:number|null;accounting:'union_across_devices';coverage:'observed_intervals_only'};
+  limitations:string[];
+ };
+};
+
+export type NavRevisionKey='library'|'cards'|'commitments'|'matters'|'memory'|'sources'|'plugins';
+/** One navigation revision per owner-visible resource collection. Values are
+ * opaque strings: callers compare them for equality, never parse or order them. */
+export type NavState={
+  revisions:Record<NavRevisionKey,string>;
+  badges:{ideas?:number;connections?:boolean;[id:string]:number|boolean|undefined};
+};
+
+/** Safe presentation anchors. They describe installed code; they never contain code or URLs. */
+export type LibraryTypeDescriptor={id:string;kind:string;schemaVersion:number;label:string;card?:string;detail?:string;panels?:string[];actions?:string[]};
+export type LibrarySourceFacet={id:string;label:string;count:number};
+export type LibraryCatalogDescriptor={schemaVersion:1;revision:number;types:LibraryTypeDescriptor[]};
+/** Owner-facing filters over existing original metadata; matches may overlap. */
+export const libraryMaterialTypes=['note','document','image','coding','transcript','email','calendar','reference'] as const;
+export type LibraryMaterialType=typeof libraryMaterialTypes[number];

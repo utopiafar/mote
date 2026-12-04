@@ -1,8 +1,21 @@
 import {ownerRelationSchema,sourceDescriptionDeclarationSchema} from './material-context.js';
 import type {SourceCapabilities} from './source-capabilities.js';
-import {fileIndexSchema} from './file-index.js';
 import {z} from 'zod';
 import {sourceMetadataSchema} from './metadata.js';
+
+/** Positions are UTF-16 text offsets in the central parser's versioned output.
+ * length/coverage describe that processed output extent and completeness, not
+ * text carried by a SourceItem DTO, and they grant no original read access. */
+export const fileIndexSchema=z.object({
+ version:z.literal(1),fileId:z.string().min(1).max(200),contentVersion:z.string().regex(/^[a-f0-9]{64}$/),
+ mode:z.enum(['catalog','index','archive']),coverage:z.enum(['none','full','lightweight','excerpt']),
+ warnings:z.array(z.string().max(1000)).max(30).optional(),
+ parser:z.string().min(1).max(100),status:z.enum(['ready','pending','unsupported','blocked']),
+ totalCharacters:z.number().int().min(0).max(10000000),offset:z.number().int().min(0).max(10000000).default(0),
+ maxIndexCharacters:z.number().int().min(1).max(100000).optional(),
+ length:z.number().int().min(0).max(100000),allowRead:z.boolean().default(false),
+}).strict();
+export type FileIndex=z.infer<typeof fileIndexSchema>;
 
 /** Every client and source shares one platform vocabulary. `other` stays a
  * server connection admission label, never a capture platform. */
@@ -219,3 +232,34 @@ export const sourceItemSchema=z.object({
 export type SourceItem=z.infer<typeof sourceItemSchema>;
 export type SourceItemRecord=SourceItem&{captureId:string;sourceId:string;receivedAt:string;current:boolean};
 export const provenanceSchema=z.object({sourceId:sourceIdSchema,externalId:z.string().max(1000),revision:z.string().max(200),mimeType:z.string().max(200).optional(),layer:z.enum(['snapshot','reference','original','derived']),uri:z.string().max(4000).optional(),modifiedAt:timestamp.optional(),calendar:calendarSchema.optional(),deleted:z.boolean().default(false),metadata:sourceMetadataSchema.optional(),document:documentSchema.optional()}).strict();
+
+/** Explicit pins are followed continuously. Discovery snapshots follow provider activity. */
+export interface LarkSelection {
+  documents:string[];calendarIds:string[];pastDays:number;futureDays:number;timeZone:string;autoSync:boolean;
+  /** Omitted on an existing selection means discovery was not authorized. */
+  documentDiscovery?:{created:boolean;edited:boolean;opened:boolean;firstSyncDays:number};
+  folders?:string[];wikiRoots?:string[];excludedDocuments?:string[];
+}
+export interface LarkDocumentSyncStatus {sourceId?:string;confirmed?:boolean;preview?:Array<{reference:string;title?:string}>;previewTotal?:number;previewAt?:string;documents:number;activities:number;failed:number;pending:number;errors:Array<{reference:string;code:string}>;lastAttemptAt?:string}
+export interface LarkJob {id:string;kind:'install'|'setup'|'configure'|'login'|'selection'|'preview'|'sync';state:'running'|'waiting'|'completed'|'failed'|'cancelled';authorizationUrl?:string;expiresAt?:string;error?:string;result?:{imported:number;duplicates:number;discovered?:number;activities?:number;documentFailures?:number}}
+export interface LarkStatus {installed:boolean;version?:string;configured:boolean;connected:boolean;accountName?:string;missingScopes:string[];calendarWriteAuthorized?:boolean;selection:LarkSelection;job?:LarkJob;lastSyncAt?:string;error?:string;documentSync?:LarkDocumentSyncStatus;syncIntervalSeconds?:number}
+export interface LarkCalendar {id:string;name:string;primary:boolean}
+
+export const recordingSelectionSchema=z.object({
+ enabled:z.boolean(),start:z.string().datetime({offset:true}),end:z.string().datetime({offset:true}).optional(),
+ autoSync:z.boolean(),backupAudio:z.literal(true).default(true),
+}).strict().refine(v=>!v.end||Date.parse(v.end)>=Date.parse(v.start),{message:'Invalid recording range'});
+export type RecordingSelection=z.infer<typeof recordingSelectionSchema>;
+export interface RecordingStatus {
+ category?:'recordings';label?:string;setup?:{description?:string;command?:string;documentationUrl?:string};
+ authorization?:RecordingAuthorizationStatus;
+ provider:string;connected:boolean;accountName?:string;sourceId?:string;selection:RecordingSelection;
+ steps:{id:string;phase:string;state:string;attempts:number;title?:string;availableAt?:number;error?:string}[];
+ stepsTotal?:number;
+ counts:{transcripts:number;audio:number;empty?:number;pending:number;failed:number};error?:string;
+}
+export interface RecordingEnvironment {installed:boolean;version?:string;configured:boolean;error?:string}
+export interface RecordingAuthorizationStatus {
+ revision:string;environment?:RecordingEnvironment;
+ task?:{id:string;kind:'setup'|'configure'|'login';state:'running'|'waiting'|'completed'|'failed'|'cancelled';authorizationUrl?:string;expiresAt?:string;error?:string};
+}

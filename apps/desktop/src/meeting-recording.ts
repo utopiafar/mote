@@ -2,10 +2,46 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { FILE_MAX_BYTES, FILE_PART_BYTES, filePartReceipts, meetingRecordingSessionSchema, type MeetingRecordingProvenance } from '@mote/shared';
+import { z } from 'zod';
+import { FILE_MAX_BYTES, FILE_PART_BYTES, filePartReceipts } from '@mote/shared';
 import { moteText } from '@mote/shared/i18n';
 import {validateServerUrl} from './config';
 import { INGRESS_VERSION_HEADERS,requireIngressReceipt } from './ingress-protocol';
+
+const meetingTimestamp = z.string().max(64).datetime({ offset: true });
+
+/** One explicit user-started meeting. This is local session evidence, not a
+ *  vendor recording selection and not a note attachment. */
+export const meetingRecordingSessionSchema = z.object({
+  version: z.literal(1),
+  id: z.string().uuid(),
+  startedAt: meetingTimestamp,
+  endedAt: meetingTimestamp,
+  durationMs: z.number().int().min(0).max(24 * 60 * 60 * 1000),
+  microphone: z.boolean(),
+  systemAudio: z.boolean(),
+  noticeAcknowledgedAt: meetingTimestamp,
+  platform: z.enum(['macos', 'android']),
+  warnings: z.array(z.string().max(500)).max(20).default([]),
+}).strict().superRefine((value, ctx) => {
+  if (Date.parse(value.endedAt) < Date.parse(value.startedAt)) ctx.addIssue({ code: 'custom', message: 'A meeting cannot end before it starts' });
+  if (!value.microphone && !value.systemAudio) ctx.addIssue({ code: 'custom', message: 'A meeting recording needs at least one captured audio source' });
+});
+export type MeetingRecordingSession = z.infer<typeof meetingRecordingSessionSchema>;
+
+/** Bounded untrusted evidence stored with the uploaded original. */
+export const meetingRecordingProvenanceSchema = z.object({
+  version: z.literal(1),
+  startedAt: meetingTimestamp,
+  endedAt: meetingTimestamp,
+  durationMs: z.number().int().min(0),
+  microphone: z.boolean(),
+  systemAudio: z.boolean(),
+  noticeAcknowledgedAt: meetingTimestamp,
+  platform: z.enum(['macos', 'android']),
+  warnings: z.array(z.string().max(500)).max(20).default([]),
+}).strict();
+export type MeetingRecordingProvenance = z.infer<typeof meetingRecordingProvenanceSchema>;
 
 export type MeetingPermissionValue = 'granted' | 'denied' | 'not-determined' | 'unsupported';
 export interface MeetingRecordingPermissions { microphone: MeetingPermissionValue; systemAudio: MeetingPermissionValue }

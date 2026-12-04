@@ -25,7 +25,7 @@ import { createLocalStorageBackupPlugin, localStorageBackupCapability } from './
 import { createSystemToolsPlugin, systemToolsManageCapability, systemToolsReadCapability } from './plugins/system-tools';
 import { capabilityPublisherCapability, createCapabilityPublisherPlugin } from './plugins/capability-publisher';
 import type { IpcMainInvokeEvent } from 'electron';
-import { DiagnosticsRecorder } from '@mote/diagnostics';
+import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
 import { ConnectionError, testConnection } from './connection';

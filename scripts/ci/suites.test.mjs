@@ -213,10 +213,8 @@ test('Desktop plans build the Agent runtime before the real browser authenticati
     const desktopTests = plan.findIndex(step => step.command === 'npm' && step.args[1] === 'test' && step.args.includes('@mote/desktop'));
     assert.ok(build('@mote/shared') >= 0, 'Agent and Desktop consume compiled Shared contracts');
     assert.ok(build('@mote/agent') >= 0, 'Desktop browser authentication fixtures import the real Server and Agent runtime');
-    assert.ok(build('@mote/diagnostics') >= 0, 'Desktop consumes compiled Diagnostics outputs');
     assert.ok(build('@mote/shared') < build('@mote/agent'));
     assert.ok(build('@mote/agent') < desktopTests, `${task} must prepare Agent before its consumer runs`);
-    assert.ok(build('@mote/diagnostics') < desktopTests);
     assert.ok(!plan.some(step => step.args.includes('test') && (step.args.includes('@mote/agent') || step.args.includes('@mote/server'))));
   }
   const contracts = taskPlan('desktop-contract').find(step => step.args.includes('@mote/desktop'));

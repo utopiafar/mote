@@ -10,11 +10,12 @@ import {privateFile} from './private-storage.js';
 export function prepareImportInput(input:ImportPreparation){
   let helper=readFileSync(new URL('./import-parser.mjs',import.meta.url),'utf8');
   const dependencies:Record<string,string>={
-    '__DOCUMENT_DECODER__':'@mote/shared/document-decoder','__MOTE_SHARED__':'@mote/shared','__ZOD__':'zod','__MAMMOTH__':'mammoth',
+    '__MOTE_SHARED__':'@mote/shared','__ZOD__':'zod','__MAMMOTH__':'mammoth',
     '__PDFJS__':'pdfjs-dist/legacy/build/pdf.mjs','__PDF_WORKER__':'pdfjs-dist/legacy/build/pdf.worker.mjs',
     '__EXCELJS__':'exceljs','__YAML__':'yaml','__FFLATE__':'fflate',
   };
   for(const [placeholder,specifier]of Object.entries(dependencies))helper=helper.replaceAll(JSON.stringify(placeholder),JSON.stringify(import.meta.resolve(specifier)));
+  helper=helper.replaceAll('"__DOCUMENT_DECODER__"',JSON.stringify(new URL('./document-decoder-core.mjs',import.meta.url).href));
   helper=helper.replaceAll('"__IMPORT_CONTRACT__"',JSON.stringify(new URL('./import-disposition-validation.mjs',import.meta.url).href));
   helper=helper.replaceAll('"__PDF_STANDARD_FONTS__"',JSON.stringify(join(dirname(fileURLToPath(import.meta.resolve('pdfjs-dist/package.json'))),'standard_fonts')+sep));
   const paths={__MOTE_INPUT_PATHS__:input.inputPaths,__MOTE_HOST_ATTACHMENT_PATHS__:(input.hostMedia??[]).map(item=>item.path)};

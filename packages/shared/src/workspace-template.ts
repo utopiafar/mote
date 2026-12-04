@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {queryScopeSchema} from './query-scope.js';
+import {queryScopeSchema} from './assistant-contracts.js';
 import type {DeclarativeViewSpec,UiContributionDescriptor} from './plugin-ui.js';
 
 /** The layouts a saved matter may carry. A person is a Memory identity, never

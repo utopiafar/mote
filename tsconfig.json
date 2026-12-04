@@ -18,9 +18,6 @@
       "path": "packages/agent"
     },
     {
-      "path": "packages/diagnostics"
-    },
-    {
       "path": "apps/server/tsconfig.check.json"
     },
     {

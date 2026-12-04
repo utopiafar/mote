@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {providerHttpFailure,retryAfterMilliseconds} from '../dist/provider-failure.js';
+import {providerHttpFailure,retryAfterMilliseconds} from '../dist/failure-diagnostics.js';
 import {errorDiagnostics,sanitizeFailureDiagnostics} from '../dist/failure-diagnostics.js';
 test('transport status determines recovery without reading provider text',()=>{
  assert.deepEqual(providerHttpFailure(401),{category:'blocked',code:'provider_authentication'});assert.equal(providerHttpFailure(403).category,'blocked');assert.equal(providerHttpFailure(404).code,'provider_endpoint');assert.equal(providerHttpFailure(302).code,'provider_redirect');

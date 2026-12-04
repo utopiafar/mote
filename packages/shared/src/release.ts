@@ -1,9 +1,10 @@
 import { constants, createHash, verify } from 'node:crypto';
 import { open, link, rm, lstat } from 'node:fs/promises';
 import { z } from 'zod';
-import { RELEASE_KEY_ID, RELEASE_PUBLIC_KEY } from './release-key.js';
 
-export { RELEASE_KEY_ID, RELEASE_PUBLIC_KEY };
+// Public release identity; private signing material lives only in release secrets.
+export const RELEASE_KEY_ID = 'mote-release-2026';
+export const RELEASE_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlfQBOChCVqjWq3UX0nzf\nYHntDdu9/eP2vjCIqJIz3h1LEy7ro5epi81Ga6GDHzXa0ZMhljGWST4Myqr/9O2d\new4VFFIHuCd71CchLTYFZc5QCxp4Idkw4t+6QQskQkDykUdSVL2nJcNHs9Xt2nJv\n0p9W57/ckmHyaa+qtU6VHMWymv32kbFFwygk5D63rXqLBTKkFUxNFRpAreJ0q0mo\nIOUeT94pkt9LoFTqA1/wzyYSqF2rzbFyHx4I7gUrq1tmfw0eZVxDXqPafH7iWmTM\nz9omSRdH42nU78o4NIODCv0Jrivid4ZIky4t2mSgU1y0pej4KyBOHKsc7sBtb1AU\nGo1eczTX7DER1UHFWRvr9bOHmanvMRlmiOL+MCi9Sn6b2DU+iYAGr9vz8iCvG5r5\ns2cD/lx47jVm0AZRZ6dAqGXVY9+jtBSgJOdeGnuWf9nXfz+E+Uxtnr0L9Ol3GFG8\nzHKJs7e7lRfedCEgOeDqHBQqaVViV7pWja3F9ZsL8WLRAgMBAAE=\n-----END PUBLIC KEY-----\n";
 export const RELEASE_REPOSITORY = 'utopiafar/mote';
 export type ReleaseChannel = 'stable' | 'preview';
 export type ReleaseComponent = 'central' | 'desktop' | 'android';

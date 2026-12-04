@@ -7,7 +7,7 @@ import {fileProcessingSchema} from '@mote/shared';
 import {HttpTranscriptionProvider,ProcessorRegistry,FileProcessorRuntime,installFileProcessorContributions,type FileProcessor} from '../src/file-processors.js';
 import {FUNASR_PINS,funasrTranscriptOutput,funasrDialogueOutput} from '../src/funasr-contract.js';
 import {defaultFileRecipe,defaultFileOutput} from '../src/file-recipes.js';
-import {decodeDocument,documentChunks} from '@mote/shared/document-decoder';
+import {decodeDocument,documentChunks} from '../src/document-decoder.js';
 
 test('a failed PDF page preserves later pages and reports actual page coverage',async()=>{
  const decoded=await decodeDocument(new Uint8Array([1]),'application/pdf',{docx:async()=>{throw Error('unexpected');},pdf:async()=>({getDocument:()=>({promise:Promise.resolve({numPages:3,async getPage(number:number){if(number===2)throw Error('generated page failure');return {getTextContent:async()=>({items:[{str:number===1?'Generated first':'Generated last',hasEOL:false}]}),cleanup(){}};},async destroy(){}})})})});

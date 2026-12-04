@@ -8,7 +8,7 @@ import { FILE_PART_BYTES } from '@mote/shared';
 import { createHash } from 'node:crypto';
 import {sourceAck} from './fixtures';
 import {
-  MeetingNoticeRequiredError, MeetingRecordingManager, type MeetingAudioBackend, type MeetingRecordingConnection,
+  MeetingNoticeRequiredError, MeetingRecordingManager, meetingRecordingSessionSchema, type MeetingAudioBackend, type MeetingRecordingConnection,
   type MeetingRecordingPermissions,
 } from '../src/meeting-recording';
 
@@ -177,5 +177,18 @@ describe('local meeting recording', () => {
     expect(document.querySelector('#meeting-start')).not.toBeNull();
     expect(document.querySelector('#meeting-stop')).not.toBeNull();
     dom.window.close();
+  });
+
+  test('one meeting session is one bounded audio record with explicit capture sides', () => {
+    const valid = {
+      version: 1, id: '11111111-1111-4111-8111-111111111111',
+      startedAt: '2026-11-11T09:00:00Z', endedAt: '2026-11-11T09:30:00Z',
+      durationMs: 1_800_000, microphone: true, systemAudio: true,
+      noticeAcknowledgedAt: '2026-11-11T08:59:00Z', platform: 'macos', warnings: [],
+    };
+    expect(() => meetingRecordingSessionSchema.parse(valid)).not.toThrow();
+    expect(() => meetingRecordingSessionSchema.parse({ ...valid, microphone: false, systemAudio: false })).toThrow();
+    expect(() => meetingRecordingSessionSchema.parse({ ...valid, endedAt: '2026-11-11T08:00:00Z' })).toThrow();
+    expect(() => meetingRecordingSessionSchema.parse({ ...valid, platform: 'windows' })).toThrow();
   });
 });

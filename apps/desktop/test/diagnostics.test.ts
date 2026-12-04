@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DiagnosticsRecorder } from '../src/index';
+import { DiagnosticsRecorder } from '../src/diagnostics';
 
 it('records bounded numeric device changes and excludes content, tokens and prompts even on import', async () => {
   const dir=await mkdtemp(join(tmpdir(),'mote-diagnostics-')); const recorder=new DiagnosticsRecorder(dir);

@@ -1,5 +1,5 @@
 import type {LibraryMaterialType} from '@mote/shared';
-import {DOCUMENT_MIME_TYPES} from '@mote/shared/document-decoder';
+import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import {StoreError} from './evidence-store.js';
 
 const primary=`FROM material_members m JOIN captures c ON m.ref='capture:'||c.id
