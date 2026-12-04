@@ -9,7 +9,6 @@ import {createChromeCaptureUi} from './chrome-capture-ui';
 import {createCaptureContextUi} from './capture-context-ui';
 import {renderSettingsWorkspace,beginDiagnosticFactsRefresh} from './settings-workspace';
 import {createBackupOperationUi} from './backup-operation-ui';
-import {createMemoryTopicsUi} from './memory-topics-ui';
 import {desktopAppearance} from './appearance';
 import {createContentLibraryUi} from './content-library-ui';
 import {createSourceWorkspaceUi} from './source-workspace-ui';
@@ -71,9 +70,8 @@ let pageRevision = 0;
 let pageEnteredAt = Date.now();
 const pageScroll = new Map<Page, number>();
 const settingsPages = new Set<Page>(['screen','connection', 'sync', 'capture', 'privacy', 'developer','storage','chrome']);
-const memoryTopicsUi=createMemoryTopicsUi(desktopApi,document.getElementById('memory-topics-dialog') as HTMLDialogElement);
 let contentOrigin:Page='records';
-const libraryUi=createContentLibraryUi(desktopApi,()=>memoryTopicsUi.open(),{
+const libraryUi=createContentLibraryUi(desktopApi,()=>void desktopApi.openCentral('memory').catch(error=>feedback(error instanceof Error?error.message:String(error))),{
   open(){contentOrigin=currentPage;const title=document.querySelector<HTMLElement>(`[data-page="${currentPage}"] [data-page-title]`)?.textContent?.trim()??moteText('内容');byId('content-detail-close').replaceChildren(desktopIcon(document,'arrow-left',true),' '+title);showPage('content-reader');},
   close(){if(currentPage==='content-reader')showPage(contentOrigin,true,false,true);},
 });
@@ -426,7 +424,7 @@ function renderOperations(jobs:NonNullable<import('./contracts').Status['operati
   byId('background-progress').textContent = operations.map(job => job.state === 'running' ? `${job.message}${job.total !== undefined ? ` · ${job.completed ?? 0}/${job.total}` : ''}${moteText(" · 已用 {0} 秒", Math.floor((Date.now() - job.startedAt) / 1000))}` : job.state === 'failed' ? moteText('操作未完成。检查权限和配置后重试。') : moteText('处理结束')).join('；');
 }
 function render(status: import('./contracts').Status): void {
-  syncHistoryUi.update(status);libraryUi.update(status);memoryTopicsUi.update(status);workActivityUi.update(status);
+  syncHistoryUi.update(status);libraryUi.update(status);workActivityUi.update(status);
   if(currentStatus&&(currentStatus.authorizationGeneration!==status.authorizationGeneration||currentStatus.config.serverUrl!==status.config.serverUrl||currentStatus.config.tokenConfigured!==status.config.tokenConfigured||currentStatus.config.authSignedOut!==status.config.authSignedOut||currentStatus.config.authExpiresAt!==status.config.authExpiresAt)){
     sourceSyncPreview?.close();sourceWorkspace.clear();localSourceRows=[];invalidateSourceEditor();byId<HTMLTextAreaElement>('source-initial-description').value='';byId<HTMLTextAreaElement>('source-initial-description').disabled=true;sourceReadGeneration++;recordsRevision++;closeRecordDetail();byId('records-grid').replaceChildren();byId('record-detail-title').textContent='';byId('record-detail-meta').textContent='';byId('record-detail-text').textContent='';
   }

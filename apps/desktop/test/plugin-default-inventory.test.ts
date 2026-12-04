@@ -7,7 +7,7 @@ import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
 import type {IpcRouter} from '../src/plugin-host/ipc-registry.js';
 import {
   captureChannels, capabilityPublisherChannels, chromeChannels,
-  customPageChannels, desktopJobIds, deviceSettingsChannels, hostChannels,
+  desktopJobIds, deviceSettingsChannels, hostChannels,
   libraryWorkspaceChannels, localStorageBackupChannels, notesChannels, pushChannels,
   sourcesChannels, systemToolsChannels, workHistoryWorkspaceChannels,
 } from '../src/desktop-ipc-channels.js';
@@ -17,7 +17,7 @@ import {
 
 const allGroups = {
   captureChannels, capabilityPublisherChannels, chromeChannels,
-  customPageChannels, deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
+  deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
   localStorageBackupChannels, notesChannels, pushChannels, sourcesChannels,
   systemToolsChannels, workHistoryWorkspaceChannels,
 };

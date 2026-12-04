@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
   captureChannels, capabilityPublisherChannels, chromeChannels,
-  customPageChannels, deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
+  deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
   localStorageBackupChannels, notesChannels, pushChannels, sourcesChannels,
   systemToolsChannels, workHistoryWorkspaceChannels,
 } from './desktop-ipc-channels';
@@ -71,10 +71,6 @@ const api: DesktopApi = {
   selectSourceFiles: mode => ipcRenderer.invoke(sourcesChannels.select, mode),
   confirmSourceFiles: (id, options) => ipcRenderer.invoke(sourcesChannels.confirm, id, options),
   cancelSourceFiles: id => ipcRenderer.invoke(sourcesChannels.cancel, id),
-  memoryTopics: () => ipcRenderer.invoke(libraryWorkspaceChannels.memoryTopics),
-  memoryTopicPage: input => ipcRenderer.invoke(libraryWorkspaceChannels.memoryTopicPage,input),
-  memoryTopicEvidence: (memoryId,evidenceId) => ipcRenderer.invoke(libraryWorkspaceChannels.memoryTopicEvidence,memoryId,evidenceId),
-  memoryTopicDetail: id => ipcRenderer.invoke(libraryWorkspaceChannels.memoryTopicDetail,id),
   centralContent: (cursor,query) => ipcRenderer.invoke(libraryWorkspaceChannels.contentCentral, cursor,query),
   centralContentDetail: (id,offset,image) => ipcRenderer.invoke(libraryWorkspaceChannels.contentCentralDetail,id,offset,image),
   localContent: (offset,query,pendingOnly,limit) => ipcRenderer.invoke(libraryWorkspaceChannels.contentLocal, offset,query,pendingOnly,limit),
@@ -99,13 +95,6 @@ const api: DesktopApi = {
   exportLogs: () => ipcRenderer.invoke(systemToolsChannels.logExport),
   openQuickNote: () => ipcRenderer.invoke(hostChannels.quickNote),
   resizeQuickNote: expanded => ipcRenderer.invoke(hostChannels.quickNoteSize, expanded),
-  customPagePrepare: target => ipcRenderer.invoke(customPageChannels.prepare, target),
-  customPageClaim: claim => ipcRenderer.invoke(customPageChannels.claim, claim),
-  onCustomPageRevoked: callback => {
-    const handler = (_event: Electron.IpcRendererEvent, value: Parameters<typeof callback>[0]) => callback(value);
-    ipcRenderer.on(pushChannels.customPageRevoked, handler);
-    return () => ipcRenderer.removeListener(pushChannels.customPageRevoked, handler);
-  },
   noteDraft: () => ipcRenderer.invoke(notesChannels.draft),
   updateNoteDraft: input => ipcRenderer.invoke(notesChannels.update, input),
   saveNote: input => ipcRenderer.invoke(notesChannels.save, input),

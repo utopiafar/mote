@@ -1,13 +1,12 @@
-/** Mac library workspace plugin: owns local and Central content reading, the
- * capture browser and Memory topics. The renderer receives only the declared
- * owner services. Reads stay bounded; explicit cleanup and native file saves
- * require the separate write grant. */
+/** Mac library workspace plugin: owns local and Central content reading and
+ * the capture browser. The renderer receives only the declared owner services.
+ * Reads stay bounded; explicit cleanup and native file saves require the
+ * separate write grant. */
 import {createHash} from 'node:crypto';
 import {moteText} from '@mote/shared/i18n';
 import type {Config} from '../contracts';
 import {centralContentPage, centralSourceContentPage, localContentDetail, localContentPage} from '../content-library';
 import {browseCaptures, captureDetail, captureImage, type BrowseRequest, type CaptureLocation} from '../capture-browser';
-import {centralMemoryTopicDetail, centralMemoryTopicEvidence, centralMemoryTopicPage, centralMemoryTopics, type TopicQuery} from '../memory-topics';
 import {readCentralContent,readArchivedFile} from '../sync-content';
 import {saveOriginal} from '../save-original';
 import {validateServerUrl} from '../config';
@@ -23,7 +22,6 @@ import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
 /** Owner services split by evidence domain and local mutation authority. */
 export const libraryReadCapability = 'library.read';
 export const libraryWriteCapability='library.write';
-export const memoryReadCapability = 'memory.read';
 
 export {libraryWorkspaceChannels};
 
@@ -70,7 +68,7 @@ export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): 
     async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
       const scope = host.createScope({
         instanceId: 'mote.library-workspace',
-        capabilities: [libraryReadCapability,libraryWriteCapability, memoryReadCapability],
+        capabilities: [libraryReadCapability,libraryWriteCapability],
       });
       scopeSignal=scope.signal;
       const outcome = await host.startPlugin(scope, plugin => {
@@ -153,14 +151,6 @@ export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): 
             if (typeof id !== 'string' || !sources().status().some(row => row.source.id === id)) throw Error('Invalid source');
             return localContentPage(options.queue, sources(), 0, undefined, id);
           }));
-
-        register(libraryWorkspaceChannels.memoryTopics, memoryReadCapability, () => withConnection(config => centralMemoryTopics(config)));
-        register(libraryWorkspaceChannels.memoryTopicPage, memoryReadCapability, args =>
-          withConnection(config => centralMemoryTopicPage(config, args[0] as TopicQuery)));
-        register(libraryWorkspaceChannels.memoryTopicDetail, memoryReadCapability, args =>
-          withConnection(config => centralMemoryTopicDetail(config, args[0] as string)));
-        register(libraryWorkspaceChannels.memoryTopicEvidence, memoryReadCapability, args =>
-          withConnection((config,authorize) => centralMemoryTopicEvidence(config,args[0] as string,args[1] as string,authorize)));
       });
       if (!outcome.started) throw outcome.error;
     },
