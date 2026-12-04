@@ -1,10 +1,10 @@
 import ts from 'typescript';
 import {createHash} from 'node:crypto';
-import {existsSync,readFileSync,readdirSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs';
 import {join,relative,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-export const defaultCatalogFile='packages/shared/src/i18n-en.ts';
+export const defaultCatalogFile='packages/shared/i18n/en';
 export const defaultUiDirs=['apps/web/src','apps/desktop/src'];
 export const defaultServerDir='apps/server/src';
 export const defaultPromisesFile='scripts/ui-copy-promises.json';
@@ -44,10 +44,15 @@ function readPromises(path){
 }
 
 function readCatalogKeys(root,file){
- const source=readFileSync(join(root,file),'utf8');
- const start=source.indexOf('= ');
- if(start<0)throw new Error(`${file} does not contain an exported catalog`);
- return Object.keys(JSON.parse(source.slice(start+2).trim().replace(/;$/,''))).filter(key=>/\p{Script=Han}/u.test(key));
+ const target=join(root,file);
+ if(statSync(target).isDirectory()){
+  const keys=[];
+  for(const entry of readdirSync(target).filter(name=>name.endsWith('.json')).sort()){
+   keys.push(...Object.keys(JSON.parse(readFileSync(join(target,entry),'utf8'))));
+  }
+  return keys.filter(key=>/\p{Script=Han}/u.test(key));
+ }
+ return Object.keys(JSON.parse(readFileSync(target,'utf8'))).filter(key=>/\p{Script=Han}/u.test(key));
 }
 
 export function catalogViolations(text,promises){

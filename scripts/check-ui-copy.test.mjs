@@ -14,9 +14,9 @@ const repoRoot=fileURLToPath(new URL('..',import.meta.url));
 function fixture(t,{keys=[],translations={},web='',desktopScript='',html='',server='',promises=[]}={}){
  const root=mkdtempSync(join(tmpdir(),'mote-ui-copy-'));
  t.after(()=>rmSync(root,{recursive:true,force:true}));
- for(const dir of ['packages/shared/src','apps/web/src','apps/desktop/src','apps/server/src','scripts'])mkdirSync(join(root,dir),{recursive:true});
+ for(const dir of ['packages/shared/i18n/en','apps/web/src','apps/desktop/src','apps/server/src','scripts'])mkdirSync(join(root,dir),{recursive:true});
  const catalog=Object.fromEntries(keys.map(key=>[key,translations[key]??`English copy for ${key}`]));
- writeFileSync(join(root,'packages/shared/src/i18n-en.ts'),`export const english: Readonly<Record<string, string>> = ${JSON.stringify(catalog)};\n`);
+ writeFileSync(join(root,'packages/shared/i18n/en/shared.json'),JSON.stringify(catalog,null,2)+'\n');
  writeFileSync(join(root,'apps/web/src/fixture.tsx'),web);
  writeFileSync(join(root,'apps/desktop/src/fixture.ts'),desktopScript);
  writeFileSync(join(root,'apps/desktop/src/fixture.html'),html||'<!doctype html><title>Fixture</title>');
@@ -27,7 +27,7 @@ function fixture(t,{keys=[],translations={},web='',desktopScript='',html='',serv
 
 function writeCatalog(root,keys,translations={}){
  const catalog=Object.fromEntries(keys.map(key=>[key,translations[key]??`English copy for ${key}`]));
- writeFileSync(join(root,'packages/shared/src/i18n-en.ts'),`export const english: Readonly<Record<string, string>> = ${JSON.stringify(catalog)};\n`);
+ writeFileSync(join(root,'packages/shared/i18n/en/shared.json'),JSON.stringify(catalog,null,2)+'\n');
 }
 
 function runCli(root){

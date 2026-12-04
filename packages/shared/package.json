@@ -135,6 +135,63 @@
       "require": "./dist/i18n-all.js",
       "default": "./dist/i18n-all.js"
     },
+    "./i18n-server": {
+      "types": "./dist/i18n-server.d.ts",
+      "import": "./dist/i18n-server.js",
+      "require": "./dist/i18n-server.js",
+      "default": "./dist/i18n-server.js"
+    },
+    "./i18n-desktop": {
+      "types": "./dist/i18n-desktop.d.ts",
+      "import": "./dist/i18n-desktop.js",
+      "require": "./dist/i18n-desktop.js",
+      "default": "./dist/i18n-desktop.js"
+    },
+    "./i18n/web-en": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-en.mjs",
+      "default": "./i18n/web-en.mjs"
+    },
+    "./i18n/web-ja": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-ja.mjs",
+      "default": "./i18n/web-ja.mjs"
+    },
+    "./i18n/web-fr": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-fr.mjs",
+      "default": "./i18n/web-fr.mjs"
+    },
+    "./i18n/web-de": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-de.mjs",
+      "default": "./i18n/web-de.mjs"
+    },
+    "./i18n/web-es": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-es.mjs",
+      "default": "./i18n/web-es.mjs"
+    },
+    "./i18n/web-ru": {
+      "types": "./i18n/catalog.d.mts",
+      "import": "./i18n/web-ru.mjs",
+      "default": "./i18n/web-ru.mjs"
+    },
+    "./i18n/desktop": {
+      "types": "./i18n/catalogs.d.mts",
+      "import": "./i18n/desktop.mjs",
+      "default": "./i18n/desktop.mjs"
+    },
+    "./i18n/server": {
+      "types": "./i18n/catalogs.d.mts",
+      "import": "./i18n/server.mjs",
+      "default": "./i18n/server.mjs"
+    },
+    "./i18n/all": {
+      "types": "./i18n/catalogs.d.mts",
+      "import": "./i18n/all.mjs",
+      "default": "./i18n/all.mjs"
+    },
     "./plugin-i18n": {
       "types": "./dist/plugin-i18n.d.ts",
       "import": "./dist/plugin-i18n.js",
@@ -206,6 +263,39 @@
       ],
       "i18n-all": [
         "dist/i18n-all.d.ts"
+      ],
+      "i18n-server": [
+        "dist/i18n-server.d.ts"
+      ],
+      "i18n-desktop": [
+        "dist/i18n-desktop.d.ts"
+      ],
+      "i18n/web-en": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/web-ja": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/web-fr": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/web-de": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/web-es": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/web-ru": [
+        "i18n/catalog.d.mts"
+      ],
+      "i18n/desktop": [
+        "i18n/catalogs.d.mts"
+      ],
+      "i18n/server": [
+        "i18n/catalogs.d.mts"
+      ],
+      "i18n/all": [
+        "i18n/catalogs.d.mts"
       ],
       "plugin-i18n": [
         "dist/plugin-i18n.d.ts"

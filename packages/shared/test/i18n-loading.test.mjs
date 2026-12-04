@@ -9,7 +9,7 @@ test('Chinese startup never invokes a catalog loader', async () => {
   const i18n = await fresh();
   const loads = [];
   const hook = registerHooks({resolve(specifier, context, next) {
-    if (/i18n-(en|ja|fr|de|es|ru)\.js$/.test(specifier)) {
+    if (/i18n\/web-(en|ja|fr|de|es|ru)(?:\.mjs)?$/.test(specifier)) {
       loads.push(specifier);
       throw Error('Chinese startup must not load catalogs');
     }

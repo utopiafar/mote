@@ -1,16 +1,9 @@
-import '../dist/i18n-all.js';
+import {catalogs} from '../dist/i18n-all.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {english} from '../dist/i18n-en.js';
-import {japanese} from '../dist/i18n-ja.js';
-import {french} from '../dist/i18n-fr.js';
-import {german} from '../dist/i18n-de.js';
-import {spanish} from '../dist/i18n-es.js';
-import {russian} from '../dist/i18n-ru.js';
 import {negotiateLocale,translate,languagePreference,configureLocale,moteText,statusMessage} from '../dist/i18n.js';
 import {MODEL_PROVIDER_PRESETS} from '../dist/model-providers.js';
-const catalogs={en:english,ja:japanese,fr:french,de:german,es:spanish,ru:russian};
+const {en:english,ja:japanese,fr:french}=catalogs;
 
 test('language negotiation handles preferences, region tags, quality and unsupported languages',()=>{
   assert.equal(negotiateLocale(['fr-FR','zh-TW','en-US']),'fr');

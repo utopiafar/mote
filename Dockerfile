@@ -90,6 +90,7 @@ COPY --from=production-deps /app/apps/server/node_modules ./apps/server/node_mod
 COPY --from=build /app/packages/plugin-api/dist ./packages/plugin-api/dist
 COPY --from=build /app/packages/plugin-host/dist ./packages/plugin-host/dist
 COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/packages/shared/i18n ./packages/shared/i18n
 COPY --from=build /app/packages/agent/dist ./packages/agent/dist
 COPY --from=build /app/packages/agent/skills ./packages/agent/skills
 COPY apps/server/src/connectors/cli-runtime.mjs ./apps/server/src/connectors/cli-runtime.mjs
