@@ -88,6 +88,7 @@ android {
     testBuildType = providers.gradleProperty("mote.testBuildType").orElse("debug").get()
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/runtimeAssets"))
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/i18nAssets"))
     lint { abortOnError = true }
 }
 androidComponents {
@@ -118,4 +119,22 @@ val copyRuntimeAssets by tasks.registering(Sync::class) {
     from(rootProject.file("../../licenses")) { into("licenses") }
     into(layout.buildDirectory.dir("generated/runtimeAssets"))
 }
-tasks.named("preBuild").configure { dependsOn(copyRuntimeAssets) }
+val generateI18nAssets by tasks.registering {
+    val locales = listOf("en", "ja", "fr", "de", "es", "ru")
+    val sourceDir = rootProject.file("../../packages/shared/src")
+    val outputDir = layout.buildDirectory.dir("generated/i18nAssets")
+    inputs.files(locales.map { File(sourceDir, "i18n-$it.ts") })
+    outputs.dir(outputDir)
+    doLast {
+        val target = outputDir.get().asFile
+        target.mkdirs()
+        for (locale in locales) {
+            val raw = File(sourceDir, "i18n-$locale.ts").readText(Charsets.UTF_8)
+            val eqIndex = raw.indexOf("= ")
+            require(eqIndex >= 0) { "Invalid i18n catalog source: i18n-$locale.ts" }
+            val json = raw.substring(eqIndex + 2).trim().removeSuffix(";") + "\n"
+            File(target, "i18n-$locale.json").writeText(json, Charsets.UTF_8)
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(copyRuntimeAssets, generateI18nAssets) }

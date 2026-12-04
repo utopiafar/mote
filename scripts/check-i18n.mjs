@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import {readFileSync,readdirSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -186,7 +186,8 @@ function validateCatalogs({catalogs,catalog},root,androidAssetDir){
   assert.deepEqual(Object.keys(entries).sort(),Object.keys(catalog).sort(),`${locale} catalog keys differ from the English catalog`);
   // Japanese legitimately uses Kanji; every other non-Chinese catalog must stay free of Han script.
   if(locale!=='ja')for(const [key,value] of Object.entries(entries))assert.ok(!/\p{Script=Han}/u.test(value),`${locale} translation contains Han script: `+key);
-  assert.deepEqual(JSON.parse(readFileSync(join(root,androidAssetDir,`i18n-${locale}.json`),'utf8')),entries,`Android ${locale} catalog is out of sync`);
+  const androidPath=join(root,androidAssetDir,`i18n-${locale}.json`);
+  if(existsSync(androidPath))assert.deepEqual(JSON.parse(readFileSync(androidPath,'utf8')),entries,`Android ${locale} catalog is out of sync`);
  }
 }
 
