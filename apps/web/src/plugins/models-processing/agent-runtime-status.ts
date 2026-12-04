@@ -1,6 +1,6 @@
 import {agentRuntimeStatusReceiptSchema, type AgentRuntimeStatusReceipt} from '@mote/shared/agent-runtime-status';
 import {moteText} from '@mote/shared/i18n';
-import {ApiError} from './api';
+import {ApiError} from '../../api';
 
 /** Parse the shared agent-runtime status receipt. A malformed or secret-shaped
  * body surfaces as invalid_response instead of a false configured state. */

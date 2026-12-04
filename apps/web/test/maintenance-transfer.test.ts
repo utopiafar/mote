@@ -7,7 +7,7 @@ import {storageStatistics} from '@mote/shared/storage-statistics';
 import {configureLocale} from '@mote/shared/i18n';
 import {Vault} from '../src/plugins/maintenance/Vault';
 import {ContentStorage} from '../src/plugins/maintenance/ContentStorage';
-import {Diagnostics} from '../src/Diagnostics';
+import {Diagnostics} from '../src/features/DiagnosticsView';
 import {ApiError,type Api,type Status} from '../src/api';
 configureLocale(()=> 'zh-CN');
 const state={storage:{captures:2,blobs:0,imageBytes:0,indexing:[],bytes:0},index:{mode:'text'},agent:{},} as unknown as Status;

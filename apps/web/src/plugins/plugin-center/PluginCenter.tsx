@@ -1,9 +1,9 @@
-import {useEffect,useRef,useState,type ReactNode} from 'react';
+import {useEffect,useRef,useState,useSyncExternalStore,type ReactNode} from 'react';
 import {Check,ChevronRight,Package,RefreshCw,Settings2,ShieldCheck,X,ArrowLeft,ArrowRight} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
-import type {MemoryBindingView,MemoryPlanView,PluginBuildView,PluginCatalogEntry,PluginCatalogGroup,PluginCenterView,PluginInstanceView,PluginPackageView,PluginReleasePreview} from '@mote/shared';
+import type {FeatureInventory as Inventory,MemoryBindingView,MemoryPlanView,PluginBuildView,PluginCatalogEntry,PluginCatalogGroup,PluginCenterView,PluginInstanceView,PluginPackageView,PluginReleasePreview} from '@mote/shared';
 import {ApiError,errorMessage,type Api} from '../../api';
-import {FeatureInventory} from '../../FeatureInventory';
+import {webFeatures} from '../../features/registry';
 import {PluginInstanceSurface} from '../../features/runtime';
 import {containDialogFocus} from '../../dialog-focus';
 import {resources} from '../../resource-cache';
@@ -16,13 +16,20 @@ import {useHashChoice} from '../../useHashChoice';
 import {pluginTabFromHash} from '../../route-query';
 import type {Page} from '../../navigation';
 import {PluginConfiguration} from './PluginConfiguration';
-import {MemorySettings} from '../../MemorySettings';
+import {MemorySettings} from './MemorySettings';
 import { Loading, LoadingText } from '../../Loading';
 
 const pluginsPath='/api/plugins',buildsPath='/api/plugin-builds',bindingPath='/api/memory-spaces/default/binding';
 const deniedBindingApis=new WeakSet<Api>();
 type Intent={path:string;method:string;body:Record<string,unknown>;after?:(value:unknown)=>void};
 type Dialog={kind:'install';preview:PluginReleasePreview}|{kind:'configure';package:PluginPackageView;instance?:PluginInstanceView}|{kind:'prepare';plan:MemoryPlanView}|{kind:'stop'}|{kind:'uninstall';package:PluginPackageView};
+
+function FeatureInventory({api}:{api:Api}){
+  const server=useResource<Inventory>(api,'/api/features');
+  useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
+  const browser=webFeatures.registry.inventory(),ids=[...new Set([...(server.data?.features??[]),...browser.features].map(f=>f.id))];
+  return <section className="feature-inventory"><div className="page-heading"><h2>{moteText('已注册能力')}</h2><p>{moteText('关闭展示后，资料和模型权限保留。')}</p></div>{server.error!==undefined&&<p role="alert">{errorMessage(server.error)}</p>}{ids.map(id=><details className="panel panel-pad" key={id}><summary>{id}</summary>{[['server',server.data],['web',browser]].map(([host,inventory])=><div key={String(host)}><h3>{host as string}</h3>{(inventory as Inventory|undefined)?.capabilities.filter(c=>c.featureId===id).map(c=><p key={c.id}><span className="badge">{c.surface}</span> <code>{c.id}</code> · {c.version} · {c.state}</p>)}</div>)}</details>)}</section>;
+}
 
 function Modal({title,close,opener,children,busy}:{title:string;close:()=>void;opener:HTMLElement|null;children:ReactNode;busy:boolean}){
  const ref=useRef<HTMLElement>(null);
@@ -200,7 +207,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
    </div><small>{moteText('失败或取消后保留现用方案。历史迁移不扩大授权。')}</small></section>}
    </>}
   </>}
-  <details className="plugin-advanced plugin-inventory" onToggle={event=>setShowInventory(event.currentTarget.open)}><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('核验与恢复')}</summary>{mode==='plugins'&&<><p>{moteText('核心组件随中央分发，必要依赖不能在此关闭。')}</p><BuildStatus builds={builds}/>{showInventory&&<FeatureInventory api={api} embedded/>}</>}{mode==='memory'&&binding&&<><details className="plugin-advanced"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('高级：当前模块与绑定')}</summary><dl className="plugin-facts">{binding.modules.map(module=><div key={module.stage}><dt>{moduleLabel(module.stage)}</dt><dd>{module.name} · {capabilityLabel(module.state)}{module.instanceId&&<small>{module.instanceId}</small>}{module.reason&&<small>{module.reason}</small>}</dd></div>)}<div><dt>{moteText('绑定版本')}</dt><dd>{binding.revision} · {moteText('绑定代次 {0}',binding.generation)}</dd></div></dl><p>{moteText('独立审查与授权由 Mote 保留。只展示实际注册与核验过的模块。')}</p></details></>}</details>
+  <details className="plugin-advanced plugin-inventory" onToggle={event=>setShowInventory(event.currentTarget.open)}><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('核验与恢复')}</summary>{mode==='plugins'&&<><p>{moteText('核心组件随中央分发，必要依赖不能在此关闭。')}</p><BuildStatus builds={builds}/>{showInventory&&<FeatureInventory api={api}/>}</>}{mode==='memory'&&binding&&<><details className="plugin-advanced"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('高级：当前模块与绑定')}</summary><dl className="plugin-facts">{binding.modules.map(module=><div key={module.stage}><dt>{moduleLabel(module.stage)}</dt><dd>{module.name} · {capabilityLabel(module.state)}{module.instanceId&&<small>{module.instanceId}</small>}{module.reason&&<small>{module.reason}</small>}</dd></div>)}<div><dt>{moteText('绑定版本')}</dt><dd>{binding.revision} · {moteText('绑定代次 {0}',binding.generation)}</dd></div></dl><p>{moteText('独立审查与授权由 Mote 保留。只展示实际注册与核验过的模块。')}</p></details></>}</details>
   {notice&&<p className="notice" role="status">{notice}</p>}
   {dialog&&<Modal title={dialog.kind==='install'?moteText('安装预览'):dialog.kind==='configure'?moteText('配置实例'):dialog.kind==='prepare'?moteText('更换方案预览'):dialog.kind==='uninstall'?moteText('卸载安装包'):moteText('立即停止自动记忆')} close={close} busy={busy} opener={opener.current}>
    {error&&<p className="notice error" role="alert">{error}{retry&&<button className="text-button" disabled={busy} onClick={()=>void execute(retry)}>{moteText('重试同一请求')}</button>}</p>}

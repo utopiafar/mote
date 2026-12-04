@@ -4324,7 +4324,6 @@ export const spanish: Readonly<Record<string, string>> = {
   "已发布资料": "Materiales publicados",
   "暂无处理任务": "Aún no hay tareas de procesamiento",
   "查看聚合正文": "Ver transcripción consolidada",
-  "功能插件": "Plugins de funciones",
   "关闭展示后，资料和模型权限保留。": "Estas capacidades provienen de los registros activos del host. Desactivar una vista no elimina materiales ni cambia los permisos del modelo.",
   "正文": "Contenido",
   "来源与处理": "Origen y procesamiento",

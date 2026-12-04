@@ -1,8 +1,8 @@
 import {ChevronRight} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {ApiError,type Api} from './api';
-import {connectorFailure,useSourceConnectorStyle,useConnectorDraft} from './source-connectors-ui';
+import {ApiError,type Api} from '../../api';
+import {connectorFailure,useSourceConnectorStyle,useConnectorDraft} from '../../source-connectors-ui';
 type Resource={uri:string;name:string};
 type Intent={sourceId:string;url:string;name:string;token:string;description:string;resourceUris:string[];registered:boolean;contextSaved:boolean};
 export function McpImportSettings({api,refresh}:{api:Api;refresh:()=>Promise<void>}){

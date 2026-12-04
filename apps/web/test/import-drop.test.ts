@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {configureLocale} from '@mote/shared/i18n';
 import {FILE_MAX_BYTES} from '@mote/shared';
-import {readImportDrop} from '../src/import-drop.js';
+import {readImportDrop} from '../src/plugins/intake/import-drop.js';
 configureLocale(()=> 'zh-CN');
 const fileEntry=(name:string,text=name)=>({name,isFile:true,isDirectory:false,file:(done:(file:File)=>void)=>done(new File([text],name,{type:'text/plain',lastModified:123}))}) as unknown as FileSystemFileEntry;
 function directory(name:string,batches:FileSystemEntry[][]):FileSystemDirectoryEntry{

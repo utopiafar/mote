@@ -4324,7 +4324,6 @@ export const french: Readonly<Record<string, string>> = {
   "已发布资料": "Documents publiés",
   "暂无处理任务": "Aucune tâche de traitement pour le moment",
   "查看聚合正文": "Lire la transcription assemblée",
-  "功能插件": "Modules fonctionnels",
   "关闭展示后，资料和模型权限保留。": "Ces capacités proviennent des enregistrements actifs de l'hôte. Désactiver une vue ne supprime pas les documents et ne modifie pas les autorisations du modèle.",
   "正文": "Contenu",
   "来源与处理": "Origine et traitement",

@@ -3,7 +3,7 @@ import {ArchivedFileReader} from '../reader';
 import {ImportInstructions} from '../../ImportInstructions';
 import {formatEvidenceRef,commonFailureMessage,httpStatusMessage} from '@mote/shared';
 import {importQueue,validateImportFiles,type ImportQueueEntry} from './import-queue';
-import {readImportDrop} from '../../import-drop';
+import {readImportDrop} from './import-drop';
 import {ImportQueueRow,ImportQueueDetail} from './ImportQueueEntry';
 import { moteText } from '@mote/shared/i18n';
 import React,{useContext,useEffect,useLayoutEffect,useState,useRef,useSyncExternalStore} from 'react';

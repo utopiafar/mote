@@ -1,9 +1,8 @@
 import {moteText} from '@mote/shared/i18n';
 import {useEffect,useMemo,type ReactNode} from 'react';
 import type {Api} from '../../api';
-import type {PageEntry,PageProps} from '../../features/types';
+import type {PageProps} from '../../features/types';
 import {MaintenanceFrame} from '../../MaintenanceFrame';
-import type {BuiltinWebPlugin} from '../types';
 import {ContentStorage} from './ContentStorage';
 import {MaintenanceContext} from './context';
 import {MaintenanceController,createMaintenanceController} from './controller';
@@ -70,16 +69,6 @@ export function MaintenancePage({api,children}:{api:Api;children:ReactNode}){
   return <MaintenanceContext.Provider value={plugin.context}>{children}</MaintenanceContext.Provider>;
 }
 
-const storagePages:PageEntry[]=[
-  {id:'vault',route:'system/storage',get label(){return moteText('存储与备份');},section:'system',order:6,featureId:'mote.storage',render:({api,status,refresh,disconnect}:PageProps)=>status?<><MaintenanceStyles/><MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}><ContentStorage api={api} onChange={refresh}/></Vault></MaintenanceFrame></MaintenancePage></>:null},
-  {id:'statistics',route:'system',get label(){return moteText("运行状态与空间");},section:'system',order:0,featureId:'mote.storage',render:({api,onPage}:PageProps)=><><MaintenanceStyles/><MaintenancePage api={api}><StorageStatistics api={api} onUsage={()=>onPage("usage")}/></MaintenancePage></>},
-];
-
-const usagePages:PageEntry[]=[
-  {id:'usageStatistics',route:'system/usage-statistics',get label(){return moteText('使用统计');},section:'system',order:5,featureId:'mote.usage',render:({api,onOpen}:PageProps)=><><MaintenanceStyles/><link rel="stylesheet" href={statisticsStyle} precedence="default"/><MaintenancePage api={api}><UsageStatistics api={api} onOpen={onOpen}/></MaintenancePage></>},
-  {id:'usage',route:'system/usage',label:moteText('用量与费用'),section:'system',order:5,featureId:'mote.usage',render:({api}:PageProps)=><><MaintenanceStyles/><MaintenancePage api={api}><Usage api={api}/></MaintenancePage></>},
-];
-
 const maintenanceStyles=[
   new URL('../../owner-maintenance.css?no-inline',import.meta.url).href,
   new URL('../../settings-ui.css?no-inline',import.meta.url).href,
@@ -87,7 +76,15 @@ const maintenanceStyles=[
 const statisticsStyle=new URL('../../usage-statistics.css?no-inline',import.meta.url).href;
 function MaintenanceStyles(){return <>{maintenanceStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
-/** The maintenance package keeps the former storage and usage package
- * identities; both contributions share the same durable transfer controller. */
-export const storage:BuiltinWebPlugin={id:'mote.storage',pages:storagePages};
-export const usage:BuiltinWebPlugin={id:'mote.usage',pages:usagePages};
+export function VaultView({api,status,refresh,disconnect}:PageProps){
+  return status?<><MaintenanceStyles/><MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}><ContentStorage api={api} onChange={refresh}/></Vault></MaintenanceFrame></MaintenancePage></>:null;
+}
+export function StatisticsView({api,onPage}:PageProps){
+  return <><MaintenanceStyles/><MaintenancePage api={api}><StorageStatistics api={api} onUsage={()=>onPage("usage")}/></MaintenancePage></>;
+}
+export function UsageStatisticsView({api,onOpen}:PageProps){
+  return <><MaintenanceStyles/><link rel="stylesheet" href={statisticsStyle} precedence="default"/><MaintenancePage api={api}><UsageStatistics api={api} onOpen={onOpen}/></MaintenancePage></>;
+}
+export function UsageView({api}:PageProps){
+  return <><MaintenanceStyles/><MaintenancePage api={api}><Usage api={api}/></MaintenancePage></>;
+}

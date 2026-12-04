@@ -1,11 +1,11 @@
-import {MediaPreparation} from './MediaPreparation';
+import {MediaPreparation} from '../../MediaPreparation';
 import { useEffect, useRef, useState } from 'react';
-import { useResource } from './useResource';
-import { processingState } from './processing-state';
-import { useUnsavedChanges } from './unsaved';
+import { useResource } from '../../useResource';
+import { processingState } from '../../processing-state';
+import { useUnsavedChanges } from '../../unsaved';
 import { moteText } from '@mote/shared/i18n';
-import { ApiError,type Api, errorMessage } from './api';
-import {invalidateConfiguration} from './configuration-cache';
+import { ApiError,type Api, errorMessage } from '../../api';
+import {invalidateConfiguration} from '../../configuration-cache';
 import type { ProcessingProfile } from '@mote/shared';
 type Settings = {
     providerRevision: string;

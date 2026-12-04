@@ -1,7 +1,7 @@
 import { useResource } from '../../useResource';
 import { readResource, resources } from '../../resource-cache';
 import { moteText } from '@mote/shared/i18n';
-import { connectionQrDataUrl } from '../../connection-qr';
+import { connectionQrDataUrl } from './connection-qr';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check, ChevronRight, Copy, Diamond, Download, Link2, Plus, QrCode, RefreshCw, ShieldCheck, Unplug, X ,Laptop,Smartphone} from 'lucide-react';
 import { connectionServerUrl, pageHash, type ActionConnectorChoice, type ConnectionInvitation, type ServerConfiguration } from '@mote/shared';

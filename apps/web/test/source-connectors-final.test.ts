@@ -7,7 +7,7 @@ import {ApiError,type Api} from '../src/api.js';
 import {resources} from '../src/resource-cache.js';
 import {GoogleCalendarSettings} from '../src/plugins/sources/GoogleCalendarSettings.js';
 import {Gmail} from '../src/plugins/sources/Gmail.js';
-import {McpImportSettings} from '../src/McpImportSettings.js';
+import {McpImportSettings} from '../src/plugins/sources/McpImportSettings.js';
 import {LarkSettings} from '../src/plugins/sources/LarkSettings.js';
 import {RecordingConnection} from '../src/RecordingsSettings.js';
 configureLocale(()=> 'zh-CN');

@@ -7,7 +7,7 @@ import {TrustedGithubPluginInstall} from '../plugins/plugin-center/TrustedGithub
 import {ActivityOverview} from '../plugins/work';
 import {ProcessingStatus} from '../plugins/models-processing';
 
-const Diagnostics = React.lazy(()=>import('../Diagnostics').then(module=>({default:module.Diagnostics})));
+const Diagnostics = React.lazy(()=>import('./DiagnosticsView').then(module=>({default:module.Diagnostics})));
 const diagnosticsStyles=[
   new URL('../owner-maintenance.css?no-inline',import.meta.url).href,
   new URL('../settings-ui.css?no-inline',import.meta.url).href,

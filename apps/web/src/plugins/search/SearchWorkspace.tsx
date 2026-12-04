@@ -8,7 +8,7 @@ import {useDiscoveryState} from '../../DiscoveryLink';
 import {featureRequirementsAvailable,pageHash,sourceItemKinds} from '@mote/shared';
 import {MemoryDetailPage} from '../../plugins/memory/Memories';
 import {ChevronRight,ArrowRight,ArrowUpRight,Brain} from 'lucide-react';
-import {useWorkspaceStyle} from '../../workspace-final-style';
+import {useWorkspaceStyle} from './workspace-final-style';
 import {materialTextExcerpt} from '../../material-preview-text';
 import type {Material} from '../../Materials';
 import {LibraryBrowseLayout,LibraryMaterialRow} from '../library/LibraryBrowse';

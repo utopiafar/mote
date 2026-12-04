@@ -9,7 +9,7 @@ test('view imports leave the host empty until application bootstrap; repeated st
   const runtime = await import('../src/features/runtime.js');
   await import('../src/plugins/library/Archive.js');
   await import('../src/Materials.js');
-  await import('../src/FeatureInventory.js');
+  await import('../src/plugins/plugin-center/PluginCenter.js');
   assert.deepEqual(webFeatures.registry.inventory().features, [], 'a detail helper must not start unrelated builtin features');
   assert.deepEqual(webFeatures.pages(), []);
   assert.deepEqual(webFeatures.collections(), []);

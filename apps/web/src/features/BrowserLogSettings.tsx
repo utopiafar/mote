@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {initializeBrowserLogging,readBrowserLogPolicy,saveBrowserLogPolicy,type BrowserLogPolicy} from './logger';
-import {browserLogWriteFailed,readStoredBrowserLogs} from './browser-log-store';
+import {initializeBrowserLogging,readBrowserLogPolicy,saveBrowserLogPolicy,type BrowserLogPolicy} from '../logger';
+import {browserLogWriteFailed,readStoredBrowserLogs} from '../browser-log-store';
 
 export function BrowserLogSettings({profile}:{profile?:string}) {
   const [policy,setPolicy]=useState<BrowserLogPolicy>(readBrowserLogPolicy);

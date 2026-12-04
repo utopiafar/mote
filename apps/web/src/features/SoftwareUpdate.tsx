@@ -1,8 +1,8 @@
 import {ArrowRight,ArrowUpRight} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
 import {useEffect,useState} from 'react';
-import {type Api,errorMessage} from './api';
-import {version as packageVersion} from '../package.json';
+import {type Api,errorMessage} from '../api';
+import {version as packageVersion} from '../../package.json';
 declare const __MOTE_WEB_VERSION__: string;
 export function SoftwareUpdate({api}:{api:Api}) {
  const [version,setVersion]=useState(''),[error,setError]=useState(''),[loading,setLoading]=useState(true),[revision,setRevision]=useState(0);

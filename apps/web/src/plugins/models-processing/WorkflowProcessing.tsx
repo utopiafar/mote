@@ -1,11 +1,11 @@
-import {ListPagination,useCursorPages} from './ListPagination';
+import {ListPagination,useCursorPages} from '../../ListPagination';
 import {useEffect,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {type Api,errorMessage} from './api';
-import type {Page} from './navigation';
+import {type Api,errorMessage} from '../../api';
+import type {Page} from '../../navigation';
 
 import type {ProcessingJobView as Job,ProcessingView as View} from '@mote/shared';
-import { Loading } from './Loading';
+import { Loading } from '../../Loading';
 const states:Record<string,string> = {waiting:'等待处理',running:'运行中',blocked:'受阻',failed:'失败',cancelled:'已取消',succeeded:'完成',stale:'来源变化待重验'};
 const reasons:Record<string,string> = {dependency_failed:'依赖步骤未完成，先检查上游任务',processor_version_unavailable:'处理器版本不可用',processing_disabled:'处理队列已停用',cancelled:'已取消',lease_expired:'运行中断，等待恢复'};
 export function WorkflowProcessing({api,extensions=false,embedded=false,onNavigate}:{api:Api;extensions?:boolean;embedded?:boolean;onNavigate:(page:Page)=>void}) {
