@@ -19,7 +19,7 @@ import {webFeatures} from '../src/features/registry.js';
 import {FeaturePage} from '../src/features/runtime.js';
 import type {PageProps} from '../src/features/types.js';
 import {readPage, workspaceNavigation, type Page} from '../src/navigation.js';
-import {QuickNoteDialog} from '../src/plugins/notes/index.js';
+import {QuickNoteDialog} from '../src/plugins/notes/QuickNoteDialog.js';
 import {NavStateContext, useNavStateRead} from '../src/use-nav-state.js';
 import {WorkspaceSidebar} from '../src/WorkspaceSidebar.js';
 import {canonicalDestination, workspaceHash} from '../src/workspace-route.js';

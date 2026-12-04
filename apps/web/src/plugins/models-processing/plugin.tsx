@@ -16,7 +16,7 @@ const modelStyles=[
 ];
 function ModelStyles(){return <>{modelStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
-const pages:PageEntry[]=[
+export const pages:PageEntry[]=[
   {
     id:'settings',
     route:'system/models',
@@ -29,7 +29,7 @@ const pages:PageEntry[]=[
   },
 ];
 
-const processingPages:PageEntry[]=[
+export const processingPages:PageEntry[]=[
   {
     id:'processing',
     route:'system/processing',

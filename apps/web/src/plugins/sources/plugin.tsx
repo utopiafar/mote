@@ -10,7 +10,7 @@ const loadSourceCatalog=()=>import('./SourceCatalog').then(module=>({default:mod
 const loadLarkSettings=()=>import('./LarkSettings').then(module=>({default:module.LarkSettings}));
 const loadConnections=()=>import('./Connections').then(module=>({default:module.Connections}));
 const loadDevicePairing=()=>import('./Connections').then(module=>({default:module.DevicePairing}));
-const loadConnectionWorkspace=()=>import('./index').then(module=>({default:(props:PageProps)=>module.sources.pages!.find(entry=>entry.id==='sources')!.render(props)}));
+const loadConnectionWorkspace=()=>import('./ConnectionsPage').then(module=>({default:module.ConnectionWorkspace}));
 const preload=(loader:()=>Promise<unknown>)=>()=>{void loader().catch(()=>undefined);};
 const SourceCatalog=React.lazy(loadSourceCatalog);
 const LarkSettings=React.lazy(loadLarkSettings);
@@ -26,7 +26,7 @@ const connectionStyles=[
 ];
 function PageStyles(){return <>{connectionStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
-const pages:PageEntry[]=[
+export const pages:PageEntry[]=[
   {
     id:'sourceCatalog',
     route:connectionCatalogRoute,
@@ -46,7 +46,7 @@ const pages:PageEntry[]=[
     order:0,
     featureId:'mote.sources',
     preload:preload(loadConnectionWorkspace),
-    render:(props:PageProps)=><ConnectionWorkspace {...props}/>,
+    render:(props:PageProps)=><><PageStyles/><ConnectionWorkspace {...props}/></>,
   },
   {
     id:'lark',
@@ -62,7 +62,7 @@ const pages:PageEntry[]=[
 
 export const sources:BuiltinWebPlugin={id:'mote.sources',pages};
 
-const connectionsPages:PageEntry[]=[
+export const connectionsPages:PageEntry[]=[
   {
     id:'connections',
     route:aiAccessRoute,

@@ -191,3 +191,24 @@ test('ME1-08: deletion confirmation keeps the D28 promise and uses the existing 
  await click(d,'确认删除');
  assert.equal(deleted,true);
 });
+
+test('assistant memory route honors ?memory= and ?memorySource= parameters',async t=>{
+ const{root,d,w}=await fixture(t);
+ const captureId='30000000-0000-4000-8000-000000000001';
+ w.history.replaceState(null,'','#/assistant/memory?memory='+ids.standing);
+ const owner=api(path=>{
+  if(path.startsWith('/api/memories/'+ids.standing+'?'))return standing;
+  if(path.startsWith('/api/capture-browser/'+captureId))return {id:captureId,source:'note',capturedAt:at,windowTitle:'Generated route capture',libraryVersion:'v1',ocrText:'Generated body'};
+  if(path==='/api/memory-recipes')return {items:[]};
+  return undefined;
+ },()=>base) as Api;
+ await render(root,owner);
+ assert.match(d.querySelector('.memory-detail h2')?.textContent??'',/早上 9 点前不排会/);
+ await click(d,'返回');
+ assert.equal(w.location.hash,'#/assistant/memory');
+ await act(async()=>{
+  w.history.replaceState(null,'','#/assistant/memory?'+new URLSearchParams({memorySource:'capture:'+captureId}));
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+ });
+ assert.match(d.querySelector('.memory-work-scope-notice')?.textContent??'',/Generated route capture/);
+});

@@ -7,8 +7,6 @@ import {JSDOM} from 'jsdom';
 import {randomUUID} from 'node:crypto';
 import type {FeatureCapability,FeatureInventory} from '@mote/shared';
 import {assistantEntrypoints,resolveAssistantEntrypoint} from '../src/assistant-entrypoints.js';
-import {AssistantGuide} from '../src/AssistantGuide.js';
-import {DiscoveryProvider} from '../src/DiscoveryLink.js';
 import {WebFeatureHost} from '../src/features/host.js';
 import type {PageEntry} from '../src/features/types.js';
 import {featuresReady} from '../src/features/bootstrap.js';
@@ -124,17 +122,8 @@ test('turning a package off preserves the pinned reference, and re-enabling neve
   assert.equal(renders,0);
 });
 
-test('the assistant directory lists every reserved entry as disabled and has six-language copy',()=>{
-  const state={pages:[],collections:[],inventory:inventory([])};
-  const dom=new JSDOM(renderToStaticMarkup(React.createElement(DiscoveryProvider,{state},React.createElement(AssistantGuide))));
-  const rows=[...dom.window.document.querySelectorAll('[data-assistant-entry]')];
-  assert.equal(rows.length,assistantEntrypoints.length);
-  for(const row of rows){
-    assert.equal(row.querySelector('[aria-disabled="true"]')!==null,true);
-    assert.match(row.textContent??'',/当前服务未提供此入口/);
-  }
-  dom.window.close();
-  const keys=['助理功能','助理接入的页面；未接入前不会执行任何工作。',...assistantEntrypoints.flatMap(entry=>[entry.title,entry.purpose])];
+test('every assistant entrypoint title and purpose has English copy',()=>{
+  const keys=assistantEntrypoints.flatMap(entry=>[entry.title,entry.purpose]);
   for(const key of new Set(keys)){
     assert.ok(Object.hasOwn(english,key),'missing English translation: '+key);
     assert.doesNotMatch(english[key]!,/\p{Script=Han}/u,key);

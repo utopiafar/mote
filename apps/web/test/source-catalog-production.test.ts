@@ -13,7 +13,7 @@ import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 import type {RecordingProvider} from '../../server/src/connectors/recordings.js';
 import {recordingManifest} from '../../server/src/plugins/recording-sources.js';
 import type {Api} from '../src/api.js';
-import {pages as sourcePages} from '../src/plugins/sources/index.js';
+import {pages as sourcePages} from '../src/plugins/sources/plugin.js';
 import {webFeatures} from '../src/features/registry.js';
 import type {PageEntry,PageProps} from '../src/features/types.js';
 

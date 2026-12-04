@@ -14,8 +14,8 @@ import type {RecordingProvider} from '../../server/src/connectors/recordings.js'
 import type {Api} from '../src/api.js';
 import {webFeatures} from '../src/features/registry.js';
 import type {PageEntry,PageProps} from '../src/features/types.js';
-import {connectionsPages,pages as sourcePages} from '../src/plugins/sources/index.js';
-import {pages as libraryPages} from '../src/plugins/library/index.js';
+import {connectionsPages,pages as sourcePages} from '../src/plugins/sources/plugin.js';
+import {pages as libraryPages} from '../src/plugins/library/plugin.js';
 import {
   sourcePluginBound,
   sourcePluginFor,

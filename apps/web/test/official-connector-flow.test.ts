@@ -13,7 +13,7 @@ import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 import {createApi,type Api} from '../src/api.js';
 import {SourceCatalog} from '../src/plugins/sources/SourceCatalog.js';
 import {Sources} from '../src/plugins/sources/Sources.js';
-import {pages as sourcePages,connectionsPages} from '../src/plugins/sources/index.js';
+import {pages as sourcePages,connectionsPages} from '../src/plugins/sources/plugin.js';
 import {webFeatures} from '../src/features/registry.js';
 import {resources} from '../src/resource-cache.js';
 import {LARK_VERSION,type LarkRunner} from '../../server/src/connectors/lark-cli.js';

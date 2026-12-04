@@ -14,7 +14,7 @@ import { featuresReady } from '../src/features/bootstrap.js';
 import { webFeatures } from '../src/features/registry.js';
 import { FeaturePanels } from '../src/features/runtime.js';
 import {WebFeatureHost} from '../src/features/host.js';
-import {ownerQuestionPanels} from '../src/features/owner-questions.js';
+import {ownerQuestionPanels} from '../src/plugins/owner-questions.js';
 import {modelView} from './fixtures/model-settings.js';
 
 configureLocale(()=> 'zh-CN');

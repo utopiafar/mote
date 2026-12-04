@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {JSDOM} from 'jsdom';
-import {isSettingsContext,primaryDestination,parentDestination,WorkspaceNavigation,SettingsLanding} from '../src/WorkspaceNavigation.js';
+import {isSettingsContext,primaryDestination,parentDestination,WorkspaceNavigation} from '../src/WorkspaceNavigation.js';
+import {SettingsDirectory} from '../src/features/system.js';
+import type {Api} from '../src/api.js';
+import type {PageProps} from '../src/features/types.js';
 import {webFeatures} from '../src/features/registry.js';
 import {configureLocale} from '@mote/shared/i18n';
 import {pageRoutes} from '@mote/shared';
@@ -26,6 +29,8 @@ test('the root resolves to Chat while retired pages stay unavailable', async t=>
  }
 });
 
+const settingsProps=(onPage:(page:string)=>void):PageProps=>({api:{request:()=>new Promise(()=>{}),setAgentTimeout:()=>{}} as unknown as Api,onPage} as PageProps);
+
 test('registered assistant pages keep their workspace return and stay outside Settings',async t=>{
  const featureId='mote.assistant';
  const fiber=await webFeatures.install({id:featureId,version:'1',components:[]},
@@ -39,7 +44,7 @@ test('registered assistant pages keep their workspace return and stay outside Se
   assert.equal(parentDestination(entry.pageId),ownWorkspace?undefined:'ask');
   assert.equal(isSettingsContext(entry.pageId),false,entry.pageId);
  }
- const settings=renderToStaticMarkup(React.createElement(SettingsLanding,{onPage:()=>{}}));
+ const settings=renderToStaticMarkup(React.createElement(SettingsDirectory,settingsProps(()=>{})));
  for(const entry of assistantEntrypoints)assert.equal(settings.includes(entry.title),false,entry.pageId);
 });
 
@@ -56,7 +61,7 @@ test('the legacy Coding page stays under Library and has a Library parent withou
  const d=new JSDOM(renderToStaticMarkup(React.createElement(WorkspaceNavigation,{page:'coding',onPage:()=>{}}))).window.document;
  assert.equal(d.querySelector('button[aria-label="返回资料库"]')?.textContent,'返回上级');
  assert.equal(d.querySelector('select'),null,'a legacy-only route does not add a new tool dropdown');
- const settings=renderToStaticMarkup(React.createElement(SettingsLanding,{onPage:()=>{}}));
+ const settings=renderToStaticMarkup(React.createElement(SettingsDirectory,settingsProps(()=>{})));
  assert.doesNotMatch(settings,/Generated Coding status/);
 });
 
@@ -86,16 +91,16 @@ test('fixed Settings cards react to page disposal and restoration without invoki
   previous.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
  }
  const {createRoot}=await import('react-dom/client'),root=createRoot(dom.window.document.getElementById('root')!),destinations:string[]=[];
- const install=()=>webFeatures.install({id:'generated.settings-destination',version:'1',components:[]},[{surface:'page',entry:{id:'settings',route:'system/models',label:'Generated models',featureId:'generated.settings-destination',render:()=>null}}]);
+ const install=()=>webFeatures.install({id:'generated.settings-destination',version:'1',components:[]},[{surface:'page',entry:{id:'agentView',route:'connections/agent',label:'Generated agent view',featureId:'generated.settings-destination',render:()=>null}}]);
  let registration=await install();
  t.after(async()=>{await act(async()=>root.unmount());await registration.dispose();for(const [key,value] of previous){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}dom.window.close();});
- const modelCard=()=>Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('.settings-directory-rows button')).find(button=>button.querySelector('strong')?.textContent==='模型与服务')!;
- await act(async()=>root.render(React.createElement(SettingsLanding,{onPage:page=>destinations.push(page)})));
- assert.equal(modelCard().disabled,false);await act(async()=>modelCard().click());assert.deepEqual(destinations,['settings']);
+ const agentCard=()=>Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('.settings-directory-rows button')).find(button=>button.querySelector('strong')?.textContent==='Agent 能看到什么')!;
+ await act(async()=>root.render(React.createElement(SettingsDirectory,settingsProps(page=>destinations.push(page)))));
+ assert.equal(agentCard().disabled,false);await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView']);
  await act(async()=>registration.dispose());
- assert.equal(modelCard().disabled,true);assert.equal(modelCard().querySelector('strong')?.textContent,'模型与服务');assert.match(modelCard().textContent??'',/当前服务未提供此入口/);
- await act(async()=>modelCard().click());assert.deepEqual(destinations,['settings']);assert.equal(dom.window.location.hash,'#/preferences');
+ assert.equal(agentCard().disabled,true);assert.equal(agentCard().querySelector('strong')?.textContent,'Agent 能看到什么');assert.match(agentCard().textContent??'',/当前服务未提供此入口/);
+ await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView']);assert.equal(dom.window.location.hash,'#/preferences');
  await act(async()=>{registration=await install();});
- assert.equal(modelCard().disabled,false);assert.doesNotMatch(modelCard().textContent??'',/当前服务未提供此入口/);
- await act(async()=>modelCard().click());assert.deepEqual(destinations,['settings','settings']);
+ assert.equal(agentCard().disabled,false);assert.doesNotMatch(agentCard().textContent??'',/当前服务未提供此入口/);
+ await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView','agentView']);
 });

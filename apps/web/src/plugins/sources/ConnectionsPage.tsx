@@ -10,7 +10,10 @@ import {AiAccessOverview} from '../agent-access/AiAccessOverview';
 import {
   connectionReadState, connectionTarget, refreshConnections, servicesPath, setConnectionEnabled, sourcesPath, type ConnectionTarget,
 } from './connection-services';
+import type {PageProps} from '../../features/types';
+import {useHashChoice} from '../../useHashChoice';
 import {OnboardingScan} from './OnboardingScan';
+import {readSetup, readSource, Sources} from './Sources';
 
 export const connectionCatalogRoute = pageRoutes.connections + '/add';
 
@@ -148,4 +151,12 @@ export function ConnectionsPage({api}: {api: Api}) {
       <OnboardingScan api={api} sources={sourceItems} disabled={sources.loading || Boolean(sources.error)}/>
     </> : !loading && !sources.error && <p className="connection-empty" role="status">{moteText('还没有连接')}</p>)}
   </section>;
+}
+
+export function ConnectionWorkspace({api, onOpen, onPage}: PageProps) {
+  const [source] = useHashChoice('sourceId', readSource);
+  const [setup] = useHashChoice('setup', readSetup);
+  return source || setup
+    ? <Sources api={api} onOpen={onOpen} onImport={() => onPage('imports')}/>
+    : <ConnectionsPage api={api}/>;
 }
