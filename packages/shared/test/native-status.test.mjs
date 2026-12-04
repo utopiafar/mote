@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {captureStatus,captureStatusRow,captureStatusTable,nativeStatusView} from '../dist/native-status.js';
 import {heartbeatSchema} from '../dist/index.js';
-import {english} from '../dist/i18n-en.js';
+import catalogs from '../i18n/all.mjs';
+const english=catalogs.en;
 const fixture=JSON.parse(readFileSync(new URL('../../../adapters/ui/fixtures/native-status.json',import.meta.url),'utf8'));
 for(const row of fixture)test(row.name,()=>assert.deepEqual(nativeStatusView(row.facts),row.expected));
 

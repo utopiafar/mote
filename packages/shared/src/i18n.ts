@@ -42,12 +42,12 @@ type CatalogLocale = Exclude<Locale, 'zh-CN'>;
 type Catalog = Readonly<Record<string, string>>;
 const catalogs: Partial<Record<CatalogLocale, Catalog>> = {};
 const loaders: Record<CatalogLocale, () => Promise<Catalog>> = {
-  en: () => import('./i18n-en.js').then(m => m.english),
-  ja: () => import('./i18n-ja.js').then(m => m.japanese),
-  fr: () => import('./i18n-fr.js').then(m => m.french),
-  de: () => import('./i18n-de.js').then(m => m.german),
-  es: () => import('./i18n-es.js').then(m => m.spanish),
-  ru: () => import('./i18n-ru.js').then(m => m.russian),
+  en: () => import('@mote/shared/i18n/web-en').then(m => m.default),
+  ja: () => import('@mote/shared/i18n/web-ja').then(m => m.default),
+  fr: () => import('@mote/shared/i18n/web-fr').then(m => m.default),
+  de: () => import('@mote/shared/i18n/web-de').then(m => m.default),
+  es: () => import('@mote/shared/i18n/web-es').then(m => m.default),
+  ru: () => import('@mote/shared/i18n/web-ru').then(m => m.default),
 };
 let messageSources: Map<string, string> | undefined;
 export function registerCatalog(locale: CatalogLocale, catalog: Catalog): void {

@@ -557,7 +557,7 @@ async function stageCentralDependencies(artifact) {
     ['@mote/plugin-api', 'packages/plugin-api', []],
     ['@mote/plugin-host', 'packages/plugin-host', []],
     ['@mote/plugin-sdk', 'packages/plugin-sdk', []],
-    ['@mote/shared', 'packages/shared', []],
+    ['@mote/shared', 'packages/shared', ['i18n']],
     ['@mote/agent', 'packages/agent', ['skills']],
   ]) await copyWorkspaceModule(artifact, name, folder, extras);
 }

@@ -1,4 +1,4 @@
-import '@mote/shared/i18n-all';
+import '@mote/shared/i18n-desktop';
 import {appearancePreference,resolveColorScheme,linearUiTheme,type AppearancePreference} from '@mote/shared';
 import { connectionToken, loginRequest, loginVerifier } from './login-session';
 import { SyncHistory } from './sync-history';

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync,readdirSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {english} from '../dist/i18n-en.js';
+import catalogs from '../i18n/all.mjs';
+const english=catalogs.en;
 
 const repo=resolve(fileURLToPath(new URL('../../..',import.meta.url)));
 const catalog=Object.keys(english);

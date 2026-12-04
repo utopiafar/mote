@@ -15,7 +15,8 @@ import {readPage} from '../src/navigation.js';
 import {readWorkspaceRoute} from '../src/workspace-route.js';
 import {webDeepLink,resolveWebDeepLink,webViewPage} from '../src/deep-link.js';
 import {deepLinkHash,serializeMoteLink,type MoteLink} from '@mote/shared';
-import {english} from '../../../packages/shared/src/i18n-en.js';
+import {catalogs} from '@mote/shared/i18n-all';
+const english=catalogs.en;
 
 const origin='https://central.example';
 const page=(id:string,overrides:Partial<PageEntry>={}):PageEntry=>({id,featureId:id,render:()=>null,...overrides});

@@ -254,7 +254,7 @@ export function dependencyGraph(root){
         continue;
       }
       edges.push({...reference,from:name(file),to:target});
-      if(!nodeBuiltin(target))load(resolve(root,target));
+      if(!nodeBuiltin(target)&&sourceExtension.test(target))load(resolve(root,target));
     }
   };
   files.forEach(load);

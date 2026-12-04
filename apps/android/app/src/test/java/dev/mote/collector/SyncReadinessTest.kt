@@ -15,8 +15,12 @@ class SyncReadinessTest {
     private val old = StoredSyncStatus("unconfigured", SyncReadiness.NOT_CONFIGURED)
     private val empty = QueueInventory(0, 0, 0, 0, 0, 0, 0, 0)
     private val translations = listOf("en", "de", "es", "fr", "ja", "ru").map { language ->
-        val raw = File("../../packages/shared/src/i18n-$language.ts").readText()
-        JSONObject(raw.substring(raw.indexOf("= ") + 2).trim().removeSuffix(";"))
+        JSONObject().apply {
+            for (ns in listOf("shared", "android")) {
+                val part = JSONObject(File("../../packages/shared/i18n/$language/$ns.json").readText())
+                part.keys().forEach { key -> put(key, part.getString(key)) }
+            }
+        }
     }
     private fun matches(source: String, text: String) = source == text || translations.any { it.optString(source) == text }
     private fun visible(config: CollectorConfig, status: StoredSyncStatus, inventory: QueueInventory? = empty, waiting: String? = null, sourceIssues: Int? = 0, totalPending: Int? = inventory?.pending) =

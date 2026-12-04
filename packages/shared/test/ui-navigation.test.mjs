@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {navigationFor, officialNavigation} from '../dist/index.js';
+import catalogs from '../i18n/all.mjs';
 
 const allEnabled = () => ({
   enabledPackages: new Set(officialNavigation.map(item => item.packageId)),
@@ -72,8 +73,7 @@ test('NV1-08 the generated Android navigation matches the shared table', () => {
 
 test('NV1-09 all six catalogs translate the nine official labels', () => {
   for (const locale of ['en', 'ja', 'fr', 'de', 'es', 'ru']) {
-    const raw = readFileSync(new URL(`packages/shared/src/i18n-${locale}.ts`, root), 'utf8');
-    const catalog = JSON.parse(raw.slice(raw.indexOf('= ') + 2).trim().replace(/;$/, ''));
+    const catalog = catalogs[locale];
     for (const {label} of officialNavigation) {
       assert.ok(Object.hasOwn(catalog, label) && catalog[label].trim(), `${locale}: ${label}`);
     }

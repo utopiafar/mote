@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import test from 'node:test';
-import {checkI18n,defaultSourceDirs,formatReport,scanI18n} from './check-i18n.mjs';
+import {checkI18n,defaultSourceDirs,formatReport,namespaces,scanI18n} from './check-i18n.mjs';
 
 const localeNames=['en','ja','fr','de','es','ru'];
 const cli=fileURLToPath(new URL('./check-i18n.mjs',import.meta.url));
@@ -16,19 +16,26 @@ function translated(key,locale){
 }
 
 /** Generates a private current-format tree with authored catalogs and sources. */
-function fixture(t,{enKeys,localeKeys={},source,html='<!doctype html><title>Fixture</title>'}){
+function fixture(t,{enKeys=[],namespaceKeys,localeKeys={},source,desktopSource='',html='<!doctype html><title>Fixture</title>'}){
  const root=mkdtempSync(join(tmpdir(),'mote-i18n-'));
  t.after(()=>rmSync(root,{recursive:true,force:true}));
  for(const dir of defaultSourceDirs)mkdirSync(join(root,dir),{recursive:true});
  mkdirSync(join(root,'apps/android/app/src/main/java'),{recursive:true});
  mkdirSync(join(root,'apps/android/app/src/main/assets'),{recursive:true});
  for(const locale of localeNames){
-  const keys=locale==='en'?enKeys:localeKeys[locale]??enKeys;
-  const entries=Object.fromEntries(keys.map(key=>[key,translated(key,locale)]));
-  writeFileSync(join(root,'packages/shared/src',`i18n-${locale}.ts`),`export const ${locale} = ${JSON.stringify(entries)};\n`);
-  writeFileSync(join(root,'apps/android/app/src/main/assets',`i18n-${locale}.json`),JSON.stringify(entries));
+  mkdirSync(join(root,'packages/shared/i18n',locale),{recursive:true});
+  const byNs=namespaceKeys??{shared:locale==='en'?enKeys:localeKeys[locale]??enKeys};
+  const androidEntries={};
+  for(const ns of namespaces){
+   const keys=byNs[ns]??[];
+   const entries=Object.fromEntries(keys.map(key=>[key,translated(key,locale)]));
+   writeFileSync(join(root,'packages/shared/i18n',locale,`${ns}.json`),JSON.stringify(entries,null,2)+'\n');
+   if(ns==='shared'||ns==='android')Object.assign(androidEntries,entries);
+  }
+  writeFileSync(join(root,'apps/android/app/src/main/assets',`i18n-${locale}.json`),JSON.stringify(androidEntries));
  }
  writeFileSync(join(root,'apps/web/src/fixture.ts'),source);
+ if(desktopSource)writeFileSync(join(root,'apps/desktop/src/fixture.ts'),desktopSource);
  writeFileSync(join(root,'apps/desktop/src/index.html'),html);
  return root;
 }
@@ -173,4 +180,25 @@ test('G2-08 a literal MoteI18n.text call inside a Kotlin string template is refe
  const checked=checkI18n({root,allowlist:[],stdout:text=>output.push(text),stderr:text=>errors.push(text)});
  assert.equal(checked.exitCode,0,errors.join('\n'));
  assert.match(output.join('\n'),/Unused messages: 0/);
+});
+
+test('G2-09 misplaced and duplicate namespace keys fail the translation check',t=>{
+ const misplacedRoot=fixture(t,{
+  namespaceKeys:{web:['跨端词条']},
+  source:"import {moteText} from '@mote/shared/i18n';\nexport const webLabel=moteText('跨端词条');\n",
+  desktopSource:"import {moteText} from '@mote/shared/i18n';\nexport const desktopLabel=moteText('跨端词条');\n",
+ });
+ const misplacedErrors=[];
+ const misplacedResult=checkI18n({root:misplacedRoot,allowlist:[],stdout:()=>{},stderr:text=>misplacedErrors.push(text)});
+ assert.equal(misplacedResult.exitCode,1);
+ assert.match(misplacedErrors.join('\n'),/Misplaced namespace keys/);
+
+ const dupRoot=fixture(t,{
+  namespaceKeys:{shared:['重复词条'],web:['重复词条']},
+  source:"import {moteText} from '@mote/shared/i18n';\nexport const webLabel=moteText('重复词条');\n",
+ });
+ const dupErrors=[];
+ const dupResult=checkI18n({root:dupRoot,allowlist:[],stdout:()=>{},stderr:text=>dupErrors.push(text)});
+ assert.equal(dupResult.exitCode,1);
+ assert.match(dupErrors.join('\n'),/Duplicate catalog keys across namespaces/);
 });

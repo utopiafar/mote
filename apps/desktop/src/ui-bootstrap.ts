@@ -1,4 +1,4 @@
-import '@mote/shared/i18n-all';
+import '@mote/shared/i18n-desktop';
 import {mountCaptureWorkspace} from './capture-workspace';
 import {mountSettingsWorkspace} from './settings-workspace';
 import {desktopAppearance,receiveAppearance} from './appearance';

@@ -13,7 +13,7 @@ test('Web, Agent, translations and shared wire changes retain their actual consu
   assert.deepEqual(changed('apps/web/src/App.tsx').scopes, ['web', 'i18n']);
   assert.deepEqual(changed('apps/server/src/connections.ts').scopes, ['server', 'i18n']);
   assert.deepEqual(changed('packages/agent/src/prompt.md').scopes, ['server', 'agent']);
-  for (const path of ['packages/shared/src/i18n.ts', 'packages/shared/src/i18n-en.ts', 'packages/shared/src/i18n-ja.ts', 'packages/shared/src/i18n-ru.ts', 'apps/android/app/src/main/assets/i18n-en.json', 'apps/android/app/src/main/assets/i18n-de.json']) assert.deepEqual(changed(path).scopes, ['i18n']);
+  for (const path of ['packages/shared/src/i18n.ts', 'packages/shared/src/i18n-server.ts', 'packages/shared/src/i18n-desktop.ts', 'packages/shared/i18n/en/web.json', 'packages/shared/i18n/ja/desktop.json', 'packages/shared/i18n/ru/shared.json', 'apps/android/app/src/main/assets/i18n-en.json', 'apps/android/app/src/main/assets/i18n-de.json']) assert.deepEqual(changed(path).scopes, ['i18n']);
   for (const path of ['packages/shared/src/protocol.ts', 'protocol/contract.json']) assert.deepEqual(changed(path).scopes, scopes.filter(name => name !== 'tooling' && name !== 'plugin-sdk'));
 });
 test('iOS scaffolding changes select only the iOS simulator check', () => {
@@ -49,7 +49,7 @@ test('unknown scripts fall back conservatively to all scopes', () => {
 test('PR selection is modular, main runs affected light contracts, neither starts specialist suites', () => {
   const web = automaticTasks(changed('apps/web/src/App.tsx'));
   assert.deepEqual(web, { tasks: ['architecture', 'i18n', 'web'], android: false });
-  assert.deepEqual(automaticTasks(changed('packages/shared/src/i18n-en.ts')), { tasks: ['architecture', 'i18n'], android: false });
+  assert.deepEqual(automaticTasks(changed('packages/shared/i18n/en/web.json')), { tasks: ['architecture', 'i18n'], android: false });
   assert.deepEqual(automaticTasks(changed('apps/server/src/app.ts')).tasks, ['architecture', 'i18n', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   const main = automaticTasks(changed('package-lock.json'), 'push');
   assert.equal(main.android, false);
@@ -78,7 +78,7 @@ test('real Kotlin intake consumers follow exact wire inputs on PRs and main with
     assert.equal(automaticTasks(selection, 'push').androidContract, true);
   }
   for (const path of ['apps/android/test-fixtures/central-kotlin-contract.ts', 'apps/android/app/src/test/java/dev/mote/collector/CentralProducerContractTest.kt', 'packages/shared/src/collector-receipt.ts', 'packages/shared/src/files.ts', 'packages/shared/src/protocol.ts', 'protocol/contract.json', 'scripts/ci/select.mjs', '.github/workflows/component-checks.yml', 'scripts/release/check-affected.mjs']) assert.equal(changed(path).androidContract, true, path);
-  for (const path of ['apps/server/src/memory-review.ts', 'apps/server/src/memory-pipeline.ts', 'apps/android/app/src/main/java/dev/mote/collector/CalendarActions.kt', 'packages/shared/src/i18n-en.ts', 'scripts/ci/architecture.mjs', 'docs/testing.md']) assert.equal(Boolean(changed(path).androidContract), false, path);
+  for (const path of ['apps/server/src/memory-review.ts', 'apps/server/src/memory-pipeline.ts', 'apps/android/app/src/main/java/dev/mote/collector/CalendarActions.kt', 'packages/shared/i18n/en/web.json', 'scripts/ci/architecture.mjs', 'docs/testing.md']) assert.equal(Boolean(changed(path).androidContract), false, path);
   for (const options of [{ all: true }, { base: '0'.repeat(40) }]) assert.equal(selectionFromOptions(options).androidContract, true);
 });
 function repository(t) {

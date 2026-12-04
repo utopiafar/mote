@@ -121,19 +121,24 @@ val copyRuntimeAssets by tasks.registering(Sync::class) {
 }
 val generateI18nAssets by tasks.registering {
     val locales = listOf("en", "ja", "fr", "de", "es", "ru")
-    val sourceDir = rootProject.file("../../packages/shared/src")
+    val namespaces = listOf("shared", "android")
+    val sourceDir = rootProject.file("../../packages/shared/i18n")
     val outputDir = layout.buildDirectory.dir("generated/i18nAssets")
-    inputs.files(locales.map { File(sourceDir, "i18n-$it.ts") })
+    inputs.files(locales.flatMap { locale -> namespaces.map { ns -> File(sourceDir, "$locale/$ns.json") } })
     outputs.dir(outputDir)
     doLast {
         val target = outputDir.get().asFile
         target.mkdirs()
+        val slurper = groovy.json.JsonSlurper()
+        val generator = groovy.json.JsonGenerator.Options().disableUnicodeEscaping().build()
         for (locale in locales) {
-            val raw = File(sourceDir, "i18n-$locale.ts").readText(Charsets.UTF_8)
-            val eqIndex = raw.indexOf("= ")
-            require(eqIndex >= 0) { "Invalid i18n catalog source: i18n-$locale.ts" }
-            val json = raw.substring(eqIndex + 2).trim().removeSuffix(";") + "\n"
-            File(target, "i18n-$locale.json").writeText(json, Charsets.UTF_8)
+            val merged = linkedMapOf<String, Any?>()
+            for (ns in namespaces) {
+                @Suppress("UNCHECKED_CAST")
+                val entries = slurper.parse(File(sourceDir, "$locale/$ns.json"), "UTF-8") as Map<String, Any?>
+                merged.putAll(entries)
+            }
+            File(target, "i18n-$locale.json").writeText(generator.toJson(merged) + "\n", Charsets.UTF_8)
         }
     }
 }
