@@ -49,7 +49,8 @@ test('Central starts its static web and serves automatic Memory state while reco
   assert.equal(view.admission.queued+view.admission.running+view.admission.checkpointed,540);
   const original=await fetch(url+'/api/captures/'+expected.receiptId,{headers,signal:AbortSignal.timeout(1500)});
   assert.equal(original.status,200);assert.equal((await original.json() as {ocrText:string}).ocrText,expected.text);
-  assert.equal((await fetch(url+'/api/memory-spaces/default/binding',{signal:AbortSignal.timeout(1500)})).status,401);
+  const unauthorized=await fetch(url+'/api/memory-spaces/default/binding',{signal:AbortSignal.timeout(1500)});
+  assert.equal(unauthorized.status,401);await unauthorized.text();
   const modelDeadline=Date.now()+5000;while(!run.modelCalls()&&Date.now()<modelDeadline)await delay(25);
   if(!run.modelCalls()){
    const detail=await (await fetch(url+'/api/memory-jobs/'+expected.manualId,{headers,signal:AbortSignal.timeout(1500)})).json() as any;

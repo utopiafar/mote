@@ -9,7 +9,7 @@ import {agentRuntimeReadiness,agentRuntimeStatusReceiptSchema} from '@mote/share
 import {buildApp} from '../../server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 import type {ModelAgentFactory} from '../../server/src/model-agent.js';
-import {parseAgentRuntimeStatus} from '../../web/src/agent-runtime-status.js';
+import {parseAgentRuntimeStatus} from '../../web/src/plugins/models-processing/agent-runtime-status.js';
 import {readAgentRuntimeStatus} from '../../desktop/src/agent-runtime-status.js';
 import {ApiError} from '../../web/src/api.js';
 import {ConnectionError} from '../../desktop/src/connection.js';
