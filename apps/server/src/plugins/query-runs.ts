@@ -1,8 +1,5 @@
 import {historyEvidenceDependencies} from '../conversation-lineage.js';
-import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type StopReason,type ServiceBinding} from '@mote/plugin-api/contracts';
-import type {ActivityDelegationReader} from '../activity.js';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
 import type {ConversationSettings,QueryResult} from '@mote/shared';
 import {formatEvidenceRef} from '@mote/shared';
@@ -46,15 +43,6 @@ import type {ConversationMemory} from '../conversation-memory.js';
 
 /** The query-runs owner keeps the durable delegation journal and the replayable Ask receipts
  * that the admitted query runtime prepares and commits. */
-export const queryRunsContribution={
-  id:'query-runs',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'},{kind:'host',id:'mote.owner-authorization',version:'1.0.0'}],
-  provides:[{kind:'service',id:'mote.central.query-work-metadata',apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const queryRunsDeclaration={id:queryRunsContribution.id,apiVersion:'1'} as const;
-/** Accepted query receipts and delegated work survive a stopped activation. */
-export const queryRunsReplacement='hot' as const;
-
 export type QueryRunsPort=Pick<DelegatedQueryRuns,'list'|'get'|'start'|'cancel'|'perform'> & {quiesce():void;interrupt():void};
 
 export interface QueryRunDependencies {
@@ -333,30 +321,4 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     dispose:close,
     close,
   });
-}
-export const queryWorkMetadataContract=serviceContract<ActivityDelegationReader>('mote.central.query-work-metadata','1');
-export interface QueryRunsStarted {readonly delegation:DelegationRuntime;readonly queryRuns:DelegatedQueryRuns;readonly metadata:ServiceBinding}
-
-export function createQueryRunsFactory(platform:QueryRunsPlatform,onStarted?:(value:QueryRunsStarted)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    const metadata=context.provide(queryRunsContribution.id,queryWorkMetadataContract,{
-      list:()=>platform.delegation.list().map(({id})=>({id})),
-      get:id=>{
-        const {id:workId,operationId,goal,status,createdAt,updatedAt,units,events}=platform.delegation.get(id);
-        return {id:workId,operationId,goal,status,createdAt,updatedAt,
-          units:units.map(({id,title,status,artifactId,stepId,error})=>({id,title,status,artifactId,stepId,error})),
-          events:events.map(({id,type,at,message,unitId})=>({id,type,at,message,unitId}))};
-      },
-      artifactMetadata:id=>platform.delegation.artifactMetadata(id).map(({id,unitId})=>({id,unitId})),
-    });
-    return {
-      prepare:platform.prepare,
-      async start(){
-        await platform.start();
-        onStarted?.({delegation:platform.delegation,queryRuns:platform.queryRuns,metadata});
-      },
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),stop:(reason:StopReason)=>platform.stop(reason),dispose:platform.dispose,
-    };
-  };
 }

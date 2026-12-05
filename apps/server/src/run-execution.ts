@@ -1,5 +1,5 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
-import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
+import {ExecutionEngine,ExecutionFailure,onExecutionStepRevoked,type ExecutionStep} from './execution-engine.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {executionEnvelope,type ExecutionEnvelope} from '@mote/shared/execution';
 import {randomUUID} from 'node:crypto';
@@ -23,10 +23,10 @@ export class RunExecution {
  private stopped=false;
  private stopping?:Promise<void>;
  private ownerId=randomUUID();
- private heartbeat?:ReturnType<typeof setInterval>;
- constructor(private store:Store,readonly kind:'query'|'insight',private callbacks:{exists?:(id:string)=>boolean;project:(id:string,step:ExecutionStep)=>void;commit:(id:string,result:unknown)=>void;failure:(id:string,error:unknown)=>void},options:RunExecutionOptions={}){
+ private unwatchRevocation?:()=>void;
+ constructor(private store:Store,readonly kind:'insight',private callbacks:{exists?:(id:string)=>boolean;project:(id:string,step:ExecutionStep)=>void;commit:(id:string,result:unknown)=>void;failure:(id:string,error:unknown)=>void},options:RunExecutionOptions={}){
   this.engine=options.executor??new ExecutionEngine(store);
-  this.unregister=this.engine.register({kind:`${kind}.run.${this.ownerId}`,pool:kind==='query'?'interactive-query':'personal-insight',concurrency:options.concurrency??(()=>kind==='query'?4:1),policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,
+  this.unregister=this.engine.register({kind:`${kind}.run.${this.ownerId}`,pool:'personal-insight',concurrency:options.concurrency??(()=>1),policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,
    timeoutMs:step=>typeof step.input.timeoutMs==='number'?step.input.timeoutMs:null,
    validate:step=>this.pending.has(String(step.input.runId))&&(this.callbacks.exists?.(String(step.input.runId))??true),
    execute:async(step,signal)=>{const id=String(step.input.runId),pending=this.pending.get(id)!;
@@ -56,15 +56,27 @@ export class RunExecution {
   }
   throw new StoreError('Run receipt has no canonical execution step',409);
  }
+ private watchRevocations(){
+  if(this.unwatchRevocation)return;
+  const prefix=`${this.kind}:`;
+  this.unwatchRevocation=onExecutionStepRevoked(this.store,stepId=>{
+   if(!stepId.startsWith(prefix))return;
+   const id=stepId.slice(prefix.length);
+   if(this.pending.has(id))this.sync(id);
+  });
+ }
+ private unwatchIfIdle(){
+  if(!this.pending.size&&this.unwatchRevocation){this.unwatchRevocation();this.unwatchRevocation=undefined;}
+ }
  start(id:string,work:Pending['work'],options:RunDeadline={},journal?:()=>void){
   if(this.stopped)throw new StoreError('Feature is closed',503);
-  this.startHeartbeat();this.started.add(this.id(id));let finish!:()=>void;const done=new Promise<void>(resolve=>finish=resolve),pending:Pending={work,done,finish};this.pending.set(id,pending);
+  this.started.add(this.id(id));let finish!:()=>void;const done=new Promise<void>(resolve=>finish=resolve),pending:Pending={work,done,finish};this.pending.set(id,pending);this.watchRevocations();
   const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
   try{journal?.();
    this.engine.enqueue(this.id(id),`${this.kind}.run.${this.ownerId}`,{runId:id,ownerId:this.ownerId,...(options.timeoutMs!==undefined&&options.timeoutMs!==null?{timeoutMs:Math.max(1,options.timeoutMs)}:{})},{id:this.id(id)});
    if(own)this.store.db.exec('COMMIT');
    void this.engine.tick().catch(error=>{this.callbacks.failure(id,error);this.engine.fail(this.id(id),'run_failed');});
-  }catch(error){if(own&&this.store.db.isTransaction)this.store.db.exec('ROLLBACK');this.pending.delete(id);this.started.delete(this.id(id));finish();throw error;}
+  }catch(error){if(own&&this.store.db.isTransaction)this.store.db.exec('ROLLBACK');this.pending.delete(id);this.started.delete(this.id(id));this.unwatchIfIdle();finish();throw error;}
  }
  cancel(id:string){this.engine.cancel(this.id(id));}
  /** Reconcile external cancellation/deletion without waiting for provider cooperation. */
@@ -75,17 +87,13 @@ export class RunExecution {
   if(!step||!['waiting','running'].includes(step.state)){this.engine.abortLocal(this.id(id));this.finish(id);}
   return step;
  }
- private startHeartbeat(){if(this.heartbeat)return;this.heartbeat=setInterval(()=>{
-  for(const id of [...this.pending.keys()])this.sync(id);
-  if(!this.pending.size){clearInterval(this.heartbeat);this.heartbeat=undefined;}
- },250);this.heartbeat.unref();}
- private finish(id:string){const pending=this.pending.get(id);if(!pending)return;this.pending.delete(id);pending.finish();queueMicrotask(()=>{void this.engine.drain([this.id(id)]).finally(()=>this.started.delete(this.id(id))).catch(()=>{});});}
+ private finish(id:string){const pending=this.pending.get(id);if(!pending)return;this.pending.delete(id);this.unwatchIfIdle();pending.finish();queueMicrotask(()=>{void this.engine.drain([this.id(id)]).finally(()=>this.started.delete(this.id(id))).catch(()=>{});});}
  async wait(id:string){this.sync(id);await this.pending.get(id)?.done;await this.engine.drain([this.id(id)]);}
- async close(){for(const id of [...this.pending.keys()])this.sync(id);await Promise.all([...this.pending.values()].map(value=>value.done));await this.engine.drain([...this.started]);this.started.clear();clearInterval(this.heartbeat);this.heartbeat=undefined;}
+ async close(){for(const id of [...this.pending.keys()])this.sync(id);await Promise.all([...this.pending.values()].map(value=>value.done));await this.engine.drain([...this.started]);this.started.clear();this.unwatchIfIdle();}
  /** Revoke only this feature's work; other owners and shared pools remain live. */
- stop(){if(this.stopping)return this.stopping;this.stopped=true;for(const id of [...this.pending.keys()]){const step=this.step(id);if(step&&['waiting','running'].includes(step.state)){if(this.engine.closed)this.engine.fail(step.id,'interrupted');else this.engine.cancel(step.id);}this.sync(id);}this.stopping=(async()=>{await this.close();await this.unregister();})();return this.stopping;}
+ stop(){if(this.stopping)return this.stopping;this.stopped=true;for(const id of [...this.pending.keys()]){const step=this.step(id);if(step&&['waiting','running'].includes(step.state)){if(this.engine.closed)this.engine.fail(step.id,'interrupted');else this.engine.cancel(step.id);}this.sync(id);}this.stopping=(async()=>{await this.close();this.unwatchRevocation?.();this.unwatchRevocation=undefined;await this.unregister();})();return this.stopping;}
  /** Teardown only after close; shared engines retain the same lifetime as the app. */
- dispose(){this.unregister();}
+ dispose(){this.unwatchRevocation?.();this.unwatchRevocation=undefined;this.unregister();}
 }
 export function runEnvelope(step:ExecutionStep):ExecutionEnvelope{
  const status=step.state==='waiting'?(step.error?'retry_wait':'queued'):step.state==='succeeded'?'completed':step.state==='blocked'||step.state==='stale'?'failed':step.state;

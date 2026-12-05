@@ -1,13 +1,11 @@
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
 import {StoreError} from '../evidence-store.js';
 import {ExecutionFailure,type ExecutionEngine,type ExecutionHandler,type ExecutionGrant} from '../execution-engine.js';
 import type {ProviderAdmission} from '../provider-admission.js';
 import type {Operations} from '../operations.js';
 import {executionSettingsSchema,type ExecutionSettings} from '../execution-settings.js';
 import {ConcurrencyGate} from '../concurrency.js';
-import {centralServices,type ExecutionSubmission} from './central-contracts.js';
+import type {ExecutionSubmission} from './central-contracts.js';
 import type {VaultExecutionFactories} from './vault-platform.js';
 import {admissionPort,executionPort,operationsPort,type AdmissionPort,type ExecutionModelAuthority,type ExecutionPort,type OperationsPort} from '../plugin-runtime-ports.js';
 
@@ -18,12 +16,6 @@ export interface ExecutionPlatformDependencies {
   readonly settings:Pick<ExecutionSettings,'execution'>;
   readonly clock?:()=>number;
 }
-export const executionPlatformContribution={id:'execution-platform',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'},{kind:'host',id:'mote.owner-authorization',version:'1.0.0'},{kind:'host',id:'mote.configuration',version:'1.0.0'}],
-  provides:[{kind:'service',id:centralServices.execution.id,apiVersion:centralServices.execution.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const executionPlatformDeclaration={id:executionPlatformContribution.id,apiVersion:'1'} as const;
-export const executionPlatformReplacement='restart' as const;
 const unavailable=()=>new StoreError('Execution platform is unavailable',503);
 
 /** One trusted resource owner. Raw assembly is transitional server bootstrap only;
@@ -134,16 +126,3 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
   });
 }
 export type ExecutionPlatform=ReturnType<typeof createExecutionPlatform>;
-export function createExecutionPlatformFactory(platform:ExecutionPlatform){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(platform.close);
-    return {prepare:platform.prepare,start:()=>{platform.start();context.provide(executionPlatformContribution.id,centralServices.execution,platform.submission);},quiesce:platform.quiesce,stop:platform.stop,dispose:platform.close};
-  };
-}
-/** The host chooses this factory and its definitions; consumers never pass a scope. */
-export function createExecutionHandlersFactory(platform:ExecutionPlatform,handlers:readonly ExecutionHandler[]){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const binding=platform.handlersForAssembly(context.scope);
-    return {prepare:()=>{for(const handler of handlers)binding.register(handler);},start:()=>{},quiesce:()=>binding.quiesce(),stop:()=>binding.close(),dispose:binding.close};
-  };
-}

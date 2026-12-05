@@ -56,7 +56,7 @@ export function createConversationSteering(dependencies:QueryRunDependencies,run
       assertModelEvidence(input);return current;
     };
     const compatible=(candidate:ConversationMessage)=>{
-      if(candidate.id===initial.id||candidate.conversationId!==initial.conversationId||candidate.seq>=initial.seq||candidate.status!=='running'||!candidate.runId||!visibleScope(initial,candidate))return false;
+      if(candidate.id===initial.id||candidate.conversationId!==initial.conversationId||candidate.seq>=initial.seq||candidate.status!=='running'||!candidate.runId||candidate.disposition?.kind!=='independent'||!visibleScope(initial,candidate))return false;
       if(dependencies.modelAuthorizationHost.control.workState('owner-query:'+candidate.runId)==='revoked')return false;
       try{
         const saved=runtime.journal.payload<{prepared?:QueryInput;configurationFingerprint?:string}>('query:'+candidate.runId),prepared=saved.prepared;if(!prepared)return false;

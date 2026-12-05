@@ -8,7 +8,7 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {safeError} from './diagnostics.js';
 import {moteText,requestLocale} from './i18n.js';
 import {DelegationRuntime,type DelegationWork} from './delegation-runtime.js';
-import {createAgentDelegationPlugin,type ResearchFailureContext} from './agent-delegation-plugin.js';
+import {registerQueryDelegation,type ResearchFailureContext} from './agent-delegation-plugin.js';
 import type {QueryRun} from './query-run-types.js';
 import type {SavedQuery} from './plugins/query-preparation.js';
 import type {RunDeadline} from './run-execution.js';
@@ -50,7 +50,7 @@ export class DelegatedQueryRuns {
   constructor(private store:Store,readonly runtime:DelegationRuntime,private callbacks:QueryCallbacks){
     installSchemaPlan(store.db,[queryRunSchemaInstallation]);
     store.installContextHistoryInvalidation();
-    createAgentDelegationPlugin(runtime,{
+    registerQueryDelegation(runtime,{
       onResearchFailure:(context,error)=>{
         if(!capacityWaiting(error)&&!(error instanceof AgentYieldError))callbacks.onResearchFailure?.(context,error);
       },
@@ -87,7 +87,7 @@ export class DelegatedQueryRuns {
         }catch(error){throw this.executionFailure(error);}
       },
       validate:work=>this.exists(work.id.slice('query:'.length)),
-    }).register();
+    });
     this.recoverGenerationPins();
   }
   private ensureTimer(){
@@ -98,7 +98,7 @@ export class DelegatedQueryRuns {
         catch{if(!this.exists(id))this.errors.delete(id);this.notify(id);}
       }
       this.stopTimerIfIdle();
-    },50);
+    },250);
     this.timer.unref();
   }
   private stopTimerIfIdle(){
@@ -250,12 +250,32 @@ export class DelegatedQueryRuns {
     return this.get(id);
   }
   cancel(id:string){const foreground=this.foregroundRequests.get(id);if(foreground)foreground.cancelled=true;this.get(id);this.runtime.cancel('query:'+id);this.notify(id);return this.get(id);}
+  private waitForTurn(id:string):Promise<void>{
+    return new Promise<void>(resolve=>{
+      let settled=false,unsubscribe:(()=>void)|undefined;
+      const done=()=>{
+        if(settled)return;
+        settled=true;unsubscribe?.();
+        const listeners=this.waiters.get(id);
+        if(listeners){listeners.delete(done);if(!listeners.size)this.waiters.delete(id);}
+        this.stopTimerIfIdle();
+        resolve();
+      };
+      const listeners=this.waiters.get(id)??new Set<()=>void>();
+      listeners.add(done);this.waiters.set(id,listeners);
+      unsubscribe=this.runtime.onWorkChange('query:'+id,()=>{
+        try{if(!this.exists(id)||this.get(id).status!=='running')done();}
+        catch{done();}
+      });
+      this.ensureTimer();
+    });
+  }
   /** Observe an existing durable run without turning it into a foreground request. */
   async waitForSettlement(id:string):Promise<QueryRun>{
     for(;;){
       if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);
       const run=this.get(id);if(run.status!=='running')return run;
-      await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);this.ensureTimer();});
+      await this.waitForTurn(id);
     }
   }
   async perform<T extends Receipt>(id:string,input:unknown,deadline:RunDeadline={}):Promise<T>{
@@ -264,7 +284,7 @@ export class DelegatedQueryRuns {
     if(typeof (input as {question?:unknown})?.question==='string')this.foregroundRequests.set(id,{hostRequest:structuredClone(input)});
     this.start(id,input,deadline);
     const read=()=>{if(!this.exists(id))throw new StoreError('Query was deleted while running',409);return this.get(id);};
-    while(read().status==='running'){if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);await new Promise<void>(resolve=>{const listeners=this.waiters.get(id)??new Set();listeners.add(resolve);this.waiters.set(id,listeners);this.ensureTimer();});}
+    while(read().status==='running'){if(this.interrupted)throw new StoreError('Central node is shutting down; the saved work will resume',503);await this.waitForTurn(id);}
     const run=read(),savedResult=run.status==='completed'?this.runtime.result<QueryResult>('query:'+id):undefined,result=this.results.get(id)??(savedResult&&run.conversationId&&run.turnId?{...savedResult,conversationId:run.conversationId,turnId:run.turnId}:undefined);this.results.delete(id);
     if(run.status==='completed'&&result)return {...result,...(run.operationUsage?{operationUsage:run.operationUsage}:{})} as unknown as T;
     if(run.error?.code==='timeout')throw new AgentTimeoutError();
