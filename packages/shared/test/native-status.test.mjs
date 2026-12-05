@@ -5,7 +5,7 @@ import {captureStatus,captureStatusRow,captureStatusTable,nativeStatusView} from
 import {heartbeatSchema} from '../dist/index.js';
 import catalogs from '../i18n/all.mjs';
 const english=catalogs.en;
-const fixture=JSON.parse(readFileSync(new URL('../../../adapters/ui/fixtures/native-status.json',import.meta.url),'utf8'));
+const fixture=JSON.parse(readFileSync(new URL('../test-fixtures/native-status.json',import.meta.url),'utf8'));
 for(const row of fixture)test(row.name,()=>assert.deepEqual(nativeStatusView(row.facts),row.expected));
 
 const captureCases=JSON.parse(readFileSync(new URL('../test-fixtures/capture-status-cases.json',import.meta.url),'utf8'));

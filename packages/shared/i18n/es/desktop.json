@@ -840,8 +840,6 @@
   "明确违规时丢弃。仅审查失败时应用失败策略。关闭审查不会放行旧待复核记录。": "Coincidir con una regla bloqueada descarta la imagen. La política de fallos solo se aplica cuando la revisión no puede completarse. Desactivar la revisión no libera los registros retenidos anteriormente.",
   "查看待复核记录": "Ver registros pendientes de revisión",
   "只读取获准应用及页面的可见文字。需要辅助功能权限，过滤输入框、密码和遮挡区域。默认关闭。": "Lee texto visible solo de apps y páginas explícitamente configuradas. Requiere permiso de accesibilidad. Los campos de entrada, contraseñas y regiones enmascaradas se filtran. Desactivado por defecto.",
-  "载入实验规则": "Cargar reglas experimentales",
-  "实验规则仅使用生成样本检查，可能采到导航文字。编辑限定页面和节点，保存后生效。": "Las reglas experimentales solo se han probado con fixtures generados y pueden incluir texto de navegación. Edita las reglas para restringir páginas y nodos; los cambios se aplican tras guardar.",
   "记录来源": "Fuente del registro",
   "页面记录：{0} 条": "Registros de página: {0}",
   "有未保存的修改，离开前会提醒。保存后立即生效。": "Tienes cambios sin guardar. Se te avisará antes de salir. Guardar aplica los cambios de inmediato.",

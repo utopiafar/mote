@@ -31,7 +31,7 @@ export function affectedComponents(paths, graph = workspaceGraph()) {
   for (const path of paths) {
     if (path.startsWith('docs/') || path.startsWith('release/notes/') || /^[^/]+\.md$/.test(path)
       || /(?:^|\/)AGENTS\.md$/.test(path) || /^\.agents\/skills\/.*\.(?:md|yaml)$/.test(path)
-      || ['protocol/README.md', 'adapters/ui/README.md'].includes(path)) continue;
+      || ['protocol/README.md'].includes(path)) continue;
     if (path.startsWith('protocol/')) { mark(groups); result.protocol = true; continue; }
     const workflow = /^\.github\/workflows\/release-(central|desktop|android)\.yml$/.exec(path);
     if (workflow) { mark([workflow[1]]); result.tooling = true; continue; }
@@ -60,7 +60,7 @@ export function affectedComponents(paths, graph = workspaceGraph()) {
       continue;
     }
     if (path.startsWith('plugins/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { mark(['central']); continue; }
-    if (path.startsWith('adapters/') || path.startsWith('licenses/')) { mark(['desktop', 'android']); continue; }
+    if (path.startsWith('licenses/')) { mark(['desktop', 'android']); continue; }
     if (path.startsWith('models/') || path.startsWith('vendor/')) { mark(groups); continue; }
     // Root tooling/configuration and unknown inputs conservatively check every consumer.
     mark(groups);

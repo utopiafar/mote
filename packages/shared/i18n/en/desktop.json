@@ -840,8 +840,6 @@
   "明确违规时丢弃。仅审查失败时应用失败策略。关闭审查不会放行旧待复核记录。": "Matching a blocked rule discards the image. The failure policy applies only when review cannot complete. Disabling review does not release previously held records.",
   "查看待复核记录": "View records awaiting review",
   "只读取获准应用及页面的可见文字。需要辅助功能权限，过滤输入框、密码和遮挡区域。默认关闭。": "Read visible text only from explicitly configured apps and pages. Requires accessibility permission. Input fields, passwords and masked regions are filtered. Off by default.",
-  "载入实验规则": "Load experimental rules",
-  "实验规则仅使用生成样本检查，可能采到导航文字。编辑限定页面和节点，保存后生效。": "Experimental rules have only been tested with generated fixtures and may include navigation text. Edit rules to restrict pages and nodes; changes apply after saving.",
   "记录来源": "Record source",
   "页面记录：{0} 条": "Page records: {0}",
   "有未保存的修改，离开前会提醒。保存后立即生效。": "You have unsaved changes. You will be prompted before leaving. Saving applies changes immediately.",

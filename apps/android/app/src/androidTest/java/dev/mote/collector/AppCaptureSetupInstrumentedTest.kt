@@ -189,7 +189,6 @@ class AppCaptureSetupInstrumentedTest {
                 assertTrue(current.single { it.tag == "app-rule-settings" }.isShown)
                 assertTrue(current.single { it.tag == "app-rule-settings-toggle" }.isSelected)
                 capture(activity, "app-capture-advanced.png", "app-rule-settings")
-                button("载入当前版本内置字段规则").performClick()
                 button("导入当前版本的字段规则").performClick()
             }
             waitFor { instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString()?.endsWith(".documentsui") == true }

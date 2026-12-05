@@ -1341,7 +1341,6 @@ class MainActivity : MoteActivity() {
             },
             preview = { id -> runCatching { draft().also { it.validate() } }.onSuccess { showCapturePreview(it, appId = id) }.onFailure { toast(it.message ?: MoteI18n.text("检查设置")) } },
             editRule = { id, version -> editAppPageRule(id, version) { renderAppRules() } },
-            loadRules = { id, version -> loadAppPageRules(id, version) },
             importRules = { id, version ->
                 if (version.isBlank()) toast(MoteI18n.text("无法读取应用版本，重新选择已安装应用"))
                 else { pageRuleImportTarget = id to version
@@ -2567,16 +2566,6 @@ class MainActivity : MoteActivity() {
                 "url" -> MoteI18n.text("链接"); "item_id" -> MoteI18n.text("商品 ID"); else -> field
             } })
         }
-    }
-    private fun loadAppPageRules(id: String, version: String) {
-        runCatching {
-            val builtin = UiPageRules.parse(assets.open("ui-page-rules.json").bufferedReader().use { it.readText() })
-                .filter { it.optInt("formatVersion") == 3 && it.optString("platform") == "android" && it.optString("appId") == id && version.isNotBlank() && it.optString("appVersion") == version }
-            require(builtin.isNotEmpty()) { MoteI18n.text("内置规则没有适配当前安装版本，配置字段或导入规则") }
-            uiPageRules.setText(AppPageSetup.merge(uiPageRules.text.toString(), org.json.JSONArray(builtin).toString(), id, version))
-            uiPageMode.setSelection(uiPageModes.indexOf("ui_preferred")); renderAppRules()
-            toast(MoteI18n.text("草稿已加入字段规则，返回后保存生效。应用内容授权不变。"))
-        }.onFailure { toast(it.message ?: MoteI18n.text("字段规则格式无效")) }
     }
     private fun editAppPageRule(id: String, version: String, onChanged: () -> Unit) {
         if (version.isBlank()) { toast(MoteI18n.text("无法读取应用版本，重新选择已安装应用")); return }

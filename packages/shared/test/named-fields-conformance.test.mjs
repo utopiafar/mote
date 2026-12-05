@@ -1,17 +1,50 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
 import {extractUiPages, uiRulesSchema, uiSnapshotSchema, uiPageSchema} from '../dist/ui-page.js';
-const fixtures = JSON.parse(readFileSync(new URL('../../../adapters/ui/fixtures/named-field-conformance.json', import.meta.url), 'utf8')).cases;
-const builtin = JSON.parse(readFileSync(new URL('../../../adapters/ui/builtin.json', import.meta.url), 'utf8'));
+
+const bounds = {x: 0, y: 0, width: 100, height: 20};
 function hash(snapshot, node) {
   const children = snapshot.nodes.filter(candidate => candidate.parentId === node.id).sort((a, b) => a.childIndex - b.childIndex);
   return createHash('sha256').update(JSON.stringify([node.resourceId, node.role, children.map(child => hash(snapshot, child))])).digest('hex');
 }
+function cardFixture({name, appId, appVersion, id, kind, titleField, bodyField, descriptionOnly = false}) {
+  const snapshot = {
+    appId, appVersion, activity: `${appId}.DetailActivity`, observedAt: '2026-10-24T00:00:00.000Z', truncated: false,
+    nodes: [
+      {id: 'card', resourceId: `${appId}:id/card`, role: 'android.view.ViewGroup', text: '', bounds},
+      {id: 'title', parentId: 'card', childIndex: 0, resourceId: `${appId}:id/title`, role: 'android.widget.TextView', text: descriptionOnly ? '' : `Generated ${name} title`, ...(descriptionOnly ? {description: ''} : {}), bounds},
+      {id: 'spacer', parentId: 'card', childIndex: 1, resourceId: `${appId}:id/spacer`, role: 'android.view.View', text: '', bounds},
+      {id: 'body', parentId: 'card', childIndex: 2, resourceId: `${appId}:id/body`, role: 'android.widget.TextView', text: descriptionOnly ? '' : `Generated ${name} body`, bounds},
+    ],
+  };
+  const expectedSubtreeHash = hash(snapshot, snapshot.nodes[0]);
+  const rule = {
+    formatVersion: 3, id, version: '1', platform: 'android', appId, appVersion, kind,
+    repeat: {resourceId: `${appId}:id/card`, role: 'android.view.ViewGroup'},
+    repeatSubtreeHash: expectedSubtreeHash,
+    fields: {
+      [titleField]: {select: {role: 'android.widget.TextView'}, childPath: [0], source: descriptionOnly ? 'description' : 'text', required: true},
+      [bodyField]: {select: {role: 'android.widget.TextView'}, childPath: [2], source: 'text', required: false},
+    },
+  };
+  const expectedFields = descriptionOnly ? [] : [
+    {name: titleField, values: [{text: `Generated ${name} title`, source: 'text'}]},
+    {name: bodyField, values: [{text: `Generated ${name} body`, source: 'text'}]},
+  ].sort((a, b) => a.name.localeCompare(b.name));
+  return {name, snapshot, rule, expectedSubtreeHash, expectedFields};
+}
+
+const fixtures = [
+  cardFixture({name: 'note-detail', appId: 'dev.generated.notes', appVersion: '9.51.0', id: 'generated-note-detail', kind: 'note', titleField: 'note_visible_title', bodyField: 'note_visible_body'}),
+  cardFixture({name: 'video-detail-primary', appId: 'dev.generated.video', appVersion: '9.16.1', id: 'generated-video-primary', kind: 'video', titleField: 'video_title', bodyField: 'video_summary'}),
+  cardFixture({name: 'video-detail-secondary', appId: 'dev.generated.video', appVersion: '9.16.1', id: 'generated-video-secondary', kind: 'video', titleField: 'video_caption', bodyField: 'video_note'}),
+  cardFixture({name: 'empty-container-description', appId: 'dev.generated.notes', appVersion: '9.51.0', id: 'generated-empty-desc', kind: 'note', titleField: 'note_desc', bodyField: 'note_body', descriptionOnly: true}),
+];
+
 for (const fixture of fixtures) test(`generated current-version ${fixture.name} fields require the portable reviewed subtree`, () => {
   const rules = uiRulesSchema.parse([fixture.rule]), snapshot = uiSnapshotSchema.parse(fixture.snapshot);
-  assert.equal(hash(snapshot, snapshot.nodes[0]), fixture.expectedSubtreeHash, 'Node crypto independently verifies historical portable guard encoding');
+  assert.equal(hash(snapshot, snapshot.nodes[0]), fixture.expectedSubtreeHash, 'Node crypto independently verifies portable guard encoding');
   const pages = extractUiPages(snapshot, rules, 'android');
   if (!fixture.expectedFields.length) {
     assert.deepEqual(pages, [], 'container accessibility descriptions are unavailable after on-device leaf sanitization');
@@ -21,8 +54,12 @@ for (const fixture of fixtures) test(`generated current-version ${fixture.name} 
     assert.equal(pages[0].observations.count, 1);
   }
   assert.deepEqual(extractUiPages({...snapshot, appVersion: snapshot.appVersion + '-changed'}, rules, 'android'), []);
-  const changed = structuredClone(snapshot); changed.nodes.at(-1).role = 'dev.generated.ChangedRole';
+  const changed = structuredClone(snapshot); changed.nodes.find(node => node.id === 'spacer').role = 'dev.generated.ChangedRole';
   assert.deepEqual(extractUiPages(changed, rules, 'android'), [], 'same captured text on changed topology cannot grant the old field meaning');
+  if (fixture.expectedFields.length) {
+    const {repeatSubtreeHash: _, ...unguarded} = fixture.rule;
+    assert.equal(extractUiPages(changed, uiRulesSchema.parse([unguarded]), 'android').length, 1, 'only repeatSubtreeHash blocks the mutated unselected spacer');
+  }
 });
 
 test('original child indices survive a removed sibling and cannot slide body mapping onto a neighbor', () => {
@@ -41,11 +78,18 @@ test('all matching named rules retain separate observations and repeated identic
   const nodes = chosen.flatMap((fixture, fi) => fixture.snapshot.nodes.map(node => ({...node, id: fi + ':' + node.id, ...(node.parentId ? {parentId: fi + ':' + node.parentId} : {})})));
   const snapshot = uiSnapshotSchema.parse({...chosen[0].snapshot, nodes});
   const pages = extractUiPages(snapshot, uiRulesSchema.parse(chosen.map(f => f.rule)), 'android');
-  assert.deepEqual(pages.map(page => page.adapterId), chosen.map(f => f.rule.id));
-  assert.deepEqual(pages.map(page => page.objects[0].fields), chosen.map(f => f.expectedFields));
-  const rule = builtin.find(rule => rule.id === 'weread-bookshelf-android-10.2.2');
-  const books = uiSnapshotSchema.parse({appId: rule.appId, appVersion: rule.appVersion, activity: '', observedAt: '2026-10-24T00:00:00.000Z', truncated: false, nodes: [0, 1].map(index => ({id: String(index), resourceId: rule.repeat.resourceId, role: 'android.widget.TextView', bounds: {x: 0, y: index * 20, width: 100, height: 20}, text: 'Generated repeated title'}))});
-  const repeated = extractUiPages(books, uiRulesSchema.parse([rule]), 'android');
+  assert.equal(pages.length, 4);
+  const byAdapter = (adapterId) => pages.filter(page => page.adapterId === adapterId);
+  assert.deepEqual(byAdapter(chosen[0].rule.id)[0].objects[0].fields, chosen[0].expectedFields);
+  assert.deepEqual(byAdapter(chosen[1].rule.id)[1].objects[0].fields, chosen[1].expectedFields);
+  const bookshelfRule = {
+    formatVersion: 3, id: 'generated-bookshelf', version: '1', platform: 'android',
+    appId: 'dev.generated.books', appVersion: '10.2.2', kind: 'book',
+    repeat: {resourceId: 'dev.generated.books:id/book_title'},
+    fields: {book_title: {select: {resourceId: 'dev.generated.books:id/book_title'}, source: 'text', required: true}},
+  };
+  const books = uiSnapshotSchema.parse({appId: bookshelfRule.appId, appVersion: bookshelfRule.appVersion, activity: '', observedAt: '2026-10-24T00:00:00.000Z', truncated: false, nodes: [0, 1].map(index => ({id: String(index), resourceId: bookshelfRule.repeat.resourceId, role: 'android.widget.TextView', bounds: {x: 0, y: index * 20, width: 100, height: 20}, text: 'Generated repeated title'}))});
+  const repeated = extractUiPages(books, uiRulesSchema.parse([bookshelfRule]), 'android');
   assert.equal(repeated.length, 2); assert.equal(repeated[0].objects[0].fields[0].values[0].text, repeated[1].objects[0].fields[0].values[0].text);
 });
 
@@ -77,7 +121,6 @@ test('even a zero-duration activity record requires its selected duration channe
 });
 
 test('named field limits apply per field and in total with codepoint ordering before clipping', () => {
-  const bounds = {x: 0, y: 0, width: 100, height: 20};
   const snapshot = uiSnapshotSchema.parse({appId: 'dev.generated', appVersion: '1', activity: '', observedAt: '2026-10-24T00:00:00.000Z', truncated: false, nodes: [{id: 'root', resourceId: 'root', role: 'Container', text: '', bounds}, ...Array.from({length: 130}, (_, index) => ({id: String(index), parentId: 'root', childIndex: index, resourceId: 'value', role: 'Text', text: 'Generated ' + index, bounds}))]});
   const field = {select: {resourceId: 'value'}, source: 'text', cardinality: 'many'};
   const rules = uiRulesSchema.parse([{formatVersion: 3, id: 'generated.field-limits', version: '1', platform: 'android', appId: snapshot.appId, appVersion: snapshot.appVersion, kind: 'generated', region: {resourceId: 'root'}, fields: {aa: field, a_: field}}]);
@@ -85,21 +128,4 @@ test('named field limits apply per field and in total with codepoint ordering be
   assert.deepEqual(page.objects[0].fields.map(field => [field.name, field.values.length]), [['a_', 64], ['aa', 64]]);
   assert.equal(page.truncated, true); assert.equal(page.status, 'partial');
   assert.equal(uiPageSchema.safeParse(page).success, true);
-});
-
-test('requested Android app upgrades retain exact version and reviewed subtree fences', () => {
-  for (const [appId, currentVersion, previousVersion] of [['com.xingin.xhs', '9.51.0', '9.50.0'], ['tv.danmaku.bili', '9.16.1', '9.15.0']]) {
-    const catalog = builtin.filter(rule => rule.appId === appId);
-    assert.ok(catalog.length > 0);
-    assert.ok(catalog.every(rule => rule.appVersion === currentVersion));
-    for (const fixture of fixtures.filter(value => value.snapshot.appId === appId)) {
-      const installedRule = catalog.find(rule => rule.id === fixture.rule.id);
-      assert.deepEqual(installedRule, fixture.rule);
-      assert.ok(installedRule.repeatSubtreeHash, 'rebinding never removes a subtree guard');
-      assert.deepEqual(extractUiPages({...fixture.snapshot, appVersion: previousVersion}, uiRulesSchema.parse([installedRule]), 'android'), []);
-      const changed = structuredClone(fixture.snapshot);
-      changed.nodes.at(-1).role = 'dev.generated.ChangedRole';
-      assert.deepEqual(extractUiPages(changed, uiRulesSchema.parse([installedRule]), 'android'), []);
-    }
-  }
 });

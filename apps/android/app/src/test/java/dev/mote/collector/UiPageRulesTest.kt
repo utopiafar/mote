@@ -17,26 +17,49 @@ class UiPageRulesTest {
         is String -> JSONObject.quote(value)
         else -> value.toString()
     }
-    @Test fun structuredSharedConformance() {
-        val cases = JSONArray(javaClass.getResource("/structured-conformance.json")!!.readText())
-        for (i in 0 until cases.length()) {
-            val fixture = cases.getJSONObject(i)
-            if (fixture.getString("platform") != "android") continue
-            val pages = UiPageRules.extractAll(fixture.getJSONObject("snapshot"), UiPageRules.parse(fixture.getJSONArray("rules").toString()))
-            assertEquals(fixture.getString("name"), canonical(fixture.getJSONArray("expected")), canonical(JSONArray(pages)))
-        }
-    }
-    @Test fun builtinWechatAndTaobaoFieldsRemainIdenticalAfterV3Migration() {
-        val cases=JSONArray(javaClass.getResource("/structured-conformance.json")!!.readText())
-        for(name in listOf("builtin-wechat-article-android-8.0.78-visible","builtin-taobao-products-android-10.66.22-visible")) {
-            val fixture=(0 until cases.length()).map(cases::getJSONObject).single{it.getString("name")==name}
-            val rule=fixture.getJSONArray("rules").getJSONObject(0)
-            assertEquals(name,3,rule.getInt("formatVersion"))
-            val pages=UiPageRules.extractAll(fixture.getJSONObject("snapshot"),UiPageRules.parse(fixture.getJSONArray("rules").toString()))
-            assertEquals(name,1,pages.size)
-            val expected=fixture.getJSONArray("expected").getJSONObject(0).getJSONArray("objects").getJSONObject(0).getJSONArray("fields")
-            assertEquals(name,canonical(expected),canonical(pages.single().getJSONArray("objects").getJSONObject(0).getJSONArray("fields")))
-        }
+    @Test fun structuredV3ExtractionPreservesFieldsAndSubtreeGuard() {
+        val titleHash = UiStructureHash.hash("dev.generated:id/title", "android.widget.TextView", emptyList())
+        val spacerHash = UiStructureHash.hash("dev.generated:id/spacer", "android.view.View", emptyList())
+        val bodyHash = UiStructureHash.hash("dev.generated:id/body", "android.widget.TextView", emptyList())
+        val cardHash = UiStructureHash.hash("dev.generated:id/card", "android.view.ViewGroup", listOf(titleHash, spacerHash, bodyHash))
+        val snapshot = JSONObject()
+            .put("appId", "dev.generated")
+            .put("appVersion", "2.1.0")
+            .put("activity", "dev.generated.DetailActivity")
+            .put("observedAt", "2026-10-24T00:00:00Z")
+            .put("truncated", false)
+            .put("nodes", JSONArray()
+                .put(JSONObject().put("id", "card").put("resourceId", "dev.generated:id/card").put("role", "android.view.ViewGroup").put("text", ""))
+                .put(JSONObject().put("id", "title").put("parentId", "card").put("childIndex", 0).put("resourceId", "dev.generated:id/title").put("role", "android.widget.TextView").put("text", "Generated title"))
+                .put(JSONObject().put("id", "spacer").put("parentId", "card").put("childIndex", 1).put("resourceId", "dev.generated:id/spacer").put("role", "android.view.View").put("text", ""))
+                .put(JSONObject().put("id", "body").put("parentId", "card").put("childIndex", 2).put("resourceId", "dev.generated:id/body").put("role", "android.widget.TextView").put("text", "Generated body")))
+        val rule = JSONObject()
+            .put("formatVersion", 3)
+            .put("id", "generated.article")
+            .put("version", "1")
+            .put("platform", "android")
+            .put("appId", "dev.generated")
+            .put("appVersion", "2.1.0")
+            .put("kind", "article")
+            .put("repeat", JSONObject().put("resourceId", "dev.generated:id/card").put("role", "android.view.ViewGroup"))
+            .put("repeatSubtreeHash", cardHash)
+            .put("fields", JSONObject()
+                .put("title", JSONObject().put("select", JSONObject().put("role", "android.widget.TextView")).put("childPath", JSONArray().put(0)).put("required", true))
+                .put("body", JSONObject().put("select", JSONObject().put("role", "android.widget.TextView")).put("childPath", JSONArray().put(2)).put("required", true)))
+        val rules = UiPageRules.parse(JSONArray().put(rule).toString())
+        val pages = UiPageRules.extractAll(snapshot, rules)
+        assertEquals(1, pages.size)
+        val expectedFields = JSONArray()
+            .put(JSONObject().put("name", "body").put("values", JSONArray().put(JSONObject().put("text", "Generated body").put("source", "text"))))
+            .put(JSONObject().put("name", "title").put("values", JSONArray().put(JSONObject().put("text", "Generated title").put("source", "text"))))
+        assertEquals(canonical(expectedFields), canonical(pages.single().getJSONArray("objects").getJSONObject(0).getJSONArray("fields")))
+        val wrongVersion = JSONObject(snapshot.toString()).put("appVersion", "2.1.1")
+        assertTrue(UiPageRules.extractAll(wrongVersion, rules).isEmpty())
+        val changedTopology = JSONObject(snapshot.toString())
+        changedTopology.getJSONArray("nodes").getJSONObject(2).put("role", "android.widget.FrameLayout")
+        assertTrue(UiPageRules.extractAll(changedTopology, rules).isEmpty())
+        val unguarded = JSONObject(rule.toString()).apply { remove("repeatSubtreeHash") }
+        assertEquals(1, UiPageRules.extractAll(changedTopology, UiPageRules.parse(JSONArray().put(unguarded).toString())).size)
     }
     @Test fun retiredRuleFormatsAreRejectedWithoutExtraction() {
         val snapshot=JSONObject().put("appId","fixture").put("appVersion","1").put("activity","fixture.Page").put("observedAt","2026-10-24T00:00:00Z").put("truncated",false)
@@ -47,27 +70,6 @@ class UiPageRulesTest {
         for(rule in listOf(v1,v2,unversioned)) {
             try { UiPageRules.parse(JSONArray().put(rule).toString());fail(rule.getString("id")) } catch(_:IllegalArgumentException) { }
             assertTrue(rule.getString("id"),UiPageRules.extractAll(snapshot,listOf(rule)).isEmpty())
-        }
-    }
-    @Test fun retiredSelectedNodeFixturesAreRejectedBeforeExtraction() {
-        for(path in listOf("/conformance.json","/builtin-coverage.json")) {
-            val cases=JSONArray(javaClass.getResource(path)!!.readText())
-            for(i in 0 until cases.length()) {
-                val fixture=cases.getJSONObject(i);if(fixture.getString("platform")!="android")continue
-                try { UiPageRules.parse(fixture.getJSONArray("rules").toString());fail(fixture.getString("name")) } catch(_:IllegalArgumentException) { }
-            }
-        }
-    }
-    @Test fun namedFieldSharedConformanceMatchesReviewedStructureAndExactVersion() {
-        val cases=JSONObject(javaClass.getResource("/named-field-conformance.json")!!.readText()).getJSONArray("cases")
-        for(i in 0 until cases.length()) {
-            val fixture=cases.getJSONObject(i);val snapshot=fixture.getJSONObject("snapshot");val rule=fixture.getJSONObject("rule")
-            val rules=UiPageRules.parse(JSONArray().put(rule).toString());val pages=UiPageRules.extractAll(snapshot,rules)
-            val expected=fixture.getJSONArray("expectedFields")
-            if(expected.length()==0)assertTrue(fixture.getString("name"),pages.isEmpty())
-            else {assertEquals(fixture.getString("name"),1,pages.size);assertEquals(canonical(expected),canonical(pages.single().getJSONArray("objects").getJSONObject(0).getJSONArray("fields")))}
-            snapshot.put("appVersion",snapshot.getString("appVersion")+"-changed")
-            assertTrue(fixture.getString("name"),UiPageRules.extractAll(snapshot,rules).isEmpty())
         }
     }
     @Test fun aLongRepeatedFieldCannotConsumeItsRequiredHeaderOrExceedThePerFieldLimit() {

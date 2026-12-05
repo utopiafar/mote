@@ -840,8 +840,6 @@
   "明确违规时丢弃。仅审查失败时应用失败策略。关闭审查不会放行旧待复核记录。": "Une correspondance avec une règle d'interdiction rejette l'image. La politique d'échec ne s'applique que lorsque le contrôle ne peut pas aboutir. Désactiver le contrôle ne libère pas les enregistrements précédemment mis en attente.",
   "查看待复核记录": "Voir les enregistrements en attente de révision",
   "只读取获准应用及页面的可见文字。需要辅助功能权限，过滤输入框、密码和遮挡区域。默认关闭。": "Lit le texte visible uniquement dans les applications et pages explicitement configurées. Nécessite l'autorisation d'accessibilité ; les champs de saisie, mots de passe et zones masquées sont filtrés. Désactivé par défaut.",
-  "载入实验规则": "Charger les règles expérimentales",
-  "实验规则仅使用生成样本检查，可能采到导航文字。编辑限定页面和节点，保存后生效。": "Les règles expérimentales n'ont été testées qu'avec des échantillons synthétiques et peuvent inclure du texte de navigation. Modifiez les règles pour limiter les pages et les nœuds ; elles prennent effet après enregistrement.",
   "记录来源": "Source de l'enregistrement",
   "页面记录：{0} 条": "Enregistrements de page : {0}",
   "有未保存的修改，离开前会提醒。保存后立即生效。": "Vous avez des modifications non enregistrées ; un rappel s'affichera avant de quitter. Elles prennent effet dès l'enregistrement.",

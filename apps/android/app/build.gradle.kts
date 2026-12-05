@@ -71,7 +71,6 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { buildConfig = true }
-    sourceSets.getByName("test").resources.srcDir(rootProject.file("../../adapters/ui/fixtures"))
     sourceSets.getByName("test").resources.srcDir(rootProject.file("../../packages/shared/test-fixtures"))
     sourceSets.getByName("test").java.srcDir("src/sharedTest/java")
     sourceSets.getByName("androidTest").java.srcDir("src/sharedTest/java")
@@ -114,7 +113,6 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
     doFirst { check(releaseSigningReady) { "Release signing requires all four MOTE_ANDROID_KEYSTORE_PATH/PASSWORD and MOTE_ANDROID_KEY_ALIAS/PASSWORD environment settings. No unsigned release is produced." } }
 }
 val copyRuntimeAssets by tasks.registering(Sync::class) {
-    from(rootProject.file("../../adapters/ui/builtin.json")) { rename { "ui-page-rules.json" } }
     from(rootProject.file("../../release/release-public-key.pem"))
     from(rootProject.file("../../licenses")) { into("licenses") }
     into(layout.buildDirectory.dir("generated/runtimeAssets"))

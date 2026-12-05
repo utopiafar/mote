@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -8,12 +8,34 @@ import {buildApp} from '../src/app.js';
 import {uiRulesSchema,uiSnapshotSchema,extractUiPages,uiPageText} from '@mote/shared';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 
+const uiPageFixture={
+ platform:'android' as const,
+ snapshot:{
+  appId:'dev.generated.reader',appVersion:'8.0.78',activity:'dev.generated.reader.ArticleActivity',
+  observedAt:'2026-10-10T08:00:00Z',truncated:false,
+  nodes:[
+   {id:'root',resourceId:'dev.generated.reader:id/article',role:'android.view.ViewGroup',bounds:{x:0,y:0,width:320,height:40},text:''},
+   {id:'title',parentId:'root',childIndex:0,resourceId:'dev.generated.reader:id/title',role:'android.widget.TextView',bounds:{x:0,y:0,width:320,height:40},text:'Generated UI article heading'},
+   {id:'body',parentId:'root',childIndex:1,resourceId:'dev.generated.reader:id/body',role:'android.widget.TextView',bounds:{x:0,y:40,width:320,height:80},text:'Generated visible body paragraph.'},
+  ],
+ },
+ rules:[{
+  formatVersion:3 as const,id:'generated-article-android-8.0.78',version:'1',platform:'android' as const,
+  appId:'dev.generated.reader',appVersion:'8.0.78',activity:'dev.generated.reader.ArticleActivity',kind:'article',
+  region:{resourceId:'dev.generated.reader:id/article'},
+  fields:{
+   title:{select:{resourceId:'dev.generated.reader:id/title'},required:true},
+   body:{select:{resourceId:'dev.generated.reader:id/body'},cardinality:'many' as const,required:true},
+  },
+ }],
+};
+
 test('UI pages ingest, retry, browse, index and export without an image or OCR job',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'mote-ui-e2e-')),token='generated-ui-page-owner-token-000000';
  const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:join(dir,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
  const {app,store}=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No live models');},close:async()=>{}}});
  t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
- const f=JSON.parse(readFileSync(new URL('../../../adapters/ui/fixtures/structured-conformance.json',import.meta.url),'utf8')).find((fixture:{name:string})=>fixture.name==='builtin-wechat-article-android-8.0.78-visible');
+ const f=uiPageFixture;
  const page=extractUiPages(uiSnapshotSchema.parse(f.snapshot),uiRulesSchema.parse(f.rules),f.platform)[0]!;
  const at=page.observations.lastAt;
  const record={id:randomUUID(),deviceId:'fixture-page',deviceName:'Generated',platform:f.platform,capturedAt:at,durationMs:0,source:'ui_page',appId:f.snapshot.appId,appName:'Generated App',ocrText:uiPageText(page),privacy:{excluded:false,redacted:true,mode:'local',collection:'content'},metadata:{version:1,observedAt:at,collector:{method:'accessibility'},uiPage:page}};

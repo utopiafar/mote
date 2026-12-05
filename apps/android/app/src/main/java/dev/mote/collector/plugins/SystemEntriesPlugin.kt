@@ -125,11 +125,10 @@ internal object SystemEntriesPlugin {
         change: (String, AppCollectionMode?) -> Unit,
         preview: (String) -> Unit,
         editRule: (String, String) -> Unit,
-        loadRules: (String, String) -> Unit,
         importRules: (String, String) -> Unit,
         detailChanged: (Boolean) -> Unit,
     ): AppCaptureEditor = AppCaptureEditor(
-        activity, snapshot, change, preview, editRule, loadRules, importRules, detailChanged,
+        activity, snapshot, change, preview, editRule, importRules, detailChanged,
         availability = { availability(activity) },
     )
 }
