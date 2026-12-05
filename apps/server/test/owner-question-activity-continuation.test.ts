@@ -23,8 +23,8 @@ for(const scope of ['manual','import'] as const)test(`${scope} owner continuatio
  store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.continuationOf',?) WHERE id=?").run(rootId,childId);
  const goal=scope==='manual'?'memory:'+rootId:'memory-import:generated-import';
  const assertCurrent=()=>{const cards=activity.page().items.filter(item=>item.kind==='memory');assert.equal(cards.length,1);assert.equal(cards[0].id,goal);assert.equal(cards[0].state,'running');assert.equal(cards[0].progress.mode==='determinate'&&cards[0].progress.total,1);assert.deepEqual(cards[0].technical?.operationIds,['memory:'+childId,'memory:'+rootId]);const detail=activity.detail(goal);assert.deepEqual(detail.progress,cards[0].progress);assert.equal(detail.state,'running');};assertCurrent();
- // Simulate projection repair after a persisted owner continuation was present.
- store.db.prepare('DELETE FROM activity_memory_continuations WHERE job_id=?').run(childId);activity=new ActivityProjection(store,operations);assertCurrent();
+ // Reopening Activity projection preserves continuation grouping directly from canonical jobs.
+ activity=new ActivityProjection(store,operations);assertCurrent();
  store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed','$.coverage[0].state','no_candidates') WHERE id=?").run('generated-child-batch');store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id=?").run(childId);
  const completed=activity.page({state:'completed'}).items.find(item=>item.id===goal)!;assert.ok(completed);assert.equal(completed.progress.mode==='determinate'&&completed.progress.completed,1);assert.deepEqual(activity.detail(goal).progress,completed.progress);
 });

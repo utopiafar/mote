@@ -1,7 +1,6 @@
 import {useResource} from './useResource';
 import {resources} from './resource-cache';
 import {RuntimeSettings} from './RuntimeSettings';
-import {AutomaticActivitySettings} from './plugins/models-processing/AutomaticActivitySettings';
 import { moteText } from '@mote/shared/i18n';
 import { useEffect, useState } from 'react';
 import {ProcessingOverview} from './plugins/models-processing/ProcessingOverview';
@@ -69,7 +68,7 @@ export function ServerSettings({api,onNavigate,onModelApplied}:{api:Api;onNaviga
   {error!==undefined&&<p className="notice error" role="alert">{errorMessage(error)}</p>}
   {config&&<ConfigurationState config={config}/>}
   {activeCategory==='providers'&&<div id="model-tab-providers" role="tabpanel"><ModelStartGuide contextualOnly step="connection"/><div hidden={serviceDetail}><ModelProfiles api={api} revision={revision} onDetailChange={setModelDetail} onApplied={()=>{setRevision(value=>value+1);onModelApplied();}}/></div><div hidden={modelDetail}><ProcessingServices api={api} onDetailChange={setServiceDetail} onProcessing={()=>setCategory('processing')}/></div></div>}
-  {activeCategory==='model'&&<div id="model-tab-model" role="tabpanel"><ModelStartGuide contextualOnly step="module"/><ModelAssignments api={api} revision={revision} onApplied={()=>{setRevision(value=>value+1);onModelApplied();}} onManage={()=>setCategory('providers')}/><details className="discovery-settings-advanced"><summary>{moteText('高级：任务执行与并发（Harness）')}</summary><RuntimeSettings api={api} kind="execution"/></details><details className="discovery-settings-advanced" open={new URLSearchParams(window.location.hash.split('?')[1]).get('section')==='automatic'||undefined}><summary>{moteText('高级：记忆、洞察与自动处理节奏')}</summary><AutomaticActivitySettings api={api}/><button className="text-button" onClick={()=>setCategory('memory')}>{moteText('自动记忆')}</button></details></div>}
+  {activeCategory==='model'&&<div id="model-tab-model" role="tabpanel"><ModelStartGuide contextualOnly step="module"/><ModelAssignments api={api} revision={revision} onApplied={()=>{setRevision(value=>value+1);onModelApplied();}} onManage={()=>setCategory('providers')}/><details className="discovery-settings-advanced"><summary>{moteText('高级：任务执行与并发（Harness）')}</summary><RuntimeSettings api={api} kind="execution"/></details><details className="discovery-settings-advanced" open={new URLSearchParams(window.location.hash.split('?')[1]).get('section')==='automatic'||undefined}><summary>{moteText('高级：记忆、洞察与自动处理节奏')}</summary><button className="text-button" onClick={()=>setCategory('memory')}>{moteText('自动记忆')}</button></details></div>}
   {activeCategory==='memory'&&<div id="model-tab-memory" role="tabpanel"><PluginCenter api={api} onPage={page=>onNavigate(page as SettingsDestination)} mode="memory"/></div>}
   {activeCategory==='processing'&&<div id="model-tab-processing" role="tabpanel"><ProcessingOverview api={api} onSelect={setCategory}/><AutomaticProcessing api={api}/></div>}
   {['images','audio','documents'].includes(activeCategory)&&<MaterialProcessing key={activeCategory} api={api} kind={activeCategory as 'images'|'audio'|'documents'} onDetailChange={setMaterialDetail}/>}

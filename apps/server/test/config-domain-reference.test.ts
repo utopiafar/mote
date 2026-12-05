@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {parse} from 'yaml';
 import {z} from 'zod';
 import {ConfigService,type ConfigDomainReference} from '../src/config-service.js';
-import {activityConfigDomain} from '../src/config.js';
+import {actionsConfigDomain} from '../src/config.js';
 
 async function fixture(t:TestContext){
   const directory=await mkdtemp(join(tmpdir(),'mote-config-domain-reference-'));
@@ -18,24 +18,24 @@ async function fixture(t:TestContext){
 // Checked with the Server's existing compiler options; this function is not executed.
 function inferredTypes(service:ConfigService){
   // @ts-expect-error A registered id alone is not a schema reference.
-  service.current('activity');
+  service.current('actions');
   // @ts-expect-error Handler registration also requires the registered schema reference.
-  service.setHandler('activity',()=>({apply(){}}));
-  const value=service.current(activityConfigDomain);
-  const enabled:boolean=value.enabled,profile:string|null=value.modelProfileId;
+  service.setHandler('actions',()=>({apply(){}}));
+  const value=service.current(actionsConfigDomain);
+  const enabled:boolean=value.enabled,timeZone:string=value.timeZone;
   // @ts-expect-error The registered schema owns the output type.
   const wrong:string=value.enabled;
   // @ts-expect-error A caller cannot choose an unrelated output type for a reference.
-  service.current<{enabled:string}>(activityConfigDomain);
-  service.setHandler(activityConfigDomain,(next,previous)=>{
-    const nextEnabled:boolean=next.enabled,previousProfile:string|null=previous.modelProfileId;
+  service.current<{enabled:string}>(actionsConfigDomain);
+  service.setHandler(actionsConfigDomain,(next,previous)=>{
+    const nextEnabled:boolean=next.enabled,previousTimeZone:string=previous.timeZone;
     // @ts-expect-error This domain has no deployment or model credential fields.
     next.apiKey;
-    return {apply(){void nextEnabled;void previousProfile;}};
+    return {apply(){void nextEnabled;void previousTimeZone;}};
   });
   // @ts-expect-error The handler must consume the registered output, not a caller-supplied shape.
-  service.setHandler(activityConfigDomain,(_next:{enabled:string})=>({apply(){}}));
-  void enabled;void profile;void wrong;
+  service.setHandler(actionsConfigDomain,(_next:{enabled:string})=>({apply(){}}));
+  void enabled;void timeZone;void wrong;
 }
 void inferredTypes;
 

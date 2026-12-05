@@ -14,7 +14,6 @@ import { perceptionConfigurationSchema } from './perception-configuration.js';
 import { lifecycleSettingsSchema } from './memory-configuration.js';
 import { actionsRuntimeSettingsSchema } from './actions-configuration.js';
 import { workflowConfigurationSchema } from './workflow-configuration.js';
-import { activityConfigurationSchema } from './activity-configuration.js';
 import { notificationSettingsSchema } from './notification-configuration.js';
 import type { ConfigDomainReference, ConfigDomainRegistration, ConfigService } from './config-service.js';
 import { defaultLogMaxBytes, logRetentionFromDocument, LogRetentionError, MAX_LOG_FILE_BYTES, DEFAULT_LOG_RETENTION, type LogRetention, MiB } from './log-retention-config.mjs';
@@ -122,9 +121,6 @@ export const processingConfigDomain = Object.freeze({id:'processing',schema:proc
 export const workflowConfigDomain = Object.freeze({id:'workflows',schema:workflowConfigurationSchema}) satisfies ConfigDomainReference<typeof workflowConfigurationSchema>;
 export const memoryConfigDomain = Object.freeze({id:'memory',schema:lifecycleSettingsSchema}) satisfies ConfigDomainReference<typeof lifecycleSettingsSchema>;
 
-/** One schema identity for Activity registration and its typed runtime consumer. */
-export const activityConfigDomain = Object.freeze({id:'activity',schema:activityConfigurationSchema}) satisfies ConfigDomainReference<typeof activityConfigurationSchema>;
-
 function resolveDomainSecrets(id: string, value: unknown): unknown {
   return parseYaml(serializeConfigDocument({ version: 1, revision: 0, [id]: value })).document[id];
 }
@@ -185,7 +181,6 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(conversationsConfigDomain.id, conversationsConfigDomain.schema, false, [{path:'multipleConversations',effect:'immediate'},{path:'context',effect:'next-request'}]),
     definition(uiConfigDomain.id, uiConfigDomain.schema, false, [{path:'pinnedPages',effect:'immediate'}]),
     definition(actionsConfigDomain.id, actionsConfigDomain.schema, false, [{ path: 'enabled', effect: 'immediate' }, { path: 'timeZone', effect: 'next-request' }]),
-    definition(activityConfigDomain.id, activityConfigDomain.schema, false, [{path:'enabled',effect:'immediate'},{path:'modelProfileId',effect:'next-request'}]),
     definition(notificationsConfigDomain.id, notificationsConfigDomain.schema, false, [{path:'enabled',effect:'immediate'},{path:'timeZone',effect:'immediate'},{path:'quietHours',effect:'immediate'},{path:'minIntervalMinutes',effect:'immediate'}]),
     definition(workflowConfigDomain.id, workflowConfigDomain.schema, false, Object.keys(workflowConfigurationSchema.parse({})).flatMap(path => [{ path: `${path}.enabled`, effect: 'immediate' as const }, { path: `${path}.concurrency`, effect: 'next-admission' as const }])),
   ];
@@ -219,6 +214,15 @@ export function validateResolvedConfigDocument(document: ConfigDocument, private
 }
 
 function normalizedDocument(saved: Record<string, unknown>, resolved: Record<string, unknown>): ConfigDocument {
+  // Strip retired top-level domains so existing mote.yaml files upgrade cleanly.
+  if (Object.hasOwn(saved, 'activity')) {
+    const { activity: _savedActivity, ...cleanSaved } = saved;
+    saved = cleanSaved;
+  }
+  if (Object.hasOwn(resolved, 'activity')) {
+    const { activity: _resolvedActivity, ...cleanResolved } = resolved;
+    resolved = cleanResolved;
+  }
   const root = z.object({ version: z.literal(1), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).passthrough().safeParse(saved);
   if (!root.success) throw new ConfigError(root.error.issues[0]?.path.join('.') || 'configuration');
   const result: ConfigDocument = { ...root.data };

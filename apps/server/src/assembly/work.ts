@@ -102,7 +102,6 @@ export async function prepareWorkDomains(dependencies:WorkDomainDependencies){
   return Object.freeze({
     activityServices,
     activity:activityServices.activity,
-    automaticActivity:activityServices.automaticActivity,
     insights,
     insightServices:insights,
     insightRuns:insights.runs,

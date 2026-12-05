@@ -6,7 +6,7 @@ export const listServerTests = (root = '.') => readdirSync(resolve(root, 'apps/s
 // A short, explicit module map. Central composition/storage/authority owners and unknown
 // modules deliberately fall back to the whole light server suite; no inferred dependency engine.
 const groups = {
-  memory: /^(?:memory-|opening-memory|personal-memory|persona-memory|daily-event-memory|automatic-activity|owner-question|owner-questions|insight)/,
+  memory: /^(?:memory-|opening-memory|personal-memory|persona-memory|daily-event-memory|owner-question|owner-questions|insight)/,
   intake: /^(?:source|file|archive|archived|capture|coding|ingress|ingest|import|recording|media|audio|notes)/,
   execution: /^(?:execution-|operation|processing-|processor-|provider-admission|request-admission|task-execution|shutdown-execution)/,
   query: /^(?:query-|context-|scoped-query|citation|conversation|agent-view|indexer|vector|semantic-context)/,

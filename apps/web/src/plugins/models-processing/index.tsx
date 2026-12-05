@@ -2,7 +2,6 @@ export {ModelAssignments} from './ModelAssignments';
 export {ModelProfiles} from './ModelProfiles';
 export {ModelSettingsEditor} from './ModelSettingsEditor';
 export {modelSetupHref,ModelStartGuide} from './ModelStartGuide';
-export {AutomaticActivitySettings} from './AutomaticActivitySettings';
 export {AutomaticProcessing} from './AutomaticProcessing';
 export {MaterialProcessing} from './MaterialProcessing';
 export {Processing} from './Processing';

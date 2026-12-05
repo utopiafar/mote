@@ -7,7 +7,6 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import type {AddressInfo} from 'node:net';
 import {uiPageText,type UiPageV3} from '@mote/shared';
-import {DEPLOYMENT_MODEL_PROFILE_ID} from '@mote/shared/models';
 import type {ModelSettings} from '@mote/shared/models';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -40,11 +39,6 @@ function envelope(body:any):any {
   return {};
 }
 
-function activity(quote:string,id:string){
-  return {activities:[{existingActivityId:null,title:'Generated activity',statement:quote,uncertainty:'Generated fixture only.',
-    evidence:[{id,quote,offset:0,source:'text'}]}],coverage:'complete',limitation:'Generated fixture observation.'};
-}
-
 function responseFor(envelopeValue:any,probeStage:number){
   const question=String(envelopeValue.request??envelopeValue.question??'');
   if(question.startsWith(TOPIC_CLASSIFICATION_INSTRUCTION))return {json:{answer:JSON.stringify({trees:[]}),citationIds:[]},usage:true};
@@ -57,14 +51,15 @@ function responseFor(envelopeValue:any,probeStage:number){
   const first=records[0];
   if(envelopeValue.responseMode==='memory-extraction')return {json:{answer:JSON.stringify({memories:[]}),citationIds:[]},usage:true};
   if(envelopeValue.responseMode==='personal-insight')return {json:{answer:JSON.stringify({title:'Generated insight',markdown:'Generated insight',html:'<p>Generated insight</p>'}),citationIds:[]},usage:true};
+  if(question.includes('FINAL UNIFIED RESPONSE CONTRACT')){
+    assert.ok(first,'semantic extraction needs a supplied original');
+    const text=String(first.ocrText);
+    return {json:{answer:JSON.stringify({summary:'Generated summary',evidence:[{id:first.id,quote:text}],events:[],memoryCandidates:[],actionCues:text.includes('Generated calendar review')?[{kind:'calendar.create',event:{title:'Generated official review',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'',description:'Generated fixture event'},uncertainty:'Generated fixture only.',evidence:[{id:first.id,quote:text}]}]:[]}),citationIds:[first.id]},usage:true};
+  }
   if(envelopeValue.responseMode==='calendar-extraction'){
     assert.ok(first,'calendar extraction needs a supplied original');
     const text=String(first.ocrText);
     return {json:{answer:JSON.stringify({actions:[{kind:'calendar.create',event:{title:'Generated official review',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'',description:'Generated fixture event'},uncertainty:'Generated fixture only.',sameAs:null,evidence:[{id:first.id,quote:text}]}]}),citationIds:[first.id]},usage:true};
-  }
-  if(envelopeValue.untrustedTaskContext?.untrustedInterpretations){
-    assert.ok(first,'activity needs a supplied original');
-    return {json:{answer:JSON.stringify(activity(String(first.ocrText),first.id)),citationIds:[first.id]},usage:true};
   }
   if(first)return {json:{answer:`Generated answer [${first.id}]`,citationIds:[first.id]},usage:true};
   return {json:{answer:'Generated answer',citationIds:[]},usage:true};
@@ -108,7 +103,7 @@ function observation(second=0):any{
     privacy:{excluded:false,redacted:true,mode:'local',collection:'content'}};
 }
 
-test('the official Agent composition feeds Query, Memory, Insight, Activity, Actions, Probe and usage consumers',{timeout:90_000},async t=>{
+test('the official Agent composition feeds Query, Memory, Insight, Actions, Probe and usage consumers',{timeout:90_000},async t=>{
   const fixture=await startFixture(t),directory=mkdtempSync(join(tmpdir(),'mote-official-consumers-'));
   const node=await buildApp(config(directory,fixture.baseUrl),{backgroundWorker:false});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -131,16 +126,6 @@ test('the official Agent composition feeds Query, Memory, Insight, Activity, Act
   assert.equal(insight.statusCode,200,insight.body);
   assert.equal(insight.json().artifact?.title,'Generated insight');
   assert.ok(modeCount('personal-insight')>=1);
-
-  const activityView=node.automaticActivity.view();
-  const savedActivity=await node.automaticActivity.save({revision:activityView.revision,settings:{enabled:true,modelProfileId:DEPLOYMENT_MODEL_PROFILE_ID}});
-  assert.equal(savedActivity.settings.enabled,true);
-  const page=observation(1);
-  await node.store.ingest(page);
-  await node.automaticActivity.tick();
-  const activities=node.materials.list({kind:'mote.activity'}).items;
-  assert.equal(activities.length,1,JSON.stringify({view:node.automaticActivity.view(),requests:fixture.requests.length}));
-  assert.match(node.materials.read(activities[0]!.ref).text,/GENERATED-OFFICIAL-41/);
 
   await node.actions.saveSettings({revision:node.configService.revision,authorizationRevision:node.actions.authorizationRevision(),settings:{enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]}});
   node.sources.register({id:'generated-official-source',name:'Generated official source',kind:'custom',deviceId:'generated-official-device',platform:'import'});
