@@ -1,4 +1,4 @@
-import {gmailContext} from '../src/connectors/gmail-context.js';
+import {gmailContext} from '../src/connectors/google-oauth.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,stat,readFile} from 'node:fs/promises';

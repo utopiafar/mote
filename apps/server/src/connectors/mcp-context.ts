@@ -1,4 +1,5 @@
 import type {ContextReader} from '@mote/agent';
+import {EvidenceExposurePolicy} from '../evidence-exposure.js';
 import type {EvidenceReader} from '../evidence-reader.js';
 import type {ContextQuery} from '../context-query.js';
 import {createContextQuery} from '../plugins/query-context.js';
@@ -32,6 +33,13 @@ export interface McpContext {
  authorizeCredential?:ConnectorContext['mcpAuthorization'];
  calendar?:ConnectorContext['mcpCalendar'];
 }
+/** External MCP credentials never expand raw screenshot captures by UUID;
+ * they read derived screen Materials and segments instead. */
+const mcpExposurePolicy=new EvidenceExposurePolicy([
+ {sourceKind:'screen',representation:'capture',operation:'expand',allow:false},
+ {sourceKind:'screen',representation:'image',operation:'expand',allow:false},
+]);
+
 /** Composition resolves implementations once. Each MCP server receives only
  * its read or write audience, never the owner token or the global Store. */
 export function mcpContext(context:ConnectorContext):McpContext {
@@ -41,7 +49,7 @@ export function mcpContext(context:ConnectorContext):McpContext {
  const diagnostics=new ServerDiagnostics({directory:config.dataDir,enabled:false});
  const read:McpReadContext={sources:{getSource:sources.getSource.bind(sources),getItem:sources.getItem.bind(sources),listSources:sources.listSources.bind(sources)},
   reader:{queryPage:reader.queryPage.bind(reader),fileCatalog:reader.fileCatalog.bind(reader)},
-  queryReader:currentGrantContext=>reader.agent({diagnostics,currentGrantContext}),context:{readAsync:query.readAsync.bind(query),status:query.status.bind(query)},
+  queryReader:currentGrantContext=>reader.agent({diagnostics,currentGrantContext,exposurePolicy:mcpExposurePolicy}),context:{readAsync:query.readAsync.bind(query),status:query.status.bind(query)},
   ...(materials?{materials:{get:materials.get.bind(materials)}}:{}),activity:{activity:store.activity.bind(store),mediaActivity:store.mediaActivity.bind(store)},
   assertFileCatalogSource:sourceId=>{
    const source=sources.getSource(sourceId),pipeline=sourcePipelines?.select(source);

@@ -1,12 +1,11 @@
 import {isDeepStrictEqual} from 'node:util';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
-import {OAuth2Client,type Credentials} from 'google-auth-library';
+import type {Credentials} from 'google-auth-library';
 import type {SourceItem} from '@mote/shared';
 import sanitizeHtml from 'sanitize-html';
-import type {GmailContext} from './gmail-context.js';
 import {PrivateFile} from './private-file.js';
 import {ConnectorError} from './types.js';
-import type {GoogleDependencies} from './google.js';
+import {createGoogleOAuth,googleConfigured,readGoogleJson,type GmailContext,type GoogleDependencies} from './google-oauth.js';
 
 export const gmailScope='https://www.googleapis.com/auth/gmail.readonly';
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
@@ -69,12 +68,12 @@ export class GmailConnector {
     this.file=new PrivateFile(ctx.directory,'gmail.json');
   }
   private get clock(){return this.dependencies.clock??Date.now;}
-  get configured(){const c=this.ctx.configuration;return Boolean(c?.googleClientId&&c.googleClientSecret&&c.googleRedirectUri);}
+  get configured(){return googleConfigured(this.ctx.configuration);}
   private get sourceId(){return `gmail-${hash(this.saved.account??'').slice(0,24)}`;}
   status(){return {configured:this.configured,connected:Boolean(this.saved.account&&this.saved.tokens.refresh_token),account:this.saved.account,state:this.state,code:this.code,lastSyncAt:this.lastSyncAt,hasMore:Boolean(this.saved.full||this.saved.deltaPage),readOnly:true,attachmentsCollected:false};}
   private serialize<T>(fn:()=>Promise<T>){const result=this.sequence.catch(()=>{}).then(()=>{this.check();return fn();});this.sequence=result.catch(()=>{});return result;}
   private check(){if(this.closed||this.abort.signal.aborted)throw new ConnectorError('connector_closed',503);}
-  private oauth(){if(!this.configured)throw new ConnectorError('google_not_configured',503);const c=this.ctx.configuration!;return this.dependencies.oauthFactory?.()??new OAuth2Client({clientId:c.googleClientId,clientSecret:c.googleClientSecret,redirectUri:c.googleRedirectUri,transporterOptions:{timeout:20000}});}
+  private oauth(){return createGoogleOAuth(this.ctx.configuration,this.dependencies);}
   async init(){const saved=await this.file.read();if(saved){if(saved.version!==1||!saved.tokens)throw new ConnectorError('gmail_credentials_invalid',503);this.saved=saved;}
     this.initialized=true;this.configureSyncInterval(this.ctx.configuration?.syncIntervalMs??300000);}
   configureSyncInterval(intervalMs:number){
@@ -111,9 +110,7 @@ export class GmailConnector {
     const response=await (this.dependencies.fetch??fetch)(url,{method:'GET',headers:{Authorization:`Bearer ${token}`},redirect:'error',signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(20000)])});
     this.check();
     if(!response.ok)throw new ConnectorError([401,403].includes(response.status)?'gmail_permission_required':response.status===404?'gmail_not_found':response.status===429?'gmail_rate_limited':'gmail_request_failed',response.status);
-    const reader=response.body?.getReader();let bytes=0;const chunks:Uint8Array[]=[];
-    try{if(reader)while(true){const p=await reader.read();if(p.done)break;bytes+=p.value.length;if(bytes>8*1024*1024){await reader.cancel();throw new ConnectorError('gmail_response_too_large',413);}chunks.push(p.value);}}finally{reader?.releaseLock();}
-    this.check();try{return JSON.parse(Buffer.concat(chunks).toString()) as T;}catch{throw new ConnectorError('gmail_response_invalid',502);}
+    return readGoogleJson<T>(response,{tooLarge:'gmail_response_too_large',invalid:'gmail_response_invalid'},()=>this.check());
   }
   private async removeMessage(id:string){
     const partIds=this.ctx.syncState.partIds(this.sourceId,id);

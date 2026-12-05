@@ -1,12 +1,12 @@
 import {moteText} from '../i18n.js';
 import type {ConnectorManifest} from '../connectors/registry.js';
-import {GoogleCalendarConnector,type GoogleDependencies} from '../connectors/google.js';
-import {googleCalendarContext} from '../connectors/google-context.js';
+import {GoogleCalendarConnector} from '../connectors/google.js';
+import {googleCalendarContext,type GoogleDependencies} from '../connectors/google-oauth.js';
 
 export type {GoogleDependencies};
 
 /** C13A's Google Calendar connector. This module owns connectors/google.ts and
- * google-context.ts: the producer, its private credentials file, calendar
+ * its googleCalendarContext projection: the producer, its private credentials file, calendar
  * selection and page checkpoints live and die with the instance. It runs as one
  * instance under the connector host adapter, which supplies the install scope,
  * owner routes, OAuth callbacks, host-bound state and per-instance stop/restart. */

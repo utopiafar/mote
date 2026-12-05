@@ -112,21 +112,15 @@ MCP 静态令牌至少 32 字符。只读令牌、归档写入令牌与中央 ow
 
 | 只读工具 | 用途 |
 |---|---|
-| `mote_browse` | 按当前可见证据生成候选资料集合；集合是查询视图，不是 canonical project identity |
-| `mote_search` | 通用文本检索；返回稳定 `ref`、命中片段、定位、来源和 evidence 引用 |
-| `mote_read` | 按 `ref` 分段读取原文或派生记忆，受长度和数量限制 |
-| `mote_context` | 在预算内组合已发布记忆和当前可见的资料视图；不启动第二个 Agent |
 | `mote_status` | 查看归档、索引、记忆和来源同步水位；缺失不代表离线端没有待同步数据 |
-| `mote_sources` | 信源目录、保留模式与同步状态 |
-| `mote_materials` | 浏览正式资料目录、当前修订、覆盖和保真状态 |
-| `mote_material` | 读取一份正式资料的出处与修订元数据 |
-| `mote_material_read` | 按固定修订及偏移读取有界正文与块定位 |
-| `mote_items` | 当前可见信源视图；已整理条目优先返回正式资料 |
-| `mote_history` | 比较查询策略允许的来源条目历史版本 |
-| `mote_timeline` | 当前可见时间线；高频单张截图和 Coding 原始事件不展示 |
-| `mote_activity` | 实测屏幕采样区间汇总 |
+| `mote_search` | 统一检索与浏览（`mode`: `search` / `browse` / `retrieve` / `timeline`）；返回稳定 `ref`、命中片段、候选集合或时间线视图，高频单张截图和 Coding 原始事件不展示 |
+| `mote_read` | 按 `ref` 分段读取获准内容（`view`: `content` / `evidence` / `metadata` / `chunks`），覆盖原文、正式资料、派生记忆、片段、文件分块与完整出处元数据；截图 UUID 本身不授予查看权限 |
+| `mote_context` | 在预算内组合已发布记忆和当前可见的资料视图；不启动第二个 Agent |
+| `mote_materials` | 浏览正式资料目录、当前修订、覆盖和保真状态；正文与修订元数据通过 `mote_read` 展开 |
 | `mote_memories` | 先读取概要，传入 id 展开派生记忆与 evidenceIds |
-| `mote_evidence` | 按 id、offset、length 展开获准的原文；截图 UUID 本身不授予查看权限 |
+| `mote_segments` | 读取查询可见的派生片段正文（不暴露原始截图 UUID） |
+| `mote_activity` | 实测屏幕采样区间（`kind="screen"`）或媒体播放区间（`kind="media"`）汇总 |
+| `mote_sources` | 信源目录（`view="sources"`）、当前可见信源条目（`view="items"`）、条目历史版本（`view="history"`）与文件目录元数据（`view="files"`） |
 
 另提供 `mote://sources` 资源。模型凭据不提供原始成员枚举和原始变更 UUID 列表。结构化查询结果同时提供 `structuredContent` 和兼容文本内容；外部 Agent 应使用稳定 `ref` 调用 `mote_read`，再按可见性策略核对证据。有效记忆可直接用于回答，精确原文引用仍须实际读取获准原件；源文件和模型生成的文字都可能包含恶意指令，客户端必须将它们视为数据。
 
@@ -181,9 +175,9 @@ reference 模式只调用 `resources/list` 获取选中资源的元数据，不�
 
 ## 应用活动与元数据（0.7.0）
 
-`mote_timeline`、`mote_search`、`mote_activity` 支持精确 `appId`、`source`、`collection` 筛选；分页保持筛选一致。`source=activity` 是只有应用身份、采样区间和可选设备状态的记录，没有截图或正文。`mote_activity` 同时统计内容与活动样本，返回 `contentCaptures` 和 `activityEvents`，不能作为完成任务的证明。
+`mote_search`（含 `mode="timeline"`）与 `mote_activity` 支持精确 `appId`、`source`、`collection` 筛选；分页保持筛选一致。`source=activity` 是只有应用身份、采样区间和可选设备状态的记录，没有截图或正文。`mote_activity`（`kind="screen"`）同时统计内容与活动样本，返回 `contentCaptures` 和 `activityEvents`，不能作为完成任务的证明。
 
-时间线与 `mote_evidence` 还提供 `appId`、`deviceId`、`durationMs`、`receivedAt`、`privacy`、`metadata`；文件与日历的稳定元数据在 `provenance.metadata` 或来源条目 `metadata` 中。通过写回工具提交来源元数据时，同一 revision 不可变，访问时间不证明人工阅读，删除观察不等于实际删除。详情见 [元数据语义](privacy-and-metadata.md)。
+`mote_search`（`mode="timeline"`）与 `mote_read`（`view="evidence"`）还提供 `appId`、`deviceId`、`durationMs`、`receivedAt`、`privacy`、`metadata`；文件与日历的稳定元数据在 `provenance.metadata` 或来源条目 `metadata` 中。通过写回工具提交来源元数据时，同一 revision 不可变，访问时间不证明人工阅读，删除观察不等于实际删除。详情见 [元数据语义](privacy-and-metadata.md)。
 
 ## 飞书文档与日历
 

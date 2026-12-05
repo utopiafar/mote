@@ -228,7 +228,7 @@ test('minted MCP credentials use the real SDK with independent read/write, fixed
   const connect=async(issued:any)=>{const client=new Client({name:'synthetic-connection-test',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(endpoint,{requestInit:{headers:issued.config.mcpServers.mote.headers}}));return client;};
   const reader=await connect(read),writer=await connect(write);
   assert.equal(reader.getServerVersion()?.version,(await app.inject('/api/health')).json().version);
-  assert.ok((await reader.listTools()).tools.some(t=>t.name==='mote_timeline'));assert.ok(!(await reader.listTools()).tools.some(t=>t.name==='mote_put_item'));
+  assert.ok((await reader.listTools()).tools.some(t=>t.name==='mote_search'));assert.ok(!(await reader.listTools()).tools.some(t=>t.name==='mote_put_item'));
   assert.deepEqual((await writer.listTools()).tools.map(t=>t.name),['mote_put_item']);
   assert.equal((await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:item()}})).isError,undefined);
   await configService.update('connectors',{mcpWriteSourceIds:['allowed','later']},configService.revision);

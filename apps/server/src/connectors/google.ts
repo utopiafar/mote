@@ -1,11 +1,13 @@
 import { moteText } from '../i18n.js';
 import {createHash,randomBytes} from 'node:crypto';
-import {OAuth2Client,type Credentials} from 'google-auth-library';
+import type {Credentials} from 'google-auth-library';
 import {calendarEventSchema,centralCalendarPluginCapabilitySchema,isCentralConnectorActionTarget,moteActionMarker,type ActionPluginProvider,type CalendarDraft,type ConnectorActionExecution,type ConnectorActionReceipt,type SourceItem,type SourceItemRecord} from '@mote/shared';
 import {z} from 'zod';
 import {PrivateFile} from './private-file.js';
 import {ConnectorError} from './types.js';
-import type {GoogleCalendarContext} from './google-context.js';
+import {createGoogleOAuth,googleConfigured,readGoogleJson,type GoogleCalendarContext,type GoogleDependencies,type GoogleOAuth} from './google-oauth.js';
+
+export type {GoogleDependencies};
 
 // Connecting and syncing only ever asks for these read scopes. Event writes use
 // a separate authorization and a separate token below.
@@ -22,31 +24,14 @@ type Checkpoint={syncToken?:string;day?:string};
 type WriteAuthorization={tokens:Credentials;scopes:string[];connectedAt:string};
 type CalendarWriteGuard={authorize:()=>void;signal:AbortSignal};
 type Saved={version:1;tokens:Credentials;calendars:Calendar[];checkpoints:Record<string,Checkpoint>;write?:WriteAuthorization};
-type OAuth=Pick<OAuth2Client,'generateCodeVerifierAsync'|'generateAuthUrl'|'getToken'|'setCredentials'|'getAccessToken'|'credentials'>;
-export interface GoogleDependencies {oauthFactory?:()=>OAuth;fetch?:typeof fetch;clock?:()=>number}
 export const selectedCalendarsSchema=z.object({calendarIds:z.array(z.string().min(1).max(1000)).max(30).refine(ids=>new Set(ids).size===ids.length,'Calendar choices must be unique')}).strict();
 
 function writableCalendar(calendar:Calendar):boolean {
   return calendar.accessRole==='owner'||calendar.accessRole==='writer'||calendar.accessRole==='writerWithoutPrivateAccess';
 }
 
-async function readJson<T>(response:Response):Promise<T> {
-  const reader=response.body?.getReader(),chunks:Uint8Array[]=[];
-  let bytes=0;
-  if(reader)try{
-    while(true){
-      const part=await reader.read();
-      if(part.done)break;
-      bytes+=part.value.byteLength;
-      if(bytes>8*1024*1024){
-        await reader.cancel();
-        throw new ConnectorError('google_response_too_large',413);
-      }
-      chunks.push(part.value);
-    }
-  }finally{reader.releaseLock();}
-  try{return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T;}catch{throw new ConnectorError('google_response_invalid',502);}
-}
+const googleJsonCodes={tooLarge:'google_response_too_large',invalid:'google_response_invalid'};
+const readJson=<T>(response:Response)=>readGoogleJson<T>(response,googleJsonCodes);
 
 async function writeCredentialRejected(response:Response):Promise<boolean> {
   if(response.status===401)return true;
@@ -123,7 +108,7 @@ export class GoogleCalendarConnector {
     try{return await Promise.race([task,new Promise<never>((_,reject)=>{cancel=()=>reject(new ConnectorError('google_calendar_scope_changed',409));signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel();})]);}
     finally{signal.removeEventListener('abort',cancel);}
   }
-  get configured(){const c=this.ctx.configuration;return Boolean(c?.googleClientId&&c.googleClientSecret&&c.googleRedirectUri);}
+  get configured(){return googleConfigured(this.ctx.configuration);}
   status(){return {configured:this.configured,connected:Boolean(this.saved.tokens.refresh_token||this.saved.tokens.access_token),writeConnected:this.writeAuthorized(),selectedCalendarIds:this.saved.calendars.map(c=>c.id),state:this.state,...(this.code?{code:this.code}:{}),...(this.lastSyncAt?{lastSyncAt:this.lastSyncAt}:{})};}
   private writeAuthorized(){const write=this.saved.write;return Boolean(write&&(write.tokens.refresh_token||write.tokens.access_token)&&write.scopes.includes(writeScope));}
   async init(){
@@ -138,10 +123,8 @@ export class GoogleCalendarConnector {
     if(!this.initialized||this.closed||!this.configured)return;
     this.timer=setInterval(()=>{if(this.saved.calendars.length&&!this.closed)void this.sync().catch(()=>{});},interval);this.timer.unref();
   }
-  private oauth():OAuth {
-    if(!this.configured)throw new ConnectorError('google_not_configured',503);
-    const config=this.ctx.configuration!;
-    return this.dependencies.oauthFactory?.()??new OAuth2Client({clientId:config.googleClientId,clientSecret:config.googleClientSecret,redirectUri:config.googleRedirectUri,transporterOptions:{timeout:20000}});
+  private oauth():GoogleOAuth {
+    return createGoogleOAuth(this.ctx.configuration,this.dependencies);
   }
   async start(){
     if(this.closed)throw new ConnectorError('connector_closed',503);
