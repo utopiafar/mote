@@ -1046,7 +1046,7 @@ test('automatic follow-up reads and respects all visible cards when their count 
   return answer([card(evidence(context,note.text),{action:'update',cardId:oldest.id,relatedCardIds:[oldest.id]})],[]);
  });
  f.node.assistantChanges.tick(100);now+=60001;
- assert.deepEqual(f.node.assistantChanges.ready().map(item=>item.input.captureId),[note.id]);
+ assert.deepEqual(new Set(f.node.assistantChanges.ready().map(item=>item.input.captureId)),new Set([prior.id,note.id]));
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup'").get();

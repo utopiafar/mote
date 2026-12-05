@@ -257,26 +257,21 @@ test('a real uploaded file waits for extraction and resumes the original receipt
  assert.match(consumed,/final section is present/);assert.equal(batch.progress(submitted.id).items[0].state,'succeeded');
 });
 
-test('derived publications do not mint new roots, and explicit feedback is scoped and rejects a late card update',async t=>{
+test('derived publications do not mint new roots, late card updates conflict, and waiting work stays ready',async t=>{
  const f=await fixture(t);await f.createSource();f.command('on');const id=await f.upsert('feedback','1');f.feed.tick();f.advance(11);
  const task=f.feed.ready()[0].task;const cards=f.node.featureServices.assistantCards,cardId=randomUUID(),scope={kind:'selection' as const,evidenceIds:[id]};
  const publication={id:cardId,kind:'suggestion' as const,matterId:null,version:'generated-v1',state:'open' as const,title:'Generated title',body:'Generated initial result',evidence:[{id,quote:'Generated version 1'}],evidenceDependencies:{version:1 as const,complete:true as const,ids:[id]}};
  const card=cards.publish(publication,undefined,scope,()=>{});
- const corrected=cards.feedback(cardId,{expectedRevision:card.revision,action:'correct',note:'Generated owner correction'},scope);
+ cards.feedback(cardId,{expectedRevision:card.revision,action:'correct',note:'Generated owner correction'},scope);
  assert.throws(()=>cards.publish({...publication,version:'late',body:'Late result'},card.revision,scope,()=>{}),{statusCode:409});
- assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,1);
- assert.equal(f.feed.reviews()[0].task.id,task.id);
- assert.equal(f.feed.ready().length,0);
+ assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,0);
+ assert.deepEqual(f.feed.ready().map(item=>item.task.id),[task.id],'card publication and owner feedback do not wedge waiting work');
  const originals=Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n);
  f.node.store.archive.save(randomUUID(),'generated-summary','generated-v1',{kind:'summary',text:'Generated derived summary',metadata:{}},[{id,fingerprint:f.node.store.archive.fingerprint(id)!}],'generated.processor','1','generated-config');
- f.feed.tick();const feedback=f.feed.feedback();assert.equal(feedback.length,1);assert.deepEqual(feedback[0].input.scope,scope);
- assert.equal(feedback[0].input.cardRevision,corrected.revision);
- assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,1);
+ f.feed.tick();
  assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n),originals);
  await f.node.materialOrganizer.tick(100);f.feed.tick();f.feed.tick();
- assert.equal(f.feed.feedback().length,1);
  assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n),originals);
- f.node.store.delete(id);assert.equal(f.feed.feedback().length,0);
 });
 
 test('archive checkpoint intake reaches K4 through the current Material evidence reader',async t=>{
@@ -306,16 +301,21 @@ test('off withholds new work, and stop cancels admitted K4 work without re-admis
  f.command('on');f.feed.tick();assert.equal(f.feed.ready().length,0);
 });
 
-test('an unavailable original is retried independently without stopping the global cursor',async t=>{
+test('an unavailable original is retried independently across restart without stopping the global cursor',async t=>{
  const f=await fixture(t);await f.createSource();f.command('on');const first=await f.upsert('deferred','1'),second=await f.upsert('independent','1');let blocked=true;
- const feed=new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,ids=>{
+ const assertCurrent=(ids:readonly string[])=>{
   if(blocked&&ids.includes(first))throw new StoreError('Generated unavailable source',409);
   if(ids.some(id=>!f.node.store.isCurrentEvidence(id)))throw new StoreError('Stale',409);
- },()=>1000,0,0);
- feed.tick();assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_deferred').get()!.n,1);
+ };
+ const feed=new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,assertCurrent,()=>1000,0,0);
+ feed.tick();
+ assert.equal(f.node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_change_deferred'").get(),undefined);
  assert.deepEqual(feed.ready().map(item=>item.input.captureId),[second]);
- blocked=false;feed.tick();assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_deferred').get()!.n,0);
- assert.deepEqual(new Set(feed.ready().map(item=>item.input.captureId)),new Set([first,second]));
+ // Simulate a restart / fresh AssistantChangeFeed instance before the 409 clears.
+ const restarted=new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,assertCurrent,()=>1000,0,0);
+ blocked=false;restarted.tick();
+ assert.deepEqual(new Set(restarted.ready().map(item=>item.input.captureId)),new Set([first,second]));
+ assert.equal(f.node.store.db.prepare("SELECT value FROM settings WHERE key='assistant-change-deferred'").get(),undefined);
 });
 
 test('deleting the original while K4 runs prevents a late result from publishing',async t=>{
@@ -459,4 +459,57 @@ test('selectReady caches unchanged pending revisions and applies acceptRow befor
  await f.node.processing.tick();await f.node.materialOrganizer.tick(100);f.feed.tick();
  const fourth=await f.feed.selectReady(5,input=>input.captureId===pendingCapture.id);
  assert.deepEqual(fourth.map(item=>item.input.captureId),[pendingCapture.id]);
+});
+
+test('upgrading a legacy vault retires dead feedback/review triggers and tables, carries deferred retries, and un-wedges needs_review',async t=>{
+ const f=await fixture(t);await f.createSource();f.command('on');
+ const stuckId=await f.upsert('stuck-work','1');
+ f.feed.tick();f.advance(11);
+ const stuckTask=f.feed.ready()[0].task;
+ const deferredId=await f.upsert('legacy-deferred','1');
+ const db=f.node.store.db;
+ const deferredSeq=Number(db.prepare("SELECT seq FROM assistant_change_log WHERE kind='original' AND identity=?").get('capture:'+deferredId)!.seq);
+ // Advance cursor past deferredSeq as if a prior release deferred it to SQLite.
+ db.prepare('UPDATE assistant_change_state SET cursor=? WHERE id=1').run(deferredSeq);
+ db.exec(`
+  CREATE TABLE assistant_change_feedback_tasks(feedback_seq INTEGER PRIMARY KEY REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,task_id TEXT NOT NULL REFERENCES task_records(id));
+  CREATE TABLE assistant_change_deferred(seq INTEGER PRIMARY KEY REFERENCES assistant_change_log(seq) ON DELETE CASCADE,attempts INTEGER NOT NULL DEFAULT 0);
+  CREATE TRIGGER assistant_change_feedback AFTER INSERT ON assistant_card_feedback BEGIN SELECT 1; END;
+  CREATE TRIGGER assistant_change_feedback_forget BEFORE DELETE ON assistant_card_feedback BEGIN SELECT 1; END;
+  CREATE TRIGGER assistant_change_card_review AFTER UPDATE OF revision ON assistant_cards BEGIN SELECT 1; END;
+  CREATE TRIGGER assistant_change_memory_review AFTER UPDATE OF json ON memories BEGIN SELECT 1; END;
+ `);
+ db.prepare('INSERT INTO assistant_change_deferred VALUES(?,1)').run(deferredSeq);
+ db.prepare("INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at) VALUES('feedback','legacy:1',NULL,'card-1','1',1000)").run();
+ db.prepare('UPDATE assistant_change_work SET needs_review=1 WHERE task_id=?').run(stuckTask.id);
+ const feedbackTask=new TaskRecords(f.node.store).create({operationId:'legacy-feedback-op',kind:'assistant.feedback',requestId:'legacy-feedback-req',
+  input:{cardId:'card-1',feedbackId:1},evidenceDependencies:{version:1,complete:true,ids:[stuckId]}},()=>{});
+ const alreadyStaleTask=new TaskRecords(f.node.store).create({operationId:'legacy-stale-feedback-op',kind:'assistant.feedback',requestId:'legacy-stale-feedback-req',
+  input:{cardId:'card-2',feedbackId:2},evidenceDependencies:{version:1,complete:true,ids:[stuckId]}},()=>{});
+ db.prepare("UPDATE task_records SET state='stale',result_json=? WHERE id=?").run(JSON.stringify({private:'Generated stale payload'}),alreadyStaleTask.id);
+ const cards=f.node.featureServices.assistantCards,cardId=randomUUID();
+ const published=cards.publish({id:cardId,kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated',body:'Generated',evidence:[],evidenceDependencies:{version:1,complete:true,ids:[]}},undefined,{kind:'all'},()=>{});
+ cards.feedback(cardId,{expectedRevision:published.revision,action:'correct',note:'Generated legacy feedback'},{kind:'all'});
+ const feedbackSeq=Number(db.prepare('SELECT seq FROM assistant_card_feedback WHERE card_id=?').get(cardId)!.seq);
+ db.prepare('INSERT INTO assistant_change_feedback_tasks VALUES(?,?)').run(feedbackSeq,feedbackTask.id);
+
+ // First constructor upgrades and drops legacy tables without calling tick().
+ new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,ids=>{
+  if(ids.some(id=>!f.node.store.isCurrentEvidence(id)))throw new StoreError('Stale',409);
+ },()=>1000,0,0);
+ assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('assistant_change_feedback_tasks','assistant_change_deferred','assistant_change_feedback','assistant_change_feedback_forget','assistant_change_card_review','assistant_change_memory_review')").all(),[]);
+ assert.equal(db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='feedback'").get()!.n,0);
+ assert.equal(db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(stuckTask.id)!.needs_review,0);
+ for(const id of [feedbackTask.id,alreadyStaleTask.id]){
+  const retiredTask=db.prepare('SELECT state,input_json,result_json FROM task_records WHERE id=?').get(id)!;
+  assert.equal(retiredTask.state,'stale');assert.equal(retiredTask.input_json,null);assert.equal(retiredTask.result_json,null);
+ }
+
+ // A subsequent restarted instance (idempotent second constructor) still retries the migrated deferred seq.
+ const restarted=new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,ids=>{
+  if(ids.some(id=>!f.node.store.isCurrentEvidence(id)))throw new StoreError('Stale',409);
+ },()=>1000,0,0);
+ restarted.tick();
+ assert.deepEqual(new Set(restarted.ready().map(item=>item.input.captureId)),new Set([stuckId,deferredId]));
+ assert.equal(db.prepare("SELECT value FROM settings WHERE key='assistant-change-deferred'").get(),undefined);
 });

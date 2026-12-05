@@ -489,3 +489,24 @@ test('review suppression_only mode skips unsuppressed stale cards and narrow sel
  assert.deepEqual(new Set(narrow.map(card=>card.id)),new Set([openCard.id,staleSuppressed.id]));
  assert.ok(readBatches.every(size=>size<=32),'narrow selection rejects the 80-evidence out-of-scope card via a bounded <=32 probe');
 });
+
+test('upgrading a legacy vault drops assistant_card_feedback_scopes idempotently without losing cards or feedback',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-card-upgrade-'));
+ let store=new Store(directory),sources=new SourceStore(store),reader=new EvidenceReader(store,sources);
+ t.after(()=>{try{store.close();}catch{}rmSync(directory,{recursive:true,force:true});});
+ const cards=new AssistantCards(store,reader),id=randomUUID();
+ const created=cards.publish({id,kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated upgrade card',body:'Generated body',
+  evidence:[],evidenceDependencies:dependencies()},undefined,all,()=>{});
+ const updated=cards.feedback(id,{expectedRevision:created.revision,action:'correct',note:'Generated upgrade feedback'},all);
+ store.db.exec('CREATE TABLE assistant_card_feedback_scopes(feedback_seq INTEGER PRIMARY KEY REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,private_json TEXT NOT NULL)');
+ const feedbackSeq=Number(store.db.prepare('SELECT seq FROM assistant_card_feedback WHERE card_id=?').get(id)!.seq);
+ store.db.prepare('INSERT INTO assistant_card_feedback_scopes VALUES(?,?)').run(feedbackSeq,JSON.stringify({scope:all}));
+ store.close();
+ store=new Store(directory);sources=new SourceStore(store);reader=new EvidenceReader(store,sources);
+ const reopened=new AssistantCards(store,reader);
+ assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_card_feedback_scopes'").get(),undefined);
+ assert.deepEqual(reopened.get(id,all),updated);
+ store.close();
+ store=new Store(directory);sources=new SourceStore(store);reader=new EvidenceReader(store,sources);
+ assert.deepEqual(new AssistantCards(store,reader).get(id,all),updated);
+});

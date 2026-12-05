@@ -731,7 +731,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
   app.addHook('onReady',async()=>{late.tickAssistantFollowup();});
-  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,assistantFollowup,availableModelConnections,ids=>{
+  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
   },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines.archive,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;

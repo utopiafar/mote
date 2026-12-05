@@ -21,9 +21,12 @@ const providerKey=(ref:OwnerQuestionProviderRef)=>JSON.stringify([ref.id,ref.ver
 export class OwnerQuestions {
  private providers=new Map<string,OwnerQuestionProvider>();
  private pending=new Map<string,{hash:string;work:Promise<OwnerQuestion>}>();
+ private readonly surfaces=new Map<number,Map<string,number>>();
+ private readonly surfaceViews=new Map<string,Map<string,number>>();
  constructor(private store:Store,private now=()=>new Date().toISOString()){
   const db=store.db;
   installSchemaPlan(db,[ownerQuestionsSchemaInstallation]);
+  retireLegacyOwnerQuestionSurfaces(store);
   const retire=(id:string)=>`UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='obsolete' AND id IN (SELECT question_id FROM owner_question_dependencies WHERE evidence_id=${id});`;
   db.exec(`CREATE TRIGGER IF NOT EXISTS owner_question_original_deleted BEFORE DELETE ON captures BEGIN ${retire('old.id')} END;`);
   for(const [table,event,condition] of [['file_chunks','BEFORE DELETE',''],['material_evidence','AFTER UPDATE OF invalidated',' WHEN new.invalidated=1']] as const){
@@ -109,41 +112,39 @@ export class OwnerQuestions {
   * the set a dismissal from a caller that cannot name its read may hide. */
  markSurfaced(watermark:number,viewRevision:string,items:ReadonlyArray<{id:string;revision:number}>):void{
   if(watermark<=0||!items.length)return;
-  const exact=items.map(item=>[item.id,item.revision] as [string,number]);
-  this.transaction(()=>{
-   const prior=this.store.db.prepare('SELECT questions FROM owner_question_surfaces WHERE watermark=?').get(watermark) as {questions:string}|undefined;
-   const seen=new Map(prior?JSON.parse(prior.questions) as Array<[string,number]>:[]);
-   const questions=prior?items.flatMap(item=>{
-    const revision=seen.get(item.id);
-    return revision===undefined?[]:[[item.id,Math.min(revision,item.revision)] as [string,number]];
-   }):items.map(item=>[item.id,item.revision] as [string,number]);
-   this.store.db.prepare(`INSERT INTO owner_question_surfaces(watermark,questions) VALUES(?,?)
-    ON CONFLICT(watermark) DO UPDATE SET questions=excluded.questions`)
-    .run(watermark,JSON.stringify(questions));
-   this.store.db.prepare(`DELETE FROM owner_question_surfaces WHERE watermark NOT IN
-    (SELECT watermark FROM owner_question_surfaces ORDER BY watermark DESC LIMIT 64)`).run();
-   this.store.db.prepare(`INSERT INTO owner_question_surface_views(view_revision,watermark,questions) VALUES(?,?,?)
-    ON CONFLICT(view_revision) DO UPDATE SET watermark=excluded.watermark,questions=excluded.questions`)
-    .run(viewRevision,watermark,JSON.stringify(exact));
-   this.store.db.prepare(`DELETE FROM owner_question_surface_views WHERE rowid NOT IN
-    (SELECT rowid FROM owner_question_surface_views ORDER BY rowid DESC LIMIT 64)`).run();
-  });
+  const exact=new Map(items.map(item=>[item.id,item.revision] as const));
+  const prior=this.surfaces.get(watermark);
+  const next=prior?new Map([...exact].flatMap(([id,revision])=>{
+   const seen=prior.get(id);
+   return seen===undefined?[]:[[id,Math.min(seen,revision)] as const];
+  })):new Map(exact);
+  this.surfaces.set(watermark,next);
+  if(this.surfaces.size>64){
+   let oldest=Infinity;
+   for(const key of this.surfaces.keys())if(key<oldest)oldest=key;
+   this.surfaces.delete(oldest);
+  }
+  this.surfaceViews.delete(viewRevision);
+  this.surfaceViews.set(viewRevision,exact);
+  if(this.surfaceViews.size>64){
+   const oldest=this.surfaceViews.keys().next().value;
+   if(oldest!==undefined)this.surfaceViews.delete(oldest);
+  }
  }
  /** Hide the pending questions a surface actually read without answering them,
   * so their work still waits for an answer in its own context. A newer update
   * or a question created after that read stays. */
  ignoreAll(upTo:number):number{
   return this.transaction(()=>{
-   const surface=this.store.db.prepare('SELECT questions FROM owner_question_surfaces WHERE watermark=?').get(upTo) as {questions:string}|undefined;
-   if(!surface)return 0;
-   return this.ignoreSeen(new Map(JSON.parse(surface.questions) as Array<[string,number]>));
+   const seen=this.surfaces.get(upTo);
+   return seen?this.ignoreSeen(seen):0;
   });
  }
  /** Hide exactly the questions one recorded view displayed. */
  ignoreView(viewRevision:string):number{
   return this.transaction(()=>{
-   const surface=this.store.db.prepare('SELECT questions FROM owner_question_surface_views WHERE view_revision=?').get(viewRevision) as {questions:string}|undefined;
-   return surface?this.ignoreSeen(new Map(JSON.parse(surface.questions) as Array<[string,number]>)):0;
+   const seen=this.surfaceViews.get(viewRevision);
+   return seen?this.ignoreSeen(seen):0;
   });
  }
  private ignoreSeen(seen:ReadonlyMap<string,number>):number{
@@ -211,7 +212,41 @@ export class OwnerQuestions {
   });
  }
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteOwnerQuestions:OwnerQuestions;}}
+
+const LEGACY_OWNER_QUESTION_SURFACE_TABLES=['owner_question_surface_views','owner_question_surfaces'] as const;
+
+/** Idempotently drop retired Ideas surface-cache tables on vault upgrade. */
+export function retireLegacyOwnerQuestionSurfaces(store:Store){
+ const db=store.db;
+ const names=JSON.stringify(LEGACY_OWNER_QUESTION_SURFACE_TABLES);
+ const inspect=()=>({
+  existing:new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN (SELECT value FROM json_each(?))").all(names).map(row=>String(row.name))),
+  hasMeters:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+   &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(names)),
+ });
+ const initial=inspect();
+ if(!initial.existing.size&&!initial.hasMeters)return;
+ const own=!db.isTransaction,needSecureDelete=initial.existing.size>0&&own;
+ const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+ try{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+  if(own)db.exec('BEGIN IMMEDIATE');
+  // Re-check under the writer lock so concurrent vault opens remain idempotent.
+  const live=inspect();
+  for(const table of LEGACY_OWNER_QUESTION_SURFACE_TABLES){
+   if(!live.existing.has(table))continue;
+   db.exec(`DELETE FROM ${table}`);
+   db.exec(`DROP TABLE IF EXISTS ${table}`);
+  }
+  if(live.hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(names);
+  if(own)db.exec('COMMIT');
+ }catch(error){
+  if(own&&db.isTransaction)db.exec('ROLLBACK');
+  throw error;
+ }finally{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+ }
+}
 
 export interface OwnerQuestionRouteDependencies {
   readonly credential:(request:FastifyRequest)=>unknown;

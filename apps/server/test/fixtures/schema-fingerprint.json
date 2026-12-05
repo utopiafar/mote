@@ -853,11 +853,6 @@
     },
     {
       "type": "table",
-      "name": "assistant_card_feedback_scopes",
-      "fingerprint": "dd847ab27777d73f06347c9a7a45cf322f44c1927ad8ea96cf58886aad925b4d"
-    },
-    {
-      "type": "table",
       "name": "assistant_card_versions",
       "fingerprint": "5137973e6690f72b5fe8e4deb383bf91e973af6ebe59861687de67703a4b338f"
     },
@@ -865,16 +860,6 @@
       "type": "table",
       "name": "assistant_cards",
       "fingerprint": "dfee4cea2c7d453c88e21cca39f5546295bcd9e552c5c3ef0dfe025668ad1491"
-    },
-    {
-      "type": "table",
-      "name": "assistant_change_deferred",
-      "fingerprint": "4a9141c27722f8cf6f6cbb9f9219d862882bdd6904002ad20a5e146ffdbc0601"
-    },
-    {
-      "type": "table",
-      "name": "assistant_change_feedback_tasks",
-      "fingerprint": "13ae5d173bfd0f6938da7e87523aca22ed70bb6b0a03c5235ad4d1499a78fb3d"
     },
     {
       "type": "table",
@@ -910,11 +895,6 @@
       "type": "table",
       "name": "assistant_commitments",
       "fingerprint": "8f2df75bbc92e8ce583383722f228071a5394062ee7115bfc1048842a967fd1e"
-    },
-    {
-      "type": "table",
-      "name": "assistant_matter_revisions",
-      "fingerprint": "2e9b77524ceba56f2784186b818f87e72d6fb3d059e20776088155d9380e29c6"
     },
     {
       "type": "table",
@@ -1818,16 +1798,6 @@
     },
     {
       "type": "table",
-      "name": "owner_question_surface_views",
-      "fingerprint": "a753db92c18d32b1ddab6876f17f54cad333f61ac0a0318d12cc201c3d84e007"
-    },
-    {
-      "type": "table",
-      "name": "owner_question_surfaces",
-      "fingerprint": "59f28394139af2128a571ac739fc2205725c8fd557c2b0042bc4d34b0598a843"
-    },
-    {
-      "type": "table",
       "name": "owner_questions",
       "fingerprint": "d22d62d2799fb89e69d41cff2320b470d0e0aa2d758d4e136afdf345e9f034f1"
     },
@@ -2303,21 +2273,6 @@
     },
     {
       "type": "trigger",
-      "name": "assistant_change_card_review",
-      "fingerprint": "636dd8682fc4fc79a35e72e9ee40df598f1bc57392f03358427772bb00e4006d"
-    },
-    {
-      "type": "trigger",
-      "name": "assistant_change_feedback",
-      "fingerprint": "f8f0553a5c88f6dcb55e0c7810342c2e9e788de5ce2e5ccb355ac6953c98321b"
-    },
-    {
-      "type": "trigger",
-      "name": "assistant_change_feedback_forget",
-      "fingerprint": "317d6162ef7428acfe978a60dc3d99342b854607a544a2956526e7df2885f446"
-    },
-    {
-      "type": "trigger",
       "name": "assistant_change_material",
       "fingerprint": "f664d23ae4757f2814cc4af7932e31fa24c97f66434b584447249e0b1ebda267"
     },
@@ -2325,11 +2280,6 @@
       "type": "trigger",
       "name": "assistant_change_material_forget",
       "fingerprint": "f3569f179c65da38d5379b785c90f5dc524ac957986db7db221c692c610c7b61"
-    },
-    {
-      "type": "trigger",
-      "name": "assistant_change_memory_review",
-      "fingerprint": "0aabbcd5c5d981d57d9cec947f2baa9575220f003f5836581f4bf50bcb0d46d2"
     },
     {
       "type": "trigger",

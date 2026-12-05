@@ -84,7 +84,7 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
    assertDependencies:(id,ids)=>followup.assertBatchDependencies(id,ids),valid:()=>true,project:()=>{},commit:()=>{},
   });
   followup=new AssistantFollowup(store,materials,reader,cards,new AssistantCommitments(store,reader),new AssistantMatters(store),batch,assertCurrent);
-  onboarding=new AssistantOnboarding(store,materials,reader,control,memory,followup,()=>[connection],assertCurrent,()=>['source-body']);
+  onboarding=new AssistantOnboarding(store,materials,reader,control,memory,()=>[connection],assertCurrent,()=>['source-body']);
   onboarding.bindOutputs(batch,cards);
   app=Fastify({logger:false});app.setErrorHandler((error,_request,reply)=>reply.code(error instanceof StoreError?error.statusCode:400).send({error:error.message}));
   registerAssistantOnboardingRoutes(app,onboarding,request=>{if(request.headers.authorization!==headers.authorization)throw new StoreError('Owner required',403);});

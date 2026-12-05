@@ -4,8 +4,8 @@ import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,type AssistantRequestCapacity} from './assistant-request-budget.js';
 import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,indexedAssistantWorkEvidence,
- readAssistantCardOutput,withAssistantCardOutput} from './assistant-card-output.js';
-import {codingNextStepSchema,fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+ isVerifiedCodingNextStepRequest,readAssistantCardOutput,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
+import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {AssistantCards,type AssistantCardPublication} from './assistant-cards.js';
 import {AssistantCommitments,commitmentProposalSchema} from './assistant-commitments.js';
 import {AssistantMatters,matterScopeContains} from './assistant-matters.js';
@@ -17,7 +17,6 @@ import {FileObservationReader,type FileObservation} from './file-observations.js
 import {readCurrentMemoryPage} from './current-memory.js';
 import {EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import type {CodingRequest,MaterialStore} from './materials.js';
-import {codingMessageProof} from './coding-session-context.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies} from './source-context-lineage.js';
@@ -884,22 +883,19 @@ export class AssistantFollowup {
   }));
   if(!materialIds.length||item.action==='resolve')return {eligible:true};
   const next=item.codingNextStep;
-  if(!next||(next.kind==='decision')!==(item.action==='confirm')||!this.originalIncludes(next.request,snapshot))return {eligible:false};
+  if(!next||!this.originalIncludes(next.request,snapshot))return {eligible:false};
   const request=this.proof([next.request],snapshot).get(next.request.id);
-  if(!request||codingMessageProof(request,next.request)?.speaker!=='user'||
-     ['third_party','mixed'].includes(request.attributionContext?.ownerRelation??'unknown'))return {eligible:false};
+  if(!isVerifiedCodingNextStepRequest(request,next,item.action))return {eligible:false};
   const sameRequest=(candidate:CodingRequest)=>candidate.id===next.request.id&&candidate.offset<=next.request.offset&&
     next.request.offset+next.request.quote.length<=candidate.offset+candidate.quote.length;
   if(!materialIds.every(id=>{
    const material=this.materials.get(id);
    if(!material)return false;
    const child=snapshot.codingRequests?.find(context=>context.materialId===id);
-   if(!child)return !this.materials.isCodingChild(material)&&id===request.provenance?.externalId;
+   if(!child)return !this.materials.isCodingChild(material)&&id===request!.provenance?.externalId;
    return child.requests.some(sameRequest)&&Boolean(this.materials.codingContext(material)?.requests.some(sameRequest));
   }))return {eligible:false};
-  const {request:_,...step}=next;
-  const evidence=item.evidence.some(proof=>proof.id===next.request.id&&proof.offset===next.request.offset&&proof.quote===next.request.quote)?
-    item.evidence:[...item.evidence,next.request];
+  const {codingNextStep:step,evidence}=withCodingRequestEvidence(item.evidence,next);
   return {eligible:true,step,evidence};
  }
  /** Finish only from the batch's persisted actual result. A revision conflict is
