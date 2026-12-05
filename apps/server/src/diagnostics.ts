@@ -309,7 +309,7 @@ export class ServerDiagnostics {
         await this.disk.read(info.name,async(file,size)=>{for await(const range of logLineRanges(file,size)){
           if(!range.terminated){this.readFailures++;continue;}
           if(!range.length)continue;
-          try{const event=cleanEvent(JSON.parse(await readLogLine(file,range)));if(event){this.entryFiles.set(event.instanceId+':'+event.seq,info.name.split('.')[4]);this.retain(event);this.seq=Math.max(this.seq,event.seq);}}catch{this.readFailures++;}
+          try{const event=cleanEvent(JSON.parse(await readLogLine(file,range)));if(event){this.entryFiles.set(event.instanceId+':'+event.seq,info.name);this.retain(event);this.seq=Math.max(this.seq,event.seq);}}catch{this.readFailures++;}
         }},()=>undefined);
       }
       this.entries.sort((a,b)=>a.at.localeCompare(b.at)||a.seq-b.seq);
@@ -450,7 +450,7 @@ export class ServerDiagnostics {
     }
     catch{this.writeFailures++;this.dropped+=this.queue.length+this.writingCount;this.writingCount=0;this.queue=[];this.nextAttempt=Date.now()+30000;this.settleWrites(this.acceptedWrites);}
   }
-  private refreshRetainedMemory(){const retained=this.disk.snapshot(),ids=new Set(retained.files.map(f=>f.name.split('.')[4])),now=this.now().getTime();this.entries=this.entries.filter(event=>{const key=event.instanceId+':'+event.seq,file=this.entryFiles.get(key),channel=event.event==='agent.trace'?'trace':event.level,days=retained.channels.find(c=>c.channel===channel)!.days;const keep=Date.parse(event.at)>now-days*86400000&&(!file||ids.has(file));if(!keep)this.entryFiles.delete(key);return keep;});this.traceEvents=this.entries.filter(event=>event.event==='agent.trace').length;const keys=new Set(this.entries.map(e=>e.instanceId+':'+e.seq));for(const key of this.entryFiles.keys())if(!keys.has(key))this.entryFiles.delete(key);}
+  private refreshRetainedMemory(){const retained=this.disk.snapshot(),ids=new Set(retained.files.map(f=>f.name)),now=this.now().getTime();this.entries=this.entries.filter(event=>{const key=event.instanceId+':'+event.seq,file=this.entryFiles.get(key),channel=event.event==='agent.trace'?'trace':event.level,days=retained.channels.find(c=>c.channel===channel)!.days;const keep=Date.parse(event.at)>now-days*86400000&&(!file||ids.has(file));if(!keep)this.entryFiles.delete(key);return keep;});this.traceEvents=this.entries.filter(event=>event.event==='agent.trace').length;const keys=new Set(this.entries.map(e=>e.instanceId+':'+e.seq));for(const key of this.entryFiles.keys())if(!keys.has(key))this.entryFiles.delete(key);}
   /** Refresh persisted-file accounting independently of the admitted backlog;
    * the status snapshot reports queued records separately as pendingWrites. */
   async retention(){try{await stat(this.options.directory);}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return this.disk.snapshot();throw e;}await this.disk.refresh();this.refreshRetainedMemory();return this.disk.snapshot();}

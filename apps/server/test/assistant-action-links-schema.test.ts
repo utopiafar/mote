@@ -35,9 +35,9 @@ test('assistant Action links check their existing owners and roll back a native 
 test('assistant Action links preserve the caller transaction and recreate their meter after an outer rollback',t=>{
  const f=fixture(t);f.parents();const db=f.store.db,before=f.schema();
  db.exec('BEGIN IMMEDIATE');f.open();f.store.logicalBytes();assert.equal(db.isTransaction,true);
- assert.ok(db.prepare("SELECT 1 FROM storage_ledger WHERE name='assistant_action_links'").get());
+ assert.ok(db.prepare("SELECT 1 FROM storage_ledger_meters WHERE name='assistant_action_links'").get());
  db.exec('ROLLBACK');assert.deepEqual(f.schema(),before);
  assert.equal(db.prepare("SELECT 1 FROM storage_ledger_meters WHERE name='assistant_action_links'").get(),undefined);
  f.open();f.store.logicalBytes();const installed=f.schema();f.open();f.store.logicalBytes();assert.deepEqual(f.schema(),installed);
- assert.ok(db.prepare("SELECT 1 FROM storage_ledger WHERE name='assistant_action_links'").get());assert.equal(db.isTransaction,false);
+ assert.ok(db.prepare("SELECT 1 FROM storage_ledger_meters WHERE name='assistant_action_links'").get());assert.equal(db.isTransaction,false);
 });

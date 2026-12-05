@@ -247,12 +247,13 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       child.get('/api/build-info',async()=>views.system.buildInfo());
       registerUpdateRoutes(child,softwareUpdate!);
       child.get('/api/diagnostics',async()=>{await diagnostics!.retention();return diagnosticSnapshot();});
+      const diagnosticFileParam=z.union([z.string().uuid(),z.string().regex(/^(central|supervisor)\.(error|warn|info|debug|trace)\.(?:\d{4}-\d{2}-\d{2}\.\d{3,}|\d{13}\.\d{13}\.[a-f0-9-]{36})\.ndjson$/),z.coerce.number().int().min(0).max(100000)]);
       child.get('/api/diagnostics/logs',async(request,reply)=>{
-        const {file}=z.object({file:z.union([z.string().uuid(),z.coerce.number().int().min(0).max(100000)]).default(0)}).strict().parse(request.query);
+        const {file}=z.object({file:diagnosticFileParam.default(0)}).strict().parse(request.query);
         return reply.type('text/plain; charset=utf-8').send(await diagnostics!.readRaw(file));
       });
       child.get('/api/diagnostics/log-pages',async request=>{
-        const args=z.object({file:z.union([z.string().uuid(),z.coerce.number().int().min(0).max(100000)]).default(0),page:z.coerce.number().int().min(1).default(1),pageSize:z.coerce.number().int().min(1).max(500).default(100),stage:z.enum(diagnosticStageFilters).default('all')}).strict().parse(request.query);
+        const args=z.object({file:diagnosticFileParam.default(0),page:z.coerce.number().int().min(1).default(1),pageSize:z.coerce.number().int().min(1).max(500).default(100),stage:z.enum(diagnosticStageFilters).default('all')}).strict().parse(request.query);
         return diagnostics!.readPage(args.file,args.page,args.pageSize,args.stage);
       });
       child.post('/api/diagnostics/cleanup-preview',async request=>{const {kind}=z.object({kind:z.enum(['trace','all'])}).strict().parse(request.body);return diagnostics!.cleanupPreview(kind);});

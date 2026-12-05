@@ -19,7 +19,7 @@ function flush(){
   logFailed=true;buffered=[];
   // The failing store cannot record its own failure. Emit fixed facts through
   // the supervisor's stderr; exception messages, paths and child output stay private.
-  process.stderr.write(JSON.stringify({event:'process.log_failed',category:error?.code==='MOTE_LOG_RETENTION_BUSY'?'retention_lock':'storage',diagnostic:errorDiagnostics(error)})+'\n');
+  process.stderr.write(JSON.stringify({event:'process.log_failed',category:'storage',diagnostic:errorDiagnostics(error)})+'\n');
   child?.kill('SIGTERM');process.exitCode=1;
  }).finally(()=>{pending=undefined;if(buffered.length&&!logFailed)flush();});
 }

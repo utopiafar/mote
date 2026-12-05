@@ -193,7 +193,7 @@ The fixture edits a four-digit year, preserves polling drafts and seconds, disti
 
 Generated cases cover UTC rollover/channel budgets, shrinking limits without truncating survivors, shared Central/supervisor locking, interrupted publication and live/unknown locks, startup after recovery, original failure causes, changed cleanup previews, trace cache removal/deadlines, malformed/large UTF-8 pages and bounded stdout/stderr. Existing scale and correctness assertions remain in their tests.
 
-Entries: [diagnostics](../apps/server/test/diagnostics.test.ts), [log store](../apps/server/test/diagnostic-log-store.test.ts), [retention lock](../apps/server/test/diagnostic-retention-lock.test.ts), [startup](../apps/server/test/diagnostic-retention-startup.test.ts), [CLI policy](../scripts/release/dev-log-retention.test.mjs), and `node scripts/test-central-runner.mjs`. Select affected checks under Testing; a generated process run does not establish deployed-profile behavior.
+Entries: [diagnostics](../apps/server/test/diagnostics.test.ts), [log store](../apps/server/test/diagnostic-log-store.test.ts), [startup](../apps/server/test/diagnostic-retention-startup.test.ts), [CLI policy](../scripts/release/dev-log-retention.test.mjs), and `node scripts/test-central-runner.mjs`. Select affected checks under Testing; a generated process run does not establish deployed-profile behavior.
 
 ## Lark document fixtures
 

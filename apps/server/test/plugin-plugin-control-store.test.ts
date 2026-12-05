@@ -154,7 +154,7 @@ test('control JSON rows are counted and a SQLite receipt failure rolls intent, s
   const path=directory(t),store=new Store(path);t.after(()=>store.close());const control=testPluginControl(store);
   const before=store.logicalBytes();const input=command(control.revision());
   control.command('select',input,()=>control.revision(),()=>control.saveBuild({id:'fixture',packageId:'fixture.build',installationId:randomUUID(),revision:1,desired:selection,retired:false,observed:'queued',blockers:[],operationId:input.operationId}));
-  const rows=store.db.prepare("SELECT name,bytes FROM storage_ledger WHERE name IN ('plugin_control_receipts','plugin_build_instances') ORDER BY name").all();
+  const rows=['plugin_build_instances','plugin_control_receipts'].map(name=>({name,bytes:store.tableBytes(name)}));
   assert.equal(rows.length,2);assert.ok(rows.every(row=>Number(row.bytes)>128));assert.ok(store.logicalBytes()>before);
   const queued=control.build('fixture')!,grown={...queued,blockers:['Generated quota detail 🌱']};
   const grownBytes=store.logicalBytes()+Buffer.byteLength(JSON.stringify(grown))-Buffer.byteLength(JSON.stringify(queued));

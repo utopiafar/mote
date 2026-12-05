@@ -85,7 +85,7 @@ test('summary page checkpoints count toward logical quota and retire transaction
  store.db.prepare('INSERT INTO file_summary_pages VALUES(?,?,?)').run(id,fingerprint,json);assert.equal(store.logicalBytes()-baseline,bytes);
  const reopened=new Store(store.directory,{dataKey:'41'.repeat(32),contentEncryptionEnabled:true});assert.equal(reopened.logicalBytes(),store.logicalBytes());reopened.close();
  store.db.exec('BEGIN IMMEDIATE');store.db.prepare('DELETE FROM file_summary_pages WHERE capture_id=?').run(id);assert.equal(store.logicalBytes(),baseline);store.db.exec('ROLLBACK');assert.equal(store.logicalBytes(),baseline+bytes);
- store.delete(id);assert.equal(store.db.prepare('SELECT count(*) n FROM file_summary_pages WHERE capture_id=?').get(id)!.n,0);assert.equal(store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='file_summary_pages'").get()!.bytes,0);
+ store.delete(id);assert.equal(store.db.prepare('SELECT count(*) n FROM file_summary_pages WHERE capture_id=?').get(id)!.n,0);assert.equal(store.tableBytes('file_summary_pages'),0);
 });
 
 test('unverified acoustic labels can outnumber bounded speaker previews without losing the transcript',async t=>{

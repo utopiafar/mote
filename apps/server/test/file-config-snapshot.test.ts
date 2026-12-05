@@ -119,7 +119,7 @@ for(const changed of [false,true,'identity'] as const)test(`summary model snapsh
 
 test('snapshot accounting rolls back and forgetting removes configuration receipts',async t=>{
  const f=await fixture(t);f.finish();await f.processing.tick();
- f.store.logicalBytes();const db=f.store.db,bytes=()=>Number(db.prepare("SELECT bytes FROM storage_ledger WHERE name='file_configuration_snapshots'").get()!.bytes);
+ f.store.logicalBytes();const db=f.store.db,bytes=()=>f.store.tableBytes('file_configuration_snapshots');
  assert.ok(bytes()>0);const before=bytes();
  db.exec('BEGIN');db.prepare("INSERT INTO file_configuration_snapshots VALUES(?,?,?)").run(f.id,'generated-extra','{}');assert.equal(bytes(),before+130);db.exec('ROLLBACK');assert.equal(bytes(),before);
  f.files.forget(f.id);assert.equal(bytes(),0);assert.equal(db.prepare('SELECT count(*) AS n FROM file_configuration_snapshots').get()!.n,0);

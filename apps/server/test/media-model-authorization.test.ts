@@ -229,6 +229,6 @@ test('historical item ledger persists exact bytes and a SQLite failure rolls bac
  await f.manual(ids,()=>images.processHistoricalOcr({token:preview.token}));f.store.logicalBytes();
  const rows=f.store.db.prepare('SELECT * FROM image_backfill_items').all();assert.equal(rows.length,2);
  const expected=rows.reduce((sum,row)=>sum+Buffer.byteLength(String(row.batch_id)+String(row.capture_id)+String(row.intent_id??''))+128,0);
- assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='image_backfill_items'").get()!.bytes,expected);
- await f.restart();assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='image_backfill_items'").get()!.bytes,expected);
+ assert.equal(f.store.tableBytes('image_backfill_items'),expected);
+ await f.restart();assert.equal(f.store.tableBytes('image_backfill_items'),expected);
 });

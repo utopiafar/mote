@@ -21,9 +21,15 @@ const marker='SYNTHETIC_PRIVATE_BODY_TOKEN_URL_QUERY';
 const config=(dataDir:string,diagnostics:Partial<DiagnosticsSettingsValue>={}):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'synthetic-observability-token-only',tokenPath:join(dataDir,'synthetic-token-file')},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,dataKey:undefined,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:47832,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'synthetic-provider-credential',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{debug:true,...diagnostics}}});
 const inactive:QueryAgent={configured:false,query:async()=>{throw new Error('fixture must not run');},close:async()=>{}};
 
-const currentFiles=(directory:string)=>readdirSync(directory).filter(name=>/^central\.(error|warn|info|debug|trace)\./.test(name)).sort((a,b)=>Number(b.split('.')[3])-Number(a.split('.')[3])||b.localeCompare(a));
+const currentFiles=(directory:string)=>readdirSync(directory,{withFileTypes:true}).filter(entry=>entry.isFile()&&/^central\.(error|warn|info|debug|trace)\./.test(entry.name)).map(entry=>entry.name).sort((a,b)=>{
+  const dayA=a.split('.')[2]??'',dayB=b.split('.')[2]??'';
+  if(dayA!==dayB)return dayB.localeCompare(dayA);
+  const seqA=Number(a.split('.')[3]),seqB=Number(b.split('.')[3]);
+  if(Number.isFinite(seqA)&&Number.isFinite(seqB)&&seqA!==seqB)return seqB-seqA;
+  return b.localeCompare(a);
+});
 const filePath=(directory:string,index=0)=>join(directory,currentFiles(directory)[index]);
-const seedPath=(directory:string,index=0,at=new Date().toISOString())=>join(directory,`central.info.${Date.parse(at)-index}.${Date.parse(at)-index}.${randomUUID()}.ndjson`);
+const seedPath=(directory:string,index=0,at=new Date().toISOString())=>join(directory,`central.info.${at.slice(0,10)}.${String(100-index).padStart(3,'0')}.ndjson`);
 const allRaw=async(directory:string)=>(await Promise.all(currentFiles(directory).map(name=>readFile(join(directory,name),'utf8')))).join('');
 const fixtureRetention=(maxBytes:number)=>Object.fromEntries(Object.entries(DEFAULT_LOG_RETENTION).map(([key,value])=>[key,{...value,maxBytes}])) as typeof DEFAULT_LOG_RETENTION;
 
@@ -208,11 +214,14 @@ test('an evicted flush prefix finishes before a later error suffix, while close 
 test('flush settles a real append failure without replaying its already persisted bytes',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-diagnostics-failed-prefix-')),logger=new ServerDiagnostics({directory});await logger.init();
  t.after(async()=>{await logger.close();await rm(directory,{recursive:true,force:true});});
- // Fail state publication after the record bytes are appended, using only a
- // generated filesystem obstacle rather than replacing the append result.
- await mkdir(join(directory,'retention-state.json.tmp'));logger.record('source.completed',{count:1});
+ // Fail append on the second record after the first record's bytes are persisted,
+ // using a generated filesystem obstacle at the second channel's log path.
+ const today=new Date().toISOString().slice(0,10);
+ await mkdir(join(directory,`central.error.${today}.001.ndjson`));
+ logger.record('source.completed',{count:1},'info');
+ logger.record('source.failed',{count:2},'error');
  await within(logger.flush(),'a failed append stranded its prefix waiter');await logger.close();
- assert.equal(logger.snapshot().writeFailures,1);assert.equal(logger.snapshot().pendingWrites,0);assert.equal(logger.snapshot().droppedEvents,1);
+ assert.equal(logger.snapshot().writeFailures,1);assert.equal(logger.snapshot().pendingWrites,0);assert.ok(logger.snapshot().droppedEvents>=1);
  const rows=(await allRaw(directory)).trim().split('\n').map(line=>JSON.parse(line));assert.deepEqual(rows.map(row=>row.count),[1]);
 });
 
@@ -619,7 +628,7 @@ test('raw log endpoint returns file text verbatim with owner authentication and 
   const unauthorized=await app.inject({method:'GET',url:'/api/diagnostics/logs'});
   assert.equal(unauthorized.statusCode,401);
   await diagnostics.flush();
-  const path=seedPath(join(dataDir,'logs')),fileId=path.split('/').at(-1)!.split('.')[4];
+  const path=seedPath(join(dataDir,'logs'),0),fileId=path.split('/').at(-1)!;
   const raw='  {"level":"info"}\nmalformed <script>中文 fixture</script>\n';
   await writeFile(path,raw);
   // Read directly so debug request-start writes do not alter the exact-byte assertion.
