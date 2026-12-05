@@ -65,19 +65,6 @@ export interface MemoryRecordRead {
   memoryRecordCount():number;
   memoryRecordText(id:string):string;
 }
-/** One immutable revision set plus the body digest and host state. Release is idempotent. */
-export interface MemoryRecordSnapshot {
-  readonly retainedAt:string;
-  readonly ids:readonly string[];
-  readonly records:Readonly<Record<string,Memory>>;
-  readonly digests:Readonly<Record<string,string>>;
-  readonly hostStates:Readonly<Record<string,MemoryRecordHostState>>;
-  release():void;
-}
-export interface MemoryRecordSnapshots {
-  retainMemoryRecordSnapshot(ids?:readonly string[]):MemoryRecordSnapshot;
-  releaseMemoryRecordSnapshot(snapshot:MemoryRecordSnapshot):void;
-}
 
 /** Selection validates a fixed host input; it does not grant model disclosure. */
 export interface MemoryInputSelection {

@@ -36,7 +36,7 @@ test('roots serves context reads from one evidence factory, MCP consumes it, and
   const connectorContext={store:node.store,sources:node.sources,evidenceReader:sentinel,config:{dataDir,token:config.privateCredential!.token,allowedOrigins:[]}} as ConnectorContext;
   assert.deepEqual((mcpContext(connectorContext).read.reader.queryPage as (input?:unknown)=>{sentinel:boolean})(),{sentinel:true});
   const view=node.evidenceReader.agent({diagnostics:node.diagnostics});
-  const memoryRead=node.evidenceReader.memoryRead;
+  const memoryRead=node.evidenceReader;
   await node.app.close();
   assert.equal(node.evidenceReader.disposed,true,'close must dispose the evidence reader');
   assert.throws(()=>memoryRead.memory('memory:'+randomUUID()),(error:any)=>error?.statusCode===503,'a saved memory reader port must reject after disposal');

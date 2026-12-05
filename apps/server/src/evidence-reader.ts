@@ -28,18 +28,24 @@ import {ArchivedFileStore} from './archived-files.js';
 import {readEvidenceImage} from './evidence-image.js';
 import {memoryImageOriginal,type MemoryImageGrant} from './memory-image-grants.js';
 import {fileAttachmentAvailable,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
-import {materialSourcePin,materialSourceCurrent} from './material-source-pin.js';
+import {materialSourcePin,materialSourceCurrent,type MaterialSourcePin} from './material-source-pin.js';
 import {authoredRecordProjection} from './material-organizers.js';
 import {memorySchema,type Memory} from './memory-schema.js';
+import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
+import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
-import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
-import {MemoryInputReader} from './memory-input-reader.js';
-import {PublishedMemoryReader,MemoryOriginalWithdrawn,ownerChatMemory,type MemoryExposure,type MemoryPageArgs} from './published-memory-reader.js';
+import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
+const ownerChatMemory=Symbol('owner chat Memory');
+export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range;
+export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
+export class MemoryOriginalWithdrawn extends StoreError {
+  constructor(){super('Memory invalidated by original deletion',410);}
+}
 
 export {parseEvidenceRef} from '@mote/shared';
 export {withinEvidenceScope} from './evidence-scope-record.js';
@@ -63,8 +69,6 @@ export interface EvidenceReaderAgentOptions {
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
 export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryInputAccess {
   readonly memories:MemoryStore;
-  readonly memoryInputs:MemoryInputAccess;
-  readonly memoryRead:PublishedMemoryReader;
   private readonly archivedFiles:ArchivedFileStore;
   private lifecycleDisposed=false;
   private readonly derivedChecks=new Set<string>();
@@ -79,36 +83,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.archivedFiles=new ArchivedFileStore(store);
     if(materials)installAssistantCardMaterialVisibility(store.db);
     this.memories=memory?.records??openEvidenceMemoryRecords(store,materials,files);
-    this.memoryInputs=new MemoryInputReader(this.materials,{
-      readEvidence:ids=>this.memories.readEvidence(ids),
-      isCurrentEvidence:id=>this.memories.isCurrentEvidence(id),
-    },{
-      materialCatalog:scope=>this.materialCatalog(scope),
-      captures:scope=>this.store.list(scope),
-      scopedMaterial:(ref,scope)=>this.scopedMaterial(ref,scope),
-      materialForAnchor:id=>{
-        const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
-        return anchor?this.materials!.get(String(anchor.material_id)):undefined;
-      },
-      sourceItemMaterial:(record,scope)=>this.sourceItemMaterial(record,scope),
-      authoredMaterialOriginal:material=>this.authoredMaterialOriginal(material),
-      registeredSource:id=>Boolean(this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(id)),
-      captureAllowed:(record,policy)=>this.captureExposure(record,'memory',policy,'capture'),
-      materialAllowed:(material,policy,required,planning,selectionReady)=>this.materialExposure(material,'memory',policy,required,planning,selectionReady),
-      materialSourcePin:material=>materialSourcePin(store,this.materials!,material,this.sourcePipelines?.archive),
-      materialSourceCurrent:(pin,id)=>Boolean(this.materials&&materialSourceCurrent(store,this.materials,pin,id,this.sourcePipelines?.archive)),
-      sourceRequirements:ref=>this.sourcePipelines?.memoryWork.sourceRequirements(ref),
-      deletionContextAllowed:(id,policy)=>this.deletionContextAllowed(id,policy),
-    });
-    this.memoryRead=new PublishedMemoryReader({get:id=>this.memories.get(id)},{
-      catalogPage:(args,ownerArchive)=>this.memoryCatalogPage(args,ownerArchive),
-      modelPage:(args,exposure)=>this.agentMemoryPage(args,exposure),
-      detailVisible:(...args)=>this.memoryDetailVisible(...args),
-      ownerListVisible:(...args)=>this.ownerMemoryListVisible(...args),
-      stillPresent:(items,ownerArchive)=>this.memoryListStillPresent(items,ownerArchive),
-      originalAvailability:memory=>memoryWithOriginalAvailability(store,memory),
-      assertReadable:(cards,policy)=>this.assertMemoryDisclosure(cards,policy),
-    });
+  }
+  private assertOpen(){if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);}
+  private isSourceTombstoned(sourceId?:string,externalId?:string):boolean {
+    if(!sourceId||!externalId)return false;
+    return Boolean((this.dependencyTombstoneStatement??=this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?')).get(sourceId,externalId)?.deleted);
   }
   /** The production Evidence owner binds this once, alongside its real ports. */
   bindDerivedMaterials(){this.releaseDerivedRead??=this.materials?.bindDerivedReadPolicy(material=>this.derivedMaterialAllowed(material,defaultEvidenceExposurePolicy));}
@@ -153,7 +132,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})).filter(record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
       const file=this.files?.fileForRead(record.id);if(file)return Boolean(this.files!.readableFile(record.id));
-      const p=record.provenance;return !(p?.sourceId&&p.externalId&&this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId)?.deleted);
+      const p=record.provenance;return !this.isSourceTombstoned(p?.sourceId,p?.externalId);
     });
   }
   /** An unchanged block can reuse an anchor created by an earlier revision. Bind
@@ -172,20 +151,136 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       provenance:{...record.provenance,revision:current.revision,
         uri:`${current.ref}#${active?.block_id??record.provenance.uri.slice(oldRef.length+1)}`}};
   }
-  // Host entry points compose the same scoped ports for context callers.
-  memory(...args:Parameters<MemoryRead['memory']>){return this.memoryRead.memory(...args);}
-  memoryPage(...args:Parameters<MemoryRead['memoryPage']>){return this.memoryRead.memoryPage(...args);}
-  memoryAsync(...args:Parameters<PublishedMemoryReader['memoryAsync']>){return this.memoryRead.memoryAsync(...args);}
-  memoryPageAsync(...args:Parameters<PublishedMemoryReader['memoryPageAsync']>){return this.memoryRead.memoryPageAsync(...args);}
-  ownerChatMemoryPage(...args:Parameters<PublishedMemoryReader['ownerChatMemoryPage']>){return this.memoryRead.ownerChatMemoryPage(...args);}
-  assertMemoryReadable(...args:Parameters<MemoryRead['assertMemoryReadable']>){return this.memoryRead.assertMemoryReadable(...args);}
-
-
-  memoryPlanSelection(...args:Parameters<MemoryInputAccess['memoryPlanSelection']>){return this.memoryInputs.memoryPlanSelection(...args);}
-  memorySelection(...args:Parameters<MemoryInputAccess['memorySelection']>){return this.memoryInputs.memorySelection(...args);}
-  materialAllowedForMemory(...args:Parameters<MemoryInputAccess['materialAllowedForMemory']>){return this.memoryInputs.materialAllowedForMemory(...args);}
-  materialPlanAllowed(...args:Parameters<MemoryInputAccess['materialPlanAllowed']>){return this.memoryInputs.materialPlanAllowed(...args);}
-  materialSourceCurrent(...args:Parameters<MemoryInputAccess['materialSourceCurrent']>){return this.memoryInputs.materialSourceCurrent(...args);}
+  memory(ref:string,scope:Range={},ownerArchive=false){
+    this.assertOpen();
+    const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
+    if(!this.memoryDetailVisible(parsed.id,scope,ownerArchive,{policy:defaultEvidenceExposurePolicy,operation:'expand',reportWithdrawn:true},true))return;
+    return memoryWithOriginalAvailability(this.store,this.memories.get(parsed.id));
+  }
+  memoryPage(args:MemoryPageArgs={},ownerArchive=false){
+    this.assertOpen();
+    return this.memoryCatalogPage(args,ownerArchive);
+  }
+  async memoryAsync(ref:string,scope:Range={},ownerArchive=false,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'expand'}):Promise<Memory|undefined>{
+    this.assertOpen();
+    const parsed=parseEvidenceRef(ref);if(parsed?.kind!=='memory')return;
+    if(!this.memoryDetailVisible(parsed.id,scope,ownerArchive,exposure,exposure.operation==='memory'))return;
+    return memoryWithOriginalAvailability(this.store,memorySchema.parse(this.memories.get(parsed.id)));
+  }
+  async memoryPageAsync(args:MemoryPageArgs={},ownerArchive=false,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'discover'}){
+    this.assertOpen();
+    const page=ownerArchive
+      ?(()=>{const candidates=this.memoryCatalogPage({...args,level:'overview'},true);return {...candidates,items:this.ownerMemoryListVisible(candidates.items,args)};})()
+      :this.agentMemoryPage({...args,level:'overview'},exposure);
+    if(args.level!=='detail')return page;
+    const items:Memory[]=[];
+    for(const metadata of page.items){
+      try{items.push(memoryWithOriginalAvailability(this.store,memorySchema.parse(this.memories.get(metadata.id))));}
+      catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
+    }
+    return {...page,items:this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true)};
+  }
+  ownerChatMemoryPage(args:MemoryPageArgs={}){
+    return this.memoryPageAsync(args,false,{policy:defaultEvidenceExposurePolicy,operation:'discover',[ownerChatMemory]:true});
+  }
+  assertMemoryReadable(cards:readonly Memory[],policy?:EvidenceExposurePolicy){
+    this.assertOpen();
+    this.assertMemoryDisclosure(cards,policy);
+  }
+  private hasMaterialSource(record:CaptureRecord,scope:Range,authored:ReadonlySet<string>){
+    if(authored.has(record.id)||this.sourceItemMaterial(record,scope)||record.provenance?.document?.coding)return true;
+    const sourceId=record.provenance?.sourceId;
+    return Boolean(sourceId&&record.source!=='screen'&&record.source!=='ui_page'&&this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId));
+  }
+  materialAllowedForMemory(ref:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,required?:readonly string[],selectionReady?:boolean){
+    return this.materials?.withReadMetadata(()=>{
+      const material=this.materials!.get(ref);
+      return Boolean(material&&this.materials!.get(material.id)?.ref===material.ref&&this.materialExposure(material,'memory',policy,required,false,selectionReady));
+    })??false;
+  }
+  materialPlanAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){
+    const material=this.materials?.get(id);
+    return Boolean(material&&this.materialExposure(material,'memory',policy,undefined,true));
+  }
+  materialSourceCurrent(pin:MaterialSourcePin,id:string){
+    return Boolean(this.materials&&materialSourceCurrent(this.store,this.materials,pin,id,this.sourcePipelines?.archive));
+  }
+  memoryPlanSelection(scope:Range,bindings:readonly MemoryRecipeBinding[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,evidenceIds?:readonly string[],maximum=20000){
+    const manualPlans:ManualMemoryInputPlanRequest[]=[],raw=new Set<string>(),unavailable:string[]=[],materialOriginals=new Set<string>();
+    const addMaterial=(material:MaterialRecord,allowList?:string[])=>{
+      const scoped=this.scopedMaterial(material.ref,scope);
+      if(!scoped||!this.materialPlanAllowed(material.id,policy)){unavailable.push(material.ref);return;}
+      const sourcePin=materialSourcePin(this.store,this.materials!,material,this.sourcePipelines?.archive);
+      for(const strategy of bindings){
+        const required=[...(strategy.requires??(allowList?this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
+        manualPlans.push({materialId:material.id,selectedRef:material.ref,sourcePin,strategy,required,...(allowList?{evidenceAllowList:allowList}:{})});
+      }
+      const original=this.authoredMaterialOriginal(material);
+      if(original)materialOriginals.add(original.id);
+      if(manualPlans.length>2000||manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
+    };
+    if(evidenceIds){
+      const selected=new Map<string,{material:MaterialRecord;ids:string[]}>();
+      for(const id of new Set(evidenceIds)){
+        const record=this.memories.readEvidence([id])[0];
+        if(!record||!withinEvidenceScope(record,scope)||!this.memories.isCurrentEvidence(id))throw new StoreError('Selected evidence is missing or outside the selected range',409);
+        const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
+        const material=anchor?this.materials!.get(String(anchor.material_id)):undefined;
+        if(material){const entry=selected.get(material.id)??{material,ids:[]};entry.ids.push(id);selected.set(material.id,entry);}
+        else raw.add(id);
+      }
+      for(const {material,ids} of selected.values())addMaterial(material,ids);
+      for(const id of materialOriginals)raw.delete(id);
+    }else{
+      let cursor:string|undefined;
+      do{const page=this.materialCatalog({...scope,cursor,limit:100});for(const material of page.items)addMaterial(material);cursor=page.nextCursor??undefined;}while(cursor);
+      do{const page=this.store.list({...scope,cursor,limit:200});
+        for(const record of page.items){
+          if(this.hasMaterialSource(record,scope,materialOriginals))continue;
+          if(bindings.every(binding=>binding.requires!==undefined)||record.ocr?.status==='pending'||record.ocr?.status==='failed')continue;
+          if(record.ocrText.length&&this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&this.captureExposure(record,'memory',policy,'capture'))raw.add(record.id);
+          if(manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
+        }
+        cursor=page.nextCursor??undefined;
+      }while(cursor);
+    }
+    return {manualPlans,evidenceIds:[...raw],unavailable};
+  }
+  memorySelection(scope:Range={},maximum=20000,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,requirements:readonly (readonly string[]|undefined)[]=[undefined]){
+    const ids=new Set<string>(),waiting:string[]=[],unavailable:string[]=[],materialOriginals=new Set<string>();
+    const add=(id:string)=>{const record=this.memories.readEvidence([id])[0];
+      if(record&&withinEvidenceScope(record,scope)&&this.memories.isCurrentEvidence(id)&&record.ocrText.length&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight')ids.add(id);
+      if(ids.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
+    };
+    let cursor:string|undefined;
+    do{const page=this.materialCatalog({...scope,cursor,limit:100});
+      for(const material of page.items){
+        const selections=requirements.map(required=>({required,input:required?this.materials!.input(material.ref,required):undefined}));
+        if(selections.some(({required})=>!this.materialAllowedForMemory(material.ref,policy,required))){
+          const pending=selections.some(({required,input})=>required?input?.dependencies.some(d=>d.state==='pending'):material.coverage.state!=='complete');
+          (pending?waiting:unavailable).push(material.ref);continue;
+        }
+        const scoped=this.scopedMaterial(material.ref,scope),original=this.authoredMaterialOriginal(material);
+        if(original)materialOriginals.add(original.id);
+        const anchors=[...new Set(selections.flatMap(({input})=>input?.evidenceIds??this.materials!.evidenceIds(material.ref)))];
+        if(anchors.length){anchors.forEach(add);continue;}
+        for(const member of scoped?.members??[]){const id=evidenceRefId(member.ref,'capture');if(id)add(id);}
+      }
+      cursor=page.nextCursor??undefined;
+    }while(cursor);
+    cursor=undefined;
+    do{const page=this.store.list({...scope,cursor,limit:200});
+      for(const record of page.items){
+        if(this.hasMaterialSource(record,scope,materialOriginals))continue;
+        if(requirements.some(required=>required!==undefined)){unavailable.push(record.id);continue;}
+        if(record.ocr?.status==='pending'){waiting.push(record.id);continue;}
+        if(record.ocr?.status==='failed'){unavailable.push(record.id);continue;}
+        if(this.captureExposure(record,'memory',policy,'capture'))add(record.id);
+      }
+      cursor=page.nextCursor??undefined;
+    }while(cursor);
+    return {evidenceIds:[...ids],waiting,unavailable};
+  }
 
   /** The release receipt is written before the original disappears and names
    * the exact affected fingerprints. It also survives portable restore. */
@@ -257,7 +352,6 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(this.lifecycleDisposed)return;
     this.lifecycleDisposed=true;
     this.releaseDerivedRead?.();this.releaseDerivedRead=undefined;
-    this.memoryRead.dispose();
   }
   private memoryLineage(card:Memory){
     const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(card.id).map(row=>String(row.evidence_id));
@@ -317,7 +411,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!record){if(retained(id,!direct.has(id)&&materialAncestors.has(id)?'material':undefined))continue;return false;}
       if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!currentEvidence(id)||!fileAttachmentAvailable(this.store,id,true))return false;
       const p=record.provenance;
-      if(p?.sourceId&&p.externalId&&this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId)?.deleted&&!readableFile(id))return false;
+      if(this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!readableFile(id))return false;
       if(direct.has(id)||!materialAncestors.has(id)){
         if(!captureAllowed(record))return false;
       }else if(record.source==='screen'||record.source==='ui_page'){
@@ -661,7 +755,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!fileAttachmentAvailable(this.store,id))return false;
     if(this.files?.fileForRead(id)&&!this.files.readableFile(id))return false;
     const p=record.provenance;
-    if(p?.sourceId&&p.externalId&&this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId)?.deleted&&!this.files?.readableFile(id))return false;
+    if(this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!this.files?.readableFile(id))return false;
     const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
     const material=anchor?this.materials?.get(String(anchor.material_id)):p?.sourceId&&p.externalId&&this.materials?this.materials.get(materialId(p.sourceId,p.externalId)):undefined;
     if(material)return this.materialExposure(material,'expand',policy)&&policy.allows({sourceKind:this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation:'expand',phase:material.coverage.state});
@@ -717,7 +811,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const tombstone=(sourceId:string,externalId:string)=>{
       const key=JSON.stringify([sourceId,externalId]);
-      if(!headDeleted.has(key))headDeleted.set(key,Boolean((this.dependencyTombstoneStatement??=db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?')).get(sourceId,externalId)?.deleted));
+      if(!headDeleted.has(key))headDeleted.set(key,this.isSourceTombstoned(sourceId,externalId));
       return headDeleted.get(key)!;
     };
     const allowMaterial=(current:MaterialRecord)=>{if(!materialAllowed.has(current.ref))materialAllowed.set(current.ref,this.materialExposure(current,'expand',policy,undefined,false,undefined,true)&&policy.allows({sourceKind:this.materialKind(current),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state}));return materialAllowed.get(current.ref)!;};
@@ -768,51 +862,28 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  /** Reference mode retains directory metadata even when a previously uploaded
-   * original is no longer eligible for model-body retrieval. */
+  private fileObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy,mode:'reference'|'historical'|'tombstone'):boolean {
+    const record=this.store.evidenceMetadata([id])[0],p=record?.provenance;
+    if(!record||record.source!=='file'||record.privacy.excluded||!p||(mode==='tombstone'?!p.deleted:p.deleted)||!withinEvidenceScope(record,scope)||
+      scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
+      scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!fileAttachmentAvailable(this.store,id,true))return false;
+    if(mode==='historical'&&!this.files?.readableHistoricalFile(id))return false;
+    const head=this.store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
+    if(!head||(mode==='tombstone'?head.capture_id!==id||!head.deleted:mode==='reference'?head.capture_id!==id||head.deleted:head.deleted))return false;
+    let source:ReturnType<SourceStore['getSource']>;
+    try{source=this.sources.getSource(p.sourceId);}catch{return false;}
+    if(!source.enabled||(mode==='reference'&&source.retention!=='reference'&&p.layer!=='reference'))return false;
+    const context={sourceKind:source.kind,sourceId:p.sourceId,deviceId:record.deviceId,operation:'expand' as const,phase:'complete' as const};
+    return this.exposureAllows({...context,representation:'capture'},policy)&&this.exposureAllows({...context,representation:'material'},policy);
+  }
   fileReferenceObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
-    const record=this.store.evidenceMetadata([id])[0],p=record?.provenance;
-    if(!record||record.source!=='file'||record.privacy.excluded||!p||p.deleted||!withinEvidenceScope(record,scope)||
-      scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
-      scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!fileAttachmentAvailable(this.store,id,true))return false;
-    const head=this.store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
-    if(!head||head.capture_id!==id||head.deleted)return false;
-    let source:ReturnType<SourceStore['getSource']>;
-    try{source=this.sources.getSource(p.sourceId);}catch{return false;}
-    if(!source.enabled||source.retention!=='reference'&&p.layer!=='reference')return false;
-    const context={sourceKind:source.kind,sourceId:p.sourceId,deviceId:record.deviceId,operation:'expand' as const,phase:'complete' as const};
-    return this.exposureAllows({...context,representation:'capture'},policy)&&this.exposureAllows({...context,representation:'material'},policy);
+    return this.fileObservationAllowed(id,scope,policy,'reference');
   }
-  /** A file observation may inspect a retained predecessor under the current
-   * source's policy. This does not make that revision a current retrieval hit. */
   fileHistoricalObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
-    const record=this.store.evidenceMetadata([id])[0],p=record?.provenance;
-    if(!record||record.source!=='file'||record.privacy.excluded||!p||p.deleted||!withinEvidenceScope(record,scope)||
-      scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
-      scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!fileAttachmentAvailable(this.store,id,true)||
-      !this.files?.readableHistoricalFile(id))return false;
-    const head=this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
-    if(!head||head.deleted)return false;
-    let source:ReturnType<SourceStore['getSource']>;
-    try{source=this.sources.getSource(p.sourceId);}catch{return false;}
-    if(!source.enabled)return false;
-    const context={sourceKind:source.kind,sourceId:p.sourceId,deviceId:record.deviceId,operation:'expand' as const,phase:'complete' as const};
-    return this.exposureAllows({...context,representation:'capture'},policy)&&this.exposureAllows({...context,representation:'material'},policy);
+    return this.fileObservationAllowed(id,scope,policy,'historical');
   }
-  /** A source tombstone can be reported as a versioned observation, but it
-   * must never restore access to any retired document body. */
   fileTombstoneMetadataAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
-    const record=this.store.evidenceMetadata([id])[0],p=record?.provenance;
-    if(!record||record.source!=='file'||record.privacy.excluded||!p?.deleted||!withinEvidenceScope(record,scope)||
-      scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
-      scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!fileAttachmentAvailable(this.store,id,true))return false;
-    const head=this.store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
-    if(!head||head.capture_id!==id||!head.deleted)return false;
-    let source:ReturnType<SourceStore['getSource']>;
-    try{source=this.sources.getSource(p.sourceId);}catch{return false;}
-    if(!source.enabled)return false;
-    const context={sourceKind:source.kind,sourceId:p.sourceId,deviceId:record.deviceId,operation:'expand' as const,phase:'complete' as const};
-    return this.exposureAllows({...context,representation:'capture'},policy)&&this.exposureAllows({...context,representation:'material'},policy);
+    return this.fileObservationAllowed(id,scope,policy,'tombstone');
   }
   /** Revalidate a restricted Memory read immediately before model transport.
    * A loaded seed is not a retained permission. All records and Formal output
@@ -934,11 +1005,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     // A tombstone revokes model access to every historical revision of that
     // source item. Owner archive/history APIs can still inspect those bytes.
-    if(provenance?.sourceId&&provenance.externalId){
-      const head=this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?')
-        .get(provenance.sourceId,provenance.externalId) as {deleted:number}|undefined;
-      if(head?.deleted&&(!fileId||representation==='image'))return false;
-    }
+    if(this.isSourceTombstoned(provenance?.sourceId,provenance?.externalId)&&(!fileId||representation==='image'))return false;
     const sourceKind=record.source==='screen'||record.source==='ui_page'?'screen':provenance?.document?.coding?'coding-agent':this.sourceKind(provenance?.sourceId,record.source);
     const phase:EvidencePhase=record.ocr?.status==='pending'?'pending':record.ocr?.status==='failed'?'partial':'complete';
     return this.exposureAllows({sourceKind,sourceId:provenance?.sourceId,deviceId:record.deviceId,representation,operation,phase},policy);
@@ -1054,13 +1121,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return record&&withinEvidenceScope(record,scope)?record:undefined;
     }catch{return;}
   }
-  private materialCard(material:MaterialRecord,head:CaptureRecord,query?:string,selected?:CaptureRecord):CaptureRecord|undefined {
+  private pickMaterialAnchor(material:MaterialRecord,query?:string,selected?:CaptureRecord):CaptureRecord|undefined {
     if(!this.materials)return;
-    const candidates=selected?[selected]:this.materials.evidence(this.materials.cardEvidenceIds(material.ref).filter(id=>this.materials!.isCurrentEvidence(id)).slice(0,query?64:1))
+    if(selected)return selected;
+    const candidates=this.materials.evidence(this.materials.cardEvidenceIds(material.ref).filter(id=>this.materials!.isCurrentEvidence(id)).slice(0,query?64:1))
       .flatMap(record=>{const current=this.currentMaterialAnchor(record,material);return current?[current]:[];});
     const needle=query?.trim().toLocaleLowerCase();
-    const anchor=selected??(needle?candidates.find(row=>row.ocrText.toLocaleLowerCase().includes(needle))??candidates[0]:candidates[0]);
-    if(!anchor||!anchor.provenance?.uri||!head.provenance)return;
+    return (needle?candidates.find(row=>row.ocrText.toLocaleLowerCase().includes(needle)):undefined)??candidates[0];
+  }
+  private materialCard(material:MaterialRecord,head:CaptureRecord,query?:string,selected?:CaptureRecord):CaptureRecord|undefined {
+    const anchor=this.pickMaterialAnchor(material,query,selected);
+    if(!anchor?.provenance?.uri||!head.provenance)return;
     const p=head.provenance;
     return {...anchor,deviceId:head.deviceId,deviceName:head.deviceName,platform:head.platform,
       capturedAt:head.capturedAt,durationMs:head.durationMs,source:head.source,appId:head.appId,appName:head.appName,
@@ -1069,16 +1140,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         uri:anchor.provenance.uri,...(p.calendar?{calendar:p.calendar}:{}),...(p.document?{document:p.document}:{})}};
   }
   private materialView(material:MaterialRecord,scope:Range,query?:string):CaptureRecord|undefined {
-    const scoped=this.scopedMaterial(material.ref,scope);if(!scoped||!this.materials)return;
+    if(!this.scopedMaterial(material.ref,scope)||!this.materials)return;
     const head=this.materialHead(material,scope);
     if(head)return this.materialCard(material,head,query);
-    // Coding sessions and compressed screen groups have no single SourceStore
-    // head. Their text anchors are already derived, pinned Material evidence.
-    const anchors=this.materials.evidence(this.materials.cardEvidenceIds(material.ref).filter(id=>this.materials!.isCurrentEvidence(id)).slice(0,64));
-    const needle=query?.trim().toLocaleLowerCase();
-    const selected=(needle?anchors.find(row=>row.ocrText.toLocaleLowerCase().includes(needle)):undefined)??anchors[0];
-    const anchor=selected&&this.currentMaterialAnchor(selected,material);
-    if(!anchor||!anchor.provenance?.uri)return;
+    const anchor=this.pickMaterialAnchor(material,query);
+    if(!anchor?.provenance?.uri)return;
     return {...anchor,source:material.kind==='mote.screen-segment'?'screen':anchor.source,
       windowTitle:material.title,appName:material.title,
       provenance:{...anchor.provenance,externalId:material.origin.externalId,layer:'derived'}};
@@ -1251,14 +1317,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return {items,nextCursor:cursor??null};
   }
   agent(options:EvidenceReaderAgentOptions):ContextReader {
-    const assertOpen=()=>{if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);};
     const fenced=<T>(read:()=>T):T=>{
-      assertOpen();
+      this.assertOpen();
       const value=read();
-      if(value&&typeof (value as {then?:unknown}).then==='function')return Promise.resolve(value).then(result=>{assertOpen();return result;}) as T;
+      if(value&&typeof (value as {then?:unknown}).then==='function')return Promise.resolve(value).then(result=>{this.assertOpen();return result;}) as T;
       return value;
     };
-    assertOpen();
+    this.assertOpen();
     const {store,sources}=this,{diagnostics}=options;
     const policy=options.exposurePolicy??defaultEvidenceExposurePolicy;
     const operation=(normal:'discover'|'expand'):EvidenceOperation=>options.currentOperation?.()==='memory'?'memory':normal;

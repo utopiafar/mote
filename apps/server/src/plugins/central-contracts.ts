@@ -5,7 +5,7 @@ import {
 } from '@mote/plugin-api/contracts';
 import type {QueryInput} from '@mote/agent';
 import type {CaptureInput, InsightSnapshot, QueryResult} from '@mote/shared';
-import type {CaptureRead, CaptureContextRead, MaterialRead, MemoryRead, MemoryInputSelection, MemoryRecordRead, MemoryRecordSnapshots} from '../evidence-read-ports.js';
+import type {CaptureRead, CaptureContextRead, MaterialRead, MemoryRead, MemoryInputSelection, MemoryRecordRead} from '../evidence-read-ports.js';
 import type {insightResult} from '../insights.js';
 import type {QueryScope} from '../query-scope.js';
 import type {EvidenceReader} from '../evidence-reader.js';
@@ -215,7 +215,6 @@ export const centralServices = {
   memoryCandidates: serviceContract<MaterialMemoryCandidates>('mote.central.material-memory-candidates', '1'),
   memoryRead: serviceContract<MemoryRead>('mote.central.memory-read', '1'),
   memoryRecords: serviceContract<MemoryRecordRead>('mote.central.memory-record-read', '1'),
-  memoryRecordSnapshots: serviceContract<MemoryRecordSnapshots>('mote.central.memory-record-snapshots', '1'),
   memoryInputSelection: serviceContract<MemoryInputSelection>('mote.central.memory-input-selection', '1'),
   memoryOwnerPublication: serviceContract<MemoryOwnerPublication>('mote.central.memory-owner-publication', '1'),
   memoryTopics: serviceContract<MemoryTopics>('mote.central.memory-topics', '1'),
@@ -239,7 +238,7 @@ export const centralServiceOwners = {
   fileOriginalRead:'files', execution:'execution', executionHandlers:'execution',
   configuration:'configuration', usage:'observability', pluginControlRead:'control', memoryAdmission:'memoryControl', memoryStrategies:'memoryControl', memoryRecipeSettings:'memoryControl', memoryIntegrationSettings:'memoryControl', memoryBindingControl:'memoryControl', memoryPhase:'memoryRuntime', memoryLifecycle:'memoryRuntime', processing:'processing',
   memoryCandidates:'materials', memoryRead:'materials', memoryInputSelection:'materials',
-  memoryRecords:'memoryRecords', memoryRecordSnapshots:'memoryRecords',
+  memoryRecords:'memoryRecords',
   memoryOwnerPublication:'publication', memoryTopics:'memoryRuntime', ownerQuestions:'activity', mediaAssetsRead:'media', mediaReadiness:'media', imageProcessing:'media', conversations:'query', query:'query',
 } as const satisfies Record<CentralService, string>;
 

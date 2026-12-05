@@ -59,7 +59,7 @@ test('PF2-06 ordinary original deletion withdraws the Memory from its tree and r
  const gone=await contextRead();assert.equal(gone.statusCode,410,gone.body);assert.equal(gone.json().error,'deleted');
  assert.ok(!gone.body.includes(f.memory.statement));assert.ok(!gone.body.includes(f.capture.ocrText));
  assert.equal((await contextRead([ref],'other-device')).statusCode,404);
- const sharedRead=f.node.evidenceReader.memoryRead;
+ const sharedRead=f.node.evidenceReader;
  assert.throws(()=>sharedRead.memory(ref,{deviceId:f.capture.deviceId}),{statusCode:410});
  assert.equal(sharedRead.memory(ref,{deviceId:'other-device'}),undefined);
  const query=createContextQuery(f.node.store,f.node.sources,f.node.featureServices.evidenceReader);
@@ -84,7 +84,7 @@ for(const change of ['pause','reference'] as const)test(`PF2 R3 source ${change}
  sources.register({id:sourceId,name:'Generated revocable source',kind:'custom',deviceId:f.capture.deviceId,platform:'import'});
  const original=await sources.upsert(sourceId,{externalId:'generated-item',revision:'1',observedAt:f.capture.capturedAt,kind:'message',layer:'original',text:'Generated revocable original'});
  const {memory}=await f.publish(original.id),ref='memory:'+memory.id;
- const reader=featureServices.evidenceReader,sharedRead=evidenceReader.memoryRead,query=createContextQuery(store,sources,reader);
+ const reader=featureServices.evidenceReader,sharedRead=evidenceReader,query=createContextQuery(store,sources,reader);
  const contextRead=()=>f.request('/api/context/read','POST',{refs:[ref]});
  assert.equal(sharedRead.memory(ref)?.statement,memory.statement);
  assert.equal(sharedRead.memory(ref,{sourceId:'another-source'}),undefined);
