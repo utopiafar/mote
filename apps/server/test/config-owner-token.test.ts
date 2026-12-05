@@ -104,7 +104,7 @@ test('startup hands the pinned private owner facts to the foundation before list
   registerBuiltinDomains(service);await service.initialize();const pinned=configurationBootstrap(service);
   writeFileSync(pinned.owner.tokenPath,replacement+'\n',{mode:0o600});
   node=await buildApp({...source,privateCredential:pinned.owner},{configService:service,backgroundWorker:false});
-  assert.deepEqual(node.bootstrap.configurationBootstrap.owner,pinned.owner);
+  assert.deepEqual(node.configurationBootstrap.owner,pinned.owner);
   const headers={authorization:'Bearer '+owner};
   assert.equal((await node.app.inject({url:'/api/configuration',headers})).statusCode,200);
   assert.equal((await node.app.inject({url:'/api/configuration',headers:{authorization:'Bearer '+replacement}})).statusCode,401);
@@ -128,7 +128,7 @@ test('an explicit server owner takes precedence over an unused private fallback 
   const directory=mkdtempSync(join(tmpdir(),'mote-owner-precedence-')),owner='generated-configured-owner-credential-for-startup',fallback='generated-unused-private-credential-for-startup';
   let node:Awaited<ReturnType<typeof buildApp>>|undefined;t.after(async()=>{await node?.app.close();rmSync(directory,{recursive:true,force:true});});
   node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token:fallback,tokenPath:join(directory,'unused-token')},initialDocument:{version:1,revision:0,server:{token:owner},storage:{dataDir:join(directory,'vault')},connectors:{mcpEnabled:true,mcpReadToken:fallback}}},{backgroundWorker:false});
-  assert.equal(node.bootstrap.configurationBootstrap.owner.token,owner);assert.equal(node.bootstrap.configurationBootstrap.owner.source,'configured-value');
+  assert.equal(node.configurationBootstrap.owner.token,owner);assert.equal(node.configurationBootstrap.owner.source,'configured-value');
   assert.equal((await node.app.inject({url:'/api/configuration',headers:{authorization:'Bearer '+owner}})).statusCode,200);
   assert.equal((await node.app.inject({url:'/api/configuration',headers:{authorization:'Bearer '+fallback}})).statusCode,401);
 });

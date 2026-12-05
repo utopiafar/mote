@@ -42,15 +42,9 @@ Web 与 Mac 主窗口显示同一个中央工作区，从聊天进入，按共�
 | 记忆与检索 | Memory 提取、审核与发布，资料、记忆和原文读取 | [memory-pipeline.ts](../apps/server/src/memory-pipeline.ts)、[context-query.ts](../apps/server/src/context-query.ts)、[evidence-reader.ts](../apps/server/src/evidence-reader.ts)、[agent](../packages/agent) |
 | 助理应用 | 主对话、任务、事项、建议、反馈与通知 | [web](../apps/web)、[assistant-tasks.ts](../apps/server/src/assistant-tasks.ts)、[assistant-notifications.ts](../apps/server/src/assistant-notifications.ts) |
 | 行动执行 | 已接入的待办、日历与消息等产品命令、授权、目标和结果 | [assistant-actions.ts](../apps/server/src/assistant-actions.ts)、[assistant-drafts.ts](../apps/server/src/assistant-drafts.ts)、[actions.ts](../apps/server/src/actions.ts) |
-| 共用基础 | 插件合同与宿主、模型、配置、执行与共享类型 | [plugin-sdk](../packages/plugin-sdk)、[plugin-host](../packages/plugin-host)、[plugin-api](../packages/plugin-api)、[model-agent.ts](../apps/server/src/model-agent.ts)、[execution-engine.ts](../apps/server/src/execution-engine.ts)、[shared](../packages/shared) |
+| 共用基础 | 插件宿主、模型、配置、执行与共享类型 | [plugin-host](../packages/plugin-host)、[plugin-api](../packages/plugin-api)、[model-agent.ts](../apps/server/src/model-agent.ts)、[execution-engine.ts](../apps/server/src/execution-engine.ts)、[shared](../packages/shared) |
 
-中央装配入口为 [host.ts](../apps/server/src/host.ts)。Central 从选中的领域声明按既定顺序收集 HTTP 路由，具体资源由各自 PluginHost 领域装载。扩展复用现有 SDK、模型与任务基础。
-
-所有者功能清单由选中的[功能清单领域声明](../apps/server/src/plugins/feature-inventory-domain.ts)接通。领域激活拥有 HTTP 路由，并通过共用 PluginHost 取得实时清单读取函数，请求时投影当前 HTTP、Agent 与连接器贡献。未选功能或其所有者时不打开读取器和路由，撤回后已挂载的路由不可用。该只读入口不创建 schema、定时器或持久化适配。
-
-Activity通过可执行的[activity-services声明](../apps/server/src/plugins/activity-services.ts)和现有PluginHost领域装载器启用；同时选中feature与plugin时才打开投影、后续采集hook、自动理解handler及轮询。未选不创建这些资源，Memory、Query与执行事实仍归各自所有者。13条Activity Memory订阅改为当前连接拥有的SQLite TEMP触发器，关闭即撤回，重新选中只从原任务事实重建可丢弃投影。打开旧profile时先撤回已知的持久Activity订阅，保留历史表和原有产品。Agent View有独立只读声明；Activity通过当前QueryRuns元数据lease读取委派工作，不接收私有payload或回答。
-
-Devices通过可执行的[devices-source声明](../apps/server/src/plugins/devices-domain.ts)启用。PluginHost activation创建、启动和关闭source，并拥有其HTTP贡献；未选feature或plugin时不打开source。可信source装配只提供携带窄设备操作和既有Notes/Capture请求权限的私有构造能力。心跳和首条数据视图继续校验当前请求pin，关闭HTTP scope会撤回真实owner。共享持久化`devices`表仍属于Vault并供采集入口使用；本领域没有独立schema或timer。
+中央装配入口为 [host.ts](../apps/server/src/host.ts)，底层由 [foundation.ts](../apps/server/src/foundation.ts) 提供配置、Vault SQLite 与所有者鉴权基础。Central 以直接 TypeScript 装配内置领域并按既定顺序收集 HTTP 路由，通过 `/api/features` 投影当前 HTTP、Agent 与连接器能力；外部服务包（连接器、处理包与导出格式）通过 `PluginCenter` 安装与运行。
 
 ## 技术底座
 

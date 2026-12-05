@@ -27,8 +27,6 @@ test('material and context routes stay plugin-owned and never expose deleted ori
     capturedAt:'2026-11-04T00:00:00.000Z',durationMs:0,ocrText:'Generated route original'});
   const published=node.materials.publish(draft(captureId));
 
-  const contributions=node.bootstrap.snapshot().contributions.map(item=>item.identity.contributionId);
-  for(const id of ['material-retrieval-index','material-context','evidence-context-reader'])assert.ok(contributions.includes(id),`default producer installed ${id}`);
   assert.equal(typeof node.indexer.tick,'function');
   node.materials.setSearchable(published.id,true);
   await node.materials.index!.tick();

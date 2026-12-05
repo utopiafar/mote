@@ -2,8 +2,6 @@ import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
-import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type ServiceContract} from '@mote/plugin-api/contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
 import type {QueryAgent} from '../query-agent.js';
 import type {CaptureRecord,TokenUsage,UsageReceipt} from '@mote/shared';
@@ -30,20 +28,16 @@ import {requestLocale} from '../i18n.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
 import type {ModelProcessingAuthority} from '../model-processing-authority.js';
 import type {MediaAssets} from '../media-assets.js';
-import type {CentralDomainPlugin,bootstrapCentral} from '../bootstrap.js';
-import {createMediaAssetsService,mediaAssetsServiceContribution,mediaAssetsServiceDeclaration,mediaAssetsServiceReplacement,lazyTarget,type LazyTarget,type MediaAssetsService} from '../plugins/media-assets-service.js';
-import {createOcrAsrReadiness,ocrAsrReadinessContribution,ocrAsrReadinessDeclaration,ocrAsrReadinessForAssembly,ocrAsrReadinessReplacement,registerOcrAsrReadinessForAssembly,type MediaReadinessPort,type OcrAsrReadiness,type OcrAsrReadinessDependencies} from '../plugins/ocr-asr-readiness.js';
-import {contributeDomainRoutes} from '../plugins/domain-routes.js';
+import type {ServerFoundation,ServerRouteRegistry} from '../foundation.js';
+import {createMediaAssetsService} from '../plugins/media-assets-service.js';
+import {createOcrAsrReadiness,ocrAsrReadinessForAssembly,registerOcrAsrReadinessForAssembly,type MediaReadinessPort,type OcrAsrReadinessDependencies} from '../plugins/ocr-asr-readiness.js';
 import {vaultStorageRoutes} from '../plugins/vault-storage-routes.js';
-import {createProcessingServices,processingServicesContribution,processingServicesDeclaration,processingServicesReplacement,type ProcessingServices} from '../plugins/processing-services.js';
-import {createImageProcessingRoutes,createImageProcessingService,imageProcessingServiceContribution,imageProcessingServiceDeclaration,imageProcessingServiceForAssembly,imageProcessingServiceReplacement,registerImageProcessingServiceForAssembly,type ImageProcessingService} from '../plugins/image-processing-service.js';
+import {createProcessingServices} from '../plugins/processing-services.js';
+import {createImageProcessingRoutes,createImageProcessingService,imageProcessingServiceForAssembly,registerImageProcessingServiceForAssembly} from '../plugins/image-processing-service.js';
 import type {FileAnalysis,FileProcessing,TranscriptionProvider} from '../file-processing.js';
 import type {PluginCenter} from '../plugin-center.js';
 import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection} from '../plugins/local-image-processing.js';
-import {centralServices} from '../plugins/central-contracts.js';
 
-/** Admitted usage accounting shared with query/import metering: the ledger
- * receipt starts lazily inside the admitted task. */
 export type AdmittedUsageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
   update(tokens:TokenUsage):void;
@@ -51,79 +45,7 @@ export type AdmittedUsageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   failed(error:unknown):UsageReceipt|undefined;
 };
 
-/** Resolves the file-analysis model selection; shared by the file and image
- * processing wiring in this assembly. */
 export type FileModelResolver=(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
-
-type MediaLazyState={readonly assets:LazyTarget<MediaAssets>;readonly preparation:LazyTarget<MediaReadinessPort>;readonly backgroundWorker?:boolean;readonly prepare?:OcrAsrReadinessDependencies['prepare']};
-const mediaLazy=new WeakMap<object,MediaLazyState>();
-
-/** Private constructor capabilities. The consumer activation opens them only
- * after its own selection and exact binding requirements are satisfied. */
-export interface MediaAssetsServiceInputs {open():MediaAssetsService;onStarted(service:MediaAssetsService):void}
-export interface OcrAsrReadinessInputs {open():OcrAsrReadiness;onCreated(service:OcrAsrReadiness):void}
-export interface ProcessingServicesInputs {open():ProcessingServices;onCreated(service:ProcessingServices):void}
-export interface ImageProcessingServiceInputs {open():ImageProcessingService;routes:ReturnType<typeof createImageProcessingRoutes>;onCreated(service:ImageProcessingService):void}
-export const mediaAssetsServiceInputsContract=serviceContract<MediaAssetsServiceInputs>('mote.central.media-assets-service-inputs','1');
-export const ocrAsrReadinessInputsContract=serviceContract<OcrAsrReadinessInputs>('mote.central.ocr-asr-readiness-inputs','1');
-export const processingServicesInputsContract=serviceContract<ProcessingServicesInputs>('mote.central.processing-services-inputs','1');
-export const imageProcessingServiceInputsContract=serviceContract<ImageProcessingServiceInputs>('mote.central.image-processing-service-inputs','1');
-export const mediaAssetsServiceInputsContribution={id:'media-assets-service-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:mediaAssetsServiceInputsContract.id,apiVersion:mediaAssetsServiceInputsContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const mediaAssetsServiceInputsDeclaration={id:mediaAssetsServiceInputsContribution.id,apiVersion:'1'} as const;
-export const ocrAsrReadinessInputsContribution={id:'ocr-asr-readiness-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:ocrAsrReadinessInputsContract.id,apiVersion:ocrAsrReadinessInputsContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const ocrAsrReadinessInputsDeclaration={id:ocrAsrReadinessInputsContribution.id,apiVersion:'1'} as const;
-export const processingServicesInputsContribution={id:'processing-services-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:processingServicesInputsContract.id,apiVersion:processingServicesInputsContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const processingServicesInputsDeclaration={id:processingServicesInputsContribution.id,apiVersion:'1'} as const;
-export const imageProcessingServiceInputsContribution={id:'image-processing-service-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:imageProcessingServiceInputsContract.id,apiVersion:imageProcessingServiceInputsContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const imageProcessingServiceInputsDeclaration={id:imageProcessingServiceInputsContribution.id,apiVersion:'1'} as const;
-
-/** Declared build-time domain plugins the media and processing assembly wires;
- * the distribution concatenates each domain's list into one selected table. */
-export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:mediaAssetsServiceInputsContribution,declaration:mediaAssetsServiceInputsDeclaration,replacement:'restart'},
-  {contribution:ocrAsrReadinessInputsContribution,declaration:ocrAsrReadinessInputsDeclaration,replacement:'restart'},
-  {contribution:processingServicesInputsContribution,declaration:processingServicesInputsDeclaration,replacement:'restart'},
-  {contribution:imageProcessingServiceInputsContribution,declaration:imageProcessingServiceInputsDeclaration,replacement:'restart'},
-  {contribution:mediaAssetsServiceContribution,declaration:mediaAssetsServiceDeclaration,replacement:mediaAssetsServiceReplacement,activation:{
-    featureId:'mote.media',requires:{inputs:{provider:mediaAssetsServiceInputsContribution.id,service:mediaAssetsServiceInputsContract}},
-    async create(context,bindings){
-      const input=await context.services.acquire(mediaAssetsServiceInputsContract,bindings.inputs!);context.scope.defer(()=>input.release());
-      const service=input.value.open();
-      return {prepare:service.prepare.bind(service),start(){service.start();input.value.onStarted(service);context.provide(mediaAssetsServiceContribution.id,centralServices.mediaAssetsRead,service.assetsRead);},quiesce:reason=>service.quiesce(reason),stop:reason=>service.stop(reason),dispose:()=>service.dispose(),route:{id:'mote.media',mount(){}}};
-    }}},
-  {contribution:ocrAsrReadinessContribution,declaration:ocrAsrReadinessDeclaration,replacement:ocrAsrReadinessReplacement,activation:{
-    featureId:'mote.media',requires:{inputs:{provider:ocrAsrReadinessInputsContribution.id,service:ocrAsrReadinessInputsContract}},
-    async create(context,bindings){
-      const input=await context.services.acquire(ocrAsrReadinessInputsContract,bindings.inputs!);context.scope.defer(()=>input.release());
-      const service=input.value.open();input.value.onCreated(service);
-      return {prepare:service.prepare.bind(service),start(){service.start();context.provide(ocrAsrReadinessContribution.id,centralServices.mediaReadiness,service.port);},quiesce:reason=>service.quiesce(reason),stop:reason=>service.stop(reason),dispose:()=>service.dispose(),route:{id:'mote.media',mount(){}}};
-    }}},
-  {contribution:processingServicesContribution,declaration:processingServicesDeclaration,replacement:processingServicesReplacement,activation:{
-    featureId:'mote.processing',requires:{inputs:{provider:processingServicesInputsContribution.id,service:processingServicesInputsContract}},
-    async create(context,bindings){
-      const input=await context.services.acquire(processingServicesInputsContract,bindings.inputs!);context.scope.defer(()=>input.release());
-      const service=input.value.open();input.value.onCreated(service);
-      return {prepare:service.prepare.bind(service,context.scope),start(){service.start();context.provide(processingServicesContribution.id,centralServices.processing,service.port);},
-        quiesce:reason=>service.quiesce(reason),stop:reason=>service.stop(reason),dispose:()=>service.dispose(),route:{id:'mote.processing',mount:service.routes}};
-    }}},
-  {contribution:imageProcessingServiceContribution,declaration:imageProcessingServiceDeclaration,replacement:imageProcessingServiceReplacement,activation:{
-    featureId:'mote.media',requires:{inputs:{provider:imageProcessingServiceInputsContribution.id,service:imageProcessingServiceInputsContract}},
-    async create(context,bindings){
-      const input=await context.services.acquire(imageProcessingServiceInputsContract,bindings.inputs!);context.scope.defer(()=>input.release());
-      const service=input.value.open(),imageRoutes=input.value.routes;input.value.onCreated(service);
-      return {prepare:service.prepare.bind(service,context.scope),start(){service.start();imageRoutes.activate(service.port);context.provide(imageProcessingServiceContribution.id,centralServices.imageProcessing,service.port);},
-        quiesce:reason=>service.quiesce(reason),stop:async reason=>{try{await service.stop(reason);}finally{imageRoutes.deactivate();}},
-        dispose:async()=>{try{await service.dispose();}finally{imageRoutes.deactivate();}},route:{id:'mote.media',mount:imageRoutes.mount}};
-    }}},
-]);
 
 export interface MediaAssemblyDependencies {
   readonly bootstrap:ConfigurationBootstrap;
@@ -134,18 +56,30 @@ export interface MediaAssemblyDependencies {
   readonly prepareMediaRuntime?:OcrAsrReadinessDependencies['prepare'];
 }
 
-/** Media assets remain available to the later processing assembly. C18B is
- * constructed here but prepared, started and closed only by its host factory. */
-export function assembleMedia(dependencies:MediaAssemblyDependencies){
+/** Construct MediaAssets and OcrAsrReadiness directly. */
+export async function assembleMedia(dependencies:MediaAssemblyDependencies){
   const {bootstrap,store,configService,resources}=dependencies;
   const selected=configService.current(mediaConfigDomain),media={...selected,modelDirectory:selected.modelDirectory?resolve(bootstrap.baseDir,selected.modelDirectory):join(store.directory,'media-models')};
-  const mediaAssets=lazyTarget<MediaAssets>('Media assets');
-  const mediaPreparation=lazyTarget<MediaReadinessPort>('Media preparation');
-  mediaLazy.set(mediaAssets.proxy,{assets:mediaAssets,preparation:mediaPreparation,backgroundWorker:dependencies.backgroundWorker,prepare:dependencies.prepareMediaRuntime});
-  return Object.freeze({mediaAssets:mediaAssets.proxy,mediaPreparation:mediaPreparation.proxy,media});
+  const mediaAssetsService=createMediaAssetsService({root:media.modelDirectory});
+  resources.beforeClose(()=>mediaAssetsService.quiesce('shutdown'));
+  resources.defer(()=>mediaAssetsService.close());
+  mediaAssetsService.prepare();
+  mediaAssetsService.start();
+  const mediaAssets=mediaAssetsService.assetsForAssembly;
+  const runtimeRoot=join(dirname(configService.path),'media-runtime');
+  const readinessService=createOcrAsrReadiness({
+    runtime:configService.current(serverConfigDomain).runtime,media,assets:mediaAssets,runtimeRoot,configService,
+    backgroundWorker:dependencies.backgroundWorker,prepare:dependencies.prepareMediaRuntime,
+  });
+  resources.beforeClose(()=>readinessService.quiesce('shutdown'));
+  resources.defer(()=>readinessService.close());
+  await readinessService.prepare();
+  readinessService.start();
+  registerOcrAsrReadinessForAssembly(readinessService,mediaAssets);
+  return Object.freeze({mediaAssets,mediaPreparation:readinessService.port,media});
 }
 
-/** Bind the existing optional intake plugin to the one control and media owner. */
+/** Bind the optional local-image intake plugin to the control and media owners. */
 export function assembleLocalImages({plugins,mediaAssets,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
   const readiness=ocrAsrReadinessForAssembly(mediaAssets).port;
   const local=createLocalImageProcessing({
@@ -172,7 +106,8 @@ export function assembleLocalImages({plugins,mediaAssets,processing,media,usage}
 }
 
 export interface ProcessingAssemblyDependencies {
-  readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
+  readonly foundation:ServerFoundation;
+  readonly routes:ServerRouteRegistry;
   readonly store:Store;
   readonly media:MediaConfiguration;
   readonly configService:ConfigService;
@@ -185,6 +120,7 @@ export interface ProcessingAssemblyDependencies {
   readonly files:FileStore;
   readonly sourceContexts:SourceContextStore;
   readonly mediaAssets:MediaAssets;
+  readonly mediaPreparation:MediaReadinessPort;
   readonly archivedFiles:import('../archived-files.js').ArchivedFileStore;
   readonly indexer?:import('../plugins/central-contracts.js').RetrievalIndex;
   readonly withMediaOwnerBatch:<T>(ids:readonly string[],task:()=>T)=>Promise<T>;
@@ -198,10 +134,9 @@ export interface ProcessingAssemblyDependencies {
   readonly transcriptionProvider?:TranscriptionProvider;
 }
 
-/** ProcessingRuntime, the media work authority and FileProcessing, plus their
- * close hooks. */
+/** ProcessingRuntime, the media work authority and FileProcessing. */
 export async function assembleProcessing(dependencies:ProcessingAssemblyDependencies){
-  const {bootstrap,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,archivedFiles,indexer,withMediaOwnerBatch,withMediaOwnerIntent,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage}=dependencies;
+  const {foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,withMediaOwnerBatch,withMediaOwnerIntent,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage}=dependencies;
   const mediaModelAuthority:ModelProcessingAuthority=async(request,signal,task)=>{
     const original=captureModelIdentity(request.captureId);
     const execute=async(authorizedSignal:AbortSignal)=>{
@@ -214,8 +149,6 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
       assertCurrent();const result=await task(authorizedSignal,assertCurrent);assertCurrent();return result;
     };
     if(request.ownerIntentId){modelAuthorization.assertOwnerIntent(request.ownerIntentId,original);return modelAuthorization.run(request.ownerIntentId,execute,signal);}
-    // All stages of this immutable original share one admitted media work,
-    // including a later summary. Retry cannot mint a new trigger.
     return modelAuthorizationHost.automatic('automatic-media:'+request.captureId,'file',[original],execute,signal);
   };
   mediaModelAuthority.ownerIntent=id=>modelAuthorization.ownerIntent(captureModelIdentity(id));
@@ -255,64 +188,33 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     catch(error){meter.failed(error);throw error;}finally{await model?.close();}
   };
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
-  const mediaState=mediaLazy.get(mediaAssets);
-  if(!mediaState)throw new StoreError('Media assembly state is unavailable',503);
-  const mediaAssetsSelected=bootstrap.selectsFeature('mote.media')&&bootstrap.selectsPlugin(mediaAssetsServiceContribution.id);
-  const readinessSelected=bootstrap.selectsFeature('mote.media')&&bootstrap.selectsPlugin(ocrAsrReadinessContribution.id);
-  const processingSelected=bootstrap.selectsFeature('mote.processing')&&bootstrap.selectsPlugin(processingServicesContribution.id);
-  const imageSelected=bootstrap.selectsFeature('mote.media')&&bootstrap.selectsPlugin(imageProcessingServiceContribution.id);
-  if(!mediaAssetsSelected)throw new StoreError('Media assets domain is not selected',503);
-  if(!readinessSelected)throw new StoreError('OCR/ASR readiness domain is not selected',503);
-  if(!processingSelected)throw new StoreError('Processing domain is not selected',503);
-  if(!imageSelected)throw new StoreError('Media image domain is not selected',503);
-  if(!bootstrap.selectsPlugin(mediaAssetsServiceInputsContribution.id)||!bootstrap.selectsPlugin(ocrAsrReadinessInputsContribution.id)||!bootstrap.selectsPlugin(processingServicesInputsContribution.id)||!bootstrap.selectsPlugin(imageProcessingServiceInputsContribution.id))throw new StoreError('Media processing input provider is not selected',503);
-  const imageRoutes=createImageProcessingRoutes({withMediaOwnerBatch,withMediaOwnerIntent});
-  let mediaAssetsService:MediaAssetsService|undefined,readinessService:OcrAsrReadiness|undefined,platform:ProcessingServices|undefined,imageService:ImageProcessingService|undefined;
-  const installInput=async <T>(id:string,declaration:{id:string;apiVersion:string},contract:ServiceContract<T>,value:T)=>{
-    const handle=await bootstrap.host.install({identity:{host:bootstrap.snapshot().host,packageId:id,installationId:`build:${id}@1.0.0`,instanceId:id,activationId:randomUUID()},contributions:[declaration],restartRequired:true,
-      factory(context){bootstrap.registerDomainService(context.provide(id,contract,value));return {prepare(){},start(){},quiesce(){},stop(){},dispose(){}};}});
-    resources.defer(()=>handle.close('shutdown'));
-  };
-  await installInput(mediaAssetsServiceInputsContribution.id,mediaAssetsServiceInputsDeclaration,mediaAssetsServiceInputsContract,{
-    open:()=>createMediaAssetsService({root:media.modelDirectory}),
-    onStarted:service=>{mediaAssetsService=service;mediaState.assets.set(service.assetsForAssembly);},
+  const processingServices=createProcessingServices({
+    store,files,configService,diagnostics,executor,backendContext,materials,sourcePipelines,mediaAssets,mediaPreparation,
+    ...(dependencies.transcriptionProvider?{transcriptionProvider:dependencies.transcriptionProvider}:{}),
+    ...(dependencies.plugins?.length?{plugins:dependencies.plugins}:{}),
+    media,modelAuthority:mediaModelAuthority,analyze:analyzeFile,analysisSnapshot:resolveFileModel,
+    analysisRevision:()=>modelSettings.view().revision,semanticFingerprint,
   });
-  await bootstrap.domainActivation.installDomain(mediaAssetsServiceContribution.id);
-  const assets=mediaAssetsService!.assetsForAssembly,runtimeRoot=join(dirname(configService.path),'media-runtime');
-  await installInput(ocrAsrReadinessInputsContribution.id,ocrAsrReadinessInputsDeclaration,ocrAsrReadinessInputsContract,{
-    open:()=>createOcrAsrReadiness({runtime:configService.current(serverConfigDomain).runtime,media,assets,runtimeRoot,configService,backgroundWorker:mediaState.backgroundWorker,prepare:mediaState.prepare}),
-    onCreated:service=>{readinessService=service;mediaState.preparation.set(service.port);registerOcrAsrReadinessForAssembly(service,mediaAssets);},
-  });
-  await bootstrap.domainActivation.installDomain(ocrAsrReadinessContribution.id);
-  const readiness=readinessService!;
-  await installInput(processingServicesInputsContribution.id,processingServicesInputsDeclaration,processingServicesInputsContract,{
-    open:()=>createProcessingServices({
-      store,files,configService,diagnostics,executor,backendContext,materials,sourcePipelines,mediaAssets:assets,mediaPreparation:readiness.port,
-      ...(dependencies.transcriptionProvider?{transcriptionProvider:dependencies.transcriptionProvider}:{}),
-      ...(dependencies.plugins?.length?{plugins:dependencies.plugins}:{}),
-      media,modelAuthority:mediaModelAuthority,analyze:analyzeFile,analysisSnapshot:resolveFileModel,
-      analysisRevision:()=>modelSettings.view().revision,semanticFingerprint,
-    }),
-    onCreated:service=>{platform=service;},
-  });
-  await bootstrap.domainActivation.installDomain(processingServicesContribution.id);
-  const processingServices=platform!;
-  await installInput(imageProcessingServiceInputsContribution.id,imageProcessingServiceInputsDeclaration,imageProcessingServiceInputsContract,{
-    open:()=>createImageProcessingService({
-      store,processing:processingServices.processing,executor,configService,materials,mediaAssets,media,modelAuthority:mediaModelAuthority,
-      modelSettings,resolveFileModel,factory,admittedUsage,diagnostics,
-    }),
-    routes:imageRoutes,
-    onCreated:service=>{imageService=service;},
-  });
-  await bootstrap.domainActivation.installDomain(imageProcessingServiceContribution.id);
+  resources.beforeClose(()=>processingServices.quiesce('shutdown'));
+  resources.defer(()=>processingServices.close());
+  await processingServices.prepare(foundation.hostScope);
+  processingServices.start();
+  routes.add('mote.processing',app=>processingServices.routes(app));
   const {workflows,processing}=processingServices;
-  const service=imageService!;
-  // The vault owns content storage and its storage transport; this assembly
-  // only wires the already-prepared activation into the shared route table.
-  contributeDomainRoutes(backendContext,{'mote.storage':vaultStorageRoutes({archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,files,indexer,store})});
-  registerImageProcessingServiceForAssembly(service,processing);
-  return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:service});
+  const imageRoutes=createImageProcessingRoutes({withMediaOwnerBatch,withMediaOwnerIntent});
+  const imageService=createImageProcessingService({
+    store,processing,executor,configService,materials,mediaAssets,media,modelAuthority:mediaModelAuthority,
+    modelSettings,resolveFileModel,factory,admittedUsage,diagnostics,
+  });
+  resources.beforeClose(()=>imageService.quiesce('shutdown'));
+  resources.defer(async()=>{try{await imageService.close();}finally{imageRoutes.deactivate();}});
+  await imageService.prepare(foundation.hostScope);
+  imageService.start();
+  imageRoutes.activate(imageService.port);
+  routes.add('mote.media',app=>imageRoutes.mount(app));
+  routes.add('mote.storage',vaultStorageRoutes({archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,files,indexer,store}));
+  registerImageProcessingServiceForAssembly(imageService,processing);
+  return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:imageService});
 }
 
 export interface PerceptionAssemblyDependencies {
@@ -331,8 +233,6 @@ export interface PerceptionAssemblyDependencies {
   readonly admittedUsage:AdmittedUsageMeter;
 }
 
-/** The image plugin owns construction and replacement. This bridge binds the
- * agent registry assembled later and returns the existing perception handle. */
 export function assemblePerception(dependencies:PerceptionAssemblyDependencies){
   const service=imageProcessingServiceForAssembly(dependencies.processing);
   service.bindAgent(id=>dependencies.agent.configuredFor(id));

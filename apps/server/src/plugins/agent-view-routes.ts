@@ -1,6 +1,3 @@
-import {serviceContract} from '@mote/plugin-api/contracts';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {CentralDomainPlugin} from '../domain-activation.js';
 import {StoreError} from '../evidence-store.js';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
@@ -110,20 +107,3 @@ export function createAgentViewServices(dependencies:AgentViewRouteDependencies)
     },
   });
 }
-export interface AgentViewServicesInputs {open():ReturnType<typeof createAgentViewServices>}
-export const agentViewInputsContract=serviceContract<AgentViewServicesInputs>('mote.central.agent-view-inputs','1');
-export const agentViewInputsContribution={id:'agent-view-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:agentViewInputsContract.id,apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const agentViewInputsDeclaration={id:agentViewInputsContribution.id,apiVersion:'1'} as const;
-export const agentViewServicesPlugin:CentralDomainPlugin=Object.freeze<CentralDomainPlugin>({
-  contribution:{id:'agent-view-services',version:'1.0.0',surface:'data',runtime:'host',requires:[{kind:'service',id:agentViewInputsContract.id,version:'1.0.0'}],provides:[]},
-  declaration:{id:'agent-view-services',apiVersion:'1'},replacement:'hot',
-  activation:{featureId:'mote.agent-view',requires:{inputs:{provider:agentViewInputsContribution.id,service:agentViewInputsContract}},
-    async create(context,bindings){
-      const inputs=await context.services.acquire(agentViewInputsContract,bindings.inputs!);context.scope.defer(()=>inputs.release());
-      const service=inputs.value.open();context.scope.defer(()=>service.close());
-      return {prepare:service.prepare,start:service.start,quiesce:service.quiesce,stop:service.stop,dispose:service.dispose,route:{id:'mote.agent-view',mount:service.routes}};
-    },
-  },
-});

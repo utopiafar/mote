@@ -246,19 +246,6 @@ test('default startup quiesces source writes while GET and capture-context reads
   assert.equal(f.node.sources.getItem(f.source.id,'quiesced'),undefined);
 });
 
-test('default startup restores source routes with a fresh activation without remounting or restarting the process',async t=>{
-  const f=await defaultFixture(t);
-  assert.equal((await f.request('/api/sources','POST',f.source)).statusCode,200);
-  assert.equal((await f.request('/api/sources/generated-default-source/items','PUT',item('before-restart'))).statusCode,200);
-  await f.node.sourceIntegration.close('disabled');
-  assert.equal((await f.request('/api/sources')).statusCode,503);
-  await f.node.startSourceIntegration();
-  const sources=await f.request('/api/sources');assert.equal(sources.statusCode,200,sources.body);assert.deepEqual(sources.json().items.map((source:{id:string})=>source.id),[f.source.id]);
-  const retained=await f.request('/api/sources/generated-default-source/item?externalId=before-restart');assert.equal(retained.statusCode,200,retained.body);assert.equal(retained.json().item.externalId,'before-restart');
-  assert.equal((await f.request('/api/sources/generated-default-source/items','PUT',item('after-restart'))).statusCode,200);
-  assert.equal(f.node.sources.getItem(f.source.id,'after-restart')?.externalId,'after-restart');
-});
-
 test('real source, capture and authorization ports are frozen function-only with no Store or runtime escape',async t=>{
   const f=await fixture(t);
   const ports:Array<[string,object,string[]]>=[

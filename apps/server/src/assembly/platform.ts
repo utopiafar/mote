@@ -2,21 +2,20 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {dirname,join,resolve} from 'node:path';
 import {AgentYieldError} from '@mote/agent';
 import type {QueryInput} from '@mote/agent';
-import type {FeatureInventory} from '@mote/shared';
-import {prepareFeatureInventory} from '../plugins/feature-inventory-domain.js';
+import {MOTE_PROTOCOL_RANGE,type FeatureInventory} from '@mote/shared';
 import {serverConfigDomain,connectorsConfigDomain,diagnosticsConfigDomain,updatesConfigDomain} from '../config.js';
 import type {Connections} from '../connections.js';
 import {moteText} from '../i18n.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ObservationIdentity,ObservationName} from '../execution-observability.js';
 import type {ServerResources} from '../server-resources.js';
-import type {bootstrapCentral,CentralDomainPlugin} from '../bootstrap.js';
-import {createAuthorizationPlatform,authorizationPlatformContribution,authorizationPlatformDeclaration,authorizationPlatformReplacement} from '../plugins/authorization-platform.js';
-import {observabilityPlatformContribution,observabilityPlatformDeclaration,observabilityPlatformReplacement} from '../plugins/observability-platform.js';
-import {createExecutionPlatform,executionPlatformContribution,executionPlatformDeclaration,executionPlatformReplacement} from '../plugins/execution-platform.js';
-import {pluginControlContribution,pluginControlDeclaration} from '../plugin-center.js';
+import type {ServerFoundation,ServerRouteRegistry} from '../foundation.js';
+import {createAuthorizationPlatform} from '../plugins/authorization-platform.js';
+import {createObservabilityPlatform} from '../plugins/observability-platform.js';
+import {createExecutionPlatform} from '../plugins/execution-platform.js';
 import {createBlockingMonitor} from '../blocking-monitor.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
+import {sendConditionalJson} from '../http-etag.js';
 export {prepareUsageStatistics} from '../plugins/observability-platform.js';
 
 export function prepareBlockingMonitor(resources:ServerResources,diagnostics:ServerDiagnostics){
@@ -25,18 +24,10 @@ export function prepareBlockingMonitor(resources:ServerResources,diagnostics:Ser
   return monitor;
 }
 
-/** Declared build-time domain plugins the platform assembly wires; the
- * distribution concatenates each domain's list into one selected table. */
-export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:authorizationPlatformContribution,declaration:authorizationPlatformDeclaration,replacement:authorizationPlatformReplacement},
-  {contribution:observabilityPlatformContribution,declaration:observabilityPlatformDeclaration,replacement:observabilityPlatformReplacement},
-  {contribution:executionPlatformContribution,declaration:executionPlatformDeclaration,replacement:executionPlatformReplacement},
-  {contribution:pluginControlContribution,declaration:pluginControlDeclaration,replacement:'hot'},
-]);
-
 export interface PlatformAssemblyDependencies {
   readonly readFeatureInventory:()=>FeatureInventory;
-  readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
+  readonly foundation:ServerFoundation;
+  readonly routes:ServerRouteRegistry;
   readonly resources:ServerResources;
   readonly serverVersion:string;
   readonly availableModelConnections:()=>ModelConnection[];
@@ -47,36 +38,42 @@ export interface PlatformAssemblyDependencies {
 }
 
 /** Authorization, observability and execution platform construction plus the
- * model admission/observation wiring that app.ts previously held inline. */
+ * model admission/observation wiring. */
 export async function assemblePlatform(dependencies:PlatformAssemblyDependencies){
-  const {bootstrap,resources}=dependencies;
-  const facts=bootstrap.configurationBootstrap,service=bootstrap.configService,server=service.current(serverConfigDomain),logs=service.current(diagnosticsConfigDomain),updates=service.current(updatesConfigDomain);
-  await prepareFeatureInventory(bootstrap,resources,dependencies.readFeatureInventory);
-  const vault=bootstrap.vault;
+  const {foundation,routes,resources}=dependencies;
+  const facts=foundation.configurationBootstrap,service=foundation.configService,server=service.current(serverConfigDomain),logs=service.current(diagnosticsConfigDomain),updates=service.current(updatesConfigDomain);
+  routes.add('mote.system',app=>{
+    app.get('/api/health',async()=>({ok:true,version:dependencies.serverVersion,protocol:MOTE_PROTOCOL_RANGE}));
+  });
+  routes.add('mote.features',app=>{
+    app.get('/api/features',async(request,reply)=>sendConditionalJson(request,reply,dependencies.readFeatureInventory()));
+  });
+  const vault=foundation.vault;
   const authorizationPlatform=createAuthorizationPlatform({ownerToken:facts.owner.token,connectorConfiguration:()=>service.current(connectorsConfigDomain),allowedOrigins:server.allowedOrigins},{
     vault,availableModelConnections:()=>dependencies.availableModelConnections(),...(dependencies.connections?{connections:dependencies.connections}:{}),
   });
   resources.defer(()=>authorizationPlatform.close());
   await authorizationPlatform.prepare();
   const modelAuthorization=authorizationPlatform.trusted().modelAuthorization;
-  const runtimeSettings=bootstrap.configurationPlatform.runtimeSettings;
-  const observability=await bootstrap.installObservabilityPlatform({
+  const runtimeSettings=foundation.configurationPlatform.runtimeSettings;
+  const observabilityScope=foundation.hostScope;
+  const observabilityPlatform=createObservabilityPlatform({
     logDirectory:logs.directory?resolve(facts.baseDir,logs.directory):join(facts.dataDir,'logs'),
     diagnostics:{...runtimeSettings.diagnostics(),maxBytes:logs.maxBytes,maxTotalBytes:logs.maxTotalBytes,retention:logs.retention,maxEntries:logs.maxEntries},
     update:{currentVersion:dependencies.serverVersion,profile:server.profile,runtime:server.runtime,profileHome:server.hostConfigFile?dirname(dirname(server.hostConfigFile)):undefined,repository:updates.repository,channel:updates.channel},
     eventLoopResolutionMs:20,
-  });
-  const observabilityPlatform=observability.platform,observabilityScope=observability.scope,observabilityAssembly=observabilityPlatform.forAssembly(observability.scope);
-  const diagnostics=observabilityAssembly.diagnostics,executionObserver=observabilityAssembly.observer,eventLoop=observabilityAssembly.eventLoop,usageLedger=observabilityAssembly.usage,softwareUpdate=observabilityAssembly.softwareUpdate;
+  },{usageForScope:consumer=>vault.usageForAssembly(foundation.hostScope,consumer)},observabilityScope);
   resources.defer(()=>observabilityPlatform.close());
+  await observabilityPlatform.prepare();
+  observabilityPlatform.start();
+  const observabilityAssembly=observabilityPlatform.forAssembly(observabilityScope);
+  const diagnostics=observabilityAssembly.diagnostics,executionObserver=observabilityAssembly.observer,eventLoop=observabilityAssembly.eventLoop,usageLedger=observabilityAssembly.usage,softwareUpdate=observabilityAssembly.softwareUpdate;
   const executionPlatform=createExecutionPlatform({vault,modelAuthorization,settings:runtimeSettings});
   resources.defer(()=>executionPlatform.stop('shutdown'));
   await executionPlatform.prepare();executionPlatform.start();
   const {executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate}=executionPlatform.trusted();
   const modelContext=new AsyncLocalStorage<QueryInput>();
   const modelOperation=new AsyncLocalStorage<string>();
-  // Accounting observes trusted admission boundaries, independently of model
-  // input. A host cooldown or gate cancellation can happen before any call.
   const queryAccounting=new AsyncLocalStorage<{agentStarted:()=>void;modelQueued:()=>void;modelStarted:()=>void}>();
   const assertModelPurpose=(_input?:QueryInput)=>{};
   const authorizeModelRequest=()=>{modelAuthorization.assertCurrent();assertModelPurpose(modelContext.getStore());dependencies.assertModelEvidence(modelContext.getStore());};

@@ -20,7 +20,6 @@ import type {FileProcessorContribution} from '../file-processors.js';
 import {funasrDialogueCleanup} from '../file-dialogue.js';
 import {StoreError} from '../evidence-store.js';
 import {centralServices} from './central-contracts.js';
-import {contributeDomainRoutes} from './domain-routes.js';
 import {registerProcessingJobRoutes} from '../features/processing/processing-services.js';
 import type {MediaReadinessPort} from './ocr-asr-readiness.js';
 
@@ -80,8 +79,6 @@ export interface ProcessingServices {
   close():Promise<void>;
   /** One poll-owned pass: intake discovery plus the shared execution drain. */
   tick():Promise<void>;
-  /** Contribute the domain route table from this activation. */
-  contributeRoutes():void;
   /** Mounted once before listen; handlers resolve the current activation. */
   routes(app:FastifyInstance):void;
 }
@@ -99,7 +96,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
   let phase:ProcessingServicesPhase='created',workflows:ProcessingRuntime|undefined,processing:FileProcessing|undefined;
   let stopTimer:(()=>void)|undefined,inflight:Promise<void>|undefined,closing:Promise<void>|undefined;
   let previousSourceContextChanged:MaterialStore['onSourceContextChanged'];
-  let contributionsInstalled=false,routesContributed=false;
+  let contributionsInstalled=false;
   const mounted=new WeakSet<FastifyInstance>();
   const readable=()=>phase==='prepared'||phase==='active'||phase==='quiescing';
   const writable=()=>{
@@ -151,11 +148,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
       });
       registerProcessingJobRoutes(child,{store:dependencies.store,processing:()=>port,semanticFingerprint:dependencies.semanticFingerprint});
     });
-  };
-  const contributeRoutes=()=>{
-    if(routesContributed||!dependencies.backendContext)return;
-    contributeDomainRoutes(dependencies.backendContext,{'mote.processing':Object.freeze({mount:routes})});
-    routesContributed=true;
   };
   const close=()=>closing??=(async()=>{
     phase='stopped';stopPoll();
@@ -240,7 +232,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
     dispose:close,
     close,
     tick(){return phase==='active'?runPoll():Promise.resolve();},
-    contributeRoutes,
     routes,
   });
 }
@@ -252,7 +243,6 @@ export function createProcessingServicesFactory(platform:ProcessingServices,onSt
       prepare:()=>platform.prepare(context.scope),
       start(){
         platform.start();
-        platform.contributeRoutes();
         context.provide(processingServicesContribution.id,centralServices.processing,platform.port);
         onStarted?.({workflows:platform.workflows,processing:platform.processing});
       },

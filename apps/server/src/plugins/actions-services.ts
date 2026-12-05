@@ -1,8 +1,7 @@
 import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {FastifyInstance} from 'fastify';
-import type {CentralDomainPlugin} from '../domain-activation.js';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import {StoreError} from '../evidence-store.js';
 import type {OwnerCalendarPort} from '../owner-calendar-instructions.js';
@@ -21,16 +20,10 @@ export interface ActionsDomain {
   close():Promise<void>;
 }
 export interface ActionsServicesInputs {open():Promise<ActionsDomain>}
-export const actionsServicesInputsContract=serviceContract<ActionsServicesInputs>('mote.central.actions-inputs','1');
-export const actionsServicesInputsContribution={id:'actions-services-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:actionsServicesInputsContract.id,apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const actionsServicesInputsDeclaration={id:actionsServicesInputsContribution.id,apiVersion:'1'} as const;
 
 /** Proposals, Todos, capability grants and managed delivery share this owner. */
 export const actionsServicesContribution={
   id:'actions-services',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'service',id:actionsServicesInputsContract.id,version:'1.0.0'}],
   provides:[{kind:'service',id:'mote.central.actions',apiVersion:'1',cardinality:'single'}],
 } as const satisfies ManifestContribution;
 export const actionsServicesDeclaration={id:actionsServicesContribution.id,apiVersion:'1'} as const;
@@ -94,7 +87,6 @@ export function createActionsServices(inputs:ActionsServicesInputs){
   });
 }
 export type ActionsServices=ReturnType<typeof createActionsServices>;
-export const actionsServicesContract=serviceContract<ActionsServices>('mote.central.actions','1');
 
 export function createActionsServicesFactory(platform:ActionsServices){
   return (context:HostPluginContext):PluginLifecycle=>{
@@ -102,17 +94,3 @@ export function createActionsServicesFactory(platform:ActionsServices){
     return {prepare:platform.prepare,start:platform.start,quiesce:platform.quiesce,stop:platform.stop,dispose:platform.dispose};
   };
 }
-
-export const actionsServicesPlugin:CentralDomainPlugin=Object.freeze<CentralDomainPlugin>({
-  contribution:actionsServicesContribution,declaration:actionsServicesDeclaration,replacement:actionsServicesReplacement,
-  activation:{featureId:'mote.actions',requires:{inputs:{provider:actionsServicesInputsContribution.id,service:actionsServicesInputsContract}},
-    async create(context,bindings){
-      const input=await context.services.acquire(actionsServicesInputsContract,bindings.inputs!);
-      context.scope.defer(()=>input.release());
-      const service=createActionsServices(input.value),lifecycle=createActionsServicesFactory(service)(context);
-      return {...lifecycle,route:{id:'mote.actions',mount:service.routes},
-        start(){service.start();context.provide(actionsServicesContribution.id,actionsServicesContract,service);},
-      };
-    },
-  },
-});

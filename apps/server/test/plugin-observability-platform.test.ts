@@ -17,7 +17,7 @@ import {
   createObservabilityPlatform,createObservabilityPlatformFactory,observabilityPlatformContribution,
   observabilityPlatformDeclaration,observabilityPlatformReplacement,type ObservabilityRouteViews,
 } from '../src/plugins/observability-platform.js';
-import {healthFeature} from '../src/plugins/system-domain.js';
+import {MOTE_PROTOCOL_RANGE} from '@mote/shared';
 import {FeatureScope} from '../src/features/index.js';
 import type {ReleaseCheck} from '../src/updates.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
@@ -182,7 +182,7 @@ test('sanitized reads stay flat, a write failure is visible, and disposal still 
 test('default health exposes only liveness while system, update, usage and diagnostics stay separate platform route contributions',async t=>{
   const f=await fixture(t);await f.platform.prepare();await f.platform.start();
   const app=Fastify();
-  healthFeature('0.4.0').mount(app,new FeatureScope());
+  app.get('/api/health',async()=>({ok:true,version:'0.4.0',protocol:MOTE_PROTOCOL_RANGE}));
   f.platform.routes(app,f.owner.scope,routeViews({status:{generated:'status'},updates:{items:[],next:null}}));
   const health=await app.inject('/api/health');assert.deepEqual(health.json(),{ok:true,version:'0.4.0',protocol:health.json().protocol});
   assert.deepEqual((await app.inject('/api/status')).json(),{generated:'status'});
@@ -190,7 +190,7 @@ test('default health exposes only liveness while system, update, usage and diagn
   const update=await app.inject('/api/software-update');assert.equal(update.statusCode,200);assert.equal(update.json().currentVersion,'0.4.0');assert.equal(update.json().state,'idle');
   assert.deepEqual((await app.inject('/api/build-info')).json(),{serverVersion:'0.4.0',webVersion:'0.4.0',consistent:true});
   const diagnostics=await app.inject('/api/diagnostics');assert.equal(diagnostics.statusCode,200);assert.equal(diagnostics.json().scope,'central-safe-diagnostics');
-  const isolated=Fastify();healthFeature('0.4.0').mount(isolated,new FeatureScope());
+  const isolated=Fastify();isolated.get('/api/health',async()=>({ok:true,version:'0.4.0',protocol:MOTE_PROTOCOL_RANGE}));
   assert.equal((await isolated.inject('/api/status')).statusCode,404,'health bootstrap exposes no business view');
   await app.close();await isolated.close();
 });

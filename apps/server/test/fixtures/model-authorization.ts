@@ -4,8 +4,8 @@ import {randomUUID} from 'node:crypto';
 import type {buildApp} from '../../src/app.js';
 import type {ModelConnection} from '../../src/background-model-authorization.js';
 
-type Node=Pick<Awaited<ReturnType<typeof buildApp>>,'app'|'featureServices'|'bootstrap'|'modelAuthorizationHost'>;
-const ownerHeaders=(node:Node)=>({authorization:'Bearer '+node.bootstrap.configurationBootstrap.owner.token});
+type Node=Pick<Awaited<ReturnType<typeof buildApp>>,'app'|'featureServices'|'configurationBootstrap'|'modelAuthorizationHost'>;
+const ownerHeaders=(node:Node)=>({authorization:'Bearer '+node.configurationBootstrap.owner.token});
 /** Set the generated owner's background-processing choice through the production route. */
 export async function setFixtureModelProcessing(node:Node,action:'on'|'off'){
  const headers=ownerHeaders(node);

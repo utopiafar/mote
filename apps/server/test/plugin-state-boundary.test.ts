@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {bootstrapCentral} from '../src/bootstrap.js';
+import {createServerFoundation} from '../src/foundation.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {GitHubPluginReleases} from '../src/plugin-release.js';
@@ -20,15 +20,15 @@ async function fixture(t:{after(fn:()=>unknown):void}){
   const configuration:ConfigurationPlatformOptions={path:join(dataDir,'mote.yaml'),privateCredential:{token:'generated-state-boundary-owner',tokenPath:'generated-only'},
     initialDocument:{version:1,revision:0,storage:{dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},
       models:{deployment:{model:'',baseUrl:'',apiKey:'',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
-  const boot=await bootstrapCentral({configuration,backgroundWorker:false});
+  const boot=await createServerFoundation({configuration,backgroundWorker:false});
   t.after(async()=>{await boot.close();rmSync(dataDir,{recursive:true,force:true});});
   return {boot,dataDir};
 }
 
 test('real bootstrap StateStore cannot reveal the vault or rewrite a sibling namespace',async t=>{
   const {boot}=await fixture(t),states:StateStore[]=[];
-  for(const instanceId of ['one','two'])await boot.host.install({
-    identity:{host:boot.host.identity,packageId:'generated.state-boundary',installationId:'generated-install',instanceId,activationId:randomUUID()},
+  for(const instanceId of ['one','two'])await boot.pluginHost.install({
+    identity:{host:boot.pluginHost.identity,packageId:'generated.state-boundary',installationId:'generated-install',instanceId,activationId:randomUUID()},
     contributions:[],factory:context=>{states.push(context.state);return {prepare(){},start(){},quiesce(){},stop(){},dispose(){}};},
   });
   await states[0].compareAndSet('value',null,{ownedBy:'one'});await states[1].compareAndSet('value',null,{ownedBy:'two'});
@@ -41,9 +41,9 @@ test('real bootstrap StateStore cannot reveal the vault or rewrite a sibling nam
 
 test('PluginCenter control capability cannot reveal raw storage or bypass its intent revision',async t=>{
   const {boot,dataDir}=await fixture(t),executor=new ExecutionEngine(boot.store);
-  const platform=createPluginControlPlatform({store:boot.store,executor,host:boot.host,releases:new GitHubPluginReleases(join(dataDir,'packages')),
+  const platform=createPluginControlPlatform({store:boot.store,executor,host:boot.pluginHost,releases:new GitHubPluginReleases(join(dataDir,'packages')),
     controlForScope:scope=>boot.pluginStorage.controlForScope(scope)});
-  const handle=await boot.host.install({identity:{host:boot.host.identity,packageId:'generated.control-boundary',installationId:'generated-control-install',instanceId:'control',activationId:randomUUID()},
+  const handle=await boot.pluginHost.install({identity:{host:boot.pluginHost.identity,packageId:'generated.control-boundary',installationId:'generated-control-install',instanceId:'control',activationId:randomUUID()},
     contributions:[pluginControlDeclaration],factory:platform.factory});
   t.after(async()=>{await handle.close('shutdown');await executor.close();});
   const control=platform.assembly.control,before=control.revision(),escaped=Reflect.get(control,'store');

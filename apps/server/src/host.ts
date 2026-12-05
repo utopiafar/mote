@@ -20,7 +20,8 @@ import {AssistantDrafts} from './assistant-drafts.js';
 import {AssistantTasks} from './assistant-tasks.js';
 import {AssistantRoutines} from './assistant-routines.js';
 import {ServerResources} from './server-resources.js';
-import {bootstrapCentral,type CentralDistribution} from './bootstrap.js';
+import {createServerFoundation,DEFAULT_FEATURE_ORDER,ServerRouteRegistry} from './foundation.js';
+import {featureInventory} from './feature-inventory.js';
 import {assemblePlatform,prepareBlockingMonitor,prepareUsageStatistics} from './assembly/platform.js';
 import {assembleSources,prepareDevicesDomain,prepareSourceFeatureRoutes} from './assembly/sources.js';
 import {assembleMaterials,prepareMaterials} from './assembly/materials.js';
@@ -33,7 +34,7 @@ import {assembleImports} from './assembly/imports.js';
 import {assembleConnectors} from './assembly/connectors.js';
 import type {ConnectorManifest} from './connectors/registry.js';
 import {createServerLifecycle,installServerLifecycleHooks} from './assembly/lifecycle.js';
-import {createC10Integration,createC10IntegrationFactory} from './plugins/c10-integration.js';
+import {createC10Integration} from './plugins/c10-integration.js';
 import type {ProcessingConfiguration} from './processing-configuration.js';
 import {modelConnection,type ModelConnection} from './background-model-authorization.js';
 import {agentModelConnection,captureModelIdentity} from './model-authorization-host.js';
@@ -58,7 +59,6 @@ import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
 import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
-import {contributeDomainRoutes,collectSelectedFeatureRoutes} from './plugins/domain-routes.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
 import { ConnectionError,Connections,type ConnectionCredential } from './connections.js';
@@ -82,11 +82,11 @@ import { INGRESS_PROTOCOL_VERSION,collectorIngressWrite } from './ingress.js';
 import {installCaptureMemoryIntake} from './capture-memory-intake.js';
 import type {LifecycleExtension,LifecycleSettings } from './memory-lifecycle.js';
 import type {WorkingMemory} from './working-memory.js';
-import {createPluginControlPlatform,pluginControlDeclaration} from './plugin-center.js';
+import {createPluginControlPlatform,pluginControlContribution,pluginControlDeclaration} from './plugin-center.js';
 import {GitHubPluginReleases,type OfficialPluginCatalogEntry} from './plugin-release.js';
 import {OutboundExportHost} from './plugins/outbound-export-host.js';
 import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
-import {prepareDeveloperAccessRoute} from './features/developer-access.js';
+import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
@@ -97,7 +97,7 @@ import { MAX_RAW_READ_BYTES } from './raw-reader.js';
 import { semanticProcessor } from './semantic-extraction.js';
 import { conversationUnderstandingProcessor } from './conversation-understanding.js';
 import { EvidenceStore as Store,StoreError } from './evidence-store.js';
-import {prepareConnectionsRoutes} from './features/connections.js';
+import {connectionsFeature} from './features/connections.js';
 import {mediaModelsFeature,mediaPreparationFeature} from './features/media.js';
 import {AssistantNotifications} from './assistant-notifications.js';
 import type {NotificationSettings} from './notification-configuration.js';
@@ -151,7 +151,7 @@ async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer
   if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
   return gzipCompressAsync(raw,{level:6});
 }
-export type HostDependencies={distribution?:CentralDistribution;configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
+export type HostDependencies={configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
   let startupApp:FastifyInstance|undefined;
@@ -179,10 +179,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     await app.register(staticFiles,{root:web,prefix:'/',wildcard:false,preCompressed:true,
       setHeaders:(reply,path)=>{if(relative(web,path).startsWith(`assets${sep}`))reply.header('Cache-Control','public, max-age=31536000, immutable');}});
   }
-  const bootstrap=await bootstrapCentral({configuration,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})},dependencies?.distribution);
-  resources.defer(()=>bootstrap.close());
-  const configService=bootstrap.configService,configurationPlatform=bootstrap.configurationPlatform,store=bootstrap.store,facts=bootstrap.configurationBootstrap;
+  const foundation=await createServerFoundation({configuration,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
+  resources.defer(()=>foundation.close());
+  const routes=new ServerRouteRegistry();
+  const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap;
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
+  const readFeatureInventory=()=>{
+    const snapshot=foundation.pluginHost.snapshot();
+    return featureInventory(
+      {...snapshot,contributions:snapshot.contributions.filter(item=>item.identity.contributionId===pluginControlDeclaration.id)},
+      [{...pluginControlContribution,featureVersion:pluginControlContribution.version},...featureRoutes.contributions(),...agentFeatures.contributions(),...connectors.contributions()],
+    );
+  };
   // Explicit late-bound seams shared across cyclic assembly stages; each slot
   // starts with a safe default and is assigned once its owning stage runs.
   const late:{
@@ -205,20 +213,19 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const availableModelConnections=()=>late.availableModelConnections();
   const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,executionObserver,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor,observeMemory,observeMemoryAsync}=await assemblePlatform({
-    readFeatureInventory:()=>bootstrap.featureInventory([...featureRoutes.contributions(),...agentFeatures.contributions(),...connectors.contributions()]),
-    bootstrap,resources,serverVersion,
+    readFeatureInventory,
+    foundation,routes,resources,serverVersion,
     availableModelConnections:()=>late.availableModelConnections(),connections:dependencies?.connections,
     assertModelEvidence:input=>assertModelEvidence(input)});
   const startDispatch=executor.deferStartupDispatch();
   const {memoryStrategies,memoryRecipeSettings,memoryStrategySettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService});
-  const {materials,materialMemoryWork}=await prepareMaterials({bootstrap,store,authorization:authorizationPlatform.commits,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
-  // Backend registrations share the bootstrap root and retain their own owner.
+  const {materials,materialMemoryWork}=await prepareMaterials({store,authorization:authorizationPlatform.commits,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
   let backendContext!:Context;
-  const backend=bootstrap.host.context.plugin((context:Context)=>{backendContext=context;});
+  const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
   resources.defer(()=>backend.dispose());
   await backend;
-  const {sourceRuntime,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,capturePort,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback}=await assembleSources({bootstrap,backendContext,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources});
-  const {mediaAssets,mediaPreparation,media}=assembleMedia({bootstrap:facts,store,configService,resources,backgroundWorker:dependencies?.backgroundWorker,prepareMediaRuntime:dependencies?.prepareMediaRuntime});
+  const {sourceRuntime,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,capturePort,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback}=await assembleSources({foundation,routes,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources});
+  const {mediaAssets,mediaPreparation,media}=await assembleMedia({bootstrap:facts,store,configService,resources,backgroundWorker:dependencies?.backgroundWorker,prepareMediaRuntime:dependencies?.prepareMediaRuntime});
   const admittedUsage=(...args:Parameters<UsageLedger['start']>)=>{
     let agentStarted=false,modelQueued=false,meter:ReturnType<typeof observabilityAssembly.admittedUsage>|undefined;
     const start=()=>meter??=observabilityAssembly.admittedUsage(...args);
@@ -241,17 +248,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   const memories=openRecords(materials,files);
-  const {indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,setMaterialConsumerTick}=await assembleMaterials({bootstrap,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,setMaterialConsumerTick}=assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
-  const {conversations}=await prepareConversations({bootstrap,store,resources,backendContext,modelAuthorizationHost});
+  const {conversations}=await prepareConversations({store,resources,routes,modelAuthorizationHost});
   const usageStatistics=prepareUsageStatistics(store);
   const assistantDrafts=new AssistantDrafts(conversations);
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
-  const pluginControl=createPluginControlPlatform({store,executor,host:bootstrap.host,controlForScope:bootstrap.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'),undefined,undefined,dependencies?.officialCatalog)});
-  const pluginControlHandle=await bootstrap.host.install({
-    identity:{host:bootstrap.snapshot().host,packageId:'mote.plugin-control',installationId:'build:plugin-control@1.0.0',instanceId:'control',activationId:randomUUID()},
+  const pluginControl=createPluginControlPlatform({store,executor,host:foundation.pluginHost,controlForScope:foundation.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'),undefined,undefined,dependencies?.officialCatalog)});
+  const pluginControlHandle=await foundation.pluginHost.install({
+    identity:{host:foundation.pluginHost.identity,packageId:'mote.plugin-control',installationId:'build:plugin-control@1.0.0',instanceId:'control',activationId:randomUUID()},
     contributions:[pluginControlDeclaration],factory:pluginControl.factory,
   });
   const pluginCenter=pluginControl.assembly;
@@ -264,7 +271,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
   // its original slot: released after active queries, connectors and the agent.
   resources.defer(()=>memoryBindingControl.close());
-  const archivedFiles=bootstrap.vault.archivedFiles;
+  const archivedFiles=foundation.vault.archivedFiles;
   const connections=authorizationPlatform.trusted().connections!;
   // Host surface for AI access, not an installable package. Material publication
   // writes the stable event journal inside its transaction; delivery is separate.
@@ -287,11 +294,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assertRequestActive=(req:FastifyRequest)=>{const c=connectionIdentity(req);if(c)connections.assertActive(c);};
   const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
-  await prepareDevicesDomain({bootstrap,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
-  const {ownerQuestionServices,ownerQuestions}=workInputs({store,backendContext,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections()});
-  // The authorization platform's mote.models table; the feature bridge mounts
-  // it once and each handler dispatches against the platform's current activation.
-  contributeDomainRoutes(backendContext,{'mote.models':Object.freeze({mount:(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential})})});
+  prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
+  const {ownerQuestionServices,ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections()});
+  routes.add('mote.models',(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential}));
   const context=(records:CaptureRecord[])=>evidenceReader.context(records);
   const modelEvidenceAuthority=createModelEvidenceAuthority({resolveLineage:value=>resolveDependencies(store,value),
     assertImageGrants:(materialInputs,images)=>assertMemoryImageGrants(store,materialInputs,images),reader:evidenceReader,conversations,sourceContexts,
@@ -359,7 +364,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     ...(baseReader.memories?{memories:observeRead('reader_memories',baseReader.memories)}:{}),
   };
   const {agent,factory,codex}=await assembleAgent({
-    bootstrap:facts,resources,diagnostics,backendContext,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
+    bootstrap:facts,resources,diagnostics,routes,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
     createModelAgent:dependencies?.createModelAgent,authorization:modelAuthorization,admission:providerAdmission,
     runModelFor,authorizeModelRequest,assertPurpose:assertModelPurpose,assertEvidence:assertModelEvidence,assertEvidenceAsync:assertModelEvidenceAsync,pinEvidence:pinProcessingEvidence,
     agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,providerAdmission,
@@ -384,10 +389,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const queryWorking:Pick<WorkingMemory,'prepare'>={prepare:(...args)=>memoryWorkingHost!.prepare(...args)};
   const queryLifecycleSettings=()=>memoryLifecycleHost!.settings();
   const serverLifecycle=createServerLifecycle();
-  const {queryServices:queryRuntimeServices,query}=await prepareQueryRuntime({
-    bootstrap,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
+  const {queryServices:queryRuntimeServices,query}=prepareQueryRuntime({
+    configService,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
     executor,agentGate,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,calendarReviewReader:archiveReader,
-    conversationAction:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices.conversationAction:undefined,
+    conversationAction:()=>workDomains.actionsServices.conversationAction,
   });
   const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,input=>{
     const prepared=late.assistantTasks?late.assistantTasks.prepareQuery(late.assistantTasks.withTaskContext(input)):input;
@@ -435,12 +440,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   },(id,scope)=>{try{const matter=assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
   late.assistantRoutines=assistantRoutines;
   const mountGoalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks});
-  contributeDomainRoutes(backendContext,{'mote.ask':{mount:(app,scope)=>{
+  routes.add('mote.ask',(app,scope)=>{
     const owner=(req:FastifyRequest)=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);};
     registerAssistantMatterRoutes(app,{store,matters:assistantMatters,routines:assistantRoutines,commitments:assistantCommitments,tasks:assistantTasks,reader:evidenceReader,cards:assistantCards,owner});
     registerAssistantFollowupRoutes(app,()=>late.assistantFollowup!,()=>assistantChanges,owner);
     mountGoalsAndIdeas(app,owner,scope);
-  }}});
+  });
   assistantDrafts.setVersionValidator(context=>assistantTasks.validateDraftVersion(context));
   assistantDrafts.register('assistant.task.start',context=>assistantTasks.start(context));
   resources.defer(()=>batchProcessing.close());
@@ -460,7 +465,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.beforeClose(()=>setMaterialConsumerTick(undefined));
   // Fastify/Pino request and Error serializers may contain raw URLs, bodies or SDK text.
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
-  const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices}=await assembleProcessing({bootstrap,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
+  const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
   const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
@@ -512,19 +517,20 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     void blockingMonitor.run('source-pipelines',()=>sourcePipelines.tick()).catch(()=>{});
     void blockingMonitor.run('material-organizer',()=>materialOrganizer.tick(200)).catch(()=>{});
   });
-  const sourceIntegrationFactory=createC10IntegrationFactory(()=>{
-    const sourceAuthorization=c10Authorization;
-    const platform=createC10Integration({
-      sources:sourceControl,
-      identity:sourceIdentity,
-      authorization:sourceAuthorization,
-      capture:capturePort,
-      fileCatalog:(sourceId,args)=>evidenceReader.fileCatalog(sourceId,args),
-      memoryCount:()=>memories.count(),
-    });
-    platform.bindRoutes({authorization:sourceAuthorization,capture:capturePort,fileCatalog:(sourceId,args)=>evidenceReader.fileCatalog(sourceId,args)});return platform;
-  },mount=>mount(app));
-  const startSourceIntegration=()=>bootstrap.installSourceIntegration(sourceIntegrationFactory);
+  const sourceIntegration=createC10Integration({
+    sources:sourceControl,
+    identity:sourceIdentity,
+    authorization:c10Authorization,
+    capture:capturePort,
+    fileCatalog:(sourceId,args)=>evidenceReader.fileCatalog(sourceId,args),
+    memoryCount:()=>memories.count(),
+  });
+  sourceIntegration.bindRoutes({authorization:c10Authorization,capture:capturePort,fileCatalog:(sourceId,args)=>evidenceReader.fileCatalog(sourceId,args)});
+  resources.beforeClose(()=>sourceIntegration.quiesce('shutdown'));
+  resources.defer(()=>sourceIntegration.close());
+  await sourceIntegration.prepare(foundation.hostScope);
+  sourceIntegration.start();
+  routes.add('mote.sources',app=>sourceIntegration.routes(app));
   app.addContentTypeParser(['application/gzip','application/x-ndjson+gzip'],{parseAs:'buffer'},(_req,body,done)=>done(null,body));
   const routeName=(url:string|undefined)=>{
     if(!url)return 'unknown';if(!url.startsWith('/api/'))return 'web';if(url.endsWith('/image'))return 'image';
@@ -541,7 +547,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     diagnostics.record('request.completed',{requestId:req.id,method:req.method as import('./diagnostics.js').EventFields['method'],route:routeName(routeTemplate),routeTemplate,statusCode:reply.statusCode,durationMs:reply.elapsedTime},reply.statusCode>=500?'error':reply.statusCode>=400?'warn':'info');
   });
   await app.register(cors,{origin:config.allowedOrigins,credentials:false});
-  const validBearer=(req:{headers:{authorization?:string}})=>bootstrap.authorization.validOwnerBearer(req.headers.authorization);
+  const validBearer=(req:{headers:{authorization?:string}})=>foundation.authorization.validOwnerBearer(req.headers.authorization);
   app.addHook('onRequest',async(req,reply)=>{
     const isApi=req.routeOptions.url?.startsWith('/api/')||req.url.startsWith('/api/');
     reply.header('X-Content-Type-Options','nosniff').header('Referrer-Policy','no-referrer');
@@ -573,13 +579,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(error instanceof ConfigServiceError)return reply.code(error.statusCode).send({error:error.code,message:error.code==='config_conflict'?moteText('配置已发生变化，刷新后重试。'):moteText('配置未能应用，检查配置状态后重试。'),requestId:req.id});
     reply.code(failure.status).send({error:failure.category,message:failure.message,...(failure.reason?{reason:failure.reason}:{}),requestId:req.id});
   });
-  // Source routes mount after the root error handler so their encapsulated
-  // child app inherits owner-facing validation/conflict mapping (not Fastify's
-  // default 500 serializer).
-  const sourceIntegration=await startSourceIntegration();
-  await prepareConnectionsRoutes(bootstrap,resources,{config,connections,connectionIdentity,serverVersion});
-  const workDomains=await prepareWorkDomains({bootstrap,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,materials,executor,configService,modelSettings,agent,query:input=>query.queryAgent(input,'query','activity'),lane:()=>workflows.settings().semantic,delegation:()=>queryMetadata.value,isCollector:request=>Boolean(credential(request)),agentView:{archiveReader,diagnostics,evidenceReader}},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled,review:queryRuntimeServices.reviewExternalCalendar,assertContext:assertModelEvidence},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
-  const {connectors}=await assembleConnectors({app,resources,pluginStorage:bootstrap.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
+  routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store}));
+  const workDomains=await prepareWorkDomains({routes,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,materials,executor,configService,modelSettings,agent,query:input=>query.queryAgent(input,'query','activity'),lane:()=>workflows.settings().semantic,delegation:()=>queryMetadata,isCollector:request=>Boolean(credential(request)),agentView:{archiveReader,diagnostics,evidenceReader}},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled,review:queryRuntimeServices.reviewExternalCalendar,assertContext:assertModelEvidence},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
+  const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
   // Built-in Google/Lark calendar writes stay deployment connectors: they reuse
@@ -627,17 +629,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
     });
   };
-  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryIntegrationSettings,memoryTopics,conversationMemory}=memoryRuntime({store,resources,backendContext,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader.memoryInputs,memoryRead:evidenceReader.memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions:ownerQuestionServices.port,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>bootstrap.selectsFeature('mote.memory'),scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights?.runs??false,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
+  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryIntegrationSettings,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader.memoryInputs,memoryRead:evidenceReader.memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions:ownerQuestionServices.port,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
-  const {imports,importServices}=assembleImports({store,resources,backendContext,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
+  const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
-  const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({bootstrap,backendContext,resources,store,executor,executionObserver,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
+  const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({configService,routes,resources,store,executor,executionObserver,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
     lifecycleSettings:queryLifecycleSettings,archiveReader,agent,modelEvidenceAuthority,modelSettings,conversationMemory,queryRuntime:()=>queryRuntimeServices.runtime,
     semanticContextTime:dependencies?.semanticContextTime,usageLedger,
     modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),assistantDrafts,assistantTasks,
-    conversationAction:()=>bootstrap.selectsFeature('mote.actions')?workDomains.actionsServices.conversationAction:undefined,
+    conversationAction:()=>workDomains.actionsServices.conversationAction,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
   late.historyBeforeSeq=workId=>queryRunServices.delegation.journal.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq;
   memoryPhasePipeline.attachDelegation({runtime:delegation,work:materialMemoryWork,sourcePipelines,configuration:()=>memoryConfiguration(),allowCandidate:(candidate,input)=>evidenceReader.memoryInputs.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required),query:input=>queryAgent(input,'query','memories'),sample:async(candidate,offset,length)=>{
@@ -702,7 +704,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       return payload;
     });
   } else app.setNotFoundHandler((req,reply)=>reply.code(404).send({error:'not_found',message:moteText("未找到所请求的资料。"),requestId:req.id}));
-  const maintenanceWorker=bootstrap.vault.startMaintenance();
+  const maintenanceWorker=foundation.vault.startMaintenance();
   resources.defer(()=>maintenanceWorker?.close());
 
   observabilityPlatform.routes(app,observabilityScope,{
@@ -719,8 +721,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
 
   // C02 stops the worker before content accessors; DB remains alive until every
-  // other root consumer has closed and bootstrap releases the vault last.
-  resources.defer(()=>bootstrap.vault.stopAccessors());
+  // other root consumer has closed and foundation releases the vault last.
+  resources.defer(()=>foundation.vault.stopAccessors());
   const applyExecution=(value:ExecutionSettingsValue)=>executionPlatform.refreshSettings(executionSettingsSchema.strip().parse(value));
   configService.setHandler(executionConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>applyExecution(next),rollback:()=>{applyExecution(previous);memoryPipeline.wake();},complete:()=>memoryPipeline.wake()}));
   configService.setHandler(diagnosticsConfigDomain,next=>diagnostics.prepareConfiguration(diagnosticsSettingsSchema.strip().parse(next)));
@@ -748,17 +750,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{void blockingMonitor.run('assistant-onboarding',()=>assistantOnboarding.tick()).catch(()=>{});});
-  workDomains.contributeAssistantRoutes(backendContext,{store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,credential,assertRequestActive});
+  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,
     executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,diagnostics,serverVersion,
     sourcePipelines,sources,ingress,notesSource:notesSource.assemblyForRoutes(),files,fileEvidence,filesSource:{playback:filesPlayback},
     mediaAssets,mediaPreparation,materials,materialOrganizer,materialMemoryWork,indexer,evidenceReader,contextTrees,
-    ownerQuestions,agent,isClosing:serverLifecycle.isClosing,featureInventory:bootstrap.featureInventory,
-    insight,get insightRuns(){return workDomains.insightRuns;},
+    ownerQuestions,agent,isClosing:serverLifecycle.isClosing,featureInventory:readFeatureInventory,
+    insight,insightRuns:workDomains.insightRuns,
     processing,workflows,semanticSelection,
-    get actions(){return workDomains.actions;},connectors,imports,
+    actions:workDomains.actions,connectors,imports,
     queryAgent,pluginCenter,withMediaOwnerBatch,withMediaOwnerIntent,
     connectionIdentity,credential,assertRequestActive,sourceOwner,setPlaybackAuthorization:(authorize:ReturnType<typeof registerFileRoutes>)=>{late.playbackAuthorization=authorize;},
     notesCapture:{authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake},
@@ -773,23 +775,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await pluginControl.startBuilds();
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   app.get('/api/local-image-processing',async request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);return localImages.state();});
-  if(bootstrap.selectsFeature('mote.media'))contributeDomainRoutes(backendContext,{'mote.media':Object.freeze({mount:(app:FastifyInstance,scope:import('./features/index.js').FeatureScope)=>{mediaPreparationFeature({connections,credential,mediaRange,store,mediaPreparation:()=>mediaPreparation}).mount(app,scope);mediaModelsFeature({mediaAssets,media,runtimeStatus:async role=>{const {runtimeReady,missingDependencies}=await mediaPreparation.status(role);return {runtimeReady,...(missingDependencies?{missingDependencies}:{})};}}).mount(app,scope);}})});
+  routes.add('mote.media',(app:FastifyInstance,scope)=>{mediaPreparationFeature({connections,credential,mediaRange,store,mediaPreparation:()=>mediaPreparation}).mount(app,scope!);mediaModelsFeature({mediaAssets,media,runtimeStatus:async role=>{const {runtimeReady,missingDependencies}=await mediaPreparation.status(role);return {runtimeReady,...(missingDependencies?{missingDependencies}:{})};}}).mount(app,scope!);});
   prepareSourceFeatureRoutes({
-    bootstrap,backendContext,
+    routes,
     files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{late.playbackAuthorization=authorize;},filesSource:filesPlatform},
     capture:{store,connections,credential,assertRequestActive,diagnostics,evidenceReader,files,ingress,executor,maintenanceWorker},
     sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
     notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource:notesSource.assemblyForRoutes(),notesCapture},
   });
-  prepareDeveloperAccessRoute(bootstrap,backendContext,{host:developerAccess,credential,connectionIdentity});
-  const domainRoutes=backendContext.get('moteDomainRoutes')??{};
-  const featureOrder=[...bootstrap.features];
-  if(bootstrap.selectsFeature('mote.connections')){
-    const at=featureOrder.indexOf('mote.connections');
-    if(at>=0)featureOrder.splice(at+1,0,'mote.developer-access');
-  }
-  const routes=collectSelectedFeatureRoutes(featureOrder,domainRoutes,workDomains.routes,id=>agentFeatures.dispose(id));
-  await installFeatureRoutes(featureRoutes,routes);
+  routes.add('mote.developer-access',developerAccessFeature({host:developerAccess,credential,connectionIdentity}));
+  await installFeatureRoutes(featureRoutes,routes.routes(DEFAULT_FEATURE_ORDER,id=>agentFeatures.dispose(id)));
   resources.defer(()=>memoryTopics.close());
   await configurationPlatform.start();
   diagnostics.record('server.started');
@@ -798,7 +793,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,bootstrap,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,startSourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,sourceRuntime,notesSource,evidenceContext,modelAuthorization,modelAuthorizationHost,get automaticActivity(){return workDomains.automaticActivity;},configService,featureServices,featureRoutes,get insightServices(){return workDomains.insightServices;},materialContext,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,memoryStrategySettings,processingServices,sourcePipelines,executor,workflows,perception,get actions(){return workDomains.actions;},get actionsServices(){return workDomains.actionsServices;},store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,get insightRuns(){return workDomains.insightRuns;},lifecycle,working,get activity(){return workDomains.activity;},get activityServices(){return workDomains.activityServices;},conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,sourceRuntime,notesSource,evidenceContext,modelAuthorization,modelAuthorizationHost,automaticActivity:workDomains.automaticActivity,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,materialContext,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,memoryStrategySettings,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

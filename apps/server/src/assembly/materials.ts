@@ -1,10 +1,9 @@
-import {randomUUID} from 'node:crypto';
 import type {AsyncLocalStorage} from 'node:async_hooks';
 import type {Context} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import {skillCatalog,type QueryInput} from '@mote/agent';
-import type {bootstrapCentral,CentralDomainPlugin} from '../bootstrap.js';
+import type {ServerRouteRegistry} from '../foundation.js';
 import type {ModelDomain} from '../model-settings.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerResources} from '../server-resources.js';
@@ -27,82 +26,40 @@ import {createContextTrees,createContextTreesReadCapability,registerContextTreeR
 import {navigationScopeSchema} from '../context-navigation.js';
 import {registerContextRoutes} from '../context-routes.js';
 import {registerEvidenceRoutes} from '../evidence-routes.js';
-import {createEvidenceContextReader,evidenceContextReaderContribution,evidenceContextReaderDeclaration,evidenceContextReaderInputsContribution,evidenceContextReaderInputsContract,evidenceContextReaderInputsDeclaration,evidenceContextReaderPlugin,evidenceContextReaderReplacement,type EvidenceContextReaderInputs} from '../plugins/evidence-context-reader.js';
+import {createEvidenceContextReader} from '../plugins/evidence-context-reader.js';
 import {createContextQuery} from '../plugins/query-context.js';
-import {centralServices,type CommitAuthorization} from '../plugins/central-contracts.js';
-import {createMaterialContext,materialContextContribution,materialContextDeclaration,materialContextInputsContribution,materialContextInputsContract,materialContextInputsDeclaration,materialContextPlugin,materialContextReplacement,type MaterialContextInputs} from '../plugins/material-context.js';
-import {createMaterialMemoryIntake,createMaterialMemoryIntakeFactory,materialMemoryIntakeContribution,materialMemoryIntakeDeclaration,materialMemoryIntakeReplacement,type MaterialMemoryIntakeBindings} from '../plugins/material-memory-intake.js';
-import {createMaterialOrganizerService,materialOrganizerServiceContribution,materialOrganizerServiceDeclaration,materialOrganizerServiceReplacement} from '../plugins/material-organizer-service.js';
-import {createMaterialRepository,createMaterialRepositoryFactory,materialRepositoryContribution,materialRepositoryDeclaration,materialRepositoryInputsContribution,materialRepositoryInputsDeclaration,materialRepositoryPlugin,materialRepositoryReplacement,type MaterialRepositoryBindings} from '../plugins/material-repository.js';
-import {createMaterialRetrievalIndex,materialRetrievalIndexContribution,materialRetrievalIndexDeclaration,materialRetrievalIndexInputsContribution,materialRetrievalIndexInputsContract,materialRetrievalIndexInputsDeclaration,materialRetrievalIndexPlugin,materialRetrievalIndexReplacement,type MaterialRetrievalIndexInputs} from '../plugins/material-retrieval-index.js';
-
-export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:materialRepositoryContribution,declaration:materialRepositoryDeclaration,replacement:materialRepositoryReplacement},
-  {contribution:materialMemoryIntakeContribution,declaration:materialMemoryIntakeDeclaration,replacement:materialMemoryIntakeReplacement},
-  {contribution:materialOrganizerServiceContribution,declaration:materialOrganizerServiceDeclaration,replacement:materialOrganizerServiceReplacement},
-  {contribution:materialRetrievalIndexInputsContribution,declaration:materialRetrievalIndexInputsDeclaration,replacement:'restart'},
-  materialRetrievalIndexPlugin,
-  {contribution:materialContextInputsContribution,declaration:materialContextInputsDeclaration,replacement:'restart'},
-  materialContextPlugin,
-  {contribution:evidenceContextReaderInputsContribution,declaration:evidenceContextReaderInputsDeclaration,replacement:'restart'},
-  evidenceContextReaderPlugin,
-]);
-
-/** Complete owner-ready selection for the final Host union. The default
- * distribution above keeps the repository as the shared trusted foundation;
- * this list exposes the repository activation for the selected producer. */
-export const domainPlugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:materialRepositoryInputsContribution,declaration:materialRepositoryInputsDeclaration,replacement:'restart'},
-  materialRepositoryPlugin,
-  {contribution:materialRetrievalIndexInputsContribution,declaration:materialRetrievalIndexInputsDeclaration,replacement:'restart'},
-  materialRetrievalIndexPlugin,
-  {contribution:materialContextInputsContribution,declaration:materialContextInputsDeclaration,replacement:'restart'},
-  materialContextPlugin,
-  {contribution:evidenceContextReaderInputsContribution,declaration:evidenceContextReaderInputsDeclaration,replacement:'restart'},
-  evidenceContextReaderPlugin,
-]);
+import type {CommitAuthorization} from '../plugins/central-contracts.js';
+import {createMaterialContext} from '../plugins/material-context.js';
+import {createMaterialMemoryIntake} from '../plugins/material-memory-intake.js';
+import {createMaterialOrganizerService} from '../plugins/material-organizer-service.js';
+import {createMaterialRepository} from '../plugins/material-repository.js';
+import {createMaterialRetrievalIndex} from '../plugins/material-retrieval-index.js';
 
 export interface MaterialInputDependencies {
-  readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
   readonly store:Store;
   readonly authorization:CommitAuthorization;
   readonly resources:ServerResources;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
-  /** New-input admission reads the live Memory binding: the trusted root
-   * re-evaluates it on every call instead of pinning a startup snapshot. */
   readonly newInputAdmission:()=>boolean;
 }
 
-/** Install the repository owner, then lend its actual store to the remaining
- * trusted consumers through the host's leased port. */
+/** Construct the MaterialStore and MaterialMemoryWork directly. */
 export async function prepareMaterials(dependencies:MaterialInputDependencies){
   const platform=createMaterialRepository(dependencies.store,dependencies.authorization);
-  let bindings:MaterialRepositoryBindings|undefined;
-  const handle=await dependencies.bootstrap.host.install({
-    identity:{host:dependencies.bootstrap.snapshot().host,packageId:'mote.material-repository',installationId:'build:material-repository@1.0.0',instanceId:'materials',activationId:randomUUID()},
-    contributions:[materialRepositoryDeclaration],factory:createMaterialRepositoryFactory(platform,value=>{bindings=value;}),
-  });
-  dependencies.resources.defer(()=>handle.close('shutdown'));
-  const lease=await dependencies.bootstrap.host.acquire(centralServices.materialRepository,bindings!.repository);
-  dependencies.resources.defer(()=>lease.release());
-  const materials=lease.value as MaterialStore;
-  // The material-memory-intake plugin owns the candidate ledger and the single
-  // capture receipt intake; the trusted root still installs that observer outside this plugin.
+  dependencies.resources.defer(()=>platform.close());
+  await platform.prepare();
+  platform.start();
+  const materials=platform.storeForAssembly;
   const intake=createMaterialMemoryIntake({store:dependencies.store,materials,recipes:dependencies.memoryRecipeSettings,newInputAdmission:dependencies.newInputAdmission});
-  let intakeBindings:MaterialMemoryIntakeBindings|undefined;
-  const intakeHandle=await dependencies.bootstrap.host.install({
-    identity:{host:dependencies.bootstrap.snapshot().host,packageId:'mote.material-memory-intake',installationId:'build:material-memory-intake@1.0.0',instanceId:'materials',activationId:randomUUID()},
-    contributions:[materialMemoryIntakeDeclaration],requires:[bindings!.repository],factory:createMaterialMemoryIntakeFactory(intake,value=>{intakeBindings=value;}),
-  });
-  dependencies.resources.defer(()=>intakeHandle.close('shutdown'));
-  const candidates=await dependencies.bootstrap.host.acquire(centralServices.memoryCandidates,intakeBindings!.memoryCandidates);
-  dependencies.resources.defer(()=>candidates.release());
+  dependencies.resources.defer(()=>intake.close());
+  intake.prepare();
+  intake.start();
   const materialMemoryWork=intake.workForAssembly;
   return Object.freeze({materials,materialMemoryWork});
 }
 
 export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'>> {
-  readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
+  readonly routes:ServerRouteRegistry;
   readonly store:Store;
   readonly embedding:Readonly<ModelDomain['embedding']>;
   readonly diagnostics:ServerDiagnostics;
@@ -119,43 +76,23 @@ export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceRea
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly files:FileStore;
   readonly fileEvidence:FileEvidence;
-  /** The root owns the catalog-publish latch; shutdown must turn it off before
-   * the readers below are disposed. */
   readonly disableCatalogChanges:()=>void;
 }
 
-/** Retrieval index, material organizers and the shared evidence-context
- * reader — the materials read tail the sources domain feeds — plus their close
- * hooks. The retrieval-index domain plugin owns the Indexer, the bound
- * material index runtime and the shared engine's embedding/index timer. */
-export async function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
-  const {bootstrap,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence}=dependencies;
-  const lifecycle={prepare(){},start(){},quiesce(){},stop(){},dispose(){}};
-  let retrievalIndex:ReturnType<typeof createMaterialRetrievalIndex>|undefined;
-  if(bootstrap.selectsFeature('mote.materials')&&bootstrap.selectsPlugin('material-retrieval-index')){
-    if(!bootstrap.selectsPlugin('material-retrieval-index-inputs'))throw Error('Selected Material index requires its input provider');
-    const handle=await bootstrap.host.install({
-      identity:{host:bootstrap.snapshot().host,packageId:'mote.material-retrieval-index-inputs',installationId:'build:material-retrieval-index-inputs@1.0.0',instanceId:'materials',activationId:randomUUID()},
-      contributions:[materialRetrievalIndexInputsDeclaration],restartRequired:true,
-      factory(context){
-        const value:MaterialRetrievalIndexInputs={store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,files,materials,onStarted(platform){retrievalIndex=platform;}};
-        bootstrap.registerDomainService(context.provide(materialRetrievalIndexInputsContribution.id,materialRetrievalIndexInputsContract,value));
-        return lifecycle;
-      },
-    });
-    dependencies.resources.defer(()=>handle.close('shutdown'));
-    await bootstrap.domainActivation.installDomain('material-retrieval-index');
-    if(!retrievalIndex)throw Error('Material retrieval index activation did not start');
-  }
-  const indexer=retrievalIndex?.retrievalIndex;
+/** Retrieval index, material organizers and the shared evidence-context reader. */
+export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
+  const {routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence}=dependencies;
+  const retrievalIndex=createMaterialRetrievalIndex({store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,files,materials});
+  resources.beforeClose(()=>retrievalIndex.quiesce('shutdown'));
+  resources.defer(()=>retrievalIndex.close());
+  retrievalIndex.prepare();
+  retrievalIndex.start();
+  const indexer=retrievalIndex.retrievalIndex;
   const organizerService=createMaterialOrganizerService({store,materials,executor,memoryCandidates:materialMemoryWork});
   resources.defer(()=>organizerService.close());
   organizerService.prepare();organizerService.start();
   const materialOrganizer=organizerService.organizerForAssembly;
   backendContext.provide('moteMaterialOrganizers',materialOrganizer.registry);
-  // One EvidenceReader and one context registry own every read surface. The
-  // trusted assembly constructs the reader and fixed facade; the plugin never
-  // receives Store, repositories or the raw class.
   const sourceContexts=sources.contexts;
   const evidenceReader=createEvidenceReaderForAssembly({store,sources,files,indexer,fileEvidence,materials,sourcePipelines,
     memoryRecords:dependencies.memoryRecords,
@@ -171,43 +108,16 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
     registerContextRoutes(app,createContextQuery(store,sources,evidenceReader));
     app.get('/api/skills',async()=>({items:skillCatalog()}));
   };
-  let evidenceContext:ReturnType<typeof createEvidenceContextReader>|undefined;
-  if(bootstrap.selectsFeature('mote.context')&&bootstrap.selectsPlugin('evidence-context-reader')){
-    if(!bootstrap.selectsPlugin('evidence-context-reader-inputs'))throw Error('Selected Evidence context requires its input provider');
-    const handle=await bootstrap.host.install({
-      identity:{host:bootstrap.snapshot().host,packageId:'mote.evidence-context-reader-inputs',installationId:'build:evidence-context-reader-inputs@1.0.0',instanceId:'materials',activationId:randomUUID()},
-      contributions:[evidenceContextReaderInputsDeclaration],restartRequired:true,
-      factory(context){
-        const value:EvidenceContextReaderInputs={reader:readerFacade,contextTrees:contextTreesRead,mountRoutes,onStarted(platform){evidenceContext=platform;}};
-        bootstrap.registerDomainService(context.provide(evidenceContextReaderInputsContribution.id,evidenceContextReaderInputsContract,value));
-        return lifecycle;
-      },
-    });
-    dependencies.resources.defer(()=>handle.close('shutdown'));
-    await bootstrap.domainActivation.installDomain('evidence-context-reader');
-    if(!evidenceContext)throw Error('Evidence context reader activation did not start');
-  }else{
-    evidenceContext=createEvidenceContextReader({reader:readerFacade,contextTrees:contextTreesRead,mountRoutes});
-    resources.defer(()=>evidenceContext!.dispose());
-  }
-  if(!evidenceContext)throw Error('Evidence context reader did not start');
+  const evidenceContext=createEvidenceContextReader({reader:readerFacade,contextTrees:contextTreesRead,mountRoutes});
+  resources.defer(()=>evidenceContext.dispose());
+  routes.add('mote.context',app=>evidenceContext.routes(app));
   materialMemoryWork.bindSelection(evidenceContext.ports.memoryInputSelection);
-  let materialContext:ReturnType<typeof createMaterialContext>|undefined;
-  if(bootstrap.selectsFeature('mote.materials')&&bootstrap.selectsPlugin('material-context')){
-    if(!bootstrap.selectsPlugin('material-context-inputs'))throw Error('Selected Material context requires its input provider');
-    const handle=await bootstrap.host.install({
-      identity:{host:bootstrap.snapshot().host,packageId:'mote.material-context-inputs',installationId:'build:material-context-inputs@1.0.0',instanceId:'materials',activationId:randomUUID()},
-      contributions:[materialContextInputsDeclaration],restartRequired:true,
-      factory(context){
-        const value:MaterialContextInputs={materials,organizer:materialOrganizer,reader:evidenceReader,files,onStarted(platform){materialContext=platform;}};
-        bootstrap.registerDomainService(context.provide(materialContextInputsContribution.id,materialContextInputsContract,value));
-        return lifecycle;
-      },
-    });
-    dependencies.resources.defer(()=>handle.close('shutdown'));
-    await bootstrap.domainActivation.installDomain('material-context');
-    if(!materialContext)throw Error('Material context activation did not start');
-  }
+  const materialContext=createMaterialContext({materials,organizer:materialOrganizer,reader:evidenceReader,files});
+  resources.beforeClose(()=>materialContext.quiesce('shutdown'));
+  resources.defer(()=>materialContext.close());
+  materialContext.prepare();
+  materialContext.start();
+  routes.add('mote.materials',app=>materialContext.routes(app));
   resources.beforeClose(()=>dependencies.disableCatalogChanges());
   backendContext.provide('moteContextTrees',contextTrees);
   const createMaterialWorkPage=(policy:EvidenceExposurePolicy):NonNullable<EvidenceReaderAgentOptions['materialWorkPage']>=>{
@@ -217,7 +127,6 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
       catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
     };
   };
-  // materials slice.
   return Object.freeze({indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,
     setMaterialConsumerTick:(callback:(()=>void)|undefined)=>organizerService.setAfterTick(callback)});
 }

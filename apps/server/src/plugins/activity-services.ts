@@ -1,7 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin-api/contracts';
-import type {CentralDomainPlugin} from '../domain-activation.js';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {HostPluginContext} from '@mote/plugin-host';
 import {ActivityProjection,registerActivity,type ActivityDelegationReader} from '../activity.js';
@@ -12,15 +11,8 @@ import {StoreError} from '../evidence-store.js';
 
 /** Activity owns its read projection and prospective automatic understanding.
  * Execution and Memory receipts retain their independent owners. */
-export interface ActivityServicesInputs {open():ActivityServices}
-export const activityServicesInputsContract=serviceContract<ActivityServicesInputs>('mote.central.activity-inputs','1');
-export const activityServicesInputsContribution={id:'activity-services-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:activityServicesInputsContract.id,apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const activityServicesInputsDeclaration={id:activityServicesInputsContribution.id,apiVersion:'1'} as const;
 export const activityServicesContribution={
   id:'activity-services',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'service',id:activityServicesInputsContract.id,version:'1.0.0'}],
   provides:[{kind:'service',id:'mote.central.activity',apiVersion:'1',cardinality:'single'}],
 } as const satisfies ManifestContribution;
 export const activityServicesDeclaration={id:activityServicesContribution.id,apiVersion:'1'} as const;
@@ -189,16 +181,3 @@ export function createActivityServicesFactory(dependencies:ActivityServicesDepen
     return Object.freeze({prepare:service.prepare,start:service.start,quiesce:service.quiesce,stop:service.stop,dispose:service.dispose,routes:service.routes});
   };
 }
-export const activityServicesContract=serviceContract<ActivityServices>('mote.central.activity','1');
-export const activityServicesPlugin:CentralDomainPlugin=Object.freeze<CentralDomainPlugin>({
-  contribution:activityServicesContribution,declaration:activityServicesDeclaration,replacement:activityServicesReplacement,
-  activation:{featureId:'mote.activity',requires:{inputs:{provider:activityServicesInputsContribution.id,service:activityServicesInputsContract}},
-    async create(context,bindings){
-      const inputs=await context.services.acquire(activityServicesInputsContract,bindings.inputs!);
-      context.scope.defer(()=>inputs.release());
-      const service=inputs.value.open();context.scope.defer(()=>service.close());
-      return {prepare:service.prepare,start(){service.start();context.provide(activityServicesContribution.id,activityServicesContract,service);},
-        quiesce:service.quiesce,stop:service.stop,dispose:service.dispose,route:{id:'mote.activity',mount:service.routes}};
-    },
-  },
-});

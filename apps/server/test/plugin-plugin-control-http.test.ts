@@ -143,7 +143,7 @@ test('feature inventory keeps the Web contract and content-hash revision', async
   const expected = parseInt(sha256(JSON.stringify({features: inventory.features, capabilities: inventory.capabilities})).slice(0, 12), 16);
   assert.equal(inventory.revision, expected, 'inventory revision is the content digest, not a command CAS revision');
   assert.notEqual(inventory.revision, node.pluginCenter.revision());
-  const snapshot = node.bootstrap.snapshot(), expectedFeatures = [...new Set(snapshot.contributions.map(contribution => contribution.identity.scope.packageId))];
+  const snapshot = node.foundation.pluginHost.snapshot(), expectedFeatures = [...new Set(snapshot.contributions.map(contribution => contribution.identity.scope.packageId))];
   assert.equal(new Set(inventory.features.map((feature: {id: string}) => feature.id)).size, inventory.features.length, 'each feature appears exactly once');
   assert.equal(new Set(inventory.capabilities.map((capability: {id: string}) => capability.id)).size, inventory.capabilities.length, 'each capability appears exactly once');
   for (const featureId of expectedFeatures) assert.equal(inventory.features.filter((feature: {id: string}) => feature.id === featureId).length, 1, featureId);

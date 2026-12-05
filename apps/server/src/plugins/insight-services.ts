@@ -1,6 +1,6 @@
 import {AgentNotConfiguredError,type QueryInput} from '@mote/agent';
 import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import type {InsightSnapshot} from '@mote/shared';
 import type {FastifyInstance} from 'fastify';
@@ -16,8 +16,6 @@ import {modelProfileIdSchema,type ModelSettingsStore} from '../model-settings.js
 import {insightRequestSchema} from '../query-request.js';
 import {scopeFields,validRange,type QueryScope} from '../query-scope.js';
 import {StoreError} from '../evidence-store.js';
-import type {CentralDomainPlugin} from '../domain-activation.js';
-import {insightFeature} from '../features/insights.js';
 
 /** Review runs, snapshots and the complete insights transport have one owner. */
 export const insightServicesContribution={
@@ -167,27 +165,3 @@ export function createInsightServicesFactory(dependencies:InsightServicesDepende
     });
   };
 }
-
-export const insightServicesInputsContract=serviceContract<InsightServicesDependencies>('mote.central.insight-inputs','1');
-export const insightServicesContract=serviceContract<InsightServices>('mote.central.insights','1');
-export const insightServicesInputsContribution={id:'insight-services-inputs',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:insightServicesInputsContract.id,apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const insightServicesInputsDeclaration={id:insightServicesInputsContribution.id,apiVersion:'1'} as const;
-
-/** Selected by the distribution; Host contains no insights factory or route branch. */
-export const insightServicesPlugin:CentralDomainPlugin=Object.freeze<CentralDomainPlugin>({
-  contribution:insightServicesContribution,declaration:insightServicesDeclaration,replacement:insightServicesReplacement,
-  activation:{featureId:'mote.insights',requires:{inputs:{provider:insightServicesInputsContribution.id,service:insightServicesInputsContract}},
-    async create(context,bindings){
-      const inputs=await context.services.acquire(insightServicesInputsContract,bindings.inputs!);
-      context.scope.defer(()=>inputs.release());
-      const service=createInsightServicesFactory(inputs.value)(context);
-      return Object.freeze({
-        route:insightFeature(service),prepare:()=>service.prepare(),
-        start(){service.start();context.provide(insightServicesContribution.id,insightServicesContract,service);},
-        quiesce:(reason:StopReason)=>service.quiesce(reason),stop:(reason:StopReason)=>service.stop(reason),dispose:()=>service.dispose(),
-      });
-    },
-  },
-});

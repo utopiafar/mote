@@ -122,27 +122,7 @@ Use the affected app's focused command: [server](../apps/server/AGENTS.md), [web
 
 Never build shared inputs concurrently with another agent or session. `better-sqlite3` must match the active Node ABI.
 
-## Manual plugin stage and release journeys
-
-The plugin convergence candidate has manual stage, release and artifact checks outside the ordinary test glob and the automatic affected plan. Select these only for explicitly requested acceptance; they are not per-push, per-PR or handoff checks.
-
-```sh
-# Real source entrypoint, owner Note round-trip, restart and a repository-external plugin.
-node --import tsx scripts/journeys/plugin-central-stage.ts
-
-# Packaged default distribution, same-profile restart, provider/plugin lifecycle,
-# unknown writes, revoked sources and CLI backup restore.
-node --import tsx scripts/journeys/plugin-central-release.ts
-
-# Default distribution artifacts. Build/verify/clean-run cover Central, Web, Mac
-# and Android when the platform tools are available; Android needs JDK 17–24 and
-# SDK platform 36, Mac packaging needs macOS.
-node scripts/plugin-distribution.mjs build
-node scripts/plugin-distribution.mjs verify
-node scripts/plugin-distribution.mjs clean-run
-```
-
-The stage journey starts the real server entrypoint with a private generated profile and loads the repository-external `examples/external-plugin` through the private plugin-dev package host. The release journey builds the default distribution, inventories its features, restarts the packaged candidate, exercises provider and plugin lifecycle, and restores a stopped CLI profile. `plugin-distribution.mjs` builds and verifies the default compositions and deliberately rejects a mismatched plugin contract version; its clean-run starts the Central artifact from a fresh temporary home and installs a generated SDK sample. These scripts write generated artifacts under ignored paths and never publish or sign anything. Record the actual checked revision and each covered or unverified boundary; historical journey results are not current evidence.
+## Evidence reporting
 
 Report evidence by kind: **fixture** (generated profiles, loopback services, generated model transports, generated artifacts), **real model** (an actual provider with a declared model), **emulator**, **physical device**, or **third-party account**. A fixture journey cannot stand in for provider semantic quality, native permissions/OS effects, physical-device behavior or a third-party account. A successful artifact build or clean-run is stage/build evidence, not a signed release, deployment or full release qualification. If physical-device or third-party-account journeys are missing, record them as `未验证` and do not claim complete release eligibility.
 

@@ -81,7 +81,7 @@ test('real connector scopes share the bootstrap root, stop independently and rej
   await node.app.listen({host:'127.0.0.1',port:0});
   const address=node.app.server.address() as {port:number},url='http://127.0.0.1:'+address.port;
   const request=async(path:string)=>{const response=await fetch(url+path,{headers});return {status:response.status,body:await response.json()};};
-  const [a,b]=f.activations,root=node.bootstrap.host.context,connectors=node.featureServices.connectors;
+  const [a,b]=f.activations,root=node.foundation.pluginHost.context,connectors=node.featureServices.connectors;
   assert.equal(a.scope.cordis.root,root);assert.equal(b.scope.cordis.root,root);assert.equal(a.child.root,root);assert.equal(b.child.root,root);
   assert.notEqual(a.scope.cordis,b.scope.cordis);assert.notEqual(a.scope.cordis,root);
   const backend=a.scope.cordis.fiber.parent;
@@ -122,7 +122,7 @@ test('real connector scopes share the bootstrap root, stop independently and rej
   assert.ok(root.fiber.getEffects().length>0,'withdrawing the backend child retains the bootstrap owners');
   assert.equal((await request('/api/connectors/generated-owner-b')).status,404);
   const closing=connectors.close();assert.equal(connectors.close(),closing);await bounded(closing);
-  await node.app.close();assert.deepEqual(root.fiber.getEffects(),[]);assert.deepEqual(node.bootstrap.snapshot().contributions,[]);assert.equal(f.timers.size,0);
+  await node.app.close();assert.deepEqual(root.fiber.getEffects(),[]);assert.deepEqual(node.foundation.pluginHost.snapshot().contributions,[]);assert.equal(f.timers.size,0);
 });
 
 test('a declared connector startup failure rolls back child scopes once and a fresh build can reuse the profile',async t=>{
@@ -138,8 +138,8 @@ test('a declared connector startup failure rolls back child scopes once and a fr
     await assert.rejects(value.state.compareAndSet('after-failure',null,1),{code:'stale_scope'});
   }
   shouldFail=false;const node=await f.open(manifests),restarted=f.activations.slice(2);
-  assert.notEqual(node.bootstrap.host.context,originalRoot);
-  for(const value of restarted){assert.equal(value.scope.cordis.root,node.bootstrap.host.context);assert.equal(value.launches,2);assert.equal(f.activeTimers(value),1);}
+  assert.notEqual(node.foundation.pluginHost.context,originalRoot);
+  for(const value of restarted){assert.equal(value.scope.cordis.root,node.foundation.pluginHost.context);assert.equal(value.launches,2);assert.equal(f.activeTimers(value),1);}
   const response=await node.app.inject({url:'/api/connectors/generated-failure',headers});assert.equal(response.statusCode,200);
   assert.equal(response.json().launches,2);
   await node.app.close();await node.app.close();assert.equal(f.timers.size,0);
