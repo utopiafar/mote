@@ -7,40 +7,424 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {Operations} from './operations.js';
 import type {MemoryJob,MemoryBatch} from './memory-pipeline.js';
 import type {ImportJob} from '@mote/shared';
-import {ActivityMemoryIndex} from './activity-memory-index.js';
-import {OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL} from './operation-projection.js';
+import {OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL,publishStepOperationChanges} from './operation-projection.js';
 
 /** Only public metadata crosses this adapter. The runtime retains private values and evidence receipts. */
 export type ActivityDelegationReader={list():{id:string}[];get(id:string):{id:string;operationId:string;goal:string;status:string;createdAt:string;updatedAt:string;units:{id:string;title:string;status:string;artifactId?:string;stepId:string;error?:string}[];events:{id?:number;type:string;at:string;message?:string;unitId?:string}[]};artifactMetadata(workId:string):{id:string;summary?:string;unitId:string}[]};
-type ActivityBatch=MemoryBatch;
 type ActivityJob=MemoryJob;
+type JobMeta={id:string;createdAt:string;updatedAt:string;status:string;importId:string|null;continuationOf:string|null;directSources:string[];rootId:string;effectiveImportId:string|null;effectiveSources:string[];ancestors:Array<[string,number]>};
+type MemoryGroupEntry={id:string;sources:string[];jobIds:string[];ancestors:Array<[string,string,number]>;createdAt:string;updatedAt:string};
+
 const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',invalidated:'stale',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
 const terminal=new Set<WorkState>(['completed','excluded','cancelled']);
 const stateRank=(value:string)=>({running:6,needs_input:5,stale:4,failed:3,waiting:2,completed:0,cancelled:-1,excluded:-2} as Record<string,number>)[state(value)]??2;
 const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'invalidated' THEN 4 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 ELSE 2 END`;
+const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5,waiting_for_input:5,paused:5,stale:4,invalidated:4,failed:3,queued:2,pending:2,waiting:2,completed:0,cancelled:-1};
+const memoryRankSql=(value:string)=>`CASE ${value} ${Object.entries(memoryRanks).map(([name,rank])=>`WHEN '${name}' THEN ${rank}`).join(' ')} ELSE 2 END`;
+const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'needs_input' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'waiting' THEN 2 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'excluded' THEN -2 ELSE CASE WHEN ${value} IS NULL THEN NULL ELSE 2 END END`;
+const grantArraySql=(ref:string)=>`CASE WHEN json_type(${ref}.json,'$.automaticGrants')='array' THEN json_extract(${ref}.json,'$.automaticGrants') WHEN json_type(${ref}.json,'$.automaticGrant')='object' THEN json_array(json_extract(${ref}.json,'$.automaticGrant')) ELSE json('[]') END`;
+const leafBatchRankSql=(ref:string)=>`max(${memoryRankSql(`json_extract(${ref}.json,'$.status')`)},CASE WHEN json_extract(${ref}.json,'$.status')='invalidated' THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='needs_owner_input' OR (json_extract(cov.value,'$.state')='needs_context' AND json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL)) THEN 5 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='stale') THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='failed') THEN 3 ELSE -1 END)`;
 function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='excluded')?'excluded':'completed';}
 const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引')};
 const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library'};
 function lifecycleEvents(id:string,value:WorkState,createdAt:string,updatedAt:string):WorkEvent[]{return [{id:id+':started',type:'work.started',at:createdAt},...(terminal.has(value)||value==='failed'? [{id:id+':ended',type:value==='completed'||value==='excluded'?'work.completed':value==='failed'?'work.failed':'work.cancelled',at:updatedAt} as WorkEvent]:value==='needs_input'?[{id:id+':needs-input',type:'work.needs_input',at:updatedAt} as WorkEvent]:[])];}
 
-/** Reads execution and product receipts. It neither reads original content nor makes semantic decisions. */
+// A material-specific authority loss can stop a pooled job while a sibling
+// still waits for an owner reply. Match the exact coverage row and question.
+function authorityPendingQuestionSql(available:boolean,authorizations:boolean,jobId:string,batchId:string,ordinal?:string){
+ if(!available)return '0';
+ const entry=ordinal?"json_extract(mb.json,'$.coverage['||CAST("+ordinal+" AS INTEGER)||']')":'coverage.value';
+ const source="json_extract("+entry+",'$.sourceId')",input="json_extract("+entry+",'$.inputKey')",scope="json_extract("+entry+",'$.scope')";
+ const allowed=authorizations?" AND ("+source+" IS NULL OR "+input+" IS NULL OR "+scope+" IS NULL OR EXISTS(SELECT 1 FROM memory_input_authorizations a WHERE a.source_id="+source+
+  " AND a.input_key="+input+" AND a.scope="+scope+" AND a.job_id=mj.id AND a.authorized=1 AND a.revoked_at IS NULL))":'';
+ const coverageJoin=ordinal?'':"JOIN json_each(mb.json,'$.coverage') coverage";
+ return `EXISTS(SELECT 1 FROM memory_jobs mj JOIN memory_batches mb ON mb.job_id=mj.id
+  ${coverageJoin} JOIN owner_questions q ON q.id=json_extract(${entry},'$.questionId')
+  WHERE mj.id=${jobId} AND mb.id=${batchId} AND json_extract(mj.json,'$.cancellationCause')='authority'
+  AND json_extract(${entry},'$.state')='needs_owner_input' AND json_extract(q.json,'$.operationId')='memory:'||mj.id
+  AND json_extract(q.json,'$.state') IN ('open','deferred')${allowed})`;
+}
+
+const LEGACY_ACTIVITY_TRIGGERS=[
+ 'activity_memory_source_insert','activity_memory_source_delete','activity_memory_job_insert','activity_memory_job_update',
+ 'activity_memory_items_update','activity_memory_outputs_update','activity_memory_job_sources_update','activity_memory_job_delete',
+ 'activity_memory_continuation_update','activity_memory_batch_insert','activity_memory_batch_update',
+ 'activity_memory_batch_outputs_update','activity_memory_batch_delete',
+] as const;
+
+// Child tables precede their FK parents so DELETE + DROP never trip foreign-key checks.
+const LEGACY_ACTIVITY_TABLES=[
+ 'activity_memory_outputs','activity_memory_coverage','activity_memory_items','activity_memory_batches',
+ 'activity_memory_source_links','activity_memory_source_nodes','activity_memory_sources',
+ 'activity_memory_continuations','activity_memory_jobs',
+ 'activity_input_grants','activity_batches','activity_intake_receipts','activity_structured_heads',
+] as const;
+
+const LEGACY_SETTINGS_KEYS=['activity-permission-epoch','activity-permission-policy'] as const;
+
+/** Idempotently retire shadow projection tables/triggers and legacy AutomaticActivity
+ * staging tables, settings, meters, and pending execution steps on vault upgrade. */
+export function retireLegacyActivityState(store:Store){
+ const db=store.db;
+ const triggerNames=JSON.stringify(LEGACY_ACTIVITY_TRIGGERS),tableNames=JSON.stringify(LEGACY_ACTIVITY_TABLES);
+ const mainTriggers=db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (SELECT value FROM json_each(?))").all(triggerNames).map(row=>String(row.name));
+ const tempTriggers=db.prepare("SELECT name FROM sqlite_temp_master WHERE type='trigger' AND name IN (SELECT value FROM json_each(?))").all(triggerNames).map(row=>String(row.name));
+ const existingTableSet=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN (SELECT value FROM json_each(?))").all(tableNames).map(row=>String(row.name)));
+ const existingTables=LEGACY_ACTIVITY_TABLES.filter(name=>existingTableSet.has(name));
+ const hasMeters=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+  &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
+ const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())
+  &&Boolean(db.prepare('SELECT 1 FROM settings WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1').get(JSON.stringify(LEGACY_SETTINGS_KEYS)));
+ const retiredSteps=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_steps'").get()
+  ?db.prepare("SELECT id FROM execution_steps WHERE kind='activity.understand' AND state IN ('waiting','running','blocked')").all().map(row=>String(row.id))
+  :[];
+ if(!mainTriggers.length&&!tempTriggers.length&&!existingTables.length&&!hasMeters&&!hasSettings&&!retiredSteps.length)return;
+
+ const own=!db.isTransaction,needSecureDelete=existingTables.length>0&&own;
+ const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+ try{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+  if(own)db.exec('BEGIN IMMEDIATE');
+  for(const name of mainTriggers)db.exec(`DROP TRIGGER IF EXISTS main.${name}`);
+  for(const name of tempTriggers)db.exec(`DROP TRIGGER IF EXISTS temp.${name}`);
+  for(const name of existingTables){
+   db.exec(`DELETE FROM ${name}`);
+   db.exec(`DROP TABLE IF EXISTS ${name}`);
+  }
+  if(hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(tableNames);
+  if(hasSettings)db.prepare('DELETE FROM settings WHERE key IN (SELECT value FROM json_each(?))').run(JSON.stringify(LEGACY_SETTINGS_KEYS));
+  if(retiredSteps.length){
+   const now=Date.now();
+   for(const id of retiredSteps){
+    db.prepare("UPDATE execution_steps SET state='cancelled',error='activity_retired',fence=NULL,updated_at=? WHERE id=?").run(now,id);
+    publishStepOperationChanges(db,id);
+   }
+  }
+  if(own)db.exec('COMMIT');
+ }catch(error){
+  if(own&&db.isTransaction)db.exec('ROLLBACK');
+  throw error;
+ }finally{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+ }
+}
+
+/** Reads execution and product receipts directly from canonical tables.
+ * It neither reads original content nor makes semantic decisions. */
 export class ActivityProjection {
- private memoryIndex:ActivityMemoryIndex;
- constructor(private store:Store,private operations:Operations,private options:{delegation?:ActivityDelegationReader}={}){this.memoryIndex=new ActivityMemoryIndex(store);this.installDelegationIndex();}
+ constructor(private store:Store,private operations:Operations,private options:{delegation?:ActivityDelegationReader}={}){
+  retireLegacyActivityState(store);
+  this.installDelegationIndex();
+ }
  /** QueryRuns keeps its normal later startup. Finish this read index only
   * after its formal metadata lease is available, before the route listens. */
  prepareDelegation(){void this.options.delegation;this.installDelegationIndex();}
  private installDelegationIndex(){if(this.has('delegation_works'))this.store.db.exec("CREATE INDEX IF NOT EXISTS activity_delegation_recent ON delegation_works(json_extract(json,'$.updatedAt') DESC,id)");}
- close(){this.memoryIndex.close();}
+ close(){}
  private has(table:string){return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));}
  private json<T>(table:string,id:string):T|undefined {if(!this.has(table))return;const row=this.store.db.prepare(`SELECT json FROM ${table} WHERE id=?`).get(id);return row?JSON.parse(String(row.json)) as T:undefined;}
  private sourceName(sourceId:string){const source=this.json<{name?:string}>('source_connections',sourceId);return source?.name??moteText('历史资料');}
- private memorySources(job:ActivityJob){return [...new Set((job.automaticGrants??(job.automaticGrant?[job.automaticGrant]:[])).map(grant=>grant.sourceId))].sort();}
- private memoryGroupData(id:string,known?:{id:string;sources:string[]}){
-  const summary=known??this.memoryIndex.summary(id);if(!summary)return;
-  const ids=this.memoryIndex.jobIds(id,summary.sources),jobs=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(JSON.stringify(ids)).map(row=>decodeMemoryJob(this.store,String(row.json)));
-  return {jobs,sources:summary.sources};
+
+ private pendingQuestionLookup(){
+  if(!this.has('owner_questions'))return ()=>false;
+  const pending=authorityPendingQuestionSql(true,this.has('memory_input_authorizations'),'selected.job_id','selected.batch_id','selected.ordinal');
+  const statement=this.store.db.prepare(`WITH selected(job_id,batch_id,ordinal) AS (VALUES(?,?,?)) SELECT 1 FROM selected WHERE ${pending}`);
+  return (jobId:string,batchId:string,ordinal:number)=>Boolean(statement.get(jobId,batchId,ordinal));
  }
+
+ /** Build the canonical memory-job grouping graph (imports, connected source components,
+  * and continuation chains) directly from lightweight metadata extracts. */
+ private memoryGroups(relatedJobIds?:Set<string>,relatedSourceId?:string){
+  const groups=new Map<string,MemoryGroupEntry>();
+  if(!this.has('memory_jobs'))return groups;
+  const rows=this.store.db.prepare(`SELECT j.id,
+    coalesce(json_extract(j.json,'$.createdAt'),j.created_at) created_at,
+    coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at,
+    coalesce(json_extract(j.json,'$.status'),'queued') status,
+    json_extract(j.json,'$.importJobId') import_id,
+    json_extract(j.json,'$.continuationOf') continuation_of,
+    (SELECT json_group_array(DISTINCT json_extract(g.value,'$.sourceId'))
+     FROM json_each(${grantArraySql('j')}) g
+     WHERE json_extract(g.value,'$.sourceId') IS NOT NULL) sources_json
+   FROM memory_jobs j ORDER BY created_at,j.id`).all() as Array<{id:string;created_at:string;updated_at:string;status:string;import_id:string|null;continuation_of:string|null;sources_json:string|null}>;
+  if(!rows.length)return groups;
+
+  const byId=new Map<string,JobMeta>();
+  const ordered:JobMeta[]=[];
+  for(const row of rows){
+   const parsed=row.sources_json?JSON.parse(row.sources_json) as unknown[]:[];
+   const directSources=[...new Set(parsed.filter((value):value is string=>typeof value==='string'&&value.length>0))].sort();
+   const meta:JobMeta={id:row.id,createdAt:row.created_at,updatedAt:row.updated_at,status:row.status,importId:row.import_id??null,continuationOf:row.continuation_of??null,directSources,rootId:row.id,effectiveImportId:row.import_id??null,effectiveSources:directSources,ancestors:[]};
+   byId.set(meta.id,meta);ordered.push(meta);
+  }
+
+  const resolved=new Set<string>(),visiting=new Set<string>();
+  const resolveMeta=(meta:JobMeta)=>{
+   if(resolved.has(meta.id)||visiting.has(meta.id))return;
+   visiting.add(meta.id);
+   if(meta.continuationOf){
+    const parent=byId.get(meta.continuationOf);
+    if(!parent){
+     meta.rootId=meta.continuationOf;
+    }else if(!visiting.has(parent.id)){
+     resolveMeta(parent);
+     meta.rootId=parent.rootId;
+     if(meta.effectiveImportId===null)meta.effectiveImportId=parent.effectiveImportId;
+     if(parent.effectiveSources.length){
+      meta.effectiveSources=[...new Set([...meta.directSources,...parent.effectiveSources])].sort();
+     }
+     meta.ancestors=[[parent.id,1],...parent.ancestors.map(([ancestorId,depth]):[string,number]=>[ancestorId,depth+1])];
+    }
+   }
+   visiting.delete(meta.id);resolved.add(meta.id);
+  };
+  for(const meta of ordered)resolveMeta(meta);
+
+  // Connected components over all sources co-occurring on any memory job.
+  const parentMap=new Map<string,string>();
+  const find=(source:string):string=>{
+   let root=parentMap.get(source);
+   if(!root){parentMap.set(source,source);return source;}
+   while(root!==parentMap.get(root))root=parentMap.get(root)!;
+   let current=source;
+   while(current!==root){const next=parentMap.get(current)!;parentMap.set(current,root);current=next;}
+   return root;
+  };
+  for(const meta of ordered){
+   if(!meta.effectiveSources.length)continue;
+   const first=find(meta.effectiveSources[0]);
+   for(let i=1;i<meta.effectiveSources.length;i++)parentMap.set(find(meta.effectiveSources[i]),first);
+  }
+  const components=new Map<string,string[]>();
+  for(const source of parentMap.keys()){
+   const root=find(source),list=components.get(root)??[];
+   list.push(source);components.set(root,list);
+  }
+  const sourceToGroup=new Map<string,{id:string;members:string[]}>();
+  for(const members of components.values()){
+   members.sort();
+   const id=members.length===1?'memory-source:'+members[0]:'memory-sources:'+Buffer.from(JSON.stringify(members)).toString('base64url');
+   for(const source of members)sourceToGroup.set(source,{id,members});
+  }
+
+  for(const meta of ordered){
+   let groupId:string,sources:string[];
+   if(meta.effectiveImportId!==null){
+    groupId='memory-import:'+meta.effectiveImportId;sources=[];
+   }else if(meta.effectiveSources.length){
+    const component=sourceToGroup.get(meta.effectiveSources[0])!;
+    groupId=component.id;sources=component.members;
+   }else{
+    groupId='memory:'+meta.rootId;sources=[];
+   }
+   let entry=groups.get(groupId);
+   if(!entry){
+    entry={id:groupId,sources,jobIds:[],ancestors:[],createdAt:meta.createdAt,updatedAt:meta.updatedAt};
+    groups.set(groupId,entry);
+   }
+   entry.jobIds.push(meta.id);
+   for(const [ancestorId,depth] of meta.ancestors)entry.ancestors.push([meta.id,ancestorId,depth]);
+   if(meta.createdAt<entry.createdAt)entry.createdAt=meta.createdAt;
+   if(meta.updatedAt>entry.updatedAt)entry.updatedAt=meta.updatedAt;
+  }
+
+  if(relatedJobIds){
+   const matched=new Set(relatedJobIds);
+   if(relatedSourceId){
+    for(const meta of ordered)if(meta.effectiveSources.includes(relatedSourceId))matched.add(meta.id);
+   }
+   for(const [groupId,entry] of groups)if(!entry.jobIds.some(id=>matched.has(id)))groups.delete(groupId);
+  }
+  return groups;
+ }
+
+ private memoryGroupSummaries(groups:Map<string,MemoryGroupEntry>){
+  if(!groups.size)return [] as Array<{id:string;updatedAt:string;rank:number}>;
+  const candidateJobIds=[...groups.values()].flatMap(group=>group.jobIds);
+  const questions=this.has('owner_questions'),authorizations=this.has('memory_input_authorizations'),requests=this.has('material_memory_requests')&&this.has('material_heads');
+  const pendingQuestion=authorityPendingQuestionSql(questions,authorizations,'jm.id','lb.id');
+  const jobRanks=new Map<string,number>();
+  const rankRows=this.store.db.prepare(`WITH candidate(id) AS (SELECT value FROM json_each(?)),
+   job_meta AS (
+    SELECT j.id,${memoryRankSql("coalesce(json_extract(j.json,'$.status'),'queued')")} job_rank,
+     json_extract(j.json,'$.cancellationCause') cancellation_cause
+    FROM candidate c JOIN memory_jobs j ON j.id=c.id
+   ),
+   leaf_batches AS (
+    SELECT b.id,b.job_id,${leafBatchRankSql('b')} batch_rank
+    FROM candidate c JOIN memory_batches b ON b.job_id=c.id
+    WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+   )
+   SELECT jm.id,
+    CASE
+     WHEN jm.job_rank=-1 THEN
+      CASE WHEN jm.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM leaf_batches lb WHERE lb.job_id=jm.id AND ${pendingQuestion}) THEN 5 ELSE -1 END
+     ELSE
+      max(
+       jm.job_rank,
+       coalesce((SELECT max(lb.batch_rank) FROM leaf_batches lb WHERE lb.job_id=jm.id),-2),
+       CASE WHEN EXISTS(
+        SELECT 1 FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e
+        WHERE j.id=jm.id AND NOT EXISTS(
+         SELECT 1 FROM memory_batches b
+         WHERE b.job_id=j.id AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+          AND EXISTS(
+           SELECT 1 FROM json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) cov
+           WHERE json_extract(cov.value,'$.id')=CAST(e.value AS TEXT)
+            AND NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(cov.value,'$.state'),'')='needs_context')
+          )
+        )
+       ) THEN 2 ELSE -2 END
+      )
+    END rank
+   FROM job_meta jm`).all(JSON.stringify(candidateJobIds)) as Array<{id:string;rank:number}>;
+  for(const row of rankRows)jobRanks.set(row.id,Number(row.rank));
+
+  const pendingSources=new Set<string>();
+  if(authorizations&&[...groups.values()].some(group=>group.sources.length>0)){
+   const pendingRows=this.store.db.prepare(`SELECT DISTINCT a.source_id FROM memory_input_authorizations a
+    WHERE a.authorized=1 AND a.revoked_at IS NULL AND a.job_id IS NULL
+    ${requests?'AND NOT EXISTS(SELECT 1 FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id=a.source_id AND r.input_key=a.input_key AND r.scope=a.scope AND r.job_id IS NOT NULL)':''}`).all() as Array<{source_id:string}>;
+   for(const row of pendingRows)pendingSources.add(row.source_id);
+  }
+
+  const summaries:Array<{id:string;updatedAt:string;rank:number}>=[];
+  for(const group of groups.values()){
+   let rank=-2;
+   for(const jobId of group.jobIds){
+    const value=jobRanks.get(jobId)??2;
+    if(value>rank)rank=value;
+   }
+   if(group.sources.some(source=>pendingSources.has(source))&&2>rank)rank=2;
+   summaries.push({id:group.id,updatedAt:group.updatedAt,rank});
+  }
+  return summaries;
+ }
+
+ private cardStats(group:MemoryGroupEntry,captureIds:string[]=[]){
+  const db=this.store.db,sources=group.sources;
+  const requests=this.has('material_memory_requests')&&this.has('material_heads'),authorizations=this.has('memory_input_authorizations');
+  const assigned=requests?`OR EXISTS(SELECT 1 FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id=a.source_id AND r.input_key=a.input_key AND r.scope=a.scope AND r.job_id IS NOT NULL)`:'';
+  const sourceManifest=authorizations&&sources.length?`SELECT json_array(a.source_id,a.input_key) item_key,CASE WHEN a.job_id IS NULL AND NOT (0 ${assigned}) THEN 'waiting' ELSE NULL END state FROM memory_input_authorizations a WHERE a.source_id IN (SELECT value FROM json_each(?)) AND a.authorized=1 AND a.revoked_at IS NULL`:"SELECT NULL item_key,NULL state WHERE 0";
+  const requestManifest=requests&&sources.length?`SELECT json_array(h.source_id,r.input_key) item_key,NULL state FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id IN (SELECT value FROM json_each(?)) AND r.auto_authorized=1`:"SELECT NULL item_key,NULL state WHERE 0";
+  const imported=authorizations&&captureIds.length?`SELECT json_array(a.source_id,a.input_key) item_key,'waiting' state FROM memory_input_authorizations a WHERE a.authorized=1 AND a.revoked_at IS NULL AND a.job_id IS NULL AND a.capture_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM job_items i WHERE i.ref=a.capture_id ${this.has('material_evidence_dependencies')?"OR EXISTS(SELECT 1 FROM material_evidence_dependencies d WHERE d.anchor_id=i.ref AND d.evidence_id=a.capture_id)":''})`:"SELECT NULL item_key,NULL state WHERE 0";
+  const plans=!sources.length&&this.has('memory_input_plans')?`SELECT p.material_id||':pending' item_key,CASE WHEN s.status='cancelled' THEN 'cancelled' ELSE 'waiting' END state FROM memory_input_plans p JOIN selected s ON s.id=p.job_id WHERE coalesce(json_array_length(p.json,'$.resolvedInput.evidenceIds'),0)=0`:"SELECT NULL item_key,NULL state WHERE 0";
+  const pendingQuestion=authorityPendingQuestionSql(this.has('owner_questions'),authorizations,'j.id','c.batch_id','c.idx');
+  const jobIdsJson=JSON.stringify(group.jobIds);
+  // Resolve item keys in a shallow first pass so SQLite never hits its nested-view limit on continuations.
+  const baseRows=db.prepare(`WITH selected_ids(id) AS (SELECT value FROM json_each(?)),
+   selected AS MATERIALIZED (SELECT j.id,j.json FROM selected_ids s JOIN memory_jobs j ON j.id=s.id),
+   raw_evidence AS MATERIALIZED (SELECT j.id job_id,CAST(e.value AS TEXT) ref,min(CAST(e.key AS INTEGER)) ordinal FROM selected j,json_each(j.json,'$.evidenceIds') e GROUP BY j.id,CAST(e.value AS TEXT)),
+   pins AS MATERIALIZED (SELECT j.id job_id,CAST(p.key AS INTEGER) ordinal,json_extract(p.value,'$.materialId') material_id,json_extract(p.value,'$.materialId')||':'||json_extract(p.value,'$.fingerprint') item_key,json_extract(p.value,'$.evidenceIds') evidence_ids FROM selected j,json_each(j.json,'$.materialInputs') p),
+   pin_evidence AS MATERIALIZED (SELECT p.job_id,p.ordinal,p.material_id,p.item_key,CAST(e.value AS TEXT) ref FROM pins p,json_each(p.evidence_ids) e),
+   first_pin AS MATERIALIZED (SELECT job_id,ref,material_id,item_key,row_number() OVER (PARTITION BY job_id,ref ORDER BY ordinal) choice FROM pin_evidence),
+   work_inputs AS MATERIALIZED (SELECT j.id job_id,CAST(w.key AS INTEGER) ordinal,json_extract(w.value,'$.materialId') material_id,json_extract(w.value,'$.ref') material_ref,json_array(json_extract(w.value,'$.sourceId'),json_extract(w.value,'$.inputKey')) item_key FROM selected j,json_each(j.json,'$.workPackage.inputs') w),
+   material_refs AS MATERIALIZED (SELECT j.id job_id,r.key ref,CAST(r.value AS TEXT) material_ref FROM selected j,json_each(j.json,'$.materialRefs') r),
+   work_matches AS MATERIALIZED (
+    SELECT p.job_id,p.ref,w.ordinal,w.item_key FROM pin_evidence p JOIN work_inputs w ON w.job_id=p.job_id AND w.material_id=p.material_id
+    UNION SELECT r.job_id,r.ref,w.ordinal,w.item_key FROM material_refs r JOIN work_inputs w ON w.job_id=r.job_id AND w.material_ref=r.material_ref
+   ),
+   first_work AS MATERIALIZED (SELECT job_id,ref,item_key,row_number() OVER (PARTITION BY job_id,ref ORDER BY ordinal) choice FROM work_matches),
+   grants AS MATERIALIZED (SELECT j.id job_id,json_array(json_extract(g.value,'$.sourceId'),json_extract(g.value,'$.inputKey')) item_key FROM selected j,json_each(${grantArraySql('j')}) g),
+   single_grant AS MATERIALIZED (SELECT job_id,min(item_key) item_key FROM grants GROUP BY job_id HAVING count(*)=1)
+   SELECT e.job_id,e.ref,fp.material_id,coalesce(w.item_key,g.item_key,fp.item_key,e.ref) item_key
+   FROM raw_evidence e
+   LEFT JOIN first_work w ON w.job_id=e.job_id AND w.ref=e.ref AND w.choice=1
+   LEFT JOIN single_grant g ON g.job_id=e.job_id
+   LEFT JOIN first_pin fp ON fp.job_id=e.job_id AND fp.ref=e.ref AND fp.choice=1
+   ORDER BY e.job_id,e.ordinal`).all(jobIdsJson) as Array<{job_id:string;ref:string;material_id:string|null;item_key:string}>;
+
+  let resolvedItems:Array<[string,string,string]>;
+  if(group.ancestors.length){
+   const byJobMaterial=new Map<string,Map<string,string>>();
+   for(const row of baseRows){
+    if(!row.material_id)continue;
+    let map=byJobMaterial.get(row.job_id);
+    if(!map){map=new Map();byJobMaterial.set(row.job_id,map);}
+    if(!map.has(row.material_id))map.set(row.material_id,row.item_key);
+   }
+   const ancestorsByJob=new Map<string,Array<[string,number]>>();
+   for(const [jobId,ancestorId,depth] of group.ancestors){
+    const list=ancestorsByJob.get(jobId)??[];
+    list.push([ancestorId,depth]);ancestorsByJob.set(jobId,list);
+   }
+   for(const list of ancestorsByJob.values())list.sort((a,b)=>b[1]-a[1]);
+   resolvedItems=baseRows.map(row=>{
+    let key=row.item_key;
+    if(row.material_id){
+     const chain=ancestorsByJob.get(row.job_id);
+     if(chain)for(const [ancestorId] of chain){
+      const inherited=byJobMaterial.get(ancestorId)?.get(row.material_id);
+      if(inherited){key=inherited;break;}
+     }
+    }
+    return [row.job_id,row.ref,key];
+   });
+  }else{
+   resolvedItems=baseRows.map(row=>[row.job_id,row.ref,row.item_key]);
+  }
+
+  const sql=`WITH selected_ids(id) AS (SELECT value FROM json_each(?)),
+   selected AS MATERIALIZED (
+    SELECT j.id,coalesce(json_extract(j.json,'$.createdAt'),j.created_at) created_at,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at,coalesce(json_extract(j.json,'$.status'),'queued') status,j.json
+    FROM selected_ids s JOIN memory_jobs j ON j.id=s.id
+   ),
+   job_items AS MATERIALIZED (
+    SELECT json_extract(value,'$[0]') job_id,json_extract(value,'$[1]') ref,json_extract(value,'$[2]') item_key
+    FROM json_each(?)
+   ),
+   leaf_batches AS MATERIALIZED (
+    SELECT b.id,b.job_id,b.json,${leafBatchRankSql('b')} rank
+    FROM selected s JOIN memory_batches b ON b.job_id=s.id
+    WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+   ),
+   coverage AS MATERIALIZED (
+    SELECT b.id batch_id,b.job_id,CAST(c.key AS INTEGER) idx,json_extract(c.value,'$.id') ref,
+     CASE WHEN json_extract(b.json,'$.status')='invalidated' THEN 'stale'
+      WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN CASE json_extract(c.value,'$.state') WHEN 'checked' THEN 'completed' WHEN 'no_candidates' THEN 'completed' WHEN 'needs_context' THEN 'needs_input' WHEN 'needs_owner_input' THEN 'needs_input' WHEN 'pending' THEN 'waiting' ELSE coalesce(json_extract(c.value,'$.state'),'waiting') END
+      ELSE CASE json_extract(b.json,'$.status') WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' WHEN 'running' THEN 'running' WHEN 'cancelled' THEN 'cancelled' ELSE 'waiting' END END state
+    FROM leaf_batches b,json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) c
+    WHERE NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(c.value,'$.state'),'')='needs_context')
+   ),
+   all_outputs(memory_id) AS (
+    SELECT CAST(o.value AS TEXT) FROM selected s,json_each(s.json,'$.memoryIds') o
+    UNION SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_batches b ON b.job_id=s.id,json_each(b.json,'$.memoryIds') o
+   ),
+   records AS (
+    SELECT i.item_key,CASE WHEN j.status='cancelled' AND coalesce(c.state,'')!='completed' THEN CASE WHEN ${pendingQuestion} THEN 'needs_input' ELSE 'cancelled' END ELSE coalesce(c.state,CASE WHEN NOT EXISTS(SELECT 1 FROM leaf_batches b WHERE b.job_id=j.id) AND j.status!='completed' THEN CASE j.status WHEN 'queued' THEN 'waiting' WHEN 'waiting_for_model' THEN 'needs_input' WHEN 'waiting_for_input' THEN 'needs_input' WHEN 'paused' THEN 'needs_input' WHEN 'pausing' THEN 'running' ELSE j.status END ELSE 'waiting' END) END state
+    FROM selected j JOIN job_items i ON i.job_id=j.id LEFT JOIN coverage c ON c.job_id=i.job_id AND c.ref=i.ref
+    UNION ALL ${sourceManifest} UNION ALL ${requestManifest} UNION ALL ${imported} UNION ALL ${plans}
+   ),
+   items AS (
+    SELECT item_key,CASE WHEN max(${publicRankSql('state')})>0 THEN max(${publicRankSql('state')}) WHEN count(state)=0 THEN 2 WHEN sum(${publicRankSql('state')}=-1)>0 THEN -1 WHEN min(${publicRankSql('state')})=-2 AND max(${publicRankSql('state')})=-2 THEN -2 ELSE 0 END rank
+    FROM records GROUP BY item_key
+   ),
+   states AS (
+    SELECT rank FROM items UNION ALL SELECT ${memoryRankSql('status')} FROM selected WHERE status!='completed'
+   )
+   SELECT (SELECT min(created_at) FROM selected) created_at,(SELECT max(updated_at) FROM selected) updated_at,
+    (SELECT count(*) FROM items) total,(SELECT count(*) FROM items WHERE rank=0) completed,(SELECT count(*) FROM items WHERE rank IN (3,4)) failed,(SELECT count(*) FROM items WHERE rank=5) needs_input,(SELECT count(*) FROM items WHERE rank=-2) excluded,
+    (SELECT CASE WHEN max(rank)>0 THEN max(rank) WHEN sum(rank=-1)>0 THEN -1 WHEN min(rank)=-2 AND max(rank)=-2 THEN -2 ELSE 0 END FROM states) rank,
+    (SELECT count(DISTINCT ref) FROM job_items) evidence,
+    (SELECT count(DISTINCT o.memory_id) FROM all_outputs o JOIN memories m ON m.id=o.memory_id) memories,
+    (SELECT count(*) FROM leaf_batches) branches,
+    (SELECT count(*) FROM leaf_batches b JOIN selected s ON s.id=b.job_id WHERE b.rank=6 AND s.status!='cancelled') running_branches,
+    (SELECT count(*) FROM leaf_batches WHERE rank=0) completed_branches,
+    (SELECT json_group_array('memory:'||id) FROM (SELECT id FROM selected ORDER BY created_at,id LIMIT 100)) operations`;
+  const params:unknown[]=[jobIdsJson,JSON.stringify(resolvedItems)];
+  if(authorizations&&sources.length)params.push(JSON.stringify(sources));
+  if(requests&&sources.length)params.push(JSON.stringify(sources));
+  if(authorizations&&captureIds.length)params.push(JSON.stringify(captureIds));
+  const row=db.prepare(sql).get(...(params as Parameters<ReturnType<typeof db.prepare>['get']>))!;
+  return {createdAt:String(row.created_at),updatedAt:String(row.updated_at),rank:Number(row.rank??2),total:Number(row.total),completed:Number(row.completed),failed:Number(row.failed),needsInput:Number(row.needs_input),excluded:Number(row.excluded),evidence:Number(row.evidence),memories:Number(row.memories),branches:Number(row.branches),runningBranches:Number(row.running_branches),completedBranches:Number(row.completed_branches),operations:JSON.parse(String(row.operations)) as string[]};
+ }
+
+ private memoryGroupData(id:string){
+  const group=this.memoryGroups().get(id);if(!group)return;
+  const jobs=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(JSON.stringify(group.jobIds)).map(row=>decodeMemoryJob(this.store,String(row.json)));
+  return {jobs,sources:group.sources};
+ }
+
  private memoryGroup(id:string,jobs:ActivityJob[],sources:string[]):WorkActivity {
   const importId=id.startsWith('memory-import:')?id.slice('memory-import:'.length):undefined,imported=importId?this.json<ImportJob>('import_jobs',importId):undefined;
   const items=new Map<string,WorkState[]>(),branches:WorkBranch[]=[],memories=new Set<string>(),evidence=new Set<string>(),operations:string[]=[],pending=new Set<string>();
@@ -50,7 +434,7 @@ export class ActivityProjection {
   // Authorizations are the input manifest, so inputs not yet assigned to jobs remain visible.
   if(!importId&&this.has('memory_input_authorizations'))for(const sourceId of sources)for(const row of this.store.db.prepare('SELECT input_key,scope,job_id,capture_id FROM memory_input_authorizations WHERE source_id=? AND authorized=1 AND revoked_at IS NULL').all(sourceId)){const key=receiptKey(sourceId,String(row.input_key));items.set(key,[]);if(!row.job_id&&!requests.some(request=>request.source_id===sourceId&&request.input_key===row.input_key&&request.scope===row.scope&&request.job_id))pending.add(key);if(row.capture_id)grantCaptures.set(String(row.capture_id),key);}
   for(const row of requests)if(sources.includes(String(row.source_id))&&row.auto_authorized)items.set(receiptKey(String(row.source_id),String(row.input_key)),[]);
-  const pendingQuestion=this.memoryIndex.pendingQuestionLookup();
+  const pendingQuestion=this.pendingQuestionLookup();
   for(const job of jobs){
    const batches=this.has('memory_batches')?this.store.db.prepare('SELECT json FROM memory_batches WHERE job_id=? ORDER BY idx').all(job.id).map(row=>decodeMemoryBatch(this.store,String(row.json))).filter(batch=>!batch.supersededBy?.length):[];
    operations.push('memory:'+job.id);job.evidenceIds.forEach(ref=>evidence.add(ref));job.memoryIds.forEach(ref=>memories.add(ref));
@@ -108,13 +492,16 @@ export class ActivityProjection {
   const artifacts:WorkArtifact[]=memories.size?[{id:id+':memories',kind:'memory',title:moteText('已保存 {0} 条记忆',memories.size),count:memories.size,ref:'memories'}]:[];
   return {id,kind:'memory',goal:imported?moteText('整理 {0} 的记忆',imported.name):sources.length?moteText('整理 {0} 的记忆',sources.map(source=>this.sourceName(source)).join(' · ')):jobs[0].workPackage?.goal??moteText('整理所选资料的记忆'),state:status,createdAt,updatedAt,progress,branches,artifacts,evidence:{count:evidence.size,refs:[...evidence].slice(0,50)},events:lifecycleEvents(id,status,createdAt,updatedAt),destination:'memories',technical:{operationIds:operations.slice(0,100)}};
  }
- private memoryList(id:string,sources:string[]):WorkActivity {
+
+ private memoryList(group:MemoryGroupEntry):WorkActivity {
+  const id=group.id,sources=group.sources;
   const imported=id.startsWith('memory-import:')?this.json<ImportJob>('import_jobs',id.slice('memory-import:'.length)):undefined;
-  const summary=this.memoryIndex.cardStats(id,sources,imported?.captureIds),status=({6:'running',5:'needs_input',4:'stale',3:'failed',2:'waiting',0:'completed','-1':'cancelled','-2':'excluded'} as Record<string,WorkState>)[summary.rank]??'waiting';
+  const summary=this.cardStats(group,imported?.captureIds),status=({6:'running',5:'needs_input',4:'stale',3:'failed',2:'waiting',0:'completed','-1':'cancelled','-2':'excluded'} as Record<string,WorkState>)[summary.rank]??'waiting';
   return {id,kind:'memory',goal:imported?moteText('整理 {0} 的记忆',imported.name):sources.length?moteText('整理 {0} 的记忆',sources.map(source=>this.sourceName(source)).join(' · ')):moteText('整理所选资料的记忆'),state:status,createdAt:summary.createdAt,updatedAt:summary.updatedAt,
    progress:{mode:'determinate',unit:'records',total:summary.total,completed:summary.completed,failed:summary.failed,needsInput:summary.needsInput,excluded:summary.excluded},branches:[],branchCounts:{total:summary.branches,running:summary.runningBranches,completed:summary.completedBranches},
    artifacts:summary.memories?[{id:id+':memories',kind:'memory',title:moteText('已保存 {0} 条记忆',summary.memories),count:summary.memories,ref:'memories'}]:[],evidence:{count:summary.evidence,refs:[]},events:[],destination:'memories',technical:{operationIds:summary.operations}};
  }
+
  private operation(operation:OperationSummary):WorkActivity {
   const id=operation.id,rawId=id.slice(id.indexOf(':')+1),createdAt=new Date(operation.createdAt).toISOString(),updatedAt=new Date(operation.updatedAt).toISOString();
   let status=state(operation.state),goal=moteText(goalKeys[operation.kind]??moteText('整理上下文')),progress:WorkProgress={mode:'semantic',stage:status==='completed'?'finished':status==='running'?'organizing':'preparing'},artifacts:WorkArtifact[]=[],events=lifecycleEvents(id,status,createdAt,updatedAt),refs:string[]=[],runId:string|undefined;
@@ -132,6 +519,7 @@ export class ActivityProjection {
   }
   return {id,kind:operation.kind,goal,state:status,createdAt,updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),...(runId?{runId}:{})},events,destination:id.startsWith('workflow:actions:')?'actions':destinations[operation.kind]??'timeline',technical:{operationIds:[id],...(runId?{runId}:{})}};
  }
+
  private delegated(id:string):WorkActivity {
   const reader=this.options.delegation!,work=reader.get(id),artifacts=reader.artifactMetadata(id),branches:WorkBranch[]=work.units.map(unit=>({id:unit.id,title:unit.title,state:state(unit.status),artifactIds:unit.artifactId?[unit.artifactId]:[]}));
   const eventTypes:Record<string,WorkEvent['type']>={started:'work.started',branch_started:'branch.started',branch_completed:'branch.completed',branch_attention:'work.needs_input',waiting:'plan.updated',resumed:'plan.updated',completed:'work.completed',cancelled:'work.cancelled',branch_linked:'plan.updated',branch_retried:'branch.replanned',branch_cancelled:'plan.updated','work.started':'work.started','branch.started':'branch.started','branch.completed':'branch.completed','branch.failed':'work.needs_input','work.waiting':'plan.updated','work.resumed':'plan.updated','work.completed':'work.completed','work.cancelled':'work.cancelled','plan.updated':'plan.updated','branch.retried':'branch.replanned','branch.cancelled':'plan.updated'};
@@ -142,6 +530,7 @@ export class ActivityProjection {
   // Public progress exposes branch identities, not copies of private answers.
   return {id:work.operationId,kind:base?.kind??'work',goal:work.goal,state:status,createdAt:work.createdAt,updatedAt:work.updatedAt,progress,branches,artifacts:[...(base?.artifacts??[]),...artifacts.map(artifact=>({id:artifact.id,kind:'result' as const,title:moteText('工作成果')}))],evidence:base?.evidence??{count:0,refs:[]},events:work.events.filter(event=>eventTypes[event.type]).map((event,index)=>({id:String(event.id??index),type:eventTypes[event.type],at:event.at,...(event.unitId?{branchId:event.unitId}:{}),...(event.message?{summary:event.message}:{})})),destination:base?.destination??'ask',technical:{operationIds:[work.operationId],...(base?.technical.runId?{runId:base.technical.runId}:{})}};
  }
+
  /** Exact host identities only. This deliberately reports partial coverage: historical
   * query reads and processors without durable relationships are not guessed from text. */
  private relatedScope(args:{materialId?:string;sourceId?:string}){
@@ -149,48 +538,71 @@ export class ActivityProjection {
   const materials=this.has('material_heads')?'SELECT h.id FROM material_heads h,related_scope s WHERE h.id=s.material_id OR s.source_id IS NOT NULL AND h.source_id=s.source_id':'SELECT NULL id WHERE 0';
   const members=this.has('material_members')?"SELECT substr(m.ref,9) id FROM material_members m JOIN related_materials h ON h.id=m.material_id WHERE m.kind='capture' AND m.ref LIKE 'capture:%'":'SELECT NULL id WHERE 0';
   const captures=this.has('captures')?"SELECT c.id FROM captures c,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(c.json,'$.provenance.sourceId')=s.source_id":'SELECT NULL id WHERE 0';
-  const jobs=["SELECT i.job_id FROM activity_memory_items i WHERE i.ref IN (SELECT id FROM related_captures)","SELECT a.job_id FROM activity_memory_sources a,related_scope s WHERE a.source_id=s.source_id"];
-  if(this.has('material_evidence'))jobs.push('SELECT i.job_id FROM activity_memory_items i JOIN material_evidence e ON e.id=i.ref JOIN related_materials m ON m.id=e.material_id');
-  if(this.has('material_memory_requests'))jobs.push('SELECT r.job_id FROM material_memory_requests r JOIN related_materials m ON m.id=r.material_id WHERE r.job_id IS NOT NULL');
   const imports=this.has('import_jobs')?" UNION SELECT 'import:'||j.id FROM import_jobs j,json_each(j.json,'$.captureIds') c WHERE c.value IN (SELECT id FROM related_captures)":'';
-  return {sql:`related_scope AS (SELECT ? material_id,? source_id),related_materials AS (${materials}),related_captures AS (${members} UNION ${captures}),related_jobs AS (${jobs.join(' UNION ')}),related_operations AS (
+  const baseCtes=`related_scope AS (SELECT ? material_id,? source_id),related_materials AS (${materials}),related_captures AS (${members} UNION ${captures})`;
+  const parameters:[string|null,string|null]=[args.materialId??null,args.sourceId??null];
+  const jobIds=new Set<string>();
+  if(this.has('memory_jobs')){
+   const jobQueries=[
+    "SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e WHERE CAST(e.value AS TEXT) IN (SELECT id FROM related_captures)",
+    `SELECT j.id job_id FROM memory_jobs j,json_each(${grantArraySql('j')}) g,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(g.value,'$.sourceId')=s.source_id`,
+   ];
+   if(this.has('material_evidence'))jobQueries.push("SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e JOIN material_evidence me ON me.id=CAST(e.value AS TEXT) JOIN related_materials m ON m.id=me.material_id");
+   if(this.has('material_memory_requests'))jobQueries.push('SELECT r.job_id FROM material_memory_requests r JOIN related_materials m ON m.id=r.material_id WHERE r.job_id IS NOT NULL');
+   for(const row of this.store.db.prepare(`WITH ${baseCtes},related_jobs AS (${jobQueries.join(' UNION ')}) SELECT DISTINCT job_id FROM related_jobs`).all(...parameters))jobIds.add(String(row.job_id));
+  }
+  return {
+   jobIds,
+   sql:`${baseCtes},related_operations AS (
     SELECT o.operation_id id FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id,related_scope s
-    WHERE json_extract(e.input,'$.materialId') IN (SELECT id FROM related_materials) OR json_extract(e.input,'$.sourceId')=s.source_id OR json_extract(e.input,'$.captureId') IN (SELECT id FROM related_captures)${imports})`,parameters:[args.materialId??null,args.sourceId??null]};
+    WHERE json_extract(e.input,'$.materialId') IN (SELECT id FROM related_materials) OR json_extract(e.input,'$.sourceId')=s.source_id OR json_extract(e.input,'$.captureId') IN (SELECT id FROM related_captures)${imports})`,
+   parameters,
+  };
  }
+
  page(args:{state?:'active'|'attention'|'completed';cursor?:number;limit?:number;materialId?:string;sourceId?:string}={}):WorkActivityPage {
-  const related=this.relatedScope(args),groups=this.memoryIndex.metadataSql(related?'SELECT job_id FROM related_jobs':undefined),persisted=Boolean(this.options.delegation&&this.has('delegation_works'));
+  const related=this.relatedScope(args),groups=this.memoryGroups(related?.jobIds,args.sourceId),memorySummaries=this.memoryGroupSummaries(groups),persisted=Boolean(this.options.delegation&&this.has('delegation_works'));
   const fallback=!persisted?this.options.delegation?.list().map(({id})=>{const work=this.options.delegation!.get(id);return {id:work.operationId,lookupId:id,updatedAt:work.updatedAt,rank:stateRank(work.status)};})??[]:[];
   const delegated=persisted?`SELECT json_extract(json,'$.operationId') id,id lookup_id,'delegation' category,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM delegation_works`:`SELECT json_extract(value,'$.id'),json_extract(value,'$.lookupId'),'delegation',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)`;
   const filter=args.state==='active'?'rank IN (2,6)':args.state==='attention'?'rank IN (3,4,5)':args.state==='completed'?'rank<=0':'1=1',start=args.cursor??0,limit=args.limit??20;
-  const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory AS (SELECT id,id lookup_id,'memory' category,updated_at,rank FROM (${groups.sql})), delegated(id,lookup_id,category,updated_at,rank) AS (${delegated}), operation_grouped AS (
+  const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory(id,lookup_id,category,updated_at,rank) AS (
+    SELECT json_extract(value,'$.id'),json_extract(value,'$.id'),'memory',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)
+   ), delegated(id,lookup_id,category,updated_at,rank) AS (${delegated}), operation_grouped AS (
     SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.active=1 AND (o.operation_id<'memory:' OR o.operation_id>='memory;') GROUP BY o.operation_id
    ), operation_projected AS (
     SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state FROM operation_grouped
    ), candidates AS (
     SELECT * FROM memory UNION ALL SELECT * FROM delegated UNION ALL
     SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM delegated d WHERE d.id=p.id))
-    SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),...groups.parameters,...(persisted?[]:[JSON.stringify(fallback)]),limit+1,start);
+    SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),JSON.stringify(memorySummaries),...(persisted?[]:[JSON.stringify(fallback)]),limit+1,start);
   const items=rows.slice(0,limit).map(row=>{
-   let work:WorkActivity;if(row.category==='memory')return this.memoryList(String(row.id),groups.sources.get(String(row.id))??[]);else if(row.category==='delegation')work=this.delegated(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
+   let work:WorkActivity;if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);else if(row.category==='delegation')work=this.delegated(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
    return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:[],evidence:{...work.evidence,refs:[]},events:[]};
   });
   return {items,nextCursor:rows.length>limit?start+limit:null,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
  }
+
  /** Only identifiers from persisted job/batch output receipts. Replanning a
   * batch does not erase an already-saved result. Content still requires its
   * own authorized Memory reader. */
  memoryResults(id:string,cursor:string|undefined,limit:number){
-  const summary=this.memoryIndex.summary(id);if(!summary)throw new StoreError('Work activity not found',404);
-  const jobs=JSON.stringify(this.memoryIndex.jobIds(id,summary.sources));
-  const from=`WITH selected(id) AS (SELECT value FROM json_each(?)), present(id) AS (
-   SELECT DISTINCT o.memory_id FROM selected s JOIN activity_memory_outputs o ON o.job_id=s.id JOIN memories m ON m.id=o.memory_id
+  const group=this.memoryGroups().get(id);if(!group)throw new StoreError('Work activity not found',404);
+  const jobs=JSON.stringify(group.jobIds);
+  const from=`WITH selected(id) AS (SELECT value FROM json_each(?)), raw_outputs(memory_id) AS (
+   SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_jobs j ON j.id=s.id,json_each(j.json,'$.memoryIds') o
+   UNION
+   SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_batches b ON b.job_id=s.id,json_each(b.json,'$.memoryIds') o
+  ), present(id) AS (
+   SELECT DISTINCT o.memory_id FROM raw_outputs o JOIN memories m ON m.id=o.memory_id
   )`;
   const total=Number(this.store.db.prepare(`${from} SELECT count(*) total FROM present`).get(jobs)!.total);
   const rows=this.store.db.prepare(`${from} SELECT id FROM present WHERE id>? ORDER BY id LIMIT ?`).all(jobs,cursor??'',limit+1).map(row=>String(row.id));
   const ids=rows.slice(0,limit);return {ids,total,nextCursor:rows.length>limit?ids[ids.length-1]:null};
  }
+
  detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const delegated=this.options.delegation?(this.has('delegation_works')?this.store.db.prepare("SELECT id FROM delegation_works WHERE json_extract(json,'$.operationId')=? OR id=? LIMIT 1").get(id,id.startsWith('work:')?id.slice(5):id):this.options.delegation.list().find(value=>this.options.delegation!.get(value.id).operationId===id||'work:'+value.id===id)):undefined;if(delegated)work=this.delegated(String(delegated.id));else {const group=this.memoryGroupData(id);work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
 }
+
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){
  const owner=(request:FastifyRequest)=>{if(isCollector(request))throw new StoreError('Owner access required',403);};
  app.get('/api/work-activity',async request=>{owner(request);return activity.page(z.object({state:z.enum(['active','attention','completed']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query));});

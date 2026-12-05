@@ -35,7 +35,7 @@ it.skipIf(process.platform!=='darwin'||!existsSync(chrome))('real Chrome native 
    const reopened=new DurableQueue(directory,cfg);await reopened.initialize();expect((await reopened.exportArchive()).records[0].event.id).toBe(record.id);
    collector=new Collector(cfg,reopened,'generated-unused-helper',()=>false,()=>{});await collector.upload(true);expect(reopened.stats().depth).toBe(0);
    const raw=await fetch(url+'/api/capture-browser/'+record.id,{headers:{authorization:'Bearer '+token}});expect(raw.status).toBe(200);expect((await raw.json()).ocrText).toContain('Visible generated article body');
-   const inspected=nextMessage();central!.send({type:'inspect'});const result=await inspected;expect(result.type).toBe('inspection');expect(result.materials.length).toBeGreaterThan(0);expect(result.materials[0].text).toContain('Visible generated article body');expect(result.memoryJobs).toBe(0);expect(result.activityGrants).toBe(0);
+   const inspected=nextMessage();central!.send({type:'inspect'});const result=await inspected;expect(result.type).toBe('inspection');expect(result.materials.length).toBeGreaterThan(0);expect(result.materials[0].text).toContain('Visible generated article body');expect(result.memoryJobs).toBe(0);
    collector.shutdown();hardware.appId='com.tencent.xinWeChat';hardware.appName='WeChat';
    const bounds={x:10,y:10,width:500,height:300};
    hardware.snapshot={appId:hardware.appId,appVersion:'4.1.15',activity:'',truncated:false,nodes:[

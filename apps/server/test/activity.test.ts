@@ -7,7 +7,9 @@ import Fastify from 'fastify';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {Operations} from '../src/operations.js';
-import {ActivityProjection,registerActivity,type ActivityDelegationReader} from '../src/activity.js';
+import {ActivityProjection,registerActivity,retireLegacyActivityState,type ActivityDelegationReader} from '../src/activity.js';
+import {parseConfigDocument,registerBuiltinDomains} from '../src/config.js';
+import {ConfigService} from '../src/config-service.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {MaterialMemoryWork} from '../src/material-memory-work.js';
@@ -81,16 +83,49 @@ test('formal file activity follows exact original and import membership and drop
  store.db.prepare('DELETE FROM captures WHERE id=?').run(original.id);
  const deleted=activity.page({materialId:material.id});assert.equal(deleted.items.length,0);assert.equal(deleted.relation?.coverage,'partial');
 });
-test('owner clarification counts as needs input in cards, branches and persisted legacy projections',t=>{
- const {store,activity}=fixture(t),ref='00000000-0000-4000-8000-000000000031';
+test('owner clarification counts as needs input in cards and branches, and legacy activity state retires idempotently',t=>{
+ const {store,engine,activity}=fixture(t),ref='00000000-0000-4000-8000-000000000031';
  const job=insertJob(store,{id:'generated-owner-wait',status:'completed',evidenceIds:[ref]});
  const batch=insertBatch(store,job.id,{id:'generated-owner-leaf',status:'completed',evidenceRanges:[{id:ref,offset:0,length:10}],coverage:[{id:ref,key:'generated-owner-key',offset:0,length:10,fingerprint:'a'.repeat(64),state:'needs_owner_input',memoryIds:[]}]});
  const assertQuestion=(projection:ActivityProjection)=>{const card=projection.page({state:'attention'}).items.find(item=>item.id==='memory:'+job.id)!;assert.ok(card);assert.equal(card.state,'needs_input');assert.equal(card.progress.mode==='determinate'&&card.progress.needsInput,1);assert.equal(card.progress.mode==='determinate'&&card.progress.completed,0);const detail=projection.detail(card.id);assert.equal(detail.progress.mode==='determinate'&&detail.progress.needsInput,1);assert.equal(detail.branches[0].state,'needs_input');assert.equal(detail.branches[0].progress?.mode==='determinate'&&detail.branches[0].progress.needsInput,1);};
  assertQuestion(activity);
- store.db.prepare("UPDATE activity_memory_coverage SET state='needs_owner_input' WHERE batch_id=?").run(batch.id);store.db.prepare('UPDATE activity_memory_batches SET rank=0 WHERE id=?').run(batch.id);
- store.db.exec("DROP TRIGGER activity_memory_batch_update;CREATE TRIGGER activity_memory_batch_update AFTER UPDATE OF json ON memory_batches BEGIN UPDATE activity_memory_coverage SET state='needs_owner_input' WHERE batch_id=new.id; END;");
+ // Seed legacy shadow projection tables/triggers, automatic-activity tables, settings, meters, and a pending step.
+ store.db.exec(`CREATE TABLE activity_memory_jobs(id TEXT PRIMARY KEY);
+  CREATE TABLE activity_memory_batches(id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES activity_memory_jobs(id));
+  CREATE TABLE activity_memory_coverage(batch_id TEXT PRIMARY KEY,state TEXT NOT NULL);
+  CREATE TABLE activity_input_grants(capture_id TEXT PRIMARY KEY);
+  CREATE TABLE activity_batches(scope_key TEXT PRIMARY KEY);
+  CREATE TABLE activity_intake_receipts(capture_id TEXT PRIMARY KEY);
+  CREATE TABLE activity_structured_heads(stream_key TEXT PRIMARY KEY);
+  INSERT INTO activity_memory_jobs VALUES('${job.id}');
+  INSERT INTO activity_memory_batches VALUES('${batch.id}','${job.id}');
+  INSERT INTO activity_memory_coverage VALUES('${batch.id}','needs_owner_input');
+  INSERT INTO activity_input_grants VALUES('${ref}');
+  INSERT INTO settings(key,value) VALUES('activity-permission-epoch','legacy'),('activity-permission-policy','{"enabled":true,"modelProfileId":null}');
+  CREATE TRIGGER activity_memory_batch_update AFTER UPDATE OF json ON memory_batches BEGIN UPDATE activity_memory_coverage SET state='needs_owner_input' WHERE batch_id=new.id; END;
+  CREATE TEMP TRIGGER activity_memory_job_insert AFTER INSERT ON memory_jobs BEGIN SELECT 1; END;`);
+ const legacyStep='legacy-activity-step',now=Date.now();
+ store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state,attempts,available_at,error,fence,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',0,0,NULL,NULL,0,?,?)").run(legacyStep,'workflow:activity:legacy','activity.understand','semantic',JSON.stringify({scopeKey:'legacy',epoch:'legacy',generation:1}),now,now);
+ store.db.prepare('INSERT OR IGNORE INTO execution_operation_steps(operation_id,step_id,active) VALUES(?,?,1)').run('workflow:activity:legacy',legacyStep);
  const reopened=new ActivityProjection(store,new Operations(store));assertQuestion(reopened);
+ assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'activity_memory_%' OR name IN ('activity_input_grants','activity_batches','activity_intake_receipts','activity_structured_heads')").get()!.n,0,'all legacy tables and main triggers are dropped');
+ assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'activity_memory_%'").get()!.n,0,'all legacy temp triggers are dropped');
+ assert.equal(store.db.prepare("SELECT count(*) n FROM settings WHERE key IN ('activity-permission-epoch','activity-permission-policy')").get()!.n,0,'legacy permission settings are deleted');
+ assert.equal(engine.get(legacyStep)?.state,'cancelled');assert.equal(engine.get(legacyStep)?.error,'activity_retired');
+ // Idempotent second retirement leaves the clean vault untouched.
+ retireLegacyActivityState(store);
  store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.coverage[0].state','no_candidates') WHERE id=?").run(batch.id);assert.equal(reopened.page({state:'completed'}).items.find(item=>item.id==='memory:'+job.id)?.progress.mode,'determinate');assert.equal(reopened.page({state:'attention'}).items.some(item=>item.id==='memory:'+job.id),false);
+});
+test('legacy mote.yaml files containing the retired activity domain still load cleanly',async t=>{
+ const parsed=parseConfigDocument('version: 1\nrevision: 3\nactivity:\n  enabled: true\n  modelProfileId: default\n');
+ assert.equal('activity' in parsed,false,'retired activity domain is stripped on load');
+ assert.throws(()=>parseConfigDocument('version: 1\nrevision: 3\nunknownLegacyDomain:\n  enabled: true\n'),'genuinely unknown domains are still rejected');
+ const directory=mkdtempSync(join(tmpdir(),'mote-legacy-activity-config-'));
+ const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,activity:{enabled:true,modelProfileId:null}},watch:false});
+ t.after(async()=>{await service.close();rmSync(directory,{recursive:true,force:true});});
+ registerBuiltinDomains(service);
+ const view=await service.initialize();
+ assert.equal(view.domains.some(domain=>domain.id==='activity'),false);
 });
 test('formal material receipts count one record across synthetic evidence, partial ranges, scopes and replanning',t=>{
  const {store,activity}=fixture(t),materials=new MaterialStore(store),work=new MaterialMemoryWork(store,materials);
@@ -155,7 +190,7 @@ test('Activity pagination hydrates only selected public goals in a thousand-job 
  payloadRows=0;const second=activity.page({state:'completed',cursor:first.nextCursor!,limit:5});assert.equal(second.items[0].id,'memory:history-0994');assert.equal(payloadRows,0);assert.equal(new Set([...first.items,...second.items].map(item=>item.id)).size,10);
  store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated') WHERE id='leaf-history-0999'").run();
  const attention=activity.page({state:'attention',limit:5});assert.equal(attention.items[0].id,'memory:history-0999');assert.equal(attention.items[0].state,'stale','incremental metadata responds to product invalidation');
- store.logicalBytes();assert.ok(store.tableBytes('activity_memory_jobs')>0);
+ store.logicalBytes();assert.ok(store.tableBytes('memory_jobs')>0);assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'activity_memory_%'").get()!.n,0);assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_temp_master WHERE name LIKE 'activity_memory_%'").get()!.n,0);
 });
 
  test('a selected source with a thousand completed jobs reads no private job or batch payloads for its list card',t=>{

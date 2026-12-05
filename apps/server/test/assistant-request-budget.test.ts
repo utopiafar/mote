@@ -89,7 +89,7 @@ test('assistant follow-up with many backing originals completes through the real
  t.diagnostic(JSON.stringify({requests:f.requests.length,window:272000,outputReserve:128000,minimumHeadroom:Math.min(...f.requests.map(body=>272000-128000-estimateSerializedTokens(body).tokens))}));
 });
 
-test('the owner HTTP retry after restart resumes a settled automatic follow-up with its existing task, batch and trigger',async t=>{
+test('owner retry after restart resumes a settled automatic follow-up with its existing task, batch and trigger',async t=>{
  const f=await fixture(t);let service=f.node.featureServices.assistantFollowup;
  let now=Date.now()+60001;(f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
@@ -97,32 +97,25 @@ test('the owner HTTP retry after restart resumes a settled automatic follow-up w
  const legacy=t.mock.method(service,'prepareQuery',input=>input);
  await service.tick(f.node.assistantChanges);
  const task=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup'").get()!;assert.ok(task);
- const batch=service.progress(String(task.id)).batch!.task.id;
+ const taskId=String(task.id),batch=service.progress(taskId).batch!.task.id;
  const failed=await wait(f,batch);assert.equal(failed.task.state,'failed');assert.equal(failed.items[0].error,'processing_limit');assert.equal(f.requests.length,0,'the oversized effective request never reaches the provider');
  await service.tick(f.node.assistantChanges);
  legacy.mock.restore();
  await f.restart();service=f.node.featureServices.assistantFollowup;
- const path='/api/assistant/followups/'+task.id,query=new URLSearchParams({scope:JSON.stringify({kind:'all'})});
- assert.equal((await f.node.app.inject({method:'GET',url:path+'?'+query})).statusCode,401);
- assert.equal((await f.node.app.inject({method:'GET',url:path+'?'+new URLSearchParams({scope:JSON.stringify({kind:'selection',evidenceIds:[]})}),headers})).statusCode,404);
- const before=await f.node.app.inject({method:'GET',url:path+'?'+query,headers});assert.equal(before.statusCode,200,before.body);const view=before.json();
+ assert.throws(()=>service.retryView(taskId,{kind:'selection',evidenceIds:[]}),{statusCode:404});
+ const view=service.retryView(taskId,{kind:'all'});
  assert.equal(view.task.state,'blocked');assert.deepEqual(view.allowedActions,['retry']);assert.equal(view.batch.task.id,batch);
- const payload={expectedRevision:view.task.revision,scope:view.scope};
- const {invitation}=f.node.connections.invite({serverUrl:'https://generated.invalid',label:'Generated collector'},'collector');
- const collector=await f.node.connections.redeem({code:invitation.code,deviceId:'generated-collector',deviceName:'Generated collector',platform:'android'}),collectorHeaders={authorization:'Bearer '+collector.token};
- assert.equal((await f.node.app.inject({method:'GET',url:path+'?'+query,headers:collectorHeaders})).statusCode,403);
- assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers:collectorHeaders,payload})).statusCode,403);
- assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload:{...payload,scope:{kind:'selection',evidenceIds:[]}}})).statusCode,409);
+ assert.throws(()=>service.retry(taskId,view.task.revision,{kind:'selection',evidenceIds:[]},f.node.assistantChanges),{statusCode:409});
  f.node.modelAuthorization.command({action:'off',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
- assert.deepEqual((await f.node.app.inject({method:'GET',url:path+'?'+query,headers})).json().allowedActions,[]);
- assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload})).statusCode,409);
+ assert.deepEqual(service.retryView(taskId,{kind:'all'}).allowedActions,[]);
+ assert.throws(()=>service.retry(taskId,view.task.revision,view.scope,f.node.assistantChanges),{statusCode:409});
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
- assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload:{...payload,expectedRevision:payload.expectedRevision-1}})).statusCode,409);
- const retried=await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload});assert.equal(retried.statusCode,202,retried.body);
- assert.equal(retried.json().task.id,task.id);assert.equal(retried.json().batch.task.id,batch);
- assert.equal((await f.node.app.inject({method:'POST',url:path+'/retry',headers,payload})).statusCode,409,'a lost command response cannot reset the same retry a second time');
+ assert.throws(()=>service.retry(taskId,view.task.revision-1,view.scope,f.node.assistantChanges),{statusCode:409});
+ const retried=service.retry(taskId,view.task.revision,view.scope,f.node.assistantChanges);
+ assert.equal(retried.task.id,taskId);assert.equal(retried.batch.task.id,batch);
+ assert.throws(()=>service.retry(taskId,view.task.revision,view.scope,f.node.assistantChanges),{statusCode:409},'a lost command response cannot reset the same retry a second time');
  assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
- const after=await f.node.app.inject({method:'GET',url:path+'?'+query,headers});assert.equal(after.statusCode,200,after.body);assert.equal(after.json().task.state,'succeeded');assert.deepEqual(after.json().allowedActions,[]);
+ const after=service.retryView(taskId,{kind:'all'});assert.equal(after.task.state,'succeeded');assert.deepEqual(after.allowedActions,[]);
  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?').get(batch)!.state,'succeeded','the settled change record resumes and completes with its saved follow-up');
  assert.equal(f.requests.length,2,'retry uses one fresh bounded native turn with no replay of prior work');
  assert.equal(failed.items[0].attempts,1);assert.equal(f.node.batchProcessing.progress(batch).items[0].attempts,1,'the existing explicit owner retry resets its bounded attempt budget');
@@ -205,7 +198,7 @@ test('withdrawal after the native context read rejects the late answer and the o
   const deleted=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+f.originalId,headers});assert.equal(deleted.statusCode,200,deleted.body);
   release();await f.node.executor.drain(progress.items.map(item=>item.id));
   assert.equal(f.node.batchProcessing.progress(progress.task.id).task.state,'stale');
-  const retry=await f.node.app.inject({method:'POST',url:`/api/assistant/followups/${task.id}/retry`,headers,payload:{expectedRevision:task.revision,scope:{kind:'all'}}});assert.equal(retry.statusCode,409);
+  assert.throws(()=>f.node.featureServices.assistantFollowup.retry(task.id,task.revision,{kind:'all'},f.node.assistantChanges),{statusCode:409});
   assert.equal(f.node.featureServices.assistantCards.page({scope:{kind:'all'}}).items.length,0);
   const rows=f.node.store.db.prepare('SELECT state,input_json,result_json FROM task_records WHERE operation_id=?').all(task.operationId);assert.ok(rows.length>=3);
   for(const row of rows){assert.equal(row.state,'stale');assert.equal(row.input_json,null);assert.equal(row.result_json,null);}

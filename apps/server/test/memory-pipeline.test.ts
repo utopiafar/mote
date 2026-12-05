@@ -65,7 +65,7 @@ test('unchanged authorization-wait wakes do not rewrite jobs or reorder Activity
  assert.equal(waiting().length,20);assert.ok(waiting().every(step=>step.state==='waiting'&&step.error==='background_model_authorization_required'&&step.attempts===0&&Number(step.available_at)>Date.now()));
  const flush=async()=>{await nextTurn();await node.executor.tick();await nextTurn();};
  await flush();
- const snapshot=()=>node.store.db.prepare('SELECT j.id,j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id ORDER BY j.id').all().map(row=>({...row}));
+ const snapshot=()=>node.store.db.prepare("SELECT j.id,j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j ORDER BY j.id").all().map(row=>({...row}));
  const before=snapshot();assert.equal(before.length,20);
  const updated:string[]=[],prepare=node.store.db.prepare.bind(node.store.db);let fullReads=0;
  const spy=t.mock.method(node.store.db,'prepare',(sql:string)=>{
@@ -99,7 +99,7 @@ test('a second batch starting while one already runs still rewrites the job and 
  const storedStatus=()=>String(JSON.parse(String((store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id) as {json:string}).json)).status);
  while(releases.length<1||storedStatus()!=='running')await nextTurn();
  assert.equal(pipeline.get(job.id).runningBatches,1,'the first batch occupies the only slot while the second waits');
- const snapshot=()=>store.db.prepare('SELECT j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id WHERE j.id=?').get(job.id) as {json:string;updated_at:string};
+ const snapshot=()=>store.db.prepare("SELECT j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j WHERE j.id=?").get(job.id) as {json:string;updated_at:string};
  const before=snapshot();assert.equal(JSON.parse(before.json).status,'running');
  const updated:string[]=[],prepare=store.db.prepare.bind(store.db);
  const spy=t.mock.method(store.db,'prepare',(sql:string)=>{
@@ -128,7 +128,7 @@ test('the first refresh of a job persisted without derived counters does not wri
  const job=pipeline.create({evidenceIds:[a.id]}),done=pipeline.run(job.id);
  const storedStatus=()=>String(JSON.parse(String((store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id) as {json:string}).json)).status);
  while(storedStatus()!=='running')await nextTurn();
- const snapshot=()=>store.db.prepare('SELECT j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id WHERE j.id=?').get(job.id) as {json:string;updated_at:string};
+ const snapshot=()=>store.db.prepare("SELECT j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j WHERE j.id=?").get(job.id) as {json:string;updated_at:string};
  // Simulate a job row persisted before the derived counters existed; the first
  // refresh afterwards must not count as job activity.
  store.db.prepare("UPDATE memory_jobs SET json=json_remove(json,'$.runningBatches','$.pendingBatches') WHERE id=?").run(job.id);
@@ -171,7 +171,7 @@ test('a batch update rolled back with its transaction leaves no transition signa
  spy.mock.restore();
  const batchStatus=()=>String(JSON.parse(String((store.db.prepare('SELECT json FROM memory_batches WHERE job_id=?').get(job.id) as {json:string}).json)).status);
  assert.equal(batchStatus(),'failed','the rollback must restore the persisted batch status');
- const snapshot=()=>store.db.prepare('SELECT j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id WHERE j.id=?').get(job.id) as {json:string;updated_at:string};
+ const snapshot=()=>store.db.prepare("SELECT j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j WHERE j.id=?").get(job.id) as {json:string;updated_at:string};
  const before=snapshot();
  const updated:string[]=[];
  const spy2=t.mock.method(store.db,'prepare',(sql:string)=>{
@@ -217,7 +217,7 @@ test('an owner reply rolled back inside its real reply transaction leaves no tra
  assert.ok(pending);
  const batches=()=>node.store.db.prepare("SELECT json FROM memory_batches WHERE job_id=? ORDER BY idx").all(job.id).map(row=>JSON.parse(String((row as {json:string}).json)));
  assert.ok(batches().every(batch=>batch.status==='completed'),'the dormant question keeps its completed batch');
- const snapshot=()=>node.store.db.prepare('SELECT j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id WHERE j.id=?').get(job.id) as {json:string;updated_at:string};
+ const snapshot=()=>node.store.db.prepare("SELECT j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j WHERE j.id=?").get(job.id) as {json:string;updated_at:string};
  const before=snapshot();
  // The real reply transaction invalidates the completed batch via the material
  // declaration, saves it back to completed through the continuation link, then a
@@ -280,7 +280,7 @@ test('overlapping owner replies preserve the first committed batch transition wh
  const questions=(await api('GET','/api/owner-questions?operationId='+encodeURIComponent('memory:'+job.id))).json().items;
  assert.equal(questions.length,2);assert.notEqual(questions[0].materialId,questions[1].materialId);
  const batch=()=>JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(job.batches[0].id)!.json));
- const snapshot=()=>node.store.db.prepare('SELECT j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id WHERE j.id=?').get(job.id) as {json:string;updated_at:string};
+ const snapshot=()=>node.store.db.prepare("SELECT j.json,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at FROM memory_jobs j WHERE j.id=?").get(job.id) as {json:string;updated_at:string};
  const before=snapshot(),originalStamp=batch().transitionStamp,updated:string[]=[],prepare=node.store.db.prepare.bind(node.store.db);
  let receipts=0,committedStamp:string|undefined;
  const spy=t.mock.method(node.store.db,'prepare',(sql:string)=>{

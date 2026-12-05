@@ -31,7 +31,6 @@ try{
     const search=await fetch(hostUrl+'/api/materials?'+new URLSearchParams({kind:'mote.ui-page-object',query:'Generated original paragraph two'}),{headers});assert.equal(search.status,200);assert.ok((await search.json() as {items:{id:string}[]}).items.some(item=>item.id===material.id));
     const anchors=node.materials.evidenceIds(material.ref),evidence=await node.featureServices.archiveReader.evidence({ids:anchors});assert.ok(evidence.some(record=>record.ocrText.includes(marker)),'actual read-only query reader must expose the generated Android evidence');
     assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_jobs').get()!.n,0);assert.equal(node.materials.list({kind:'mote.activity'}).items.length,0);
-    assert.equal(node.store.db.prepare('SELECT reason FROM activity_intake_receipts WHERE capture_id=?').get(capture.id)!.reason,'activity_disabled');
     const page=capture.metadata!.uiPage!;assert.equal(page.version,3);if(page.version!==3)throw Error('Expected current Android named fields');
     writeFileSync(resultPath,JSON.stringify({ok:true,provenance:'actual_android_http_upload',captureId:capture.id,materialId:material.id,version:page.version,fieldCount:page.objects[0]!.fields.length,memberCount:material.memberCount,queryEvidenceIds:evidence.map(record=>record.id),rawRead:true,materialRead:true,searchable:true,noMemoryJobs:true}),{mode:0o600});succeeded=true;break;
   }

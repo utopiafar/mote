@@ -26,7 +26,7 @@ process.on('message',message=>{if((message as {type?:string}).type==='inspect')v
   await yieldTurn();
  }
  const materials=node.materials.list({query:'Visible generated article body',kind:'mote.ui-page-object'}).items;
- process.send?.({type:'inspection',wechatMaterials:node.materials.list({query:'Generated repeated message',kind:'mote.ui-page-object'}).items.map(m=>({id:m.id,text:node.materials.read(m.ref).text})),materials:materials.map(m=>({id:m.id,text:node.materials.read(m.ref).text})),memoryJobs:node.store.db.prepare('SELECT count(*) n FROM memory_jobs').get()!.n,activityGrants:node.store.db.prepare('SELECT count(*) n FROM activity_input_grants').get()!.n});
+ process.send?.({type:'inspection',wechatMaterials:node.materials.list({query:'Generated repeated message',kind:'mote.ui-page-object'}).items.map(m=>({id:m.id,text:node.materials.read(m.ref).text})),materials:materials.map(m=>({id:m.id,text:node.materials.read(m.ref).text})),memoryJobs:node.store.db.prepare('SELECT count(*) n FROM memory_jobs').get()!.n});
  }finally{await inFlight;}
 })().catch(error=>{process.send?.({type:'failure',error:String(error)});});});
 process.once('SIGTERM',()=>void node.app.close().finally(()=>process.exit(0)));

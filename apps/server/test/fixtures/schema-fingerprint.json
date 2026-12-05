@@ -13,41 +13,6 @@
     },
     {
       "type": "index",
-      "name": "activity_memory_batch_jobs",
-      "fingerprint": "c238a1c9c1834cd66568e0379d50c7483bc93806e0d4f336df1dba8ebd419cbc"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_continuation_roots",
-      "fingerprint": "64f1551c37e92f600b70bb8aa8e74fc83fabd15967ac04fea72ff88f803599b7"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_coverage_refs",
-      "fingerprint": "93f88a5cbc2464bb987e331760a74ab0a1bc3a4988becff37845644c0604eb48"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_item_keys",
-      "fingerprint": "e2964cb450d1e2d31d7d20681cbbb461ccdf5e9651ac23f262c5275fba3f6ded"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_jobs_import",
-      "fingerprint": "c5d7e5a07856c8fad36d1ebf29a2c743b4a9066cc30e0e371693eb9f698c4300"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_jobs_recent",
-      "fingerprint": "37680412690af6c66d9b4e9854ce683c1e6a35d2f5c1261738e4faa6394fc0ec"
-    },
-    {
-      "type": "index",
-      "name": "activity_memory_source_jobs",
-      "fingerprint": "acf1812cf63c49969be470c0a4c001bcf10bd178c54d603dd31486de0e26fe9c"
-    },
-    {
-      "type": "index",
       "name": "artifact_input_observation",
       "fingerprint": "c731c638e7dd2569a66cce877fb438b85c3fe3b512bc8cc161be17b48be54dca"
     },
@@ -780,71 +745,6 @@
       "type": "table",
       "name": "action_targets",
       "fingerprint": "1a1a9d70f26da2eec6d3fb095afa8cf39fcbec209f8a0bde9b4a7f8d76a00d76"
-    },
-    {
-      "type": "table",
-      "name": "activity_batches",
-      "fingerprint": "1a0789a049b02e8ba00298052e78ea793ab8b23816195c9d3daf6a99c6d71b76"
-    },
-    {
-      "type": "table",
-      "name": "activity_input_grants",
-      "fingerprint": "79ca6dc4b93e4655e1917df6a6a9ba0b25672c379e5efe50f6e4c13b0e46c4cb"
-    },
-    {
-      "type": "table",
-      "name": "activity_intake_receipts",
-      "fingerprint": "865b3cd66e94248b7cfcd995711deda3c152397147eded9e4a6ea9742e1a8981"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_batches",
-      "fingerprint": "75500d8b11e2d260d7639f402373a4423ff928ef715d1c19bb7100776a8a0f31"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_continuations",
-      "fingerprint": "e2cbc6402da6afd99aeb453691936bff400a97f394fae111e2dd2eafd622316f"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_coverage",
-      "fingerprint": "314eeda0975c09262e46a8d1f5f8cbc0c707f9a23d289e6274a09f37db43c1bc"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_items",
-      "fingerprint": "f6403375867836e6adc4ad4999c2f39b431ceaf4aef824ca64a63e3274ada9c1"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_jobs",
-      "fingerprint": "c32e95b9cda20fa4e3634e65fdc45733b0802d42f98268c4962bc3a96acd75bc"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_outputs",
-      "fingerprint": "dfaff62bf1162a3b0957c685221119417961c89f99237ae8134a6546827495ee"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_source_links",
-      "fingerprint": "e9a56cf64f2131b834a15ad8db7e16c4149e4a058b5b30210d30765d82fb2772"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_source_nodes",
-      "fingerprint": "74316bfc2ac9e9d235a5d96f9cd917577b14a265db3a1e416073b738c2cd4a85"
-    },
-    {
-      "type": "table",
-      "name": "activity_memory_sources",
-      "fingerprint": "c65ec27a1db0e332d2d729b5598b017445de605cb40597b2f9b6964ed519946c"
-    },
-    {
-      "type": "table",
-      "name": "activity_structured_heads",
-      "fingerprint": "7f39018b022bca5877020e1a7615814cd90979e63b5ac8ac40aedac8d33429be"
     },
     {
       "type": "table",
