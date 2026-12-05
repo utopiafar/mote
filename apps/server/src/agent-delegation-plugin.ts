@@ -1,12 +1,9 @@
 import {createHash} from 'node:crypto';
-import type {AgentAnswer, ContextRecord, HostControlChannel, QueryInput} from '@mote/agent';
-import type {ExecutionGrant,ExecutionStep} from './execution-engine.js';
+import type {AgentAnswer, ContextRecord, QueryInput} from '@mote/agent';
+import type {ExecutionStep} from './execution-engine.js';
 import {DelegationRuntime, type DelegationWork} from './delegation-runtime.js';
 import type {QueryWorkspace} from './delegation-protocol.js';
 import {combineSourceContextDependencies} from './source-context-lineage.js';
-
-export const AGENT_DELEGATION_PLUGIN_ID = 'mote.agent-delegation' as const;
-export const AGENT_DELEGATION_PLUGIN_VERSION = '1' as const;
 
 function executionTrace(step: ExecutionStep) {
   return {operationId:step.operationId, taskKey:createHash('sha256').update(step.id).digest('hex'), attempt:step.attempts};
@@ -23,14 +20,6 @@ export type AgentDelegationOptions<T extends Pick<AgentAnswer, 'answer' | 'citat
   onTrace?: QueryInput['onTrace'];
   onResearchFailure?: (context: ResearchFailureContext, error: unknown) => void;
 };
-
-export interface AgentDelegationPlugin {
-  readonly id: typeof AGENT_DELEGATION_PLUGIN_ID;
-  readonly version: typeof AGENT_DELEGATION_PLUGIN_VERSION;
-  /** The same Host tool channel the coordinator receives; children never do. */
-  channel(workId: string, grant?: ExecutionGrant): HostControlChannel;
-  register(): void;
-}
 
 /** The only production binding from DelegationRuntime to QueryAgent. The
  * coordinator receives controls through QueryInput.hostControlChannel; child
@@ -105,21 +94,5 @@ export function registerQueryDelegation<T extends Pick<AgentAnswer, 'answer' | '
       return {...result, sourceContextDependencies: runtime.sourceContextDependencies(work.id)};
     },
     commit: (work, result) => options.commit?.(work, result as T),
-  });
-}
-
-/** One idempotent Host composition for a DelegationRuntime. The runtime owns
- * registration disposal; this plugin adds no second lifecycle. */
-export function createAgentDelegationPlugin<T extends Pick<AgentAnswer, 'answer' | 'citations'> & Partial<Pick<AgentAnswer, 'evidenceDependencies' | 'sourceContextDependencies'>>>(runtime: DelegationRuntime, options: AgentDelegationOptions<T>): AgentDelegationPlugin {
-  let registered = false;
-  return Object.freeze({
-    id: AGENT_DELEGATION_PLUGIN_ID,
-    version: AGENT_DELEGATION_PLUGIN_VERSION,
-    channel: (workId: string, grant?: ExecutionGrant) => runtime.controlChannel(workId, grant),
-    register() {
-      if (registered) return;
-      registerQueryDelegation(runtime, options);
-      registered = true;
-    },
   });
 }

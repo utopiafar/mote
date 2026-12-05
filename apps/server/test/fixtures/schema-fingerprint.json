@@ -368,11 +368,6 @@
     },
     {
       "type": "index",
-      "name": "execution_resource_owners",
-      "fingerprint": "d4698a3492de613ea83bb86f809377f4fe21fb78275d6187481f220a5e04d0d9"
-    },
-    {
-      "type": "index",
       "name": "file_artifact_capture_kind",
       "fingerprint": "8b01055f471a50f8abe4aceb43a7c390ae4105d651cd31a535fcf4754d983c96"
     },
@@ -1300,11 +1295,6 @@
       "type": "table",
       "name": "execution_operation_steps",
       "fingerprint": "2dfdad3fd292fdc961af32127b52c5a772219f74277dc41d65958c286eb35803"
-    },
-    {
-      "type": "table",
-      "name": "execution_resources",
-      "fingerprint": "bee08fc42a72d5064895db5f703ce110f5a23037bd2fe3d89a81073eca1e3edc"
     },
     {
       "type": "table",

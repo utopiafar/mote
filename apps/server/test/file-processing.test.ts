@@ -901,13 +901,18 @@ test('file call defaults are generous while an explicit call budget does not cap
  const provider=new HttpTranscriptionProvider(),f=await fixture(t,{settings:{endpoint:endpoint+'/transcribe',localEndpoint:endpoint+'/transcribe',timeoutMs:1000},
   transcribe:(input:any)=>provider.transcribe(input),
   diarize:(input:any)=>requestLocalJson(endpoint+'/diarize',{method:'POST',headers:{'Content-Length':String(input.file.sizeBytes),'X-Mote-Processing-Timeout-Ms':String(input.settings.timeoutMs)},body:input.readOriginal(),signal:input.signal,requireOfflineExecution:true})});
+ const recordedResources:Array<{name:string;resourceKeys:string[]}>=[];
+ const originalRunStep=ExecutionEngine.prototype.runStep;
+ t.mock.method(ExecutionEngine.prototype,'runStep',function(this:ExecutionEngine,options:Parameters<ExecutionEngine['runStep']>[0]){
+  if(options.kind==='file-step'&&options.resourceKeys?.length)recordedResources.push({name:String(options.input.name),resourceKeys:[...options.resourceKeys]});
+  return originalRunStep.call(this,options);
+ });
  const started=performance.now();await f.processing.tick();
  assert.ok(performance.now()-started>1000,'the generated ASR + diarization journey exceeds the former overall deadline');
  assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.deepEqual(requests,['/transcribe','/diarize']);
  assert.deepEqual(headers,{'/transcribe':'1000','/diarize':'1000'},'explicit legacy values protect individual calls');
  assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
- const resources=f.store.db.prepare("SELECT json_extract(e.input,'$.name') name,r.resource_key FROM execution_steps e JOIN execution_resources r ON r.step_id=e.id WHERE e.kind LIKE 'file-step.%'").all();
- assert.equal(resources.length,2);assert.deepEqual(resources.map(r=>r.name).sort(),['diarize','extract']);assert.equal(resources[0].resource_key,resources[1].resource_key,'ASR and diarization share actual worker capacity; alignment does not');
+ assert.equal(recordedResources.length,2);assert.deepEqual(recordedResources.map(r=>r.name).sort(),['diarize','extract']);assert.deepEqual(recordedResources[0].resourceKeys,recordedResources[1].resourceKeys,'ASR and diarization share actual worker capacity; alignment does not');
 });
 
 test('25 uploaded recordings survive repeated real HTTP busy responses, share durable waiting and finish after restart',async t=>{

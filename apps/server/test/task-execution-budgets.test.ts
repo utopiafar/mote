@@ -35,3 +35,20 @@ test('a task-specific active execution timeout still fences an uncooperative lat
  assert.equal(runs.step('bounded')!.state,'failed');assert.equal(runs.step('bounded')!.error,'timeout');
  late.resolve('late');await runs.wait('bounded');await turn();assert.deepEqual(outputs,[]);
 });
+
+test('external cancellation through another engine on the same vault aborts and settles RunExecution.wait without polling',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-run-external-cancel-')),store=new Store(directory),engine=new ExecutionEngine(store),external=new ExecutionEngine(store),entered=deferred();
+ const runs=new RunExecution(store,'insight',{project:()=>{},commit:()=>{},failure:()=>{}},{executor:engine});
+ t.after(async()=>{await runs.stop();await external.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ let aborted=false;
+ runs.start('ext-cancel',signal=>new Promise((_,reject)=>{
+  entered.resolve();
+  signal.addEventListener('abort',()=>{aborted=true;reject(signal.reason??new Error('aborted'));},{once:true});
+ }));
+ await entered.promise;
+ const waiting=runs.wait('ext-cancel');
+ external.cancel('insight:ext-cancel');
+ await waiting;
+ assert.equal(aborted,true);
+ assert.equal(runs.step('ext-cancel')!.state,'cancelled');
+});

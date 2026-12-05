@@ -276,3 +276,41 @@ test('nested stop effects follow the outer commit once, discard rollback wakes a
  afterCommit();assert.equal(wakes,1,'the returned cleanup is consumed once');
  release();await running;assert.equal(commits,0);assert.equal(engine.get(id)!.state,'cancelled');
 });
+
+test('in-memory resource locks serialize cross-pool steps and legacy execution_resources is dropped on reopen',async t=>{
+ const {dir,store,engine}=await fixture(t);
+ // Simulate an older epoch-7 DB that still has execution_resources + index.
+ store.db.exec('CREATE TABLE IF NOT EXISTS execution_resources(step_id TEXT NOT NULL,resource_key TEXT NOT NULL,PRIMARY KEY(step_id,resource_key)); CREATE INDEX IF NOT EXISTS execution_resource_owners ON execution_resources(resource_key,step_id);');
+ await engine.close();
+ const reopened=new ExecutionEngine(store);t.after(()=>reopened.close());
+ assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('execution_resources','execution_resource_owners')").get(),undefined,'legacy execution_resources table and index are dropped on open');
+ let releaseA!:()=>void,enterA!:()=>void;const heldA=new Promise<void>(r=>releaseA=r),enteredA=new Promise<void>(r=>enterA=r);
+ const started:string[]=[];
+ reopened.register({kind:'pool.a',pool:'pool-a',concurrency:()=>2,validate:()=>true,resourceKeys:()=>['shared-key'],execute:async()=>{started.push('a');enterA();await heldA;return null;},commit:()=>{}});
+ reopened.register({kind:'pool.b',pool:'pool-b',concurrency:()=>2,validate:()=>true,resourceKeys:()=>['shared-key'],execute:async()=>{started.push('b');return null;},commit:()=>{}});
+ const a=reopened.enqueue('op-a','pool.a',{}),b=reopened.enqueue('op-b','pool.b',{});
+ const runA=reopened.drain([a]);await enteredA;
+ await reopened.tick();
+ assert.deepEqual(started,['a'],'second pool cannot claim shared resource while first pool holds it');
+ releaseA();await runA;await reopened.drain([b]);
+ assert.deepEqual(started,['a','b']);assert.equal(reopened.get(b)!.state,'succeeded');
+
+ // Cross-engine exclusion on the same vault + throwing resourceKeys on stale step never crashes tick().
+ const second=new ExecutionEngine(store);t.after(()=>second.close());
+ let releaseCross!:()=>void,enterCross!:()=>void;const heldCross=new Promise<void>(r=>releaseCross=r),enteredCross=new Promise<void>(r=>enterCross=r);
+ const crossStarted:string[]=[];
+ reopened.register({kind:'cross.a',pool:'cross-a',concurrency:()=>2,validate:()=>true,resourceKeys:()=>['vault-shared'],execute:async()=>{crossStarted.push('engine1');enterCross();await heldCross;return null;},commit:()=>{}});
+ second.register({kind:'cross.b',pool:'cross-b',concurrency:()=>2,validate:()=>true,resourceKeys:()=>['vault-shared'],execute:async()=>{crossStarted.push('engine2');return null;},commit:()=>{}});
+ let staleRecipeRemoved=false;
+ reopened.register({kind:'stale.resource',pool:'stale-pool',concurrency:()=>1,validate:()=>!staleRecipeRemoved,resourceKeys:()=>{if(staleRecipeRemoved)throw new Error('Removed recipe plugin');return ['unrelated'];},execute:async()=>null,commit:()=>{}});
+ const c1=reopened.enqueue('op-c1','cross.a',{}),c2=second.enqueue('op-c2','cross.b',{}),staleId=reopened.enqueue('op-stale','stale.resource',{});
+ const runC1=reopened.drain([c1]);await enteredCross;
+ staleRecipeRemoved=true;
+ await second.tick();
+ assert.deepEqual(crossStarted,['engine1'],'a second ExecutionEngine on the same vault respects held resource exclusion');
+ await reopened.drain([staleId]);
+ assert.equal(reopened.get(staleId)!.state,'stale','throwing resourceKeys on a stale candidate retires it cleanly instead of aborting tick()');
+ releaseCross();await runC1;await second.drain([c2]);
+ assert.deepEqual(crossStarted,['engine1','engine2']);assert.equal(second.get(c2)!.state,'succeeded');
+ void dir;
+});

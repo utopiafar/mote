@@ -212,25 +212,30 @@ export class BackgroundModelAuthorization {
     for(const row of rows)if(row.source_id)sources.add(String(row.source_id));
     return sources;
   }
-  private readStepOverrides():Record<string,'manual'|'automatic'>{
+  private readStepOverrides():Record<string,string>{
     if(!this.hasTable('settings'))return {};
     const raw=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(STEP_OVERRIDES_KEY)?.value;
     if(typeof raw!=='string')return {};
     try{const parsed=JSON.parse(raw);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{};}catch{return {};}
   }
-  private stepOverride(stepId:string):'manual'|'automatic'|undefined{
+  private stepOverride(stepId:string):string|undefined{
     const value=this.readStepOverrides()[stepId];
-    return value==='manual'||value==='automatic'?value:undefined;
+    return value==='manual'||value==='automatic'||typeof value==='string'&&value.startsWith('batch:')?value:undefined;
   }
-  private saveStepOverride(stepId:string,kind:'manual'|'automatic'){
+  private saveStepOverride(stepId:string,value:string){
     if(!this.hasTable('settings'))return;
     const overrides=this.readStepOverrides();
     if(this.hasTable('execution_steps')){
       const active=new Set(this.store.db.prepare("SELECT id FROM execution_steps WHERE state IN ('waiting','running','blocked','failed')").all().map(row=>String(row.id)));
-      for(const id of Object.keys(overrides))if(id!==stepId&&!active.has(id))delete overrides[id];
+      const exists=new Set(this.store.db.prepare('SELECT id FROM execution_steps').all().map(row=>String(row.id)));
+      for(const [id,entry] of Object.entries(overrides)){
+        if(id===stepId)continue;
+        if(entry.startsWith('batch:')){if(!exists.has(id))delete overrides[id];}
+        else if(!active.has(id))delete overrides[id];
+      }
     }
-    if(overrides[stepId]===kind)return;
-    overrides[stepId]=kind;
+    if(overrides[stepId]===value)return;
+    overrides[stepId]=value;
     this.store.db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(STEP_OVERRIDES_KEY,JSON.stringify(overrides));
   }
   private isAutomaticMemoryJob(jobId:string):boolean{
@@ -244,13 +249,15 @@ export class BackgroundModelAuthorization {
   }
   private persistedStepWork(step:ExecutionStep):Work|undefined{
     const input=step.input as Record<string,unknown>;
+    const override=this.stepOverride(step.id);
     if(isBatchStepKind(step.kind)){
       const batchId=String(input.batchId??'');
-      if(input.automatic===true)return {id:'batch:'+batchId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:this.batchSourceIds(batchId)};
-      if(input.automatic===false)return {id:'batch:'+batchId,kind:'manual',roots:[],connections:this.available()};
+      const workId=override?.startsWith('batch:')?override:'batch:'+batchId;
+      const sourceBatchId=workId.slice('batch:'.length);
+      if(input.automatic===true)return {id:workId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:this.batchSourceIds(sourceBatchId)};
+      if(input.automatic===false)return {id:workId,kind:'manual',roots:[],connections:this.available()};
       return undefined;
     }
-    const override=this.stepOverride(step.id);
     if(isMemoryStepKind(step.kind)&&step.operationId.startsWith('memory:')&&this.hasTable('memory_jobs')){
       const jobId=step.operationId.slice('memory:'.length);
       const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
@@ -481,6 +488,7 @@ export class BackgroundModelAuthorization {
     const id=this.stepAuthority(parentId),work=id?this.works.get(id):undefined;
     if(!id||!work)throw pending();
     this.assert(work);this.bindStep(childId,id);
+    if(id.startsWith('batch:'))this.saveStepOverride(childId,id);
   }
   bindCurrentStep(step:ExecutionStep){return this.transaction(()=>this.captureStep(step));}
   renewOwnerRetryAuthority(step:ExecutionStep){

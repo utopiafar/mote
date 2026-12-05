@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {ProviderFailure} from '@mote/shared';
-import {PluginHost} from '@mote/plugin-host';
+import type {PluginScope} from '@mote/plugin-api/contracts';
 import {ConfigService} from '../src/config-service.js';
 import {ExecutionSettings,executionSettingsSchema} from '../src/execution-settings.js';
 import {ExecutionFailure,type ExecutionHandler,type ExecutionGrant} from '../src/execution-engine.js';
@@ -25,11 +25,18 @@ import {sha256} from '../src/evidence-store.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
 import {createAuthorizationPlatform} from '../src/plugins/authorization-platform.js';
-import {centralServices} from '../src/plugins/central-contracts.js';
-import {createExecutionPlatform,createExecutionHandlersFactory,createExecutionPlatformFactory,executionPlatformContribution,executionPlatformDeclaration} from '../src/plugins/execution-platform.js';
+import {createExecutionPlatform} from '../src/plugins/execution-platform.js';
 
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>{resolve=done;});return {promise,resolve};};
-const identity=(id:string)=>({packageId:'generated.'+id,installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID(),host:{kind:'central' as const,id:'generated-execution-host'}});
+const createScope=()=>{
+  const controller=new AbortController(),cleanups:Array<()=>void|Promise<void>>=[];
+  const scope:PluginScope={
+    get signal(){return controller.signal;},
+    assertCurrent(){if(controller.signal.aborted)throw new Error('Scope closed');},
+    defer(cleanup){cleanups.push(cleanup);},
+  };
+  return {scope,async close(reason='revoked'){if(controller.signal.aborted)return;controller.abort(reason);for(const fn of cleanups.reverse())await fn();}};
+};
 const base:ExecutionHandler={kind:'generated.execution',pool:'generated.execution',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async step=>step.id,commit:()=>{}};
 async function fixture(t:TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-execution-platform-'));
@@ -39,11 +46,16 @@ async function fixture(t:TestContext){
   let now=Date.now(),vault=createVaultPlatformAssembly({dataDir:directory});await vault.prepare();
   let authorization=createAuthorizationPlatform({ownerToken:'generated-execution-owner'},{vault,availableModelConnections:()=>[model]});await authorization.prepare();
   let platform=createExecutionPlatform({vault,settings,modelAuthorization:authorization.trusted().modelAuthorization,clock:()=>now});await platform.prepare();platform.start();
-  let host=new PluginHost({kind:'central',id:'generated-execution-host'});
-  const install=(handlers:readonly ExecutionHandler[])=>host.install({identity:identity('handlers'),contributions:[{id:'generated-handlers',apiVersion:'1'}],factory:createExecutionHandlersFactory(platform,handlers)});
-  t.after(async()=>{for(const close of dependents.reverse())await close();await host.close();await platform.close();await authorization.close();await config.close();await vault.close();rmSync(directory,{recursive:true,force:true});});
-  return {directory,config,settings,model,install,beforeClose(close:()=>Promise<unknown>){dependents.push(close);},get platform(){return platform;},get host(){return host;},get authorization(){return authorization;},get store(){return vault.store;},get vault(){return vault;},advance(ms:number){now+=ms;},
-    async restart(){await host.close();await platform.close();await authorization.close();await vault.close();vault=createVaultPlatformAssembly({dataDir:directory});await vault.prepare();authorization=createAuthorizationPlatform({ownerToken:'generated-execution-owner'},{vault,availableModelConnections:()=>[model]});await authorization.prepare();platform=createExecutionPlatform({vault,settings,modelAuthorization:authorization.trusted().modelAuthorization,clock:()=>now});await platform.prepare();platform.start();host=new PluginHost({kind:'central',id:'generated-execution-host'});},
+  let scopes:ReturnType<typeof createScope>[]=[];
+  const install=async(handlers:readonly ExecutionHandler[])=>{
+    const handle=createScope();scopes.push(handle);
+    const binding=platform.handlersForAssembly(handle.scope);
+    try{for(const handler of handlers)binding.register(handler);return handle;}
+    catch(error){await handle.close('failed');throw error;}
+  };
+  t.after(async()=>{for(const close of dependents.reverse())await close();for(const s of scopes.reverse())await s.close('shutdown');await platform.close();await authorization.close();await config.close();await vault.close();rmSync(directory,{recursive:true,force:true});});
+  return {directory,config,settings,model,install,beforeClose(close:()=>Promise<unknown>){dependents.push(close);},get platform(){return platform;},get authorization(){return authorization;},get store(){return vault.store;},get vault(){return vault;},advance(ms:number){now+=ms;},
+    async restart(){for(const s of scopes.reverse())await s.close('restart');scopes=[];await platform.close();await authorization.close();await vault.close();vault=createVaultPlatformAssembly({dataDir:directory});await vault.prepare();authorization=createAuthorizationPlatform({ownerToken:'generated-execution-owner'},{vault,availableModelConnections:()=>[model]});await authorization.prepare();platform=createExecutionPlatform({vault,settings,modelAuthorization:authorization.trusted().modelAuthorization,clock:()=>now});await platform.prepare();platform.start();},
   };
 }
 
@@ -119,15 +131,16 @@ test('the actual SourcePipeline serializes work into the owned engine and publis
   await runtime.close();assert.equal(f.platform.trusted().executor.closed,false);await materials.index?.close();
 });
 
-test('H04 owns the restart factory and guards the flat public port without publishing raw handler authority',async t=>{
-  const f=await fixture(t);await f.platform.close();const owner=identity('execution-owner');
+test('execution platform guards the flat public submission port without publishing raw handler authority',async t=>{
+  const f=await fixture(t);await f.platform.close();
   const platform=createExecutionPlatform({vault:f.vault,settings:f.settings,modelAuthorization:f.authorization.trusted().modelAuthorization});
-  const handle=await f.host.install({identity:owner,contributions:[executionPlatformDeclaration],restartRequired:true,factory:createExecutionPlatformFactory(platform)});
-  let committed=0;await f.host.install({identity:identity('public-submission-handler'),contributions:[{id:'generated-public-handler',apiVersion:'1'}],factory:createExecutionHandlersFactory(platform,[{...base,commit:()=>{committed++;}}])});
-  const lease=await f.host.acquire(centralServices.execution,{service:centralServices.execution,provider:{scope:owner,contributionId:executionPlatformDeclaration.id},revision:0});const retained=lease.value;
-  assert.equal(retained.get('generated-absent'),undefined);assert.equal(f.host.snapshot().contributions[0].restartRequired,true);assert.equal(executionPlatformContribution.provides.length,1);assert.equal('store' in retained,false);assert.equal('register' in retained,false);
+  await platform.prepare();platform.start();
+  const scope=createScope();
+  let committed=0;platform.handlersForAssembly(scope.scope).register({...base,commit:()=>{committed++;}});
+  const retained=platform.submission;
+  assert.equal(retained.get('generated-absent'),undefined);assert.equal('store' in retained,false);assert.equal('register' in retained,false);
   const id=retained.enqueue('generated:public-contract',base.kind,{revision:1});await retained.drain([id]);assert.equal(retained.get(id)?.state,'succeeded');assert.equal(committed,1);
-  await handle.close('restart');assert.throws(()=>retained.get('generated-absent'),{code:'dependency_unavailable'});assert.equal(f.store.db.isOpen,true);assert.ok(f.store.stats());
+  await platform.stop('restart');assert.throws(()=>retained.get('generated-absent'),{statusCode:503});assert.equal(f.store.db.isOpen,true);assert.ok(f.store.stats());
 });
 
 

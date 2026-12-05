@@ -8,7 +8,7 @@ import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
 import {AgentYieldError,HOST_DELEGATION_CONTROL_DEFINITIONS} from '@mote/agent';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
-import {createAgentDelegationPlugin,registerQueryDelegation} from '../src/agent-delegation-plugin.js';
+import {registerQueryDelegation} from '../src/agent-delegation-plugin.js';
 import {DelegationRuntime,DelegationPlanningError,type DelegationCoordinatorContext} from '../src/delegation-runtime.js';
 
 function fixture(t:any,concurrency=2,options:ConstructorParameters<typeof Store>[1]={}){const directory=mkdtempSync(join(tmpdir(),'mote-delegation-')),store=new Store(directory,options),engine=new ExecutionEngine(store),runtime=new DelegationRuntime(store,engine,{concurrency:()=>concurrency,autoPump:false});t.after(async()=>{await runtime.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});return {store,engine,runtime};}
@@ -121,7 +121,7 @@ test('formal anchor invalidation removes private delegated replay context before
 
 test('query workers receive no controls and independent scoped contexts',async t=>{
  const {runtime}=fixture(t);const seen:Parameters<Parameters<typeof registerQueryDelegation>[1]['query']>[0][]=[],answer={answer:'Generated answer',citations:[],trace:[],runId:'fixture'};
- createAgentDelegationPlugin(runtime,{query:async input=>{seen.push(input);if(input.hostControlChannel&&seen.length===1){await input.hostControlChannel.execute('delegation_submit',{units:[{...proposal('a','context.research'),input:{question:'Generated subquestion'}}]});await input.hostControlChannel.execute('delegation_yield',{});throw new AgentYieldError();}return answer;}}).register();
+ registerQueryDelegation(runtime,{query:async input=>{seen.push(input);if(input.hostControlChannel&&seen.length===1){await input.hostControlChannel.execute('delegation_submit',{units:[{...proposal('a','context.research'),input:{question:'Generated subquestion'}}]});await input.hostControlChannel.execute('delegation_yield',{});throw new AgentYieldError();}return answer;}});
  runtime.start({id:'query-work',profileId:'query',goal:'Generated task',input:{question:'Generated question',conversation:{turns:[],omittedTurns:0},taskContext:{turns:[]}},scope:{deviceId:'selected'},allowedCapabilities:['context.research']});await settle(runtime,'query-work');assert.equal(seen.length,3);assert.equal(seen[1].hostControlChannel,undefined);assert.equal(seen[1].conversation,undefined);assert.equal(seen[1].taskContext,undefined);assert.equal(seen[1].deviceId,'selected');assert.equal(seen[1].question,'Generated subquestion');
 });
 
@@ -233,4 +233,20 @@ test('closing after work admission fences its queued engine wake before storage 
   await new Promise<void>(resolve=>setImmediate(resolve));
   assert.equal(ticks,0,'the closed runtime cannot wake the executor against closed storage');assert.equal(calls,0);
  }finally{await runtime.close();await engine.close();if(!dbClosed)store.close();rmSync(directory,{recursive:true,force:true});}
+});
+
+test('event-driven wait resolves immediately on work transitions and honors AbortSignal without polling',async t=>{
+ const {runtime}=fixture(t);let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve);
+ runtime.registerCoordinator({id:'ev',execute:async()=>{await gate;return 'done';}});
+ runtime.start({id:'ev-work',profileId:'ev',goal:'Generated event wait',input:{},allowedCapabilities:[]});
+ const abort=new AbortController();
+ const aborted=assert.rejects(runtime.wait('ev-work',abort.signal),/aborted/i);
+ abort.abort(new Error('aborted immediately'));
+ await aborted;
+ const waiting=runtime.wait('ev-work');
+ const t0=performance.now();
+ release();
+ const settled=await waiting;
+ assert.equal(settled.status,'succeeded');
+ assert.ok(performance.now()-t0<200,'wait resolves via work notification instead of waiting for fallback polling');
 });

@@ -2,6 +2,8 @@ import {ProviderFailure} from '@mote/shared';
 import {linkOperation,publishStepOperationChanges,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
 import {installExecutionSchema} from './execution-schema.js';
 import {randomUUID,createHash} from 'node:crypto';
+import {realpathSync} from 'node:fs';
+import {resolve} from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -49,11 +51,31 @@ export interface ExecutionHandler {
 }
 type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>boolean;resourceKeys?:string[];admit?:()=>ExecutionFailure|undefined;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>void;read:()=>T|undefined;project:(step:ExecutionStep)=>void;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
 type Row={id:string;operation_id:string;kind:string;pool:string;input:string;state:ExecutionState;attempts:number;available_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number};
-type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean};
+type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
 const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.error?{error:row.error}:{})});
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const interrupted=new Error('Execution interrupted');
+
+const vaultHeldResources=new Map<string,Map<string,string>>();
+const vaultActiveSteps=new Map<string,Map<string,number>>();
+const stepRevocationListeners=new Map<string,Set<(stepId:string)=>void>>();
+function vaultKey(store:Store):string{
+ try{return realpathSync(store.directory);}catch{return resolve(store.directory);}
+}
+/** Subscribe to cross-engine step cancellation/failure notifications on the same vault. */
+export function onExecutionStepRevoked(store:Store,listener:(stepId:string)=>void):()=>void{
+ const key=vaultKey(store);
+ let set=stepRevocationListeners.get(key);
+ if(!set){set=new Set();stepRevocationListeners.set(key,set);}
+ set.add(listener);
+ return ()=>{set.delete(listener);if(!set.size)stepRevocationListeners.delete(key);};
+}
+function notifyStepRevoked(vaultId:string,stepId:string){
+ const set=stepRevocationListeners.get(vaultId);
+ if(!set)return;
+ for(const listener of [...set])try{listener(stepId);}catch{/* Listeners never affect durable state. */}
+}
 
 /** Single-process Central executor: owns durable steps, admission, retry,
  * cancellation, in-memory fairness, and per-attempt commit fences. */
@@ -64,6 +86,7 @@ export class ExecutionEngine {
  private handlers=new Map<string,ExecutionHandler>();
  private admissions=new Map<string,ExecutionPoolAdmission>();
  private active=new Map<string,ActiveExecution>();
+ private readonly vaultId:string;
  private fairnessSeq=new Map<string,number>();
  private fairnessLast=new Map<string,Map<string,number>>();
  private stopping=false;
@@ -93,6 +116,7 @@ export class ExecutionEngine {
  private scheduled:ReturnType<typeof setImmediate>|undefined;
  private failureReceiptWriteFailures=0;
  constructor(readonly store:Store,private now=Date.now){
+  this.vaultId=vaultKey(store);
   installExecutionSchema(store.db);
  }
  get closed(){return this.stopping;}
@@ -123,6 +147,54 @@ export class ExecutionEngine {
    }
   }
  }
+ private markVaultActive(stepId:string){
+  let map=vaultActiveSteps.get(this.vaultId);
+  if(!map){map=new Map();vaultActiveSteps.set(this.vaultId,map);}
+  map.set(stepId,(map.get(stepId)??0)+1);
+ }
+ private unmarkVaultActive(stepId:string){
+  const map=vaultActiveSteps.get(this.vaultId);
+  if(!map)return;
+  const next=(map.get(stepId)??0)-1;
+  if(next>0)map.set(stepId,next);
+  else{map.delete(stepId);if(!map.size)vaultActiveSteps.delete(this.vaultId);}
+ }
+ private isVaultActiveStep(stepId:string):boolean{
+  return (vaultActiveSteps.get(this.vaultId)?.get(stepId)??0)>0;
+ }
+ private heldResourceMap(create=false):Map<string,string>|undefined{
+  let map=vaultHeldResources.get(this.vaultId);
+  if(!map&&create){map=new Map();vaultHeldResources.set(this.vaultId,map);}
+  return map;
+ }
+ private resourceKeysFor(step:ExecutionStep,handler:ExecutionHandler):string[]{
+  const keys=handler.resourceKeys?.(step);
+  return keys?.length?[...new Set(keys)]:[];
+ }
+ private hasResourceConflict(stepId:string,keys:readonly string[]):boolean{
+  const held=this.heldResourceMap();
+  if(!held||!held.size)return false;
+  for(const key of keys){
+   const owner=held.get(key);
+   if(owner!==undefined&&owner!==stepId)return true;
+  }
+  return false;
+ }
+ private acquireResources(stepId:string,entry:ActiveExecution,keys:readonly string[]){
+  if(!keys.length)return;
+  const held=this.heldResourceMap(true)!;
+  entry.resources=[...keys];
+  for(const key of entry.resources)held.set(key,stepId);
+ }
+ private releaseResources(stepId:string,entry:ActiveExecution){
+  if(!entry.resources.length)return;
+  const held=this.heldResourceMap();
+  if(held){
+   for(const key of entry.resources)if(held.get(key)===stepId)held.delete(key);
+   if(!held.size)vaultHeldResources.delete(this.vaultId);
+  }
+  entry.resources=[];
+ }
  /** Safe resource projection: no goals, evidence, provider credentials or prose. */
  poolSnapshot(pool:string){
   const lanes=this.admissions.has(pool)?['background','interactive'] as const:['background'] as const;
@@ -143,7 +215,6 @@ export class ExecutionEngine {
    const step=this.get(id)!;if(step.kind!==kind||JSON.stringify(step.input)!==json)throw new StoreError('Execution identity conflict',409);
    if(!existing)this.modelAuthority?.captureStep(step);
    if(options.initial&&!existing){const seed=options.initial;db.prepare('UPDATE execution_steps SET state=?,attempts=?,available_at=?,error=? WHERE id=?').run(seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id);}
-   for(const key of new Set(handler.resourceKeys?.(step)??[]))if(!db.prepare('SELECT 1 FROM execution_resources WHERE step_id=? AND resource_key=?').get(id,key)){db.prepare('INSERT INTO execution_resources VALUES(?,?)').run(id,key);}
    for(const dep of options.dependencies??[])db.prepare('INSERT OR IGNORE INTO execution_dependencies VALUES(?,?)').run(id,dep);
    linkOperation(this.store,operationId,id,options);handler.project?.(this.get(id)!);if(own)db.exec('COMMIT');return id;
   }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
@@ -211,7 +282,7 @@ export class ExecutionEngine {
   if(alias){this.store.db.prepare('UPDATE execution_cancellation_aliases SET cancelled=1 WHERE alias_id=?').run(id);id=String(alias.step_id);}
   const db=this.store.db;
   const changed=db.prepare("UPDATE execution_steps SET state='cancelled',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state!='succeeded'").run(reason,this.now(),id).changes;
-  if(changed)publishStepOperationChanges(db,id);
+  if(changed){publishStepOperationChanges(db,id);this.localEffect(()=>queueMicrotask(()=>notifyStepRevoked(this.vaultId,id)));}
   if(abortLocal)this.abortLocal(id);this.project(id);
  }
  /** Stable operation identities can revoke the currently active resumable
@@ -225,8 +296,10 @@ export class ExecutionEngine {
  fail(id:string,code:string,context?:FailureContext){
   if(!/^[a-z][a-z0-9_]{0,80}$/.test(code))throw new StoreError('Invalid execution failure code',400);
   const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-  try{if(db.prepare("UPDATE execution_steps SET state='failed',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','failed','cancelled','stale')").run(code,this.now(),id).changes){const step=this.get(id)!;this.retainFailure(step,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);publishStepOperationChanges(db,id);}this.project(id);if(own)db.exec('COMMIT');}
+  let changed=false;
+  try{if(db.prepare("UPDATE execution_steps SET state='failed',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','failed','cancelled','stale')").run(code,this.now(),id).changes){changed=true;const step=this.get(id)!;this.retainFailure(step,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);publishStepOperationChanges(db,id);}this.project(id);if(own)db.exec('COMMIT');}
   catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
+  if(changed)this.localEffect(()=>queueMicrotask(()=>notifyStepRevoked(this.vaultId,id)));
   this.active.get(id)?.controller.abort();
  }
  cancelKind(kind:string){for(;;){const rows=this.store.db.prepare("SELECT id FROM execution_steps WHERE kind=? AND state NOT IN ('succeeded','cancelled','stale') LIMIT 500").all(kind);if(!rows.length)return;for(const row of rows)this.cancel(String(row.id));}}
@@ -266,7 +339,7 @@ export class ExecutionEngine {
  isCurrentInputAuthority(id:string){const step=this.get(id),handler=step&&this.handlers.get(step.kind);return Boolean(step&&handler&&['running','waiting'].includes(step.state)&&handler.validate(step)&&(handler.validateGrant?.(step)??true));}
  hasActive(kind:string){return [...this.active.keys()].some(id=>this.get(id)?.kind===kind);}
  /** Cancellation revokes the durable grant before local transport cleanup ends. */
- isActiveStep(id:string){return this.active.has(id);}
+ isActiveStep(id:string){return this.active.has(id)||this.isVaultActiveStep(id);}
  /** Several completions in one turn need only one admission pass. */
  private scheduleTick(){
   if(this.stopping||this.quiescing||this.scheduled)return;
@@ -305,7 +378,7 @@ export class ExecutionEngine {
    for(const row of db.prepare("SELECT * FROM execution_steps WHERE state='running'").all() as Row[]){
     // Single-process Central: any running row present at startup not owned by
     // this live process is an interrupted step from a previous run.
-    if(this.active.has(row.id))continue;
+    if(this.isActiveStep(row.id))continue;
     const recovered=db.prepare("UPDATE execution_steps SET state='waiting',attempts=max(0,attempts-1),fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id).changes;
     if(recovered){publishStepOperationChanges(db,row.id);this.project(row.id);}
    }
@@ -363,15 +436,30 @@ export class ExecutionEngine {
        WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND e.kind IN (SELECT value FROM json_each(?))
          AND NOT EXISTS(SELECT 1 FROM execution_dependencies d JOIN execution_steps parent ON parent.id=d.dependency_id
                         WHERE d.step_id=e.id AND parent.state!='succeeded')
-         AND NOT EXISTS(SELECT 1 FROM execution_resources requested JOIN execution_resources held ON held.resource_key=requested.resource_key
-                        JOIN execution_steps owner ON owner.id=held.step_id WHERE requested.step_id=e.id AND owner.id!=e.id AND owner.state='running')
        ORDER BY ${settlementOrder}${fairnessOrder}e.created_at,e.rowid`).iterate(...parameters);
-     let row:Row|undefined;for(const candidate of candidates){if(!this.active.has(String(candidate.id))&&this.lane(view(candidate as Row))===lane){row=candidate as Row;break;}}
+     let row:Row|undefined;
+     const held=this.heldResourceMap();
+     for(const candidate of candidates){
+      const id=String(candidate.id);
+      if(this.active.has(id))continue;
+      const step=view(candidate as Row);
+      if(this.lane(step)!==lane)continue;
+      const candidateHandler=this.handlers.get(step.kind);
+      if(!candidateHandler)continue;
+      if(held?.size){
+       let keys:string[];
+       try{keys=this.resourceKeysFor(step,candidateHandler);}
+       catch{keys=[];}
+       if(this.hasResourceConflict(id,keys))continue;
+      }
+      row=candidate as Row;break;
+     }
      if(!row)continue;
      const handler=this.handlers.get(row.kind)!;
      const controller=new AbortController();let completed=true;
-     const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false};
-     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);if(completed)this.scheduleTick();});
+     const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
+     this.markVaultActive(row.id);
+     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id);if(completed)this.scheduleTick();});
      entry.task=task;
      // The caller still gets the rejection from the joined admission tasks.
      void task.catch(()=>{});
@@ -386,6 +474,7 @@ export class ExecutionEngine {
   try{await this.executeWithinTurn(row,handler,entry);}
   finally{
    entry.claimed=false;
+   this.releaseResources(row.id,entry);
    // Every admission outcome keeps its local slot until the next event-loop
    // turn. In particular, blocked inputs and exhausted retries do not reach
    // the running-handler cleanup below, but can have expensive validation.
@@ -409,11 +498,12 @@ export class ExecutionEngine {
    if(waiting?.state!=='waiting'){db.exec('COMMIT');return;}
    priorRecoveryDeadline=Number(waiting.recovery_deadline)||0;
    if(this.running(row.pool,lane)>=limit){db.exec('COMMIT');return;}
-   if(db.prepare("SELECT 1 FROM execution_resources requested JOIN execution_resources held ON held.resource_key=requested.resource_key JOIN execution_steps owner ON owner.id=held.step_id WHERE requested.step_id=? AND owner.id!=? AND owner.state='running' LIMIT 1").get(row.id,row.id)){db.exec('COMMIT');return;}
    if(!handler.validate(view(row))){
     if(db.prepare("UPDATE execution_steps SET state='stale',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
     this.project(row.id);db.exec('COMMIT');return;
    }
+   const resourceKeys=this.resourceKeysFor(view(row),handler);
+   if(this.hasResourceConflict(row.id,resourceKeys)){db.exec('COMMIT');return;}
    const admission=handler.admit?.(view(row));
    const claimedAt=this.now();
    // A retry may requeue an expired step after the sweep. Check the persisted
@@ -439,12 +529,14 @@ export class ExecutionEngine {
    const claimed=db.prepare("UPDATE execution_steps SET state='running',attempts=attempts+1,fence=?,lease_until=0,error=NULL,updated_at=? WHERE id=? AND state='waiting'").run(fence,claimedAt,row.id).changes;
    if(!claimed){db.exec('COMMIT');return;}
    entry.fence=fence;entry.claimed=true;
+   this.acquireResources(row.id,entry,resourceKeys);
    publishStepOperationChanges(db,row.id);
    this.project(row.id);
    db.exec('COMMIT');
    this.recordFairnessStart(row.pool,row.operation_id);
   }catch(error){
    entry.claimed=false;entry.fence='';
+   this.releaseResources(row.id,entry);
    if(db.isTransaction)db.exec('ROLLBACK');
    if(db.prepare("UPDATE execution_steps SET state='blocked',error=?,updated_at=? WHERE id=? AND state='waiting'").run(error instanceof StoreError&&error.statusCode===507?'storage_full':'admission_failed',this.now(),row.id).changes)publishStepOperationChanges(db,row.id);
    this.project(row.id);return;
@@ -496,6 +588,7 @@ export class ExecutionEngine {
     if(!(this.modelAuthority?this.modelAuthority.commitStep(step,commit):commit())){db.exec('ROLLBACK');return;}
     db.exec('COMMIT');
     entry.claimed=false;
+    this.releaseResources(row.id,entry);
    }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }catch(error){
    const classified=error instanceof ExecutionFailure?error:error instanceof ProviderFailure?new ExecutionFailure(error.details.category,error.details.code,error.details.retryAfterMs):handler.classify?.(error)??new ExecutionFailure('permanent','processor_failed');
@@ -519,6 +612,7 @@ export class ExecutionEngine {
    const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');let changed=false;
    try{changed=Boolean(db.prepare("UPDATE execution_steps SET state=?,attempts=?,error=?,available_at=?,recovery_deadline=?,fence=NULL,lease_until=0,updated_at=? WHERE id=? AND fence=? AND state='running'").run(state,attempts,code,availableAt,recoveryDeadline,at,row.id,fence).changes);if(changed){this.retainFailure(this.get(row.id)!,state,new ExecutionFailure(failure.category,code),error);publishStepOperationChanges(db,row.id);}if(own)db.exec('COMMIT');}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
    entry.claimed=false;
+   this.releaseResources(row.id,entry);
    if(changed)handler.project?.(this.get(row.id)!);
   }finally{accepted=false;clearTimeout(deadline);}
  }

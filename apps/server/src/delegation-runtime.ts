@@ -61,6 +61,8 @@ export class DelegationRuntime {
  private capabilities=new Map<string,DelegationCapability>();
  private coordinators=new Map<string,DelegationCoordinator>();
  private unregister:(()=>void|Promise<void>)[]=[];
+ private workListeners=new Map<string,Set<()=>void>>();
+ private pendingWorkNotifications=new Set<string>();
  private timer?:ReturnType<typeof setInterval>;
  private closed=false;
  private admitting=true;
@@ -122,8 +124,25 @@ export class DelegationRuntime {
  private decodeUnit(json:string):DelegationUnit {const {private:encoded,...value}=JSON.parse(json);return {...value,...(encoded?this.journal.decodePrivate<{title:string;goal:string;input:Record<string,unknown>}>(encoded):{})};}
  private serializeWork(work:DelegationWork){const {units:_units,events:_events,goal,...metadata}=work;return JSON.stringify({...metadata,goal:'',private:this.journal.encodePrivate({goal})});}
  private serializeUnit(unit:DelegationUnit){const {title,goal,input,...metadata}=unit;return JSON.stringify({...metadata,title:'',goal:'',input:{},private:this.journal.encodePrivate({title,goal,input})});}
- private save(work:DelegationWork){work.updatedAt=new Date().toISOString();this.store.db.prepare('UPDATE delegation_works SET json=? WHERE id=?').run(this.serializeWork(work),work.id);}
+ private save(work:DelegationWork){work.updatedAt=new Date().toISOString();this.store.db.prepare('UPDATE delegation_works SET json=? WHERE id=?').run(this.serializeWork(work),work.id);this.notifyWork(work.id);}
  private saveUnit(unit:DelegationUnit){this.store.db.prepare('UPDATE delegation_units SET json=? WHERE id=?').run(this.serializeUnit(unit),unit.id);}
+ onWorkChange(id:string,listener:()=>void):()=>void {
+  let set=this.workListeners.get(id);
+  if(!set){set=new Set();this.workListeners.set(id,set);}
+  set.add(listener);
+  return ()=>{set.delete(listener);if(!set.size)this.workListeners.delete(id);};
+ }
+ private notifyWork(id:string){
+  if(!this.workListeners.has(id)||this.pendingWorkNotifications.has(id))return;
+  this.pendingWorkNotifications.add(id);
+  queueMicrotask(()=>{
+   this.pendingWorkNotifications.delete(id);
+   const set=this.workListeners.get(id);
+   if(!set)return;
+   for(const listener of [...set])try{listener();}catch{/* Listeners never affect durable state. */}
+  });
+ }
+ private notifyAllWorks(){for(const id of [...this.workListeners.keys()])this.notifyWork(id);}
  private event(workId:string,type:string,message?:string,unitId?:string){const types:Record<string,string>={started:'work.started',branch_started:'branch.started',branch_completed:'branch.completed',branch_attention:'branch.failed',waiting:'work.waiting',resumed:'work.resumed',completed:'work.completed',cancelled:'work.cancelled',branch_linked:'plan.updated',branch_cancelled:'branch.cancelled',branch_retried:'branch.retried'};this.store.db.prepare('INSERT INTO delegation_events(work_id,type,message,unit_id,at) VALUES(?,?,?,?,?)').run(workId,types[type]??type,message!==undefined?`json:${this.journal.encodePrivate(message)}`:null,unitId??null,new Date().toISOString());}
  get(id:string):DelegationWork {const work=this.raw(id);if(activeWork(work.status)&&this.engine.cancellationAliasRevoked(id))work.status='cancelled';
   if(work.status!=='cancelled'&&!['source_context_changed','evidence_deleted'].includes(work.error??''))try{this.validateSourceContextDependencies(this.sourceContextDependencies(id));}catch{work.status='stale';work.error='source_context_changed';delete work.wait;this.save(work);}
@@ -133,8 +152,33 @@ export class DelegationRuntime {
  /** Admission scans durable active identities independently from UI history. */
  private activeIds(){return this.store.db.prepare(`SELECT w.id FROM delegation_works w WHERE json_extract(w.json,'$.status') IN ('waiting','running','blocked') OR EXISTS(SELECT 1 FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.operation_id=json_extract(w.json,'$.operationId') AND e.state IN ('waiting','running','blocked')) OR EXISTS(SELECT 1 FROM delegation_units u JOIN execution_steps e ON e.id=json_extract(u.json,'$.stepId') WHERE u.work_id=w.id AND e.state IN ('waiting','running','blocked')) ORDER BY w.rowid`).all().map(row=>String(row.id));}
  result<T=unknown>(id:string):T|undefined {const work=this.get(id);if(work.status==='stale'||work.status==='cancelled')return;return this.journal.result<T>(id);}
- async waitForPlan(id:string,signal?:AbortSignal){for(;;){signal?.throwIfAborted();if(this.closed||this.engine.closed)throw new StoreError('Delegation execution is stopping',503);const work=this.get(id);if(work.planningComplete)return work;if(terminal(work.status))throw new DelegationPlanningError(id,work.status,work.error??'planning_failed',work.failureReceipt);await new Promise<void>(resolve=>{const timer=setTimeout(resolve,100);timer.unref();});}}
- async wait(id:string,signal?:AbortSignal){for(;;){signal?.throwIfAborted();if(this.closed||this.engine.closed)throw new StoreError('Delegation execution is stopping',503);const work=this.get(id);if(terminal(work.status))return work;await new Promise<void>(resolve=>{const timer=setTimeout(resolve,100);timer.unref();});}}
+ private waitUntil(id:string,predicate:(work:DelegationWork)=>boolean,signal?:AbortSignal,onTerminal?:(work:DelegationWork)=>never):Promise<DelegationWork>{
+  return new Promise<DelegationWork>((resolve,reject)=>{
+   let settled=false,unsubscribe:(()=>void)|undefined,fallback:ReturnType<typeof setInterval>|undefined;
+   const cleanup=()=>{settled=true;unsubscribe?.();if(fallback)clearInterval(fallback);signal?.removeEventListener('abort',onAbort);};
+   const onAbort=()=>{if(settled)return;cleanup();reject(signal!.reason??new DOMException('The operation was aborted.','AbortError'));};
+   const check=()=>{
+    if(settled)return;
+    if(signal?.aborted){onAbort();return;}
+    if(this.closed||this.engine.closed){cleanup();reject(new StoreError('Delegation execution is stopping',503));return;}
+    try{
+     const work=this.get(id);
+     if(predicate(work)){cleanup();resolve(work);return;}
+     if(terminal(work.status)){
+      cleanup();
+      if(onTerminal){try{onTerminal(work);}catch(error){reject(error);}}
+      else resolve(work);
+     }
+    }catch(error){cleanup();reject(error);}
+   };
+   if(signal)signal.addEventListener('abort',onAbort,{once:true});
+   unsubscribe=this.onWorkChange(id,check);
+   check();
+   if(!settled){fallback=setInterval(check,250);fallback.unref();}
+  });
+ }
+ waitForPlan(id:string,signal?:AbortSignal){return this.waitUntil(id,work=>Boolean(work.planningComplete),signal,work=>{throw new DelegationPlanningError(id,work.status,work.error??'planning_failed',work.failureReceipt);});}
+ wait(id:string,signal?:AbortSignal){return this.waitUntil(id,work=>terminal(work.status),signal);}
  artifactMetadata(workId:string){return this.store.db.prepare('SELECT metadata FROM delegation_artifacts WHERE work_id=? ORDER BY rowid').all(workId).map(row=>this.journal.decodePrivate(String(row.metadata)) as {id:string;workId:string;unitId:string;summary?:string;coverage?:unknown});}
  start(request:DelegationStart){
   if(this.closed||!this.admitting)throw new StoreError('Delegation runtime is closed',503);
@@ -288,5 +332,5 @@ export class DelegationRuntime {
  async tick(){if(this.closed)return;for(const id of this.activeIds()){const work=this.get(id);if(this.engine.cancellationAliasRevoked(work.id)&&activeWork(this.raw(work.id).status))this.cancel(work.id);if(work.status==='stale'||work.status==='cancelled'){this.engine.cancel(work.id);for(const stepId of this.activeExecutionIds(work.operationId))this.engine.cancel(stepId);for(const unit of work.units)if(this.engine.get(unit.stepId)&&activeWork(this.engine.get(unit.stepId)!.state)){this.capabilities.get(unit.capabilityId)?.cancel?.(unit,work);this.engine.cancel(unit.stepId);}continue;}if(work.status==='failed'||work.status==='blocked')this.failUnfinishedChildren(work);for(const unit of work.units)if(unit.external){const step=this.engine.get(unit.stepId);if(step&&unit.status!==step.state)this.projectUnit({...step,input:{...step.input,unitId:unit.id}});}const current=this.raw(work.id);if(current.status==='waiting'&&current.planningComplete&&!current.wait){const state=this.externalCompletionState(current);if(state!=='waiting'){current.status=state;if(state==='failed')current.error='delegated_product_failed';this.save(current);this.event(current.id,current.status==='succeeded'?'completed':'work.failed');}}else {this.wake(work.id);}}await this.engine.tick();}
  /** Stop admitting new work while already accepted work may still drain. */
  quiesce(){this.admitting=false;}
- async close(){this.closed=true;this.admitting=false;clearInterval(this.timer);await Promise.all(this.unregister.map(unregister=>unregister()));}
+ async close(){this.closed=true;this.admitting=false;clearInterval(this.timer);this.notifyAllWorks();await Promise.all(this.unregister.map(unregister=>unregister()));}
 }

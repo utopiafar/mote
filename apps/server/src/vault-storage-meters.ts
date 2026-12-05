@@ -47,7 +47,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   'execution-platform':Object.freeze({
     execution_cancellation_aliases:'length(CAST(alias_id AS BLOB))+length(CAST(step_id AS BLOB))+128',
     execution_failures:'length(CAST(json AS BLOB))+length(CAST(step_id AS BLOB))+128',
-    execution_resources:'length(CAST(resource_key AS BLOB))+64',
     execution_steps:'length(CAST(input AS BLOB))+512',
     operation_parents:'length(CAST(parent_id AS BLOB))+length(CAST(child_id AS BLOB))+256',
     provider_cooldowns:'length(CAST(code AS BLOB))+128',
