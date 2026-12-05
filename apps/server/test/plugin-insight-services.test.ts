@@ -14,7 +14,6 @@ import {InsightRuns} from '../src/insight-runs.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {createInsightServices,type InsightServicesDependencies} from '../src/plugins/insight-services.js';
 import {hostRun} from './fixtures/host-run.js';
-import {defaultDistribution} from '../src/distribution/default.js';
 
 const headers={authorization:'Bearer generated-insight-plugin-owner'};
 function generatedConfig(dataDir:string,token=headers.authorization.slice(7)):ConfigurationPlatformOptions{
@@ -131,12 +130,6 @@ test('the plugin route publishes one real run snapshot into report history',asyn
   assert.equal(calls,1,'a repeated request reuses the fenced receipt instead of calling the model twice');
   assert.equal(node.store.insights().items.length,1);
   await node.app.close();
-  const disabled=await buildApp(config,{backgroundWorker:false,distribution:{...defaultDistribution,plugins:defaultDistribution.plugins.filter(plugin=>plugin.contribution.id!=='insight-services')},agent:{configured:false,close:async()=>{},query:async()=>{throw Error('A disabled plugin cannot run a model');}}});
-  t.after(()=>disabled.app.close());
-  assert.equal((await disabled.app.inject({url:'/api/insights',headers})).statusCode,404);
-  assert.equal(disabled.store.insights().items.length,1,'removing the plugin must retain published history');
-  assert.ok(!disabled.lifecycle.view().extensions.some(extension=>extension.id==='insights'));
-  await disabled.app.close();
   const restarted=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>{throw Error('A persisted request cannot call the model again');}}});
   t.after(()=>restarted.app.close());
   const restored=(await restarted.app.inject({url:'/api/insight-runs/'+id,headers})).json();

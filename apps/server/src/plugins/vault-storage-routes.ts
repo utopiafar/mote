@@ -8,7 +8,7 @@ import type {FileStore} from '../files.js';
 import type {RetrievalIndex} from './central-contracts.js';
 import type {MaterialStore} from '../materials.js';
 import {registerArchiveExport} from './archive-export.js';
-import type {DomainRouteContribution} from './domain-routes.js';
+import type {ServerRouteContribution} from '../foundation.js';
 import {UploadHttpProtection} from '../local-rate-limits.js';
 
 export interface VaultStorageRouteDependencies {
@@ -20,7 +20,7 @@ export interface VaultStorageRouteDependencies {
   readonly store:MaterialStore['store'];
 }
 
-export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):DomainRouteContribution{
+export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):ServerRouteContribution{
   const {archivedFiles,config,diagnostics,files,indexer,store}=dependencies;
   return Object.freeze({mount(app:FastifyInstance,scope?:PluginResourceScope){
     const archiveUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});archiveUploads.install(app);

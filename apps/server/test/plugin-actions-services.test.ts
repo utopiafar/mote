@@ -219,8 +219,7 @@ test('a prepare that fails inside a caller transaction leaves the borrowed vault
   await restored.close();
 });
 
-test('the contribution declares its concrete input and lifecycle ports',()=>{
-  assert.deepEqual(actionsServicesContribution.requires,[{kind:'service',id:'mote.central.actions-inputs',version:'1.0.0'}]);
+test('the contribution declares its lifecycle port',()=>{
   assert.deepEqual(actionsServicesContribution.provides,[{kind:'service',id:'mote.central.actions',apiVersion:'1',cardinality:'single'}]);
   assert.equal(actionsServicesDeclaration.id,'actions-services');
 });

@@ -1,8 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {AsyncLocalStorage} from 'node:async_hooks';
-import type {Context} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
-import type {ContextReader,QueryInput} from '@mote/agent';
+import type {ContextReader} from '@mote/agent';
 import type {QueryAgent} from '../query-agent.js';
 import {DEPLOYMENT_MODEL_PROFILE_ID} from '@mote/shared/models';
 import {modelsConfigDomain,type ConfigurationBootstrap} from '../config.js';
@@ -12,32 +11,22 @@ import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import type {ExecutionSettings} from '../execution-settings.js';
 import type {ServerResources} from '../server-resources.js';
-import type {EvidenceReader} from '../evidence-reader.js';
 import type {MaintenanceWorker} from '../maintenance.js';
 import type {LifecycleSettings} from '../memory-lifecycle.js';
-import type {ObservationName} from '../execution-observability.js';
 import type {ProviderAdmission} from '../provider-admission.js';
-import type {CentralDomainPlugin,bootstrapCentral} from '../bootstrap.js';
+import type {ServerRouteRegistry} from '../foundation.js';
 import type {ConfigurationPlatform} from '../plugins/configuration-platform.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import {agentModelConnection} from '../model-authorization-host.js';
 import {testModelConnection,type ModelAgentFactory,type ModelAgentIdentity} from '../model-agent.js';
 import type {AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';
-import {contributeDomainRoutes} from '../plugins/domain-routes.js';
-import {agentRuntimeContribution,agentRuntimeDeclaration,agentRuntimeReplacement,createAgentRuntimeServices} from '../plugins/agent-runtime.js';
-import type {PluginCenter} from '../plugin-center.js';
-
-/** The agent domain's declared build-time plugin entry; the distribution concatenates each
- * domain's list into one selected table. */
-export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:agentRuntimeContribution,declaration:agentRuntimeDeclaration,replacement:agentRuntimeReplacement},
-]);
+import {createAgentRuntimeServices} from '../plugins/agent-runtime.js';
 
 export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDependencies,'codex'|'archiveImagesEnabled'|'retainSnapshot'|'releaseSnapshot'|'agentStarted'|'recordTiming'|'agentGate'|'interactiveGate'> {
   readonly bootstrap:ConfigurationBootstrap;
   readonly resources:ServerResources;
   readonly diagnostics:ServerDiagnostics;
-  readonly backendContext:Context;
+  readonly routes:ServerRouteRegistry;
   readonly configurationPlatform:Pick<ConfigurationPlatform,'bindModels'|'modelSettings'>;
   readonly configService:ConfigService;
   readonly runtimeSettings:ExecutionSettings;
@@ -53,16 +42,10 @@ export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDepe
   readonly reader:ContextReader;
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'manual'>;
   readonly queryAccounting:AsyncLocalStorage<{agentStarted:()=>void;modelQueued:()=>void;modelStarted:()=>void}>;
-  /** Late-bound: perception is assembled after the runtime host and its gate is
-   * only read inside admitted agent work. */
   readonly allowQueryImages:()=>boolean;
-  /** Test injection wraps a supplied agent with the deployment profile identity. */
   readonly agent?:QueryAgent;
 }
 
-/** The agent-runtime plugin owns the model factory, every prepared/retired
- * model generation, the AGENT prepare/probe binding that publishes model
- * selection and the mote.models route table — including one close hook. */
 export async function assembleAgent(dependencies:AgentAssemblyDependencies){
   const {bootstrap,resources,diagnostics}=dependencies;
   const services=createAgentRuntimeServices({
@@ -99,6 +82,6 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
     }),
   });
   services.start();
-  contributeDomainRoutes(dependencies.backendContext,{'mote.models':Object.freeze({mount:(app:FastifyInstance)=>services.routes(app)})});
+  dependencies.routes.add('mote.models',(app:FastifyInstance)=>services.routes(app));
   return Object.freeze({agent:runtime,factory,codex});
 }

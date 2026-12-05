@@ -17,6 +17,10 @@ import {IngressService} from '../src/ingress.js';
 import {testVault} from './fixtures/plugin-runtime-vault.js';
 import type {RequestAuthority} from '../src/plugins/central-contracts.js';
 import {createDevicesSource,createDevicesSourceFactory,devicesSourceContribution,devicesSourceDeclaration,devicesSourceReplacement} from '../src/plugins/devices-source.js';
+import {prepareDevicesDomain} from '../src/assembly/sources.js';
+import {ServerRouteRegistry} from '../src/foundation.js';
+import {ServerResources} from '../src/server-resources.js';
+import {FeatureScope} from '../src/features/index.js';
 
 const ownerToken='generated-devices-owner-token';
 const beat=(deviceId='generated-phone',platform:'android'|'macos'='android'):Heartbeat=>heartbeatSchema.parse({deviceId,deviceName:'Generated device',platform,status:'capturing',queueDepth:3,lastCaptureAt:'2026-09-14T12:00:00.000Z'});
@@ -181,4 +185,28 @@ test('a released C04 pin cannot publish an already computed device or original-e
   }
   assert.deepEqual(f.calls,{heartbeat:0,devices:1,firstData:1},'both real reads completed before their pin was released');
   assert.deepEqual(f.store.devices(),preserved);
+});
+
+test('prepareDevicesDomain quiesces heartbeat writes on shutdown while keeping reads, and feature-scope disposal closes the owner',async t=>{
+  const f=await fixture(t);
+  const resources=new ServerResources(),routes=new ServerRouteRegistry(),scope=new FeatureScope();
+  const app=Fastify();
+  const pins=new WeakMap<FastifyRequest,RequestAuthority>();
+  app.addHook('onRequest',async req=>{pins.set(req,f.platform.bindRequest({authorization:req.headers.authorization,method:req.method,route:req.routeOptions.url??'unknown'}));});
+  app.addHook('onResponse',async req=>{const pin=pins.get(req);if(pin){pins.delete(req);f.platform.releaseRequest(pin);}});
+  t.after(async()=>{await app.close();await resources.close();});
+  prepareDevicesDomain({
+    foundation:{hostScope:{assertCurrent(){}}} as never,routes,resources,store:f.store,files:f.files,reader:f.reader,
+    diagnostics:{record(){}},
+    notesCapture:{authority:f.platform,route:{request:req=>pins.get(req)},intake:f.platform.captureIntake} as never,
+  });
+  const [feature]=routes.routes(['mote.devices'],()=>{});
+  feature.mount(app,scope);
+  const headers={authorization:`Bearer ${ownerToken}`};
+  assert.equal((await app.inject({method:'POST',url:'/api/devices/heartbeat',headers,payload:beat()})).statusCode,200);
+  await resources.stop();
+  assert.equal((await app.inject({method:'POST',url:'/api/devices/heartbeat',headers,payload:beat('generated-quiesced')})).statusCode,503,'shutdown quiesce rejects new heartbeats');
+  assert.equal((await app.inject({url:'/api/devices',headers})).statusCode,200,'reads stay available while quiescing');
+  await scope.close();
+  assert.equal((await app.inject({url:'/api/devices',headers})).statusCode,503,'feature-scope disposal closes the Devices source owner');
 });

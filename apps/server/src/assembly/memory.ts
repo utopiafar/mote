@@ -1,11 +1,10 @@
 import type {AgentOptions,QueryInput} from '@mote/agent';
 import {skillCatalog,codexContextCapacity} from '@mote/agent';
 import {assertMemoryRequestFits,httpMemoryRequestCapacity,memoryRequestUsage,type MemoryRequestCapacity} from '../memory-request-budget.js';
-import type {CentralDomainPlugin} from '../bootstrap.js';
+import type {ServerRouteRegistry} from '../foundation.js';
 import type {QueryResult} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER,type ModelSettings} from '@mote/shared/models';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {Context} from '@deepseek-ai/cordis';
 import {sha256,StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ConnectionCredential} from '../connections.js';
 import type {AssistantCommitments} from '../assistant-commitments.js';
@@ -37,39 +36,21 @@ import type {MemoryStrategies} from '../memory-strategies.js';
 import type {MemoryRecipeSettings} from '../memory-recipe-settings.js';
 import type {MemoryAutomation} from '../memory-automation.js';
 import {createConversationMemory} from '../conversation-memory.js';
-import {createMemoryAutomationAdmission,memoryAutomationAdmissionContribution,memoryAutomationAdmissionDeclaration,memoryAutomationAdmissionReplacement} from '../plugins/memory-automation-admission.js';
-import {createMemoryStrategySettings,memoryStrategySettingsContribution,memoryStrategySettingsDeclaration,memoryStrategySettingsReplacement,type MemoryStrategySettingsPlatform} from '../plugins/memory-strategy-settings.js';
+import {createMemoryAutomationAdmission} from '../plugins/memory-automation-admission.js';
+import {createMemoryStrategySettings,type MemoryStrategySettingsPlatform} from '../plugins/memory-strategy-settings.js';
 import {createLocalMemoryOwnerPublication,registerMemoryExtractRoute,registerMemoryOwnerRoutes} from '../features/memory/publication.js';
 import {createEvidenceDeletion,registerEvidenceDeletionForAssembly} from '../plugins/evidence-deletion.js';
 import {openMaterialNoteDeletion} from '../plugins/material-repository.js';
 import type {MemoryPipeline,MemoryModelSelection,MemoryPhasePorts} from '../memory-pipeline.js';
 import {memoryReadRanges} from '../memory-read-context.js';
-import {createMemoryPhasePipeline,memoryPhasePipelineContribution,memoryPhasePipelineDeclaration,memoryPhasePipelineReplacement,type MemoryPhasePipelineOptions,type MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
+import {createMemoryPhasePipeline,type MemoryPhasePipelineOptions,type MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
 import {projectMemoryLifecycleSettings,storedMemoryLifecycleSettings,type LifecycleExtension} from '../memory-lifecycle.js';
-import {createMemoryLifecycleService,memoryLifecycleServiceContribution,memoryLifecycleServiceDeclaration,memoryLifecycleServiceReplacement} from '../plugins/memory-lifecycle-service.js';
+import {createMemoryLifecycleService} from '../plugins/memory-lifecycle-service.js';
 import type {InsightRuns} from '../insight-runs.js';
-import {memoryRecordRepositoryContribution,memoryRecordRepositoryDeclaration,memoryRecordRepositoryReplacement} from '../plugins/memory-record-repository.js';
-import {createMemoryTopicsService,memoryTopicsServiceContribution,memoryTopicsServiceDeclaration,memoryTopicsServiceReplacement} from '../plugins/memory-topics-service.js';
-import {createMemoryBindingControl,memoryBindingControlContribution,memoryBindingControlDeclaration,memoryBindingControlReplacement,type MemoryBindingControlPlatform} from '../plugins/memory-binding-control.js';
+import {createMemoryTopicsService} from '../plugins/memory-topics-service.js';
+import {createMemoryBindingControl,type MemoryBindingControlPlatform} from '../plugins/memory-binding-control.js';
 import type {MemoryTopics} from '../plugins/central-contracts.js';
 import type {OwnerQuestions} from '../owner-questions.js';
-import {contributeDomainRoutes} from '../plugins/domain-routes.js';
-
-/** Declared build-time domain plugins the memory assembly wires; the
- * distribution concatenates each domain's list into one selected table.
- * The list covers strategy settings, the memory record repository,
- * automation admission, the topics host, binding control, the
- * phase/review pipeline, lifecycle and working extensions, provider
- * adapters and publication. */
-export const plugins:readonly CentralDomainPlugin[]=Object.freeze([
-  {contribution:memoryStrategySettingsContribution,declaration:memoryStrategySettingsDeclaration,replacement:memoryStrategySettingsReplacement},
-  {contribution:memoryRecordRepositoryContribution,declaration:memoryRecordRepositoryDeclaration,replacement:memoryRecordRepositoryReplacement},
-  {contribution:memoryAutomationAdmissionContribution,declaration:memoryAutomationAdmissionDeclaration,replacement:memoryAutomationAdmissionReplacement},
-  {contribution:memoryTopicsServiceContribution,declaration:memoryTopicsServiceDeclaration,replacement:memoryTopicsServiceReplacement},
-  {contribution:memoryBindingControlContribution,declaration:memoryBindingControlDeclaration,replacement:memoryBindingControlReplacement},
-  {contribution:memoryPhasePipelineContribution,declaration:memoryPhasePipelineDeclaration,replacement:memoryPhasePipelineReplacement},
-  {contribution:memoryLifecycleServiceContribution,declaration:memoryLifecycleServiceDeclaration,replacement:memoryLifecycleServiceReplacement},
-]);
 
 /** A slot a later assembly stage fills once the object exists; callbacks
  * installed earlier dereference it at call time instead of capturing a `let`
@@ -122,7 +103,7 @@ export function memoryInputs(dependencies:MemoryInputStageDependencies){
 export interface MemoryRuntimeDependencies {
   readonly store:Store;
   readonly resources:ServerResources;
-  readonly backendContext:Context;
+  readonly routes:ServerRouteRegistry;
   readonly configService:ConfigService;
   readonly diagnostics:ServerDiagnostics;
   readonly executor:ExecutionEngine;
@@ -173,7 +154,7 @@ export interface MemoryRuntimeDependencies {
 /** Local Memory binding control, owner publication, pipeline, lifecycle and
  * automatic topics host. */
 export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
-  const {store,resources,backendContext,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
+  const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
   memoryStrategySettings.start();
   memoryBindingControl.attach({executor,pipeline:()=>memoryPipeline,lifecycle:()=>lifecycle});
   memoryBindingControl.prepare();
@@ -279,8 +260,7 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const memoryTopics=memoryTopicsService.host;
   topics.current=memoryTopicsService.topics;
   memoryTopicsService.start();
-  contributeDomainRoutes(backendContext,{'mote.memory':Object.freeze({
-    mount:(app:FastifyInstance)=>{
+  routes.add('mote.memory',(app:FastifyInstance)=>{
       memoryStrategySettings.routes(app);
       memoryPhasePipeline.routes(app,{
         lifecycle:()=>memoryLifecycleService.lifecycle,
@@ -305,7 +285,6 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
         writable:active,
       });
       registerMemoryAssociationRoutes(app,assistantCommitments,request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);});
-    },
-  })});
+  });
   return Object.freeze({memoryBindingControl,memoryOwnerPublication,memoryPipeline,conversationMemory,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryControl,memoryIntegrationSettings,memoryStrategySettings,memoryTopics,memoryTopicsService,memoryLifecycleService});
 }
