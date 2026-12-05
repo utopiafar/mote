@@ -56,7 +56,7 @@ async function fixture(t:TestContext,options:FixtureOptions={}) {
     created.push(agent);return agent;
   };
   const domain=defaultModelDomain();
-  const service=new ConfigService({path,initialDocument:{version:1,revision:0,models:{...domain,deployment:environment,...(options.profiles?{profiles:options.profiles}:{})}},watch:false,fileSystem:options.fileSystem});
+  const service=new ConfigService({path,initialDocument:{version:1,revision:0,models:{...domain,deployment:environment,...(options.profiles?{profiles:options.profiles}:{})}},fileSystem:options.fileSystem});
   service.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});
   const agent=registry(factory),failures:unknown[]=[];
   const prepare=async(_settings:ModelSettings,profiles:ModelProfile[],defaultProfileId:string):Promise<PreparedModelSettings>=>agent.prepareModels(profiles,reader,{defaultProfileId,activate(){},rollback(){}});

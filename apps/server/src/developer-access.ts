@@ -110,6 +110,8 @@ export class DeveloperAccessHost {
   private closed=false;
   private timer?:NodeJS.Timeout;
   private wakeQueued=false;
+  private storageBackoffMs=0;
+  private storageRetryAt=0;
   private savepoint=0;
   private recorded=0;
   private readonly inFlight=new Set<Promise<unknown>>();
@@ -148,7 +150,7 @@ export class DeveloperAccessHost {
     for(const row of this.options.store.db.prepare("SELECT DISTINCT endpoint_id FROM developer_deliveries WHERE status='pending'").all() as {endpoint_id:string}[])
       if(!this.endpoints.some(endpoint=>endpoint.id===row.endpoint_id))this.failPending(row.endpoint_id);
     this.prune();
-    this.ensureTimer();
+    this.scheduleNext();
   }
 
   inventory():DeveloperAccessInventory {
@@ -193,7 +195,7 @@ export class DeveloperAccessHost {
         ...(input.eventKinds!==undefined?{eventKinds:explicitKinds(input.eventKinds)}:{}),...(input.enabled!==undefined?{enabled:input.enabled}:{}),
         ...(input.maxAttempts!==undefined?{maxAttempts:input.maxAttempts}:{}),secret,updatedAt:new Date(this.clock()).toISOString()};
       await this.persist(this.endpoints.map(value=>value.id===id?endpoint:value));
-      if(!endpoint.enabled)this.failPending(id);
+      if(!endpoint.enabled){this.failPending(id);this.scheduleNext();}
       return {endpoint:this.publicEndpoint(endpoint),...(input.rotateSecret?{secret}:{})};
     });
   }
@@ -208,6 +210,7 @@ export class DeveloperAccessHost {
       const endpoint={...found,enabled:false,updatedAt:new Date(this.clock()).toISOString()};
       await this.persist(this.endpoints.map(value=>value.id===id?endpoint:value));
       this.failPending(id);
+      this.scheduleNext();
       return {endpoint:this.publicEndpoint(endpoint)};
     });
   }
@@ -255,10 +258,12 @@ export class DeveloperAccessHost {
   async flush(force=true){
     const deadline=this.clock()+15_000;
     while(!this.closed&&this.clock()<deadline){
+      if(this.inFlight.size)await Promise.allSettled([...this.inFlight]);
       const worked=await this.deliverDue(force?Number.MAX_SAFE_INTEGER:this.clock());
-      if(!worked)break;
+      if(!worked&&!this.inFlight.size)break;
     }
     await Promise.allSettled([...this.inFlight]);
+    this.scheduleNext();
   }
 
   async close(){
@@ -301,33 +306,76 @@ export class DeveloperAccessHost {
 
   private wake(){
     if(this.closed||this.wakeQueued)return;this.wakeQueued=true;
-    queueMicrotask(()=>{this.wakeQueued=false;if(!this.closed)void this.deliverDue(this.clock()).catch(()=>{});});
+    queueMicrotask(()=>{this.wakeQueued=false;if(!this.closed)void this.deliverDue(this.clock()).finally(()=>this.scheduleNext()).catch(()=>{});});
   }
 
-  private schedule(){
-    if(this.closed||this.timer)return;
-    this.timer=setInterval(()=>void this.deliverDue(this.clock()).catch(()=>{}),1000);this.timer.unref?.();
+  private nextPendingDueAt():number|null{
+    const busy=[...this.endpointInFlight];
+    const sql=busy.length
+      ?`SELECT MIN(next_attempt_at) AS due FROM developer_deliveries WHERE status='pending' AND endpoint_id NOT IN (${busy.map(()=>'?').join(',')})`
+      :`SELECT MIN(next_attempt_at) AS due FROM developer_deliveries WHERE status='pending'`;
+    const row=this.options.store.db.prepare(sql).get(...busy) as {due:number|null}|undefined;
+    return row&&row.due!==null?Number(row.due):null;
   }
 
-  private ensureTimer(){if(this.endpoints.some(endpoint=>endpoint.enabled))this.schedule();else this.stopTimer();}
-  private stopTimer(){if(this.timer){clearInterval(this.timer);this.timer=undefined;}}
+  private recordStorageFailure(){
+    this.storageBackoffMs=this.storageBackoffMs?Math.min(60_000,this.storageBackoffMs*2):1_000;
+    this.storageRetryAt=this.clock()+this.storageBackoffMs;
+  }
+
+  private clearStorageFailure(){
+    this.storageBackoffMs=0;
+    this.storageRetryAt=0;
+  }
+
+  private scheduleNext(){
+    this.stopTimer();
+    if(this.closed)return;
+    let due:number|null;
+    try{
+      due=this.nextPendingDueAt();
+      if(due===null){this.clearStorageFailure();return;}
+    }catch{
+      if(this.clock()>=this.storageRetryAt)this.recordStorageFailure();
+      due=this.storageRetryAt;
+    }
+    const effectiveDue=Math.max(due,this.storageRetryAt);
+    const delay=Math.min(2_147_483_647,Math.max(0,effectiveDue-this.clock()));
+    this.timer=setTimeout(()=>{
+      this.timer=undefined;
+      if(!this.closed)void this.deliverDue(this.clock()).finally(()=>this.scheduleNext()).catch(()=>{});
+    },delay);
+    this.timer.unref?.();
+  }
+
+  private stopTimer(){if(this.timer){clearTimeout(this.timer);this.timer=undefined;}}
 
   private async deliverDue(at:number){
-    if(this.closed)return 0;
-    const rows=this.options.store.db.prepare(`SELECT d.*,e.event event_type,e.material_id,e.source_id,e.payload body
-      FROM developer_deliveries d LEFT JOIN developer_events e ON e.id=d.event_id
-      WHERE d.status='pending' AND d.next_attempt_at<=? ORDER BY d.created_at LIMIT 20`).all(at) as DeliveryRow[];
+    if(this.closed||this.clock()<this.storageRetryAt)return 0;
+    const busy=[...this.endpointInFlight];
+    let rows:DeliveryRow[];
+    try{
+      rows=this.options.store.db.prepare(`SELECT d.*,e.event event_type,e.material_id,e.source_id,e.payload body
+        FROM developer_deliveries d LEFT JOIN developer_events e ON e.id=d.event_id
+        WHERE d.status='pending' AND d.next_attempt_at<=?${busy.length?` AND d.endpoint_id NOT IN (${busy.map(()=>'?').join(',')})`:''}
+        ORDER BY d.created_at LIMIT 20`).all(at,...busy) as DeliveryRow[];
+    }catch{
+      this.recordStorageFailure();
+      return 0;
+    }
+    if(!rows.length&&this.storageRetryAt)this.clearStorageFailure();
     let worked=0;
     for(const row of rows){
-      if(this.closed)break;
+      if(this.closed||this.clock()<this.storageRetryAt)break;
       const endpoint=this.endpoints.find(value=>value.id===row.endpoint_id);
       if(!endpoint||!endpoint.enabled){this.failDelivery(row,'endpoint_disabled',undefined);worked++;continue;}
       if(this.endpointInFlight.has(endpoint.id))continue;
       if(!row.body||!row.event_type){this.failDelivery(row,'event_unavailable',undefined);worked++;continue;}
       this.endpointInFlight.add(endpoint.id);worked++;
-      const work=this.attempt(row,endpoint).finally(()=>this.endpointInFlight.delete(endpoint.id));
+      const work=this.attempt(row,endpoint).finally(()=>{this.endpointInFlight.delete(endpoint.id);this.scheduleNext();});
       this.inFlight.add(work);void work.finally(()=>this.inFlight.delete(work)).catch(()=>{});
     }
+    this.scheduleNext();
     if(worked)await Promise.allSettled([...this.inFlight]);
     return worked;
   }
@@ -353,13 +401,23 @@ export class DeveloperAccessHost {
     const success=error===undefined,attempts=row.attempts+1,failed=!success&&attempts>=endpoint.maxAttempts;
     const status=success?'success':failed?'failed':'pending';
     const next=success||failed?row.next_attempt_at:this.clock()+Math.min(60_000,1000*2**(attempts-1));
-    this.options.store.db.prepare('UPDATE developer_deliveries SET status=?,attempts=?,next_attempt_at=?,http_status=?,last_error=?,updated_at=? WHERE id=?')
-      .run(status,attempts,next,httpStatus??null,error?.slice(0,200)??null,new Date(this.clock()).toISOString(),deliveryId);
+    try{
+      this.options.store.db.prepare('UPDATE developer_deliveries SET status=?,attempts=?,next_attempt_at=?,http_status=?,last_error=?,updated_at=? WHERE id=?')
+        .run(status,attempts,next,httpStatus??null,error?.slice(0,200)??null,new Date(this.clock()).toISOString(),deliveryId);
+      this.clearStorageFailure();
+    }catch{
+      this.recordStorageFailure();
+    }
   }
 
   private failDelivery(row:DeliveryRow,error:string,httpStatus:number|undefined){
-    this.options.store.db.prepare('UPDATE developer_deliveries SET status=\'failed\',attempts=attempts+1,http_status=?,last_error=?,updated_at=? WHERE id=?')
-      .run(httpStatus??null,error,new Date(this.clock()).toISOString(),row.id);
+    try{
+      this.options.store.db.prepare('UPDATE developer_deliveries SET status=\'failed\',attempts=attempts+1,http_status=?,last_error=?,updated_at=? WHERE id=?')
+        .run(httpStatus??null,error,new Date(this.clock()).toISOString(),row.id);
+      this.clearStorageFailure();
+    }catch{
+      this.recordStorageFailure();
+    }
   }
 
   private failPending(endpointId:string){
@@ -400,7 +458,7 @@ export class DeveloperAccessHost {
     if(Buffer.byteLength(JSON.stringify({version:1,endpoints}))>2*1024*1024)
       throw new DeveloperAccessError('developer_storage_limit',409,moteText("Webhook 配置已达到存储上限。"));
     try{await this.file.write({version:1,endpoints});}catch{throw new DeveloperAccessError('developer_storage_failed',503,moteText("Webhook 配置未保存，操作未生效。"));}
-    this.endpoints=endpoints;this.ensureTimer();
+    this.endpoints=endpoints;this.scheduleNext();
   }
 
   private serialize<T>(run:()=>Promise<T>):Promise<T>{

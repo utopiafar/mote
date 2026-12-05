@@ -164,6 +164,7 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
         registerAgentRuntimeSettingsRoutes(child,{agent:opened(),modelSettings,configService:routes.configService});
         const configurationView=()=>serverConfiguration(bootstrap,routes.configService);
         child.get('/api/configuration',async(request,reply)=>sendConditionalJson(request,reply,configurationView()));
+        child.post('/api/configuration/reload',async()=>{await routes.configService.reload();return configurationView();});
         child.put('/api/configuration/:id',{bodyLimit:1048576},async req=>{const {id}=z.object({id:z.string().min(1).max(128)}).parse(req.params),body=z.object({revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),value:z.record(z.unknown()),allowCredentialReuse:z.boolean().optional()}).strict().parse(req.body);if(id==='models')checkModelCredentialReuse(routes.configService.saved<ModelDomain>('models'),body.value,body.allowCredentialReuse===true);await routes.configService.update(id,body.value,body.revision);return configurationView();});
         registerExecutionSettingsRoutes(child,{runtimeSettings:routes.runtimeSettings,agentGate:dependencies.agentGate,llmGate:dependencies.llmGate,interactiveGate:dependencies.interactiveGate,interactiveModelGate:dependencies.interactiveModelGate,diagnostics:dependencies.diagnostics,providerAdmission:routes.providerAdmission,maintenanceSnapshot:routes.maintenanceSnapshot,delegatedSnapshot:routes.delegatedSnapshot,wakeMemory:routes.wakeMemory});
       });

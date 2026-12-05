@@ -28,7 +28,7 @@ async function fixture(t: TestContext, release: () => void) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-config-publication-'));
   const store = new Store(join(directory, 'vault'));
   const sources = new SourceStore(store), files = new FileStore(store, sources);
-  const service = new ConfigService({ path: join(directory, 'mote.yaml'), watch: false, initialDocument: { version: 1, revision: 0 } });
+  const service = new ConfigService({ path: join(directory, 'mote.yaml'), initialDocument: { version: 1, revision: 0 } });
   // Keep the async resource domain last, so admission handlers have already
   // applied when the transaction pauses before its publication barrier.
   service.register({ id: 'actions', schema: actionsRuntimeSettingsSchema, defaultValue: { enabled: false, timeZone: 'UTC' } });

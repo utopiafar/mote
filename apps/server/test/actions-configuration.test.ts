@@ -23,7 +23,7 @@ const answer = (id: string): QueryResult => ({ ...empty(), answer: JSON.stringif
 async function fixture(t: TestContext, query?: (input: QueryInput) => Promise<QueryResult>) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-actions-config-')), file = join(directory, 'mote.yaml'), store = new Store(join(directory, 'vault'));
   const sources = new SourceStore(store), files = new FileStore(store, sources);
-  const service = new ConfigService({ path: file, watch: false, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nactions:\n  enabled: true\n  timeZone: UTC\n') });
+  const service = new ConfigService({ path: file, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nactions:\n  enabled: true\n  timeZone: UTC\n') });
   registerBuiltinDomains(service); await service.initialize();
   store.db.exec('CREATE TABLE action_meta(key TEXT PRIMARY KEY,json TEXT NOT NULL)');
   store.db.prepare("INSERT INTO action_meta VALUES('review-devices',?)").run(JSON.stringify({ revision: 0, reviewDeviceIds: ['phone'] }));
@@ -52,7 +52,7 @@ test('Actions runtime policy reloads from YAML while historical confirmations an
   await assert.rejects(f.service.update('actions', { ...f.service.saved<object>('actions'), reviewDeviceIds: ['outsider'] }, f.service.revision), (error: { code?: string }) => error.code === 'config_invalid');
   assert.deepEqual(f.actions.settings().reviewDeviceIds, ['phone']);
   await f.actions.close(); await f.service.close();
-  const reopened = new ConfigService({ path: f.file, watch: false }); registerBuiltinDomains(reopened); await reopened.initialize();
+  const reopened = new ConfigService({ path: f.file }); registerBuiltinDomains(reopened); await reopened.initialize();
   const restored = new Actions(f.store, f.files, async () => empty(), () => false, { configService: reopened });
   t.after(async () => { await restored.close(); await reopened.close(); });
   assert.deepEqual(restored.settings(), { enabled: false, timeZone: 'Europe/Paris', reviewDeviceIds: ['phone'] });

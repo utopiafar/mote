@@ -121,7 +121,7 @@ test('legacy mote.yaml files containing the retired activity domain still load c
  assert.equal('activity' in parsed,false,'retired activity domain is stripped on load');
  assert.throws(()=>parseConfigDocument('version: 1\nrevision: 3\nunknownLegacyDomain:\n  enabled: true\n'),'genuinely unknown domains are still rejected');
  const directory=mkdtempSync(join(tmpdir(),'mote-legacy-activity-config-'));
- const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,activity:{enabled:true,modelProfileId:null}},watch:false});
+ const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,activity:{enabled:true,modelProfileId:null}}});
  t.after(async()=>{await service.close();rmSync(directory,{recursive:true,force:true});});
  registerBuiltinDomains(service);
  const view=await service.initialize();

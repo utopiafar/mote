@@ -27,7 +27,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, options: Par
   return { service, directory, file: service.path };
 }
 async function edit(file: string, change: (document: ConfigDocument) => void) { const document = parse(await fs.readFile(file, 'utf8')) as ConfigDocument; change(document); await fs.writeFile(file, stringify(document)); }
-async function until(check: () => boolean) { for (let count = 0; count < 100; count++) { if (check()) return; await delay(25); } assert.fail('Configuration watcher did not settle'); }
+async function until(check: () => boolean) { for (let count = 0; count < 100; count++) { if (check()) return; await delay(25); } assert.fail('Configuration operation did not settle'); }
 
 test('API and external edits share one revision, preserve secrets, and restart reads the same authoritative file', async t => {
   const { service, file } = await fixture(t);
@@ -62,8 +62,8 @@ test('invalid file, partial YAML, duplicate keys and symlink input keep the last
 test('semantic no-op edits, object key ordering and self writes do not reapply or increment revision', async t => {
   const { service, file } = await fixture(t);
   let applications = 0; service.setHandler(fixtureExecutionDomain, () => ({ apply: () => { applications++; } }));
-  await service.startWatching();
-  await service.update('execution', { limit: 4 }, 0); await delay(300);
+  await service.update('execution', { limit: 4 }, 0);
+  await service.reload();
   assert.equal(applications, 1); assert.equal(service.revision, 1);
   const doc = parse(await fs.readFile(file, 'utf8')) as ConfigDocument;
   const reordered = '# Generated formatting remains owner-controlled\n' + stringify(Object.fromEntries(Object.entries(doc).reverse()));
@@ -115,15 +115,16 @@ test('apply failure rolls back prior domains and exposes the saved candidate wit
   assert.equal(live, 3); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 3 });
   assert.deepEqual(service.saved('execution'), { limit: 8 }); assert.equal(service.view().lastError?.code, 'config_apply_failed');
 });
-test('watcher reloads stable writes and atomic replacements and close removes the watcher', async t => {
-  const { service, file } = await fixture(t); await service.startWatching();
+test('reload applies direct writes and atomic replacements and close fences further reloads', async t => {
+  const { service, file } = await fixture(t);
   const original = parse(await fs.readFile(file, 'utf8')) as ConfigDocument; original.execution = { limit: 6 };
-  const bytes = stringify(original), half = Math.floor(bytes.length / 2);
-  await fs.writeFile(file, bytes.slice(0, half)); await delay(40); await fs.appendFile(file, bytes.slice(half));
-  await until(() => service.revision === 1); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 6 });
+  await fs.writeFile(file, stringify(original));
+  await service.reload();
+  assert.equal(service.revision, 1); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 6 });
   const replacement = parse(await fs.readFile(file, 'utf8')) as ConfigDocument; replacement.execution = { limit: 9 };
   await fs.writeFile(file + '.tmp', stringify(replacement)); await fs.rename(file + '.tmp', file);
-  await until(() => service.revision === 2); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 9 });
+  await service.reload();
+  assert.equal(service.revision, 2); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 9 });
   await service.close(); await fs.writeFile(file, 'invalid');
   await assert.rejects(service.reload(), { code: 'config_unavailable' });
 });
@@ -139,7 +140,7 @@ test('registered plugin defaults, validation, apply, secret redaction and dispos
 
 test('registering a plugin retains pending restart fields and only publishes its own effective namespace', async t => {
   const directory = await fs.mkdtemp(join(tmpdir(), 'mote-config-plugin-registration-'));
-  const service = new ConfigService({ path: join(directory, 'mote.yaml'), watch: false, initialDocument: { version: 1, revision: 0, plugins: { deployments: [], configuration: {} } } });
+  const service = new ConfigService({ path: join(directory, 'mote.yaml'), initialDocument: { version: 1, revision: 0, plugins: { deployments: [], configuration: {} } } });
   t.after(async () => { await service.close(); await fs.rm(directory, { recursive: true, force: true }); });
   const pluginsDomain={id:'plugins',schema:z.object({deployments:z.array(z.string()),configuration:z.record(z.unknown())})};
   service.register({ ...pluginsDomain, defaultValue: { deployments: [], configuration: {} }, restartRequired: true, fields: [{ path: 'deployments', effect: 'restart' }], resolve: raw => raw });
@@ -233,17 +234,18 @@ test('credential templates survive an unchanged prefixed value and deletion or r
   const bytes = await fs.readFile(file, 'utf8');
   assert.ok(bytes.includes('Bearer ${B}')); assert.ok(!bytes.includes('synthetic-key-B'));
 });
-test('real profile CLI changes are observed by the watcher and allow subsequent runtime API saves', async t => {
+test('real profile CLI changes reload cleanly and allow subsequent runtime API saves', async t => {
   // Exercise the same CLI writer used for tunnel/public URL updates, without starting a node or a tunnel.
   const { profilePaths, initialize, loadProfile, setPublicUrl } = await import('../../../scripts/profile-lib.mjs');
-  const directory = await fs.mkdtemp(join(tmpdir(), 'mote-cli-config-watch-'));
+  const directory = await fs.mkdtemp(join(tmpdir(), 'mote-cli-config-reload-'));
   const paths = profilePaths('test', directory); await initialize(paths, { port: 49157 });
   const profile = await loadProfile(paths);
   const service = new ConfigService({ path: paths.configFile }); registerBuiltinDomains(service);
   t.after(async () => { await service.close(); await fs.rm(directory, { recursive: true, force: true }); });
-  await service.initialize(); await service.startWatching();
+  await service.initialize();
   await setPublicUrl(profile, 'https://synthetic-node.example.invalid');
-  await until(() => service.revision === 1);
+  await service.reload();
+  assert.equal(service.revision, 1);
   assert.equal((service.saved('server') as { publicUrl: string }).publicUrl, 'https://synthetic-node.example.invalid');
   assert.equal(service.current(serverConfigDomain).publicUrl, '');
   await service.update('execution', { agentConcurrency: 4 }, 1); assert.equal(service.revision, 2);
@@ -268,9 +270,9 @@ test('optional hot additions and restart-only deletions obey the declared effect
   await service.update('plugin.cold', {}, 1); assert.equal(service.revision, 1); assert.deepEqual(service.current({id:'plugin.cold',schema:coldSchema}), { hot: 0 });
   await service.update('plugin.cold', { nested: { frozen: 'pending' } }, 1); assert.deepEqual(service.current({id:'plugin.cold',schema:coldSchema}), { hot: 0 });
 });
-test('watcher readiness reconciles bootstrap edits and plugin credential registration works without a custom resolver', async t => {
+test('reload reconciles bootstrap edits and plugin credential registration works without a custom resolver', async t => {
   const { service, file } = await fixture(t);
-  await edit(file, document => { document.execution = { limit: 8 }; }); await service.startWatching();
+  await edit(file, document => { document.execution = { limit: 8 }; }); await service.reload();
   assert.equal(service.revision, 1); assert.deepEqual(service.current(fixtureExecutionDomain), { limit: 8 });
   const before = process.env.MOTE_SYNTHETIC_PLUGIN_KEY; process.env.MOTE_SYNTHETIC_PLUGIN_KEY = 'generated-plugin-key';
   t.after(() => { if (before === undefined) delete process.env.MOTE_SYNTHETIC_PLUGIN_KEY; else process.env.MOTE_SYNTHETIC_PLUGIN_KEY = before; });
@@ -291,7 +293,7 @@ test('synchronous disposal errors leave the original safe error and continue cle
 });
 
 test('quiesce fences raw file admissions and drains an accepted transaction while reads remain available',async t=>{
-  const {service,file}=await fixture(t);await service.startWatching();
+  const {service,file}=await fixture(t);
   const quiesceSchema=z.object({enabled:z.boolean()});
   const unregister=await service.registerPlugin({id:'quiesceOwned',updatePaths:['enabled'],schema:quiesceSchema,defaultValue:{enabled:true}});
   let enter!:()=>void,finish!:()=>void;const entered=new Promise<void>(done=>enter=done),held=new Promise<void>(done=>finish=done);
@@ -303,7 +305,7 @@ test('quiesce fences raw file admissions and drains an accepted transaction whil
     await entered;draining=service.quiesce();void draining.then(()=>{quiesced=true;});
     await Promise.all([
       service.update('execution',{limit:6},0),service.updateMany({execution:{limit:6}},0),service.replace('execution',{limit:6},0),
-      service.registerPlugin({id:'tooLate',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:true}}),service.reload(),service.startWatching(),
+      service.registerPlugin({id:'tooLate',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:true}}),service.reload(),
     ].map(pending=>assert.rejects(pending,{code:'config_unavailable'})));
     assert.equal(quiesced,false);assert.deepEqual(service.current(fixtureExecutionDomain),{limit:3});assert.equal(service.view().revision,0);
     finish();await first;await draining;assert.equal(applied,5);assert.deepEqual(service.current(fixtureExecutionDomain),{limit:5});assert.equal(service.view().revision,1);

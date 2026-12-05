@@ -1,5 +1,4 @@
-import type {QueryInput} from '@mote/agent';
-import {calendarEventSchema,type ActionStatus,type CalendarDraft} from '@mote/shared';
+import {calendarEventSchema,type ActionStatus} from '@mote/shared';
 import {z} from 'zod';
 
 export const externalCalendarRequestId=z.string().uuid().toLowerCase().describe('One stable UUID for this current user request. Keep it for retries and receipt lookup.');
@@ -9,14 +8,6 @@ export const externalCalendarCreateSchema=z.object({
   event:calendarEventSchema.describe('One complete event. Timed events use ISO timestamps with offsets. All-day events use dates and an exclusive end date. Supply an IANA time zone and empty strings for omitted location or description.'),
 }).strict();
 export type ExternalCalendarCreate=z.infer<typeof externalCalendarCreateSchema>;
-export type ExternalCalendarContext=Required<Pick<QueryInput,'openingMemories'|'contextEvidenceDependencies'>>;
-export type ExternalCalendarReview=(input:{
-  instruction:string;
-  event:CalendarDraft;
-  calendarName:string;
-  signal:AbortSignal;
-  assertCurrent:()=>void;
-})=>Promise<ExternalCalendarContext|undefined>;
 
 export interface ExternalCalendarReceipt {
   requestId:string;

@@ -163,16 +163,24 @@ test('profile deletion and edits retain scalar and composite YAML credential ref
  assert.equal(renamed.body.includes(process.env[variable]!),false);
 });
 
-test('the normal file watcher reloads models while old requests keep their generation and invalid edits keep the last valid model',async t=>{
+test('explicit configuration reload hot-swaps models while old requests keep their generation and invalid edits keep the last valid model',async t=>{
  const {readFile,writeFile}=await import('node:fs/promises'),{parse,stringify}=await import('yaml');
  let release!:()=>void,started!:()=>void;const held=new Promise<void>(resolve=>{release=resolve;}),began=new Promise<void>(resolve=>{started=resolve;}),closed:string[]=[];
  const node=await fixture(t,async settings=>({configured:true,query:async input=>{if(input.question==='hold file generation'){started();await held;}return answer(settings.model);},close:async()=>{closed.push(settings.model);}}));
  node.cleanup.beforeClose(release);
+ const restricted=await readAgentCredential(node.connections);
+ assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload'})).statusCode,401);
+ assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload',headers:{authorization:`Bearer ${restricted.token}`}})).statusCode,403);
  const pending=node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'hold file generation'}});await began;
  const path=join(node.directory,'mote.yaml'),doc=parse(await readFile(path,'utf8'));doc.models.deployment.model='file-hot-model';await writeFile(path,stringify(doc));
- const waitFor=async(check:()=>boolean)=>{const until=Date.now()+5000;while(!check()){if(Date.now()>until)throw Error('Fixture configuration watcher did not settle');await new Promise(resolve=>setTimeout(resolve,20));}};
- await waitFor(()=>node.modelSettings.current().model==='file-hot-model');assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'new file generation'}})).json().answer,'file-hot-model');assert.equal(closed.includes('original-fixture'),false);
- const committed=await readFile(path,'utf8');await writeFile(path,committed);await new Promise(resolve=>setTimeout(resolve,350));assert.equal(node.modelSettings.view().revision,1,'identical self and external writes do not rebuild resources or advance revision');
- await writeFile(path,'version: 1\nrevision: 1\nmodels: [invalid]\n');await waitFor(()=>node.configService.view().lastError!==null);assert.equal(node.modelSettings.current().model,'file-hot-model');
+ const reloaded=await node.app.inject({method:'POST',url:'/api/configuration/reload',headers});
+ assert.equal(reloaded.statusCode,200,reloaded.body);assert.equal(node.modelSettings.current().model,'file-hot-model');
+ assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'new file generation'}})).json().answer,'file-hot-model');assert.equal(closed.includes('original-fixture'),false);
+ const committed=await readFile(path,'utf8');await writeFile(path,committed);
+ assert.equal((await node.app.inject({method:'POST',url:'/api/configuration/reload',headers})).statusCode,200);
+ assert.equal(node.modelSettings.view().revision,1,'identical self and external writes do not rebuild resources or advance revision');
+ await writeFile(path,'version: 1\nrevision: 1\nmodels: [invalid]\n');
+ const invalid=await node.app.inject({method:'POST',url:'/api/configuration/reload',headers});
+ assert.equal(invalid.statusCode,400);assert.equal(node.configService.view().lastError?.code,'config_invalid');assert.equal(node.modelSettings.current().model,'file-hot-model');
  release();assert.equal((await pending).json().answer,'original-fixture');await new Promise(resolve=>setImmediate(resolve));assert.equal(closed.includes('original-fixture'),true);
 });

@@ -42,7 +42,7 @@ for(const nested of [false,true])test(`late Processing DDL failure preserves pri
 
 for(const nested of [false,true])test(`failed Processing constructor publishes no bindings and keeps borrowed resources usable${nested?' with caller rollback':''}`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-processing-schema-')),store=new Store(directory),db=store.db,engine=new ExecutionEngine(store),owner=createTestScope();
- const service=new ConfigService({path:join(directory,'mote.yaml'),watch:false,initialDocument:{version:1,revision:0,workflows:defaultWorkflowConfiguration()}});
+ const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,workflows:defaultWorkflowConfiguration()}});
  let runtime:ProcessingRuntime|undefined,oldHandler=0,deferred=0,plugins=0,siblingReleased=0,siblingRuns=0;
  const originalPlugin=owner.scope.cordis.plugin,descriptor=Object.getOwnPropertyDescriptor(owner.scope.cordis,'plugin');
  t.after(async()=>{

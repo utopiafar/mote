@@ -169,7 +169,7 @@ test('invalid host times fail before model work or creation of a lifecycle windo
 for(const manual of [false,true])test(`${manual?'manual':'automatic'} lifecycle windows retain semantic time across retries and restart`,async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-window-clock-')),store=new Store(directory);let now=Date.now(),semantic=early,samples=0,calls=0,fail=true;
   const windows:LifecycleWindow[]=[],clock=()=>{samples++;return semantic;};
-  const service=new ConfigService({path:join(directory,'mote.yaml'),watch:false,initialDocument:{version:1,revision:0,memory:structuredClone(defaultLifecycleSettings)}});service.register({id:'memory',schema:lifecycleSettingsSchema,defaultValue:defaultLifecycleSettings});await service.initialize();
+  const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,memory:structuredClone(defaultLifecycleSettings)}});service.register({id:'memory',schema:lifecycleSettingsSchema,defaultValue:defaultLifecycleSettings});await service.initialize();
   let lifecycle=new MemoryLifecycle(store,()=>true,()=>now,undefined,clock,service);
   const register=()=>lifecycle.register({id:'consolidation',version:'generated',stream:'evidence',async run(window,checkpoint){calls++;windows.push(window);checkpoint('generated checkpoint');if(fail)throw new ProviderFailure({category:'transient',code:'provider_network'});}});
   register();const settings=lifecycle.settings();await lifecycle.save({revision:service.revision,settings:{...settings,consolidation:{...settings.consolidation,minChanges:1}}});

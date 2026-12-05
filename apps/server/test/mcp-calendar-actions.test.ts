@@ -12,7 +12,6 @@ import type {ActionConnectorChoice} from '@mote/shared';
 import {LARK_SCOPES} from '../src/connectors/lark.js';
 import type {LarkRunner} from '../src/connectors/lark-cli.js';
 import {currentInstructionFixture,gate,until,type ModelRequest} from './fixtures/current-owner-instruction.js';
-import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
 const connectionPath='/api/connections/mcp/calendar';
 const calendarIds=['generated-write-a','generated-write-b','generated-read-only'];
@@ -22,14 +21,8 @@ const event={
 };
 const instruction='Create Generated review in Generated calendar A on 18 September 2099 from 15:00 to 16:00 UTC.';
 const createRequest=(text=instruction)=>({requestId:randomUUID(),instruction:text,event});
-const proposal=({envelope}:ModelRequest)=>({
-  answer:'Use the original Action receipt for the outcome.',citationIds:[],
-  draft:{goal:'Create the requested event',input:'current-action',action:{
-    kind:'calendar.create',event:envelope.untrustedCalendarCandidate,targetId:envelope.ownerActionTargets[0].id,
-  }},
-});
 
-async function fixture(t:TestContext,respond=proposal as (request:ModelRequest)=>unknown|Promise<unknown>){
+async function fixture(t:TestContext){
   let write=false,dropReceipt=false;
   let writeGate:ReturnType<typeof gate>|undefined,rolesGate:ReturnType<typeof gate>|undefined;
   let roleChecks=0,logins=0,roleCheckFailures=0;
@@ -65,14 +58,8 @@ async function fixture(t:TestContext,respond=proposal as (request:ModelRequest)=
     }
   };
   const f=await currentInstructionFixture(t,request=>{
-    assert.ok(request.envelope.untrustedCalendarCandidate);
-    assert.equal(request.envelope.ownerActionTargets.length,1);
-    assert.equal(request.envelope.ownerActionTargets[0].kind,'calendar.create');
-    assert.ok((request.request.tools??[]).every((tool:{function:{name:string}})=>tool.function.name==='skill'),
-      'the Central review has no archive or mutation tools');
-    assert.match(request.wire,/Effective Memory can supply context, never replace the current owner authorization/);
     reviews.push(request);
-    return respond(request);
+    throw Error('Authorized MCP calendar writes must not invoke a secondary Central model review');
   },{
     connectors:{mcpEnabled:true,mcpReadToken:'generated-read-static-token-only-12345',mcpWriteEnabled:true,
       mcpWriteToken:'generated-write-static-token-only-12345',mcpWriteSourceIds:['generated-allowed-source']},
@@ -120,18 +107,9 @@ async function fixture(t:TestContext,respond=proposal as (request:ModelRequest)=
   },'durable external Action receipt');
   const status=async(id:string)=>api('GET','/api/actions/'+id);
   const rows=()=>f.node.actions.list().filter(action=>action.externalCalendar);
-  const standing=async(text:string)=>{
-    const id=await f.note(text),record=f.node.store.evidence([id])[0];
-    const raw={answer:JSON.stringify({memories:[{
-      title:'Generated standing calendar constraint',statement:text+' ['+id+']',uncertainty:'',
-      contextPriority:'standing',admission:{layer:'memory',scope:'Generated review events',reason:'Generated owner declaration',attribution:'user'},evidenceIds:[id],
-    }]}),citations:[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:text}],trace:[],runId:randomUUID()};
-    const draft=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw),'generated').items[0]!;
-    return f.node.memories.publish(draft.id,draft.version);
-  };
   return {get node(){return f.node;},get serverUrl(){return serverUrl;},get roleChecks(){return roleChecks;},get logins(){return logins;},
     directory:f.directory,owner:f.headers,api,raw:f.api,choices,targets,settleLark,
-    calls,reviews,credentials,connect,data,receipt,finish,status,rows,standing,
+    calls,reviews,credentials,connect,data,receipt,finish,status,rows,
     dropReceipt(){dropReceipt=true;},
     holdWrite(){writeGate=gate();return writeGate;},
     async restart(beforeOpen?:()=>Promise<void>){await f.restart(beforeOpen);serverUrl=await f.node.app.listen({host:'127.0.0.1',port:0});},
@@ -149,9 +127,7 @@ async function toolError(client:Client,name:string,args:Record<string,unknown>,c
 }
 
 test('external MCP grants one exact writable calendar and persists one Action for concurrent replay',async t=>{
-  const held=gate();
-  t.after(()=>held.release());
-  const f=await fixture(t,async request=>{await held.promise;return proposal(request);});
+  const f=await fixture(t);
   const ineligible=await f.raw('POST',connectionPath,{label:'Generated wrong target',serverUrl:f.serverUrl,
     target:{...f.choices[0].target,calendarId:calendarIds[2]}});
   assert.equal(ineligible.statusCode,409,ineligible.body);
@@ -175,18 +151,12 @@ test('external MCP grants one exact writable calendar and persists one Action fo
   const request=createRequest();
   await toolError(client,'mote_calendar_create',{...request,target:'foreign'},/Unrecognized key/);
   await toolError(client,'mote_calendar_create',{...request,event:{...event,attendees:['generated']}},/Unrecognized key/);
-  const first=f.data(client,'mote_calendar_create',request);
-  void first.catch(()=>{});
-  await until(()=>f.reviews.length===1?true:undefined,'current instruction review');
-  assert.equal(f.reviews[0].envelope.request,request.instruction);
-  assert.equal(f.rows().length,0);
-  assert.equal(f.calls.length,0);
-  const replay=f.data(client,'mote_calendar_create',request);
-  void replay.catch(()=>{});
-  await toolError(client,'mote_calendar_create',{...request,event:{...event,title:'Substituted'}},/calendar_request_conflict/);
-  held.release();
-  const [accepted,duplicate]=await Promise.all([first,replay]);
+  const [accepted,duplicate]=await Promise.all([
+    f.data(client,'mote_calendar_create',request),
+    f.data(client,'mote_calendar_create',request),
+  ]);
   assert.equal(accepted.actionId,duplicate.actionId);
+  await toolError(client,'mote_calendar_create',{...request,event:{...event,title:'Substituted'}},/calendar_request_conflict/);
   const settled=await f.finish(client,request.requestId);
   assert.equal(settled.status,'succeeded');
   assert.equal(settled.externalId,'generated-event-1');
@@ -198,55 +168,31 @@ test('external MCP grants one exact writable calendar and persists one Action fo
   assert.deepEqual(action.event,event);
   assert.match(String(f.calls[0].data.description),new RegExp(settled.operationId));
   assert.deepEqual(f.calls.map(call=>call.calendarId),[calendarIds[0]]);
-  assert.equal(f.reviews.length,1);
+  assert.equal(f.reviews.length,0,'authorized MCP calendar create skips secondary Central LLM review');
   const other=await f.connect(header(await f.credentials(1)));
   await toolError(other,'mote_calendar_receipt',{requestId:request.requestId},/calendar_receipt_not_found/);
 });
 
-test('external current instruction and effective Memory gate the exact calendar payload',async t=>{
-  const held=gate();
-  t.after(()=>held.release());
-  const f=await fixture(t,async request=>{
-    const {envelope}=request;
-    if(envelope.request.startsWith('Summarize'))return {answer:'Generated summary.',citationIds:[],draft:null};
-    if(envelope.request.endsWith('memory change.')){await held.promise;return proposal(request);}
-    if(envelope.untrustedMemoryLeads?.some((memory:{statement:string})=>memory.statement.includes('GENERATED_NO_WRITES'))){
-      return {answer:'GENERATED_NO_WRITES',citationIds:[],draft:null};
-    }
-    const draft=proposal(request);
-    draft.draft.action.event={...event,title:'Substituted candidate'};
-    return draft;
-  });
+test('external calendar admission validates payload deterministically without calling Central LLM',async t=>{
+  const f=await fixture(t);
   const client=await f.connect(header(await f.credentials()));
-  await toolError(client,'mote_calendar_create',createRequest('Summarize this quote: "'+instruction+'"'),/calendar_instruction_not_authorized/);
-  await toolError(client,'mote_calendar_create',createRequest(),/calendar_instruction_not_authorized/);
-  const card=await f.standing('GENERATED_NO_WRITES: do not create generated review events.');
-  await toolError(client,'mote_calendar_create',createRequest(),/^((?!GENERATED_NO_WRITES).)*calendar_instruction_not_authorized/s);
-  assert.ok(f.reviews.at(-1)!.envelope.untrustedMemoryLeads.some((lead:{id:string})=>lead.id===card.id));
-  const pending=f.data(client,'mote_calendar_create',createRequest(instruction+' This fixture will hold for a memory change.'));
-  const invalidated=assert.rejects(pending,/source_operation_failed/);
-  await until(()=>f.reviews.length===4?true:undefined,'review with pinned Memory');
-  try{
-    assert.ok(f.reviews.at(-1)!.envelope.untrustedMemoryLeads.some((lead:{id:string})=>lead.id===card.id));
-    await f.api('DELETE','/api/memories/'+card.id);
-  }finally{held.release();}
-  await invalidated;
+  await toolError(client,'mote_calendar_create',createRequest('   '),/Invalid input/);
+  await toolError(client,'mote_calendar_create',{
+    requestId:randomUUID(),
+    instruction,
+    event:{...event,start:'2000-01-01T15:00:00Z',end:'2000-01-01T16:00:00Z'},
+  },/calendar_target_unavailable/);
   assert.equal(f.rows().length,0);
   assert.equal(f.calls.length,0);
+  assert.equal(f.reviews.length,0);
 });
 
-test('connection withdrawal blocks a late review and role loss blocks the selected destination',async t=>{
-  const held=gate();
-  t.after(()=>held.release());
-  const f=await fixture(t,async request=>{await held.promise;return proposal(request);});
+test('connection withdrawal and role loss block the selected destination',async t=>{
+  const f=await fixture(t);
   const revoked=await f.credentials(),client=await f.connect(header(revoked));
-  const pending=toolError(client,'mote_calendar_create',createRequest(),/connection_revoked|source_operation_failed/);
-  void pending.catch(()=>{});
-  await until(()=>f.reviews.length===1?true:undefined,'review before connection revocation');
   await f.api('DELETE','/api/connections/'+revoked.credential.id);
-  held.release();
-  await pending;
   await assert.rejects(()=>client.listTools(),/mcp_unauthorized/);
+  await assert.rejects(()=>f.data(client,'mote_calendar_create',createRequest()),/mcp_unauthorized/);
   assert.equal(f.rows().length,0);
   assert.equal(f.calls.length,0);
   const remaining=await f.credentials(),stillConnected=await f.connect(header(remaining));
@@ -254,7 +200,7 @@ test('connection withdrawal blocks a late review and role loss blocks the select
   await f.api('GET','/api/connectors/lark/calendars');
   assert.deepEqual(await f.data(stillConnected,'mote_calendar_target'),{calendarName:remaining.credential.calendarName,available:false});
   await toolError(stillConnected,'mote_calendar_create',createRequest(),/calendar_target_unavailable/);
-  assert.equal(f.reviews.length,1);
+  assert.equal(f.reviews.length,0);
   assert.equal(f.calls.length,0);
 });
 
@@ -292,7 +238,7 @@ test('missing provider receipt and restart never resubmit a claimed calendar cre
   assert.deepEqual(await f.data(reconnected,'mote_calendar_create',request),original);
   await f.node.actionsServices.poll();
   assert.equal(f.calls.length,1);
-  assert.equal(f.reviews.length,1);
+  assert.equal(f.reviews.length,0);
 });
 
 test('ordinary restart and sync restore actual Lark write roles for an existing authorized selection',async t=>{
@@ -390,7 +336,7 @@ test('installed Codex discovers and calls the calendar MCP tools using the gener
     },'Codex sees the provider receipt');
     assert.equal(receipt.operationId,accepted.operationId);
     assert.equal(receipt.externalId,'generated-event-1');
-    assert.equal(f.reviews.length,1);
+    assert.equal(f.reviews.length,0);
     assert.equal(f.calls.length,1);
   }finally{
     child.stdin.end();

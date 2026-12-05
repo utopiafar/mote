@@ -16,7 +16,7 @@ import {generatedMemoryOutput} from './fixtures/memory-planning.js';
 const settings:ModelSettings={provider:'custom',protocol:'openai-completions',model:'first-model',baseUrl:'https://fixture.invalid/v1',apiKey:'fixture-original-secret',headers:{},extraBody:{},reasoningEffort:'auto',maxTokens:8192,modelRequestTimeoutMs:120000,agentTimeoutMs:120000,allowUnauthenticatedLocal:false};
 const headers={authorization:'Bearer synthetic-profile-owner'};
 function configServiceFor(directory:string,deployment:ModelSettings){
- const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment}},watch:false});
+ const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment}}});
  service.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});return service;
 }
 test('profiles route each request and feature independently; credentials, restarts and deletes are scoped',async t=>{

@@ -31,7 +31,7 @@ function value(view:ServerConfiguration,id:string,path:string,kind:'saved'|'effe
 }
 
 test('configuration projection is serializable, preserves effective domains and separates host paths from container paths',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-configuration-view-')),config=fixture(directory),service=new ConfigService({...config,watch:false});
+  const directory=await mkdtemp(join(tmpdir(),'mote-configuration-view-')),config=fixture(directory),service=new ConfigService({...config});
   t.after(async()=>{await service.close();await rm(directory,{recursive:true,force:true});});
   registerBuiltinDomains(service);await service.initialize();
   const view=serverConfiguration(configurationBootstrap(service,config.privateCredential),service);
@@ -169,7 +169,7 @@ test('embedding transport and status keep the effective typed tuple until the sa
   const provider=createServer(async(request,response)=>{let body='';for await(const chunk of request)body+=chunk.toString();calls.push({model:JSON.parse(body).model,authorization:String(request.headers.authorization??'')});response.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{embedding:[0.25,0.5,0.75]}]}));});
   await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
   const endpoint='http://127.0.0.1:'+(provider.address() as {port:number}).port;
-  const source={...fixture(directory),watch:false};source.initialDocument.models.embedding={model:'generated-before',baseUrl:endpoint,apiKey:'generated-before-key'};
+  const source={...fixture(directory)};source.initialDocument.models.embedding={model:'generated-before',baseUrl:endpoint,apiKey:'generated-before-key'};
   let node:Awaited<ReturnType<typeof buildApp>>|undefined;
   t.after(async()=>{await node?.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));await rm(directory,{recursive:true,force:true});});
   node=await buildApp(source,{agent:inactive,backgroundWorker:false});await authorizeFixtureModels(node);
@@ -187,7 +187,7 @@ test('embedding transport and status keep the effective typed tuple until the sa
 
 
 test('owner model generations roll back when a later configuration publication fails while the saved candidate remains visible',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-model-publication-')),source={...fixture(directory),watch:false},created:string[]=[],closed:string[]=[];
+  const directory=await mkdtemp(join(tmpdir(),'mote-model-publication-')),source={...fixture(directory)},created:string[]=[],closed:string[]=[];
   const node=await buildApp(source,{backgroundWorker:false,createModelAgent:async settings=>{created.push(settings.model);return {configured:true,query:async()=>({answer:settings.model,citations:[],trace:[],runId:'generated-publication'}),close:async()=>{closed.push(settings.model);}};}});
   t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
   await node.configService.registerPlugin({id:'s1-publish-fault',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:false},prepare:next=>({applyOrder:2000,apply(){},publish(){if(next.enabled)throw Error('generated-private-publication-fault');},rollback(){}})});

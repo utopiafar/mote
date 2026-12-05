@@ -10,7 +10,7 @@ import {actionsConfigDomain} from '../src/config.js';
 
 async function fixture(t:TestContext){
   const directory=await mkdtemp(join(tmpdir(),'mote-config-domain-reference-'));
-  const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0},watch:false});
+  const service=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0}});
   t.after(async()=>{await service.close();await rm(directory,{recursive:true,force:true});});
   return service;
 }
@@ -87,7 +87,7 @@ test('reference handlers remain domain-local and cold fields stay saved until re
   await service.update('generated',{hot:2},2);assert.deepEqual(service.current(reference),{hot:2,cold:0});assert.deepEqual(prepared,{generated:1,other:1});
   assert.deepEqual(parse(await readFile(service.path,'utf8')).generated,{hot:2,cold:1});
   await service.close();
-  const restarted=new ConfigService({path:service.path,watch:false});
+  const restarted=new ConfigService({path:service.path});
   try{
     restarted.register(registration);restarted.register({...other,defaultValue:{enabled:false}});await restarted.initialize();
     assert.deepEqual(restarted.current(reference),{hot:2,cold:1});

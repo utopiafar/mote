@@ -258,3 +258,76 @@ test('webhook is a host surface, not an installable official package',()=>{
   assert.equal(catalog.some(entry=>/webhook|developer/i.test(`${entry.repository} ${entry.packageId} ${entry.name}`)),false);
   assert.deepEqual(catalog.filter(entry=>entry.group==='outbound-processing').map(entry=>entry.packageId),['mote.official.markdown-export']);
 });
+
+test('webhook delivery holds zero timers when idle and retries on its exact backoff timer',async t=>{
+  const {app,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const hook=await mockWebhook(t,(count,res)=>{res.statusCode=count===1?500:204;res.end();});
+  await createWebhook(app,hook.url,['allowed'],{label:'Event-driven hook',maxAttempts:2});
+  assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined,'idle enabled webhook holds no background interval');
+  materials.publish(draft('allowed','one','Synthetic event-driven retry body'));
+  const deadline=Date.now()+5000;
+  while(hook.requests.length<2&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal(hook.requests.length,2,'first failure schedules and wakes retry without polling');
+  const settled=Date.now()+2000;
+  while((await inventory(app)).deliveries[0]?.status!=='success'&&Date.now()<settled)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal((await inventory(app)).deliveries[0]?.status,'success');
+  assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined,'timer clears once all pending deliveries settle');
+});
+
+test('SQLite write failure during webhook update backs off instead of triggering a zero-delay retry storm',async t=>{
+  const {app,store,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const hook=await mockWebhook(t);
+  await createWebhook(app,hook.url,['allowed'],{label:'Storage fault hook',maxAttempts:5});
+  store.db.exec("CREATE TRIGGER fail_delivery_update BEFORE UPDATE ON developer_deliveries BEGIN SELECT RAISE(ABORT, 'synthetic_sqlite_full'); END");
+  materials.publish(draft('allowed','one','Synthetic storage fault body'));
+  await new Promise(resolve=>setTimeout(resolve,180));
+  assert.equal(hook.requests.length,1,'storage update failure backs off instead of tight-looping outbound requests');
+  assert.ok((developerAccess as unknown as {timer?:unknown}).timer,'backoff timer remains scheduled for recovery');
+  store.db.exec('DROP TRIGGER fail_delivery_update');
+  const deadline=Date.now()+4000;
+  while((await inventory(app)).deliveries[0]?.status!=='success'&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal((await inventory(app)).deliveries[0]?.status,'success','delivery recovers cleanly once SQLite writes succeed');
+  assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined);
+});
+
+test('SQLite read failures during webhook scheduling or fetch back off and recover without stranding or spinning',async t=>{
+  const {app,store,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
+  const hook=await mockWebhook(t);
+  await createWebhook(app,hook.url,['allowed'],{label:'Read fault hook',maxAttempts:3});
+  const prepare=store.db.prepare.bind(store.db);
+  let failDeliverySelect=true,deliverySelectErrors=0,failNextDueOnce=false;
+  t.mock.method(store.db,'prepare',function(sql:string){
+    if(failDeliverySelect&&sql.includes('FROM developer_deliveries d LEFT JOIN developer_events')){
+      deliverySelectErrors++;
+      throw new Error('synthetic_sqlite_read_busy');
+    }
+    if(failNextDueOnce&&sql.includes('SELECT MIN(next_attempt_at)')){
+      failNextDueOnce=false;
+      throw new Error('synthetic_sqlite_min_busy');
+    }
+    return prepare(sql);
+  });
+  // Case 1: delivery SELECT fails while MIN(next_attempt_at) succeeds -> backs off instead of tight-looping.
+  materials.publish(draft('allowed','one','Synthetic delivery select fault'));
+  await new Promise(resolve=>setTimeout(resolve,180));
+  assert.equal(deliverySelectErrors,1,'delivery SELECT failure backs off instead of zero-delay looping');
+  assert.equal(hook.requests.length,0);
+  assert.ok((developerAccess as unknown as {timer?:unknown}).timer);
+  failDeliverySelect=false;
+  const firstDeadline=Date.now()+4000;
+  while(hook.requests.length<1&&Date.now()<firstDeadline)await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal(hook.requests.length,1,'pending delivery recovers once delivery SELECT succeeds');
+  // Case 2: transient MIN(next_attempt_at) read failure during scheduling arms backoff instead of stranding.
+  failNextDueOnce=true;
+  failDeliverySelect=true;
+  materials.publish(draft('allowed','two','Synthetic min select fault'));
+  await new Promise(resolve=>setTimeout(resolve,80));
+  failDeliverySelect=false;
+  assert.ok((developerAccess as unknown as {timer?:unknown}).timer,'transient MIN query failure still arms retry timer');
+  const secondDeadline=Date.now()+4000;
+  while(hook.requests.length<2&&Date.now()<secondDeadline)await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal(hook.requests.length,2,'pending delivery is not stranded after transient MIN query failure');
+  const settled=Date.now()+2000;
+  while((await inventory(app)).deliveries.some(d=>d.status==='pending')&&Date.now()<settled)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal((developerAccess as unknown as {timer?:unknown}).timer,undefined);
+});

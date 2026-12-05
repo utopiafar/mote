@@ -40,7 +40,7 @@ const createScope=()=>{
 const base:ExecutionHandler={kind:'generated.execution',pool:'generated.execution',policy:EXECUTION_POLICIES.localProcessing,concurrency:()=>1,validate:()=>true,execute:async step=>step.id,commit:()=>{}};
 async function fixture(t:TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-execution-platform-'));
-  const config=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0},watch:false});
+  const config=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0}});
   config.register({...executionConfigDomain,defaultValue:executionSettingsSchema.parse({})});await config.initialize();const settings=new ExecutionSettings(config);
   const model=modelConnection('generated-model',{model:'generated',apiKey:'generated-only'}),dependents:(()=>Promise<unknown>)[]=[];
   let now=Date.now(),vault=createVaultPlatformAssembly({dataDir:directory});await vault.prepare();

@@ -12,18 +12,12 @@ import { command, cli, updateEnvironment, initializeFixture, request, note, capt
 const directory = await mkdtemp(join(tmpdir(), 'mote-profiles-fixture-'));
 const home = join(directory, 'profiles'), restoreHome = join(directory, 'restored');
 const profiles = [];
-// Observe the actual file watcher through its authenticated view before checking
-// idempotence. An immediate file read missed the normalization rewrite regression.
+// Explicitly reload disk configuration through the authenticated endpoint before
+// checking idempotence. An immediate file read missed the normalization rewrite regression.
 async function settledConfiguration(p) {
-  const deadline = Date.now() + 10000; let previous, stable = 0;
-  while (Date.now() < deadline) {
-    const view = await request(p, '/api/configuration'), raw = await readFile(p.configFile, 'utf8');
-    const signature = JSON.stringify({ revision: view.revision, raw });
-    stable = signature === previous ? stable + 1 : 0; previous = signature;
-    if (stable >= 8) return { view, raw, profile: await loadProfile(profilePaths(p.profile, p.home)) };
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  throw Error('Generated profile configuration watcher did not settle');
+  const view = await request(p, '/api/configuration/reload', { method: 'POST' });
+  const raw = await readFile(p.configFile, 'utf8');
+  return { view, raw, profile: await loadProfile(profilePaths(p.profile, p.home)) };
 }
 try {
   let dev = await initializeFixture(home, 'dev'), test = await initializeFixture(home, 'test'); profiles.push(dev, test);
@@ -69,12 +63,12 @@ try {
   assert.deepEqual(adoption, { profile: 'dev', changed: true, before: { maxFileMiB: 2, maxFiles: 3 }, after: { maxFileMiB: 100, maxFiles: 3 }, restartRequired: true });
   assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 2 * 1024 * 1024);
   const adopted = await settledConfiguration(dev);
-  assert.equal(Object.hasOwn(adopted.profile.savedDocument.diagnostics, 'maxBytes'), false, 'The running watcher must preserve the profile-default omission');
+  assert.equal(Object.hasOwn(adopted.profile.savedDocument.diagnostics, 'maxBytes'), false, 'Configuration reload must preserve the profile-default omission');
   assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiBSource, 'profile-default');
   const repeatedAdoption = JSON.parse((await cli(home, 'dev', 'log-retention', ['--defaults'])).stdout);
   assert.deepEqual(repeatedAdoption, { profile: 'dev', changed: false, before: { maxFileMiB: 100, maxFiles: 3 }, after: { maxFileMiB: 100, maxFiles: 3 }, restartRequired: true });
   const repeated = await settledConfiguration(dev);
-  assert.equal(repeated.raw, adopted.raw, 'Repeated adoption after watcher acceptance must not rewrite YAML');
+  assert.equal(repeated.raw, adopted.raw, 'Repeated adoption after configuration reload must not rewrite YAML');
   assert.equal(repeated.view.revision, adopted.view.revision, 'Repeated adoption must not change the revision');
   const execution = repeated.view.domains.find(domain => domain.id === 'execution');
   await request(dev, '/api/configuration/execution', { method: 'PUT', body: { revision: repeated.view.revision, value: { ...execution.saved, agentConcurrency: execution.saved.agentConcurrency + 1 } } });
@@ -94,12 +88,11 @@ try {
   assert.equal(explicitSaved.profile.savedDocument.diagnostics.maxBytes, 100 * 1024 * 1024);
   assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiBSource, 'explicit');
   dev = explicitSaved.profile;
-  console.info('[profiles] DEV defaults, explicit limits, settled watcher adoption/idempotence, unrelated online save and real restart passed');
+  console.info('[profiles] DEV defaults, explicit limits, settled reload adoption/idempotence, unrelated online save and real restart passed');
   const beforeConfiguration = await request(dev, '/api/configuration');
   await setPublicUrl(dev, 'https://generated-profile.invalid');
-  const configurationDeadline = Date.now() + 10000; let changedConfiguration;
-  do { changedConfiguration = await request(dev, '/api/configuration'); if (changedConfiguration.revision > beforeConfiguration.revision) break; await new Promise(resolve => setTimeout(resolve, 50)); } while (Date.now() < configurationDeadline);
-  assert.equal(changedConfiguration.revision, beforeConfiguration.revision + 1, 'CLI atomic YAML revision must be accepted by the running watcher');
+  const changedConfiguration = await request(dev, '/api/configuration/reload', { method: 'POST' });
+  assert.equal(changedConfiguration.revision, beforeConfiguration.revision + 1, 'CLI atomic YAML revision must be accepted on explicit reload');
   const changedServer = changedConfiguration.domains.find(domain => domain.id === 'server');
   assert.equal(changedServer.saved.publicUrl, 'https://generated-profile.invalid'); assert.equal(changedServer.effective.publicUrl, ''); assert.equal(changedServer.status, 'restart-required');
   await request(dev, '/api/status', { status: 401, token: test.env.MOTE_TOKEN });

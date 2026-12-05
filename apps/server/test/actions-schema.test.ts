@@ -100,7 +100,7 @@ test('a failed constructor closes its owned Engine once, settles cleanup and pre
 });
 
 test('only a successful constructor publishes its ConfigService handler and failure leaves the prior live owner callable',async t=>{
- const f=realOwners(t),service=new ConfigService({path:join(f.directory,'mote.yaml'),watch:false,initialDocument:{version:1,revision:0,actions:{enabled:true,timeZone:'UTC'}}});service.register({id:'actions',schema:actionsRuntimeSettingsSchema,defaultValue:{},updatePaths:['enabled','timeZone']});await service.initialize();t.after(()=>service.close());
+ const f=realOwners(t),service=new ConfigService({path:join(f.directory,'mote.yaml'),initialDocument:{version:1,revision:0,actions:{enabled:true,timeZone:'UTC'}}});service.register({id:'actions',schema:actionsRuntimeSettingsSchema,defaultValue:{},updatePaths:['enabled','timeZone']});await service.initialize();t.after(()=>service.close());
  const setHandler=service.setHandler.bind(service);let publications=0;t.mock.method(service,'setHandler',(...args:Parameters<ConfigService['setHandler']>)=>{publications++;return setHandler(...args);});
  const previous=new Actions(f.store,f.files,f.query,()=>false,{configService:service});f.actions.push(previous);assert.equal(publications,1);
  const captureSql=String(f.store.db.prepare("SELECT sql FROM sqlite_master WHERE name='captures'").get()!.sql);f.store.db.exec('DROP TABLE captures');assert.throws(()=>new Actions(f.store,f.files,f.query,()=>true,{configService:service}),/actions schema requires capture/);assert.equal(publications,1);

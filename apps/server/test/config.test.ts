@@ -18,7 +18,7 @@ const readEffective=(file:string):EffectiveDocument=>{
 const moduleUrl = new URL('../src/config.ts', import.meta.url).href;
 function readConfig(env: Record<string, string>, cwd?: string) {
   return spawnSync(process.execPath, ['--import', new URL('../../../node_modules/tsx/dist/loader.mjs', import.meta.url).pathname, '--input-type=module', '-e',
-    `import {configurationFromFile,configurationBootstrap,configDocumentDomains,registerBuiltinDomains} from ${JSON.stringify(moduleUrl)}; import {ConfigService} from ${JSON.stringify(new URL('../src/config-service.ts',import.meta.url).href)}; const service=new ConfigService({...configurationFromFile(),watch:false});registerBuiltinDomains(service);await service.initialize();console.log(JSON.stringify({bootstrap:configurationBootstrap(service),view:service.view(),domains:Object.fromEntries(configDocumentDomains().map(domain=>[domain.id,service.current(domain)]))}));await service.close();`], {
+    `import {configurationFromFile,configurationBootstrap,configDocumentDomains,registerBuiltinDomains} from ${JSON.stringify(moduleUrl)}; import {ConfigService} from ${JSON.stringify(new URL('../src/config-service.ts',import.meta.url).href)}; const service=new ConfigService({...configurationFromFile()});registerBuiltinDomains(service);await service.initialize();console.log(JSON.stringify({bootstrap:configurationBootstrap(service),view:service.view(),domains:Object.fromEntries(configDocumentDomains().map(domain=>[domain.id,service.current(domain)]))}));await service.close();`], {
     env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 15000, cwd,
   });
 }
@@ -50,7 +50,7 @@ test('local image startup settings round-trip through the same YAML schema and r
   assert.equal(mediaConfigSchema.parse({}).localImagePort,9011);
   const media=configDocumentDomains().find(domain=>domain.id==='media')!;
   for(const path of ['localImageEndpoint','localImagePort'])assert.equal(media.fields!.find(field=>field.path===path)?.effect,'restart');
-  const service=new ConfigService({path:file,watch:false});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
+  const service=new ConfigService({path:file});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
   const processing=structuredClone(service.current(processingConfigDomain)),perception=structuredClone(service.current(perceptionConfigDomain)),models=structuredClone(service.current(modelsConfigDomain));
   await service.update('media',{...service.current(mediaConfigDomain),localImagePort:19104,localImageEndpoint:'http://127.0.0.1:19104/v1/interpret'},service.revision);
   const saved=readEffective(file);assert.equal(saved.media.localImagePort,19104);assert.equal(saved.media.localImageEndpoint,'http://127.0.0.1:19104/v1/interpret');
@@ -63,7 +63,7 @@ test('Docker media resource selection round-trips without inferring enablement o
   const {file,write}=fixture(t,'docker-media-config');
   write({server:{runtime:'docker'},media:{modelDirectory:'/models',workerToken:'generated-worker-token',ocrPort:19010,asrPort:19009}});
   let loaded=readEffective(file);assert.deepEqual(loaded.media.dockerWorkers,[]);
-  const service=new ConfigService({path:file,watch:false});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
+  const service=new ConfigService({path:file});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
   const processing=structuredClone(service.current(processingConfigDomain)),plugins=structuredClone(service.current(pluginsConfigDomain)),models=structuredClone(service.current(modelsConfigDomain));
   await service.update('media',{...service.current(mediaConfigDomain),dockerWorkers:['asr']},service.revision);
   loaded=readEffective(file);assert.deepEqual(loaded.media.dockerWorkers,['asr']);assert.deepEqual((loaded.media as Record<string,unknown>).dockerWorkers,['asr']);
@@ -105,7 +105,7 @@ test('profile diagnostic defaults preserve explicit opt-outs and survive unrelat
   }
   write({ server: { profile: 'dev' } });
   const config = readEffective(file);
-  const service = new ConfigService({ path: file, watch: false });
+  const service = new ConfigService({ path: file });
   registerBuiltinDomains(service); t.after(() => service.close()); await service.initialize();
   await service.update('execution', { agentConcurrency: 9 }, service.revision);
   assert.equal(service.current(diagnosticsConfigDomain).debug,false);
@@ -140,7 +140,7 @@ test('retention saves validate profile capacity together and expose restart meta
   const { file, write } = fixture(t, 'log-retention-save');
   write({ server: { profile: 'dev' } });
   const config = readEffective(file);
-  const service = new ConfigService({ path: file, watch: false });
+  const service = new ConfigService({ path: file });
   registerBuiltinDomains(service); t.after(() => service.close()); await service.initialize();
   assert.equal(service.current(diagnosticsConfigDomain).maxBytes,16*1024*1024);
   const revision = service.revision;
@@ -154,7 +154,7 @@ for (const setting of [undefined, 2 * 1024 * 1024, 100 * 1024 * 1024]) {
     const { file, write } = fixture(t, 'log-provenance');
     write({ server: { profile: 'dev' }, diagnostics: setting === undefined ? {} : { maxBytes: setting } });
     const config = readEffective(file);
-    const service = new ConfigService({ path: file, watch: false });
+    const service = new ConfigService({ path: file });
     registerBuiltinDomains(service); t.after(() => service.close()); await service.initialize();
     const capacity=setting??16*1024*1024;
     const assertProvenance = () => {
@@ -216,10 +216,10 @@ test('pure bootstrap loading neither creates the vault nor reads or generates it
   assert.deepEqual(source,{path:file});assert.equal(existsSync(vault),false);
   mkdirSync(vault);writeFileSync(join(vault,'access-token'),'invalid-token');
   assert.deepEqual(configurationFromFile(file),source);
-  const service=new ConfigService({...source,watch:false});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
+  const service=new ConfigService({...source});registerBuiltinDomains(service);await service.initialize();t.after(()=>service.close());
   assert.throws(()=>configurationBootstrap(service),(error:ConfigError)=>error.field==='server.token');
   const snapshot=readConfigDocument(file);write({storage:{dataDir:'./other-vault'}});
-  const snapshotService=new ConfigService({path:join(dirname(file),'snapshot.yaml'),initialDocument:snapshot,watch:false});registerBuiltinDomains(snapshotService);await snapshotService.initialize();t.after(()=>snapshotService.close());
+  const snapshotService=new ConfigService({path:join(dirname(file),'snapshot.yaml'),initialDocument:snapshot});registerBuiltinDomains(snapshotService);await snapshotService.initialize();t.after(()=>snapshotService.close());
   assert.equal(resolve(dirname(file),snapshotService.current(storageConfigDomain).dataDir),vault);
   assert.equal(existsSync(join(vault,'..','other-vault')),false);
 });
@@ -227,7 +227,7 @@ test('pure bootstrap loading neither creates the vault nor reads or generates it
 test('bootstrap normalization derives profile and managed media defaults from the initialized file snapshot', async t => {
   const { file, write, vault } = fixture(t);
   write({ server: { profile: 'dev' }, media: { ocrEndpoint: 'http://127.0.0.1:19101/ocr' } });
-  const seed = readEffective(file), service = new ConfigService({ path: file, watch: false, initialDocument: readConfigDocument(file) });
+  const seed = readEffective(file), service = new ConfigService({ path: file, initialDocument: readConfigDocument(file) });
   registerBuiltinDomains(service); t.after(() => service.close());
   write({ server: { profile: 'test' }, storage: { dataDir: './selected-vault' }, media: { ocrEndpoint: 'http://127.0.0.1:19102/ocr' } });
   await service.initialize();
@@ -408,7 +408,7 @@ test('ui domain only carries unique pinned page ids and older documents start em
   assert.equal(uiConfigSchema.safeParse({ pinnedPages: ['same', 'same'] }).success, false);
   assert.equal(uiConfigSchema.safeParse({ pinnedPages: ['bad space'] }).success, false);
   assert.equal(uiConfigSchema.safeParse({ other: true }).success, false);
-  const service = new ConfigService({ path: file, watch: false });
+  const service = new ConfigService({ path: file });
   registerBuiltinDomains(service); t.after(() => service.close()); await service.initialize();
   await service.update('ui', { pinnedPages: ['generated.page', 'generated.second'] }, service.revision);
   assert.deepEqual(service.current(uiConfigDomain).pinnedPages, ['generated.page', 'generated.second']);
