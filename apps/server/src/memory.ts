@@ -358,7 +358,12 @@ export class MemoryStore {
       }
       if(options.validateOnly){return {items:[] as Memory[],runId:result.runId};}
       const receipt=options.reviewReceipt?memoryReviewReceiptSchema.parse(options.reviewReceipt):undefined;
-      if(receipt?.decision==='not_required'&&(options.strategy?.review!==null||JSON.stringify(receipt.strategy)!==JSON.stringify(options.strategy.recipe)||receipt.draftRunId!==result.runId||options.reviewRunId!==undefined))throw new StoreError('Memory direct-publication receipt does not match its selected recipe and extraction',409);
+      if(receipt?.decision==='not_required'&&(
+        options.integration!==undefined||options.tier==='consolidated'||receipt.draftRunId!==result.runId||options.reviewRunId!==undefined||
+        (receipt.policy==='direct-extraction@1'
+          ?(options.strategy!==undefined||receipt.strategy!==undefined)
+          :(options.strategy?.review!==null||JSON.stringify(receipt.strategy)!==JSON.stringify(options.strategy.recipe)))
+      ))throw new StoreError('Memory direct-publication receipt does not match its selected recipe and extraction',409);
       const publish=Boolean(receipt?.resultHash&&(receipt.reviewRunId||receipt.decision==='not_required'));
       if(!options.validateOnly&&receipt?.resultHash&&receipt.resultHash!==sha256(result.answer))throw new StoreError('Memory review result changed before commit',409);
       if(!options.validateOnly&&this.deletions.snapshot()!==(receipt?.deletionSnapshot??this.deletions.snapshot()) )throw new StoreError('Memory deletion policy changed before commit',409);

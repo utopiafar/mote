@@ -59,8 +59,8 @@ test('all nine generated document journeys use owner HTTP intake, automatic revi
   assert.equal(items.filter(item=>item.kind==='file').length,9);assert.equal(items.filter(item=>item.kind==='event').length,9);
   const selected=node.memories.list({layer:'memory',level:'detail'}),observations=node.memories.list({layer:'observation',level:'detail'});
   assert.equal(selected.length,3);assert.equal(observations.length,9);
-  assert.ok([...selected,...observations].every(memory=>memory.reviewReceipt?.decision==='independent'));
-  assert.ok(calls.some(call=>call.traceContext?.phase==='extract'));assert.ok(calls.some(call=>call.traceContext?.phase==='review'));
+  assert.ok([...selected,...observations].every(memory=>memory.reviewReceipt?.decision==='not_required'));
+  assert.ok(calls.some(call=>call.traceContext?.phase==='extract'));assert.equal(calls.filter(call=>call.traceContext?.phase==='review').length,0,'fresh single-pass defaults publish Feishu document and activity memories without a second review call');
   for(const memory of [...selected,...observations])for(const span of memory.evidence){const original=node.memories.readEvidence([span.id])[0];assert.equal(original.ocrText.slice(span.offset,span.offset!+span.length!),span.quote);}
   upstream.advance();const changed=larkDocumentJourneys.find(item=>item.next)!;
   await request('PUT','/api/connectors/lark/selection',{...selection,documents:[`https://fixture.feishu.cn/docx/${changed.document.id}`]});

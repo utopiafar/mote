@@ -9,6 +9,7 @@ import type {QueryInput} from '@mote/agent';
 import {moteConversationSourceId,type QueryResult} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import {Conversations} from '../src/conversations.js';
+import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 import {generatedMemoryOutput} from './fixtures/memory-planning.js';
 
 const statement='My nickname is Generated Ember.';
@@ -52,23 +53,25 @@ async function setup(t:TestContext,query:(input:QueryInput)=>Promise<QueryResult
   return {node,api,authorize,send,finish};
 }
 
-test('the main chat selects a Memory, keeps answering during review, and cites its original after a context reset',async t=>{
+test('the main chat selects a single-pass Memory, keeps answering during extraction, and cites its original after a context reset',async t=>{
   let firstId:string|undefined;
-  let beginReview!:()=>void,releaseReview!:()=>void;
-  const reviewing=new Promise<void>(resolve=>{beginReview=resolve;});
-  const release=new Promise<void>(resolve=>{releaseReview=resolve;});
-  t.after(()=>releaseReview());
+  let memoryExtractCalls=0,memoryReviewCalls=0;
+  let beginExtract!:()=>void,releaseExtract!:()=>void;
+  const extracting=new Promise<void>(resolve=>{beginExtract=resolve;});
+  const release=new Promise<void>(resolve=>{releaseExtract=resolve;});
+  t.after(()=>releaseExtract());
   let fixture!:Awaited<ReturnType<typeof setup>>;
   fixture=await setup(t,async input=>{
     const response={citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
     if(input.responseMode==='memory-extraction'){
+      if(input.traceContext?.phase==='review')memoryReviewCalls++;else memoryExtractCalls++;
       const id=input.evidenceIds![0],original=fixture.node.store.evidence([id])[0];
       assert.equal(input.selectChatMemory,undefined);
       assert.equal(original.provenance?.sourceId,moteConversationSourceId);
       assert.equal(original.ocrText,statement);
       assert.equal(fixture.node.modelAuthorization.currentKind,'automatic');
       assert.equal(fixture.node.modelAuthorization.currentId,'automatic-memory:'+input.traceContext?.jobId);
-      if(input.traceContext?.phase==='review'){beginReview();await release;}
+      if(input.traceContext?.phase==='extract'){beginExtract();await release;}
       const proof={id,offset:0,length:statement.length,quote:statement};
       return {...response,citations:[{id,capturedAt:original.capturedAt,appName:original.appName,excerpt:statement}],
         answer:generatedMemoryOutput(input,[{
@@ -102,13 +105,13 @@ test('the main chat selects a Memory, keeps answering during review, and cites i
   try{
     const acknowledgement=await fixture.finish(main,original.id);
     assert.equal(acknowledgement.result.rememberCurrentMessage,undefined);
-    await reviewing;
+    await extracting;
     const ordinary=await fixture.send(main,unrelated);
     assert.equal((await fixture.finish(main,ordinary.id)).result.answer,'Two.');
     assert.equal((await fixture.api('GET','/api/memories?status=published')).items.length,0);
     assert.deepEqual(fixture.node.store.evidence([ordinary.id]),[]);
     assert.equal(fixture.node.memoryPipeline.list().length,1);
-  }finally{releaseReview();}
+  }finally{releaseExtract();}
   let memory;
   const deadline=Date.now()+15_000;
   while(!memory&&Date.now()<deadline){
@@ -126,7 +129,10 @@ test('the main chat selects a Memory, keeps answering during review, and cites i
   assert.equal((await fixture.api('GET','/api/capture-browser/'+firstId)).revisionState,'current');
   assert.equal(memory.evidence[0].quote,statement);
   assert.equal(memory.evidence[0].id,firstId);
-  assert.equal(memory.reviewReceipt.decision,'independent');
+  assert.equal(memory.strategy.recipe.id,SINGLE_PASS_PERSONAL_RECIPE.id);
+  assert.equal(memory.reviewReceipt.decision,'not_required');
+  assert.equal(memory.reviewReceipt.policy,'recipe-selected-review@1');
+  assert.equal(memoryExtractCalls,1);assert.equal(memoryReviewCalls,0);
   assert.equal((await fixture.api('GET','/api/conversations/'+main+'/references/'+firstId)).available,true);
   const duplicate=await fixture.send(main,statement,{kind:'all'},clientRequestId);
   assert.equal(duplicate.id,firstId);

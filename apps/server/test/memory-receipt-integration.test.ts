@@ -67,7 +67,7 @@ test('denied receipts survive restart and duplicate ACK while new ordinary and C
   await node.materialOrganizer.tick();await node.sourcePipelines.tick();
   assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),1);
   for(const row of node.store.db.prepare('SELECT job_id FROM material_memory_requests WHERE auto_authorized=1').all()){const done=await node.memoryPipeline.run(String(row.job_id));assert.equal(done.status,'completed',JSON.stringify(done.batches.map(batch=>({phase:batch.phase,status:batch.status,error:batch.errorCode,validation:batch.validationFailures}))));}
-  assert.equal(calls,8,'automatic zero outputs receive independent review; Coding interpretation is navigation for its full-source worker');
+  assert.equal(calls,6,'default single-pass automatic extraction runs without a second review call; Coding interpretation is navigation for its full-source worker');
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE authorized=1 AND job_id IS NOT NULL').get()!.n,2);
 });
 
@@ -122,6 +122,6 @@ for(const backgroundWorker of [false,undefined])test(`Memory timer ${backgroundW
  if(backgroundWorker===false){await new Promise(resolve=>setTimeout(resolve,5500));assert.equal(calls,0);assert.equal(node.memoryPipeline.list().length,0);}
  else{
   const deadline=Date.now()+15000;while(Date.now()<deadline&&!node.memoryPipeline.list().some(job=>job.status==='completed'))await new Promise(resolve=>setTimeout(resolve,100));
-  assert.ok(node.memoryPipeline.list().some(job=>job.status==='completed'));assert.equal(calls,2,'the real feature timer admits extraction and independent empty review');
+  assert.ok(node.memoryPipeline.list().some(job=>job.status==='completed'));assert.equal(calls,1,'the real feature timer admits single-pass extraction');
  }
 });

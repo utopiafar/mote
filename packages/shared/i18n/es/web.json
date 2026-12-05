@@ -2047,7 +2047,7 @@
   "补充资料对话": "Conversación de aclaración de material",
   "补充后，仅继续处理这份资料": "Tras tu respuesta, solo se sigue procesando este material",
   "打开来源资料": "Abrir material de origen",
-  "回答已记录。到动态查看后续处理。成果通过审核后才会保存。": "Tu respuesta se ha registrado; consulta el estado del procesamiento en Actividad. Los resultados se guardan tras la revisión.",
+  "回答已记录。到动态查看后续处理。成果通过校验后才会保存。": "Tu respuesta se ha registrado; consulta el estado del procesamiento en Actividad. Los resultados se guardan tras la validación.",
   "已放到稍后处理，其他工作继续；回来后仍可回答。": "Se pospuso y el resto del trabajo continúa; puedes volver y responder después.",
   "已保留资料和不确定性，本次不再追问。": "Se conservan el material y su incertidumbre; esta vez no se volverá a preguntar.",
   "来源或处理版本已变化，这个问题不再接受回答。": "La fuente o la versión de procesamiento ha cambiado; esta pregunta ya no acepta respuestas.",
@@ -3087,5 +3087,8 @@
   "对话失败": "Fallos de conversación",
   "图片处理失败": "Fallos de procesamiento de imágenes",
   "重试成功": "Reintento correcto",
-  "重试失败": "Reintento fallido"
+  "重试失败": "Reintento fallido",
+  "个人记忆 · 复核": "Memoria personal · Revisión",
+  "日常事件 · 复核": "Eventos diarios · Revisión",
+  "直接提取，已通过引用校验。": "Extracción directa; citas verificadas."
 }

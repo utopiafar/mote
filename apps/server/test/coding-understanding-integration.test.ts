@@ -530,11 +530,11 @@ test('tool-only append advances private archive without renewing automatic under
  let calls=0;const node=await appFixture(t,async(input,reader)=>{calls++;const originals=await supplied(input,reader);if(!isUnderstanding(input)){assert.equal(input.traceContext?.phase,'review');return response(originals[0].id,owner,input.taskContext!.untrustedMemoryDraft);}return response(originals[0].id,owner,products(originals[0].id,false));},true);
  const fixture=await receive(node);assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),1);
  await new Promise<void>(resolve=>setImmediate(resolve));const row=node.store.db.prepare('SELECT job_id FROM material_memory_requests WHERE material_id=?').get(fixture.material.id)!;
- assert.ok(row.job_id);const job=await node.memoryPipeline.run(String(row.job_id));assert.equal(job.status,'completed');assert.equal(calls,2);
+ assert.ok(row.job_id);const job=await node.memoryPipeline.run(String(row.job_id));assert.equal(job.status,'completed');assert.equal(calls,1);
  const before=node.materials.codingBase(fixture.material.id)!;
  await node.sources.upsert('coding',event('late-tool','tool_result',toolSecret+'LATE'));await node.sourcePipelines.tick();
  const after=node.materials.codingBase(fixture.material.id)!;assert.equal(after.record.ref,before.record.ref);assert.ok(after.headCount>before.headCount);assert.notEqual(after.archiveCheckpoint,before.archiveCheckpoint);
- assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),0);await node.lifecycle.tick();assert.equal(calls,2);assert.equal(node.store.archive.page({kind:'semantic'}).items.length,1);
+ assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),0);await node.lifecycle.tick();assert.equal(calls,1);assert.equal(node.store.archive.page({kind:'semantic'}).items.length,1);
 });
 
 test('long Coding conversations cover every original character through bounded interpretations without tail-only truncation',{timeout:30000},async t=>{

@@ -4,6 +4,7 @@ import React,{act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 import {MemoryRecipeSelection} from '../src/plugins/memory/index.js';
+import {memoryRecipeLabel} from '../src/memory-recipes.js';
 import {resources} from '../src/resource-cache.js';
 import type {Api} from '../src/api.js';
 
@@ -53,4 +54,12 @@ test('recipe selection saves default combinations, source overrides and inherita
   await act(async()=>Array.from(d.querySelectorAll('button')).find(b=>b.textContent==='放弃修改并重新加载')!.click());
   assert.equal(checkbox('个人记忆').checked,false,'discard reloads the current server selection');assert.equal(checkbox('编码经验').checked,true);
   assert.ok(paths.every(p=>['/api/sources','/api/memory-recipes'].includes(p)||p.startsWith('/api/memory-recipe-settings')));
+});
+
+test('recipe labels distinguish direct default recipes from opt-in reviewed recipes',()=>{
+  assert.equal(memoryRecipeLabel({id:'mote.personal-memory-direct',version:'1'}),'个人记忆 · 版本 1');
+  assert.equal(memoryRecipeLabel({id:'mote.personal-memory',version:'5'}),'个人记忆 · 复核 · 版本 5');
+  assert.equal(memoryRecipeLabel({id:'mote.daily-event-memory-direct',version:'1'}),'日常事件 · 版本 1');
+  assert.equal(memoryRecipeLabel({id:'mote.daily-event-memory',version:'2'}),'日常事件 · 复核 · 版本 2');
+  assert.equal(memoryRecipeLabel({id:'mote.coding-memory',version:'3'}),'编码经验 · 版本 3');
 });

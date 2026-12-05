@@ -68,7 +68,7 @@ for(const selected of [personal,SINGLE_PASS_PERSONAL_RECIPE])for(const empty of 
   const view=await f.configure([selected],'generated-selected'),binding=view.items[0].binding;
   const direct=selected.id===SINGLE_PASS_PERSONAL_RECIPE.id;
   assert.equal(binding.review===null,direct);
-  assert.deepEqual(f.node.memoryRecipeSettings.selection().map(value=>value.recipe.id),[personal.id],'a source choice does not rewrite the default');
+  assert.deepEqual(f.node.memoryRecipeSettings.selection().map(value=>value.recipe.id),[SINGLE_PASS_PERSONAL_RECIPE.id],'a source choice does not rewrite the default');
   await f.add('generated-selected','original');await f.publish();await f.queue();
   const queued=f.jobs();assert.equal(queued.length,1);assert.deepEqual(queued[0].recipes,[selected]);
   assert.deepEqual(queued[0].batches[0].strategy,binding,'the owner-selected identity reaches the actual automatic pipeline');
@@ -143,7 +143,7 @@ test('the selected direct recipe still checks applicable deletion intent without
 });
 
 test('owner-selected automatic recipes share one generation, support source overrides and survive restart without replay',async t=>{
-  const f=await fixture(t);assert.deepEqual(f.node.memoryRecipeSettings.selection().map(b=>b.recipe.id),[personal.id]);assert.equal(f.calls.length,0);
+  const f=await fixture(t);assert.deepEqual(f.node.memoryRecipeSettings.selection().map(b=>b.recipe.id),[SINGLE_PASS_PERSONAL_RECIPE.id]);assert.equal(f.calls.length,0);
   await f.configure([personal,coding]);f.source('diary');f.source('coding-source',true);
   const override=await f.configure([coding],'coding-source');assert.equal(override.inherited,false);
   await f.add('diary','first');await f.add('coding-source','second',true);await f.publish();await f.run();
@@ -290,7 +290,7 @@ test('enablement and revocation commit atomically and query agent credentials ca
 
 test('current defaults and source inheritance preserve denied receipts across restart; empty persisted selections are rejected',async t=>{
   const f=await fixture(t);f.source('diary');f.source('inherited');
-  const pinned=f.node.memoryRecipeSettings.selection()[0];assert.equal(pinned.recipe.version,'5');
+  const pinned=f.node.memoryRecipeSettings.selection()[0];assert.equal(pinned.recipe.id,SINGLE_PASS_PERSONAL_RECIPE.id);assert.equal(pinned.recipe.version,'1');
   await f.add('diary','denied');f.node.store.db.prepare("UPDATE memory_input_authorizations SET authorized=0 WHERE source_id='diary'").run();
   f.node.store.db.prepare("UPDATE memory_recipe_settings SET json='[]' WHERE id='default'").run();
   f.node.store.db.prepare("INSERT INTO memory_recipe_settings VALUES('source:inherited','inherited','[]')").run();
@@ -311,7 +311,7 @@ test('current defaults and source inheritance preserve denied receipts across re
     await f.publish();if(f.node.materialOrganizer.status().pendingChanges===0)break;
     await new Promise(resolve=>setImmediate(resolve));
   }
-  await f.run();assert.equal(f.jobs().length,1);assert.equal(f.jobs()[0].automaticGrants?.length,2);assert.ok(f.jobs().every(job=>job.status==='completed'&&job.recipes![0].id===personal.id));
+  await f.run();assert.equal(f.jobs().length,1);assert.equal(f.jobs()[0].automaticGrants?.length,2);assert.ok(f.jobs().every(job=>job.status==='completed'&&job.recipes![0].id===SINGLE_PASS_PERSONAL_RECIPE.id));
   for(const sourceId of [undefined,'diary']){
     const response=await f.node.app.inject({method:'PUT',url:'/api/memory-recipe-settings',headers:{authorization:'Bearer '+f.config.privateCredential!.token},payload:{recipes:[],...(sourceId?{sourceId}:{})}});
     assert.equal(response.statusCode,400,'a new empty selection cannot disable continuous processing');

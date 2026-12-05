@@ -220,5 +220,6 @@
   "归档所选会话；发送需第二次授权并经行动平台逐条确认": "Archive selected chats; sending requires a second authorization and per-item Action confirmation",
   "Markdown / Obsidian 导出": "Markdown / Obsidian export",
   "按游标把已选来源连续写入本地文件夹或 Obsidian vault（官方出站包）": "Continuously write selected sources to a local folder or Obsidian vault by cursor (official outbound package)",
-  "配置已发生变化，刷新后重试。": "The configuration changed. Refresh and retry."
+  "配置已发生变化，刷新后重试。": "The configuration changed. Refresh and retry.",
+  "回答已保存到这份资料。相关范围将重新提取并校验。": "Your answer was saved for this material. Its affected ranges will be extracted and validated again."
 }

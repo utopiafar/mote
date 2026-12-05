@@ -1,7 +1,7 @@
 import {fixtureMemoryPipeline,fixtureMemoryResult} from './fixtures/memory-result.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -101,6 +101,38 @@ for(const changedDeletion of [false,true])test(`direct publication rollback ${ch
  const result={...d,runId:memory.runId};
  assert.throws(()=>memories.extract(result,'fixture',{reviewReceipt:receipt,strategy:new MemoryStrategies().resolve({id:'mote.personal-memory',version:'5'}).binding}),/does not match/,'a no-review receipt cannot publish under a reviewed recipe');
  assert.throws(()=>memories.extract(result,'fixture',{reviewReceipt:receipt,strategy:memory.strategy,reviewRunId:'invented-review'}),/does not match/);
+});
+
+test('direct manual extraction publishes with direct-extraction@1 receipt, honors deletion review, and cannot satisfy recipe-bound extraction',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-direct-manual-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+ sources.register({id:'generated-direct-manual',name:'Generated manual source',kind:'custom',deviceId:'generated',platform:'import'});
+ const original=await sources.upsert('generated-direct-manual',{externalId:'one',revision:'1',text:'Meeting proposed',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'});
+ const d=draft();d.answer=d.answer.replaceAll(id,original.id);d.citations[0].id=original.id;
+ const req:QueryInput={contextTime:'2026-09-01T00:00:00Z',question:'Extract memory',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[original.id],evidenceRanges:[{id:original.id,offset:0,length:memories.readEvidence([original.id])[0].ocrText.length}],validateOutput:value=>{try{memories.extract(value,'fixture',{requireAdmission:true,validateOnly:true});return undefined;}catch{return {code:'schema',feedback:'invalid'};}}};
+ let reviews=0;
+ const direct=await reviewMemory(req,d,async()=>{reviews++;throw Error('direct manual extraction must not call reviewer');},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'});
+ assert.equal(reviews,0);
+ const receipt=memoryReviewReceipt(direct)!;
+ assert.equal(receipt.policy,'direct-extraction@1');assert.equal(receipt.decision,'not_required');assert.equal(receipt.validation,'host-evidence@1');assert.equal(receipt.strategy,undefined);assert.equal(receipt.reviewRunId,undefined);
+ assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,strategy:{id:'mote.personal-memory-direct',version:'1',fingerprint:'a'.repeat(64)}}).success,false);
+ assert.throws(()=>memories.extract(direct,'fixture',{reviewReceipt:receipt,strategy:new MemoryStrategies().resolve({id:'mote.personal-memory',version:'5'}).binding}),/does not match/);
+ const integration=new MemoryStrategies().resolveIntegration({id:'mote.memory-integration',version:'2'}).binding;
+ assert.throws(()=>memories.extract(direct,'fixture',{reviewReceipt:receipt,integration}),/does not match/,'direct-extraction@1 cannot authorize integration publication');
+ await assert.rejects(()=>reviewMemory({...req,skill:'memory-integration'},d,async()=>{reviews++;return d;},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'}),/explicit direct decision/,'recipe-less direct receipts are limited to manual memory-extraction');
+ await assert.rejects(()=>reviewMemory(req,d,async()=>{reviews++;return d;},{strategy:null,draftOrigin:'native-engine',deletions:memories.deletions,snapshot:()=>'fixed'}),/explicit direct decision/,'native-engine drafts cannot mint recipe-less direct receipts');
+ const published=memories.extract(direct,'fixture',{requireAdmission:true,reviewReceipt:receipt}).items;
+ assert.equal(published.length,1);assert.equal(published[0].status,'published');assert.deepEqual(published[0].reviewReceipt,receipt);
+ // A valid consolidated claim with real parent lineage must still be rejected with a direct-extraction@1 receipt.
+ const consolidatedDraft={...d,runId:'consolidated-direct',answer:JSON.stringify({memories:[{title:'Generated consolidated synthesis',statement:`Synthesized meeting plan [${original.id}]`,uncertainty:'Generated fixture only',admission:{layer:'memory',reason:'Consolidated synthesis',scope:'Generated fixture',attribution:'user'},relatedMemoryIds:[published[0].id],evidenceIds:[original.id],evidence:[{id:original.id,quote:'Meeting proposed'}]}]})};
+ const consolidatedReceipt=memoryReviewReceiptSchema.parse({...receipt,draftRunId:consolidatedDraft.runId,resultHash:createHash('sha256').update(consolidatedDraft.answer).digest('hex')});
+ assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{requireAdmission:true,tier:'consolidated',relatedMemoryIds:[published[0].id],integration,reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated integration publication');
+ assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{requireAdmission:true,tier:'consolidated',relatedMemoryIds:[published[0].id],reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated publication');
+ // Deleting the memory suppresses a subsequent direct extraction deterministically without calling a reviewer.
+ memories.delete(published[0].id);
+ const suppressed=await reviewMemory(req,d,async()=>{reviews++;throw Error('deletion suppression must not call reviewer');},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'});
+ assert.equal(reviews,0);
+ assert.equal(memories.extract(suppressed,'fixture',{requireAdmission:true,reviewReceipt:memoryReviewReceipt(suppressed)}).items.length,0);
 });
 
 test('native eighteen-fact proposals reach independent review before canonical admission; only reviewed output passes the real store contract', async t => {

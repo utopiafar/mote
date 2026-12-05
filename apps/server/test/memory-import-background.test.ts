@@ -31,7 +31,7 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
   if(work?.catalog){planning++;throw Error('Ordinary ready input must not call the planner');}
   assert.ok(work?.members?.length);assert.ok(work.members.length<=8);assert.ok(work.members.reduce((sum,member)=>sum+member.length,0)<=12000);
   assert.ok(work.members.every(member=>member.contextTime&&member.inputKey&&member.attributionContext));
-  if(input.traceContext?.phase==='review'){reviews++;if(reviews===1){reviewBeforeImportComplete=node.imports.get(importId).status==='importing';releasePrefix();}}else extracts++;
+  if(input.traceContext?.phase==='review')reviews++;else{extracts++;if(extracts===1){reviewBeforeImportComplete=node.imports.get(importId).status==='importing';releasePrefix();}}
   return {answer:generatedMemoryOutput(input),citations:[],trace:[],runId:'generated-background-'+extracts+'-'+reviews};
  }}});await node.app.ready();await authorizeFixtureModels(node);
  t.after(async()=>{releasePrefix();releaseTail();await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -72,6 +72,6 @@ test('HTTP import of a thousand generated originals rolls through bounded backgr
  const rows=node.store.db.prepare('SELECT id FROM memory_jobs').all(),jobs=rows.map(row=>node.memoryPipeline.get(String(row.id)));
  assert.equal(reviewBeforeImportComplete,true,'ready prefix is reviewed while the input stream is still importing');assert.ok(jobs.some(job=>job.workPackage?.inputs?.length===7)&&jobs.some(job=>job.workPackage?.inputs?.length===1),'partial prefix and trailing member finish without waiting for a full batch');assert.ok(jobs.some(job=>job.workPackage?.inputs?.length===8)&&jobs.length<1000,'ready arrivals are also packed into bulk work');assert.ok(jobs.every(job=>job.status==='completed'),JSON.stringify(jobs.filter(job=>job.status!=='completed').map(job=>({status:job.status,error:job.errorCode}))));
  const covered=jobs.flatMap(job=>job.batches.flatMap(batch=>batch.coverage??[]));assert.equal(covered.length,1000);assert.equal(new Set(covered.map(member=>member.key)).size,1000);assert.ok(covered.every(member=>member.state==='no_candidates'));
- const batches=jobs.flatMap(job=>job.batches);assert.equal(batches.length,jobs.length,'each bounded package completes one whole batch');assert.deepEqual({planning,extracts,reviews},{planning:0,extracts:batches.length,reviews:batches.length});
+ const batches=jobs.flatMap(job=>job.batches);assert.equal(batches.length,jobs.length,'each bounded package completes one whole batch');assert.deepEqual({planning,extracts,reviews},{planning:0,extracts:batches.length,reviews:0});
  assert.ok(node.materials.list({query:'reference'}).items.length>0);assert.equal(node.memories.list().length,0);
 });

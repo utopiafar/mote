@@ -13,7 +13,8 @@ import {MemoryRecipeSettings,memoryRecipeSettingsQuery} from '../src/memory-reci
 import {MaterialMemoryWork} from '../src/material-memory-work.js';
 
 const at='2026-10-15T00:00:00.000Z',end='2026-10-15T01:00:00.000Z',later='2026-10-15T02:00:00.000Z';
-const personal={id:'mote.personal-memory',version:'5'},daily={id:'mote.daily-event-memory',version:'2'};
+const personal={id:'mote.personal-memory-direct',version:'1'},daily={id:'mote.daily-event-memory-direct',version:'1'};
+const reviewedPersonal={id:'mote.personal-memory',version:'5'};
 const activity=documentActivitySchema.parse({version:1,provider:'lark',documentId:'generated-doc',actor:{accountId:'a'.repeat(64)},action:'opened',evidenceBasis:'search-predicate',time:{precision:'range',start:at,end},observedAt:end,limitations:['provider-open-may-include-connector-access']});
 
 test('Feishu defaults copy current defaults once, retain source overrides and never rewrite ordinary or capture choices',t=>{
@@ -42,9 +43,9 @@ test('a new vault writes the current defaults directly and keeps source choices 
   assert.deepEqual(settings.selection(undefined,'lark-docs'),[strategies.resolve(personal).binding,strategies.resolve(daily).binding]);
   const rows=store.db.prepare('SELECT id,json FROM memory_recipe_settings ORDER BY id').all().map(row=>({id:String(row.id),recipes:JSON.parse(String(row.json)).map((binding:{recipe:{id:string;version:string}})=>binding.recipe.id+'@'+binding.recipe.version)}));
   assert.deepEqual(rows,[
-    {id:'capture-default',recipes:['mote.personal-memory@5','mote.daily-event-memory@2']},
-    {id:'default',recipes:['mote.personal-memory@5']},
-    {id:'lark-docs-default',recipes:['mote.personal-memory@5','mote.daily-event-memory@2']},
+    {id:'capture-default',recipes:['mote.personal-memory-direct@1','mote.daily-event-memory-direct@1']},
+    {id:'default',recipes:['mote.personal-memory-direct@1']},
+    {id:'lark-docs-default',recipes:['mote.personal-memory-direct@1','mote.daily-event-memory-direct@1']},
   ]);
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'memory_recipe_%' ORDER BY name").all().map(row=>String(row.name)),['memory_recipe_settings']);
   sources.register({id:'ordinary',name:'Generated other',kind:'custom',deviceId:'generated',platform:'import'});
@@ -60,7 +61,7 @@ test('a new vault writes the current defaults directly and keeps source choices 
 test('full custom general selections retain all nine bindings when capture and Feishu defaults append the daily recipe',t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-lark-memory-capacity-')),store=new Store(dir),strategies=new MemoryStrategies();
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
-  const base=strategies.resolve(personal).binding;
+  const base=strategies.resolve(reviewedPersonal).binding;
   const refs=Array.from({length:9},(_,index)=>({id:'generated.custom-memory-'+index,version:'1'}));
   for(const ref of refs)strategies.registerRecipe({...ref,extract:{id:base.extract.id,version:base.extract.version},review:{id:base.review.id,version:base.review.version},workContract:'range-evaluation@1'});
   let settings=new MemoryRecipeSettings(store,strategies);settings.configure({recipes:refs});

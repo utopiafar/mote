@@ -76,7 +76,8 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    record.question.evidence=record.question.evidence.map(span=>{const block=String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(span.id)?.block_id);return {...span,id:currentByBlock.get(block)??span.id,ref:updated.ref};});
    continuations.link(scope.jobId,scope.batchId,raw,scope.member.key);
    linkOperationParent(store,'memory:'+scope.jobId,'memory:'+raw.id);
-   return {kind:'continued',continuationId:'memory:'+raw.id,outcome:moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
+   const direct=prior.strategy?.review===null;
+   return {kind:'continued',continuationId:'memory:'+raw.id,outcome:direct?moteText('回答已保存到这份资料。相关范围将重新提取并校验。'):moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
   }
  });
  continuations.setQuestions({

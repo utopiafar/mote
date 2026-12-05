@@ -117,8 +117,8 @@ test('explicit cancellation of a completed unknown evaluation prevents later new
 });
 
 for(const cause of ['owner','authority'] as const)test(`${cause} parent cancellation fences a late continuation review according to its independent authority`,{timeout:30000},async t=>{
- const f=await fixture(t);let release!:()=>void,started!:()=>void;const hold=new Promise<void>(resolve=>{release=resolve;}),entered=new Promise<void>(resolve=>{started=resolve;});f.control.beforeDeclared=input=>{if(input.traceContext?.phase==='review'){started();return hold;}return Promise.resolve();};
- const response=await f.reply(f.pending[0]);assert.equal(response.statusCode,200,response.body);const childId=response.json().continuationId.slice('memory:'.length);await entered;
+ const f=await fixture(t);let release!:()=>void,started!:()=>void;const hold=new Promise<void>(resolve=>{release=resolve;}),entered=new Promise<void>(resolve=>{started=resolve;});f.control.beforeDeclared=input=>{if(input.traceContext?.phase==='extract'){started();return hold;}return Promise.resolve();};
+ const response=await f.reply(f.pending[0]);assert.equal(response.statusCode,200,response.body);assert.match(response.json().outcome,/重新提取并校验/);assert.doesNotMatch(response.json().outcome,/独立复核/);const childId=response.json().continuationId.slice('memory:'.length);await entered;
  try{
   // End the unrelated pending evaluation, so stopping the completed parent
   // must still stop its admitted child when the owner explicitly asks.
