@@ -176,8 +176,11 @@ export class ExecutionEngine {
   if(!held||!held.size)return false;
   for(const key of keys){
    const owner=held.get(key);
-   if(owner!==undefined&&owner!==stepId)return true;
+   if(owner===undefined||owner===stepId)continue;
+   if(this.store.db.prepare("SELECT 1 FROM execution_steps WHERE id=? AND state='running'").get(owner))return true;
+   held.delete(key);
   }
+  if(!held.size)vaultHeldResources.delete(this.vaultId);
   return false;
  }
  private acquireResources(stepId:string,entry:ActiveExecution,keys:readonly string[]){

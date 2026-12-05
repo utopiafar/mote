@@ -135,7 +135,7 @@ test('pipeline version change during organization waits for the new version',asy
 test('1,000 raw events remain file-only; complete conversation is indexed and cited by material sections',async t=>{
   const {store,materials,runtime,sources,reader}=await fixture(t);
   for(let offset=0;offset<1000;offset+=500)await sources.upsertBatch('coding',Array.from({length:500},(_,i)=>item(offset+i,'session-a',`Unique generated event ${offset+i}. `+'abcd '.repeat(90))));
-  for(const table of ['captures','source_versions','source_heads','context_observations','captures_fts','captures_trigram'])assert.equal(store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0,table);
+  for(const table of ['captures','source_versions','source_heads','context_observations','captures_trigram'])assert.equal(store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0,table);
   assert.equal(store.db.prepare('SELECT count(*) n FROM source_pipeline_work').get()!.n,1);
   assert.equal(materials.list().items.length,0);await runtime.tick();
   const material=materials.list({query:'Unique generated event'}).items[0];assert.ok(material);assert.equal(material.coverage.state,'complete');assert.ok(material.textLength>400_000);

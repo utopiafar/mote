@@ -563,7 +563,6 @@ test('shared engine shutdown fences an uncooperative file provider and resumes t
  release({...raw,segments:[{startMs:0,endMs:1000,text:'Late synthetic result must not replace committed output'}]});await new Promise(r=>setImmediate(r));
  assert.equal(calls,2);assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);assert.ok(!JSON.stringify(f.files.chunks(f.id)).includes('Late synthetic'));
  const steps=resumed.engine.list({operationId:'file:'+f.id,limit:100}).items;assert.equal(steps.find(s=>s.kind==='files.pipeline')!.state,'succeeded');assert.equal(steps.filter(s=>s.kind.startsWith('file-step.')).length,3);
- assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM file_usage').get()!.n,0);
 });
 
 test('file module disposal interrupts its program without cancelling the shared backlog or engine',async t=>{
@@ -580,10 +579,38 @@ test('file module disposal interrupts its program without cancelling the shared 
  release(raw);await new Promise(resolve=>setImmediate(resolve));assert.equal(f.files.detail(f.id).artifacts.length,0);assert.equal(processing.cancellation(f.id).wait,'unknown');
 });
 
-test('old daily usage does not limit new audio processing',async t=>{
+test('upgrading a legacy vault retires captures_fts, file_chunks_fts, file_usage and rewrites file_chunk_trigram_update',async t=>{
  const f=await fixture(t),day=new Date().toISOString().slice(0,10);
- f.store.db.prepare('INSERT INTO file_usage VALUES(?,?)').run(day,24*60*60000);
- await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.counts().asrCalls,1);
+ await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ const db=f.store.db;
+ db.exec(`
+  CREATE VIRTUAL TABLE captures_fts USING fts5(id UNINDEXED, text, tokenize='unicode61');
+  CREATE TRIGGER captures_words_delete BEFORE DELETE ON captures BEGIN DELETE FROM captures_fts WHERE rowid=old.rowid; END;
+  CREATE VIRTUAL TABLE file_chunks_fts USING fts5(id UNINDEXED, text, tokenize='unicode61');
+  CREATE TRIGGER file_chunk_fts_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
+  CREATE TRIGGER file_chunk_fts_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM file_chunks_fts WHERE id=OLD.id; END;
+  DROP TRIGGER file_chunk_trigram_update;
+  CREATE TRIGGER file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); DELETE FROM file_chunks_fts WHERE id=OLD.id; INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
+  CREATE TABLE file_usage(day TEXT PRIMARY KEY,audio_ms REAL NOT NULL DEFAULT 0);
+ `);
+ db.prepare('INSERT INTO file_usage VALUES(?,?)').run(day,24*60*60000);
+ db.prepare('INSERT INTO captures_fts(id,text) VALUES(?,?)').run('legacy-id','Generated legacy capture');
+ db.prepare('INSERT INTO file_chunks_fts(id,text) VALUES(?,?)').run('legacy-chunk','Generated legacy chunk');
+ await f.processing.close();
+ const directory=f.store.directory;
+ f.store.close();
+ const reopened=new Store(directory);
+ t.after(()=>reopened.close());
+ assert.deepEqual(reopened.db.prepare("SELECT name FROM sqlite_master WHERE name IN ('captures_fts','file_chunks_fts','file_usage','captures_words_delete','file_chunk_fts_insert','file_chunk_fts_delete')").all(),[]);
+ const triggerSql=String(reopened.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='file_chunk_trigram_update'").get()?.sql??'');
+ assert.ok(triggerSql.includes('file_chunks_trigram')&&!triggerSql.includes('file_chunks_fts'),'rewritten trigger does not reference retired file_chunks_fts');
+ // Updating a file chunk works cleanly after dropping file_chunks_fts and updates file_chunks_trigram.
+ const chunkId=String(reopened.db.prepare('SELECT id FROM file_chunks WHERE capture_id=? LIMIT 1').get(f.id)!.id);
+ reopened.db.prepare('UPDATE file_chunks SET text=? WHERE id=?').run('Generated upgraded trigram text',chunkId);
+ assert.equal(reopened.db.prepare('SELECT id FROM file_chunks_trigram WHERE file_chunks_trigram MATCH ?').get('"upgraded trigram"')?.id,chunkId);
+ // Reopening a second time is idempotent.
+ const reopenedAgain=new Store(directory);
+ reopenedAgain.close();
 });
 test('configurable per-file audio limit rejects incomplete long results',async t=>{
  const f=await fixture(t,{settings:{maxAudioMinutes:1},transcribe:()=>({...raw,durationMs:61000})});

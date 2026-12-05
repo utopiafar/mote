@@ -110,7 +110,7 @@ export class EvidenceStore {
     this.archive=new EvidenceArchive(this);
     this.ledger=new StorageLedger(this.db,['blobs','file_blobs','file_objects'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
-    if(priorTable)retireLegacyExternalMemoryStorage(this.db);
+    if(priorTable){retireLegacyExternalMemoryStorage(this.db);retireLegacyWordFtsAndFileUsage(this);}
     installTaskRecords(this);
     installAssistantCards(this);
     installAssistantCommitments(this);
@@ -296,7 +296,6 @@ export class EvidenceStore {
     this.db.prepare('INSERT INTO captures(id,device_id,captured_at,received_at,json,fingerprint,blob_hash,mime,index_status) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(p.input.id,p.input.deviceId,p.input.capturedAt,receivedAt,json,p.fingerprint,p.hash,imageMime??null,status);
     if(automatic)this.captureInputReceived?.(p.input);
-    this.db.prepare('INSERT INTO captures_fts(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(p.input.id,p.input.id,searchText(p.input));
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
     const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
     if(!device)this.heartbeat({deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline',queueDepth:0,lastCaptureAt:p.input.capturedAt,...(p.input.metadata?{metadata:p.input.metadata}:{})});
@@ -383,7 +382,8 @@ export class EvidenceStore {
         if(current){
           this.db.prepare("UPDATE perception_jobs SET state='succeeded' WHERE capture_id=? AND kind=?").run(row.capture_id,row.kind);
           const record=this.evidence([row.capture_id])[0];
-          for(const table of ['captures_fts','captures_trigram']){this.db.prepare(`DELETE FROM ${table} WHERE rowid=(SELECT rowid FROM captures WHERE id=?)`).run(row.capture_id);this.db.prepare(`INSERT INTO ${table}(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)`).run(row.capture_id,row.capture_id,searchText(record)+'\n'+(record.summary??''));}
+          this.db.prepare('DELETE FROM captures_trigram WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(row.capture_id);
+          this.db.prepare('INSERT INTO captures_trigram(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(row.capture_id,row.capture_id,searchText(record)+'\n'+(record.summary??''));
         }
       }
       const materials=restorePortableMaterials(this,portableMaterials);
@@ -459,7 +459,7 @@ export class EvidenceStore {
     if(deleted&&retainPublishedMemory)for(const chunk of this.db.prepare('SELECT id FROM file_chunks WHERE capture_id=?').all(id))this.invalidateMemoryEvidence(String(chunk.id),true,preserveDialogue,true);
     const excerpts=this.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?').all(id) as {capture_id:string}[];
     this.db.prepare('DELETE FROM file_evidence_links WHERE parent_id=?').run(id);
-    for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(excerpt.capture_id);if(deleted){this.db.prepare('DELETE FROM captures_fts WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(excerpt.capture_id);this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);}}
+    for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(excerpt.capture_id);if(deleted){this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);}}
 
     // A revision preserves its previous original for as-of reports. Explicit
     // deletion removes reports conservatively because their lineage may be incomplete.
@@ -599,8 +599,6 @@ export class EvidenceStore {
       if(projectState)this.db.prepare("UPDATE perception_jobs SET state='succeeded',error=NULL WHERE capture_id=? AND kind=?").run(id,kind);
       const record=this.evidence([id])[0];
       if(searchText(record)+'\n'+(record.summary??'')!==previousText){
-      this.db.prepare('DELETE FROM captures_fts WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(id);
-      this.db.prepare('INSERT INTO captures_fts(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(id,id,searchText(record)+'\n'+(record.summary??''));
       this.db.prepare('DELETE FROM captures_trigram WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(id);
       this.db.prepare('INSERT INTO captures_trigram(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(id,id,searchText(record)+'\n'+(record.summary??''));
       this.db.prepare("UPDATE captures SET index_status=?,embedding=NULL,embedding_model=NULL WHERE id=?").run(this.options.embeddingEnabled&&record.ocrText.trim()?'pending':'text_ready',id);
@@ -630,8 +628,6 @@ export class EvidenceStore {
       this.db.prepare('INSERT OR IGNORE INTO capture_ocr_receipts(id,original_fingerprint) VALUES(?,?)').run(id,row.fingerprint);
       this.db.prepare('UPDATE captures SET json=?,fingerprint=?,index_status=?,embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0 WHERE id=?')
         .run(json,fingerprint,this.options.embeddingEnabled&&update.ocrText.trim()?'pending':'text_ready',id);
-      this.db.prepare('DELETE FROM captures_fts WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(id);
-      this.db.prepare('INSERT INTO captures_fts(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(id,id,searchText(next));
       this.invalidateMemoryEvidence(id);
       for(const operation of ['supersede','upsert'])this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,operation,ocr.updatedAt);
       this.db.exec('COMMIT');return {id,ocr,duplicate:false};
@@ -641,7 +637,7 @@ export class EvidenceStore {
     if(!range.query?.trim()){const page=this.list(range);return {...page,retrieval:{mode:'lexical' as const,degraded:false}};}
     const {cursor:_cursor,...scope}=range;
     const {where,values}=this.clauses(scope); const conjunction=where?' AND ':' WHERE ';
-    const lexical=textSearch(range.query,{id:'captures.id',text:"(mote_search_text(captures.json) || coalesce((SELECT group_concat(json_extract(json,'$.text'),' ') FROM perception_results WHERE capture_id=captures.id AND kind='ocr' AND current=1),''))",words:'captures_fts',trigrams:'captures_trigram'});
+    const lexical=textSearch(range.query,{id:'captures.id',text:"(mote_search_text(captures.json) || ' ' || coalesce(captures.summary,'') || ' ' || coalesce((SELECT group_concat(json_extract(json,'$.text'),' ') FROM perception_results WHERE capture_id=captures.id AND kind='ocr' AND current=1),''))",trigrams:'captures_trigram'});
     let position:{t:string;id:string}|undefined;
     if(range.cursor){try{position=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(range.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid search cursor');}}
     const seek=position?` AND (context_at<? OR (context_at=? AND captures.id<?))`:'';
@@ -792,7 +788,7 @@ export class EvidenceStore {
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_members'").get())for(const anchor of this.db.prepare("SELECT DISTINCT e.id FROM material_evidence e JOIN material_members m ON m.material_id=e.material_id WHERE m.kind='capture' AND m.ref=?").all('capture:'+id))this.invalidateMemoryEvidence(String(anchor.id),true,preserveDialogue,retainPublishedMemory);
     // Resolve lineage before capture cascades erase its formal anchors.
     if(this.db.prepare('SELECT 1 FROM captures WHERE id=?').get(id))this.invalidateMemoryEvidence(id,true,preserveDialogue,retainPublishedMemory);
-    const result=this.db.prepare('DELETE FROM captures WHERE id=?').run(id);this.db.prepare('DELETE FROM captures_fts WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(id);
+    const result=this.db.prepare('DELETE FROM captures WHERE id=?').run(id);
     if(result.changes)this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,'delete',new Date().toISOString());
     if(result.changes)this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
     return {deleted:Number(result.changes)};
@@ -819,7 +815,6 @@ export class EvidenceStore {
       for(const row of removed)this.invalidateMemoryEvidence(row.id,true);
       const expiredHistory=this.db.prepare('SELECT id FROM conversation_retired_roots WHERE expires_at<?').all(before).map(row=>String(row.id));
       if(expiredHistory.length)this.invalidateConversationAnswers(expiredHistory,true);
-      this.db.prepare('DELETE FROM captures_fts WHERE rowid IN (SELECT rowid FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions))').run(before);
       this.db.prepare('DELETE FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)').run(before);
       if(removed.length)this.db.exec('UPDATE source_heads SET deleted=1 WHERE capture_id NOT IN (SELECT id FROM captures)');this.db.exec('COMMIT');this.sweep();this.archive.collect();return removed.length;
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw e;}
@@ -956,4 +951,49 @@ export class EvidenceStore {
     return {...JSON.parse(row.json),id:row.id,createdAt:row.created_at};
   }
   close() {if(this.db.isOpen)this.db.close();}
+}
+
+const LEGACY_WORD_FTS_TRIGGERS=['captures_words_delete','file_chunk_fts_insert','file_chunk_fts_delete'] as const;
+const LEGACY_WORD_FTS_AND_FILE_TABLES=['captures_fts','file_chunks_fts','file_usage'] as const;
+
+/** Idempotently retire redundant unicode61 FTS5 twins and dead file_usage table on upgrade. */
+export function retireLegacyWordFtsAndFileUsage(store:EvidenceStore){
+  const db=store.db;
+  const triggerNames=JSON.stringify(LEGACY_WORD_FTS_TRIGGERS),tableNames=JSON.stringify(LEGACY_WORD_FTS_AND_FILE_TABLES);
+  const inspect=()=>{
+    const triggers=db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (SELECT value FROM json_each(?))").all(triggerNames).map(row=>String(row.name));
+    const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN (SELECT value FROM json_each(?))").all(tableNames).map(row=>String(row.name)));
+    const trigramUpdateSql=String(db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='file_chunk_trigram_update'").get()?.sql??'');
+    const staleTrigger=trigramUpdateSql.includes('file_chunks_fts');
+    const hasMeters=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+      &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
+    return {triggers,tables,staleTrigger,hasMeters};
+  };
+  const initial=inspect();
+  if(!initial.triggers.length&&!initial.tables.size&&!initial.staleTrigger&&!initial.hasMeters)return;
+  const own=!db.isTransaction,needSecureDelete=initial.tables.size>0&&own;
+  const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+  try{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+    if(own)db.exec('BEGIN IMMEDIATE');
+    // Re-check under the writer lock so concurrent vault opens remain idempotent.
+    const live=inspect();
+    for(const name of live.triggers)db.exec(`DROP TRIGGER IF EXISTS main.${name}`);
+    if(live.staleTrigger){
+      db.exec('DROP TRIGGER IF EXISTS main.file_chunk_trigram_update');
+      db.exec('CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;');
+    }
+    for(const table of LEGACY_WORD_FTS_AND_FILE_TABLES){
+      if(!live.tables.has(table))continue;
+      db.exec(`DELETE FROM ${table}`);
+      db.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
+    if(live.hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(tableNames);
+    if(own)db.exec('COMMIT');
+  }catch(error){
+    if(own&&db.isTransaction)db.exec('ROLLBACK');
+    throw error;
+  }finally{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+  }
 }
