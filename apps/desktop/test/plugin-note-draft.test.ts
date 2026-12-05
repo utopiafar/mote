@@ -12,11 +12,8 @@ import {uploadCaptureBatch} from '../src/transport';
 import type {Config} from '../src/contracts';
 import type {CaptureEvent} from '../src/contracts';
 import type {SyncHistoryItem} from '../src/contracts/sync-history';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView, IpcInvokeResult, IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {createNotesPlugin, notesChannels, notesReadCapability, notesWriteCapability} from '../src/plugins/notes';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createNotesPlugin, notesChannels} from '../src/plugins/notes';
 
 const makeRouter = () => {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -38,15 +35,12 @@ const view = (senderId: number, windowRole: 'main' | 'quick-note', frameUrl = wi
 async function pluginFixture(config: Config, queue: {enqueue(event: CaptureEvent): Promise<unknown>}) {
   const directory = await mkdtemp(join(tmpdir(), 'mote-plugin-note-draft-'));
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [notesReadCapability, notesWriteCapability]);
-  host.registerWindow(8, 'quick-note', [notesReadCapability, notesWriteCapability]);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7, 'main');
+  host.registerWindow(8, 'quick-note');
   const plugin = createNotesPlugin({directory, settings: () => config, queue, platform: 'macos'});
   await plugin.initialize();
-  await plugin.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+  await plugin.register({host, pageUrl});
   return {directory, host, plugin, invoke: fake.invoke};
 }
 

@@ -7,11 +7,9 @@ import type {NoteDraft} from '../contracts/note';
 import {NoteDraftStore} from '../note-draft';
 import type {DurableQueue} from '../queue';
 import {failureCode, safeErrorName, type EventCode, type SupportEvent} from '../support';
-import {desktopJobIds, notesChannels} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
+import {notesChannels} from '../desktop-ipc-channels';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
-export const notesReadCapability = 'notes.read';
-export const notesWriteCapability = 'notes.write';
 export {notesChannels};
 
 export interface NotesPluginOptions {
@@ -27,7 +25,7 @@ export interface NotesPluginOptions {
   readonly event?: (stage: 'NOTE', code: EventCode, details: Pick<SupportEvent, 'elapsedMs' | 'httpStatus' | 'errorName' | 'operation' | 'sourceId' | 'sourceKind'>) => void;
 }
 
-export interface NotesPlugin extends BuiltinDesktopPlugin {
+export interface NotesPlugin extends DesktopModule {
   initialize(): Promise<void>;
   get(): NoteDraft;
   hasPrepared(): boolean;
@@ -84,25 +82,12 @@ export function createNotesPlugin(options: NotesPluginOptions): NotesPlugin {
     hasUnboundPrepared: () => store.hasUnboundPrepared(),
     bindPreparedOrigin: origin => store.bindPreparedOrigin(origin),
     settle,
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({instanceId: 'mote.notes', capabilities: [notesReadCapability, notesWriteCapability]});
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
-        plugin.registerIpc({
-          channel: notesChannels.draft, capability: notesReadCapability,
-          windowRoles: ['main', 'quick-note'], callerCapability: notesReadCapability, roleFrameUrls,
-        }, () => store.get());
-        plugin.registerIpc({
-          channel: notesChannels.update, capability: notesWriteCapability,
-          windowRoles: ['main', 'quick-note'], callerCapability: notesWriteCapability, roleFrameUrls,
-        }, (_view, args) => update(args[0] as NoteDraft));
-        plugin.registerIpc({
-          channel: notesChannels.save, capability: notesWriteCapability,
-          windowRoles: ['main', 'quick-note'], callerCapability: notesWriteCapability, roleFrameUrls,
-        }, (_view, args) => submit(args[0] as NoteDraft));
-        plugin.registerJob({id: desktopJobIds.notesDraft, durable: true, drain: settle});
-      });
-      if (!outcome.started) throw outcome.error;
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
+      host.handle({channel: notesChannels.draft, windowRoles: ['main', 'quick-note'], roleFrameUrls}, () => store.get());
+      host.handle({channel: notesChannels.update, windowRoles: ['main', 'quick-note'], roleFrameUrls}, (_view, args) => update(args[0] as NoteDraft));
+      host.handle({channel: notesChannels.save, windowRoles: ['main', 'quick-note'], roleFrameUrls}, (_view, args) => submit(args[0] as NoteDraft));
+      host.onQuit(settle);
     },
   };
 }

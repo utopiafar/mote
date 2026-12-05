@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {WebFeatureHost} from '../src/features/host.js';
-import {bootstrapPlugins, builtinInstance, teardownPlugins} from '../src/plugin-host/bootstrap.js';
 import type {WebContribution} from '../src/features/host.js';
 import {webFeatures} from '../src/features/registry.js';
 import {featuresReady} from '../src/features/bootstrap.js';
@@ -78,7 +77,7 @@ test('default Web inventory owns every current page, collection, home and view e
     assert.ok(contributions.has(`home:${home}`), `home ${home} has no default plugin owner`);
 });
 
-test('a desired-inactive package is skipped and stopping its scope withdraws its objects', async () => {
+test('disposing a feature registration withdraws its pages and descriptors cleanly', async () => {
   const plugins = await loadDefaultWebPlugins();
   const search = plugins.find(plugin => plugin.id === 'mote.search');
   assert.ok(search, 'the default inventory must contain the search package');
@@ -87,18 +86,11 @@ test('a desired-inactive package is skipped and stopping its scope withdraws its
 
   const host = new WebFeatureHost();
   try {
-    const inactive = await bootstrapPlugins(host, [{...builtinInstance(search.id, contributions), desired: 'inactive'}]);
-    assert.deepEqual(inactive.reports.map(report => report.outcome), [{observed: 'skipped', reason: 'not-desired'}]);
-    assert.equal(host.page('search'), undefined, 'a disabled optional package contributes no page');
-    await teardownPlugins(inactive.scopes);
-
-    const active = await bootstrapPlugins(host, [builtinInstance(search.id, contributions)]);
-    assert.deepEqual(active.reports.map(report => report.outcome), [{observed: 'mounted'}]);
+    const registration = await host.install({id: search.id, version: '1', components: []}, contributions);
     assert.equal(host.page('search')?.id, 'search');
-    const stopped = await teardownPlugins(active.scopes);
-    assert.deepEqual(stopped.errors, []);
-    assert.equal(host.page('search'), undefined, 'stopping the package scope withdraws the same page');
-    assert.equal(host.registry.inventory().features.length, 0, 'no package-owned descriptor survives teardown');
+    await registration.dispose();
+    assert.equal(host.page('search'), undefined, 'disposing the registration withdraws the page');
+    assert.equal(host.registry.inventory().features.length, 0, 'no descriptor survives disposal');
   } finally {
     await host.close();
   }

@@ -3,14 +3,11 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import { buildFixtureCentral } from './central-fixture.mjs';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
 import {
-  capabilityPublisherCapability,capabilityPublisherChannels,collectorStatusView,
-  createCapabilityPublisherPlugin,publishCalendarCapability,sourceCapability,sourceStatusView,
+  capabilityPublisherChannels, collectorStatusView,
+  createCapabilityPublisherPlugin, publishCalendarCapability, sourceCapability, sourceStatusView,
 } from '../src/plugins/capability-publisher.js';
-import type {BuiltinPluginContext} from '../src/plugins/index';
 import type {LocalSource,SourceStatus} from '../src/contracts/sources';
 import type {SyncStatus} from '../src/contracts';
 
@@ -122,12 +119,9 @@ it('owns calendar publication and its connection IPC inside the plugin scope', a
     platform: 'darwin',
   });
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router:fake.router,native:new NativeProviderRegistry('mac')});
-  host.registerWindow(7,'main',[capabilityPublisherCapability]);
-  await plugin.register({
-    host,pageUrl,ipcMain:{} as never,appVersion:'generated',mainWindow:{} as never,
-    mainSenderId:7,trustedMain:() => undefined,
-  } as BuiltinPluginContext);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7,'main');
+  await plugin.register({host, pageUrl});
 
   await expect(okValue(fake.invoke(capabilityPublisherChannels.calendarConnect,view(7)))).resolves.toEqual({deviceId:'generated-mac'});
   expect(calls).toEqual(['connect:false']);
@@ -139,7 +133,7 @@ it('owns calendar publication and its connection IPC inside the plugin scope', a
   expect(calls.filter(call => call === 'deliver')).toHaveLength(1);
   settings.syncPaused = false;
 
-  expect(host.stopScope('mote.capability-publisher')).toEqual([]);
+  await host.requestQuit();
   expect(fake.invoke(capabilityPublisherChannels.calendarConnect,view(7))).toBeUndefined();
   await expect(plugin.deliver()).rejects.toThrow('Capability publisher is stopped');
 });

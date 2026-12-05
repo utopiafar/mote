@@ -9,13 +9,8 @@ import {defaultConfig} from '../src/config';
 import type {DurableQueue} from '../src/queue';
 import {captureHistoryItem,SyncHistory} from '../src/sync-history';
 import type {LocalSourceManager} from '../src/source-manager';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {
-  createWorkHistoryWorkspacePlugin,workHistoryReadCapability,workHistoryWorkspaceChannels,
-} from '../src/plugins/work-history-workspace';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createWorkHistoryWorkspacePlugin, workHistoryWorkspaceChannels} from '../src/plugins/work-history-workspace';
 import {event} from './fixtures';
 
 const makeRouter = () => {
@@ -57,19 +52,16 @@ it('projects each real Central operation as its own job, operation identity and 
   const origin = await node.app.listen({host: '127.0.0.1', port: 0});
   const config = {...defaultConfig(), serverUrl: origin, token, deviceId: 'generated-work-device'};
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [workHistoryReadCapability]);
-  host.registerWindow(8, 'quick-note', [workHistoryReadCapability]);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7, 'main');
+  host.registerWindow(8, 'quick-note');
   const plugin = createWorkHistoryWorkspacePlugin({
     settings: () => config,
     history: {} as SyncHistory,
     queue: {historyPending: () => []} as unknown as DurableQueue,
     sources: () => ({status: () => []} as unknown as LocalSourceManager),
   });
-  await plugin.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+  await plugin.register({host, pageUrl});
   try {
     node.executor.register({
       kind: 'work-history.fixture', pool: 'work-history.fixture', concurrency: () => 1,
@@ -120,16 +112,13 @@ it('keeps sync-history read state across a reopen through the restricted service
   const open = async () => { const history = new SyncHistory(path); await history.initialize(); return history; };
   const register = async (history: SyncHistory) => {
     const fake = makeRouter();
-    const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-    host.registerWindow(7, 'main', [workHistoryReadCapability]);
+    const host = new DesktopIpcHost(fake.router);
+    host.registerWindow(7, 'main');
     const plugin = createWorkHistoryWorkspacePlugin({
       settings: () => config, history, queue: {historyPending: () => []} as unknown as DurableQueue,
       sources: () => ({status: () => []} as unknown as LocalSourceManager),
     });
-    await plugin.register({
-      host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-      mainSenderId: 7, trustedMain: () => undefined,
-    } as BuiltinPluginContext);
+    await plugin.register({host, pageUrl});
     return {fake, host};
   };
   const first = await open();

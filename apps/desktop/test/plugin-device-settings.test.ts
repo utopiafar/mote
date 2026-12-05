@@ -7,14 +7,8 @@ import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import type {Config, Status} from '../src/contracts';
 import type {ConnectionBindingStore} from '../src/connection-binding';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {
-  createDeviceSettingsPlugin,deviceSettingsChannels,deviceSettingsReadCapability,deviceSettingsWriteCapability,
-  type DeviceSettingsRuntime,
-} from '../src/plugins/device-settings';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createDeviceSettingsPlugin, deviceSettingsChannels, type DeviceSettingsRuntime} from '../src/plugins/device-settings';
 
 // The permission guide imports Electron; its native window is not part of this
 // generated IPC/connection fixture.
@@ -134,12 +128,9 @@ it('keeps the saved connection until an explicit confirmation and consumes the r
     plugin.attach({...runtime, status: () => generatedStatus(plugin.settings()), onSettings: value => { settings = value; }});
 
     const fake = makeRouter();
-    const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-    host.registerWindow(7, 'main', [deviceSettingsReadCapability, deviceSettingsWriteCapability]);
-    await plugin.register({
-      host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-      mainSenderId: 7, trustedMain: () => undefined,
-    } as BuiltinPluginContext);
+    const host = new DesktopIpcHost(fake.router);
+    host.registerWindow(7, 'main');
+    await plugin.register({host, pageUrl});
 
     const configPath = join(clientDirectory, 'config.json');
     const configBefore = await readFile(configPath, 'utf8');

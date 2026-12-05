@@ -5,13 +5,8 @@ import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry';
-import type {IpcCallerView, IpcInvokeResult, IpcRouter} from '../src/plugin-host/ipc-registry';
-import {
-  createLocalStorageBackupPlugin, localStorageBackupCapability, localStorageBackupChannels,
-} from '../src/plugins/local-storage-backup';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host';
+import {createLocalStorageBackupPlugin, localStorageBackupChannels} from '../src/plugins/local-storage-backup';
 import {event} from './fixtures';
 
 const pageUrl = 'file:///generated/index.html';
@@ -33,7 +28,7 @@ it.each([false, true])('disabling during export aborts without a partial file or
     openPath: async () => '',
     progress: (channel, value) => {
       if (channel === localStorageBackupChannels.exportQueue && value.completed === 1) {
-        expect(host.stopScope('mote.local-storage-backup')).toEqual([]);
+        void host.requestQuit();
       }
     },
   });
@@ -51,16 +46,14 @@ it.each([false, true])('disabling during export aborts without a partial file or
     handle: (channel, listener) => { handlers.set(channel, listener); },
     removeHandler: channel => { handlers.delete(channel); },
   };
-  const host = new DesktopPluginHost({router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [localStorageBackupCapability]);
-  await plugin.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+  const host = new DesktopIpcHost(router);
+  host.registerWindow(7, 'main');
+  await plugin.register({host, pageUrl});
   const invoke = handlers.get(localStorageBackupChannels.exportQueue)!;
   const pending = invoke({senderId: 7, frameIsMain: true, windowRole: 'main', frameUrl: pageUrl}, []) as Promise<IpcInvokeResult>;
 
   await expect(pending).rejects.toMatchObject({name: 'AbortError'});
+  await host.requestQuit();
   expect(handlers.has(localStorageBackupChannels.exportQueue)).toBe(false);
   expect((await readdir(directory)).filter(name => name.startsWith('backup.json'))).toEqual(existing ? ['backup.json'] : []);
   if (existing) expect(await readFile(destination, 'utf8')).toBe('generated previous backup');
@@ -88,7 +81,7 @@ it.each([
     progress: (channel, value) => {
       if (channel === localStorageBackupChannels.exportQueue && value.phase === stopAt) {
         stopped = true;
-        expect(host.stopScope('mote.local-storage-backup')).toEqual([]);
+        void host.requestQuit();
       }
     },
   });
@@ -102,10 +95,9 @@ it.each([
   const before = await queue.exportArchive();
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
   const router: IpcRouter = {handle: (channel, listener) => { handlers.set(channel, listener); }, removeHandler: channel => { handlers.delete(channel); }};
-  const host = new DesktopPluginHost({router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [localStorageBackupCapability]);
-  await plugin.register({host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined} as BuiltinPluginContext);
+  const host = new DesktopIpcHost(router);
+  host.registerWindow(7, 'main');
+  await plugin.register({host, pageUrl});
   const pending = handlers.get(localStorageBackupChannels.exportQueue)!(
     {senderId: 7, frameIsMain: true, windowRole: 'main', frameUrl: pageUrl}, [],
   ) as Promise<IpcInvokeResult>;
@@ -123,6 +115,7 @@ it.each([
     expect(written.records).toEqual(expect.arrayContaining(before.records));
     expect(written.blobs).toEqual(before.blobs);
   }
+  await host.requestQuit();
   expect(stopped).toBe(true);
   expect(handlers.has(localStorageBackupChannels.exportQueue)).toBe(false);
   expect((await readdir(directory)).filter(name => name.startsWith('backup.json'))).toEqual(['backup.json']);

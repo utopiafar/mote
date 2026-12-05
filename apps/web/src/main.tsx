@@ -32,8 +32,7 @@ type Api
 import { changeEvidenceRoute,readEvidenceRoute } from './plugins/reader/evidence-route';
 import { FeaturePage } from './features/runtime';
 import { PluginCenterRescue } from './plugins/plugin-center/rescue';
-import { featuresReady, featureScopes } from './features/bootstrap';
-import { attachBootstrapLifetime } from './plugin-host/bootstrap';
+import { featuresReady, featuresTeardown } from './features/bootstrap';
 import { webFeatures } from './features/registry';
 import { PresentationSurface } from './presentation';
 import { GlobalRetrieval } from './plugins/search/GlobalRetrieval';
@@ -544,13 +543,22 @@ document.documentElement.lang = getLocale();
 document.documentElement.dir = 'ltr';
 const initialRedirect=redirectDeviceRoute(location.hash);
 if(initialRedirect)history.replaceState(history.state,'',initialRedirect);
-const bootstrapLifetime=attachBootstrapLifetime({ready:featuresReady,scopes:featureScopes,host:webFeatures,unmount:async()=>{root?.unmount();}});
-// Best-effort: async teardown cannot be guaranteed before unload; the real
-// owner release path is close(), also used by controlled shutdown.
-window.addEventListener('pagehide',event=>{if(!(event as PageTransitionEvent).persisted)void bootstrapLifetime.close();});
+let mounted = true;
 let root: ReturnType<typeof createRoot> | undefined;
-void Promise.all([featuresReady,consumeLoginTicket().catch(()=>{})]).then(()=>{if(!bootstrapLifetime.mounted())return;root=createRoot(document.getElementById("root")!);root.render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);});
+let closing: Promise<void> | undefined;
+const closeApp = () => closing ??= (async () => {
+  mounted = false;
+  try { await featuresReady; } catch {}
+  try { root?.unmount(); } catch {}
+  await featuresTeardown();
+})();
+window.addEventListener('pagehide', event => { if (!(event as PageTransitionEvent).persisted) void closeApp(); });
+void Promise.all([featuresReady, consumeLoginTicket().catch(() => {})]).then(() => {
+  if (!mounted) return;
+  root = createRoot(document.getElementById("root")!);
+  root.render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>,
+  );
+});
