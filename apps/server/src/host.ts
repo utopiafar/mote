@@ -218,13 +218,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     availableModelConnections:()=>late.availableModelConnections(),connections:dependencies?.connections,
     assertModelEvidence:input=>assertModelEvidence(input)});
   const startDispatch=executor.deferStartupDispatch();
-  const {memoryStrategies,memoryRecipeSettings,memoryStrategySettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService});
-  const {materials,materialMemoryWork}=await prepareMaterials({store,authorization:authorizationPlatform.commits,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
+  const {memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService,resources});
+  const {materials,materialMemoryWork}=await prepareMaterials({store,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
   let backendContext!:Context;
   const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
   resources.defer(()=>backend.dispose());
   await backend;
-  const {sourceRuntime,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,capturePort,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback}=await assembleSources({foundation,routes,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources});
+  const {sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,capturePort,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback}=await assembleSources({foundation,routes,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources});
   const {mediaAssets,mediaPreparation,media}=await assembleMedia({bootstrap:facts,store,configService,resources,backgroundWorker:dependencies?.backgroundWorker,prepareMediaRuntime:dependencies?.prepareMediaRuntime});
   const admittedUsage=(...args:Parameters<UsageLedger['start']>)=>{
     let agentStarted=false,modelQueued=false,meter:ReturnType<typeof observabilityAssembly.admittedUsage>|undefined;
@@ -248,9 +248,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     };
   };
   const memories=openRecords(materials,files);
-  const {indexer,materialOrganizer,evidenceContext,contextTrees,evidenceReader,sourceContexts,materialContext,createMaterialWorkPage,setMaterialConsumerTick}=assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
+  const {indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,setMaterialConsumerTick}=assembleMaterials({routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence,memoryRecords:memories,disableCatalogChanges:()=>{late.catalogChangesEnabled=false;}});
   const allEvidence=(ids:string[])=>evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id)));
-  const {conversations}=await prepareConversations({store,resources,routes,modelAuthorizationHost});
+  const {conversations}=await prepareConversations({store,routes,modelAuthorizationHost});
   const usageStatistics=prepareUsageStatistics(store);
   const assistantDrafts=new AssistantDrafts(conversations);
   const assistantMatters=new AssistantMatters(store);
@@ -295,7 +295,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
-  const {ownerQuestionServices,ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections()});
+  const {ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections()});
   routes.add('mote.models',(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential}));
   const context=(records:CaptureRecord[])=>evidenceReader.context(records);
   const modelEvidenceAuthority=createModelEvidenceAuthority({resolveLineage:value=>resolveDependencies(store,value),
@@ -315,7 +315,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       const selected=querySources();
       return (selected===undefined||selected.includes(context.sourceId??''))&&(!readingForModel()||modelAuthorization.allowsDisclosure({sourceId:context.sourceId??'device:'+context.deviceId}));
   });
-  const evidenceAgentReader=evidenceContext.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
+  const evidenceAgentReader=evidenceReader.agent({diagnostics,allowQueryImages:()=>perception.settings().allowQueryImages,
     exposurePolicy:queryExposure,
     materialWorkPage:createMaterialWorkPage(queryExposure),
     assertSources:ids=>{if(readingForModel())modelAuthorization.assertDisclosure(ids.map(sourceId=>({sourceId})));},
@@ -425,7 +425,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const excluded=new Set(modelAuthorization.view().excludedSourceIds);
     return !excluded.size||!modelAuthorizationHost.disclosure(ids).some(value=>excluded.has(value.sourceId));
   };
-  const assistantTasks=new AssistantTasks(store,assistantCards,assistantMatters,evidenceReader,materials,conversations,sourceContexts,()=>batchProcessing,()=>late.availableModelConnections(),ownerQuestionServices.port,{
+  const assistantTasks=new AssistantTasks(store,assistantCards,assistantMatters,evidenceReader,materials,conversations,sourceContexts,()=>batchProcessing,()=>late.availableModelConnections(),ownerQuestions,{
     input:ref=>late.assistantRoutines!.input(ref),current:ref=>late.assistantRoutines!.current(ref),allows:automaticEvidenceAllowed,control:modelAuthorization,
   },{workState:id=>modelAuthorization.workState(id),isCurrentGrant:(id,fence)=>executor.isCurrentGrant(id,fence),abortLocal:id=>executor.abortLocal(id)});
   late.assistantTasks=assistantTasks;
@@ -467,7 +467,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
-  const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,processing,media,usage:usageLedger});
+  const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
   const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,materialMemoryWork,input=>modelAuthorizationHost.capture(input));
   resources.defer(disposeCaptureMemoryIntake);
@@ -629,7 +629,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
     });
   };
-  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryIntegrationSettings,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader.memoryInputs,memoryRead:evidenceReader.memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions:ownerQuestionServices.port,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
+  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader.memoryInputs,memoryRead:evidenceReader.memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
   const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
@@ -731,7 +731,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantWorkbench=new AssistantWorkbench(store,evidenceReader,assistantMatters,assistantCommitments,memoryOwnerPublication);
   const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
-  },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestionServices.port,input=>{
+  },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
     if(settings.protocol!=='codex-app-server'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
     const budget=input?.modelBudget??queryModelBudget(settings.maxTokens,configService.current(conversationsConfigDomain).context);
@@ -746,7 +746,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   app.addHook('onReady',async()=>{late.tickAssistantFollowup();});
   const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,assistantFollowup,availableModelConnections,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
-  },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines.archive,ownerQuestionServices.port,diagnostics);
+  },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines.archive,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{void blockingMonitor.run('assistant-onboarding',()=>assistantOnboarding.tick()).catch(()=>{});});
@@ -755,7 +755,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,
     executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,diagnostics,serverVersion,
-    sourcePipelines,sources,ingress,notesSource:notesSource.assemblyForRoutes(),files,fileEvidence,filesSource:{playback:filesPlayback},
+    sourcePipelines,sources,ingress,notesSource,files,fileEvidence,filesSource:{playback:filesPlayback},
     mediaAssets,mediaPreparation,materials,materialOrganizer,materialMemoryWork,indexer,evidenceReader,contextTrees,
     ownerQuestions,agent,isClosing:serverLifecycle.isClosing,featureInventory:readFeatureInventory,
     insight,insightRuns:workDomains.insightRuns,
@@ -781,11 +781,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     files:{withMediaOwnerBatch,withMediaOwnerIntent,processing,ingress,sourceOwner,credential,evidenceReader,diagnostics,setPlaybackAuthorization:authorize=>{late.playbackAuthorization=authorize;},filesSource:filesPlatform},
     capture:{store,connections,credential,assertRequestActive,diagnostics,evidenceReader,files,ingress,executor,maintenanceWorker},
     sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
-    notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource:notesSource.assemblyForRoutes(),notesCapture},
+    notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource,notesCapture},
   });
   routes.add('mote.developer-access',developerAccessFeature({host:developerAccess,credential,connectionIdentity}));
   await installFeatureRoutes(featureRoutes,routes.routes(DEFAULT_FEATURE_ORDER,id=>agentFeatures.dispose(id)));
-  resources.defer(()=>memoryTopics.close());
   await configurationPlatform.start();
   diagnostics.record('server.started');
   installServerLifecycleHooks(app,{lifecycle:serverLifecycle,configurationPlatform,sourcePipelines,executionPlatform,executor,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics});
@@ -793,7 +792,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,sourceRuntime,notesSource,evidenceContext,modelAuthorization,modelAuthorizationHost,automaticActivity:workDomains.automaticActivity,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,materialContext,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,memoryStrategySettings,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,automaticActivity:workDomains.automaticActivity,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

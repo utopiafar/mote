@@ -8,11 +8,10 @@ import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
-import {openEvidenceMemoryRecords} from '../src/plugins/memory-record-repository.js';
+import {openEvidenceMemoryRecords,memoryEvidenceFingerprint} from '../src/memory.js';
 import {registerEvidenceRoutes} from '../src/evidence-routes.js';
 import {createContextTrees} from '../src/context-trees.js';
 import {memorySchema,type Memory} from '../src/memory-schema.js';
-import {memoryEvidenceFingerprint} from '../src/memory.js';
 
 async function fixture(t:any,count=200){
  const directory=await mkdtemp(join(tmpdir(),'mote-read-snapshot-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store),memories=openEvidenceMemoryRecords(store);

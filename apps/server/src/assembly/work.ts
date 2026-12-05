@@ -1,7 +1,7 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
-import type {EvidenceStore as Store} from '../evidence-store.js';
+import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ServerResources} from '../server-resources.js';
 import type {ConfigService} from '../config-service.js';
 import type {ExecutionEngine} from '../execution-engine.js';
@@ -11,7 +11,7 @@ import type {EvidenceReader} from '../evidence-reader.js';
 import {requestLocale} from '../i18n.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
-import {createOwnerQuestionServices} from '../plugins/owner-question-services.js';
+import {OwnerQuestions,registerOwnerQuestionRoutes} from '../owner-questions.js';
 import {createInsightServices} from '../plugins/insight-services.js';
 import {insightServiceInputs} from '../insight-service-inputs.js';
 import {insightAssistantFeature,insightFeature} from '../features/insights.js';
@@ -34,12 +34,35 @@ export interface WorkInputDependencies {
 }
 
 export function workInputs(dependencies:WorkInputDependencies){
-  const ownerQuestionServices=createOwnerQuestionServices({store:dependencies.store,credential:dependencies.credential,modelAuthorization:dependencies.modelAuthorization,availableModelConnections:dependencies.availableModelConnections});
-  dependencies.resources.defer(()=>ownerQuestionServices.close());
-  ownerQuestionServices.prepare();ownerQuestionServices.start();
-  dependencies.routes.add('mote.owner-questions',(app:FastifyInstance)=>ownerQuestionServices.routes(app));
-  const ownerQuestions=ownerQuestionServices.questions;
-  return Object.freeze({ownerQuestions,ownerQuestionServices});
+  const ownerQuestions=new OwnerQuestions(dependencies.store);
+  let quiescing=false,closed=false;
+  const inflight=new Set<Promise<unknown>>();
+  const runWrite=<T>(task:()=>Promise<T>)=>{
+    if(quiescing||closed)throw new StoreError('Owner questions are unavailable',503);
+    const result=task(),settled=result.then(()=>undefined,()=>undefined);
+    inflight.add(settled);void settled.finally(()=>inflight.delete(settled));
+    return result;
+  };
+  dependencies.resources.beforeClose(()=>{quiescing=true;});
+  dependencies.resources.defer(async()=>{
+    quiescing=true;
+    while(inflight.size)await Promise.allSettled([...inflight]);
+    closed=true;
+  });
+  dependencies.routes.add('mote.owner-questions',(app:FastifyInstance)=>{
+    app.register(async child=>{
+      child.addHook('onRequest',async(request,reply)=>{
+        if(closed||(quiescing&&request.method!=='GET'&&request.method!=='HEAD'))return reply.code(503).send({error:'feature_unavailable'});
+      });
+      registerOwnerQuestionRoutes(child,ownerQuestions,{
+        credential:dependencies.credential,
+        modelAuthorization:dependencies.modelAuthorization,
+        availableModelConnections:dependencies.availableModelConnections,
+        runWrite,
+      });
+    });
+  });
+  return Object.freeze({ownerQuestions});
 }
 
 export type WorkDomainDependencies=Parameters<typeof insightServiceInputs>[0]&{

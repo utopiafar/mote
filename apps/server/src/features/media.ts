@@ -6,24 +6,26 @@ import {moteText} from '../i18n.js';
 import type {MediaAssets} from '../media-assets.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from '../media-configuration.js';
 import {FUNASR_PROTOCOL} from '../funasr-contract.js';
-import type {MediaReadinessPort} from '../plugins/ocr-asr-readiness.js';
+import type {MediaPreparation} from '../media-preparation.js';
+import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ConnectionCredential,Connections} from '../connections.js';
-import type {EvidenceStore as Store} from '../evidence-store.js';
 import type {FeatureRoute} from './index.js';
+
+export type MediaPreparationPort=Pick<MediaPreparation,'status'|'statuses'|'prepare'|'start'|'cancel'|'stop'|'restart'|'preparing'|'disposed'>;
 
 export interface MediaPreparationFeatureDependencies {
   readonly connections:Connections;
   readonly credential:(request:FastifyRequest)=>ConnectionCredential|undefined;
   readonly mediaRange:{parse(input:unknown):NonNullable<Parameters<Store['mediaActivity']>[0]>};
   readonly store:Store;
-  readonly mediaPreparation:()=>MediaReadinessPort;
+  readonly mediaPreparation:()=>MediaPreparationPort;
 }
 
-/** C18B's activation-gated media transport. */
+/** Media preparation and activity routes. */
 export function mediaPreparationFeature(dependencies:MediaPreparationFeatureDependencies):FeatureRoute {
   const {connections,credential,mediaRange,store}=dependencies;
   return Object.freeze({id:'mote.media',mount(app:FastifyInstance){
-    app.addHook('onRequest',async()=>{dependencies.mediaPreparation().assertCurrent();});
+    app.addHook('onRequest',async()=>{if(dependencies.mediaPreparation().disposed)throw new StoreError('OCR/ASR readiness is unavailable',503);});
     const roleOf=(params:unknown)=>z.object({role:z.enum(['ocr','dialogue','local-image'])}).strict().parse(params).role;
     app.get('/api/media-preparation',async()=>dependencies.mediaPreparation().statuses());
     app.post('/api/media-preparation/:role',async(req,reply)=>{

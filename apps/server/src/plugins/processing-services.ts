@@ -21,7 +21,7 @@ import {funasrDialogueCleanup} from '../file-dialogue.js';
 import {StoreError} from '../evidence-store.js';
 import {centralServices} from './central-contracts.js';
 import {registerProcessingJobRoutes} from '../features/processing/processing-services.js';
-import type {MediaReadinessPort} from './ocr-asr-readiness.js';
+import type {MediaPreparation} from '../media-preparation.js';
 
 /** The durable ProcessingRuntime, its job storage/poll and FileProcessing.
  * Materials source a product consumer from the same activation. */
@@ -52,7 +52,7 @@ export interface ProcessingServicesDependencies {
   readonly materials:MaterialStore;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly mediaAssets:MediaAssets;
-  readonly mediaPreparation?:Pick<MediaReadinessPort,'preparing'>;
+  readonly mediaPreparation?:Pick<MediaPreparation,'preparing'>;
   readonly transcriptionProvider?:TranscriptionProvider;
   readonly plugins?:readonly Plugin[];
   readonly media?:Partial<MediaRuntimeSettings>;

@@ -28,7 +28,7 @@ import type {PluginCenter} from '../plugin-center.js';
 import type {ProcessingRuntime} from '../processing-runtime.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
 import type {MediaAssets} from '../media-assets.js';
-import type {MediaReadinessPort} from './ocr-asr-readiness.js';
+import type {MediaPreparation} from '../media-preparation.js';
 import type {ImageProcessingPort} from './image-processing-service.js';
 import type {MemoryOwnerPublication} from '../features/memory/publication.js';
 import type {MemoryAutomation} from '../memory-automation.js';
@@ -221,7 +221,7 @@ export const centralServices = {
   memoryTopics: serviceContract<MemoryTopics>('mote.central.memory-topics', '1'),
   ownerQuestions: serviceContract<OwnerQuestionsPort>('mote.central.owner-questions', '1'),
   mediaAssetsRead: serviceContract<MediaAssetsRead>('mote.central.media-assets-read', '1'),
-  mediaReadiness: serviceContract<MediaReadinessPort>('mote.central.media-readiness', '1'),
+  mediaReadiness: serviceContract<Pick<MediaPreparation,'status'|'statuses'|'prepare'|'start'|'cancel'|'stop'|'restart'|'preparing'>>('mote.central.media-readiness', '1'),
   imageProcessing: serviceContract<ImageProcessingPort>('mote.central.image-processing', '1'),
   conversations: serviceContract<ConversationRepository>('mote.central.conversations', '1'),
   query: serviceContract<QueryDomain>('mote.central.query', '1'),

@@ -2,7 +2,8 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ConfigService} from '../config-service.js';
 import type {ServerRouteRegistry} from '../foundation.js';
 import type {ActivityDelegationReader} from '../activity.js';
-import {createConversations,createConversationRoutes} from '../plugins/conversations.js';
+import {Conversations} from '../conversations.js';
+import {registerConversationRoutes} from '../features/ask/conversations.js';
 import {createQueryRuntimePlatform,type QueryRuntimeDependencies,type QueryRuntimeServices} from '../plugins/query-runtime.js';
 import {createQueryRunsPlatform,type QueryRunDependencies} from '../plugins/query-runs.js';
 import {registerQueryRunRoutes} from '../features/ask/query-runs.js';
@@ -16,20 +17,16 @@ import type {ServerResources} from '../server-resources.js';
 import {conversationsConfigDomain,serverConfigDomain} from '../config.js';
 
 export interface ConversationInputDependencies {
-  readonly store:Parameters<typeof createConversations>[0];
-  readonly resources:ServerResources;
+  readonly store:ConstructorParameters<typeof Conversations>[0];
   readonly routes:ServerRouteRegistry;
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'conversation'>;
 }
 
 export async function prepareConversations(dependencies:ConversationInputDependencies){
-  const platform=createConversations(dependencies.store,dependencies.modelAuthorizationHost),routes=createConversationRoutes();
-  dependencies.resources.defer(()=>platform.close());
-  await platform.prepare();
-  platform.start();
-  routes.activate(platform.conversations);
-  dependencies.routes.add('mote.ask',routes);
-  return Object.freeze({conversations:platform.conversations});
+  const conversations=new Conversations(dependencies.store);
+  conversations.onTurnReceived=turnId=>dependencies.modelAuthorizationHost.conversation(turnId);
+  dependencies.routes.add('mote.ask',(app:FastifyInstance)=>registerConversationRoutes(app,()=>conversations));
+  return Object.freeze({conversations});
 }
 
 export interface QueryRuntimeAssemblyDependencies extends Omit<QueryRuntimeDependencies,'conversationSettings'> {

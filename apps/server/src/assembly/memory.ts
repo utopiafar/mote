@@ -26,31 +26,30 @@ import type {FileStore} from '../files.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
 import type {SourcePipelineRuntime} from '../source-pipelines.js';
 import type {MemoryInputAccess,MemoryRead} from '../evidence-read-ports.js';
-import {openEvidenceMemoryRecords} from '../plugins/memory-record-repository.js';
 import type {ContextTreeRegistry} from '../context-trees.js';
-import {queryWithMemoryValidationFeedback,type MemoryStore} from '../memory.js';
+import {openEvidenceMemoryRecords,queryWithMemoryValidationFeedback,type MemoryStore} from '../memory.js';
 import type {ConversationRepository as Conversations,OwnerQuestionsPort} from '../plugins/central-contracts.js';
 import {EvidenceExposurePolicy} from '../evidence-exposure.js';
 import {memoryIntegrationImageInputs} from '../memory-image-grants.js';
-import type {MemoryStrategies} from '../memory-strategies.js';
-import type {MemoryRecipeSettings} from '../memory-recipe-settings.js';
-import type {MemoryAutomation} from '../memory-automation.js';
+import {MemoryStrategies,defaultMemoryStrategyContribution,installMemoryStrategyContributions} from '../memory-strategies.js';
+import {MemoryRecipeSettings} from '../memory-recipe-settings.js';
+import {MemoryIntegrationSettings} from '../memory-integration-settings.js';
+import {MemoryAutomation} from '../memory-automation.js';
 import {createConversationMemory} from '../conversation-memory.js';
-import {createMemoryAutomationAdmission} from '../plugins/memory-automation-admission.js';
-import {createMemoryStrategySettings,type MemoryStrategySettingsPlatform} from '../plugins/memory-strategy-settings.js';
+import {registerMemoryControlRoutes} from '../features/memory/control.js';
 import {createLocalMemoryOwnerPublication,registerMemoryExtractRoute,registerMemoryOwnerRoutes} from '../features/memory/publication.js';
 import {createEvidenceDeletion,registerEvidenceDeletionForAssembly} from '../plugins/evidence-deletion.js';
-import {openMaterialNoteDeletion} from '../plugins/material-repository.js';
+import {MaterialNoteDeletion} from '../material-note-deletion.js';
 import type {MemoryPipeline,MemoryModelSelection,MemoryPhasePorts} from '../memory-pipeline.js';
 import {memoryReadRanges} from '../memory-read-context.js';
 import {createMemoryPhasePipeline,type MemoryPhasePipelineOptions,type MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
 import {projectMemoryLifecycleSettings,storedMemoryLifecycleSettings,type LifecycleExtension} from '../memory-lifecycle.js';
 import {createMemoryLifecycleService} from '../plugins/memory-lifecycle-service.js';
 import type {InsightRuns} from '../insight-runs.js';
-import {createMemoryTopicsService} from '../plugins/memory-topics-service.js';
+import {AutomaticTopics} from '../automatic-topics.js';
+import {MemoryTopicsHost} from '../memory-topics-host.js';
 import {createMemoryBindingControl,type MemoryBindingControlPlatform} from '../plugins/memory-binding-control.js';
 import type {MemoryTopics} from '../plugins/central-contracts.js';
-import type {OwnerQuestions} from '../owner-questions.js';
 
 /** A slot a later assembly stage fills once the object exists; callbacks
  * installed earlier dereference it at call time instead of capturing a `let`
@@ -61,6 +60,7 @@ export function lateBinding<T>():LateBinding<T>{return {current:undefined};}
 export interface MemoryInputStageDependencies {
   readonly store:Store;
   readonly configService:ConfigService;
+  readonly resources:ServerResources;
 }
 
 /** Execution/model hooks owned by the app shell but consumed only inside the
@@ -83,19 +83,16 @@ export interface MemoryLifecycleRuntimeDependencies {
  * instead of a `let` forward reference. Topics are still filled by the runtime
  * stage. */
 export function memoryInputs(dependencies:MemoryInputStageDependencies){
-  const {store,configService}=dependencies;
+  const {store,configService,resources}=dependencies;
   projectMemoryLifecycleSettings(store,configService.current(memoryConfigDomain));
-  // The strategy-settings plugin constructs the catalog and both selections
-  // only inside its module; the borrowed Store has no independent disposal here.
-  const memoryStrategySettings=createMemoryStrategySettings({store});
-  memoryStrategySettings.prepare();
-  const memoryStrategies=memoryStrategySettings.strategies,memoryRecipeSettings=memoryStrategySettings.recipes,memoryIntegrationSettings=memoryStrategySettings.integration;
-  // The automation-admission plugin is the only construction path for MemoryAutomation.
-  const automationAdmission=createMemoryAutomationAdmission(store);
-  automationAdmission.prepare();automationAdmission.start();
-  const memoryAutomation=automationAdmission.automationForAssembly;
+  const memoryStrategies=new MemoryStrategies([]);
+  const removeStrategies=installMemoryStrategyContributions(memoryStrategies,[defaultMemoryStrategyContribution]);
+  resources.defer(()=>{removeStrategies();});
+  const memoryRecipeSettings=new MemoryRecipeSettings(store,memoryStrategies);
+  const memoryIntegrationSettings=new MemoryIntegrationSettings(store,memoryStrategies);
+  const memoryAutomation=new MemoryAutomation(store);
   const memoryBindingControl=createMemoryBindingControl({store,automation:memoryAutomation});
-  return Object.freeze({memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryStrategySettings,memoryAutomation,automationAdmission,memoryBindingControl,
+  return Object.freeze({memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,
     openRecords:(materials:MaterialStore,files:FileStore)=>openEvidenceMemoryRecords(store,materials,files),
     topics:lateBinding<MemoryTopics>()});
 }
@@ -118,7 +115,7 @@ export interface MemoryRuntimeDependencies {
   readonly contextTrees:ContextTreeRegistry;
   readonly memoryStrategies:MemoryStrategies;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
-  readonly memoryStrategySettings:MemoryStrategySettingsPlatform;
+  readonly memoryIntegrationSettings:MemoryIntegrationSettings;
   /** Shared owner-question ledger; the phase plugin owns the Memory provider. */
   readonly ownerQuestions:OwnerQuestionsPort;
   /** The Memory browser reads the existing commitment projection; its owner
@@ -154,12 +151,11 @@ export interface MemoryRuntimeDependencies {
 /** Local Memory binding control, owner publication, pipeline, lifecycle and
  * automatic topics host. */
 export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
-  const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryStrategySettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
-  memoryStrategySettings.start();
+  const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
   memoryBindingControl.attach({executor,pipeline:()=>memoryPipeline,lifecycle:()=>lifecycle});
   memoryBindingControl.prepare();
   const memoryOwnerPublication=createLocalMemoryOwnerPublication(memories);
-  const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:openMaterialNoteDeletion(store,materials)});
+  const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
   registerEvidenceDeletionForAssembly(store,()=>evidenceDeletion);
   const nativeRequestCapacity=(settings:ModelSettings,modelOverride?:string):MemoryRequestCapacity|undefined=>{
     const capacity=codexContextCapacity(modelOverride??settings.model);
@@ -237,7 +233,7 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   materialMemoryWork.reconcile(memoryPipeline);
   const memoryLifecycleService=createMemoryLifecycleService({
     store,configService,executor,semanticContextTime:dependencies.semanticContextTime,configured:()=>agent.configured,conversations,
-    files,memories,pipeline:memoryPipeline,integrationSettings:memoryStrategySettings.integration,
+    files,memories,pipeline:memoryPipeline,integrationSettings:memoryIntegrationSettings,
     semanticArtifacts:lifecycleRuntime.semanticArtifacts,providerCooldownCheck:lifecycleRuntime.providerCooldownCheck,
     insights:lifecycleRuntime.insights,insightTimeout:lifecycleRuntime.insightTimeout,query:lifecycleRuntime.query,
     model:()=>modelSettings.select('memory').settings.model,extensions:lifecycleRuntime.replacements,
@@ -248,20 +244,48 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const lifecycle=memoryLifecycleService.lifecycle,working=memoryLifecycleService.working;
   memoryBindingControl.start();
   const memoryControl=memoryBindingControl.control;
-  const memoryIntegrationSettings=memoryStrategySettings.integration;
-  const memoryTopicsService=createMemoryTopicsService({store,memories,executor,control:modelAuthorization,host:modelAuthorizationHost,contextTrees,reader:{
+  const automaticTopics=new AutomaticTopics(store,{
     memories:{get:id=>memories.get(id)},
     memoryAsync:(...args)=>memoryRead.memoryAsync(...args),
     assertMemoryReadable:(...args)=>memoryRead.assertMemoryReadable(...args),
-  },canPublish:dependencies.topicsCanPublish,
-    assertReadable:cards=>memoryRead.assertMemoryReadable(cards),select:(profileId,model)=>{const selected=modelSettings.select('memory',profileId),settings={...selected.settings,...(model?{model}:{})};return {profileId:selected.id,model:settings.model,connection:agentModelConnection({kind:'profile',id:selected.id},settings)};},query});
-  resources.defer(()=>memoryTopicsService.close());
-  memoryTopicsService.prepare();
-  const memoryTopics=memoryTopicsService.host;
-  topics.current=memoryTopicsService.topics;
-  memoryTopicsService.start();
+  });
+  contextTrees.attachAutomatic(automaticTopics,{store,canPublish:dependencies.topicsCanPublish});
+  let memoryTopics!:MemoryTopicsHost;
+  try{
+    memoryTopics=new MemoryTopicsHost({store,memories,executor,control:modelAuthorization,host:modelAuthorizationHost,topics:automaticTopics,
+      assertReadable:cards=>memoryRead.assertMemoryReadable(cards),
+      select:(profileId,model)=>{const selected=modelSettings.select('memory',profileId),settings={...selected.settings,...(model?{model}:{})};return {profileId:selected.id,model:settings.model,connection:agentModelConnection({kind:'profile',id:selected.id},settings)};},query});
+  }catch(error){
+    try{contextTrees.detachAutomatic(automaticTopics);}catch{}
+    try{automaticTopics.close();}catch{}
+    throw error;
+  }
+  let topicsActive=true;
+  const topicsLifetime=new AbortController();
+  resources.beforeClose(()=>{topicsActive=false;});
+  resources.defer(async()=>{
+    topicsActive=false;
+    topicsLifetime.abort();
+    const errors:unknown[]=[];
+    try{contextTrees.detachAutomatic(automaticTopics);}catch(error){errors.push(error);}
+    try{automaticTopics.close();}catch(error){errors.push(error);}
+    try{await memoryTopics.close();}catch(error){errors.push(error);}
+    if(errors.length)throw new AggregateError(errors,'Memory topics disposal failed');
+  });
+  const assertTopicsActive=()=>{if(!topicsActive)throw new StoreError('Memory topics are unavailable',503);};
+  topics.current=Object.freeze<MemoryTopics>({
+    enqueue:(parent,items,profileId,model)=>{if(!topicsActive)return;memoryTopics.enqueue(parent,items,profileId,model);},
+    register:classifier=>{assertTopicsActive();return automaticTopics.register(classifier);},
+    classify:(input,authority)=>{
+      assertTopicsActive();
+      return automaticTopics.classify(input,{...authority,signal:AbortSignal.any([authority.signal,topicsLifetime.signal]),assertCurrent:()=>{assertTopicsActive();authority.assertCurrent();}});
+    },
+    trees:()=>automaticTopics.trees(),
+    state:()=>automaticTopics.state(),
+  });
   routes.add('mote.memory',(app:FastifyInstance)=>{
-      memoryStrategySettings.routes(app);
+      const active=()=>dependencies.topicsCanPublish();
+      registerMemoryControlRoutes(app,{strategies:memoryStrategies,recipes:memoryRecipeSettings,integration:memoryIntegrationSettings,readable:()=>true,writable:active});
       memoryPhasePipeline.routes(app,{
         lifecycle:()=>memoryLifecycleService.lifecycle,
         store,files,inputReader,memories,
@@ -270,7 +294,6 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
         modelAuthorizationHost,
         availableModelConnections,
       });
-      const active=()=>dependencies.topicsCanPublish();
       registerMemoryOwnerRoutes(app,{owner:memoryOwnerPublication,readable:()=>true,writable:active});
       registerMemoryExtractRoute(app,{
         owner:memoryOwnerPublication,
@@ -286,5 +309,5 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       });
       registerMemoryAssociationRoutes(app,assistantCommitments,request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);});
   });
-  return Object.freeze({memoryBindingControl,memoryOwnerPublication,memoryPipeline,conversationMemory,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryControl,memoryIntegrationSettings,memoryStrategySettings,memoryTopics,memoryTopicsService,memoryLifecycleService});
+  return Object.freeze({memoryBindingControl,memoryOwnerPublication,memoryPipeline,conversationMemory,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryControl,memoryIntegrationSettings,memoryTopics,memoryLifecycleService});
 }

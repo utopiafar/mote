@@ -10,7 +10,9 @@ import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type Query
 import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
-import {prepareMaterialEvidenceUriLookup} from './materials.js';
+import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
+import type {FileStore} from './files.js';
+import {memoryStorageSchema} from './memory-storage-schema.js';
 import {memorySearchSchemaInstallation} from './memory-search-schema.js';
 import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
 import {memoryImageReadReceipts,memoryImageSelectorSchema} from './memory-image-proof.js';
@@ -431,4 +433,28 @@ export class MemoryStore {
       if(own)db.exec('COMMIT');return {deleted};
     }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
   }
+}
+
+export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameters<typeof MemoryStore>[1],
+ currentEvidence?:ConstructorParameters<typeof MemoryStore>[2],currentEvidenceBatch?:ConstructorParameters<typeof MemoryStore>[3]){
+  memoryStorageSchema(store.db);
+  return new MemoryStore(store,readEvidence,currentEvidence,currentEvidenceBatch);
+}
+
+/** Durable Memory dependencies use canonical Material anchors. Display
+ * projections can attach context, but do not replace an anchor's identity. */
+export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,files?:FileStore){
+  const currentCapture=(id:string)=>files?.readableFile(id)===id||store.isCurrentEvidence(id);
+  return openMemoryRecords(store,ids=>{
+    const read=()=>{
+      const records=[...store.evidence(ids),...(materials?.evidence(ids)??[]),...(files?.evidence(ids)??[])],contexts=materials?.contextsForEvidence(records);
+      return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
+    };
+    return materials?materials.withReadMetadata(read):read();
+  },id=>Boolean(materials?.isCurrentEvidence(id)||files?.isCurrentEvidence(id)||currentCapture(id)),ids=>{
+    const selected=[...new Set(ids)],current=materials?.currentEvidenceIds(selected)??new Set<string>();
+    const remaining=selected.filter(id=>!current.has(id)),chunks=files?.currentEvidenceIds(remaining);
+    for(const id of remaining)if(chunks?.has(id)||currentCapture(id))current.add(id);
+    return current;
+  });
 }

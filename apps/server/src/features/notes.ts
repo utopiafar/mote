@@ -1,14 +1,46 @@
-import {noteCapture,noteSchema,rangeSchema} from '@mote/shared';
+import {noteCapture,noteSchema,rangeSchema,type CaptureRecord} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {CaptureIntakeAuthority,CaptureRouteContext} from '../plugins/capture-intake.js';
 import type {CaptureIntake} from '../plugins/central-contracts.js';
-import type {NotesSourceAssembly} from '../plugins/notes-source.js';
-import {StoreError} from '../evidence-store.js';
+import {StoreError,type EvidenceStore as Store,type Range} from '../evidence-store.js';
+import type {MaterialStore} from '../materials.js';
+import {MaterialNoteDeletion} from '../material-note-deletion.js';
 import type {ConnectionCredential,Connections} from '../connections.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileStore} from '../files.js';
 import type {IngressService} from '../ingress.js';
 import type {FeatureRoute} from './index.js';
+
+export type NotesAttribution=ReturnType<MaterialStore['contextForEvidence']>;
+export type NotePage={items:CaptureRecord[];nextCursor:string|null;totalCount:number|undefined};
+export type NoteListPage=Omit<NotePage,'items'> & {items:(CaptureRecord&{attributionContext:NotesAttribution})[]};
+export type NoteDeleteResult={deleted:number};
+export type MaterialNoteAlias=ReturnType<MaterialNoteDeletion['resolve']>;
+
+export interface NotesSourceAssembly {
+  list(args:Range):NoteListPage;
+  delete(id:string):NoteDeleteResult;
+  resolve(id:string):MaterialNoteAlias;
+}
+
+export function createNotesSourceAssembly(store:Store,materials:MaterialStore,options:{noteDeletion?:Pick<MaterialNoteDeletion,'resolve'>;canWrite?:()=>boolean}={}):NotesSourceAssembly {
+  const noteDeletion=options.noteDeletion??new MaterialNoteDeletion(store,materials);
+  const canWrite=options.canWrite??(()=>true);
+  return Object.freeze({
+    list(args:Range){
+      const result=store.list({...args,source:'note'});
+      return {...result,items:result.items.map(record=>({...record,attributionContext:materials.contextForEvidence(record)}))};
+    },
+    delete(id:string){
+      if(!canWrite())throw new StoreError('Notes source is unavailable',503);
+      if(noteDeletion.resolve(id).virtual)return {deleted:0};
+      const record=store.evidence([id])[0];
+      if(record&&record.source!=='note')throw new StoreError('Note not found',404);
+      return store.delete(id);
+    },
+    resolve(id:string){return noteDeletion.resolve(id);},
+  });
+}
 
 /** The trusted capture assembly supplies the single authorization platform, request pin and
  * the lifecycle-guarded published capture port; none is minted here. */
