@@ -51,7 +51,7 @@ export interface MemoryExtractRouteDependencies {
   readonly memories:MemoryStore;
   readonly modelSettings:ModelSettingsStore;
   readonly query:(input:QueryInput)=>Promise<QueryResult>;
-  readonly reviewExtraction:(input:QueryInput,result:QueryResult,strategy?:MemoryReviewStrategy,draftOrigin?:MemoryDraftOrigin)=>Promise<QueryResult>;
+  readonly reviewExtraction:(input:QueryInput,result:QueryResult,strategy?:MemoryReviewStrategy|null,draftOrigin?:MemoryDraftOrigin)=>Promise<QueryResult>;
   readonly modelAuthorizationHost:ModelAuthorizationHost;
   readonly availableModelConnections:()=>ModelConnection[];
   readonly readable:()=>boolean;
@@ -73,25 +73,26 @@ export function registerMemoryOwnerRoutes(app:FastifyInstance,dependencies:Memor
   });
 }
 
-/** One reviewed manual extraction still starts model work, so it belongs to the
- * Memory owner route set. */
+/** Manual extraction publishes host-validated memories directly by default;
+ * callers can opt into an additional independent review with review: true. */
 export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:MemoryExtractRouteDependencies){
   app.register(async child=>{
     child.addHook('onRequest',routeGuard(dependencies.readable,dependencies.writable));
     child.post('/api/memories/extract',async req=>{
       const execute=async()=>{
         const pipeline=dependencies.pipeline();
-        const {modelProfileId,...scope}=z.object({...scopeFields,modelProfileId:modelProfileIdSchema.optional()}).strict().refine(validRange).parse(req.body??{}),profile=dependencies.modelSettings.select('memory',modelProfileId);
+        const {modelProfileId,review,...scope}=z.object({...scopeFields,modelProfileId:modelProfileIdSchema.optional(),review:z.boolean().optional()}).strict().refine(validRange).parse(req.body??{}),profile=dependencies.modelSettings.select('memory',modelProfileId);
         const selected=dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
         const records=dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
-        const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question:MEMORY_EXTRACTION_PROMPT};
+        const question=MEMORY_EXTRACTION_PROMPT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
+        const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question};
         input.validateOutput=result=>{try{pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);dependencies.memories.extract(result,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
         const draft=await dependencies.query(input);
         pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
         dependencies.memories.extract(draft,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});
-        const result=await dependencies.reviewExtraction(input,draft,undefined,'mote');
+        const result=await dependencies.reviewExtraction(input,draft,review?undefined:null,'mote');
         const options={requireAdmission:true,expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
         pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
         return pipeline.inputs.withCurrent(result.citations.map(c=>c.id),()=>dependencies.memories.extract(result,profile.settings.model,options),profile.id);

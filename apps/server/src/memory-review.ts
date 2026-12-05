@@ -77,8 +77,8 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   };
   const contract=(input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract;
   if(options?.strategy===null){
-    const recipe=memoryRecipeBindingSchema.parse(options.recipe);
-    if(recipe.review!==null||!input.validateOutput)throw new StoreError('Direct Memory publication requires an explicit recipe decision and host validation',409);
+    const recipe=options.recipe!==undefined?memoryRecipeBindingSchema.parse(options.recipe):undefined;
+    if(!input.validateOutput||(recipe?recipe.review!==null:input.skill!=='memory-extraction'||options.draftOrigin==='native-engine'))throw new StoreError('Direct Memory publication requires an explicit direct decision and host validation',409);
     const snapshot=options.snapshot?.();
     const validate=async(result:QueryResult)=>{
       input.signal?.throwIfAborted();
@@ -93,7 +93,9 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     await validate(draft);
     const result=await finish({...draft});
     await validate(result);
-    receipts.set(result,{strategy:recipe.recipe,policy:'recipe-selected-review@1',decision:'not_required',validation:'host-evidence@1',deletionSnapshot,resultHash:sha256(result.answer),draftRunId:draft.runId,checkedAt:new Date().toISOString(),contextTime:input.contextTime,inputHash:sha256(JSON.stringify(recipe)),model:draft.usage?.model});
+    receipts.set(result,recipe
+      ?{strategy:recipe.recipe,policy:'recipe-selected-review@1',decision:'not_required',validation:'host-evidence@1',deletionSnapshot,resultHash:sha256(result.answer),draftRunId:draft.runId,checkedAt:new Date().toISOString(),...(input.contextTime?{contextTime:input.contextTime}:{}),inputHash:sha256(JSON.stringify(recipe)),...(draft.usage?.model?{model:draft.usage.model}:{})}
+      :{policy:'direct-extraction@1',decision:'not_required',validation:'host-evidence@1',deletionSnapshot,resultHash:sha256(result.answer),draftRunId:draft.runId,checkedAt:new Date().toISOString(),...(input.contextTime?{contextTime:input.contextTime}:{}),...(draft.usage?.model?{model:draft.usage.model}:{})});
     return result;
   }
   const native=options?.draftOrigin==='native-engine';

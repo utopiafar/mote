@@ -2047,7 +2047,7 @@
   "补充资料对话": "Material clarification conversation",
   "补充后，仅继续处理这份资料": "Your answer continues processing only this material",
   "打开来源资料": "Open source material",
-  "回答已记录。到动态查看后续处理。成果通过审核后才会保存。": "Your answer has been recorded. Follow processing in Activity; results are saved after review.",
+  "回答已记录。到动态查看后续处理。成果通过校验后才会保存。": "Your answer has been recorded. Follow processing in Activity; results are saved after validation.",
   "已放到稍后处理，其他工作继续；回来后仍可回答。": "Deferred while other work continues. You can return and answer later.",
   "已保留资料和不确定性，本次不再追问。": "The material and its uncertainty are preserved. No further questions for this attempt.",
   "来源或处理版本已变化，这个问题不再接受回答。": "The source or processing version has changed. This question no longer accepts answers.",
@@ -3087,5 +3087,8 @@
   "对话失败": "Conversation failures",
   "图片处理失败": "Image processing failures",
   "重试成功": "Retry succeeded",
-  "重试失败": "Retry failed"
+  "重试失败": "Retry failed",
+  "个人记忆 · 复核": "Personal memory · Review",
+  "日常事件 · 复核": "Daily events · Review",
+  "直接提取，已通过引用校验。": "Direct extraction; citations verified."
 }

@@ -72,12 +72,12 @@ for(const stage of ['original','ready','claimed'] as const)test(`owner pause/res
  const resumed=await f.command('resume');await f.command('resume',resumed.payload);
  await f.publish();await f.run();
  const completed=f.jobs();assert.equal(completed.length,1);assert.equal(completed[0].status,'completed');if(originalJob)assert.equal(completed[0].id,originalJob,'the claimed operation retains its identity');
- assert.equal(completed[0].memoryIds.length,1);assert.equal(f.node.memories.get(completed[0].memoryIds[0]).status,'published');assert.equal(f.calls.length,2,'one extraction and its independent review');
+ assert.equal(completed[0].memoryIds.length,1);assert.equal(f.node.memories.get(completed[0].memoryIds[0]).status,'published');assert.equal(f.calls.length,1,'default single-pass extraction');
  assert.ok(receipt().filter(row=>row.capture_id===gap.id).every(row=>row.authorized===0&&row.job_id===null),'the paused gap has no model grant or claim');
- assert.equal((await f.add('paused-gap')).duplicate,true);await f.publish();await f.run();assert.equal(f.calls.length,2);
- const fresh=await f.add('after-resume');await f.publish();await f.run();assert.equal(f.calls.length,4);assert.equal(f.node.memories.list().length,2);
+ assert.equal((await f.add('paused-gap')).duplicate,true);await f.publish();await f.run();assert.equal(f.calls.length,1);
+ const fresh=await f.add('after-resume');await f.publish();await f.run();assert.equal(f.calls.length,2);assert.equal(f.node.memories.list().length,2);
  assert.ok(receipt().some(row=>row.capture_id===fresh.id&&row.authorized===1&&row.job_id));
- await f.restart();await f.publish();await f.run();assert.equal(f.calls.length,4);assert.equal(f.jobs().length,2,'completed jobs never replay');
+ await f.restart();await f.publish();await f.run();assert.equal(f.calls.length,2);assert.equal(f.jobs().length,2,'completed jobs never replay');
 });
 
 test('Memory resume retains its receipt without bypassing a current source model exclusion',async t=>{
@@ -97,8 +97,8 @@ test('Memory resume retains its receipt without bypassing a current source model
 
 test('ordinary pause drains an unclaimed original receipt through the production queue before resuming',async t=>{
  const f=await fixture(t);f.source();await f.add('already-authorized');await f.command('pause');await f.add('paused-gap');
- await f.restart();await f.publish();await f.run();assert.equal(f.calls.length,2);assert.equal(f.jobs().length,1);assert.equal(f.node.memories.list().length,1);
- assert.equal((await f.view()).admission.state,'paused');await f.command('resume');await f.run();assert.equal(f.calls.length,2);
+ await f.restart();await f.publish();await f.run();assert.equal(f.calls.length,1);assert.equal(f.jobs().length,1);assert.equal(f.node.memories.list().length,1);
+ assert.equal((await f.view()).admission.state,'paused');await f.command('resume');await f.run();assert.equal(f.calls.length,1);
 });
 
 for(const claimed of [false,true])test(`owner immediate stop revokes ${claimed?'claimed':'unclaimed'} receipts across resume and restart`,async t=>{
@@ -107,18 +107,18 @@ for(const claimed of [false,true])test(`owner immediate stop revokes ${claimed?'
  const revoked=f.node.store.db.prepare('SELECT authorized,revoked_at FROM memory_input_authorizations').all();assert.ok(revoked.length&&revoked.every(row=>row.authorized===1&&row.revoked_at!==null));
  await f.restart();await f.command('resume');await f.publish();await f.run();
  assert.equal(f.calls.length,0);assert.equal(f.node.memories.list().length,0);assert.equal(f.jobs().length,claimed?1:0);if(prior)assert.equal(f.node.memoryPipeline.get(prior).status,'cancelled');
- await f.add('fresh-after-stop');await f.publish();await f.run();assert.equal(f.calls.length,2);assert.equal(f.node.memories.list().length,1);
+ await f.add('fresh-after-stop');await f.publish();await f.run();assert.equal(f.calls.length,1);assert.equal(f.node.memories.list().length,1);
 });
 
-test('owner stop fences a late admitted review and restart/resume cannot publish it',async t=>{
+test('owner stop fences a late admitted extraction and restart/resume cannot publish it',async t=>{
  const f=await fixture(t);f.source();await f.add('late-review');await f.publish();await f.queue();const job=f.jobs()[0];
  let entered!:()=>void,release!:()=>void;const reached=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
- f.control.hold=async input=>{if(input.traceContext?.phase==='review'){entered();await held;}};
+ f.control.hold=async input=>{if(input.traceContext?.phase==='extract'){entered();await held;}};
  const running=f.run();await reached;
  try{await f.command('pause');await f.command('stop');}finally{release();await running;f.control.hold=undefined;}
  assert.equal(f.node.memoryPipeline.get(job.id).status,'cancelled');assert.equal(f.node.memories.list().length,0);
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
- await f.restart();await f.command('resume');await f.run();assert.equal(f.calls.length,2);assert.equal(f.node.memories.list().length,0);
+ await f.restart();await f.command('resume');await f.run();assert.equal(f.calls.length,1);assert.equal(f.node.memories.list().length,0);
 });
 
 test('owner resume preserves the default admitted extraction round through restart and publishes only its exact prefix',async t=>{

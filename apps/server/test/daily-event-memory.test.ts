@@ -11,7 +11,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {MemoryRecipeSettings} from '../src/memory-recipe-settings.js';
-import {RANGE_SELECTION_DAILY_RECIPE} from '../src/memory-range-selection-policy.js';
+import {RANGE_SELECTION_DAILY_RECIPE,SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_DAILY_RECIPE} from '../src/memory-range-selection-policy.js';
 import {uiPageCaptureSource} from '../src/capture-memory-source.js';
 import {screenImageSource} from '../src/image-inputs.js';
 import {sha256} from '../src/evidence-store.js';
@@ -26,9 +26,9 @@ test('capture defaults preserve explicit selections, only authorize future input
   let store=new Store(dir),strategies=new MemoryStrategies(),settings=new MemoryRecipeSettings(store,strategies);
   const sourceId=uiPageCaptureSource('generated'),screenId=screenImageSource('generated',sha256);
   for(const id of [sourceId,screenId,'ordinary'])store.db.prepare('INSERT INTO source_connections VALUES(?,?)').run(id,JSON.stringify({id,deviceId:'generated'}));
-  assert.deepEqual(settings.selection().map(b=>b.recipe.id),[personal.id]);
-  for(const id of [sourceId,screenId])assert.deepEqual(settings.selection(id).map(b=>b.recipe.id),[personal.id,RANGE_SELECTION_DAILY_RECIPE.id]);
-  assert.deepEqual(settings.selection('ordinary').map(b=>b.recipe.id),[personal.id]);
+  assert.deepEqual(settings.selection().map(b=>b.recipe.id),[SINGLE_PASS_PERSONAL_RECIPE.id]);
+  for(const id of [sourceId,screenId])assert.deepEqual(settings.selection(id).map(b=>b.recipe.id),[SINGLE_PASS_PERSONAL_RECIPE.id,SINGLE_PASS_DAILY_RECIPE.id]);
+  assert.deepEqual(settings.selection('ordinary').map(b=>b.recipe.id),[SINGLE_PASS_PERSONAL_RECIPE.id]);
   settings.configure({sourceId,recipes:[coding]});settings.configure({scope:'capture',recipes:[RANGE_SELECTION_DAILY_RECIPE]});
   assert.deepEqual(settings.selection(sourceId).map(b=>b.recipe.id),[coding.id],'capture defaults never replace a saved source override');
   settings.configure({scope:'capture',recipes:[personal]});store.close();
@@ -71,16 +71,19 @@ test('generated screenshot and field HTTP intake runs daily extraction/review, s
   await publish();await run();
   const jobs=node.memoryPipeline.list().map(job=>node.memoryPipeline.get(job.id));assert.ok(jobs.every(job=>job.status==='completed'),JSON.stringify(jobs));
   const events=node.memories.list({layer:'observation',level:'detail'});assert.ok(events.length>=data.all.length);
-  assert.ok(events.every(event=>event.strategy?.recipe.id===RANGE_SELECTION_DAILY_RECIPE.id&&event.reviewReceipt?.decision==='independent'));
-  assert.ok(calls.some(call=>call.traceContext?.phase==='extract'&&call.question.includes('daily event history')));assert.ok(calls.some(call=>call.traceContext?.phase==='review'&&call.question.includes('daily-event policy')));
+  assert.ok(events.every(event=>event.strategy?.recipe.id===SINGLE_PASS_DAILY_RECIPE.id&&event.reviewReceipt?.decision==='not_required'));
+  assert.ok(calls.some(call=>call.traceContext?.phase==='extract'&&call.question.includes('daily event history')));assert.equal(calls.filter(call=>call.traceContext?.phase==='review').length,0,'fresh single-pass defaults publish daily events without a second semantic review call');
   const reader=node.featureServices.evidenceReader.agent({diagnostics:node.diagnostics,currentGrantContext:()=>grant}),grant={};
   const screenshot=data.all.find(capture=>capture.imageBase64)!;
-  assert.deepEqual(await reader.evidence({ids:[screenshot.id]}),[],'derived event recall does not grant arbitrary raw screenshot expansion');
+  const screenshotRecords=await reader.evidence({ids:[screenshot.id]});
+  assert.equal(screenshotRecords.length,1);assert.equal(screenshotRecords[0].id,screenshot.id);assert.equal('imageBase64' in screenshotRecords[0],false,'text evidence read never discloses raw screenshot pixels inline');
   const previous=await reader.memories!({layer:'observation',after:'2026-10-08T16:00:00Z',before:'2026-10-09T16:00:00Z'});
   const today=await reader.memories!({layer:'observation',after:'2026-10-09T16:00:00Z',before:'2026-10-10T16:00:00Z'});
   assert.ok(previous.items.length);assert.ok(today.items.length);const oldIds=new Set(previous.items.map((v:any)=>v.id));assert.ok(today.items.every((v:any)=>!oldIds.has(v.id)),'adjacent local days remain separately recallable');
   const detail=await reader.memories!({id:(today.items[0] as any).id,includeEvidence:true});assert.ok(detail.sourceSpans?.length,'recap receives current verified original proof');
-  assert.deepEqual(await reader.evidence({ids:[screenshot.id]}),[],'verified memory proof does not create a raw screenshot grant');
+  await node.perception.save({revision:node.configService.revision,settings:{...node.perception.settings(),allowQueryImages:false}});
+  await assert.rejects(()=>reader.readImage!({id:screenshot.id}),/Original-image access for queries is off/,'disabling query image disclosure blocks raw screenshot pixel reads');
+  await node.perception.save({revision:node.configService.revision,settings:{...node.perception.settings(),allowQueryImages:true}});
   for(const event of events)for(const span of event.evidence){const original=node.memories.readEvidence([span.id])[0];assert.equal(original.ocrText.slice(span.offset,span.offset!+span.length!),span.quote);}
   for(const value of data.all){assert.ok(node.store.evidence([value.id]).length);if(value.imageBase64)assert.ok(node.store.image(value.id));else assert.deepEqual(node.store.evidence([value.id])[0].metadata?.uiPage,value.metadata?.uiPage);}
   const before=calls.length;await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();setup();

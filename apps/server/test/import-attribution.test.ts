@@ -201,7 +201,7 @@ test('HTTP import publishes a fully declared prefix before completion; restart d
   },agent:{configured:true,close:async()=>{},query:async(input:import('@mote/agent').QueryInput)=>{
     const topic=fixtureTopicResult(input);if(topic)return topic;calls++;const members=(input.taskContext?.memoryWork as {members?:MemoryWorkMember[]}|undefined)?.members;assert.ok(members?.length);
     for(const member of members){const context=member.attributionContext;assert.equal(context.ownerRelation,'unknown');assert.equal(context.basis,'default');assert.equal(context.importStatements?.[0].instruction,instruction);assert.deepEqual(context.importStatements?.[0].captureIds,[member.inputKey]);}
-    if(input.traceContext?.phase==='review'&&!reviewedPrefix){reviewedPrefix=true;assert.equal(node.imports.get(importId).status,'importing');release();}
+    if(input.traceContext?.phase==='extract'&&!reviewedPrefix){reviewedPrefix=true;assert.equal(node.imports.get(importId).status,'importing');release();}
     return {answer:generatedMemoryOutput(input),citations:[],trace:[],runId:'generated-context-'+calls};
   }}};
   node=await buildApp(config,dependencies);await node.app.ready();await authorizeFixtureModels(node);t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -212,7 +212,7 @@ test('HTTP import publishes a fully declared prefix before completion; restart d
   const confirmation=await node.app.inject({method:'POST',url:`/api/imports/${importId}/confirm`,headers});assert.equal(confirmation.statusCode,202,confirmation.body);
   for(let i=0;i<400;i++){const job=node.imports.get(importId);if(job.status==='completed'&&node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n===2)break;assert.notEqual(job.status,'failed',job.error);await setTimeout(100);}
   assert.equal(reviewedPrefix,true);const completed=node.imports.get(importId);assert.equal(completed.status,'completed');assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2);
-  assert.equal(calls,4);const before=calls;await node.app.close();node=await buildApp(config,{...dependencies,backgroundWorker:false});await node.app.ready();
+  assert.equal(calls,2);const before=calls;await node.app.close();node=await buildApp(config,{...dependencies,backgroundWorker:false});await node.app.ready();
   for(const capture of node.store.evidence(completed.captureIds))assert.equal(node.materials.contextForEvidence(capture).importStatements?.[0].instruction,instruction);
   await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
   assert.equal(calls,before);assert.equal(node.store.db.prepare('SELECT count(*) n FROM capture_import_declarations').get()!.n,2);

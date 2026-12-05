@@ -3,6 +3,7 @@ import type {ConversationMessage} from './conversations.js';
 import {safeError,type ServerDiagnostics} from './diagnostics.js';
 import type {EvidenceStore} from './evidence-store.js';
 import type {MemoryPipeline} from './memory-pipeline.js';
+import {SINGLE_PASS_PERSONAL_RECIPE} from './memory-range-selection-policy.js';
 import {captureModelIdentity,conversationModelIdentity,type ModelAuthorizationHost} from './model-authorization-host.js';
 import {hasTimeOrDeviceScope} from './query-scope.js';
 
@@ -52,7 +53,7 @@ export function createConversationMemory({
             uri:pageHash('chat',{conversation:conversationId,turn:id}),document:{contentRole:'authored'}},
         },()=>{
           control.derive(captureModelIdentity(id),[conversationModelIdentity(id)]);
-          pipeline.create({evidenceIds:[id],originKey:chatOriginPrefix+id,contextTime:createdAt,timeZone:scope.timeZone},{
+          pipeline.create({evidenceIds:[id],recipes:[SINGLE_PASS_PERSONAL_RECIPE],originKey:chatOriginPrefix+id,contextTime:createdAt,timeZone:scope.timeZone},{
             activateAutomatically:(jobId,enqueue)=>control.automaticCommand('automatic-memory:'+jobId,[captureModelIdentity(id)],'memory',enqueue),
           });
         });

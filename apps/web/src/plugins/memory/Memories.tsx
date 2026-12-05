@@ -33,7 +33,7 @@ interface MemoryEvidence {
 }
 export interface Memory {
   version?:number;fingerprint?:string;relations?:{kind:"contradicts"|"supersedes";memoryId:string}[];supersededBy?:string;supersededAt?:string;validFrom?:string;validUntil?:string;correction?:{noteId:string};
-  reviewReceipt?:{decision:"independent"|"reused"|"empty";checkedAt:string;reviewRunId?:string;draftRunId:string};
+  reviewReceipt?:{decision:"independent"|"reused"|"empty"|"not_required";checkedAt:string;reviewRunId?:string;draftRunId:string};
   admission?:{layer:'observation'|'memory';reason:string;scope:string;attribution:'user'|'third_party'|'observed'|'inferred'};
   scopeRefs?:{projectName?:string;projectIdentity?:'workspace'|'session'|'unknown';sessionId:string;projectKey:string}[];
   domain?:'personal'|'coding';coding?:{kind:string;scope:string;applicability:string;validation:string};contextPriority?:'standing';
@@ -183,7 +183,7 @@ export function Memories({api,range,rangeSelectionKey,onOpen,refreshVersion=0,em
 
       {(detail.validFrom||detail.validUntil||detail.supersededBy||detail.relations?.length||detail.correction)&&<div className="review-notes"><h3>{moteText("版本与有效期")}</h3><p>{moteText("版本 {0}",detail.version??1)}{detail.validFrom&&<> · {moteText("生效于")}{' '}{dateTime(detail.validFrom)}</>}{detail.validUntil&&<> · {moteText("失效于")}{' '}{dateTime(detail.validUntil)}</>}</p>{detail.correction&&<p>{moteText("这是用户主动纠正的版本，原始说明已保留。")}</p>}{detail.supersededBy&&<button className="button subtle" data-memory-relation={detail.supersededBy} onClick={()=>openRelated(detail.supersededBy!)}>{moteText("查看替代版本")}</button>}{detail.relations?.map((relation,index)=><p key={index}><button className="button subtle" data-memory-relation={relation.memoryId} onClick={()=>openRelated(relation.memoryId)}>{relation.kind==='supersedes'?moteText("替代的旧记忆"):moteText("存在矛盾的记忆")}</button></p>)}</div>}
 
-      {detail.reviewReceipt&&<details className="run-details"><summary>{moteText("审核记录")}</summary><p>{detail.reviewReceipt.decision==='reused'?moteText("复用了同版本审核。证据和范围已重新校验。"):moteText("已通过独立模型审核和引用校验。")}</p><p>{dateTime(detail.reviewReceipt.checkedAt)}</p>{detail.reviewReceipt.reviewRunId&&<p><span>{moteText("审核编号")}</span> <code>{detail.reviewReceipt.reviewRunId}</code></p>}</details>}
+      {detail.reviewReceipt&&<details className="run-details"><summary>{moteText("审核记录")}</summary><p>{detail.reviewReceipt.decision==='not_required'?moteText("直接提取，已通过引用校验。"):detail.reviewReceipt.decision==='reused'?moteText("复用了同版本审核。证据和范围已重新校验。"):moteText("已通过独立模型审核和引用校验。")}</p><p>{dateTime(detail.reviewReceipt.checkedAt)}</p>{detail.reviewReceipt.reviewRunId&&<p><span>{moteText("审核编号")}</span> <code>{detail.reviewReceipt.reviewRunId}</code></p>}</details>}
       {!!detail.scopeRefs?.length&&<p>{moteText("会话项目：{0}",sourceProjects(detail))}</p>}
       {detail.coding&&<div className="review-notes"><h3>{codingLabels[detail.coding.kind]} · {codingLabels[detail.coding.scope]}</h3><p>{detail.coding.applicability}</p><small>{codingLabels[detail.coding.validation]}</small></div>}
       <AnswerMarkdown answer={{answer:detail.statement??'',runId:detail.id,trace:[],citations}} onOpen={openEvidence}/>

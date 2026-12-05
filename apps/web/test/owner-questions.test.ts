@@ -53,7 +53,7 @@ test('authored choice submits one revisioned answer, prevents double submission 
  await act(async()=>{send(d).click();send(d).click();});assert.equal(writes.length,1);
  assert.equal(writes[0].choiceId,'narrator');assert.equal(writes[0].answer,undefined);assert.equal(writes[0].expectedRevision,1);assert.match(writes[0].requestId,/^[a-f0-9-]{36}$/);
  current={...current,state:'answered',revision:2,continuationId:'generated-continuation',outcome:'已继续整理这份资料。',messages:[...current.messages,{role:'user',text:generated.choices[0].answer,createdAt:when}]};
- await act(async()=>pending.resolve(current));assert.equal(d.querySelector('textarea'),null);assert.match(d.body.textContent!,/成果通过审核后才会保存/);assert.doesNotMatch(d.body.textContent!,/已保存.*记忆/);
+ await act(async()=>pending.resolve(current));assert.equal(d.querySelector('textarea'),null);assert.match(d.body.textContent!,/成果通过校验后才会保存/);assert.doesNotMatch(d.body.textContent!,/已保存.*记忆/);
 });
 test('editing an authored choice sends literal free text; provider follow-up keeps dialogue open',async t=>{
  const {root,d,w}=await fixture(t),writes:any[]=[];let current=structuredClone(generated);

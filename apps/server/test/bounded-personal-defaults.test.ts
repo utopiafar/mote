@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {MemoryRecipeSettings} from '../src/memory-recipe-settings.js';
-import {RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_CODING_RECIPE,RANGE_SELECTION_DAILY_RECIPE} from '../src/memory-range-selection-policy.js';
+import {RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_CODING_RECIPE,RANGE_SELECTION_DAILY_RECIPE,SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_DAILY_RECIPE} from '../src/memory-range-selection-policy.js';
 import {uiPageCaptureSource} from '../src/capture-memory-source.js';
 
 function fixture(t:import('node:test').TestContext){
@@ -17,11 +17,22 @@ function fixture(t:import('node:test').TestContext){
   return {store,strategies,capture};
 }
 
-test('fresh defaults select only the current personal and daily-event recipes',t=>{
+test('fresh defaults select only the current single-pass personal and daily-event recipes while keeping 2-pass opt-in',t=>{
   const f=fixture(t),settings=new MemoryRecipeSettings(f.store,f.strategies);
-  assert.deepEqual(settings.selection().map(b=>({id:b.recipe.id,version:b.recipe.version})),[RANGE_SELECTION_PERSONAL_RECIPE]);
-  assert.deepEqual(settings.selection(f.capture).map(b=>({id:b.recipe.id,version:b.recipe.version})),[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE]);
-  assert.ok(settings.selection(f.capture).every(binding=>binding.workContract==='range-evaluation@1'));
+  assert.deepEqual(settings.selection().map(b=>({id:b.recipe.id,version:b.recipe.version})),[SINGLE_PASS_PERSONAL_RECIPE]);
+  assert.deepEqual(settings.selection(f.capture).map(b=>({id:b.recipe.id,version:b.recipe.version})),[SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_DAILY_RECIPE]);
+  assert.ok(settings.selection(f.capture).every(binding=>binding.workContract==='range-evaluation@1'&&binding.review===null));
+  const directPersonal=f.strategies.resolve(SINGLE_PASS_PERSONAL_RECIPE);
+  assert.equal(directPersonal.binding.extract.id,'mote.personal-extraction');
+  assert.equal(directPersonal.binding.extract.version,'4');
+  assert.equal(directPersonal.binding.review,null);
+  assert.match(directPersonal.extract.prompt,/without an additional independent semantic review/);
+  const directDaily=f.strategies.resolve(SINGLE_PASS_DAILY_RECIPE);
+  assert.equal(directDaily.binding.extract.id,'mote.daily-event-extraction');
+  assert.equal(directDaily.binding.extract.version,'3');
+  assert.equal(directDaily.binding.review,null);
+  assert.deepEqual(directDaily.binding.requires,['daily-events']);
+  assert.match(directDaily.extract.prompt,/without an additional independent semantic review/);
   const personal=f.strategies.resolve(RANGE_SELECTION_PERSONAL_RECIPE);
   assert.equal(personal.binding.extract.id,'mote.personal-extraction');
   assert.equal(personal.binding.extract.version,'3');
@@ -51,11 +62,21 @@ test('source overrides stay pinned and explicit inheritance returns the current 
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
 });
 
-test('customized default combinations are preserved across restart',t=>{
+test('customized default combinations and existing saved 2-pass defaults are preserved across restart',t=>{
   const f=fixture(t),settings=new MemoryRecipeSettings(f.store,f.strategies);
   settings.configure({recipes:[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_CODING_RECIPE]});
   const chosen=settings.selection();
   const restarted=new MemoryRecipeSettings(f.store,new MemoryStrategies());
   assert.deepEqual(restarted.selection(),chosen);
-  assert.equal(restarted.selection(f.capture)[0].recipe.version,'5','capture default remains independently established');
+  assert.equal(restarted.selection(f.capture)[0].recipe.id,SINGLE_PASS_PERSONAL_RECIPE.id,'capture default remains independently established');
+  assert.equal(restarted.selection(f.capture)[1].recipe.id,SINGLE_PASS_DAILY_RECIPE.id);
+  // Existing vaults that already persisted 2-pass defaults must not be rewritten on startup.
+  restarted.configure({scope:'capture',recipes:[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE]});
+  const upgraded=new MemoryRecipeSettings(f.store,new MemoryStrategies());
+  assert.deepEqual(upgraded.selection(f.capture).map(b=>({id:b.recipe.id,version:b.recipe.version})),[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE]);
+  // If an existing vault has a 2-pass daily recipe in general defaults and initializes a missing category default, it does not append a duplicate daily recipe.
+  upgraded.configure({recipes:[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE]});
+  f.store.db.prepare("DELETE FROM memory_recipe_settings WHERE id='capture-default'").run();
+  const seededCategory=new MemoryRecipeSettings(f.store,new MemoryStrategies());
+  assert.deepEqual(seededCategory.selection(f.capture).map(b=>({id:b.recipe.id,version:b.recipe.version})),[RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE]);
 });

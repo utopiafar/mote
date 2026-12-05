@@ -143,7 +143,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       })});
       if(saved?.id!==noteId)throw Error(moteText('中央响应格式无效，刷新后重试。'));
       setManualEvidence(ids=>[...new Set([...ids,noteId])]);
-      const created=await api.request<{id?:string}>(`/api/memory-jobs`,{method:'POST',signal:controller.signal,body:JSON.stringify({evidenceIds:[noteId],timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone})});
+      const created=await api.request<{id?:string}>(`/api/memory-jobs`,{method:'POST',signal:controller.signal,body:JSON.stringify({evidenceIds:[noteId],recipes:[{id:'mote.personal-memory-direct',version:'1'}],timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone})});
       if(!created?.id)throw Error(moteText('中央响应格式无效，刷新后重试。'));
       if(!alive.current||controller.signal.aborted)return;
       setDraft('');

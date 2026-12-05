@@ -46,7 +46,7 @@ test('ME1-01 a remembered sentence is stored as a manual note and appears at the
  const{root,d}=await fixture(t);let noteId='',jobReads=0,listReads=0,manual:ReturnType<typeof memory>|undefined;
  const owner=api((path,init)=>{
   if(init?.method==='POST'&&path==='/api/notes'){const body=JSON.parse(String(init.body));noteId=body.id;assert.equal(body.metadata.collector.method,'manual');assert.equal(body.deviceId,'mote-web');return{id:body.id};}
-  if(init?.method==='POST'&&path==='/api/memory-jobs'){const body=JSON.parse(String(init.body));assert.deepEqual(body.evidenceIds,[noteId]);manual=memory(ids.manual,'周五前交稿',{evidenceIds:[noteId]});return{id:'job-manual'};}
+  if(init?.method==='POST'&&path==='/api/memory-jobs'){const body=JSON.parse(String(init.body));assert.deepEqual(body.evidenceIds,[noteId]);assert.deepEqual(body.recipes,[{id:'mote.personal-memory-direct',version:'1'}]);manual=memory(ids.manual,'周五前交稿',{evidenceIds:[noteId]});return{id:'job-manual'};}
   if(path==='/api/memory-jobs/job-manual'){jobReads++;return{id:'job-manual',status:'completed',createdAt:at,updatedAt:at,evidenceIds:[noteId],totalBatches:1,completedBatches:1,failedBatches:0,skippedChunks:0,memoryIds:[ids.manual],memoryCount:1,skillVersion:'fixture',inputPlans:{total:1,waiting:0,blocked:0,stale:0,completed:1},recipeProgress:[]};}
   if(path.startsWith('/api/memories?')){listReads++;return{items:manual?[manual,...base]:base,nextCursor:null};}
   return undefined;
@@ -197,13 +197,15 @@ test('assistant memory route honors ?memory= and ?memorySource= parameters',asyn
  const captureId='30000000-0000-4000-8000-000000000001';
  w.history.replaceState(null,'','#/assistant/memory?memory='+ids.standing);
  const owner=api(path=>{
-  if(path.startsWith('/api/memories/'+ids.standing+'?'))return standing;
+  if(path.startsWith('/api/memories/'+ids.standing+'?'))return {...standing,reviewReceipt:{decision:'not_required',checkedAt:at,draftRunId:'run-direct'}};
   if(path.startsWith('/api/capture-browser/'+captureId))return {id:captureId,source:'note',capturedAt:at,windowTitle:'Generated route capture',libraryVersion:'v1',ocrText:'Generated body'};
   if(path==='/api/memory-recipes')return {items:[]};
   return undefined;
  },()=>base) as Api;
  await render(root,owner);
  assert.match(d.querySelector('.memory-detail h2')?.textContent??'',/早上 9 点前不排会/);
+ assert.match(d.querySelector('.memory-detail')?.textContent??'',/直接提取，已通过引用校验。/);
+ assert.doesNotMatch(d.querySelector('.memory-detail')?.textContent??'',/已通过独立模型审核和引用校验。/);
  await click(d,'返回');
  assert.equal(w.location.hash,'#/assistant/memory');
  await act(async()=>{

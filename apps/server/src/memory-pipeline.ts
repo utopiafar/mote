@@ -1414,7 +1414,7 @@ export class MemoryPipeline {
               if(this.options.phases.review&&selected?.review===null){
                 result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,'mote',selected.binding));
                 reviewReceipt=memoryReviewReceipt(result);
-                if(reviewReceipt?.decision!=='not_required')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+                if(reviewReceipt?.decision!=='not_required'||reviewReceipt.policy!=='recipe-selected-review@1')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
               }
               attempted=result;
               // A direct recipe's decision is part of its durable extraction
@@ -1433,7 +1433,7 @@ export class MemoryPipeline {
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
         if(this.options.phases.review&&selected?.review===null){
           reviewReceipt=memoryReviewReceiptSchema.parse(extracted.reviewReceipt);
-          if(reviewReceipt.decision!=='not_required'||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+          if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!=='recipe-selected-review@1'||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }else if(this.options.phases.review){
           await yieldTurn();assertGrant();
           phase='review';batch.phase='review';observe('model');

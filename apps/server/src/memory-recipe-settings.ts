@@ -3,7 +3,7 @@ import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryStrategies} from './memory-strategies.js';
 import {memoryRecipeBindingSchema,memoryStrategyRefSchema,type MemoryRecipeBinding} from './memory-strategy-contract.js';
 import {isCaptureMemorySource} from './capture-memory-source.js';
-import {RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_DAILY_RECIPE} from './memory-range-selection-policy.js';
+import {DAILY_EVENT_RECIPE_IDS,SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_DAILY_RECIPE} from './memory-range-selection-policy.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {memoryRecipeSettingsSchemaInstallation} from './memory-settings-schema.js';
 
@@ -29,13 +29,13 @@ export class MemoryRecipeSettings {
     this.store.db.prepare('INSERT INTO memory_recipe_settings VALUES(?,NULL,?)').run(id,json);
   }
   private initializeDefaults(){
-    const fresh=!this.stored('default'),current=this.strategies.resolve(RANGE_SELECTION_PERSONAL_RECIPE).binding,
-      daily=this.strategies.resolve(RANGE_SELECTION_DAILY_RECIPE).binding;
-    // A new vault starts from the current defaults directly. An existing vault
-    // keeps its general default when a category default is first established.
+    const fresh=!this.stored('default'),current=this.strategies.resolve(SINGLE_PASS_PERSONAL_RECIPE).binding,
+      daily=this.strategies.resolve(SINGLE_PASS_DAILY_RECIPE).binding;
+    // A new vault starts from the current single-pass defaults directly. An
+    // existing vault keeps its saved general/category selections intact.
     if(fresh)this.insert('default',[current]);
     const base=fresh?[current]:this.selection();
-    for(const id of ['capture-default','lark-docs-default'])if(!this.stored(id))this.insert(id,base.some(binding=>binding.recipe.id===daily.recipe.id)?base:[...base,daily]);
+    for(const id of ['capture-default','lark-docs-default'])if(!this.stored(id))this.insert(id,base.some(binding=>(DAILY_EVENT_RECIPE_IDS as readonly string[]).includes(binding.recipe.id))?base:[...base,daily]);
   }
   private key(sourceId?:string,scope?:MemoryRecipeDefaultScope){return sourceId===undefined?scope?scope+'-default':'default':'source:'+sourceId;}
   private sourceDefault(sourceId:string){
