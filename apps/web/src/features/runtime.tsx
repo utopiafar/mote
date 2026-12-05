@@ -1,4 +1,4 @@
-import {featureRequirementsAvailable,type FeatureInventory} from '@mote/shared';
+import {featureRequirementsAvailable,type FeatureInventory} from '@mote/shared/web-shell';
 import { moteText } from '@mote/shared/i18n';
 import React,{ useSyncExternalStore } from 'react';
 import { useResource } from '../useResource';

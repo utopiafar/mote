@@ -1,4 +1,4 @@
-import {pageHash, pageRoutes} from '@mote/shared';
+import {pageHash, pageRoutes} from '@mote/shared/web-shell';
 
 export const aiAccessRoute = pageRoutes.connections + '/access';
 export const agentInspectorRoute = aiAccessRoute + '/agent';

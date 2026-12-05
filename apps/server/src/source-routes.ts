@@ -10,6 +10,7 @@ import type {SourceControlPort} from './source-runtime-storage.js';
 import type {SourceFileCatalogRead} from './evidence-read-ports.js';
 import {captureContextChannelSchema} from './capture-context.js';
 import {navigationScopeSchema} from './context-navigation.js';
+import {sendConditionalJson} from './http-etag.js';
 export const sourceUpdatePath='/api/sources/:id';
 /** Fixed trusted source connections used by routes; no Store or mutable class. */
 export interface SourceRouteConnections {
@@ -35,7 +36,7 @@ export function registerSourceRoutes(app:FastifyInstance,{layers,sources,fileCat
     const {ownerRelation,ownerRelationVersion,sourceContext,...intake}=source;
     return intake;
   };
-  app.get('/api/sources',async req=>{const c=credential(req);if(c)connections.assertActive(c);return {items:sources.listSources().filter(s=>!c||s.deviceId===c.deviceId).map(s=>present(req,s))};});
+  app.get('/api/sources',async(req,reply)=>{const c=credential(req);if(c)connections.assertActive(c);return sendConditionalJson(req,reply,{items:sources.listSources().filter(s=>!c||s.deviceId===c.deviceId).map(s=>present(req,s))});});
   app.post('/api/sources',async req=>{
     const check=(input:SourceRegistration)=>{admission?.assertWritable(req);const c=credential(req);
       if(c&&('ownerRelation' in input||'ownerRelationVersion' in input))throw new ConnectionError('connection_scope_denied',403,'Only the owner may declare material attribution.');

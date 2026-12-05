@@ -1,4 +1,4 @@
-import {pageHash,parseEvidenceRef,parseMoteReference} from '@mote/shared';
+import {pageHash,parseEvidenceRef,parseMoteReference} from '@mote/shared/web-shell';
 type Passage={offset:number;length:number};
 const validPassage=({offset,length}:Passage)=>Number.isSafeInteger(offset)&&offset>=0&&Number.isSafeInteger(length)&&length>0&&length<=2000&&Number.isSafeInteger(offset+length);
 function parsePassage(value:string|null){

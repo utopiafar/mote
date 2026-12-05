@@ -10,6 +10,7 @@ import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';
 import {moteText} from './i18n.js';
 import {registerNavBadge} from './nav-state.js';
+import {sendConditionalJson} from './http-etag.js';
 import type {OwnerQuestions} from './owner-questions.js';
 import {taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords} from './task-records.js';
@@ -170,9 +171,9 @@ export class AssistantIdeas{
 
 export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantIdeas,owner:(request:FastifyRequest)=>void,scope?:PluginResourceScope){
  scope?.defer(registerNavBadge('ideas',()=>ideas.count()));
- app.get('/api/assistant/ideas',async request=>{
+ app.get('/api/assistant/ideas',async(request,reply)=>{
   owner(request);
-  return ideas.view(ideasQuerySchema.parse(request.query).scope);
+  return sendConditionalJson(request,reply,ideas.view(ideasQuerySchema.parse(request.query).scope));
  });
  app.post('/api/assistant/ideas/ignore-all',{bodyLimit:16384},async request=>{
   owner(request);

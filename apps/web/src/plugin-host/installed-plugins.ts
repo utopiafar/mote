@@ -1,4 +1,5 @@
-import {desktopUiLayout,validateUiLayoutProfile,validateUiTheme,type PluginPresentationInventory,type UiPresentationHost,type UiReference} from '@mote/shared';
+import {desktopUiLayout,validateUiLayoutProfile,validateUiTheme,type UiPresentationHost,type UiReference} from '@mote/shared/web-shell';
+import type {PluginPresentationInventory} from '@mote/shared';
 import type {Api} from '../api';
 import {resources} from '../resource-cache';
 import type {WebFeatureHost} from '../features/host';

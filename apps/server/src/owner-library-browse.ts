@@ -10,6 +10,7 @@ import type {MaterialStore,MaterialRecord} from './materials.js';
 import {browseFilePreviewMetadata,type BrowseFilePreview} from './file-evidence.js';
 import type {FileStore} from './files.js';
 import {sourceMaterialFileExcerpt} from './source-material-view.js';
+import {sendConditionalJson} from './http-etag.js';
 import type {FastifyInstance} from 'fastify';
 
 const querySchema=z.object({query:z.string().min(1).max(500).optional(),sourceId:z.string().min(1).max(128).optional(),kind:z.string().min(1).max(128).optional(),type:z.enum(libraryMaterialTypes).optional(),origin:z.literal('notes').optional(),deviceId:z.string().min(1).max(128).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),limit:z.coerce.number().int().min(1).max(100).default(24),cursor:z.string().max(8192).optional()}).strict().refine(value=>!value.origin||!value.sourceId&&!value.kind,{message:'Note origin cannot be combined with a material source or kind'});
@@ -112,4 +113,4 @@ export class OwnerLibraryBrowse {
  }
 }
 /** Mounted behind the same default-deny owner route hook as Material browsing. */
-export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){const browse=new OwnerLibraryBrowse(materials,reader,files);app.get('/api/library/browse',async req=>browse.list(querySchema.parse(req.query),String(req.headers.authorization??'')));}
+export function registerOwnerLibraryBrowse(app:FastifyInstance,materials:MaterialStore,reader:Pick<EvidenceReader,'archivedEvidence'>&Partial<Pick<EvidenceReader,'evidence'>>,files?:Pick<FileStore,'store'|'readableHistoricalFile'|'readableFile'>){const browse=new OwnerLibraryBrowse(materials,reader,files);app.get('/api/library/browse',async(req,reply)=>sendConditionalJson(req,reply,browse.list(querySchema.parse(req.query),String(req.headers.authorization??''))));}

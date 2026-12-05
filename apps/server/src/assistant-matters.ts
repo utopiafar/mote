@@ -109,6 +109,7 @@ export function installAssistantMatters(store:Store){
     state TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS assistant_matters_page ON assistant_matters(created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS assistant_matters_state ON assistant_matters(state,created_at DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);
     CREATE TABLE IF NOT EXISTS assistant_matter_revisions(
       matter_id TEXT NOT NULL REFERENCES assistant_matters(id) ON DELETE CASCADE,
       revision INTEGER NOT NULL,recorded_at TEXT NOT NULL,command TEXT NOT NULL,state TEXT NOT NULL,json TEXT NOT NULL,

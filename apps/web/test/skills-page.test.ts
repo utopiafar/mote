@@ -224,3 +224,30 @@ test('the search field filters installed skills deterministically without semant
  assert.match(element.textContent!,/Notion/);
  assert.doesNotMatch(element.textContent!,/Generated reading list/);
 });
+
+test('skills page polls at 15s when settled and accelerates to 3s while a build is starting',async t=>{
+ const flush=()=>new Promise<void>(resolve=>setImmediate(resolve));
+ const prevHidden=Object.getOwnPropertyDescriptor(document,'hidden');
+ Object.defineProperty(document,'hidden',{value:false,configurable:true});
+ t.mock.timers.enable({apis:['setTimeout','setInterval']});
+ const fixture=generatedApi();
+ const element=document.createElement('div');document.body.appendChild(element);const root=createRoot(element);
+ t.after(async()=>{t.mock.timers.reset();await act(async()=>root.unmount());element.remove();if(prevHidden)Object.defineProperty(document,'hidden',prevHidden);else Reflect.deleteProperty(document,'hidden');});
+ await act(async()=>{root.render(React.createElement(SkillsPage,{api:fixture.api,pages}));await flush();await flush();});
+ const initialPlugins=fixture.count('/api/plugins');
+ assert.ok(initialPlugins>=1);
+
+ // All builds/instances are settled (active/ready), so 6s does not poll.
+ await act(async()=>{t.mock.timers.tick(6000);await flush();});
+ assert.equal(fixture.count('/api/plugins'),initialPlugins,'settled skills page must not poll at 3s');
+
+ // At 15s it refreshes, observes a starting build, and accelerates to 3s.
+ fixture.initial.builds[0]!.observed='starting';
+ await act(async()=>{t.mock.timers.tick(9000);await flush();await flush();});
+ const afterSettledPoll=fixture.count('/api/plugins');
+ assert.equal(afterSettledPoll,initialPlugins+1,'settled skills page polls at 15s');
+
+ fixture.initial.builds[0]!.observed='active';
+ await act(async()=>{t.mock.timers.tick(3000);await flush();await flush();});
+ assert.equal(fixture.count('/api/plugins'),afterSettledPoll+1,'starting build accelerates polling to 3s');
+});

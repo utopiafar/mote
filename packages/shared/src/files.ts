@@ -27,34 +27,18 @@ export const fileViewSchema=z.object({
 }).strict();
 export type FileView=z.infer<typeof fileViewSchema>;
 
+import {FILE_MAX_BYTES} from './source-kinds.js';
+export {
+  FILE_MAX_BYTES,
+  FILE_PART_BYTES,
+  FILE_PART_RECEIPTS,
+  filePartCount,
+  filePartReceipts,
+  filePartSize,
+  type FilePartPage,
+  type FilePartReceipt,
+} from './source-kinds.js';
 export const initialSyncSchema=z.enum(['all','new_only']);
-export const FILE_PART_BYTES=4*1024*1024;
-/** Exact JSON/JavaScript byte offsets, not a product storage quota. */
-export const FILE_MAX_BYTES=Number.MAX_SAFE_INTEGER;
-export const FILE_PART_RECEIPTS=256;
-export type FilePartReceipt={part:number;hash:string;bytes:number};
-export type FilePartPage={parts:FilePartReceipt[];nextPart?:number|null};
-export function filePartCount(size:number){if(!Number.isSafeInteger(size)||size<0)throw Error('Invalid original byte count');return Math.ceil(size/FILE_PART_BYTES);}
-export function filePartSize(size:number,part:number){
- const count=filePartCount(size),offset=part*FILE_PART_BYTES;
- if(!Number.isSafeInteger(part)||part<0||part>=count||!Number.isSafeInteger(offset))throw Error('Invalid original part');
- return Math.min(FILE_PART_BYTES,size-offset);
-}
-/** A single bounded receipt page is retained while the consumer sends parts.
- * nextPart is the exclusive afterPart cursor for the next status request. */
-export async function *filePartReceipts(initial:FilePartPage,read:(afterPart:number)=>Promise<FilePartPage>,size:number):AsyncGenerator<FilePartReceipt>{
- filePartCount(size);let page=initial,after=-1;
- while(true){
-  if(!page||!Array.isArray(page.parts)||page.parts.length>FILE_PART_RECEIPTS)throw Error('Invalid upload receipt page');
-  let previous=after;
-  for(const part of page.parts){if(!part||!Number.isSafeInteger(part.part)||part.part<=previous||!/^[a-f0-9]{64}$/.test(part.hash)||part.bytes!==filePartSize(size,part.part))throw Error('Invalid upload part receipt');previous=part.part;}
-  const next=page.nextPart??null;
-  if(next!==null&&(!page.parts.length||!Number.isSafeInteger(next)||next!==previous||next<=after))throw Error('Invalid upload receipt cursor');
-  for(const part of page.parts)yield part;
-  if(next===null)return;
-  page=await read(next);after=next;
- }
-}
 export const fileRevisionSchema=z.object({
   sourceId:sourceIdSchema,
   previousRevision:z.string().min(1).max(200).nullable().default(null),

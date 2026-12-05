@@ -13,7 +13,7 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
  matters:key=>/^\/api\/(assistant\/(matters|routines|workbench|tasks)|actions)(\/|\?|$)/.test(key),
  memory:key=>/^\/api\/(memories|memory-jobs|memory-spaces|memory-recipes|memory-integrations|context-trees)(\/|\?|$)/.test(key),
  sources:key=>/^\/api\/(sources|connections|connectors|source-connectors|discovery)(\/|\?|$)/.test(key),
- plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center|features)(\/|\?|$)/.test(key),
+ plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center|features|library\/descriptor)(\/|\?|$)/.test(key),
 };
 /** Collection endpoints whose every mutation is deterministically reflected in
  * NavStateReader's revisions. Collections whose backing tables can mutate

@@ -1,7 +1,6 @@
-import {libraryMaterialTypes,type LibraryMaterialType} from '@mote/shared';
+import {libraryMaterialTypes,parseEvidenceRef,type LibraryMaterialType} from '@mote/shared/web-shell';
 import type {CollectionEntry,PageEntry} from './features/types';
 import {preparationTargetFromHash,recordingToolFromHash} from './advanced-web-target';
-import {parseEvidenceRef} from '@mote/shared';
 
 export const settingsCategories=['providers','model','processing','memory','audio','documents','file-processing','images','storage','embedding','connectors'] as const;
 export type SettingsCategory=typeof settingsCategories[number];

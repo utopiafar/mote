@@ -1,5 +1,5 @@
 import { moteText } from '@mote/shared/i18n';
-import {commonFailureMessage} from '@mote/shared';
+import {commonFailureMessage} from '@mote/shared/web-shell';
 /** Display follows protocol codes, never provider text or semantic matching. The
  * server's allowedActions remains the authority for recovery controls. */
 const messages: Record<string, string> = {

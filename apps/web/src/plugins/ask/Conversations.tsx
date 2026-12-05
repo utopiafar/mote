@@ -18,7 +18,7 @@ import {ChatRevisionChanged, ChatSearch, chatPath, chatRevoked, mergeChatPages, 
   type ChatPage, type ChatScope, type ChatTurn} from './ChatHistory';
 import {ChatMessage} from './ChatMessage';
 import {ConversationTasks} from './ConversationTasks';
-import {chatTabs, persistChatTab, unsentDrafts} from './chat-drafts';
+import {chatTabs, hydrateChatScope, persistChatTab, unsentDrafts} from './chat-drafts';
 import {useChatAttachments} from './chat-attachments';
 import {OnboardingChatProgress} from '../sources/OnboardingScan';
 import {admitConversationMessage, definiteAdmissionFailure, pendingMessageStatus, readConversationMessage,
@@ -70,12 +70,16 @@ export function Conversations({api, onOpen = doNothing, ...props}: Props) {
 }
 
 function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, 'onOpen'> & {onOpen: (ref: string) => void}) {
+  hydrateChatScope(api);
   const main = useResource<{id: string}>(api, '/api/conversations/main');
   const path = main.data ? chatPath(main.data.id) : null;
   const detail = useResource<ChatPage>(api, path);
   const taskPath = path && detail.data?.id === main.data?.id ? path + '/assistant-tasks' : null;
-  const tasks = useResource<{items: ConversationTaskStatus[]}>(api, taskPath, 3000, detail.data?.revision);
+  const [taskPollMs, setTaskPollMs] = useState(30_000);
+  const tasks = useResource<{items: ConversationTaskStatus[]}>(api, taskPath, taskPollMs, detail.data?.revision);
   const taskItems = tasks.error === undefined && Array.isArray(tasks.data?.items) ? tasks.data.items : noTasks;
+  const hasLiveTask = taskItems.some(item => item.task.state === 'running' || item.task.state === 'waiting');
+  useEffect(() => { setTaskPollMs(hasLiveTask ? 3000 : 30_000); }, [hasLiveTask]);
   const footerTaskIds = useMemo(() => new Set(taskItems.map(item => item.task.id)), [taskItems]);
   const [supplement, setSupplement] = useState(() => chatTabs.get(api)?.supplement);
   const feedError = useOperationUpdates(api);

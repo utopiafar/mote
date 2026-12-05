@@ -147,3 +147,18 @@ test('NV2-08 scoped Agent credentials are refused while the owner token succeeds
   assert.equal((await app.inject({url:'/api/nav-state',headers:{authorization:writeToken}})).statusCode,403);
   assert.equal((await read(app)).statusCode,200);
 });
+
+test('nav-state revision aggregates use covering indexes without full-row JSON scans',async t=>{
+  const {store}=await fixture(t);
+  const queries=[
+    ['assistant_cards_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards'],
+    ['assistant_commitments_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments'],
+    ['assistant_matters_revision','SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'],
+    ['memories_version',"SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"],
+  ] as const;
+  for(const [indexName,sql] of queries){
+    const rows=store.db.prepare('EXPLAIN QUERY PLAN '+sql).all() as Array<{detail?:string}>;
+    const plan=rows.map(row=>String(row.detail??'')).join(' | ');
+    assert.match(plan,new RegExp(`USING COVERING INDEX ${indexName}`),`${sql} plan was: ${plan}`);
+  }
+});

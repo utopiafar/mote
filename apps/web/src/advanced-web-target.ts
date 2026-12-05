@@ -1,4 +1,4 @@
-import {parseEvidenceRef} from '@mote/shared';
+import {parseEvidenceRef} from '@mote/shared/web-shell';
 
 export type RecordingTool='speakers'|'compare'|'raw';
 export type PreparationTarget='dialogue'|'ocr'|'local-image';

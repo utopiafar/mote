@@ -154,3 +154,39 @@ test('an unavailable main conversation withdraws old messages and can refresh th
   await f.click('.chat-error button');
   assert.equal(f.d.querySelector('.chat-message, .chat-error'), null);
 });
+
+test('chat assistant-tasks polls slowly while idle and accelerates while a task is running', async t => {
+  const f = await chatDom(t);
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  let taskState: 'idle' | 'running' | 'completed' = 'idle';
+  let taskReads = 0;
+  const taskId = '10000000-0000-4000-8000-000000000009';
+  const api = generatedApi(path => {
+    if (path.endsWith('/main')) return {id: chatId};
+    if (path === chatPath()) return {id: chatId, scope: {}, revision: 1, turns: []};
+    if (path === chatPath() + '/assistant-tasks') {
+      taskReads++;
+      if (taskState === 'idle') return {items: []};
+      return {items: [{task: {id: taskId, state: taskState, goal: 'Generated active task', scope: {kind: 'all'}}, actions: []}]};
+    }
+    throw new Error('Unexpected read ' + path);
+  });
+  await f.render(api);
+  assert.equal(taskReads, 1);
+
+  // While idle, 3s and 10s ticks must not trigger another read; 30s does.
+  await act(async () => { t.mock.timers.tick(10_000); });
+  assert.equal(taskReads, 1, 'idle chat must not poll assistant-tasks at 3s');
+  taskState = 'running';
+  await act(async () => { t.mock.timers.tick(20_000); await Promise.resolve(); });
+  assert.equal(taskReads, 2, 'idle chat polls at 30s');
+
+  // With a running task, polling accelerates to 3s.
+  taskState = 'completed';
+  await act(async () => { t.mock.timers.tick(3000); await Promise.resolve(); });
+  assert.equal(taskReads, 3, 'running task must poll at 3s');
+
+  // Once completed, polling slows back down to 30s.
+  await act(async () => { t.mock.timers.tick(10_000); await Promise.resolve(); });
+  assert.equal(taskReads, 3, 'completed task returns to 30s idle polling');
+});

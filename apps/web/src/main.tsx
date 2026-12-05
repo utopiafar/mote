@@ -1,9 +1,9 @@
 /// <reference types="vite/client" />
 
-import {associateChatScope,clearChatReloadDraft} from './plugins/ask/chat-drafts';
+import {associateChatScope,clearChatReloadDraft} from './plugins/ask/chat-draft-scope';
 import {initializeBrowserLogging,installGlobalErrorLogging,log} from './logger';
 import {consumeLoginTicket,loginRequestId,removeLoginParameter} from './login-handoff';
-import {pageHash,pageRoutes,type FeatureInventory} from '@mote/shared';
+import {pageHash,pageRoutes,type FeatureInventory} from '@mote/shared/web-shell';
 import { getLocale,moteText } from '@mote/shared/i18n';
 import {Plus, Info, Link2, X} from "lucide-react";
 import React,{

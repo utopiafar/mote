@@ -47,11 +47,11 @@ export async function savePinnedPages(api:Api,revision:number,pinnedPages:readon
 /** One cached snapshot for the desktop rail and the compact menu. A failed or
  * unauthenticated read keeps the list empty; the page itself remains usable. */
 const listeners=new Set<()=>void>();
-let state:{token:string;ids:readonly string[]}={token:'',ids:[]};
+let state:{token:string;ids:readonly string[];etag?:string}={token:'',ids:[]};
 let loading='',activeToken='';
 const originOf=()=>typeof window==='undefined'?'':window.location.origin;
-function publish(token:string,ids:readonly string[]):void{
- state={token,ids};
+function publish(token:string,ids:readonly string[],etag?:string):void{
+ state={token,ids,...(etag?{etag}:{})};
  for(const listener of listeners)listener();
 }
 function requestPinned(token:string):void{
@@ -62,8 +62,11 @@ function requestPinned(token:string):void{
  const connection=(()=>{try{return readStoredSession(originOf());}catch{return null;}})();
  if(!connection||connection.token!==token)return;
  loading=token;
- void createApi(connection).request<ServerConfiguration>(pinnedPagesPath).then(config=>{
-  if(loading===token&&state.token===token)publish(token,pinnedPageIds(config));
+ const etag=state.token===token?state.etag:undefined;
+ void createApi(connection).requestConditional<ServerConfiguration>(pinnedPagesPath,etag?{etag}:undefined).then(result=>{
+  if(loading!==token||state.token!==token)return;
+  if(result.status===304){if(result.etag)state={...state,etag:result.etag};return;}
+  publish(token,pinnedPageIds(result.data),result.etag);
  }).catch(()=>{
   if(loading===token&&state.token===token)publish(token,[]);
  }).finally(()=>{if(loading===token)loading='';});

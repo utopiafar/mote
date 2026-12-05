@@ -1,5 +1,5 @@
 import {moteText} from '@mote/shared/i18n';
-import {pageRoutes} from '@mote/shared';
+import {pageRoutes} from '@mote/shared/web-shell';
 import React from 'react';
 import type {PageEntry,PageProps} from '../../features/types';
 import type {BuiltinWebPlugin} from '../types';
