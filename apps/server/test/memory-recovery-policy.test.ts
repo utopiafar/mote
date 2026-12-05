@@ -10,7 +10,6 @@ import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
-import {MemoryProviderError} from '../src/memory-provider-contract.js';
 import {retainFailureContext} from '../src/execution-failures.js';
 import {fixtureMemoryPipeline} from './fixtures/memory-result.js';
 import {buildApp} from '../src/app.js';
@@ -30,7 +29,7 @@ test('temporary failure stops at the shared three attempts without recursive sco
  const pipeline=fixtureMemoryPipeline({...f,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{calls++;throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});}}});t.after(()=>pipeline.close());
  const done=await pipeline.run(pipeline.create({evidenceIds:[f.record.id]}).id);assert.equal(done.status,'failed');assert.equal(calls,3);assert.equal(done.totalBatches,1);assert.equal(done.batches[0].attempts,3);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
-for(const [label,error,expected] of [['unknown generic model failure',new AgentProviderError(),'provider_failed'],['real provider context limit',new ProviderFailure({category:'permanent',code:'processing_limit'}),'processing_limit'],['unknown external write',new MemoryProviderError('unknown_result','Generated unknown receipt'),'memory_provider_unknown_result']] as const)test(`${label} is not automatically replayed`,async t=>{
+for(const [label,error,expected] of [['unknown generic model failure',new AgentProviderError(),'provider_failed'],['real provider context limit',new ProviderFailure({category:'permanent',code:'processing_limit'}),'processing_limit']] as const)test(`${label} is not automatically replayed`,async t=>{
  const f=await fixture(t);let calls=0;
  const pipeline=fixtureMemoryPipeline({...f,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{calls++;throw error;}}});t.after(()=>pipeline.close());
  const done=await pipeline.run(pipeline.create({evidenceIds:[f.record.id]}).id);assert.equal(done.status,'failed');assert.equal(calls,1);assert.equal(done.batches[0].errorCode,expected);assert.equal(done.totalBatches,1);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);

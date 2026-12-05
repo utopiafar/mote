@@ -120,7 +120,6 @@ for(const selected of [personal,SINGLE_PASS_PERSONAL_RECIPE])for(const mutation 
   if(mutation==='revoke')assert.equal(ended.batches[0].errorCode,'memory_authorization_revoked');
   assert.deepEqual(ended.batches[0].strategy,binding,'the old result never acquires the replacement recipe decision');
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_publications').get()!.n,0);
 });
 
 for(const selected of [personal,SINGLE_PASS_PERSONAL_RECIPE])test(`${selected.id} rejects invalid exact quotes before publication`,async t=>{

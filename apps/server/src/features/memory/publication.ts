@@ -6,6 +6,7 @@ import type {QueryResult} from '@mote/shared';
 import {scopeFields,validRange} from '../../query-scope.js';
 import {modelProfileIdSchema,type ModelSettingsStore} from '../../model-settings.js';
 import {MemoryOutputValidationError,MEMORY_EXTRACTION_PROMPT,memoryEvidenceFingerprint,type MemoryStore} from '../../memory.js';
+import type {Memory} from '../../memory-schema.js';
 import {memoryReviewReceipt,type MemoryDraftOrigin} from '../../memory-review.js';
 import type {MemoryReviewStrategy} from '../../memory-strategy-contract.js';
 import type {MemoryPipeline} from '../../memory-pipeline.js';
@@ -15,7 +16,25 @@ import {StoreError,type EvidenceStore as Store} from '../../evidence-store.js';
 import type {ModelAuthorizationHost} from '../../model-authorization-host.js';
 import type {ModelConnection} from '../../background-model-authorization.js';
 import {EvidenceExposurePolicy} from '../../evidence-exposure.js';
-import type {MemoryOwnerPublication} from '../../plugins/memory-publication-contract.js';
+
+export type MemoryOwnerDeletionResult={deleted:number};
+
+/** Owner HTTP commands retain their existing authorization and response bodies. */
+export interface MemoryOwnerPublication {
+  withOwnerWork<T>(work:()=>Promise<T>):Promise<T>;
+  publish(id:string,version?:number):Promise<Memory>;
+  correct(id:string,input:unknown):Promise<Memory>;
+  delete(id:string):Promise<MemoryOwnerDeletionResult>;
+}
+
+export function createLocalMemoryOwnerPublication(memories:Pick<MemoryStore,'publish'|'correct'|'delete'>):MemoryOwnerPublication {
+  return Object.freeze({
+    withOwnerWork:async<T>(work:()=>Promise<T>)=>work(),
+    publish:async(id:string,version?:number)=>memories.publish(id,version),
+    correct:async(id:string,input:unknown)=>memories.correct(id,input),
+    delete:async(id:string)=>memories.delete(id),
+  });
+}
 
 export interface MemoryOwnerRouteDependencies {
   readonly owner:Pick<MemoryOwnerPublication,'publish'|'correct'|'delete'|'withOwnerWork'>;
@@ -44,8 +63,7 @@ const routeGuard=(readable:()=>boolean,writable:()=>boolean)=>async(request:{met
   if(write?!writable():!readable())return reply.code(503).send({error:'feature_unavailable'});
 };
 
-/** Owner mutations for published Memory. A disabled publication activation refuses them before
- * any body, model or remote provider work begins. */
+/** Owner mutations for published Memory. */
 export function registerMemoryOwnerRoutes(app:FastifyInstance,dependencies:MemoryOwnerRouteDependencies){
   app.register(async child=>{
     child.addHook('onRequest',routeGuard(dependencies.readable,dependencies.writable));
@@ -56,15 +74,13 @@ export function registerMemoryOwnerRoutes(app:FastifyInstance,dependencies:Memor
 }
 
 /** One reviewed manual extraction still starts model work, so it belongs to the
- * publication owner that must remain active to stage and commit its result. */
+ * Memory owner route set. */
 export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:MemoryExtractRouteDependencies){
   app.register(async child=>{
     child.addHook('onRequest',routeGuard(dependencies.readable,dependencies.writable));
     child.post('/api/memories/extract',async req=>{
       const execute=async()=>{
         const pipeline=dependencies.pipeline();
-        pipeline.assertNewManualWork();
-        const operationId='owner-extract:'+randomUUID();
         const {modelProfileId,...scope}=z.object({...scopeFields,modelProfileId:modelProfileIdSchema.optional()}).strict().refine(validRange).parse(req.body??{}),profile=dependencies.modelSettings.select('memory',modelProfileId);
         const selected=dependencies.inputReader.memorySelection(scope,undefined,new EvidenceExposurePolicy());
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
@@ -72,21 +88,13 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
         const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question:MEMORY_EXTRACTION_PROMPT};
         input.validateOutput=result=>{try{pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);dependencies.memories.extract(result,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
-        const context={phase:'extract' as const,opId:operationId,evidenceIds:selected.evidenceIds,assertAuthority:()=>pipeline.inputs.assert(selected.evidenceIds,profile.id)};
-        try{
-          const native=await pipeline.nativeStages.prepare(input,context),draft=native??await dependencies.query(input);
-          pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
-          if(!native)dependencies.memories.extract(draft,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});
-          const result=await dependencies.reviewExtraction(input,draft,undefined,native?'native-engine':'mote');
-          const options={requireAdmission:true,expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
-          const assert=()=>pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
-          assert();pipeline.publication?.retainOutput(operationId,{result,reviewReceipt:memoryReviewReceipt(result)},{evidenceIds:selected.evidenceIds});
-          if(native&&pipeline.publication?.retainedOutput(operationId))await pipeline.nativeStages.settle(context);
-          const publication=await pipeline.publication?.stageExtract(operationId,result,profile.settings.model,options,assert);
-          return pipeline.inputs.withCurrent(result.citations.map(c=>c.id),()=>{
-            pipeline.publication?.assert(publication,result);const saved=dependencies.memories.extract(result,profile.settings.model,{...options,prepared:publication?.prepared});pipeline.publication?.committed(publication);return saved;
-          },profile.id);
-        }catch(error){pipeline.nativeStages.abandon(context);throw error;}
+        const draft=await dependencies.query(input);
+        pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
+        dependencies.memories.extract(draft,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});
+        const result=await dependencies.reviewExtraction(input,draft,undefined,'mote');
+        const options={requireAdmission:true,expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
+        pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
+        return pipeline.inputs.withCurrent(result.citations.map(c=>c.id),()=>dependencies.memories.extract(result,profile.settings.model,options),profile.id);
       };
       return dependencies.modelAuthorizationHost.manual('owner-extract:'+randomUUID(),dependencies.availableModelConnections(),()=>dependencies.owner.withOwnerWork(execute));
     });

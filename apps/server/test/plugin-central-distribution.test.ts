@@ -97,7 +97,7 @@ test('[K] the real default manifest discovers every feature, connector, processo
 
   assert.ok(inventory.features.some((feature:{id:string})=>feature.id==='mote.memory'));
   assert.ok(inventory.capabilities.some((value:{featureId:string;state:string})=>value.featureId==='mote.memory'&&value.state==='active'));
-  assert.ok(node.memoryPublication&&node.memoryPipeline&&node.memoryBindings);
+  assert.ok(node.memoryOwnerPublication&&node.memoryPipeline&&node.memoryBindingControl);
   assert.ok(inventory.features.some((feature:{id:string})=>feature.id==='mote.actions'));
   assert.ok(inventory.capabilities.some((value:{featureId:string;state:string})=>value.featureId==='mote.actions'&&value.state==='active'));
   assert.equal(typeof node.actions.list,'function');

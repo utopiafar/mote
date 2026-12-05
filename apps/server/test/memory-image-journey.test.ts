@@ -17,10 +17,7 @@ import {memoryImageGrants,uninspectedMemoryImageTargets} from '../src/memory-ima
 import {materialId} from '../src/materials.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 import {generatedMemoryOutput,planGeneratedMemory} from './fixtures/memory-planning.js';
-import type {MemoryEngine} from '../src/memory-native-stage-contract.js';
-import {MemoryProviderError} from '../src/memory-provider-contract.js';
 import {taskTools,buildContextEnvelope} from '../../../packages/agent/dist/task-context.js';
-import {generatedNativeAdapter} from './fixtures/native-engine-adapter.js';
 import {memoryImageIntakeBoundary,uploadMemoryImage} from './fixtures/memory-image-intake.js';
 
 function reviewGate(){
@@ -136,7 +133,7 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario){
  await setFixtureModelProcessing(node,scenario.authorizationOff?'off':'on');
  node.sources.register({id:'generated-memory-image',name:'Generated images',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
  if(scenario.automatic){node.memoryRecipeSettings.configure({sourceId:'generated-memory-image',recipes:[{id:'mote.personal-memory',version:'5'}]});const settings=node.lifecycle.settings();settings.extraction.enabled=true;await node.lifecycle.save({revision:node.configService.revision,settings});}
- if(scenario.historical){const paused=await node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/pause',headers:{authorization:'Bearer '+token},payload:{expectedRevision:node.memoryBindings.view().revision,operationId:randomUUID()}});assert.equal(paused.statusCode,200,paused.body);}
+ if(scenario.historical){const paused=await node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/pause',headers:{authorization:'Bearer '+token},payload:{expectedRevision:node.memoryBindingControl.port.view().revision,operationId:randomUUID()}});assert.equal(paused.statusCode,200,paused.body);}
  const bytes=intake?.image.bytes??await sharp({create:{width:16,height:16,channels:3,background:'#ff0000'}}).png().toBuffer();
  rawId=await uploadMemoryImage(node,bytes);
  if(!scenario.pendingUnderstanding)await node.perception.tick();for(let i=0;i<30;i++)if(await node.materialOrganizer.tick(100)===0)break;
@@ -235,22 +232,6 @@ test('bounded deletion review keeps its exact original image grant while interpr
  const repeated=await f.node.memoryPipeline.run(String(requested.json().id));assert.equal(repeated.status,'completed',JSON.stringify(repeated));assert.equal(repeated.memoryIds.length,0,'the deleted conclusion stays suppressed');
  assert.deepEqual(f.receipts.filter(receipt=>receipt.phase==='deletion').map(receipt=>receipt.ids),[[f.grants[0].id]]);
 });
-
-test('actual app native visual preflight retains an empty integration delivery receipt without any remote operation',async t=>{
- const f=await fixture(t,{ocr:'empty',integration:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));
- const memory=f.node.memories.get(done.memoryIds[0]);assert.ok(memory.evidence[0].image);
- let remoteCalls=0,nativeCalls=0;
- const engine:MemoryEngine={async prepare(input){nativeCalls++;if(input.relatedMemories?.some(memory=>memory.evidence.some(span=>span.image)))throw new MemoryProviderError('unsupported_input','This native Memory engine requires exact text provenance; visual parent proofs need native image support');remoteCalls++;throw Error('Unexpected generated engine input');}};
- generatedNativeAdapter(f.node,engine);
- f.node.lifecycle.retirePending('extraction',Number(f.node.store.db.prepare('SELECT coalesce(max(seq),0) n FROM artifact_events').get()!.n));
- const before=f.node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation')!;
- const request=await f.node.app.inject({method:'POST',url:'/api/memory-integrations',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{recipe:{id:'mote.memory-integration',version:'2'},inputs:[{id:memory.id,version:memory.version,fingerprint:memory.fingerprint}]}});assert.equal(request.statusCode,202,request.body);
- await f.node.lifecycle.tick();
- const state=f.node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation')!;assert.equal(state.error,'memory_provider_unsupported_input');assert.equal(state.manualRetryRequired,true);assert.equal(state.cursor,before.cursor);assert.equal(state.active?.id,request.json().id);assert.equal(remoteCalls,0);assert.equal(nativeCalls,1);
- const receipt=JSON.parse(String(f.node.store.db.prepare('SELECT json FROM memory_integration_deliveries').get()!.json));assert.deepEqual(receipt.memoryIds,[]);assert.deepEqual(receipt.evidenceIds,[],'local input preparation cannot certify transport delivery');assert.equal(f.inputs.filter(input=>input.skill==='memory-integration').length,0);
- await f.node.lifecycle.tick();assert.equal(nativeCalls,1,'unsupported input is not retried automatically');
-});
-
 
 test('disabled archive pixels still allow OCR-backed Memory extraction and independent review through Central startup',async t=>{
  const f=await fixture(t,{ocr:'text',ocrOnly:true,denied:true}),done=await f.node.memoryPipeline.run(f.jobId);
@@ -507,7 +488,7 @@ test('local enablement and readiness never authorize old input; the owner can st
  assert.ok(before.length>0&&before.every(row=>row.authorized===0),'the original receipt was denied at intake');
  assert.deepEqual(f.intake!.counts(),{local:0,configured:0});assert.equal(f.node.memoryPipeline.list().length,0);
  await f.intake!.select(false);f.intake!.setInstalled(true);await f.intake!.select(true);await f.intake!.local.port.refresh();
- const resumed=await f.node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/resume',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{expectedRevision:f.node.memoryBindings.view().revision,operationId:randomUUID()}});assert.equal(resumed.statusCode,200,resumed.body);
+ const resumed=await f.node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/resume',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{expectedRevision:f.node.memoryBindingControl.port.view().revision,operationId:randomUUID()}});assert.equal(resumed.statusCode,200,resumed.body);
  await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.deepEqual(grants(),before);assert.equal(f.node.memoryPipeline.list().length,0);
  const id=await f.startMemory(),done=await f.node.memoryPipeline.run(id);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.equal(f.node.modelAuthorization.view().state,'off');assert.deepEqual(grants(),before,'manual work does not manufacture automatic historical authorization');

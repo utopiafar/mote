@@ -40,10 +40,8 @@ export interface Memory {
   id:string;title:string;statement?:string;uncertainty?:string;evidenceIds?:string[];evidenceCount?:number;evidence?:MemoryEvidence[];
   tier?:string;kind?:string;status:string;createdAt:string;updatedAt?:string;model?:string;skillVersion?:string;staleReason?:string;
 }
-interface MemoryDeleteReceipt {externalErase?:'pending'|'acknowledged';physicalEraseVerified?:boolean}
-function deletionNotice(receipt:MemoryDeleteReceipt){
-  if(receipt.externalErase==='pending')return moteText('记忆已禁止使用；外部清除仍待确认。');
-  if(receipt.externalErase==='acknowledged'&&!receipt.physicalEraseVerified)return moteText('记忆已停用。外部确认移除，物理擦除待核验。');
+interface MemoryDeleteReceipt {deleted?:number}
+function deletionNotice(_receipt:MemoryDeleteReceipt){
   return moteText('记忆已禁止使用。');
 }
 const codingLabels:Record<string,string>={pitfall:moteText("踩坑经验"),decision:moteText("设计决策"),principle:moteText("可复用原则"),preference:moteText("编码偏好"),session:moteText("本次会话"),project:moteText("项目内适用"),shared:moteText("可跨项目参考"),observed:moteText("已观察"),user_confirmed:moteText("用户已确认"),tested:moteText("有测试证据"),unverified:moteText("尚未验证")};

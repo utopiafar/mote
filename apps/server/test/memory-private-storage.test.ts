@@ -1,7 +1,7 @@
 import {fixtureMemoryCapacity} from './fixtures/memory-planning.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
@@ -45,4 +45,39 @@ test('invalidation scrubs coverage questions and owner declarations, and retirem
  const opened=decodeMemoryBatch(store,String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batch.id)!.json));assert.equal(opened.coverage![0].question!.prompt,marker+' question');assert.equal(opened.coverage![0].attributionContext!.ownerStatements![0].answer,marker+' owner reply');
  store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated') WHERE id=?").run(batch.id);const retired=String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batch.id)!.json);assert.doesNotMatch(retired,/aes:|GENERATED_PRIVATE_WORK_PROSE|ownerStatements|\"question\":/);assert.equal(JSON.parse(retired).privateRetired,true);
  const late=encodeMemoryBatch(store,opened,true);assert.doesNotMatch(late,/aes:|GENERATED_PRIVATE_WORK_PROSE|ownerStatements|\"question\":/);assert.equal(decodeMemoryBatch(store,retired).coverage![0].question,undefined);
+});
+
+test('upgraded vaults drop and zero legacy external memory tables, triggers, and meters while preserving local original-release revocations',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'mote-legacy-pub-triggers-')),store=new Store(dir),memories=new MemoryStore(store);
+ const legacySecret='GENERATED_RETIRED_EXTERNAL_PROVIDER_PROSE_MARKER_9F3A';
+ store.db.exec(`CREATE TABLE memory_publications(id TEXT PRIMARY KEY,json TEXT NOT NULL,state TEXT NOT NULL);
+CREATE TABLE memory_publication_dependencies(publication_id TEXT NOT NULL REFERENCES memory_publications(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL);
+CREATE TABLE memory_publication_outputs(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+CREATE TABLE memory_publication_retirements(id TEXT PRIMARY KEY);
+CREATE TABLE memory_provider_writes(id TEXT PRIMARY KEY,json TEXT NOT NULL,state TEXT NOT NULL);
+CREATE TABLE memory_provider_erases(id TEXT PRIMARY KEY,json TEXT NOT NULL,state TEXT NOT NULL);
+CREATE TABLE memory_owner_mutations(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+CREATE TABLE memory_plan_binding(id INTEGER PRIMARY KEY,json TEXT NOT NULL);
+CREATE TABLE memory_preparation(id INTEGER PRIMARY KEY,json TEXT NOT NULL);
+CREATE TABLE memory_provider_configurations(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+CREATE TRIGGER memory_publication_memory_retired AFTER DELETE ON memories BEGIN INSERT INTO memory_publication_retirements(id) VALUES(old.id); END;
+CREATE TRIGGER memory_publication_original_retired_insert AFTER DELETE ON captures BEGIN DELETE FROM memory_publication_dependencies WHERE evidence_id=old.id; END;`);
+ store.db.prepare('INSERT INTO memory_publications VALUES(?,?,?)').run('pub-1',JSON.stringify({body:legacySecret}),'staged');
+ store.db.prepare('INSERT INTO memory_provider_writes VALUES(?,?,?)').run('write-1',JSON.stringify({memory:{statement:legacySecret}}),'submitted');
+ store.db.prepare('INSERT INTO memory_publication_outputs VALUES(?,?)').run('out-1',JSON.stringify({draft:legacySecret}));
+ store.db.prepare('INSERT INTO memory_owner_mutations VALUES(?,?)').run('mut-1',JSON.stringify({statement:legacySecret}));
+ store.db.prepare('INSERT INTO memory_provider_evidence_revocations VALUES(?,?,?,?)').run('rev-1',1,JSON.stringify({memoryId:'keep-me'}),'pending');
+ store.registerStorage('memory-publication',{memory_publications:'length(json)',memory_provider_writes:'length(json)'});
+ store.close();
+
+ const reopened=new Store(dir);
+ t.after(()=>{reopened.close();rmSync(dir,{recursive:true,force:true});});
+ // Verify all retired tables, triggers, and meters were dropped on vault open.
+ assert.equal(reopened.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('memory_publications','memory_publication_dependencies','memory_publication_outputs','memory_publication_retirements','memory_provider_writes','memory_provider_erases','memory_owner_mutations','memory_plan_binding','memory_preparation','memory_provider_configurations','memory_publication_memory_retired','memory_publication_original_retired_insert')").get()!.n,0);
+ assert.equal(reopened.db.prepare("SELECT count(*) n FROM storage_ledger_meters WHERE name IN ('memory_publications','memory_provider_writes')").get()!.n,0);
+ // Active local original-release table must stay intact.
+ assert.equal(reopened.db.prepare("SELECT count(*) n FROM memory_provider_evidence_revocations WHERE id='rev-1'").get()!.n,1);
+ // Checkpoint WAL and confirm zeroed pages leave no legacy secret marker in raw SQLite bytes.
+ reopened.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+ assert.equal(readFileSync(join(dir,'mote.sqlite')).includes(Buffer.from(legacySecret)),false);
 });

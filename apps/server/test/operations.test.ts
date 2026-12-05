@@ -14,8 +14,6 @@ import {memorySchema} from '../src/memory-schema.js';
 import {registerMemoryOwnerRoutes} from '../src/features/memory/publication.js';
 import {ContextTreeRegistry} from '../src/context-trees.js';
 import {AutomaticTopics} from '../src/automatic-topics.js';
-import {MemoryBindings} from '../src/memory-bindings.js';
-import {MemoryAutomation} from '../src/memory-automation.js';
 const handler:ExecutionHandler={kind:'fixture',pool:'fixture',concurrency:()=>2,validate:()=>true,execute:async()=>null,commit:()=>{}};
 function fixture(t:any,legacy=false){const dir=mkdtempSync(join(tmpdir(),'mote-operations-')),store=new Store(dir);let engine:ExecutionEngine;
  if(!legacy){engine=new ExecutionEngine(store);engine.register(handler);}
@@ -69,7 +67,7 @@ test('optional configuration faults are not normal skips; confirmation and actua
  assert.equal(operations.detail('file:optional-config').operation.notScheduled,0);assert.equal(operations.detail('file:optional-config').operation.optionalIssues,1);assert.equal(operations.detail('file:optional-config').steps[0].notScheduled,false);
  engine.enqueue('import:confirm','fixture',{},{initial:{state:'blocked',attempts:0,availableAt:0,error:'awaiting_confirmation'}});assert.equal(operations.detail('import:confirm').operation.waitingReason,'awaiting_confirmation');assert.equal(operations.page({kind:'import'}).items[0].waitingReason,'awaiting_confirmation');
  const step=engine.enqueue('memory:context','fixture',{});engine.cancel(step,true,'authority_changed');assert.equal(operations.detail('memory:context').steps[0].reason,'authority_changed');
- const app=Fastify();t.after(()=>app.close());registerOperations(app,operations,()=>false);for(const kind of ['recording-sync','material-organizer','memory-provider-reconcile'])assert.equal((await app.inject({url:'/api/operations?kind='+kind})).statusCode,200);
+ const app=Fastify();t.after(()=>app.close());registerOperations(app,operations,()=>false);for(const kind of ['recording-sync','material-organizer'])assert.equal((await app.inject({url:'/api/operations?kind='+kind})).statusCode,200);
 });
 
 test('a pending descendant cannot hide an unknown issued-call outcome',async t=>{
@@ -129,7 +127,7 @@ test('real memory mutations publish memory change ids through the operations end
 });
 
 test('catalog transitions publish context-trees change ids through the operations endpoint',async t=>{
- const {store,engine,operations}=fixture(t),memories=new MemoryStore(store);
+ const {store,operations}=fixture(t),memories=new MemoryStore(store);
  const app=Fastify();t.after(()=>app.close());registerOperations(app,operations,()=>false);
  let cursor=0;const changed=async()=>{const page=(await app.inject({url:'/api/operations/changes?since='+cursor})).json() as {ids:string[];cursor:number};cursor=page.cursor;return page.ids;};
  const registry=new ContextTreeRegistry();
@@ -146,9 +144,6 @@ test('catalog transitions publish context-trees change ids through the operation
  assert.deepEqual(await changed(),[],'a rejected registration must not announce a catalog change');
  removeClassifier();assert.ok((await changed()).includes('context-trees:classifier'),'classifier disposal emits a catalog change');
  removeClassifier();assert.deepEqual(await changed(),[],'repeated cleanup is not another classifier transition');
- const bindings=new MemoryBindings(store,memories,new MemoryAutomation(store),{} as never,engine);
- (bindings as unknown as {saveBinding:(binding:{planId:string;generation:number})=>void}).saveBinding({planId:'mote.builtin',generation:2});
- assert.ok((await changed()).includes('context-trees:provider'),'provider binding activation emits a catalog change');
  const prepare=store.db.prepare.bind(store.db),fault=t.mock.method(store.db,'prepare',(sql:string)=>{
   if(sql==='INSERT INTO operation_changes(operation_id) VALUES(?)')throw Error('Generated live notification failure');
   return prepare(sql);

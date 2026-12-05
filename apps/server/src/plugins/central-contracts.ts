@@ -5,7 +5,7 @@ import {
 } from '@mote/plugin-api/contracts';
 import type {QueryInput} from '@mote/agent';
 import type {CaptureInput, InsightSnapshot, QueryResult} from '@mote/shared';
-import type {CaptureRead, CaptureContextRead, MaterialRead, MemoryRead, MemoryReadSnapshots, MemoryInputSelection, MemoryRecordRead, MemoryRecordSnapshots} from '../evidence-read-ports.js';
+import type {CaptureRead, CaptureContextRead, MaterialRead, MemoryRead, MemoryInputSelection, MemoryRecordRead, MemoryRecordSnapshots} from '../evidence-read-ports.js';
 import type {insightResult} from '../insights.js';
 import type {QueryScope} from '../query-scope.js';
 import type {EvidenceReader} from '../evidence-reader.js';
@@ -30,15 +30,13 @@ import type {MaterialMemoryWork} from '../material-memory-work.js';
 import type {MediaAssets} from '../media-assets.js';
 import type {MediaReadinessPort} from './ocr-asr-readiness.js';
 import type {ImageProcessingPort} from './image-processing-service.js';
-import type {MemoryStagePublication, MemoryOwnerPublication} from './memory-publication-contract.js';
-import type {MemoryBackup} from './memory-backup.js';
+import type {MemoryOwnerPublication} from '../features/memory/publication.js';
 import type {MemoryAutomation} from '../memory-automation.js';
 import type {Conversations} from '../conversations.js';
 import type {MemoryTopicsHost} from '../memory-topics-host.js';
 import type {AutomaticTopics} from '../automatic-topics.js';
 import type {OwnerQuestions} from '../owner-questions.js';
-import type {MemoryBindings} from '../memory-bindings.js';
-import type {MemoryAdapters} from '../memory-adapters.js';
+import type {MemoryBindingView} from '@mote/shared';
 import type {MemoryStrategiesPort} from '../memory-strategies.js';
 import type {MemoryRecipeSettingsPort} from '../memory-recipe-settings.js';
 import type {MemoryIntegrationSettingsPort} from '../memory-integration-settings.js';
@@ -141,14 +139,12 @@ export type PluginControlRead = Pick<PluginCenter, 'view' | 'instanceView'>;
 /** The memory control owner's durable pause/freeze admission. Callbacks that project local stop/resume
  * work remain on the trusted assembly bridge, never this control port. */
 export type MemoryAdmission = Pick<MemoryAutomation, 'state' | 'view' | 'accepting' | 'command' | 'freeze' | 'release' | 'touch'>;
-/** The memory binding state machine. The plugin owns the actual bindings and local
- * control projections; the port exposes only the owner's commands and views. */
-export type MemoryBindingControl = Pick<MemoryBindings, 'view' | 'prepare' | 'action' | 'binding' | 'assertNewManualWork' | 'pendingTail'> & { accepting(): boolean };
-/** The external memory provider adapters. Bindings, publication and the native
- * pipeline stages consume verified providers and durable cleanup through this
- * port; the PluginCenter probe/configuration/retirement hooks and the native
- * model authority pin stay on the trusted assembly bridge, never the port. */
-export type MemoryProviderAdapters = Pick<MemoryAdapters, 'provider' | 'engine' | 'configurationIdentity' | 'configurationAllowed' | 'probe' | 'discardPrepared' | 'erasePreparedEvidence' | 'retire'>;
+/** The built-in memory binding view and control projections. */
+export interface MemoryBindingControl {
+  view(): MemoryBindingView;
+  accepting(): boolean;
+  pendingTail(): number;
+}
 export type ProcessingSubmission = Pick<ProcessingRuntime, 'enqueue' | 'view' | 'retry' | 'cancel'>;
 export type MaterialMemoryCandidates = Pick<MaterialMemoryWork, 'observe' | 'withdraw' | 'planningInput' | 'sourceRequirements' | 'authorized'>;
 /** Read-only managed-asset state. Installs, imports, cancellation and the
@@ -213,19 +209,15 @@ export const centralServices = {
   memoryRecipeSettings: serviceContract<MemoryRecipeSettingsPort>('mote.central.memory-recipe-settings', '1'),
   memoryIntegrationSettings: serviceContract<MemoryIntegrationSettingsPort>('mote.central.memory-integration-settings', '1'),
   memoryBindingControl: serviceContract<MemoryBindingControl>('mote.central.memory-binding-control', '1'),
-  memoryProviderAdapters: serviceContract<MemoryProviderAdapters>('mote.central.memory-provider-adapters', '1'),
   memoryPhase: serviceContract<MemoryPhasePipelinePort>('mote.central.memory-phase-pipeline', '1'),
   memoryLifecycle: serviceContract<MemoryLifecycleServicePort>('mote.central.memory-lifecycle', '1'),
   processing: serviceContract<ProcessingSubmission>('mote.central.processing-submission', '1'),
   memoryCandidates: serviceContract<MaterialMemoryCandidates>('mote.central.material-memory-candidates', '1'),
   memoryRead: serviceContract<MemoryRead>('mote.central.memory-read', '1'),
-  memorySnapshots: serviceContract<MemoryReadSnapshots>('mote.central.memory-read-snapshots', '1'),
   memoryRecords: serviceContract<MemoryRecordRead>('mote.central.memory-record-read', '1'),
   memoryRecordSnapshots: serviceContract<MemoryRecordSnapshots>('mote.central.memory-record-snapshots', '1'),
   memoryInputSelection: serviceContract<MemoryInputSelection>('mote.central.memory-input-selection', '1'),
-  memoryStagePublication: serviceContract<MemoryStagePublication>('mote.central.memory-stage-publication', '1'),
   memoryOwnerPublication: serviceContract<MemoryOwnerPublication>('mote.central.memory-owner-publication', '1'),
-  memoryBackup: serviceContract<MemoryBackup>('mote.central.memory-backup', '1'),
   memoryTopics: serviceContract<MemoryTopics>('mote.central.memory-topics', '1'),
   ownerQuestions: serviceContract<OwnerQuestionsPort>('mote.central.owner-questions', '1'),
   mediaAssetsRead: serviceContract<MediaAssetsRead>('mote.central.media-assets-read', '1'),
@@ -245,10 +237,10 @@ export const centralServiceOwners = {
   materialRepository:'materials', materialPublication:'materials', materialRead:'materials',
   retrievalIndex:'materials', materialIndex:'materials',
   fileOriginalRead:'files', execution:'execution', executionHandlers:'execution',
-  configuration:'configuration', usage:'observability', pluginControlRead:'control', memoryAdmission:'memoryControl', memoryStrategies:'memoryControl', memoryRecipeSettings:'memoryControl', memoryIntegrationSettings:'memoryControl', memoryBindingControl:'memoryControl', memoryProviderAdapters:'memoryProviders', memoryPhase:'memoryRuntime', memoryLifecycle:'memoryRuntime', processing:'processing',
-  memoryCandidates:'materials', memoryRead:'materials', memorySnapshots:'materials', memoryInputSelection:'materials',
+  configuration:'configuration', usage:'observability', pluginControlRead:'control', memoryAdmission:'memoryControl', memoryStrategies:'memoryControl', memoryRecipeSettings:'memoryControl', memoryIntegrationSettings:'memoryControl', memoryBindingControl:'memoryControl', memoryPhase:'memoryRuntime', memoryLifecycle:'memoryRuntime', processing:'processing',
+  memoryCandidates:'materials', memoryRead:'materials', memoryInputSelection:'materials',
   memoryRecords:'memoryRecords', memoryRecordSnapshots:'memoryRecords',
-  memoryStagePublication:'publication', memoryOwnerPublication:'publication', memoryBackup:'publication', memoryTopics:'memoryRuntime', ownerQuestions:'activity', mediaAssetsRead:'media', mediaReadiness:'media', imageProcessing:'media', conversations:'query', query:'query',
+  memoryOwnerPublication:'publication', memoryTopics:'memoryRuntime', ownerQuestions:'activity', mediaAssetsRead:'media', mediaReadiness:'media', imageProcessing:'media', conversations:'query', query:'query',
 } as const satisfies Record<CentralService, string>;
 
 export interface CentralServiceDeclaration { readonly service: ServiceRef; readonly provider: ContributionIdentity }

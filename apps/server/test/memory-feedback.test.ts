@@ -184,7 +184,7 @@ test('a restart reuses the durable feedback proposal after an atomic product han
  const failedParent=interrupted.batches.find(batch=>batch.status==='failed')!;assert.equal(failedParent.reviewReceipt,undefined);assert.equal(failedParent.evaluation?.workContract,'range-evaluation@1');
  const owner=f.runtime.list().find(owner=>owner.profileId==='memory.feedback');assert.ok(owner?.planningComplete);const unitId=owner.units[0].id;
  const phases=f.phaseCheckpoints(failedParent.id);assert.deepEqual(phases.map(row=>[row.phase,row.state]),[['extract','succeeded'],['review','succeeded']]);
- assert.equal(phases[0].output.draftOrigin,'mote');assert.equal(phases[0].output.nativeDraft,undefined);assert.equal(phases[0].output.engineDrafts,undefined);
+ assert.equal(phases[0].output.draftOrigin,'mote');
  assert.equal(phases[1].output.reviewReceipt.decision,'independent');assert.equal(phases[1].output.reviewReceipt.reviewRunId,phases[1].output.result.runId);
  const checkpoints=f.checkpoints();await f.restart();assert.deepEqual(f.phaseCheckpoints(failedParent.id),phases,'restart retains exact extraction, independent verdict and private checkpoint hashes');const done=await f.pipeline.retry(interrupted.id);await f.settle();
  assert.equal(done.status,'completed');assert.equal(f.feedback.length,1,'the saved feedback plan is reused without another planning model');assert.equal(f.counts().planning,0);

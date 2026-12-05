@@ -8,7 +8,6 @@ import type {FileStore} from '../files.js';
 import type {RetrievalIndex} from './central-contracts.js';
 import type {MaterialStore} from '../materials.js';
 import {registerArchiveExport} from './archive-export.js';
-import type {MemoryBackup} from './memory-backup.js';
 import type {DomainRouteContribution} from './domain-routes.js';
 import {UploadHttpProtection} from '../local-rate-limits.js';
 
@@ -16,24 +15,21 @@ export interface VaultStorageRouteDependencies {
   readonly archivedFiles:ArchivedFileStore;
   readonly config:Readonly<{dataDir:string;maxExportBytes:number}>;
   readonly diagnostics:ServerDiagnostics;
-  readonly memoryBackup:MemoryBackup;
   readonly files:FileStore;
   readonly indexer?:RetrievalIndex;
   readonly store:MaterialStore['store'];
 }
 
 export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):DomainRouteContribution{
-  const {archivedFiles,config,diagnostics,memoryBackup,files,indexer,store}=dependencies;
+  const {archivedFiles,config,diagnostics,files,indexer,store}=dependencies;
   return Object.freeze({mount(app:FastifyInstance,scope?:PluginResourceScope){
     const archiveUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});archiveUploads.install(app);
     const maintain=()=>files.sweep();
     if(scope)void scope.run(maintain);else void maintain();scope?.every(3600000,maintain);
     app.post('/api/index/retry',async()=>{if(!indexer)throw new StoreError('Material index is unavailable',404);if(!indexer.configured)throw new StoreError('Embedding model is not configured',409);const result=indexer.retry();diagnostics.record('queue.snapshot',{pending:result.queued});void indexer.tick();return result;});
-    registerArchiveExport(app,store,files,archivedFiles,config.maxExportBytes,memoryBackup);
+    registerArchiveExport(app,store,files,archivedFiles,config.maxExportBytes);
     app.get('/api/export',async(_req,reply)=>{
-      const memories=await memoryBackup.export();
-      const archive=store.exportArchive(config.maxExportBytes);archive.memories=memories;
-      if(Buffer.byteLength(JSON.stringify(archive))>config.maxExportBytes)throw new StoreError('Expanded archive exceeds the export limit; use npm run backup',413);
+      const archive=store.exportArchive(config.maxExportBytes);
       return reply.header('Content-Disposition',`attachment; filename="mote-${new Date().toISOString().slice(0,10)}.json"`).send(archive);
     });
     app.post('/api/import',{bodyLimit:config.maxExportBytes,onRequest:archiveUploads.receiveLargeJson},async req=>archiveUploads.produce(req,async()=>{

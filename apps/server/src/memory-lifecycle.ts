@@ -3,7 +3,6 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ExecutionEngine,ExecutionFailure} from './execution-engine.js';
 import {AgentTimeoutError} from '@mote/agent';
 import {ProviderFailure} from '@mote/shared';
-import {MemoryProviderError} from './memory-provider-contract.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
@@ -252,7 +251,7 @@ export class MemoryLifecycle {
           const recovery=state.retryAt!==undefined&&state.failures>0?'transient' as const:undefined;
           if(recovery&&['failed','waiting'].includes(executor.get(id)?.state??'')&&executor.get(id)?.error===executor.failure(id)?.code&&executor.failure(id)?.category==='transient')executor.retry(id,false);
           await executor.runStep({id,operationId,kind:'lifecycle-window',pool:'lifecycle.'+extension.id,input:{windowId:window.id,extensionId:extension.id,version:window.version},signal:this.abort.signal,policy:EXECUTION_POLICIES.orchestration,maxAttempts:extension.maxAttempts??EXECUTION_POLICIES.modelCall.maxAttempts,
-            classify:error=>error instanceof AgentTimeoutError?new ExecutionFailure('transient','provider_timeout'):new ExecutionFailure('permanent',error instanceof MemoryProviderError&&error.code==='unsupported_input'?'memory_provider_unsupported_input':error instanceof StoreError?'workflow_'+error.statusCode:'step_failed'),
+            classify:error=>error instanceof AgentTimeoutError?new ExecutionFailure('transient','provider_timeout'):new ExecutionFailure('permanent',error instanceof StoreError?'workflow_'+error.statusCode:'step_failed'),
             validate:()=>!this.closed&&!this.quiescing&&this.state(extension.id).active?.id===window.id,
             execute:async signal=>{
               const fence=this.store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(id)?.fence;
@@ -286,11 +285,10 @@ export class MemoryLifecycle {
         const waiting=(error instanceof ExecutionFailure&&error.category==='waiting'||error instanceof ProviderFailure&&error.details.admissionWaiting===true)&&!completedFailure;
         const retryable=error instanceof ProviderFailure&&error.details.category==='transient'||error instanceof ExecutionFailure&&error.category==='transient'||error instanceof AgentTimeoutError||receipt?.category==='transient';
         const maxAttempts=extension.maxAttempts??EXECUTION_POLICIES.modelCall.maxAttempts;
-        const unsupportedInput=error instanceof MemoryProviderError&&error.code==='unsupported_input';
-        const semanticTerminal=unsupportedInput||error instanceof ExecutionFailure&&error.category==='blocked'&&(extension.id==='extraction'&&['semantic_processing_failed','semantic_processing_blocked'].includes(error.code)||extension.id==='consolidation'&&['memory_integration_unreadable','memory_integration_no_delivery'].includes(error.code));
+        const semanticTerminal=error instanceof ExecutionFailure&&error.category==='blocked'&&(extension.id==='extraction'&&['semantic_processing_failed','semantic_processing_blocked'].includes(error.code)||extension.id==='consolidation'&&['memory_integration_unreadable','memory_integration_no_delivery'].includes(error.code));
         if(!waiting&&(!semanticTerminal||error.code==='semantic_processing_failed'))state.failures++;
         if(semanticTerminal||!waiting&&(!retryable||state.failures>=maxAttempts||Boolean(invocation&&invocation.state==='failed'&&invocation.attempts>=maxAttempts)))state.manualRetryRequired=true;
-        state.error=unsupportedInput?'memory_provider_unsupported_input':error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:error instanceof AgentTimeoutError?'provider_timeout':error instanceof StoreError?'workflow_'+error.statusCode:'workflow_failed';
+        state.error=error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:error instanceof AgentTimeoutError?'provider_timeout':error instanceof StoreError?'workflow_'+error.statusCode:'workflow_failed';
         if(!state.cancelled&&!state.manualRetryRequired&&(waiting||state.failures<maxAttempts)){
           const requestedDelay=error instanceof ExecutionFailure?error.retryAfterMs:error instanceof ProviderFailure?error.details.retryAfterMs:undefined;
           const failedAt=completedFailure?Math.min(this.now(),Date.parse(actualFailure.receipt.at)):this.now();

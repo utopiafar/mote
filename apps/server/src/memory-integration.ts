@@ -4,7 +4,6 @@ import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import type {MemoryLifecycle} from './memory-lifecycle.js';
 import type {MemoryPipeline} from './memory-pipeline.js';
-import {memoryEngineDraftPin,type MemoryEngineDraftContext,type MemoryEngineDraftPin} from './memory-native-stage-contract.js';
 import {MemoryStore,MemoryOutputValidationError} from './memory.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {MemoryIntegrationSettings,memoryIntegrationSelectionSchema} from './memory-integration-settings.js';
@@ -23,7 +22,6 @@ export class MemoryIntegrationSelectionError extends StoreError {
 
 export function requestMemoryIntegration(raw:unknown,{lifecycle,memories,pipeline}:{lifecycle:MemoryLifecycle;memories:MemoryStore;pipeline:MemoryPipeline}){
   const input=z.object({recipe:memoryStrategyRefSchema,inputs:z.array(z.object({id:z.string().uuid(),version:z.number().int().positive(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).min(1).max(50).refine(inputs=>new Set(inputs.map(item=>item.id)).size===inputs.length,'Duplicate Memory input')}).strict().parse(raw);
-  pipeline.assertNewManualWork();
   // The owner's selection and the executor's frozen input must describe the
   // same cards. Lock before reading, and hold the lock through journal admission.
   const db=memories.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
@@ -73,7 +71,6 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
       if(state.completed.includes(profile))continue;
       const candidates=all.filter(m=>m.domain===profile);if(!candidates.length)continue;
       const selected=assertInputs(),evidence=[...new Set(candidates.flatMap(m=>m.evidenceIds))];
-      let nativeContext:MemoryEngineDraftContext|undefined;
       try{
       pipeline.inputs.assert(evidence);
       const assertReadable=()=>{try{assertInputs();pipeline.assertIntegrationReadable(candidates);}catch{throw new ExecutionFailure('blocked','memory_integration_unreadable');}};
@@ -99,49 +96,32 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
         onEvidence:records=>{for(const record of records)if(evidence.includes(record.id)&&record.ocrText.length>0&&!delivery.evidenceIds.includes(record.id))delivery.evidenceIds.push(record.id);persistDelivery();},
       };
       input.validateOutput=result=>{try{assertInputs();pipeline.inputs.assert(result.citations.map(c=>c.id));memories.extract(result,generationModel,{...validation,validateOnly:true});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
-      const operationId=`${execution?.operationId??window.id}:integration:${profile}`;
-      const retained=pipeline.publication?.retainedOutput<{result:QueryResult;reviewReceipt?:MemoryReviewReceipt;engineDraft?:MemoryEngineDraftPin;delivery?:typeof delivery}>(operationId);
-      let result:QueryResult,receipt:MemoryReviewReceipt|undefined;
-      let nativePin=retained?.engineDraft;
-      if(retained){
-        result=retained.result;receipt=retained.reviewReceipt;assertDelivered(retained.delivery);Object.assign(delivery,retained.delivery);
-        assertInputs();pipeline.inputs.assert(result.citations.map(c=>c.id));memories.extract(result,generationModel,{...validation,validateOnly:true});
-      }else{
-        persistDelivery();
-        const context:MemoryEngineDraftContext=nativeContext={phase:'integrate',opId:operationId,evidenceIds:evidence,relatedMemories:candidates,assertAuthority:()=>{const check=()=>{assertInputs();pipeline.inputs.assert(evidence);};if(execution)execution.commit(check);else check();}};
-        const native=await pipeline.nativeStages.prepare(input,context),draft=native??await query(input);if(native)nativePin=memoryEngineDraftPin(context);assertInputs();pipeline.inputs.assert(draft.citations.map(c=>c.id));if(!native)memories.extract(draft,generationModel,{...validation,validateOnly:true});
-        assertDelivered(delivery);
-        result=await reviewMemory(input,draft,query,{draftOrigin:native?'native-engine':'mote',strategy:selected.review,taskInstructions:contract,deletions:memories.deletions,authorizeDeletionEvidence:ids=>pipeline.inputs.assertDeletion(ids,state.model.configuration?.profileId)});
-        receipt=memoryReviewReceipt(result);
-      }
+      persistDelivery();
+      const draft=await query(input);assertInputs();pipeline.inputs.assert(draft.citations.map(c=>c.id));memories.extract(draft,generationModel,{...validation,validateOnly:true});
+      assertDelivered(delivery);
+      const result=await reviewMemory(input,draft,query,{draftOrigin:'mote',strategy:selected.review,taskInstructions:contract,deletions:memories.deletions,authorizeDeletionEvidence:ids=>pipeline.inputs.assertDeletion(ids,state.model.configuration?.profileId)});
+      const receipt=memoryReviewReceipt(result);
       const completed=[...state.completed,profile];let refreshedInputs=state.inputs;
       const extractOptions={
         ...validation,reviewRunId:receipt?.reviewRunId,reviewReceipt:receipt,skillVersion:selected.integrate.id+'@'+selected.integrate.version,
       };
       const evidenceIds=[...new Set([...evidence,...result.citations.map(c=>c.id)])];
-      // Staging may write to the provider, but never grants publication. Each
-      // boundary retains the same lifecycle lease, exact input and privacy proof.
       const assertAuthority=()=>{
         const assert=()=>{pipeline.assertIntegrationAuthority();assertInputs();pipeline.inputs.assert(evidenceIds);assertReadInput();};
         if(execution)execution.commit(assert);else assert();
       };
       assertAuthority();assertReadInput();assertDelivered(delivery);
-      pipeline.publication?.retainOutput(operationId,{result,reviewReceipt:receipt,engineDraft:nativePin,delivery},{evidenceIds:evidence,memoryIds:candidates.map(memory=>memory.id)});
-      if(nativePin&&pipeline.publication?.retainedOutput(operationId))await pipeline.nativeStages.settle(nativePin);
-      const publication=await pipeline.publication?.stageExtract(operationId,result,generationModel,extractOptions,assertAuthority,!window.manual);
       const commit=()=>{
         pipeline.assertIntegrationAuthority();assertInputs();assertReadInput();
         pipeline.inputs.withCurrent(evidenceIds,()=>{
-          pipeline.publication?.assert(publication,result);
           memories.extract(result,generationModel,{
-            ...extractOptions,prepared:publication?.prepared,
+            ...extractOptions,
             onSaved:()=>{refreshedInputs=state.inputs.map(input=>({id:input.id,hash:sha256(JSON.stringify(memories.get(input.id)))}));checkpoint(JSON.stringify({...state,inputs:refreshedInputs,completed}));},
           });
-          pipeline.publication?.committed(publication);
         });
       };if(execution)execution.commit(commit);else commit();
       state.inputs=refreshedInputs;state.completed=completed;
-      }catch(error){if(nativeContext)pipeline.nativeStages.abandon(nativeContext);failures.push(error);}
+      }catch(error){failures.push(error);}
     }
     if(failures.length)throw failures[0];
     checkpoint('completed');

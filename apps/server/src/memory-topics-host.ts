@@ -6,8 +6,7 @@ import {type BackgroundModelAuthorization,type ModelConnection} from './backgrou
 import type {ModelAuthorizationHost} from './model-authorization-host.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
-import type {Memory} from './memory-schema.js';
-import {memoryBodyDigest} from './memory-provider-contract.js';
+import {memoryBodyDigest,type Memory} from './memory-schema.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
 import type {MemoryStore} from './memory.js';
 

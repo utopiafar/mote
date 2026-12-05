@@ -82,6 +82,21 @@ export class MemoryAutomation {
   /** Only the host switch coordinator may establish/release this durable fence. */
   freeze(operationId:string){this.fence('freeze',operationId);}
   release(operationId:string){this.fence('release',operationId);}
+  /** Idempotently clears any persisted plan-switch barrier left by an
+   * interrupted legacy external-provider migration after plan switching was removed. */
+  retireLegacyBarrier(){
+    const db=this.store.db,own=!db.isTransaction;
+    if(own)db.exec('BEGIN IMMEDIATE');
+    try{
+      const state=this.state();
+      if(!state.barrier){if(own)db.exec('COMMIT');return false;}
+      const holder=state.barrier;
+      delete state.barrier;state.generation++;state.revision++;this.save(state);
+      db.prepare('INSERT OR IGNORE INTO memory_automation_fences VALUES(?,?,?)').run(holder,'release',this.now());
+      if(own)db.exec('COMMIT');
+      return true;
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  }
   /** Call only inside a host-owned transaction that also changes a binding. */
   touch(){const state=this.state();state.revision++;this.save(state);}
 }

@@ -6,7 +6,7 @@ import type {CentralDomainPlugin} from '../domain-activation.js';
 import {StoreError} from '../evidence-store.js';
 import type {ContextTreesReadCapability} from '../context-trees.js';
 import type {EvidenceReaderAgentOptions,EvidenceReaderFacade} from '../evidence-reader.js';
-import type {CaptureRead,CaptureContextRead,MaterialRead,MemoryRead,MemoryReadSnapshot,MemoryReadSnapshots,MemoryInputSelection} from '../evidence-read-ports.js';
+import type {CaptureRead,CaptureContextRead,MaterialRead,MemoryRead,MemoryInputSelection} from '../evidence-read-ports.js';
 import {centralServices,type ContextNavigationRead,type ContextTreesRead} from './central-contracts.js';
 
 /** The package Manifest is host-owned; this is the actual data-contribution fragment.
@@ -19,7 +19,6 @@ export const evidenceContextReaderContribution={
     centralServices.captureRead,centralServices.captureContextRead,
     centralServices.contextNavigationRead,centralServices.contextTreesRead,
     centralServices.materialRead,centralServices.memoryRead,
-    centralServices.memorySnapshots,
   ].map(service=>({kind:'service' as const,id:service.id,apiVersion:service.apiVersion,cardinality:'single' as const})),
 } as const satisfies ManifestContribution;
 export const evidenceContextReaderDeclaration={id:evidenceContextReaderContribution.id,apiVersion:'1'} as const;
@@ -40,7 +39,6 @@ export interface EvidenceContextReaderPorts {
   readonly contextTreesRead:ContextTreesRead;
   readonly materialRead:MaterialRead;
   readonly memoryRead:MemoryRead;
-  readonly memorySnapshots:MemoryReadSnapshots;
   readonly memoryInputSelection:MemoryInputSelection;
 }
 
@@ -62,22 +60,6 @@ export function createEvidenceContextReader(deps:EvidenceContextReaderDependenci
   const {reader,contextTrees}=deps;
   let disposed=false;
   const mounted=new WeakSet<FastifyInstance>();
-  // The memoryBindings port is used by ContextTreeRegistry.page and other host
-  // consumers that own their snapshot only for one read. Track these so a
-  // factory disposal releases whichever are still outstanding, while a normal
-  // caller release removes one immediately and is never double-released.
-  const bindingSnapshots=new Set<MemoryReadSnapshot>();
-  const trackBindingSnapshot=(snapshot:MemoryReadSnapshot):MemoryReadSnapshot=>{
-    let released=false;
-    const tracked:MemoryReadSnapshot={...snapshot,release:()=>{
-      if(released)return;
-      released=true;
-      if(!bindingSnapshots.delete(tracked))return;
-      snapshot.release();
-    }};
-    bindingSnapshots.add(tracked);
-    return tracked;
-  };
   const assertOpen=()=>{if(disposed||reader.disposed)throw new StoreError('Evidence context reader is unavailable',503);};
   const fenced=<T>(read:()=>T):T=>{
     assertOpen();
@@ -100,7 +82,7 @@ export function createEvidenceContextReader(deps:EvidenceContextReaderDependenci
     },
     contextNavigationRead:{
       segments:args=>fenced(()=>reader.segments(args)),
-      catalogAsync:(args,snapshot)=>fenced(()=>reader.catalogAsync(args,snapshot)),
+      catalogAsync:args=>fenced(()=>reader.catalogAsync(args)),
     },
     contextTreesRead:{
       catalog:()=>fenced(()=>contextTrees.catalog()),
@@ -113,21 +95,9 @@ export function createEvidenceContextReader(deps:EvidenceContextReaderDependenci
     memoryRead:{
       memory:(ref,scope,ownerArchive)=>fenced(()=>reader.memory(ref,scope,ownerArchive)),
       memoryPage:(args,ownerArchive)=>fenced(()=>reader.memoryPage(args,ownerArchive)),
-      memoryAsync:(ref,scope,ownerArchive,snapshot,exposure)=>fenced(()=>reader.memoryAsync(ref,scope,ownerArchive,snapshot,exposure)),
-      memoryPageAsync:(args,ownerArchive,snapshot,exposure)=>fenced(()=>reader.memoryPageAsync(args,ownerArchive,snapshot,exposure)),
+      memoryAsync:(ref,scope,ownerArchive,exposure)=>fenced(()=>reader.memoryAsync(ref,scope,ownerArchive,exposure)),
+      memoryPageAsync:(args,ownerArchive,exposure)=>fenced(()=>reader.memoryPageAsync(args,ownerArchive,exposure)),
       assertMemoryReadable:(cards,policy)=>fenced(()=>reader.assertMemoryReadable(cards,policy)),
-    },
-    memorySnapshots:{
-      // A caller may retain this capability before disposal. Check the factory
-      // lifecycle at invocation, not only when the property is read.
-      get memoryBindings(){
-        assertOpen();
-        const bindings=reader.memoryBindings();
-        return bindings?{retainSnapshot:(ids?:readonly string[])=>fenced(()=>trackBindingSnapshot(bindings.retainSnapshot(ids)))}:undefined;
-      },
-      retainMemorySnapshot:context=>fenced(()=>reader.retainMemorySnapshot(context)),
-      memorySnapshot:context=>fenced(()=>reader.memorySnapshot(context)),
-      releaseMemorySnapshot:context=>fenced(()=>reader.releaseMemorySnapshot(context)),
     },
     memoryInputSelection:{
       memoryPlanSelection:(scope,bindings,policy,evidenceIds,maximum)=>fenced(()=>reader.memoryPlanSelection(scope,bindings,policy,evidenceIds,maximum)),
@@ -161,8 +131,6 @@ export function createEvidenceContextReader(deps:EvidenceContextReaderDependenci
     dispose(){
       if(disposed)return;
       disposed=true;
-      for(const snapshot of [...bindingSnapshots]){try{snapshot.release();}catch{}}
-      bindingSnapshots.clear();
       reader.dispose();
     },
     get disposed(){return disposed;},
@@ -203,7 +171,6 @@ export const evidenceContextReaderPlugin:CentralDomainPlugin=Object.freeze<Centr
           context.provide(evidenceContextReaderContribution.id,centralServices.contextTreesRead,ports.contextTreesRead);
           context.provide(evidenceContextReaderContribution.id,centralServices.materialRead,ports.materialRead);
           context.provide(evidenceContextReaderContribution.id,centralServices.memoryRead,ports.memoryRead);
-          context.provide(evidenceContextReaderContribution.id,centralServices.memorySnapshots,ports.memorySnapshots);
           input.value.onStarted?.(platform);
         },
         quiesce(){},stop:async()=>{platform.dispose();},dispose(){platform.dispose();},

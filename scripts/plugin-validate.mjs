@@ -8,13 +8,17 @@ import {planComposition} from '@mote/plugin-host';
 
 const repository = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-/** Central provides a service runtime for ingress and processing packages only. */
+/** Central provides a service runtime for ingress and processing packages, plus
+ * device-calendar action manifests without a worker process. */
 export function releaseCompatibilityFailures(manifest) {
-  if (manifest.runtime !== 'service') return [];
-  const contributions = manifest.contributions ?? [];
-  const surfaces = new Set(contributions.map(contribution => contribution.surface));
-  if ((surfaces.has('ingress') || surfaces.has('processing')) && contributions.every(value => ['ingress', 'processing'].includes(value.surface) && value.runtime === 'service')) return [];
-  return [{code: 'unsupported_runtime', message: 'This host does not provide a service runtime for the declared contributions', remediation: 'Declare an ingress or processing service contribution, publish as "runtime": "worker", or install on a host that provides the required service runtime'}];
+  if (manifest.runtime === 'service') {
+    const contributions = manifest.contributions ?? [];
+    const surfaces = new Set(contributions.map(contribution => contribution.surface));
+    if ((surfaces.has('ingress') || surfaces.has('processing')) && contributions.every(value => ['ingress', 'processing'].includes(value.surface) && value.runtime === 'service')) return [];
+    return [{code: 'unsupported_runtime', message: 'This host does not provide a service runtime for the declared contributions', remediation: 'Declare an ingress or processing service contribution with "runtime": "service"'}];
+  }
+  if (manifest.capabilities?.length && manifest.capabilities.every(value => value === 'calendar.manage')) return [];
+  return [{code: 'unsupported_runtime', message: 'This host does not provide a Memory worker runtime', remediation: 'Publish an ingress or processing package with "runtime": "service"'}];
 }
 
 export async function validatePackage({manifestPath, zipPath, host = 'central', hostDependencies = [], releaseContract}) {

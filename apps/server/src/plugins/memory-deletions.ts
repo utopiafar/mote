@@ -15,18 +15,11 @@ type Candidate={title:string;statement:string;uncertainty:string;evidenceIds:str
 /** Canonical original reads stay a host port; the ledger never reaches through
  * a domain feature bag or constructs its own storage reader. */
 export interface MemoryDeletionRecordPort {read(ids:readonly string[]):CaptureRecord[];}
-/** The active Memory binding pins the provider identity a deletion decision was
- * made against. Publication supplies this port; a binding change invalidates a
- * prepared deletion snapshot instead of silently carrying it to another namespace. */
-export interface MemoryDeletionBindingPort {
-  current():{planId:string;generation:number;namespace?:{ownerId:string;instanceId:string;bindingRevision:number}};
-}
 /** The deletion ledger only needs the vault's SQL handle; it
  * never receives the Store object or another domain's feature bag. */
 export interface MemoryDeletionStore {readonly db:DatabaseSync;}
 export interface MemoryDeletionPorts {
   readonly records:MemoryDeletionRecordPort;
-  readonly binding?:MemoryDeletionBindingPort;
   /** Explicit caller/test cap for one semantic review. */
   readonly reviewTimeoutMs?:number|null;
 }
@@ -41,11 +34,9 @@ export function restoreMemoryDeletions(store:MemoryDeletionStore,records:MemoryD
 export class MemoryDeletions {
   private readonly read:(ids:string[])=>CaptureRecord[];
   private readonly reviewTimeoutMs:number|null;
-  private binding?:MemoryDeletionBindingPort;
   constructor(private store:MemoryDeletionStore,ports:MemoryDeletionPorts){
     this.read=ids=>ports.records.read(ids);
     this.reviewTimeoutMs=ports.reviewTimeoutMs??null;
-    this.binding=ports.binding;
     store.db.exec(`CREATE TABLE IF NOT EXISTS memory_deletions(id TEXT PRIMARY KEY,json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS memory_deletion_dependencies(deletion_id TEXT NOT NULL REFERENCES memory_deletions(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,origin_keys TEXT NOT NULL DEFAULT '[]',lineage_keys TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(deletion_id,evidence_id));
       CREATE INDEX IF NOT EXISTS memory_deletion_evidence ON memory_deletion_dependencies(evidence_id);`);
@@ -100,10 +91,7 @@ export class MemoryDeletions {
       UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','memory_deleted') WHERE id IN (SELECT id FROM affected) AND id!=?`).run(memoryId,memoryId);
     return Number(this.store.db.prepare('DELETE FROM memories WHERE id=?').run(memoryId).changes);
   }
-  /** Publication attaches the live binding before accepting work and clears it
-   * when the activation stops; direct record-level fixtures keep no binding. */
-  attachBinding(binding:MemoryDeletionBindingPort|undefined){this.binding=binding;}
-  snapshot(){return sha256(JSON.stringify({deletions:this.store.db.prepare('SELECT id,json FROM memory_deletions ORDER BY id').all(),binding:this.binding?.current()??null}));}
+  snapshot(){return sha256(JSON.stringify({deletions:this.store.db.prepare('SELECT id,json FROM memory_deletions ORDER BY id').all()}));}
   private origins(id:string,seen=new Set<string>()):string[]{
     if(seen.has(id))return [];seen.add(id);
     const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.origins;

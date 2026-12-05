@@ -4,7 +4,7 @@ import type {EvidenceReader} from '../evidence-reader.js';
 import type {SourceStore} from '../sources.js';
 import type {ContextInventoryRead} from './central-contracts.js';
 
-type ContextQueryReader=Pick<EvidenceReader,'records'|'search'|'evidence'|'archivedEvidence'|'artifact'|'memories'|'memory'|'memoryPage'|'memoryAsync'|'memoryPageAsync'|'memoryBindings'>;
+type ContextQueryReader=Pick<EvidenceReader,'records'|'search'|'evidence'|'archivedEvidence'|'artifact'|'memories'|'memory'|'memoryPage'|'memoryAsync'|'memoryPageAsync'>;
 
 /** Composition binds read-only inventory and reader ports without giving
  * ContextQuery a database, Memory writer or provider binding. */
@@ -28,5 +28,5 @@ export function createContextQuery(store:{stats:ContextInventoryRead['archive'][
       const latest=reader.memories.page({level:'overview',limit:1,includeStale:true}).items[0] as {createdAt?:string}|undefined;
       return latest?.createdAt??null;
     },
-  },()=>reader.memoryBindings?.retainSnapshot());
+  });
 }

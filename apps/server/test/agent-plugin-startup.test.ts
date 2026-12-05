@@ -31,7 +31,7 @@ function unitHost(factory:NonNullable<AgentRuntimeRegistryDependencies['createMo
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
     agentGate:gate,interactiveGate:gate,modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
-    archiveImagesEnabled:()=>false,retainSnapshot(){},releaseSnapshot(){},agentStarted(){},recordTiming(){},
+    archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},
   });
   return host;
 }

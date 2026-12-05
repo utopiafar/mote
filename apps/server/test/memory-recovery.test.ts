@@ -117,7 +117,7 @@ test('owner stop fences a late admitted review and restart/resume cannot publish
  const running=f.run();await reached;
  try{await f.command('pause');await f.command('stop');}finally{release();await running;f.control.hold=undefined;}
  assert.equal(f.node.memoryPipeline.get(job.id).status,'cancelled');assert.equal(f.node.memories.list().length,0);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_publications').get()!.n,0);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
  await f.restart();await f.command('resume');await f.run();assert.equal(f.calls.length,2);assert.equal(f.node.memories.list().length,0);
 });
 

@@ -1,4 +1,3 @@
-import {testPluginControl} from './fixtures/plugin-storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -7,12 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PluginHost} from '@mote/plugin-host';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
-import {ExecutionEngine} from '../src/execution-engine.js';
-import {PluginCenter} from '../src/plugin-center.js';
-import {GitHubPluginReleases} from '../src/plugin-release.js';
-import {MemoryAutomation} from '../src/memory-automation.js';
-import {MemoryBindings} from '../src/memory-bindings.js';
-import {memoryBodyDigest,memoryProviderKey} from '../src/memory-provider-contract.js';
+import {memoryBodyDigest} from '../src/memory-schema.js';
 import type {QueryResult} from '@mote/shared';
 import type {MemoryStore} from '../src/memory.js';
 import {centralServices} from '../src/plugins/central-contracts.js';
@@ -64,7 +58,7 @@ test('repository owns record lifecycle: write, read and revise survive re-enable
   assert.equal(revised.id,saved.id);assert.equal(revised.version,2);assert.equal(revised.status,'published');assert.ok(revised.updatedAt);
   assert.equal(current.records.memoryRecordText(saved.id).includes(saved.statement),true);
   const before=current.snapshots.retainMemoryRecordSnapshot([saved.id]);
-  assert.deepEqual(before.ids,[saved.id]);assert.equal(before.keys[saved.id]!.version,2);assert.equal(before.hostStates[saved.id]!.status,'published');
+  assert.deepEqual(before.ids,[saved.id]);assert.equal(before.hostStates[saved.id]!.status,'published');
 
   await current.handle.quiesce('upgrade');
   assert.equal(current.records.memoryRecord(saved.id).id,saved.id);
@@ -116,27 +110,20 @@ test('a failed record transaction and an unavailable prepare leave no partial re
   assert.equal(committed.id,memories.get(committed.id).id);
 });
 
-test('repository output is consumed by MemoryBindings and the read-only catalog with identical key, body digest and host state',async t=>{
+test('repository output and read-only catalog expose identical body digest and host state',async t=>{
   const f=profile(t),current=await install(f.host,f.store),memories=current.platform.storeForAssembly;
   const first=await evidence(f.store,'Generated first observation.'),second=await evidence(f.store,'Generated second observation.');
   const a=memories.extract(extraction(first,memories),'fixture').items[0]!,b=memories.extract(extraction(second,memories),'fixture').items[0]!;
   memories.publish(a.id,a.version);
-  const executor=new ExecutionEngine(f.store),plugins=new PluginCenter(f.store,executor,new GitHubPluginReleases(join(f.directory,'packages')),testPluginControl(f.store));
-  const bindings=new MemoryBindings(f.store,memories,new MemoryAutomation(f.store),plugins,executor);
-  t.after(async()=>{await bindings.close();await plugins.close();await executor.close();});
-  const snapshot=bindings.retainSnapshot();
+  const local=current.snapshots.retainMemoryRecordSnapshot([a.id,b.id]);
   try{
     for(const id of [a.id,b.id]){
       const record=current.records.memoryRecord(id),catalog=JSON.parse(String(f.store.db.prepare('SELECT json FROM memory_catalog WHERE id=?').get(id)!.json)) as {status:string;version:number;revision:string;title:string};
-      assert.deepEqual(snapshot.catalog[id],memoryProviderKey(record));
-      assert.equal(snapshot.recordDigests[id],memoryBodyDigest(record));
-      assert.deepEqual({status:snapshot.metadata[id]!.status,updatedAt:snapshot.metadata[id]!.updatedAt},{status:record.status,updatedAt:record.updatedAt});
+      assert.equal(local.digests[id],memoryBodyDigest(record));
+      assert.deepEqual({status:local.hostStates[id]!.status,updatedAt:local.hostStates[id]!.updatedAt},{status:record.status,updatedAt:record.updatedAt});
       assert.equal(catalog.status,record.status);assert.equal(catalog.version,record.version);assert.equal(catalog.revision,record.fingerprint);assert.equal(catalog.title,record.title);
     }
-    // The local repository snapshot projects the same immutable facts.
-    const local=current.snapshots.retainMemoryRecordSnapshot([a.id,b.id]);
-    try{for(const id of [a.id,b.id]){assert.deepEqual(local.keys[id],snapshot.catalog[id]);assert.equal(local.digests[id],snapshot.recordDigests[id]);assert.equal(local.hostStates[id]!.status,snapshot.metadata[id]!.status);assert.equal(local.hostStates[id]!.updatedAt,snapshot.metadata[id]!.updatedAt);}}finally{local.release();}
-  }finally{snapshot.release();}
+  }finally{local.release();}
   await current.close();
   assert.throws(()=>current.platform.records.memoryRecordPage(),{statusCode:503});
   assert.throws(()=>current.platform.snapshots.retainMemoryRecordSnapshot(),{statusCode:503});

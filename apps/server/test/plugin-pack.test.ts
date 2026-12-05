@@ -14,17 +14,17 @@ import type {PluginManifest} from '../src/plugin-release.js';
 
 const manifest = {
   schemaVersion: 1, id: 'generated.pack', name: 'Generated pack', version: '1.0.0', trust: 'official',
-  runtime: 'worker', entry: 'main.mjs', archive: {asset: 'plugin.zip', sha256: '0'.repeat(64)},
-  contributions: [{id: 'generated.pack.page', version: '1', surface: 'page', runtime: 'host', entry: 'page.html'}],
-  capabilities: [], configuration: [], dependencies: [], access: ['generated fixture only'],
+  runtime: 'service', entry: 'main.mjs', archive: {asset: 'plugin.zip', sha256: '0'.repeat(64)},
+  contributions: [{id: 'generated.pack.ingress', version: '1', surface: 'ingress', runtime: 'service', entry: 'main.mjs', capabilities: ['source.connector']}],
+  capabilities: ['source.connector'], configuration: [], dependencies: [], access: ['generated fixture only'],
 } satisfies PluginManifest;
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'mote-plugin-pack-'));
   const payload = join(directory, 'payload'), out = join(directory, 'out');
   mkdirSync(payload);
-  writeFileSync(join(payload, 'main.mjs'), 'export function createMemoryProvider(){ throw Error("not executed by pack"); }\n');
-  writeFileSync(join(payload, 'page.html'), '<p>generated</p>\n');
+  writeFileSync(join(payload, 'main.mjs'), 'export default { kind: "generated-ingress" };\n');
+  writeFileSync(join(payload, 'extra.json'), '{"generated":true}\n');
   writeFileSync(join(directory, 'mote-plugin.json'), JSON.stringify(manifest));
   return {directory, payload, out};
 }
@@ -37,7 +37,7 @@ test('pack produces a deterministic external manifest and ZIP payload without a 
   const second = await packPlugin({manifestPath: join(f.directory, 'mote-plugin.json'), payload: f.payload, out: secondOut, manifestSchema: pluginManifestSchema, validateArchive: validatePluginArchive});
   assert.equal(first.digest, second.digest);
   assert.deepEqual(readFileSync(first.zipPath), readFileSync(second.zipPath));
-  assert.ok(first.entries.includes('main.mjs') && first.entries.includes('page.html'));
+  assert.ok(first.entries.includes('main.mjs') && first.entries.includes('extra.json'));
   assert.ok(!first.entries.includes('mote-plugin.json'));
   assert.equal(first.manifest.archive.sha256, first.digest);
   assert.doesNotThrow(() => validatePluginArchive(readFileSync(first.zipPath), first.manifest));
@@ -82,10 +82,9 @@ test('validatePackage accepts matching bytes and rejects a tampered ZIP', async 
 test('validatePackage names a missing capability or dependency declaration and its fix', async t => {
   const f = fixture();
   t.after(() => rmSync(f.directory, {recursive: true, force: true}));
-  const omitted = {...manifest, contributions: [
-    {id: 'generated.pack.page', version: '1', surface: 'page' as const, runtime: 'host' as const, entry: 'page.html'},
-    {id: 'generated.pack.processor', version: '1', surface: 'processing' as const, runtime: 'worker' as const,
-      requires: [{kind: 'service' as const, id: 'generated.reader', version: '1'}], capabilities: ['retrieval']},
+  const omitted = {...manifest, capabilities: [], contributions: [
+    {id: 'generated.pack.processor', version: '1', surface: 'processing' as const, runtime: 'service' as const, entry: 'main.mjs',
+      requires: [{kind: 'service' as const, id: 'generated.reader', version: '1'}], capabilities: ['processing.pack']},
   ]};
   writeFileSync(join(f.directory, 'mote-plugin.json'), JSON.stringify(omitted));
   const packed = await packPlugin({manifestPath: join(f.directory, 'mote-plugin.json'), payload: f.payload, out: f.out, manifestSchema: pluginManifestSchema, validateArchive: validatePluginArchive});
@@ -99,9 +98,9 @@ test('validatePackage names a missing capability or dependency declaration and i
   assert.match(String(dependency.remediation), /"generated\.reader"/);
   const capability = result.failures.find(failure => failure.code === 'undeclared_capability');
   assert.ok(capability, 'the omitted package-level capability produces an undeclared-capability diagnostic');
-  assert.equal(capability.capability, 'retrieval');
+  assert.equal(capability.capability, 'processing.pack');
   assert.equal(capability.contributionId, 'generated.pack.processor');
-  assert.match(String(capability.message), /retrieval/);
+  assert.match(String(capability.message), /processing\.pack/);
   assert.match(String(capability.remediation), /"capabilities"/);
 });
 
@@ -109,7 +108,7 @@ test('pack rejects an output tree inside the payload and an invalid calendar dec
   const f = fixture();
   t.after(() => rmSync(f.directory, {recursive: true, force: true}));
   await assert.rejects(packPlugin({manifestPath: join(f.directory, 'mote-plugin.json'), payload: f.payload, out: join(f.payload, 'dist'), manifestSchema: pluginManifestSchema, validateArchive: validatePluginArchive}), /outside the payload/);
-  writeFileSync(join(f.directory, 'bad.json'), JSON.stringify({...manifest, capabilities: ['calendar.manage']}));
+  writeFileSync(join(f.directory, 'bad.json'), JSON.stringify({...manifest, runtime: 'worker', capabilities: ['calendar.manage']}));
   await assert.rejects(packPlugin({manifestPath: join(f.directory, 'bad.json'), payload: f.payload, out: join(f.directory, 'bad-out'), manifestSchema: pluginManifestSchema, validateArchive: validatePluginArchive}));
 });
 
@@ -124,14 +123,17 @@ test('archive validation rejects traversal, missing entries and tampered payload
   assert.throws(() => validatePluginArchive(zipSync({'other.mjs': new Uint8Array([0])}), packed.manifest));
 });
 
-test('validation requires ingress or processing service contributions only', () => {
+test('validation requires ingress/processing service contributions or calendar.manage actions only', () => {
   assert.deepEqual(releaseCompatibilityFailures(manifest), []);
-  assert.deepEqual(releaseCompatibilityFailures({...manifest, runtime: 'service'}).map(failure => failure.code), ['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({
-    ...manifest, runtime: 'service',
-    contributions: [{id: 'generated.ingress', version: '1', surface: 'ingress', runtime: 'service', entry: 'plugin.mjs', capabilities: ['source.connector']}],
-    capabilities: ['source.connector'],
+    ...manifest, runtime: 'worker', contributions: [], capabilities: ['calendar.manage'], actionCapabilities: ['calendar.manage'],
   }), []);
+  assert.deepEqual(releaseCompatibilityFailures({
+    ...manifest, runtime: 'worker', contributions: [], capabilities: ['repository', 'retrieval'],
+  }).map(failure => failure.code), ['unsupported_runtime']);
+  assert.deepEqual(releaseCompatibilityFailures({
+    ...manifest, runtime: 'worker', contributions: [], capabilities: [],
+  }).map(failure => failure.code), ['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({
     ...manifest, runtime: 'service',
     contributions: [{id: 'generated.processing', version: '1', surface: 'processing', runtime: 'service', entry: 'plugin.mjs', capabilities: ['processing.pack']}],
@@ -165,24 +167,25 @@ test('a packed release is accepted by the real GitHubPluginReleases resolve/inst
   assert.equal(release.preview.source.digest, packed.digest);
   const installed = await releases.install(release);
   releases.verifyInstalled(installed, packed.digest, release.manifest);
-  assert.equal(readFileSync(join(installed, 'main.mjs'), 'utf8').includes('createMemoryProvider'), true);
+  assert.equal(readFileSync(join(installed, 'main.mjs'), 'utf8').includes('generated-ingress'), true);
 });
 
-test('GitHubPluginReleases rejects removed service runtimes during resolve and PluginCenter blocks upgraded persisted instances on restart', async t => {
+test('GitHubPluginReleases rejects removed service and worker memory runtimes during resolve and PluginCenter blocks upgraded persisted instances on restart', async t => {
   const f = fixture();
   t.after(() => rmSync(f.directory, {recursive: true, force: true}));
   const zip = zipSync({'plugin.mjs': new TextEncoder().encode('export default {};'), 'page.html': new TextEncoder().encode('<p>generated</p>')});
   const digest = createHash('sha256').update(zip).digest('hex');
   const commit = 'b'.repeat(40);
   const base = 'https://github.com/generated/retired/releases/download/v1/';
-  const retiredManifests = [
-    {...manifest, id: 'generated.domain', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['domain.read'], contributions: [{id: 'generated.domain', version: '1', surface: 'data' as const, runtime: 'service' as const, entry: 'plugin.mjs', capabilities: ['domain.read']}]},
-    {...manifest, id: 'generated.page', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['page.view'], contributions: [{id: 'generated.page', version: '1', surface: 'page' as const, runtime: 'host' as const, entry: 'page.html', capabilities: ['page.view']}]},
-    {...manifest, id: 'generated.native', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['agent.native'], contributions: [{id: 'generated.native', version: '1', surface: 'agent' as const, runtime: 'native' as const, entry: 'plugin.mjs', capabilities: ['agent.native']}]},
-    {...manifest, id: 'generated.mixed', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['source.connector', 'page.view'], contributions: [
-      {id: 'generated.ingress', version: '1', surface: 'ingress' as const, runtime: 'service' as const, entry: 'plugin.mjs', capabilities: ['source.connector']},
-      {id: 'generated.page', version: '1', surface: 'page' as const, runtime: 'host' as const, entry: 'page.html', capabilities: ['page.view']},
+  const retiredManifests: PluginManifest[] = [
+    {...manifest, id: 'generated.domain', runtime: 'service', entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['domain.read'], contributions: [{id: 'generated.domain', version: '1', surface: 'data', runtime: 'service', entry: 'plugin.mjs', capabilities: ['domain.read']}]},
+    {...manifest, id: 'generated.page', runtime: 'service', entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['page.view'], contributions: [{id: 'generated.page', version: '1', surface: 'page', runtime: 'host', entry: 'page.html', capabilities: ['page.view']}]},
+    {...manifest, id: 'generated.native', runtime: 'service', entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['agent.native'], contributions: [{id: 'generated.native', version: '1', surface: 'agent', runtime: 'native', entry: 'plugin.mjs', capabilities: ['agent.native']}]},
+    {...manifest, id: 'generated.mixed', runtime: 'service', entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['source.connector', 'page.view'], contributions: [
+      {id: 'generated.ingress', version: '1', surface: 'ingress', runtime: 'service', entry: 'plugin.mjs', capabilities: ['source.connector']},
+      {id: 'generated.page', version: '1', surface: 'page', runtime: 'host', entry: 'page.html', capabilities: ['page.view']},
     ]},
+    {...manifest, id: 'generated.memory-worker', runtime: 'worker', entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['repository', 'retrieval'], contributions: []},
   ];
   for (const candidate of retiredManifests) {
     const releases = new GitHubPluginReleases(join(f.directory, 'packages'), async url => {
@@ -192,10 +195,10 @@ test('GitHubPluginReleases rejects removed service runtimes during resolve and P
       if (url === base + 'plugin.zip') return {bytes: zip};
       throw Error('Unexpected generated release URL');
     });
-    await assert.rejects(() => releases.resolve({repository: 'generated/retired', tag: 'v1'}), /service runtime that this host does not provide/);
+    await assert.rejects(() => releases.resolve({repository: 'generated/retired', tag: 'v1'}), /runtime that this host does not provide/);
   }
 
-  // Simulate an upgraded vault containing persisted enabled domain-only and mixed instances.
+  // Simulate an upgraded vault containing persisted enabled domain-only, mixed, and external memory worker instances.
   const {EvidenceStore} = await import('../src/evidence-store.js');
   const {ExecutionEngine} = await import('../src/execution-engine.js');
   const {PluginCenter} = await import('../src/plugin-center.js');
@@ -208,13 +211,13 @@ test('GitHubPluginReleases rejects removed service runtimes during resolve and P
   const center = new PluginCenter(store, executor, releases, control);
   t.after(async () => { await center.close(); await executor.close(); store.close(); });
 
-  for (const [idx, candidate] of [retiredManifests[0]!, retiredManifests[3]!].entries()) {
+  for (const [idx, candidate] of [retiredManifests[0]!, retiredManifests[3]!, retiredManifests[4]!].entries()) {
     const pkgId = `${candidate.id}@${digest}`;
     const instId = `inst-${idx}`;
     const source = {repository: 'generated/retired', tag: 'v1', commit, digest};
     control.saveBuild({
       id: pkgId, packageId: pkgId, version: candidate.version, installationId: `install-${idx}`, revision: 1, desired: null, retired: false, observed: 'stopped', blockers: [], operationId: `op-pkg-${idx}`, kind: 'package',
-      package: {installationId: `install-${idx}`, previewId: `prev-${idx}`, manifest: candidate, view: {id: pkgId, name: candidate.name, version: candidate.version, source, runtime: 'service', state: 'installed', desired: false, observed: 'installed', issues: [], instanceIds: [instId], allowedActions: []}},
+      package: {installationId: `install-${idx}`, previewId: `prev-${idx}`, manifest: candidate, view: {id: pkgId, name: candidate.name, version: candidate.version, source, runtime: candidate.runtime, state: 'installed', desired: false, observed: 'installed', issues: [], instanceIds: [instId], allowedActions: []}},
     });
     const selection = {packageId: pkgId, version: candidate.version, configurationRevision: 1};
     control.saveBuild({
@@ -236,12 +239,19 @@ test('GitHubPluginReleases rejects removed service runtimes during resolve and P
   assert.equal(mixedView.capabilities.find(c => c.id === 'page.view')?.state, 'unsupported');
   assert.ok(mixedView.issues.includes('unsupported_contribution:generated.page'));
 
+  const workerView = center.instanceView('inst-2');
+  assert.equal(workerView.observed, 'blocked');
+  assert.equal(workerView.desired, false);
+  assert.ok(workerView.capabilities.every(c => c.state === 'unsupported'));
+  assert.ok(workerView.issues.includes('unsupported_runtime'));
+
   // A subsequent restart must stay idempotent without bumping revision again.
-  const rev0 = domainView.revision, rev1 = mixedView.revision;
+  const rev0 = domainView.revision, rev1 = mixedView.revision, rev2 = workerView.revision;
   await center.close();
   const center2 = new PluginCenter(store, executor, releases, control);
   t.after(() => center2.close());
   await center2.startBuilds();
   assert.equal(center2.instanceView('inst-0').revision, rev0);
   assert.equal(center2.instanceView('inst-1').revision, rev1);
+  assert.equal(center2.instanceView('inst-2').revision, rev2);
 });

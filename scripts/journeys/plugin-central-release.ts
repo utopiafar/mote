@@ -272,18 +272,6 @@ scenarios.push(lifecycle);
 failure ??= lifecycle.error;
 
 const backup = await scenario('backup-restore', async checks => {
-  const unknownWrite = runTests('apps/server/test/memory-publication-retirement.test.ts', 'a deleted unpublished stage keeps only reconciliation identities');
-  checks.push(unknownWrite);
-  assert.ok(unknownWrite.passed, 'the unknown remote write recovery did not pass');
-
-  const revoked = runTests('apps/server/test/memory-publication-retirement.test.ts', 'real source deletion retires all host publication prose');
-  checks.push(revoked);
-  assert.ok(revoked.passed, 'the revoked-source retirement did not pass');
-
-  const native = runTests('apps/server/test/native-engine-checkpoint.test.ts', 'pending native cleanup permits|restart replays (failed|stale|cancelled|blocked) native cleanup');
-  checks.push(native);
-  assert.ok(native.passed, 'native prepared-cleanup recovery did not pass');
-
   const combined = runTests('apps/server/test/combined-backup-recovery.test.ts');
   checks.push(combined);
   assert.ok(combined.passed, 'the current-format combined backup restore did not pass');

@@ -2,7 +2,6 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {MemoryPipeline,MemoryJob} from './memory-pipeline.js';
 import type {MemoryLifecycle} from './memory-lifecycle.js';
 import type {ExecutionEngine} from './execution-engine.js';
-import type {MemoryPublication} from './plugins/memory-publication.js';
 import type {MemoryAutomaticWorkCounts} from './memory-automation.js';
 
 export interface MemoryControl {
@@ -17,7 +16,6 @@ export interface MemoryControlDependencies {
  pipeline:Pick<MemoryPipeline,'cancel'>;
  lifecycle:Pick<MemoryLifecycle,'view'|'cancel'|'resumeAutomaticBacklog'|'revokeAutomaticRounds'>;
  executor:Pick<ExecutionEngine,'isActiveStep'|'deferLocalEffects'>;
- publication:Pick<MemoryPublication,'pending'>;
  now?:()=>number;
 }
 
@@ -30,7 +28,7 @@ function hostAutomaticJobs(db:MemoryControlDependencies['store']['db']){
 
 /** Memory owns its control projections and stop participants. MemoryAutomation
  * remains the command/transaction owner; ExecutionEngine owns local aborts. */
-export function createMemoryControl({store,pipeline,lifecycle,executor,publication,now=Date.now}:MemoryControlDependencies):MemoryControl {
+export function createMemoryControl({store,pipeline,lifecycle,executor,now=Date.now}:MemoryControlDependencies):MemoryControl {
  const {db}=store;
  const cancelledWork=(automaticOnly=false)=>{
   let active=0;
@@ -46,7 +44,7 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,publicati
   pendingTail:()=>{
    const jobs=Number(db.prepare("SELECT count(*) n FROM memory_jobs WHERE json_extract(json,'$.status') NOT IN ('completed','cancelled')").get()!.n);
    const windows=lifecycle.view().extensions.filter(extension=>['extraction','consolidation'].includes(extension.id)&&(extension.active||(extension.drainThrough??0)>extension.cursor)&&extension.status!=='cancelled').length;
-   return jobs+windows+publication.pending()+cancelledWork();
+   return jobs+windows+cancelledWork();
   },
   resume:()=>{lifecycle.resumeAutomaticBacklog();},
   stop:()=>executor.deferLocalEffects(()=>{
@@ -80,7 +78,7 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,publicati
     if(extension.status==='cancelled'||!extension.active&&!admitted)continue;
     if(extension.status==='running')counts.running++;else if(extension.active?.checkpoint)counts.checkpointed++;else counts.queued++;
    }
-   counts.running+=cancelledWork(true);counts.resultUnknown=publication.pending(true);return counts;
+   counts.running+=cancelledWork(true);return counts;
   },
  };
 }

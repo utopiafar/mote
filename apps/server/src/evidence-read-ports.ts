@@ -2,9 +2,7 @@ import type {CaptureRecord, SourceContextDeclaration} from '@mote/shared';
 import type {Range, EvidenceStore as Store} from './evidence-store.js';
 import type {MaterialPage, MaterialReadPage} from './materials.js';
 import type {Memory} from './memory-schema.js';
-import type {MemoryProviderHit,MemoryProviderKey,MemoryProviderSearch} from './memory-provider-contract.js';
 import type {MemoryStore} from './memory.js';
-import type {MemoryBindings} from './memory-bindings.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import type {MaterialSourcePin} from './material-source-pin.js';
@@ -39,15 +37,6 @@ export interface MaterialRead {
   materialRead(args:Range & {ref:string;offset?:number;length?:number}):MaterialReadPage & {originalRefs:string[];originalRefsTotal:number;originalRefsTruncated:boolean};
 }
 
-export type MemoryReadSnapshot=ReturnType<MemoryBindings['retainSnapshot']>;
-/** Bound body reads for an exact catalog revision. No provider mutation or
- * binding control crosses into evidence disclosure. */
-export interface MemoryProviderRead {
-  binding():MemoryReadSnapshot['binding'];
-  retainSnapshot(ids?:readonly string[]):MemoryReadSnapshot;
-  read(id:string,binding:MemoryReadSnapshot['binding'],key?:MemoryProviderKey):Promise<Memory>;
-  search(input:MemoryProviderSearch):Promise<MemoryProviderHit[]>;
-}
 export type MemoryReadExposure={
   policy:EvidenceExposurePolicy;
   operation:EvidenceOperation;
@@ -59,41 +48,28 @@ export type MemoryReadQuery=Parameters<MemoryStore['page']>[0] & Range;
 export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[]};
 
 /** The explicit ownerArchive argument preserves owner history access. Query
- * callers retain the current-only defaults and the shared exposure policy.
- * External bodies always pass the provider/digest/current-authority checks. */
+ * callers retain the current-only defaults and the shared exposure policy. */
 export interface MemoryRead {
   memory(ref:string, scope?:Range, ownerArchive?:boolean):Memory | undefined;
   memoryPage(args?:MemoryReadQuery, ownerArchive?:boolean):ReturnType<MemoryStore['page']>;
-  memoryAsync(ref:string, scope?:Range, ownerArchive?:boolean, snapshot?:MemoryReadSnapshot, exposure?:MemoryReadExposure):Promise<Memory | undefined>;
-  memoryPageAsync(args?:MemoryReadQuery, ownerArchive?:boolean, snapshot?:MemoryReadSnapshot, exposure?:MemoryReadExposure):Promise<ReturnType<MemoryStore['page']>>;
+  memoryAsync(ref:string, scope?:Range, ownerArchive?:boolean, exposure?:MemoryReadExposure):Promise<Memory | undefined>;
+  memoryPageAsync(args?:MemoryReadQuery, ownerArchive?:boolean, exposure?:MemoryReadExposure):Promise<ReturnType<MemoryStore['page']>>;
   assertMemoryReadable(cards:readonly Memory[], policy?:EvidenceExposurePolicy):void;
 }
 
-/** Retention changes provider lifetime and must remain an explicit capability. */
-export interface MemoryReadSnapshots {
-  readonly memoryBindings?:Pick<MemoryBindings, 'retainSnapshot'>;
-  retainMemorySnapshot(context:object):MemoryReadSnapshot | undefined;
-  memorySnapshot(context?:object):MemoryReadSnapshot | undefined;
-  releaseMemorySnapshot(context:object):void;
-}
-
 export interface MemoryRecordHostState { status:Memory['status']; staleReason?:Memory['staleReason']; updatedAt?:string }
-/** C21B record reads over the canonical stored bodies and their read-only
- * catalog projection. A record is not an evidence disclosure scope: Agent/MCP
- * audiences keep using the scoped MemoryRead port above. */
+/** Record reads over the canonical stored bodies and their read-only catalog projection. */
 export interface MemoryRecordRead {
   memoryRecord(id:string):Memory;
   memoryRecordPage(args?:Parameters<MemoryStore['page']>[0]):ReturnType<MemoryStore['page']>;
   memoryRecordCount():number;
   memoryRecordText(id:string):string;
 }
-/** One immutable revision set plus the provider key, body digest and host state
- * downstream Memory publication consumes. Release is idempotent. */
+/** One immutable revision set plus the body digest and host state. Release is idempotent. */
 export interface MemoryRecordSnapshot {
   readonly retainedAt:string;
   readonly ids:readonly string[];
   readonly records:Readonly<Record<string,Memory>>;
-  readonly keys:Readonly<Record<string,MemoryProviderKey>>;
   readonly digests:Readonly<Record<string,string>>;
   readonly hostStates:Readonly<Record<string,MemoryRecordHostState>>;
   release():void;

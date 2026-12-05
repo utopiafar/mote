@@ -213,8 +213,6 @@
   "整理记忆": "Organizar recuerdos",
   "工具调用修复次数已耗尽，本次任务已停止。": "Se agotaron las reparaciones de llamadas de herramientas. Esta tarea se detuvo.",
   "模型输出未通过业务校验，当前对话内修复后仍不合规。": "La salida del modelo no superó la validación de negocio tras la reparación en la conversación.",
-  "外部正文与检索模块（官方 Memory 配方）": "Módulo externo de texto y búsqueda (receta Memory oficial)",
-  "外部完整引擎（官方 Memory 配方）": "Motor completo externo (receta Memory oficial)",
   "Notion 只读": "Notion solo lectura",
   "只读归档已选择的页面或数据库（官方连接器）": "Archivo de solo lectura de páginas o bases seleccionadas (conector oficial)",
   "Slack 归档": "Archivo de Slack",

@@ -9,13 +9,12 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
-import type {MemoryProviderRead} from '../src/evidence-read-ports.js';
 import {createEvidenceReaderFacade,createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
 import {createContextTrees,createContextTreesReadCapability} from '../src/context-trees.js';
 import {createEvidenceContextReader} from '../src/plugins/evidence-context-reader.js';
 
-function open(store:Store,sources:SourceStore,materials:MaterialStore,memoryProviderRead?:()=>MemoryProviderRead|undefined){
-  const reader=createEvidenceReaderForAssembly({store,sources,materials,memoryProviderRead});
+function open(store:Store,sources:SourceStore,materials:MaterialStore){
+  const reader=createEvidenceReaderForAssembly({store,sources,materials});
   const facade=createEvidenceReaderFacade(reader);
   const service=createEvidenceContextReader({reader:facade,contextTrees:createContextTreesReadCapability(createContextTrees()),mountRoutes:()=>{}});
   return {reader,facade,service};
@@ -56,10 +55,9 @@ test('the unique reader serves a real Material through agent view and read ports
   assert.ok(trees.items.some(tree=>tree.id==='topics'));
 });
 
-test('the fixed facade exposes no Store, observes the provider owner becoming ready and releases snapshots once after dispose',async t=>{
+test('the fixed facade exposes no Store and marks reader disposed on close',async t=>{
   const {store,sources,materials}=await fixture(t);
-  let binding:MemoryProviderRead|undefined;
-  const {reader,facade,service}=open(store,sources,materials,()=>binding);
+  const {reader,facade,service}=open(store,sources,materials);
   assert.equal(facade.store,undefined);
   assert.equal(facade.constructor,Object);
   assert.equal(Object.getPrototypeOf(facade),Object.prototype);
@@ -69,21 +67,9 @@ test('the fixed facade exposes no Store, observes the provider owner becoming re
   assert.equal(facade.disposed,false);
   assert.equal(typeof reader.contextDependencyGroups,'function');
   assert.equal(reader.contextDependenciesAllowed([]),true);
-  assert.equal(service.ports.memorySnapshots.memoryBindings,undefined,'the provider owner has not prepared the binding yet');
-  const released:{count:number}[]=[];
-  binding={
-    retainSnapshot:()=>{const state={count:0};released.push(state);return {binding:{namespace:{ownerId:'mote-owner',instanceId:'generated-instance',bindingRevision:1}},catalog:{generated:{memoryId:'generated'}},recordDigests:{},metadata:{},lineage:{},records:undefined,release:()=>{state.count++;}};},
-  } as unknown as MemoryProviderRead;
-  const capability=service.ports.memorySnapshots.memoryBindings;
-  assert.ok(capability);
-  const snapshot=capability.retainSnapshot();
-  assert.equal('store' in snapshot,false);
   service.dispose();
   assert.equal(facade.disposed,true);
   assert.equal(reader.disposed,true);
-  assert.throws(()=>capability.retainSnapshot(),{statusCode:503});
-  snapshot.release();snapshot.release();
-  assert.equal(released[0]!.count,1);
 });
 
 test('agent material reads follow revision changes and source deletion',async t=>{
@@ -100,31 +86,14 @@ test('agent material reads follow revision changes and source deletion',async t=
   await assert.rejects(view.materialRead!({ref:revised.ref}),{statusCode:404});
 });
 
-test('dispose revokes views and ports, releases retained snapshots, and leaves borrowed repositories open',async t=>{
+test('dispose revokes views and ports and leaves borrowed repositories open',async t=>{
   const {store,sources,materials,diagnostics,published}=await fixture(t);
-  const released:{count:number}[]=[];
-  const binding={
-    retainSnapshot:()=>{const state={count:0};released.push(state);return {binding:{namespace:{ownerId:'mote-owner',instanceId:'generated-instance',bindingRevision:1}},catalog:{generated:{memoryId:'generated'}},recordDigests:{},metadata:{},lineage:{},records:undefined,release:()=>{state.count++;}};},
-  } as unknown as MemoryProviderRead;
-  const {reader,service}=open(store,sources,materials,()=>binding);
-  const view=service.agent({diagnostics}),snapshot=service.ports.memorySnapshots.retainMemorySnapshot({}),retain=service.ports.memorySnapshots.memoryBindings!.retainSnapshot;
-  assert.ok(snapshot);
-  assert.equal(released[0]!.count,0);
-  const owned=retain();owned.release();
-  assert.equal(released[1]!.count,1,'a normal caller release removes its tracking');
-  retain();
-  assert.equal(released[2]!.count,0);
+  const {reader,service}=open(store,sources,materials);
+  const view=service.agent({diagnostics});
   service.dispose();
-  assert.equal(released[0]!.count,1);
-  assert.equal(released[1]!.count,1,'dispose does not double-release a caller-released snapshot');
-  assert.equal(released[2]!.count,1,'dispose releases an outstanding capability snapshot');
-  assert.throws(()=>retain(),{statusCode:503});
-  assert.throws(()=>service.ports.memorySnapshots.memoryBindings!.retainSnapshot(),{statusCode:503});
   assert.equal(service.disposed,true);
   assert.equal(reader.disposed,true);
-  assert.equal(released[0]!.count,1);
   service.dispose();
-  assert.equal(released[0]!.count,1);
   assert.throws(()=>service.agent({diagnostics}),{statusCode:503});
   assert.throws(()=>service.ports.materialRead.materialRead({ref:published.ref}),{statusCode:503});
   assert.throws(()=>service.ports.contextTreesRead.catalog(),{statusCode:503});
@@ -133,25 +102,6 @@ test('dispose revokes views and ports, releases retained snapshots, and leaves b
   const reopened=open(store,sources,materials).service;
   t.after(()=>reopened.dispose());
   assert.equal(reopened.ports.materialRead.materialRead({ref:published.ref}).text,'Generated member 0\n');
-});
-
-test('dispose rejects a held agent read after its await boundary',async t=>{
-  const {store,sources,materials,diagnostics}=await fixture(t);
-  let entered!:()=>void,release!:()=>void;
-  const started=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);
-  const namespace={ownerId:'mote-owner',instanceId:'generated-instance',bindingRevision:1};
-  const binding={
-    binding:()=>({namespace}),
-    retainSnapshot:()=>({binding:{namespace},catalog:{generated:{memoryId:'generated'}},recordDigests:{},metadata:{},lineage:{},records:undefined,release:()=>{}}),
-    search:async()=>{entered();await gate;return [];},
-  } as unknown as MemoryProviderRead;
-  const {service}=open(store,sources,materials,()=>binding);
-  t.after(()=>service.dispose());
-  const reading=service.agent({diagnostics}).memories!({query:'generated'});
-  await Promise.race([started,reading.then(()=>assert.fail('Memory search did not enter the provider'))]);
-  service.dispose();
-  release();
-  await assert.rejects(reading,{statusCode:503});
 });
 
 test('a mismatched borrowed repository is rejected instead of falling back to a second reader',async t=>{

@@ -16,7 +16,6 @@ import {dingtalkTranscript} from '../src/connectors/dingtalk-recordings.js';
 import {EvidenceExposurePolicy} from '../src/evidence-exposure.js';
 import {planGeneratedMemory,generatedMemoryOutput} from './fixtures/memory-planning.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
-import {generatedNativeAdapter} from './fixtures/native-engine-adapter.js';
 
 type Mode='read'|'skip'|'empty-wire'|'revoke'|'bad-proof'|'deferred'|'late-audio';
 async function fixture(t:TestContext,providerId:'feishu'|'dingtalk',mode:Mode){
@@ -131,7 +130,7 @@ test('a readable same-source Material cannot authorize an unrelated raw ancestor
  const other=await f.node.sources.upsert(f.sourceId,{externalId:'unrelated',revision:'1',observedAt:'2026-09-20T00:00:00Z',kind:'file',layer:'original',text:'Generated unrelated raw recording export'});
  f.node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(f.cards[0].id,other.id);
  assert.throws(()=>reader.assertMemoryReadable(f.cards),{statusCode:409});
- assert.deepEqual((await reader.memoryPageAsync({id:'memory:'+f.cards[0].id,includeStale:true,level:'detail'},false,undefined,{policy:new EvidenceExposurePolicy(),operation:'memory'})).items,[]);
+ assert.deepEqual((await reader.memoryPageAsync({id:'memory:'+f.cards[0].id,includeStale:true,level:'detail'},false,{policy:new EvidenceExposurePolicy(),operation:'memory'})).items,[]);
 });
 test('a mixed direct raw proof still requires its own recording raw permission',async t=>{
  const f=await fixture(t,'feishu','read'),reader=f.node.featureServices.evidenceReader,card=f.node.memories.get(f.cards[0].id),raw=f.node.memories.readEvidence([f.rawId])[0];
@@ -144,13 +143,11 @@ test('private ancestors revoke the entire derived Memory while exact Material bo
  f.node.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(f.rawId);
  assert.throws(()=>reader.assertMemoryReadable(f.cards),{statusCode:409});
 });
-test('a frozen recording Memory snapshot rechecks current attribution before disclosing its old body',async t=>{
- const f=await fixture(t,'feishu','read'),reader=f.node.featureServices.evidenceReader,pin=f.node.memoryBindings.retainSnapshot();
- try{
-  assert.ok(await reader.memoryAsync('memory:'+f.cards[0].id,{},false,pin));
-  const material=f.node.materials.list({sourceId:f.sourceId}).items[0];f.node.materials.correctContext(material.id,material.revision,'third_party');
-  assert.equal(await reader.memoryAsync('memory:'+f.cards[0].id,{},false,pin),undefined);
- }finally{pin.release();}
+test('a recording Memory read rechecks current attribution before disclosing its body',async t=>{
+ const f=await fixture(t,'feishu','read'),reader=f.node.featureServices.evidenceReader;
+ assert.ok(await reader.memoryAsync('memory:'+f.cards[0].id,{},false));
+ const material=f.node.materials.list({sourceId:f.sourceId}).items[0];f.node.materials.correctContext(material.id,material.revision,'third_party');
+ assert.equal(await reader.memoryAsync('memory:'+f.cards[0].id,{},false),undefined);
 });
 
 test('an explicitly retried window replaces its one receipt and deleting its lifecycle step cascades that receipt',async t=>{
@@ -159,47 +156,4 @@ test('an explicitly retried window replaces its one receipt and deleting its lif
  assert.equal(f.calls.filter(call=>call.skill==='memory-integration').length,2);assert.equal(f.receipts().length,1,'attempts do not append unbounded receipt rows');
  const row=f.node.store.db.prepare('SELECT step_id FROM memory_integration_deliveries').get()!;assert.equal(row.step_id,'lifecycle:'+window.id);
  f.node.store.db.prepare('DELETE FROM execution_steps WHERE id=?').run(String(row.step_id));assert.equal(f.receipts().length,0,'receipts share the durable lifecycle step lifetime');
-});
-
-test('actual app records native text handoff only after prepare succeeds, before independent review',async t=>{
- const dataDir=await mkdtemp(join(tmpdir(),'mote-native-integration-delivery-')),token='generated-native-delivery-owner';
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-native',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
- let nativeCalls=0,reviewCalls=0;
- const preparing=Promise.withResolvers<void>(),accepted=Promise.withResolvers<void>();
- const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
-  assert.equal(input.traceContext?.phase,'review');reviewCalls++;
-  const receipt=JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_integration_deliveries').get()!.json));
-  assert.deepEqual(receipt.memoryIds,[memory.id]);assert.deepEqual(receipt.evidenceIds,[original.id]);
-  return {answer:'{"memories":[]}',citations:[],trace:[],runId:randomUUID()};
- }}});
- t.after(async()=>{accepted.resolve();await node.app.close();await rm(dataDir,{recursive:true,force:true});});
- node.sources.register({id:'generated-native-text',name:'Generated native text',kind:'custom',deviceId:'generated',platform:'import'});
- await node.sources.upsert('generated-native-text',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'The generated owner uses a silver telescope.'});
- await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);
- const material=node.materials.list({sourceId:'generated-native-text'}).items[0],original=node.memories.readEvidence(node.materials.evidenceIds(material.ref)).find(record=>record.ocrText.includes('silver telescope'))!;assert.ok(original);
- const saved=node.memories.extract(fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated native telescope',statement:`The generated owner uses a silver telescope. [${original.id}]`,uncertainty:'Generated fixture only',evidenceIds:[original.id]}]}),citations:[{id:original.id,capturedAt:original.capturedAt,appName:'Generated',excerpt:original.ocrText}],trace:[],runId:randomUUID()}),'generated').items[0],memory=node.memories.get(saved.id);
- generatedNativeAdapter(node,{prepare:async input=>{
-  nativeCalls++;
-  assert.equal(input.phase,'integrate');
-  assert.deepEqual(input.relatedMemories?.map(card=>card.id),[memory.id]);
-  preparing.resolve();
-  await accepted.promise;
-  return {answer:'{"memories":[]}',citations:[],trace:[],runId:input.opId};
- }});
- await node.app.ready();
- node.lifecycle.retirePending('extraction',Number(node.store.db.prepare('SELECT coalesce(max(seq),0) n FROM artifact_events').get()!.n));
- node.memoryPipeline.assertNewManualWork();node.memoryPipeline.inputs.assert([original.id]);assert.equal(memory.admission?.layer,'memory');assert.notEqual(memory.status,'stale');
- const request=await node.app.inject({method:'POST',url:'/api/memory-integrations',headers:{authorization:'Bearer '+token},payload:{recipe:{id:'mote.memory-integration',version:'2'},inputs:[{id:memory.id,version:memory.version,fingerprint:memory.fingerprint}]}});assert.equal(request.statusCode,202,request.body);
- const integration=node.lifecycle.tick();
- // Join the tick started by the request so an early lifecycle failure is
- // reported directly instead of waiting for a prepare call that won't occur.
- const entered=await Promise.race([preparing.promise.then(()=>true),integration.then(()=>false)]);
- if(!entered){
-  const state=node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation');
-  assert.fail(`Integration finished before native prepare: ${state?.error??state?.status}`);
- }
- const pending=JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_integration_deliveries').get()!.json));assert.deepEqual(pending.memoryIds,[]);assert.deepEqual(pending.evidenceIds,[],'local native arguments are not delivered originals');assert.equal(reviewCalls,0);
- accepted.resolve();await integration;
- const state=node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation')!;assert.equal(state.error,undefined);assert.equal(state.active,undefined);assert.equal(state.lastRun?.id,request.json().id);assert.equal(nativeCalls,1);assert.equal(reviewCalls,1);
- const delivered=JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_integration_deliveries').get()!.json));assert.deepEqual(delivered.memoryIds,[memory.id]);assert.deepEqual(delivered.evidenceIds,[original.id]);
 });

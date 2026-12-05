@@ -24,10 +24,10 @@ test('owner stop remains stopping and retains the cutover tail until the cancell
   assert.equal(initial.admission.running,1);
   const stop=await node.app.inject({method:'POST',url:'/api/memory-spaces/default/binding/stop',headers,payload:{operationId:randomUUID(),expectedRevision:initial.revision}});
   assert.equal(stop.statusCode,200);assert.equal(stop.json().admission.state,'stopping');assert.equal(stop.json().admission.running,1);
-  assert.ok(node.memoryBindings.pendingTail()>0,'a revoked grant is not proof that its native transport stopped');
+  assert.ok(node.memoryBindingControl.port.pendingTail()>0,'a revoked grant is not proof that its native transport stopped');
   release();await running;
   const settled=(await node.app.inject({method:'GET',url:'/api/memory-spaces/default/binding',headers})).json();
-  assert.equal(settled.admission.state,'paused');assert.equal(settled.admission.running,0);assert.equal(node.memoryBindings.pendingTail(),0);
+  assert.equal(settled.admission.state,'paused');assert.equal(settled.admission.running,0);assert.equal(node.memoryBindingControl.port.pendingTail(),0);
 });
 
 for(const localCleanup of [true,false])test(`automatic stop rolls back a tail SQL failure, then ${localCleanup?'aborts only after commit':'fences late review without local cleanup'} and survives restart`,async t=>{

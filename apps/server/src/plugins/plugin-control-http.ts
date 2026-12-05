@@ -1,7 +1,7 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
+import type {MemoryBindingView} from '@mote/shared';
 import type {PluginCenter} from '../plugin-center.js';
-import type {MemoryBindings} from '../memory-bindings.js';
 import type {MemoryAutomation} from '../memory-automation.js';
 import {PluginHostError} from '@mote/plugin-host';
 import {StoreError} from '../evidence-store.js';
@@ -9,7 +9,7 @@ import {sendConditionalJson} from '../http-etag.js';
 
 export interface PluginControlHttpDeps {
   plugins: PluginCenter;
-  bindings: Pick<MemoryBindings,'view'|'prepare'|'action'>;
+  bindings: { view(): MemoryBindingView };
   automation: Pick<MemoryAutomation,'command'>;
   owner: (request: FastifyRequest) => void;
 }
@@ -51,7 +51,4 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
   app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, bindings.view()); });
   for (const action of ['pause', 'resume', 'stop'] as const)
     app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); automation.command(action, request.body); return bindings.view(); });
-  app.post('/api/memory-spaces/default/binding/prepare', async request => { owner(request); return bindings.prepare(request.body); });
-  for (const action of ['activate', 'retry', 'cancel'] as const)
-    app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); return bindings.action(action, request.body); });
 }

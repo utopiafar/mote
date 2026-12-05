@@ -15,7 +15,6 @@ import type {QueryResult} from '@mote/shared';
 import {httpMemoryRequestCapacity,memoryRequestUsage} from '../src/memory-request-budget.js';
 import {requestMemoryIntegration} from '../src/memory-integration.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
-import {MemoryProviderError} from '../src/memory-provider-contract.js';
 
 const ref=(name:string,version='1')=>({id:'fixture.'+name,version});
 const integrate={...ref('integrator'),input:'memory-cards@1',output:'memory-candidates@1',permissions:['memory.read','evidence.read'],prompt:'GENERATED_INTEGRATOR_1'};
@@ -183,15 +182,6 @@ test('an integration that actually received originals may complete with no new r
  const f=await fixture(t),{products}=await f.add('diary');f.control.reject=true;await f.queue(products.map(m=>m.id));await f.node.lifecycle.tick();
  const phases=()=>f.calls.map(call=>call.traceContext?.phase);
  assert.deepEqual(phases(),['extract','review']);assert.equal(f.products().length,0);assert.equal(f.view().active,undefined);await f.node.lifecycle.tick();assert.deepEqual(phases(),['extract','review']);
-});
-
-test('unsupported native input remains an explicit integration failure without automatic model replay after restart',async t=>{
- const f=await fixture(t),{products}=await f.add('generated-native-unsupported');let preparations=0;
- f.node.memoryPipeline.nativeStages.prepare=async()=>{preparations++;throw new MemoryProviderError('unsupported_input','Generated unsupported native visual parent');};
- await f.queue(products.map(memory=>memory.id));await f.node.lifecycle.tick();
- assert.equal(preparations,1);assert.equal(f.calls.length,0);assert.equal(f.view().error,'memory_provider_unsupported_input');assert.equal(f.view().manualRetryRequired,true);assert.equal(f.view().retryAt,undefined);assert.equal(f.products().length,0);
- assert.equal(f.node.executor.get('lifecycle:'+f.view().active!.id)?.error,'memory_provider_unsupported_input','the executor keeps the same typed cause');
- await f.node.lifecycle.tick();assert.equal(preparations,1);await f.restart();await f.node.lifecycle.tick();assert.equal(f.calls.length,0,'restart preserves the permanent input failure instead of silently switching to the built-in model');assert.equal(f.view().error,'memory_provider_unsupported_input');assert.equal(f.view().manualRetryRequired,true);
 });
 
 test('maximum declared strategy and card inputs fit the Agent question contract for both phases',async t=>{

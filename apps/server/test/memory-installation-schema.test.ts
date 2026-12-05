@@ -5,35 +5,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {constants,DatabaseSync} from 'node:sqlite';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
-import {ExecutionEngine} from '../src/execution-engine.js';
-import {MemoryNativeStages} from '../src/memory-native-stages.js';
 import {MemoryStore} from '../src/memory.js';
 import {Conversations} from '../src/conversations.js';
 import {MemoryLifecycle,defaultLifecycleSettings,projectMemoryLifecycleSettings,storedMemoryLifecycleSettings,memoryLifecycleSchemaInstallation} from '../src/memory-lifecycle.js';
-import {MemoryPublication,type MemoryPublicationBindingPort} from '../src/plugins/memory-publication.js';
-import {memoryPublicationSchemaInstallation} from '../src/plugins/memory-publication-schema.js';
 import {installSchemaPlan} from '../src/schema-installation.js';
-
-test('native stage installation rolls back a real late index failure and retries on the same borrowed store and engine',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-memory-installation-'));
-  const store=new Store(directory,{}),engine=new ExecutionEngine(store);
-  let native:MemoryNativeStages|undefined;
-  t.after(async()=>{await native?.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  store.db.prepare('INSERT INTO settings VALUES(?,?)').run('generated-history','retained');
-  store.db.exec('CREATE TABLE memory_engine_stage_checkpoint(generated TEXT)');
-  const schema=()=>store.db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-  const before=schema();
-  assert.throws(()=>new MemoryNativeStages(store,engine,{settle:async()=>{}}),/already a table named memory_engine_stage_checkpoint/);
-  assert.deepEqual(schema(),before,'a failed native installation must not retain its earlier tables');
-  assert.equal(store.db.isTransaction,false);
-  store.db.exec('DROP TABLE memory_engine_stage_checkpoint');
-  native=new MemoryNativeStages(store,engine,{settle:async()=>{}});
-  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('memory_engine_stage_cleanups','memory_engine_stage_drafts','memory_engine_stage_checkpoint')").get()?.n,3);
-  assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-history')?.value,'retained');
-  await native.close();
-  assert.equal(engine.closed,false,'native stage cleanup must not close its borrowed engine');
-  assert.equal(store.db.prepare('SELECT 1 alive').get()?.alive,1);
-});
 
 function fixture(t:test.TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-memory-installation-'));
@@ -103,54 +78,6 @@ for(const nested of [false,true])test(`lifecycle projection failure rolls back r
   finally{await lifecycle.close();}
 });
 
-for(const nested of [false,true])test(`publication installation rolls back its last dynamic retirement trigger failure${nested?' inside the caller transaction':''} before publishing collaborators`,async t=>{
-  const {store,memories,schema,history,beforeClose}=fixture(t);
-  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_plan_binding'").get(),undefined,'publication installation must not gain an eager binding-table prerequisite');
-  const references=()=>[];
-  const bindings={binding:()=>({planId:'mote.builtin',generation:1}),plugins:{references},assertNewManualWork:()=>{}} as unknown as MemoryPublicationBindingPort;
-  let publication:MemoryPublication|undefined;
-  beforeClose(async()=>{await publication?.close();});
-  const before=schema();
-  if(nested)store.db.exec("BEGIN;INSERT INTO settings VALUES('generated-caller','retained')");
-  denyTrigger(store.db,'memory_owner_mutations_private_retired_update');
-  assert.throws(()=>new MemoryPublication(store,memories,bindings,undefined,{autostart:false}),sqliteFailure(/not authorized/));
-  store.db.setAuthorizer(null);
-  assert.equal(schema(),before,'the last dynamic trigger must roll back every preceding publication table and trigger');
-  assert.equal(store.db.isTransaction,nested);history();
-  assert.equal(bindings.stageMigrationRecord,undefined);assert.equal(bindings.migrationActivated,undefined);assert.equal(bindings.plugins.references,references);
-  publication=new MemoryPublication(store,memories,bindings,undefined,{autostart:false});
-  assert.equal(typeof bindings.stageMigrationRecord,'function');
-  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name='memory_owner_mutations_private_retired_update'").get()?.n,1);
-  await publication.close();publication=undefined;
-  if(nested){
-    assert.equal(store.db.prepare("SELECT value FROM settings WHERE key='generated-caller'").get()?.value,'retained');
-    store.db.exec('ROLLBACK');assert.equal(schema(),before);
-    publication=new MemoryPublication(store,memories,bindings,undefined,{autostart:false});
-  }
-  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('memory_publications','memory_publication_outputs','memory_provider_writes','memory_owner_mutations','memory_provider_erases','memory_provider_evidence_revocations','memory_publication_dependencies','memory_publication_retirements')").get()?.n,8);
-  assert.equal(store.db.isTransaction,false);history();
-  await publication?.close();publication=undefined;
-  assert.equal(store.db.prepare('SELECT 1 alive').get()?.alive,1);
-});
-
-test('native stage installation uses a savepoint, preserves caller writes and reinstalls after an outer rollback',async t=>{
-  const {store,schema,history,beforeClose}=fixture(t),engine=new ExecutionEngine(store);
-  let native:MemoryNativeStages|undefined;
-  beforeClose(async()=>{await native?.close();await engine.close();});
-  store.db.exec('CREATE TABLE memory_engine_stage_checkpoint(generated TEXT)');
-  const before=schema();
-  store.db.exec("BEGIN;INSERT INTO settings VALUES('generated-caller','retained')");
-  assert.throws(()=>new MemoryNativeStages(store,engine,{settle:async()=>{}}),sqliteFailure(/already a table named memory_engine_stage_checkpoint/));
-  assert.equal(schema(),before);assert.equal(store.db.isTransaction,true);history();
-  assert.equal(store.db.prepare("SELECT value FROM settings WHERE key='generated-caller'").get()?.value,'retained');
-  store.db.exec('DROP TABLE memory_engine_stage_checkpoint');native=new MemoryNativeStages(store,engine,{settle:async()=>{}});
-  assert.equal(store.db.isTransaction,true);await native.close();native=undefined;
-  store.db.exec('ROLLBACK');assert.equal(schema(),before);
-  store.db.exec('DROP TABLE memory_engine_stage_checkpoint');native=new MemoryNativeStages(store,engine,{settle:async()=>{}});
-  assert.equal(store.db.isTransaction,false);history();await native.close();native=undefined;
-  assert.equal(engine.closed,false);assert.equal(store.db.prepare('SELECT 1 alive').get()?.alive,1);
-});
-
 test('early lifecycle projection stays independent and rolls back a failed seed or the caller transaction before retry',()=>{
   const db=new DatabaseSync(':memory:'),store={db} as Store,settings=structuredClone(defaultLifecycleSettings);
   settings.consolidation.enabled=false;
@@ -171,10 +98,8 @@ test('early lifecycle projection stays independent and rolls back a failed seed 
 test('Memory runtime plans check only their actual external trigger targets before any DDL',()=>{
   const db=new DatabaseSync(':memory:');
   try{
-    for(const installation of [memoryLifecycleSchemaInstallation,memoryPublicationSchemaInstallation]){
-      assert.throws(()=>installSchemaPlan(db,[installation]),new RegExp(installation.owner+' schema requires memory object\\(s\\): table:memories'));
-      assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all(),[]);assert.equal(db.isTransaction,false);
-    }
+    assert.throws(()=>installSchemaPlan(db,[memoryLifecycleSchemaInstallation]),/memory-lifecycle schema requires memory object\(s\): table:memories/);
+    assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all(),[]);assert.equal(db.isTransaction,false);
     db.exec('CREATE TABLE memories(id TEXT PRIMARY KEY,json TEXT NOT NULL)');
     const before=db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').all();
     assert.throws(()=>installSchemaPlan(db,[memoryLifecycleSchemaInstallation]),/memory-lifecycle schema requires conversation object\(s\): table:conversations/);

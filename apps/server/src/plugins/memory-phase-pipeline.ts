@@ -26,8 +26,6 @@ export const memoryPhasePipelineContribution={
   requires:[
     {kind:'service',id:centralServices.memoryStrategies.id,version:'1.0.0'},
     {kind:'service',id:centralServices.memoryBindingControl.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryProviderAdapters.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryStagePublication.id,version:'1.0.0'},
   ],
   provides:[{kind:'service' as const,id:centralServices.memoryPhase.id,apiVersion:centralServices.memoryPhase.apiVersion,cardinality:'single' as const}],
 } as const satisfies ManifestContribution;

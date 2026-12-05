@@ -213,8 +213,6 @@
   "整理记忆": "Organize memories",
   "工具调用修复次数已耗尽，本次任务已停止。": "Tool-call repairs are exhausted. This task stopped.",
   "模型输出未通过业务校验，当前对话内修复后仍不合规。": "The model output failed business validation after in-conversation repair.",
-  "外部正文与检索模块（官方 Memory 配方）": "External text and retrieval module (official Memory recipe)",
-  "外部完整引擎（官方 Memory 配方）": "External full engine (official Memory recipe)",
   "Notion 只读": "Notion read-only",
   "只读归档已选择的页面或数据库（官方连接器）": "Read-only archive of selected pages or databases (official connector)",
   "Slack 归档": "Slack archive",

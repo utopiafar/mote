@@ -71,7 +71,9 @@ function assertSupportedManifest(manifest:PluginManifest){
     const surfaces=new Set(contributions.map(contribution=>contribution.surface));
     // Central activates ingress and processing service packages only.
     if((!surfaces.has('ingress')&&!surfaces.has('processing'))||contributions.some(declaration=>!['ingress','processing'].includes(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
+    return;
   }
+  if(!manifest.capabilities.length||!manifest.capabilities.every(value=>value==='calendar.manage'))throw new StoreError('This release requires a Memory worker runtime that this host does not provide',422);
 }
 
 /** Resolve one catalog-declared repository-relative directory. The caller can
