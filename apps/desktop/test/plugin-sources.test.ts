@@ -10,13 +10,8 @@ import {sourceConnectionBinding} from '../src/login-session';
 import {sourceHash} from '../src/source-sync';
 import {sourceState} from '../src/source-state-store';
 import * as localVolume from '../src/local-volume';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {
-  createSourcesPlugin,sourcesChannels,sourcesReadCapability,sourcesWriteCapability,
-} from '../src/plugins/sources';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createSourcesPlugin, sourcesChannels} from '../src/plugins/sources';
 
 const makeRouter = () => {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -60,8 +55,8 @@ it('keeps source checkpoints and revision cursors continuous against real Centra
   if(!await localVolume.localVolumeIdentity(sourceRoot))vi.spyOn(localVolume,'localVolumeIdentity').mockResolvedValue('apfs:generated-volume');
 
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [sourcesReadCapability, sourcesWriteCapability]);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7, 'main');
   const plugin = createSourcesPlugin({
     directory: join(clientDirectory, 'local-sources'),
     settings: () => config,
@@ -73,10 +68,7 @@ it('keeps source checkpoints and revision cursors continuous against real Centra
   vi.spyOn((plugin.manager as any).watcher, 'setTargets').mockResolvedValue(undefined);
   try {
     await plugin.initialize();
-    await plugin.register({
-      host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-      mainSenderId: 7, trustedMain: () => undefined,
-    } as BuiltinPluginContext);
+    await plugin.register({host, pageUrl});
 
     const selection = await okValue(fake.invoke(sourcesChannels.select, view(7), ['directory'])) as {canceled: boolean; selectionId?: string};
     expect(selection.canceled).toBe(false);

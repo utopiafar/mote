@@ -3,7 +3,7 @@ import {matterTemplateSchema,workspaceRequestSchema,workspaceTemplateSchema,work
   type MatterDetail,type QueryScope,type WorkspaceRequest,type WorkspaceView} from '@mote/shared';
 import {parseUiContribution,strictDataObject} from '@mote/shared/plugin-ui';
 import {moteText} from '@mote/shared/i18n';
-import {DeclarativeView,DeclarativeViewSession,parseDeclarativeView} from '../plugin-host/declarative-view';
+import {DeclarativeView,DeclarativeViewSession,parseDeclarativeView} from '../declarative-view';
 import type {Api} from '../api';
 import type {PageProps} from '../features/types';
 import {useResource} from '../useResource';

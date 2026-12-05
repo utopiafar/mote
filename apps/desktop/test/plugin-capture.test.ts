@@ -7,14 +7,9 @@ import {randomUUID} from 'node:crypto';
 import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
 import type {Status} from '../src/contracts';
-import {
-  captureChannels,captureReadCapability,captureWriteCapability,createCapturePlugin,createCaptureStages,type CapturePlugin,
-} from '../src/plugins/capture';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {captureChannels, createCapturePlugin, createCaptureStages, type CapturePlugin} from '../src/plugins/capture';
 import {event} from './fixtures';
 
 const mocks = vi.hoisted(() => ({
@@ -91,11 +86,8 @@ const createPlugin = (queue: DurableQueue, settings: ReturnType<typeof defaultCo
   return plugin;
 };
 
-const register = async (current: CapturePlugin, host: DesktopPluginHost, mainSenderId = 7) => {
-  await current.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+const register = async (current: CapturePlugin, host: DesktopIpcHost) => {
+  await current.register({host, pageUrl});
 };
 
 describe('capture plugin lifecycle', () => {
@@ -117,8 +109,8 @@ describe('capture plugin lifecycle', () => {
     expect(power.listenerCount('resume')).toBe(1);
 
     const fake = makeRouter();
-    const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-    host.registerWindow(7, 'main', [captureReadCapability, captureWriteCapability]);
+    const host = new DesktopIpcHost(fake.router);
+    host.registerWindow(7, 'main');
     await register(current, host);
     expect(fake.has(captureChannels.reviewPending)).toBe(true);
     expect(await okValue(fake.invoke(captureChannels.reviewPending, view()))).toEqual([]);
@@ -127,7 +119,7 @@ describe('capture plugin lifecycle', () => {
     const stopped = await okValue(fake.invoke(captureChannels.stop, view())) as Status;
     expect(stopped.running).toBe(false);
 
-    expect(host.stopScope('mote.capture')).toEqual([]);
+    await host.requestQuit();
     expect(collector.uploadTimer).toBeUndefined();
     expect(collector.heartbeatTimer).toBeUndefined();
     expect(power.listenerCount('lock-screen')).toBe(0);
@@ -176,8 +168,8 @@ describe('capture plugin Central consumer', () => {
     const queue = new DurableQueue(join(clientDirectory, 'queue'), settings, createCaptureStages());
     await queue.initialize();
     const fake = makeRouter();
-    const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-    host.registerWindow(7, 'main', [captureReadCapability, captureWriteCapability]);
+    const host = new DesktopIpcHost(fake.router);
+    host.registerWindow(7, 'main');
     const current = createPlugin(queue, settings);
     await register(current, host);
     try {

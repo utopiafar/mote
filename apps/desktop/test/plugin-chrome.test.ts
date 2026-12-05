@@ -6,13 +6,10 @@ import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {dirname,join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {createChromePlugin,chromeChannels,chromeManageCapability,chromeReadCapability} from '../src/plugins/chrome';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createChromePlugin, chromeChannels} from '../src/plugins/chrome';
 import {CHROME_EXTENSION_ID,CHROME_NATIVE_HOST} from '../src/chrome-constants';
 import {chromeNativeHostManifestPath} from '../src/chrome-registration';
-import type {BuiltinPluginContext} from '../src/plugins/index';
 
 const makeRouter = () => {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -68,12 +65,9 @@ it('unregisters the native messaging host and rejects extension messages when th
   expect(plugin.provider).toBeDefined();
 
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [chromeReadCapability, chromeManageCapability]);
-  await plugin.register({
-    host, pageUrl, ipcMain: {} as never, appVersion: 'generated', mainWindow: {} as never,
-    mainSenderId: 7, trustedMain: () => undefined,
-  } as BuiltinPluginContext);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7, 'main');
+  await plugin.register({host, pageUrl});
 
   const receipt = await okValue(fake.invoke(chromeChannels.setup, view(7))) as {
     extensionId: string; extensionDirectory: string; manifestPath: string;
@@ -117,11 +111,9 @@ it('unregisters the native messaging host and rejects extension messages when th
     const timer = setTimeout(() => reject(Error('Extension relay stayed open')), 3000);
     peer.once('close', () => { clearTimeout(timer); resolve(); });
   });
-  expect(host.stopScope('mote.chrome')).toEqual([]);
-  // Stopping the scope unregisters synchronously; the relay then finishes closing.
+  await host.requestQuit();
   expect(existsSync(receipt.manifestPath)).toBe(false);
   expect(fake.has(chromeChannels.setup)).toBe(false);
-  await plugin.close();
   await closed;
 
   expect(existsSync(join(directory,'chrome-bridge.json'))).toBe(false);

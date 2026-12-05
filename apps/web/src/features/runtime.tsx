@@ -78,7 +78,7 @@ export function FeatureActions({position,...props}:ViewProps&{position:'card'|'d
 // inline buttons issued — nothing is relabeled or guessed.
 import type { PluginInstanceView } from '@mote/shared';
 import type { UiContributionDescriptor } from '@mote/shared/plugin-ui';
-import { parseDeclarativeView, DeclarativeViewSession, DeclarativeView } from '../plugin-host/declarative-view';
+import { parseDeclarativeView, DeclarativeViewSession, DeclarativeView } from '../declarative-view';
 import { createElement, useMemo } from 'react';
 import { Loading } from '../Loading';
 

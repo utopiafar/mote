@@ -37,22 +37,20 @@ async function audio(f:Awaited<ReturnType<typeof fixture>>,connection:()=>Return
 import {JSDOM} from 'jsdom';
 import {readFileSync} from 'node:fs';
 import {createContentLibraryUi} from '../src/content-library-ui';
-import {createLibraryWorkspacePlugin,libraryReadCapability,libraryWriteCapability,memoryReadCapability,libraryWorkspaceChannels} from '../src/plugins/library-workspace';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry';
-import type {BuiltinPluginContext} from '../src/plugins';
+import {createLibraryWorkspacePlugin,libraryWorkspaceChannels} from '../src/plugins/library-workspace';
+import {DesktopIpcHost} from '../src/ipc-host';
 import type {DesktopApi,Status,Config} from '../src/contracts';
 
 async function reader(f:Awaited<ReturnType<typeof fixture>>,initialQueue:DurableQueue,initialMeetings:MeetingRecordingManager,history?:SyncHistory){
  let config=f.config,generation=0,currentQueue=initialQueue,shutdown=async()=>{},invoke:(channel:string,args:unknown[],role?:'main'|'quick-note')=>Promise<any>,destination=join(f.directory,'owner-saved.wav');
  const manager=await sources(f,join(f.directory,'sources'),true);
  const install=async(queue:DurableQueue,meetings:MeetingRecordingManager)=>{
-  currentQueue=queue;const handlers=new Map<string,Function>(),host=new DesktopPluginHost({router:{handle:(channel,listener)=>{handlers.set(channel,listener);},removeHandler:channel=>{handlers.delete(channel);}},native:new NativeProviderRegistry('mac')});
+  currentQueue=queue;const handlers=new Map<string,Function>(),host=new DesktopIpcHost({handle:(channel,listener)=>{handlers.set(channel,listener);},removeHandler:channel=>{handlers.delete(channel);}});
   shutdown=()=>host.requestQuit().then(()=>{});
-  host.registerWindow(7,'main',[libraryReadCapability,libraryWriteCapability,memoryReadCapability]);host.registerWindow(8,'quick-note',[libraryReadCapability]);
+  host.registerWindow(7,'main');host.registerWindow(8,'quick-note');
   const plugin=createLibraryWorkspacePlugin({settings:()=>config,generation:()=>generation,queue,meetings,sources:()=>manager,syncHistory:history??{receivedCapture:()=>undefined},selectOriginalDestination:async()=>destination});
-  await plugin.register({host,pageUrl:'file:///generated/readback.html',ipcMain:{} as never,appVersion:'generated',mainWindow:{} as never,mainSenderId:7,trustedMain:()=>undefined} as BuiltinPluginContext);
-  invoke=async(channel,args,role='main')=>{const result=await handlers.get(channel)!({senderId:role==='main'?7:8,frameIsMain:true,windowRole:role,frameUrl:'file:///generated/readback.html'},args);if(!result.ok)throw Error(result.error.message);return result.value;};
+  await plugin.register({host,pageUrl:'file:///generated/readback.html'});
+  invoke=async(channel,args,role='main')=>{const result=await handlers.get(channel)!({senderId:role==='main'?7:8,frameIsMain:true,windowRole:role,frameUrl:'file:///generated/readback.html'},args);if(!result.ok)throw Error(result.denial);return result.value;};
  };
  await install(initialQueue,initialMeetings);
  const dom=new JSDOM(readFileSync(new URL('../src/index.html',import.meta.url),'utf8'),{url:'file:///generated/readback.html',pretendToBeVisual:true});

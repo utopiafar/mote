@@ -11,18 +11,19 @@ import {parseSemanticProducts} from '../../../apps/server/src/semantic-extractio
 import {EvidenceStore as Store,sha256} from '../../../apps/server/src/evidence-store.js';
 import {ExecutionEngine} from '../../../apps/server/src/execution-engine.js';
 import {PluginCenter} from '../../../apps/server/src/plugin-center.js';
+import {testPluginControl} from '../../../apps/server/test/fixtures/plugin-storage.js';
 import {GitHubPluginReleases,type PluginManifest,type PluginReleaseTransport} from '../../../apps/server/src/plugin-release.js';
 import {instanceCommandActions,pluginInstanceDescriptor,pluginInstanceInvoker,pluginInstanceSpec} from '../../../apps/web/src/features/runtime.js';
-import {DeclarativeViewSession} from '../../../apps/web/src/plugin-host/declarative-view.js';
+import {DeclarativeViewSession} from '../../../apps/web/src/declarative-view.js';
 
-const worker=`export async function createMemoryProvider(){return {async health(){return {providerId:'generated',version:'1',ready:true,verified:{},problems:[]};},async read(){return null;},async search(){return [];},async export(){return [];},async put(){return {state:'applied'};},async remove(){return {state:'removed'};},async close(){}};}`;
+const serviceEntry=`export const connector={apiVersion:1,id:'generated-assistant-contract',statusKey:'generated-assistant-contract',sourceKinds:[{kind:'generated.assistant-contract',capabilities:{lifecycle:'external-push',discovery:'explicit-selection',listening:'none',readOriginal:'none',synchronization:'push-only',externalWrite:false}}],create(){return {status:()=>({ready:true})};}};export default connector;\n`;
 async function waitFor(check:()=>boolean){const deadline=Date.now()+5000;while(!check()){assert.ok(Date.now()<deadline,'generated plugin state did not settle');await delay(5);}}
 
 test('real plugin states expose exactly the executable declarative instance actions',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-assistant-contract-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const archive=zipSync({'provider.mjs':strToU8(worker)}),repository='generated-fixture/adapter',tag='v1.0.0';
-  const manifest:PluginManifest={schemaVersion:1,id:'generated.assistant-contract',name:'Generated',version:'1.0.0',runtime:'worker',entry:'provider.mjs',archive:{asset:'adapter.zip',sha256:sha256(archive)},capabilities:['repository'],configuration:[{id:'label',label:'Label',type:'text',required:true}],dependencies:[],access:['Generated only']};
+  const archive=zipSync({'service.mjs':strToU8(serviceEntry)}),repository='generated-fixture/adapter',tag='v1.0.0';
+  const manifest:PluginManifest={schemaVersion:1,id:'generated.assistant-contract',name:'Generated',version:'1.0.0',runtime:'service',entry:'service.mjs',archive:{asset:'adapter.zip',sha256:sha256(archive)},contributions:[{id:'generated.assistant-contract.ingress',version:'1',surface:'ingress',runtime:'service',entry:'service.mjs',capabilities:['source.connector']}],capabilities:['source.connector'],configuration:[{id:'label',label:'Label',type:'text',required:true}],dependencies:[],access:['Generated only']};
   const base=`https://github.com/${repository}/releases/download/${tag}/`;
   const transport:PluginReleaseTransport=async url=>{
     if(url.endsWith(`/releases/tags/${tag}`))return {bytes:strToU8(JSON.stringify({tag_name:tag,draft:false,assets:[{name:'mote-plugin.json',browser_download_url:base+'mote-plugin.json'},{name:'adapter.zip',browser_download_url:base+'adapter.zip'}]}))};
@@ -32,8 +33,9 @@ test('real plugin states expose exactly the executable declarative instance acti
     throw Error('Unexpected generated transport request');
   };
   const store=new Store(dir),executor=new ExecutionEngine(store,()=>Date.now());
-  const plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(dir,'packages'),transport));
-  plugins.probe=async()=>({capabilities:[{id:'repository',state:'verified'}],issues:[]});
+  const plugins=new PluginCenter(store,executor,new GitHubPluginReleases(join(dir,'packages'),transport),testPluginControl(store));
+  const activeConnectors=new Set<string>();
+  plugins.connectorHost={install:async m=>{activeConnectors.add(m.id);},stop:async id=>{activeConnectors.delete(id);},restart:async id=>{activeConnectors.add(id);},inventory:()=>[...activeConnectors].map(id=>({id,active:true}))};
   t.after(async()=>{await executor.close();await plugins.close();store.close();});
   const preview=await plugins.resolve({repository,tag});
   plugins.install({previewId:preview.id,operationId:randomUUID(),expectedRevision:plugins.revision()});
@@ -61,7 +63,7 @@ test('real plugin states expose exactly the executable declarative instance acti
   await exercise('check');
   await waitFor(()=>plugins.instanceView(instance.id).observed==='ready');
   await exercise('enable');
-  await waitFor(()=>plugins.instanceView(instance.id).desired===true);
+  await waitFor(()=>plugins.instanceView(instance.id).desired===true&&plugins.instanceView(instance.id).observed==='ready');
   await exercise('disable');
   await waitFor(()=>plugins.instanceView(instance.id).desired===false);
   assert.equal(pluginInstanceCommandSchema.safeParse({id:'unknown',apiVersion:'1'}).success,false);

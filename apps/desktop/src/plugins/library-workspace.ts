@@ -17,11 +17,7 @@ import type {DurableQueue} from '../queue';
 import type {LocalSourceManager} from '../source-manager';
 import type {SyncHistory} from '../sync-history';
 import {libraryWorkspaceChannels} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
-
-/** Owner services split by evidence domain and local mutation authority. */
-export const libraryReadCapability = 'library.read';
-export const libraryWriteCapability='library.write';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
 export {libraryWorkspaceChannels};
 
@@ -37,7 +33,7 @@ export interface LibraryWorkspaceOptions {
   readonly guard?: () => void;
 }
 
-export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): BuiltinDesktopPlugin {
+export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): DesktopModule {
   let scopeSignal:AbortSignal|undefined;
   const active=()=>{options.guard?.();if(scopeSignal?.aborted)throw Error('Library authorization ended');};
   // A read that started against an older connection is never projected as the
@@ -65,94 +61,87 @@ export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): 
   };
   return {
     id: 'mote.library-workspace',
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({
-        instanceId: 'mote.library-workspace',
-        capabilities: [libraryReadCapability,libraryWriteCapability],
-      });
-      scopeSignal=scope.signal;
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl]};
-        const register = (channel: string, capability: string, handler: (args: readonly unknown[]) => unknown) =>
-          plugin.registerIpc({channel, capability, windowRoles: ['main'], callerCapability: capability, roleFrameUrls}, (_view, args) => handler(args));
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      scopeSignal=host.signal;
+      const roleFrameUrls = {main: [pageUrl]};
+      const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
+        host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));
 
-        register(libraryWorkspaceChannels.contentCentral, libraryReadCapability, args =>
-          withConnection(config => centralContentPage(config, args[0] as string | undefined, args[1] as string | undefined)));
-        register(libraryWorkspaceChannels.contentCentralDetail, libraryReadCapability, args =>
-          withConnection((config,authorize) => {
-            const [id, offset, image] = args;
-            if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)
-              || offset !== undefined && (!Number.isSafeInteger(offset) || Number(offset) < 0)) throw Error('Invalid content reference');
+      register(libraryWorkspaceChannels.contentCentral, args =>
+        withConnection(config => centralContentPage(config, args[0] as string | undefined, args[1] as string | undefined)));
+      register(libraryWorkspaceChannels.contentCentralDetail, args =>
+        withConnection((config,authorize) => {
+          const [id, offset, image] = args;
+          if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)
+            || offset !== undefined && (!Number.isSafeInteger(offset) || Number(offset) < 0)) throw Error('Invalid content reference');
+          return readCentralContent(config, {
+            key: id, captureId: id, source: 'file', title: '', observedAt: '', outcome: 'received', firstReceipt: false,
+          }, Number(offset ?? 0), image === true,authorize);
+        }));
+      register(libraryWorkspaceChannels.contentLocal, args => local(() =>
+        localContentPage(options.queue,sources(),args[0] as number|undefined,args[1] as string|undefined,undefined,args[2] as boolean|undefined,meetingItems(),args[3] as number|undefined)));
+      register(libraryWorkspaceChannels.contentLocalDetail, args =>
+        withConnection(async(config,authorize) => {
+          const key = args[0], image = args[1];
+          if(typeof key!=='string'||key.length>160||image!==undefined&&typeof image!=='boolean')throw Error('Invalid content reference');
+          if(key.startsWith('meeting:'))return meetingDetail(key.slice(8));
+          const record=key.startsWith('queue:')?options.queue.recordForHistory(key.slice(6)):undefined;
+          if(record?.localContentRelease){
+            if(record.localContentRelease.pending)return localContentDetail(options.queue,sources(),key,image as boolean|undefined);
+            originalOrigin(record.archiveAcknowledgment?.origin,config);const marker=record.localContentRelease.at;
+            const current=()=>{authorize();if(options.queue.recordForHistory(record.event.id)?.localContentRelease?.at!==marker)throw Error('Local record changed');};
+            return {...await readCentralContent(config,{key,captureId:record.event.id,source:record.event.source,title:'',observedAt:record.event.capturedAt,outcome:'received',firstReceipt:false},0,image===true,current),localContentRelease:record.localContentRelease};
+          }
+          return localContentDetail(options.queue,sources(),key,image as boolean|undefined).then(value=>{authorize();if(record&&options.queue.recordForHistory(record.event.id)?.localContentRelease)throw Error('Local record changed');return value;}).catch(async error => {
+            if (record||typeof key !== 'string') throw error;
+            const parts = key.split(':');
+            const receiptKey = parts[0] === 'queue' ? parts[1]
+              : parts[0] === 'source' ? createHash('sha256').update(`${parts[1]}\0${parts[2]}`).digest('hex') : undefined;
+            const id = receiptKey ? options.syncHistory.receivedCapture(config, receiptKey) : undefined;
+            if (!id) throw error;
             return readCentralContent(config, {
-              key: id, captureId: id, source: 'file', title: '', observedAt: '', outcome: 'received', firstReceipt: false,
-            }, Number(offset ?? 0), image === true,authorize);
-          }));
-        register(libraryWorkspaceChannels.contentLocal, libraryReadCapability, args => local(() =>
-          localContentPage(options.queue,sources(),args[0] as number|undefined,args[1] as string|undefined,undefined,args[2] as boolean|undefined,meetingItems(),args[3] as number|undefined)));
-        register(libraryWorkspaceChannels.contentLocalDetail, libraryReadCapability, args =>
-          withConnection(async(config,authorize) => {
-            const key = args[0], image = args[1];
-            if(typeof key!=='string'||key.length>160||image!==undefined&&typeof image!=='boolean')throw Error('Invalid content reference');
-            if(key.startsWith('meeting:'))return meetingDetail(key.slice(8));
-            const record=key.startsWith('queue:')?options.queue.recordForHistory(key.slice(6)):undefined;
-            if(record?.localContentRelease){
-              if(record.localContentRelease.pending)return localContentDetail(options.queue,sources(),key,image as boolean|undefined);
-              originalOrigin(record.archiveAcknowledgment?.origin,config);const marker=record.localContentRelease.at;
-              const current=()=>{authorize();if(options.queue.recordForHistory(record.event.id)?.localContentRelease?.at!==marker)throw Error('Local record changed');};
-              return {...await readCentralContent(config,{key,captureId:record.event.id,source:record.event.source,title:'',observedAt:record.event.capturedAt,outcome:'received',firstReceipt:false},0,image===true,current),localContentRelease:record.localContentRelease};
-            }
-            return localContentDetail(options.queue,sources(),key,image as boolean|undefined).then(value=>{authorize();if(record&&options.queue.recordForHistory(record.event.id)?.localContentRelease)throw Error('Local record changed');return value;}).catch(async error => {
-              if (record||typeof key !== 'string') throw error;
-              const parts = key.split(':');
-              const receiptKey = parts[0] === 'queue' ? parts[1]
-                : parts[0] === 'source' ? createHash('sha256').update(`${parts[1]}\0${parts[2]}`).digest('hex') : undefined;
-              const id = receiptKey ? options.syncHistory.receivedCapture(config, receiptKey) : undefined;
-              if (!id) throw error;
-              return readCentralContent(config, {
-                key: receiptKey!, captureId: id, source: 'file', title: '', observedAt: '', outcome: 'received', firstReceipt: false,
-                ...(parts[0] === 'source' ? {sourceId: parts[1]} : {}),
-              }, 0, image === true,authorize);
-            });
-          }));
-
-        register(libraryWorkspaceChannels.contentRelease,libraryWriteCapability,args=>withConnection(async(_config,authorize)=>{
-          const key=args[0];if(typeof key!=='string'||key.length>160)throw Error('Invalid content reference');
-          try{if(key.startsWith('queue:'))await options.queue.releaseContent(key.slice(6),authorize);
-          else if(key.startsWith('meeting:')&&options.meetings)await options.meetings.releaseContent(key.slice(8),authorize);
-          else throw Error('This is not a saved local capture');}finally{options.changed?.();}
-        }));
-        register(libraryWorkspaceChannels.contentSaveOriginal,libraryWriteCapability,args=>withConnection(async(config,authorize)=>{
-          const key=args[0];if(typeof key!=='string'||!key.startsWith('meeting:')||key.length>160||!options.meetings)throw Error('Invalid recording identity');
-          const id=key.slice(8),record=options.meetings.record(id);if(!record)throw Error('Recording unavailable');
-          const proof=options.meetings.archiveReceipt(id);
-          if((record.state==='uploaded'||record.localContentRelease)&&!proof)throw Error(moteText('本机副本已变化；尚无可读取的中央接收凭据。'));
-          const marker=record.localContentRelease?.at,current=()=>{authorize();if(options.meetings!.record(id)?.localContentRelease?.at!==marker)throw Error('Local recording changed');};
-          const destination=await options.selectOriginalDestination?.(id+(record.mimeType==='audio/wav'?'.wav':'.m4a'));current();if(!destination)return;
-          const input=record.localContentRelease?await (async()=>{originalOrigin(record.uploadOrigin,config);return readArchivedFile(config,{captureId:record.captureId!,deviceId:record.deviceId!,...proof!},current);})():await options.meetings.readOriginal(id,current);
-          await saveOriginal(destination,input,current);
+              key: receiptKey!, captureId: id, source: 'file', title: '', observedAt: '', outcome: 'received', firstReceipt: false,
+              ...(parts[0] === 'source' ? {sourceId: parts[1]} : {}),
+            }, 0, image === true,authorize);
+          });
         }));
 
-        register(libraryWorkspaceChannels.capturesBrowse, libraryReadCapability, args =>
-          withConnection(config => browseCaptures(options.queue, config, args[0] as BrowseRequest)));
-        register(libraryWorkspaceChannels.capturesDetail, libraryReadCapability, args =>
-          withConnection((config,authorize) => captureDetail(options.queue, config, args[0] as CaptureLocation, args[1] as string,authorize)));
-        register(libraryWorkspaceChannels.capturesImage, libraryReadCapability, args =>
-          withConnection((config,authorize) => captureImage(options.queue, config, args[0] as CaptureLocation, args[1] as string, args[2] as boolean,authorize)));
+      register(libraryWorkspaceChannels.contentRelease,args=>withConnection(async(_config,authorize)=>{
+        const key=args[0];if(typeof key!=='string'||key.length>160)throw Error('Invalid content reference');
+        try{if(key.startsWith('queue:'))await options.queue.releaseContent(key.slice(6),authorize);
+        else if(key.startsWith('meeting:')&&options.meetings)await options.meetings.releaseContent(key.slice(8),authorize);
+        else throw Error('This is not a saved local capture');}finally{options.changed?.();}
+      }));
+      register(libraryWorkspaceChannels.contentSaveOriginal,args=>withConnection(async(config,authorize)=>{
+        const key=args[0];if(typeof key!=='string'||!key.startsWith('meeting:')||key.length>160||!options.meetings)throw Error('Invalid recording identity');
+        const id=key.slice(8),record=options.meetings.record(id);if(!record)throw Error('Recording unavailable');
+        const proof=options.meetings.archiveReceipt(id);
+        if((record.state==='uploaded'||record.localContentRelease)&&!proof)throw Error(moteText('本机副本已变化；尚无可读取的中央接收凭据。'));
+        const marker=record.localContentRelease?.at,current=()=>{authorize();if(options.meetings!.record(id)?.localContentRelease?.at!==marker)throw Error('Local recording changed');};
+        const destination=await options.selectOriginalDestination?.(id+(record.mimeType==='audio/wav'?'.wav':'.m4a'));current();if(!destination)return;
+        const input=record.localContentRelease?await (async()=>{originalOrigin(record.uploadOrigin,config);return readArchivedFile(config,{captureId:record.captureId!,deviceId:record.deviceId!,...proof!},current);})():await options.meetings.readOriginal(id,current);
+        await saveOriginal(destination,input,current);
+      }));
 
-        register(libraryWorkspaceChannels.sourceArchivedContent, libraryReadCapability, args =>
-          withConnection(config => {
-            const [id, cursor] = args, source = sources().status().find(row => row.source.id === id)?.source;
-            if (!source || typeof id !== 'string') throw Error('Invalid source');
-            return centralSourceContentPage(config, source, cursor as string | undefined);
-          }));
-        register(libraryWorkspaceChannels.sourcePendingContent, libraryReadCapability, args =>
-          local(() => {
-            const id = args[0];
-            if (typeof id !== 'string' || !sources().status().some(row => row.source.id === id)) throw Error('Invalid source');
-            return localContentPage(options.queue, sources(), 0, undefined, id);
-          }));
-      });
-      if (!outcome.started) throw outcome.error;
+      register(libraryWorkspaceChannels.capturesBrowse, args =>
+        withConnection(config => browseCaptures(options.queue, config, args[0] as BrowseRequest)));
+      register(libraryWorkspaceChannels.capturesDetail, args =>
+        withConnection((config,authorize) => captureDetail(options.queue, config, args[0] as CaptureLocation, args[1] as string,authorize)));
+      register(libraryWorkspaceChannels.capturesImage, args =>
+        withConnection((config,authorize) => captureImage(options.queue, config, args[0] as CaptureLocation, args[1] as string, args[2] as boolean,authorize)));
+
+      register(libraryWorkspaceChannels.sourceArchivedContent, args =>
+        withConnection(config => {
+          const [id, cursor] = args, source = sources().status().find(row => row.source.id === id)?.source;
+          if (!source || typeof id !== 'string') throw Error('Invalid source');
+          return centralSourceContentPage(config, source, cursor as string | undefined);
+        }));
+      register(libraryWorkspaceChannels.sourcePendingContent, args =>
+        local(() => {
+          const id = args[0];
+          if (typeof id !== 'string' || !sources().status().some(row => row.source.id === id)) throw Error('Invalid source');
+          return localContentPage(options.queue, sources(), 0, undefined, id);
+        }));
     },
   };
 }

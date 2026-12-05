@@ -10,20 +10,18 @@ import {nativeCalendarActions} from './calendar-actions';
 import { permissionSettingsUrl, type SettingsWindow } from './permission-types';
 import { collectRecordMetadata } from './record-metadata';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, safeStorage, shell, systemPreferences, Tray } from 'electron';
-import { DesktopPluginHost, electronIpcRouter } from './plugin-host/desktop-host';
-import { NativeProviderRegistry } from './plugin-host/native-registry';
+import { DesktopIpcHost, electronIpcRouter } from './ipc-host';
 import { deviceSettingsChannels, hostChannels, pushChannels } from './desktop-ipc-channels';
-import { registerBuiltinDesktopPlugins } from './plugins';
-import { createNotesPlugin, notesReadCapability, notesWriteCapability } from './plugins/notes';
-import { createLibraryWorkspacePlugin, libraryReadCapability,libraryWriteCapability } from './plugins/library-workspace';
-import { createChromePlugin, chromeManageCapability, chromeReadCapability, type ChromePlugin } from './plugins/chrome';
-import { createSourcesPlugin, sourcesReadCapability, sourcesWriteCapability, type SourcesPlugin } from './plugins/sources';
-import { createCapturePlugin, createCaptureStages, captureReadCapability, captureWriteCapability, type CapturePlugin } from './plugins/capture';
-import { createDeviceSettingsPlugin, deviceSettingsReadCapability, deviceSettingsWriteCapability } from './plugins/device-settings';
-import { createWorkHistoryWorkspacePlugin, workHistoryReadCapability } from './plugins/work-history-workspace';
-import { createLocalStorageBackupPlugin, localStorageBackupCapability } from './plugins/local-storage-backup';
-import { createSystemToolsPlugin, systemToolsManageCapability, systemToolsReadCapability } from './plugins/system-tools';
-import { capabilityPublisherCapability, createCapabilityPublisherPlugin } from './plugins/capability-publisher';
+import { createNotesPlugin } from './plugins/notes';
+import { createLibraryWorkspacePlugin } from './plugins/library-workspace';
+import { createChromePlugin, type ChromePlugin } from './plugins/chrome';
+import { createSourcesPlugin, type SourcesPlugin } from './plugins/sources';
+import { createCapturePlugin, createCaptureStages, type CapturePlugin } from './plugins/capture';
+import { createDeviceSettingsPlugin } from './plugins/device-settings';
+import { createWorkHistoryWorkspacePlugin } from './plugins/work-history-workspace';
+import { createLocalStorageBackupPlugin } from './plugins/local-storage-backup';
+import { createSystemToolsPlugin } from './plugins/system-tools';
+import { createCapabilityPublisherPlugin } from './plugins/capability-publisher';
 import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
@@ -249,9 +247,6 @@ function updateUi(status: Status): void {
   }
 }
 
-/** Shell/window/status transport is an explicit host primitive, but it still
- * passes through the same plugin IPC authorization as business packages. */
-const hostCapability = 'host.shell';
 let registerHostIpc: (channel: string, operation: (...args: unknown[]) => unknown) => void = () => {
   throw new Error('Host IPC is not ready');
 };
@@ -261,12 +256,12 @@ let chromePlugin:ChromePlugin|undefined;
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', showWindow);
-  let pluginHost: DesktopPluginHost | undefined;
+  let ipcHost: DesktopIpcHost | undefined;
   app.on('before-quit', event => {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
-    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), pluginHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
+    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
   app.on('activate', showWindow);
@@ -436,8 +431,8 @@ else {
       sources: () => localSources!,
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
     });
-    pluginHost = new DesktopPluginHost({ router: electronIpcRouter(ipcMain, () => pluginHost!.windowFacts), native: new NativeProviderRegistry('mac') });
-    const host: DesktopPluginHost = pluginHost;
+    ipcHost = new DesktopIpcHost(electronIpcRouter(ipcMain, () => ipcHost!.windows));
+    const host: DesktopIpcHost = ipcHost;
     // The local collector is a small companion window opened from the Library
     // or tray. It keeps the trusted local preload and is never the main window.
     window = new BrowserWindow({
@@ -455,19 +450,21 @@ else {
     window.webContents.on('will-attach-webview', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     const mainSenderId = window.webContents.id;
-    host.registerWindow(mainSenderId, 'main', [hostCapability, notesReadCapability, notesWriteCapability, libraryReadCapability,libraryWriteCapability, sourcesReadCapability, sourcesWriteCapability, chromeReadCapability, chromeManageCapability, captureReadCapability, captureWriteCapability, deviceSettingsReadCapability, deviceSettingsWriteCapability, workHistoryReadCapability, localStorageBackupCapability, systemToolsReadCapability, systemToolsManageCapability, capabilityPublisherCapability]);
+    host.registerWindow(mainSenderId, 'main');
     window.once('closed', () => host.unregisterWindow(mainSenderId));
-    window.on('close', event => { if (!quitting) { event.preventDefault(); host.onMainWindowClosed(); window?.hide(); } });
+    window.on('close', event => { if (!quitting) { event.preventDefault(); window?.hide(); } });
     const trusted = (event: IpcMainInvokeEvent) => {
       if (!([window,quickNoteWindow].some(owned=>owned && !owned.isDestroyed() && event.sender===owned.webContents && event.senderFrame===owned.webContents.mainFrame && event.senderFrame?.url===(owned===quickNoteWindow?pageUrl+'#quick-note':pageUrl)))) throw new Error(moteText("请求来源不受信任"));
     };
-    await registerBuiltinDesktopPlugins({ host, appVersion: app.getVersion(), pageUrl }, [notes, library, deviceSettings, workHistory, sourcesPlugin!, chromePlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]);
+    for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, chromePlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
+      await mod.register({ host, pageUrl });
+    }
     openQuickNote=async()=>{
       if(quickNoteWindow&&!quickNoteWindow.isDestroyed()){quickNoteWindow.show();quickNoteWindow.focus();return;}
       const noteWindow=new BrowserWindow({width:580,height:466,useContentSize:true,minWidth:380,minHeight:420,title:moteText('记录'),backgroundColor:appearanceBackground(),webPreferences:{preload:join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,devTools:developmentProfile}});
       quickNoteWindow=noteWindow;
       const noteSenderId = noteWindow.webContents.id;
-      host.registerWindow(noteSenderId, 'quick-note', [hostCapability, notesReadCapability, notesWriteCapability, deviceSettingsReadCapability, deviceSettingsWriteCapability]);
+      host.registerWindow(noteSenderId, 'quick-note');
       noteWindow.webContents.setWindowOpenHandler(()=>({action:'deny'}));
       noteWindow.webContents.on('will-navigate',event=>event.preventDefault());
       noteWindow.webContents.on('will-attach-webview',event=>event.preventDefault());
@@ -481,62 +478,58 @@ else {
       [hostChannels.installedApplications]: "正在读取应用列表",
       [hostChannels.diagnosticsExport]: "正在导出诊断", [hostChannels.diagnosticsSample]: "正在读取诊断",
     };
-    const hostScope = host.createScope({instanceId: 'mote.host', capabilities: [hostCapability]});
-    const hostStarted = await host.startPlugin(hostScope, plugin => {
-      const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
-      registerHostIpc = (channel, operation) => {
-        const stage: EventStage | undefined = ({} as Record<string, EventStage>)[channel];
-        plugin.registerIpc({channel, capability: hostCapability, windowRoles: ['main', 'quick-note'], roleFrameUrls}, async (_view, args) => {
-          if (recoveryRequired && !([hostChannels.getStatus, hostChannels.storageRestart, deviceSettingsChannels.connectionStatus] as readonly string[]).includes(channel)) throw new Error(recoveryRequired);
-          const startedAt = Date.now();
-          if (stage) void events.record(stage, 'STARTED', {operation:channel});
-          try {
-            const label = operationLabels[channel];
-            const result = await (label ? backgroundJobs.run(channel, label, () => operation(...args)) : operation(...args));
-            if (stage) void events.record(stage, 'OK', { elapsedMs: Date.now() - startedAt,operation:channel });
-            return result;
-          } catch (error) {
-            if (stage) void events.record(stage, failureCode(error, stage), { elapsedMs: Date.now() - startedAt,operation:channel,errorName:safeErrorName(error) });
-            throw error;
-          } finally { if (operationLabels[channel] && !quitting) updateUi(clientStatus()); }
-        });
-      };
-      registerHostIpc(hostChannels.setAppearance, (raw: unknown) => {
-        if(raw!=='auto'&&raw!=='light'&&raw!=='dark')throw Error('Invalid appearance');
-        writeFileSync(appearanceFile+'.tmp',JSON.stringify(raw),{mode:0o600});
-        renameSync(appearanceFile+'.tmp',appearanceFile);
-        preferredAppearance=raw;nativeTheme.themeSource=raw==='auto'?'system':raw;
-        broadcastAppearance();return appearanceState();
+    const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
+    registerHostIpc = (channel, operation) => {
+      const stage: EventStage | undefined = ({} as Record<string, EventStage>)[channel];
+      host.handle({channel, windowRoles: ['main', 'quick-note'], roleFrameUrls}, async (_view, args) => {
+        if (recoveryRequired && !([hostChannels.getStatus, hostChannels.storageRestart, deviceSettingsChannels.connectionStatus] as readonly string[]).includes(channel)) throw new Error(recoveryRequired);
+        const startedAt = Date.now();
+        if (stage) void events.record(stage, 'STARTED', {operation:channel});
+        try {
+          const label = operationLabels[channel];
+          const result = await (label ? backgroundJobs.run(channel, label, () => operation(...args)) : operation(...args));
+          if (stage) void events.record(stage, 'OK', { elapsedMs: Date.now() - startedAt,operation:channel });
+          return result;
+        } catch (error) {
+          if (stage) void events.record(stage, failureCode(error, stage), { elapsedMs: Date.now() - startedAt,operation:channel,errorName:safeErrorName(error) });
+          throw error;
+        } finally { if (operationLabels[channel] && !quitting) updateUi(clientStatus()); }
       });
-      registerHostIpc(hostChannels.getStatus, () => clientStatus());
-      registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath).catch(() => []) : []);
-      registerHostIpc(hostChannels.feedback, () => shell.openExternal(githubFeedbackUrl({
-        version: app.getVersion(),
-        platform: `${process.platform === 'darwin' ? 'macOS' : currentPlatform} ${process.getSystemVersion()} · ${process.arch}`,
-        environment: moteText("桌面客户端 · {0}", ['dev', 'test', 'prod', 'default'].includes(profile.name) ? profile.name : moteText("自定义环境")),
-      })));
-      registerHostIpc(hostChannels.codingAgents, () => discoverCodingAgents());
-      registerHostIpc(hostChannels.diagnosticsSample, async () => { await diagnostics.sample(); updateUi(clientStatus()); return clientStatus(); });
-      registerHostIpc(hostChannels.storageStatistics,async()=>storageStatistics([dataDirectory,queue.directory]));
-      registerHostIpc(hostChannels.diagnosticsExport, async () => {
-        const selected = await dialog.showSaveDialog(window!, { title: moteText("导出本机数值诊断（不含内容与令牌）"), defaultPath: 'mote-diagnostics.json', filters: [{ name: 'JSON diagnostics', extensions: ['json'] }] });
-        if (selected.canceled || !selected.filePath) return { canceled: true };
-        await diagnostics.sample(); await diagnostics.exportTo(selected.filePath); return { canceled: false };
-      });
-      registerHostIpc(hostChannels.central, async (page: unknown, evidenceId: unknown,conversationId: unknown) => {
-        if (evidenceId !== undefined && typeof evidenceId !== 'string') throw new Error('Invalid evidence reference');
-        if(conversationId!==undefined&&(typeof conversationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(conversationId)))throw Error('Invalid conversation identity');
-        await showCentral(typeof page === 'string' ? page : undefined, evidenceId,undefined,conversationId);
-      });
-      registerHostIpc(hostChannels.centralWork,async (workId: unknown)=>showCentral('activity',undefined,validateCentralWorkId(workId)));
-      registerHostIpc(hostChannels.quickNote, () => openQuickNote?.());
-      registerHostIpc(hostChannels.quickNoteSize, (expanded: unknown) => {
-        if (typeof expanded !== 'boolean') throw new Error('Invalid quick-note size');
-        if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.setContentSize(quickNoteWindow.getContentSize()[0], expanded ? 594 : 466);
-      });
-      registerHostIpc(hostChannels.storageRestart, () => { app.relaunch(); app.quit(); });
+    };
+    registerHostIpc(hostChannels.setAppearance, (raw: unknown) => {
+      if(raw!=='auto'&&raw!=='light'&&raw!=='dark')throw Error('Invalid appearance');
+      writeFileSync(appearanceFile+'.tmp',JSON.stringify(raw),{mode:0o600});
+      renameSync(appearanceFile+'.tmp',appearanceFile);
+      preferredAppearance=raw;nativeTheme.themeSource=raw==='auto'?'system':raw;
+      broadcastAppearance();return appearanceState();
     });
-    if (!hostStarted.started) throw hostStarted.error;
+    registerHostIpc(hostChannels.getStatus, () => clientStatus());
+    registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath).catch(() => []) : []);
+    registerHostIpc(hostChannels.feedback, () => shell.openExternal(githubFeedbackUrl({
+      version: app.getVersion(),
+      platform: `${process.platform === 'darwin' ? 'macOS' : currentPlatform} ${process.getSystemVersion()} · ${process.arch}`,
+      environment: moteText("桌面客户端 · {0}", ['dev', 'test', 'prod', 'default'].includes(profile.name) ? profile.name : moteText("自定义环境")),
+    })));
+    registerHostIpc(hostChannels.codingAgents, () => discoverCodingAgents());
+    registerHostIpc(hostChannels.diagnosticsSample, async () => { await diagnostics.sample(); updateUi(clientStatus()); return clientStatus(); });
+    registerHostIpc(hostChannels.storageStatistics,async()=>storageStatistics([dataDirectory,queue.directory]));
+    registerHostIpc(hostChannels.diagnosticsExport, async () => {
+      const selected = await dialog.showSaveDialog(window!, { title: moteText("导出本机数值诊断（不含内容与令牌）"), defaultPath: 'mote-diagnostics.json', filters: [{ name: 'JSON diagnostics', extensions: ['json'] }] });
+      if (selected.canceled || !selected.filePath) return { canceled: true };
+      await diagnostics.sample(); await diagnostics.exportTo(selected.filePath); return { canceled: false };
+    });
+    registerHostIpc(hostChannels.central, async (page: unknown, evidenceId: unknown,conversationId: unknown) => {
+      if (evidenceId !== undefined && typeof evidenceId !== 'string') throw new Error('Invalid evidence reference');
+      if(conversationId!==undefined&&(typeof conversationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(conversationId)))throw Error('Invalid conversation identity');
+      await showCentral(typeof page === 'string' ? page : undefined, evidenceId,undefined,conversationId);
+    });
+    registerHostIpc(hostChannels.centralWork,async (workId: unknown)=>showCentral('activity',undefined,validateCentralWorkId(workId)));
+    registerHostIpc(hostChannels.quickNote, () => openQuickNote?.());
+    registerHostIpc(hostChannels.quickNoteSize, (expanded: unknown) => {
+      if (typeof expanded !== 'boolean') throw new Error('Invalid quick-note size');
+      if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.setContentSize(quickNoteWindow.getContentSize()[0], expanded ? 594 : 466);
+    });
+    registerHostIpc(hostChannels.storageRestart, () => { app.relaunch(); app.quit(); });
     const requireRecovery = (message: string): void => { recoveryRequired = message; collector.requireRecovery(message); void localSources!.close(); };
     let loginGeneration=0;
     const endLogin=()=>serialize(async()=>{

@@ -15,21 +15,20 @@ export class WebFeatureHost {
   readonly registry=new FeatureRegistry<WebContribution>();
   private readonly claimedNavItems=new Set<NavItemId>();
   private readonly registrations=new Set<WebFeatureRegistration>();
-  async install(manifest:FeatureManifest,contributions:WebContribution[],qualifyId?:(descriptorId:string)=>string):Promise<WebFeatureRegistration>{
+  async install(manifest:FeatureManifest,contributions:WebContribution[]):Promise<WebFeatureRegistration>{
     const validContributions=contributions.filter(value=>{
       if(value.surface!=='page'||value.entry.navItem===undefined||officialNavItemIds.has(value.entry.navItem))return true;
       const {id,featureId,navItem}=value.entry;
       console.error(`Unknown navItem for page ${id} in plugin ${featureId??manifest.id}`,navItem);
       return false;
     });
-    const descriptor=(value:WebContribution)=>{const base=contributionDescriptor(value);return qualifyId?{...base,id:qualifyId(base.id)}:base;};
-    const descriptors=validContributions.map(descriptor);
+    const descriptors=validContributions.map(contributionDescriptor);
     const declared=manifest.components.length?manifest:{...manifest,components:descriptors};
     const disposers:Array<()=>void>=[];
     const rollback=()=>{while(disposers.length)disposers.pop()!();};
     try{
       disposers.push(this.registry.install(declared));
-      for(const value of validContributions)disposers.push(this.register(manifest.id,descriptor(value),value));
+      for(let i=0;i<validContributions.length;i++)disposers.push(this.register(manifest.id,descriptors[i]!,validContributions[i]!));
     }catch(error){
       rollback();
       throw error;

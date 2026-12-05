@@ -12,15 +12,11 @@ import { SourceSelectionController } from '../source-selection';
 import { CalendarPermissionError } from '../source-calendar';
 import { LocalSourceManager } from '../source-manager';
 import { failureCode, safeErrorName, type EventJournal, type EventStage } from '../support';
-import {desktopJobIds, sourcesChannels} from '../desktop-ipc-channels';
+import {sourcesChannels} from '../desktop-ipc-channels';
 import { MeetingRecordingManager } from '../meeting-recording';
 import { NativeMeetingAudioBackend, meetingRecordingPermissions, requestMeetingMicrophone } from '../meeting-audio';
 import { join } from 'node:path';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
-
-/** A renderer may read source state/context without being able to mutate it. */
-export const sourcesReadCapability = 'sources.read';
-export const sourcesWriteCapability = 'sources.write';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
 export {sourcesChannels};
 
@@ -52,7 +48,7 @@ export interface SourcesPluginOptions {
   readonly openCalendarPermissions?: () => Promise<void>;
 }
 
-export interface SourcesPlugin extends BuiltinDesktopPlugin {
+export interface SourcesPlugin extends DesktopModule {
   readonly manager: LocalSourceManager;
   readonly meetings: MeetingRecordingManager;
   initialize(): Promise<void>;
@@ -122,90 +118,85 @@ export function createSourcesPlugin(options: SourcesPluginOptions): SourcesPlugi
     close: async () => { await Promise.allSettled([manager.close(), meetings.close()]); },
     authorizeCalendar: () => manager.authorizeCalendar(),
     isCalendarPermissionError: (error: unknown) => error instanceof CalendarPermissionError,
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({instanceId: 'mote.sources', capabilities: [sourcesReadCapability, sourcesWriteCapability]});
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl]};
-        const register = (channel: string, capability: string, handler: (args: readonly unknown[]) => unknown) =>
-          plugin.registerIpc({channel, capability, windowRoles: ['main'], callerCapability: capability, roleFrameUrls}, (_view, args) => handler(args));
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      const roleFrameUrls = {main: [pageUrl]};
+      const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
+        host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));
 
-        register(sourcesChannels.coding, sourcesWriteCapability, args => execute(sourcesChannels.coding, () => serialize(async () => {
-          const provider = args[0];
-          if (provider !== 'claude' && provider !== 'codex' && provider !== 'kimi' && provider !== 'opencode') throw new Error(moteText("不支持的 Coding Agent"));
-          return manager.addCodingAgent(provider, args[1]);
+      register(sourcesChannels.coding, args => execute(sourcesChannels.coding, () => serialize(async () => {
+        const provider = args[0];
+        if (provider !== 'claude' && provider !== 'codex' && provider !== 'kimi' && provider !== 'opencode') throw new Error(moteText("不支持的 Coding Agent"));
+        return manager.addCodingAgent(provider, args[1]);
+      })));
+      register(sourcesChannels.list, () => execute(sourcesChannels.list, () => manager.status()));
+      register(sourcesChannels.context, args => execute(sourcesChannels.context, () => serialize(() => {
+        const id = args[0];
+        if (typeof id !== 'string') throw Error('Invalid source');
+        return manager.sourceContext(id);
+      })));
+      register(sourcesChannels.contextSave, args => execute(sourcesChannels.contextSave, () => serialize(() => {
+        const id = args[0];
+        if (typeof id !== 'string') throw Error('Invalid source');
+        return manager.saveSourceContext(id, args[1]);
+      })));
+      register(sourcesChannels.sync, args => execute(sourcesChannels.sync, async () => {
+        const scope=args[0],assertScope=()=>{if(typeof scope!=='string'||scope!==sourceSyncScope(manager.status(),publicConfig(options.settings())))throw new Error(moteText('设置已改变，刷新后重新预览'));};
+        assertScope();
+        const scan = manager.sync(true);
+        await options.retry?.();
+        await scan;
+        assertScope();
+        await options.retry?.();
+      }));
+      register(sourcesChannels.calendarAuthorize, () =>
+        execute(sourcesChannels.calendarAuthorize, () => serialize(() => manager.authorizeCalendar())));
+      register(sourcesChannels.calendar, args => execute(sourcesChannels.calendar, () => serialize(async () => {
+        const id = args[0];
+        if (typeof id !== 'string') throw new Error(moteText("日历选择无效"));
+        return manager.addCalendar(id, args[1]);
+      })));
+      register(sourcesChannels.update, args => execute(sourcesChannels.update, () => serialize(async () => {
+        const id = args[0];
+        if (typeof id !== 'string') throw new Error(moteText("来源选择无效"));
+        await manager.update(id, args[1] as SourceOptions & {enabled: boolean});
+      })));
+      register(sourcesChannels.select, args => execute(sourcesChannels.select, () => serialize(async () => {
+        const mode = args[0];
+        if (mode !== 'files' && mode !== 'directory') throw new Error(moteText("文件选择方式无效"));
+        const result = await choosePaths({mode, purpose: 'select'});
+        if (result.canceled || !result.filePaths.length) return {canceled: true};
+        // Paths remain in the privileged process; the renderer can confirm only this native selection.
+        return selections.select([...result.filePaths]);
+      })));
+      register(sourcesChannels.cancel, args => execute(sourcesChannels.cancel, () => selections.cancel(args[0])));
+      register(sourcesChannels.confirm, args =>
+        execute(sourcesChannels.confirm, () => serialize(() => selections.confirm(args[0], args[1]))));
+      register(sourcesChannels.files, args => execute(sourcesChannels.files, () => serialize(async () => {
+        const mode = args[0];
+        const sourceOptions = normalizeSourceOptions(args[1]);
+        if (mode !== 'files' && mode !== 'directory') throw new Error(moteText("文件选择方式无效"));
+        const result = await choosePaths({mode, purpose: 'import', extensions: sourceOptions.extensions});
+        if (result.canceled) return {canceled: true};
+        for (const path of result.filePaths) await manager.addFiles(path, sourceOptions);
+        return {canceled: false};
+      })));
+      register(sourcesChannels.calendarPermissions, () =>
+        execute(sourcesChannels.calendarPermissions, () => options.openCalendarPermissions?.()));
+      register(sourcesChannels.meetingStatus, () =>
+        execute(sourcesChannels.meetingStatus, () => meetings.status()));
+      register(sourcesChannels.meetingNotice, () =>
+        execute(sourcesChannels.meetingNotice, () => serialize(() => meetings.acknowledgeNotice())));
+      register(sourcesChannels.meetingStart, () =>
+        execute(sourcesChannels.meetingStart, () => serialize(async () => {
+          if (!await requestMeetingMicrophone()) throw new Error(moteText("麦克风权限未授予，会议录音没有开始。"));
+          return meetings.start();
         })));
-        register(sourcesChannels.list, sourcesReadCapability, () => execute(sourcesChannels.list, () => manager.status()));
-        register(sourcesChannels.context, sourcesReadCapability, args => execute(sourcesChannels.context, () => serialize(() => {
-          const id = args[0];
-          if (typeof id !== 'string') throw Error('Invalid source');
-          return manager.sourceContext(id);
-        })));
-        register(sourcesChannels.contextSave, sourcesWriteCapability, args => execute(sourcesChannels.contextSave, () => serialize(() => {
-          const id = args[0];
-          if (typeof id !== 'string') throw Error('Invalid source');
-          return manager.saveSourceContext(id, args[1]);
-        })));
-        register(sourcesChannels.sync, sourcesWriteCapability, args => execute(sourcesChannels.sync, async () => {
-          const scope=args[0],assertScope=()=>{if(typeof scope!=='string'||scope!==sourceSyncScope(manager.status(),publicConfig(options.settings())))throw new Error(moteText('设置已改变，刷新后重新预览'));};
-          assertScope();
-          const scan = manager.sync(true);
-          await options.retry?.();
-          await scan;
-          assertScope();
-          await options.retry?.();
-        }));
-        register(sourcesChannels.calendarAuthorize, sourcesWriteCapability, () =>
-          execute(sourcesChannels.calendarAuthorize, () => serialize(() => manager.authorizeCalendar())));
-        register(sourcesChannels.calendar, sourcesWriteCapability, args => execute(sourcesChannels.calendar, () => serialize(async () => {
-          const id = args[0];
-          if (typeof id !== 'string') throw new Error(moteText("日历选择无效"));
-          return manager.addCalendar(id, args[1]);
-        })));
-        register(sourcesChannels.update, sourcesWriteCapability, args => execute(sourcesChannels.update, () => serialize(async () => {
-          const id = args[0];
-          if (typeof id !== 'string') throw new Error(moteText("来源选择无效"));
-          await manager.update(id, args[1] as SourceOptions & {enabled: boolean});
-        })));
-        register(sourcesChannels.select, sourcesWriteCapability, args => execute(sourcesChannels.select, () => serialize(async () => {
-          const mode = args[0];
-          if (mode !== 'files' && mode !== 'directory') throw new Error(moteText("文件选择方式无效"));
-          const result = await choosePaths({mode, purpose: 'select'});
-          if (result.canceled || !result.filePaths.length) return {canceled: true};
-          // Paths remain in the privileged process; the renderer can confirm only this native selection.
-          return selections.select([...result.filePaths]);
-        })));
-        register(sourcesChannels.cancel, sourcesWriteCapability, args => execute(sourcesChannels.cancel, () => selections.cancel(args[0])));
-        register(sourcesChannels.confirm, sourcesWriteCapability, args =>
-          execute(sourcesChannels.confirm, () => serialize(() => selections.confirm(args[0], args[1]))));
-        register(sourcesChannels.files, sourcesWriteCapability, args => execute(sourcesChannels.files, () => serialize(async () => {
-          const mode = args[0];
-          const sourceOptions = normalizeSourceOptions(args[1]);
-          if (mode !== 'files' && mode !== 'directory') throw new Error(moteText("文件选择方式无效"));
-          const result = await choosePaths({mode, purpose: 'import', extensions: sourceOptions.extensions});
-          if (result.canceled) return {canceled: true};
-          for (const path of result.filePaths) await manager.addFiles(path, sourceOptions);
-          return {canceled: false};
-        })));
-        register(sourcesChannels.calendarPermissions, sourcesWriteCapability, () =>
-          execute(sourcesChannels.calendarPermissions, () => options.openCalendarPermissions?.()));
-        register(sourcesChannels.meetingStatus, sourcesReadCapability, () =>
-          execute(sourcesChannels.meetingStatus, () => meetings.status()));
-        register(sourcesChannels.meetingNotice, sourcesWriteCapability, () =>
-          execute(sourcesChannels.meetingNotice, () => serialize(() => meetings.acknowledgeNotice())));
-        register(sourcesChannels.meetingStart, sourcesWriteCapability, () =>
-          execute(sourcesChannels.meetingStart, () => serialize(async () => {
-            if (!await requestMeetingMicrophone()) throw new Error(moteText("麦克风权限未授予，会议录音没有开始。"));
-            return meetings.start();
-          })));
-        register(sourcesChannels.meetingStop, sourcesWriteCapability, () =>
-          execute(sourcesChannels.meetingStop, () => serialize(() => meetings.stop())));
-        register(sourcesChannels.meetingSync, sourcesWriteCapability, () =>
-          execute(sourcesChannels.meetingSync, () => meetings.flushUploads()));
+      register(sourcesChannels.meetingStop, () =>
+        execute(sourcesChannels.meetingStop, () => serialize(() => meetings.stop())));
+      register(sourcesChannels.meetingSync, () =>
+        execute(sourcesChannels.meetingSync, () => meetings.flushUploads()));
 
-        plugin.registerJob({id: desktopJobIds.sourcesManager, durable: true, drain: () => manager.close()});
-        plugin.defer(() => { void manager.close(); });
-      });
-      if (!outcome.started) throw outcome.error;
+      host.onQuit(async () => { await Promise.allSettled([manager.close(), meetings.close()]); });
     },
   };
 }

@@ -7,13 +7,8 @@ import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
 import {uploadCaptureBatch} from '../src/transport';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import {
-  createLibraryWorkspacePlugin,libraryReadCapability,libraryWorkspaceChannels,
-} from '../src/plugins/library-workspace';
-import type {BuiltinPluginContext} from '../src/plugins/index';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createLibraryWorkspacePlugin, libraryWorkspaceChannels} from '../src/plugins/library-workspace';
 import type {LocalSourceManager} from '../src/source-manager';
 import type {CentralContentPage} from '../src/contracts/content';
 import {event} from './fixtures';
@@ -57,9 +52,9 @@ it('projects real Central content responses through the restricted desktop servi
   const queue = new DurableQueue(join(clientDirectory, 'queue'), config);
   await queue.initialize();
   const fake = makeRouter();
-  const host = new DesktopPluginHost({router: fake.router, native: new NativeProviderRegistry('mac')});
-  host.registerWindow(7, 'main', [libraryReadCapability]);
-  host.registerWindow(8, 'quick-note', [libraryReadCapability]);
+  const host = new DesktopIpcHost(fake.router);
+  host.registerWindow(7, 'main');
+  host.registerWindow(8, 'quick-note');
   const plugin = createLibraryWorkspacePlugin({
     settings: () => config,
     queue,
@@ -68,9 +63,7 @@ it('projects real Central content responses through the restricted desktop servi
     } as unknown as LocalSourceManager),
     syncHistory: {receivedCapture: () => undefined},
   });
-  await plugin.register({
-    host, pageUrl, appVersion: 'generated',
-  });
+  await plugin.register({host, pageUrl});
   try {
     const id = randomUUID();
     const capture = {

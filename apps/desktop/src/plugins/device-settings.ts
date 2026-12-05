@@ -24,12 +24,7 @@ import {permissionKind, permissionSettingsUrl, type DragPermissionKind, type Per
 import {SettingsCoordinator, type SettingsDependencies} from '../settings-coordinator';
 import {failureCode, safeErrorName, type EventJournal, type EventStage} from '../support';
 import {deviceSettingsChannels} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
-
-/** Configuration and connection state are read broadly; every effect asks for
- * the write service explicitly. */
-export const deviceSettingsReadCapability = 'device-settings.read';
-export const deviceSettingsWriteCapability = 'device-settings.write';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
 export {deviceSettingsChannels};
 
@@ -94,7 +89,7 @@ export interface DeviceSettingsPluginOptions {
   readonly systemLanguages: () => readonly string[];
 }
 
-export interface DeviceSettingsPlugin extends BuiltinDesktopPlugin {
+export interface DeviceSettingsPlugin extends DesktopModule {
   /** Load the durable configuration; the stable device identity is persisted
    * before any observation can depend on it. */
   initialize(directory?: string): Promise<void>;
@@ -197,7 +192,7 @@ export function createDeviceSettingsPlugin(options: DeviceSettingsPluginOptions)
       requireCoordinator().connectionChange(operation, sameNodeInvitation, confirmedInitial),
     commitConnection: (config, sameNodeInvitation = false, confirmedInitial = false) =>
       requireCoordinator().commitConnection(config, sameNodeInvitation, confirmedInitial),
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
       const d = requireRuntime();
       const coordinator = requireCoordinator();
       const connection = new ConnectionController({
@@ -245,143 +240,134 @@ export function createDeviceSettingsPlugin(options: DeviceSettingsPluginOptions)
         calendar: options.platform === 'macos' ? await d.calendarStatus() : 'unsupported',
       });
 
-      const scope = host.createScope({
-        instanceId: 'mote.device-settings',
-        capabilities: [deviceSettingsReadCapability, deviceSettingsWriteCapability],
-      });
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
-        const register = (
-          channel: string, capability: string,
-          handler: (args: readonly unknown[]) => unknown,
-          roles: readonly ('main' | 'quick-note')[] = ['main'],
-        ) => plugin.registerIpc({
-          channel, capability, windowRoles: roles, callerCapability: capability, roleFrameUrls,
-        }, (_view, args) => handler(args));
+      const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
+      const register = (
+        channel: string,
+        handler: (args: readonly unknown[]) => unknown,
+        roles: readonly ('main' | 'quick-note')[] = ['main'],
+      ) => host.handle({channel, windowRoles: roles, roleFrameUrls}, (_view, args) => handler(args));
 
-        register(deviceSettingsChannels.connectionStatus, deviceSettingsReadCapability, () =>
-          execute(deviceSettingsChannels.connectionStatus, () => ({...connectionState, message: statusMessage(connectionState.message)})));
-        register(deviceSettingsChannels.connectionPreview, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.connectionPreview, () => onboarding.preview(args[0])));
-        register(deviceSettingsChannels.connectionCancel, deviceSettingsWriteCapability, () =>
-          execute(deviceSettingsChannels.connectionCancel, () => onboarding.clear()));
-        register(deviceSettingsChannels.connectionImport, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.connectionImport, () => d.serialize(async () => {
-            const kind = args[0];
-            if (kind !== 'json' && kind !== 'qr') throw new Error(moteText('邀请导入方式无效'));
-            onboarding.clear();
-            if (kind === 'qr' && options.platform !== 'macos') throw new Error(moteText('二维码图片导入暂仅支持 macOS，使用 JSON 或连接链接'));
-            const path = await d.chooseInvitation(kind);
-            if (!path) return {canceled: true};
-            try {
-              const bytes = await readSelectedInvitation(path, kind === 'qr' ? 8 * 1024 * 1024 : 8192);
-              const input = kind === 'qr' ? await d.recognizeQr(bytes) : new TextDecoder('utf-8', {fatal: true}).decode(bytes);
-              return {canceled: false, preview: onboarding.preview(input)};
-            } catch {
-              throw new Error(moteText('邀请无效，原连接保留。核对格式、有效期和大小。'));
+      register(deviceSettingsChannels.connectionStatus, () =>
+        execute(deviceSettingsChannels.connectionStatus, () => ({...connectionState, message: statusMessage(connectionState.message)})));
+      register(deviceSettingsChannels.connectionPreview, args =>
+        execute(deviceSettingsChannels.connectionPreview, () => onboarding.preview(args[0])));
+      register(deviceSettingsChannels.connectionCancel, () =>
+        execute(deviceSettingsChannels.connectionCancel, () => onboarding.clear()));
+      register(deviceSettingsChannels.connectionImport, args =>
+        execute(deviceSettingsChannels.connectionImport, () => d.serialize(async () => {
+          const kind = args[0];
+          if (kind !== 'json' && kind !== 'qr') throw new Error(moteText('邀请导入方式无效'));
+          onboarding.clear();
+          if (kind === 'qr' && options.platform !== 'macos') throw new Error(moteText('二维码图片导入暂仅支持 macOS，使用 JSON 或连接链接'));
+          const path = await d.chooseInvitation(kind);
+          if (!path) return {canceled: true};
+          try {
+            const bytes = await readSelectedInvitation(path, kind === 'qr' ? 8 * 1024 * 1024 : 8192);
+            const input = kind === 'qr' ? await d.recognizeQr(bytes) : new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+            return {canceled: false, preview: onboarding.preview(input)};
+          } catch {
+            throw new Error(moteText('邀请无效，原连接保留。核对格式、有效期和大小。'));
+          }
+        })));
+      register(deviceSettingsChannels.connectionConfirm, args =>
+        execute(deviceSettingsChannels.connectionConfirm, () => d.serialize(async () => {
+          await connection.confirm(args[0], args[1], args[2]);
+          return d.status();
+        })));
+      register(deviceSettingsChannels.connectionTest, () =>
+        execute(deviceSettingsChannels.connectionTest, () => connection.test()));
+      register(deviceSettingsChannels.configure, args =>
+        execute(deviceSettingsChannels.configure, () => d.serialize(async () => {
+          const current = requireSettings();
+          const confirmedInitial = (args[0] as ConfigUpdate).confirmLocalBacklog === true && coordinator.unboundBacklog();
+          let updated = updateConfig(current, args[0] as ConfigUpdate, d.queue.stats().depth + (d.notes.hasPrepared() ? 1 : 0), confirmedInitial);
+          if (!options.defaultProfile && updated.openAtLogin) throw new Error(moteText('命名环境通过带 --profile 的命令启动。'));
+          const relocating = updated.captureStorageDirectory !== current.captureStorageDirectory;
+          const changingConnection = updated.serverUrl !== current.serverUrl || updated.token !== current.token;
+          if (relocating && updated.captureStorageDirectory && updated.captureStorageDirectory !== d.pendingStorageDirectory()) throw new Error(moteText('通过本机文件夹选择器选择截图位置，再保存设置'));
+          if (relocating && changingConnection) throw new Error(moteText('先保存截图位置，再保存中央连接。'));
+          if (changingConnection && updated.token) {
+            const identity = await testConnection(updated, fetch, false);
+            if (!identity.capabilities.archiveRead) throw new Error(moteText('升级中央后再登录'));
+            if (identity.credential.id === 'owner' || identity.credential.deviceId !== updated.deviceId) {
+              const grant = await loginRequest(updated, '/api/login/session', {
+                serverUrl: updated.serverUrl, deviceId: updated.deviceId, deviceName: updated.deviceName,
+                platform: options.platform, durationMs: 30 * 86400000,
+              }, updated.token);
+              updated = {...updated, token: grant.token, authExpiresAt: grant.expiresAt};
             }
-          })));
-        register(deviceSettingsChannels.connectionConfirm, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.connectionConfirm, () => d.serialize(async () => {
-            await connection.confirm(args[0], args[1], args[2]);
-            return d.status();
-          })));
-        register(deviceSettingsChannels.connectionTest, deviceSettingsWriteCapability, () =>
-          execute(deviceSettingsChannels.connectionTest, () => connection.test()));
-        register(deviceSettingsChannels.configure, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.configure, () => d.serialize(async () => {
-            const current = requireSettings();
-            const confirmedInitial = (args[0] as ConfigUpdate).confirmLocalBacklog === true && coordinator.unboundBacklog();
-            let updated = updateConfig(current, args[0] as ConfigUpdate, d.queue.stats().depth + (d.notes.hasPrepared() ? 1 : 0), confirmedInitial);
-            if (!options.defaultProfile && updated.openAtLogin) throw new Error(moteText('命名环境通过带 --profile 的命令启动。'));
-            const relocating = updated.captureStorageDirectory !== current.captureStorageDirectory;
-            const changingConnection = updated.serverUrl !== current.serverUrl || updated.token !== current.token;
-            if (relocating && updated.captureStorageDirectory && updated.captureStorageDirectory !== d.pendingStorageDirectory()) throw new Error(moteText('通过本机文件夹选择器选择截图位置，再保存设置'));
-            if (relocating && changingConnection) throw new Error(moteText('先保存截图位置，再保存中央连接。'));
-            if (changingConnection && updated.token) {
-              const identity = await testConnection(updated, fetch, false);
-              if (!identity.capabilities.archiveRead) throw new Error(moteText('升级中央后再登录'));
-              if (identity.credential.id === 'owner' || identity.credential.deviceId !== updated.deviceId) {
-                const grant = await loginRequest(updated, '/api/login/session', {
-                  serverUrl: updated.serverUrl, deviceId: updated.deviceId, deviceName: updated.deviceName,
-                  platform: options.platform, durationMs: 30 * 86400000,
-                }, updated.token);
-                updated = {...updated, token: grant.token, authExpiresAt: grant.expiresAt};
-              }
-              updated = {...updated, credentialScope: 'owner', authSignedOut: false, authSessionOnly: false};
+            updated = {...updated, credentialScope: 'owner', authSignedOut: false, authSessionOnly: false};
+          }
+          if (changingConnection) await coordinator.connectionChange(() => coordinator.commitConnection(updated, false, confirmedInitial), false, confirmedInitial);
+          else await coordinator.paused(() => coordinator.apply(updated));
+          d.changed();
+          return d.status();
+        })));
+      register(deviceSettingsChannels.syncPaused, args =>
+        execute(deviceSettingsChannels.syncPaused, () => d.serialize(async () => {
+          const paused = args[0];
+          if (typeof paused !== 'boolean') throw new Error('Invalid paused sync setting');
+          const current = requireSettings(), updated = updateConfig(current, {...current, syncPaused: paused});
+          if (paused) { await d.collector.setSyncPaused(true); await d.sources.setSyncPaused(true); }
+          try {
+            await requireStore().save(updated); installSettings(updated);
+            // A resume takes effect only after it is durable; scans and sampling never stop.
+            await d.sources.setSyncPaused(paused); await d.collector.setSyncPaused(paused);
+          } catch (error) {
+            const persisted = await requireStore().load().catch(() => undefined);
+            if (!persisted || JSON.stringify(persisted) === JSON.stringify(updated)) {
+              d.requireRecovery(moteText('设置待恢复。数据已保留，重新打开 Mote。')); throw error;
             }
-            if (changingConnection) await coordinator.connectionChange(() => coordinator.commitConnection(updated, false, confirmedInitial), false, confirmedInitial);
-            else await coordinator.paused(() => coordinator.apply(updated));
-            d.changed();
-            return d.status();
-          })));
-        register(deviceSettingsChannels.syncPaused, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.syncPaused, () => d.serialize(async () => {
-            const paused = args[0];
-            if (typeof paused !== 'boolean') throw new Error('Invalid paused sync setting');
-            const current = requireSettings(), updated = updateConfig(current, {...current, syncPaused: paused});
-            if (paused) { await d.collector.setSyncPaused(true); await d.sources.setSyncPaused(true); }
-            try {
-              await requireStore().save(updated); installSettings(updated);
-              // A resume takes effect only after it is durable; scans and sampling never stop.
-              await d.sources.setSyncPaused(paused); await d.collector.setSyncPaused(paused);
-            } catch (error) {
-              const persisted = await requireStore().load().catch(() => undefined);
-              if (!persisted || JSON.stringify(persisted) === JSON.stringify(updated)) {
-                d.requireRecovery(moteText('设置待恢复。数据已保留，重新打开 Mote。')); throw error;
-              }
-              await d.collector.setSyncPaused(Boolean(current.syncPaused));
-              await d.sources.setSyncPaused(Boolean(current.syncPaused));
-              throw error;
+            await d.collector.setSyncPaused(Boolean(current.syncPaused));
+            await d.sources.setSyncPaused(Boolean(current.syncPaused));
+            throw error;
+          }
+          return d.status();
+        })));
+      register(deviceSettingsChannels.permissionStatus, () =>
+        execute(deviceSettingsChannels.permissionStatus, permissionStatus));
+      register(deviceSettingsChannels.permissionSettings, args =>
+        execute(deviceSettingsChannels.permissionSettings, () => openPermissionSettings(args[0])));
+      register(deviceSettingsChannels.permissionRequest, args =>
+        execute(deviceSettingsChannels.permissionRequest, async () => {
+          const kind = permissionKind(args[0]);
+          if (kind === 'calendar' && options.platform === 'macos') {
+            const generation = ++permissionSettingsGeneration;
+            permissionGuide.close();
+            try { await d.authorizeCalendar(); }
+            catch (error) {
+              if (!d.isCalendarPermissionError(error)) throw error;
+              if (generation === permissionSettingsGeneration) await openPermissionSettings(kind);
             }
-            return d.status();
-          })));
-        register(deviceSettingsChannels.permissionStatus, deviceSettingsReadCapability, () =>
-          execute(deviceSettingsChannels.permissionStatus, permissionStatus));
-        register(deviceSettingsChannels.permissionSettings, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.permissionSettings, () => openPermissionSettings(args[0])));
-        register(deviceSettingsChannels.permissionRequest, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.permissionRequest, async () => {
-            const kind = permissionKind(args[0]);
-            if (kind === 'calendar' && options.platform === 'macos') {
-              const generation = ++permissionSettingsGeneration;
-              permissionGuide.close();
-              try { await d.authorizeCalendar(); }
-              catch (error) {
-                if (!d.isCalendarPermissionError(error)) throw error;
-                if (generation === permissionSettingsGeneration) await openPermissionSettings(kind);
-              }
-            } else await openPermissionSettings(kind);
-          }));
-        register(deviceSettingsChannels.permissionRestart, deviceSettingsWriteCapability, () =>
-          execute(deviceSettingsChannels.permissionRestart, () => d.restart()));
-        register(deviceSettingsChannels.permissions, deviceSettingsWriteCapability, () =>
-          execute(deviceSettingsChannels.permissions, async () => {
-            if (options.platform === 'macos') await d.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
-          }));
-        register(deviceSettingsChannels.captureContext, deviceSettingsReadCapability, args =>
-          execute(deviceSettingsChannels.captureContext, () => d.sources.captureContext(args[0] as CaptureContextChannel)));
-        register(deviceSettingsChannels.captureContextSave, deviceSettingsWriteCapability, args =>
-          execute(deviceSettingsChannels.captureContextSave, () => d.serialize(() =>
-            d.sources.saveCaptureContext(args[0] as CaptureContextChannel, args[1]))));
-        register(deviceSettingsChannels.language, deviceSettingsReadCapability, () => languageState(), ['main', 'quick-note']);
-        register(deviceSettingsChannels.setLanguage, deviceSettingsWriteCapability, async args => {
-          const raw = args[0];
-          if (raw !== 'system' && !(locales as readonly string[]).includes(String(raw))) throw new Error('Invalid language');
-          await d.settleNotes();
-          const next = languagePreference(raw);
-          writeFileSync(languageFile + '.tmp', JSON.stringify(next), {mode: 0o600});
-          renameSync(languageFile + '.tmp', languageFile);
-          preferredLanguage = next;
-          d.onLanguageChanged();
-          // Renderer navigation is blocked; only this trusted IPC may reload its fixed page.
-          setTimeout(() => d.reloadWindows(), 20);
-          return languageState();
-        }, ['main', 'quick-note']);
+          } else await openPermissionSettings(kind);
+        }));
+      register(deviceSettingsChannels.permissionRestart, () =>
+        execute(deviceSettingsChannels.permissionRestart, () => d.restart()));
+      register(deviceSettingsChannels.permissions, () =>
+        execute(deviceSettingsChannels.permissions, async () => {
+          if (options.platform === 'macos') await d.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+        }));
+      register(deviceSettingsChannels.captureContext, args =>
+        execute(deviceSettingsChannels.captureContext, () => d.sources.captureContext(args[0] as CaptureContextChannel)));
+      register(deviceSettingsChannels.captureContextSave, args =>
+        execute(deviceSettingsChannels.captureContextSave, () => d.serialize(() =>
+          d.sources.saveCaptureContext(args[0] as CaptureContextChannel, args[1]))));
+      register(deviceSettingsChannels.language, () => languageState(), ['main', 'quick-note']);
+      register(deviceSettingsChannels.setLanguage, async args => {
+        const raw = args[0];
+        if (raw !== 'system' && !(locales as readonly string[]).includes(String(raw))) throw new Error('Invalid language');
+        await d.settleNotes();
+        const next = languagePreference(raw);
+        writeFileSync(languageFile + '.tmp', JSON.stringify(next), {mode: 0o600});
+        renameSync(languageFile + '.tmp', languageFile);
+        preferredLanguage = next;
+        d.onLanguageChanged();
+        // Renderer navigation is blocked; only this trusted IPC may reload its fixed page.
+        setTimeout(() => d.reloadWindows(), 20);
+        return languageState();
+      }, ['main', 'quick-note']);
 
-        plugin.defer(() => permissionGuide.dispose());
-      });
-      if (!outcome.started) throw outcome.error;
+      host.defer(() => permissionGuide.dispose());
     },
   };
 }

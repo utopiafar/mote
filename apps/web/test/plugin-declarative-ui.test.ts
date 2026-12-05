@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDeclarativeView, DeclarativeViewSession, DeclarativeView, serializeFormInput } from '../src/plugin-host/declarative-view';
+import { parseDeclarativeView, DeclarativeViewSession, DeclarativeView, serializeFormInput } from '../src/declarative-view';
 import type { UiContributionDescriptor } from '@mote/shared/plugin-ui';
 import {decodeWorkspaceView,workspacePath} from '../src/plugins/assistant-workbench';
 

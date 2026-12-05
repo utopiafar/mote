@@ -10,9 +10,8 @@ import {QueueStorage} from '../queue-storage';
 import {ensureStorageFormat} from '../storage-format';
 import {failureCode, safeErrorName, type EventJournal} from '../support';
 import {localStorageBackupChannels} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
-export const localStorageBackupCapability = 'local-storage-backup.manage';
 export {localStorageBackupChannels};
 
 export interface LocalStorageBackupOptions {
@@ -35,7 +34,7 @@ export interface LocalStorageBackupOptions {
   readonly events?: Pick<EventJournal, 'record'>;
 }
 
-export interface LocalStorageBackupPlugin extends BuiltinDesktopPlugin {
+export interface LocalStorageBackupPlugin extends DesktopModule {
   readonly storage: QueueStorage;
   initialize(): Promise<void>;
 }
@@ -70,61 +69,54 @@ export function createLocalStorageBackupPlugin(options: LocalStorageBackupOption
     id: 'mote.local-storage-backup',
     get storage() { return getStorage(); },
     initialize: () => ensureStorageFormat(options.directory, ['config.json', 'queue', 'notes', 'local-sources', 'content-key.json']),
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({instanceId: 'mote.local-storage-backup', capabilities: [localStorageBackupCapability]});
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl]};
-        const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
-          plugin.registerIpc({
-            channel, capability: localStorageBackupCapability, windowRoles: ['main'],
-            callerCapability: localStorageBackupCapability, roleFrameUrls,
-          }, (_view, args) => handler(args));
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      const roleFrameUrls = {main: [pageUrl]};
+      const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
+        host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));
 
-        register(localStorageBackupChannels.compressionPreview, args => execute(localStorageBackupChannels.compressionPreview, () =>
-          previewWork.run({kind: 'compression-preview', quality: args[0] as number, maxSide: args[1] as number})));
-        register(localStorageBackupChannels.storageChoose, () => execute(localStorageBackupChannels.storageChoose, () => serialize(async () => {
-          const parent = await options.chooseStorage();
-          if (!parent) return {canceled: true};
-          const directory = await getStorage().candidate(parent, options.queue().directory);
-          options.storageSelected?.(directory);
-          return {canceled: false, directory};
-        })));
-        register(localStorageBackupChannels.storageOpen, () => execute(localStorageBackupChannels.storageOpen, async () => {
-          const directory = options.queue().directory;
-          await getStorage().assertOwned(directory);
-          const error = await options.openPath(directory);
-          if (error) throw new Error(moteText('无法打开截图目录，检查磁盘是否已连接'));
-        }));
-        register(localStorageBackupChannels.exportQueue, () => execute(localStorageBackupChannels.exportQueue, async () => {
-          const path = await options.chooseExport();
-          if (!path) return {canceled: true};
-          const selectedFile = await describeBackupFile(path);
-          options.progress?.(localStorageBackupChannels.exportQueue, {
-            message: moteText('正在导出队列'), file: {name: selectedFile.name, path: selectedFile.path},
-          });
+      register(localStorageBackupChannels.compressionPreview, args => execute(localStorageBackupChannels.compressionPreview, () =>
+        previewWork.run({kind: 'compression-preview', quality: args[0] as number, maxSide: args[1] as number})));
+      register(localStorageBackupChannels.storageChoose, () => execute(localStorageBackupChannels.storageChoose, () => serialize(async () => {
+        const parent = await options.chooseStorage();
+        if (!parent) return {canceled: true};
+        const directory = await getStorage().candidate(parent, options.queue().directory);
+        options.storageSelected?.(directory);
+        return {canceled: false, directory};
+      })));
+      register(localStorageBackupChannels.storageOpen, () => execute(localStorageBackupChannels.storageOpen, async () => {
+        const directory = options.queue().directory;
+        await getStorage().assertOwned(directory);
+        const error = await options.openPath(directory);
+        if (error) throw new Error(moteText('无法打开截图目录，检查磁盘是否已连接'));
+      }));
+      register(localStorageBackupChannels.exportQueue, () => execute(localStorageBackupChannels.exportQueue, async () => {
+        const path = await options.chooseExport();
+        if (!path) return {canceled: true};
+        const selectedFile = await describeBackupFile(path);
+        options.progress?.(localStorageBackupChannels.exportQueue, {
+          message: moteText('正在导出队列'), file: {name: selectedFile.name, path: selectedFile.path},
+        });
+        options.changed?.();
+        await options.queue().exportArchiveFile(path, value => options.progress?.(localStorageBackupChannels.exportQueue, value), host.signal);
+        return {canceled: false, path, file: await describeBackupFile(path)};
+      }));
+      register(localStorageBackupChannels.importQueue, () => execute(localStorageBackupChannels.importQueue, () => serialize(async () => {
+        const path = await options.chooseImport();
+        if (!path) return {canceled: true};
+        const file = await describeBackupFile(path);
+        options.progress?.(localStorageBackupChannels.importQueue, {message: moteText('正在校验备份'), file});
+        options.changed?.();
+        try {
+          const imported = await options.queue().importArchiveFile(path, value => options.progress?.(localStorageBackupChannels.importQueue, value));
           options.changed?.();
-          await options.queue().exportArchiveFile(path, value => options.progress?.(localStorageBackupChannels.exportQueue, value), plugin.signal);
-          return {canceled: false, path, file: await describeBackupFile(path)};
-        }));
-        register(localStorageBackupChannels.importQueue, () => execute(localStorageBackupChannels.importQueue, () => serialize(async () => {
-          const path = await options.chooseImport();
-          if (!path) return {canceled: true};
-          const file = await describeBackupFile(path);
-          options.progress?.(localStorageBackupChannels.importQueue, {message: moteText('正在校验备份'), file});
+          void options.upload?.();
+          return {canceled: false, state: 'imported', imported, file};
+        } catch (error) {
           options.changed?.();
-          try {
-            const imported = await options.queue().importArchiveFile(path, value => options.progress?.(localStorageBackupChannels.importQueue, value));
-            options.changed?.();
-            void options.upload?.();
-            return {canceled: false, state: 'imported', imported, file};
-          } catch (error) {
-            options.changed?.();
-            if (error instanceof QueueImportFailure) return {canceled: false, state: 'incomplete', ...error.report, error: error.message, file};
-            throw error;
-          }
-        })));
-      });
-      if (!outcome.started) throw outcome.error;
+          if (error instanceof QueueImportFailure) return {canceled: false, state: 'incomplete', ...error.report, error: error.message, file};
+          throw error;
+        }
+      })));
     },
   };
 }

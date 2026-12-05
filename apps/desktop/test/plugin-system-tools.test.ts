@@ -5,14 +5,8 @@ import {join} from 'node:path';
 import type {ReleaseManifest} from '@mote/shared/release';
 import {defaultConfig,publicConfig} from '../src/config';
 import type {Status} from '../src/contracts';
-import {DesktopPluginHost} from '../src/plugin-host/desktop-host.js';
-import {NativeProviderRegistry} from '../src/plugin-host/native-registry.js';
-import type {IpcCallerView,IpcInvokeResult,IpcRouter} from '../src/plugin-host/ipc-registry.js';
-import type {BuiltinPluginContext} from '../src/plugins/index';
-import {
-  createSystemToolsPlugin,systemToolsChannels,systemToolsManageCapability,systemToolsReadCapability,
-  type SystemToolsOptions,type SystemToolsPlugin,
-} from '../src/plugins/system-tools';
+import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {createSystemToolsPlugin, systemToolsChannels, type SystemToolsOptions, type SystemToolsPlugin} from '../src/plugins/system-tools';
 import type {UpdateDependencies} from '../src/updater';
 import {digest,updateZip} from './update-fixtures';
 
@@ -56,11 +50,8 @@ const options=(directory:string,overrides:Partial<SystemToolsOptions>={}):System
   showMessage:async()=>({response:0}),beforeInstall:async()=>undefined,quit:()=>undefined,
   ...overrides,
 });
-const register=async(plugin:SystemToolsPlugin,host:DesktopPluginHost)=>{
-  await plugin.register({
-    host,pageUrl,ipcMain:{} as never,appVersion:'generated',mainWindow:{} as never,
-    mainSenderId:7,trustedMain:()=>undefined,
-  } as BuiltinPluginContext);
+const register=async(plugin:SystemToolsPlugin,host:DesktopIpcHost)=>{
+  await plugin.register({host,pageUrl});
 };
 
 let directories:string[]=[];
@@ -82,8 +73,8 @@ it('exports a privacy bounded support bundle and never includes secrets or priva
   const forgedAt=Date.now()-1000;
   await appendFile(join(directory,'diagnostics','events.0.ndjson'),
     JSON.stringify({atMs:forgedAt,stage:'UPLOAD',code:'AUTH',message:'private forged body',token:'private secret'})+'\n');
-  const fake=makeRouter(),host=new DesktopPluginHost({router:fake.router,native:new NativeProviderRegistry('mac')});
-  host.registerWindow(7,'main',[systemToolsReadCapability,systemToolsManageCapability]);
+  const fake=makeRouter(),host=new DesktopIpcHost(fake.router);
+  host.registerWindow(7,'main');
   await register(plugin,host);
   try {
     expect(await okValue(fake.invoke(systemToolsChannels.supportExport,view(),[24]))).toEqual({canceled:false});
@@ -94,7 +85,7 @@ it('exports a privacy bounded support bundle and never includes secrets or priva
     expect(bundle).toMatchObject({app:{profile:'dev'},state:{queueDepth:2},diagnostics:{counters:{saved:1}}});
     expect(bundle.events).toContainEqual(expect.objectContaining({atMs:forgedAt,stage:'UPLOAD',code:'AUTH'}));
     expect((await stat(target)).mode&0o777).toBe(0o600);
-  } finally { expect(host.stopScope('mote.system-tools')).toEqual([]); }
+  } finally { await host.requestQuit(); }
 });
 
 it('applies local log levels through the real settings IPC and retains them after reopening',async()=>{
@@ -102,9 +93,9 @@ it('applies local log levels through the real settings IPC and retains them afte
   const logExport=join(directory,'export.ndjson');
   const prod=options(directory,{profile:{name:'prod',defaultProfile:true,dataDirectory:directory,defaultServerUrl:'http://127.0.0.1:47832'},chooseLogPath:async()=>logExport});
   expect(prod.status().config.diagnosticsEnabled).toBe(false);
-  const plugin=createSystemToolsPlugin(prod),fake=makeRouter(),host=new DesktopPluginHost({router:fake.router,native:new NativeProviderRegistry('mac')});
+  const plugin=createSystemToolsPlugin(prod),fake=makeRouter(),host=new DesktopIpcHost(fake.router);
   plugins.push(plugin);
-  host.registerWindow(7,'main',[systemToolsReadCapability,systemToolsManageCapability]);await register(plugin,host);
+  host.registerWindow(7,'main');await register(plugin,host);
   try {
     expect(await okValue(fake.invoke(systemToolsChannels.logSettings,view()))).toMatchObject({enabled:true,level:'info',directory:join(directory,'diagnostics')});
     await plugin.events.record('UPLOAD','STARTED');await plugin.events.record('UPLOAD','OK');
@@ -117,11 +108,11 @@ it('applies local log levels through the real settings IPC and retains them afte
     expect((await readFile(logExport,'utf8')).trim().split('\n').map(line=>JSON.parse(line).code)).toEqual(['OK','STARTED']);
     const reopened=createSystemToolsPlugin(prod);
     plugins.push(reopened);
-    const nextFake=makeRouter(),nextHost=new DesktopPluginHost({router:nextFake.router,native:new NativeProviderRegistry('mac')});
-    nextHost.registerWindow(7,'main',[systemToolsReadCapability,systemToolsManageCapability]);await register(reopened,nextHost);
+    const nextFake=makeRouter(),nextHost=new DesktopIpcHost(nextFake.router);
+    nextHost.registerWindow(7,'main');await register(reopened,nextHost);
     try {expect(await okValue(nextFake.invoke(systemToolsChannels.logSettings,view()))).toMatchObject({enabled:false,level:'debug'});}
-    finally {expect(nextHost.stopScope('mote.system-tools')).toEqual([]);}
-  } finally {expect(host.stopScope('mote.system-tools')).toEqual([]);}
+    finally {await nextHost.requestQuit();}
+  } finally {await host.requestQuit();}
 });
 
 it('aborts an in-flight update download when the plugin is disabled',async()=>{
@@ -146,15 +137,14 @@ it('aborts an in-flight update download when the plugin is disabled',async()=>{
   const plugin=createSystemToolsPlugin(options(directory));
   plugins.push(plugin);
   await plugin.initialize({updatesDirectory:join(directory,'updates'),helperPath:'/generated/no-helper',updaterDependencies:dependencies});
-  const fake=makeRouter(),host=new DesktopPluginHost({router:fake.router,native:new NativeProviderRegistry('mac')});
-  host.registerWindow(7,'main',[systemToolsReadCapability,systemToolsManageCapability]);
+  const fake=makeRouter(),host=new DesktopIpcHost(fake.router);
+  host.registerWindow(7,'main');
   await register(plugin,host);
   expect((await okValue(fake.invoke(systemToolsChannels.updateCheck,view())) as {state:string}).state).toBe('available');
   expect((await okValue(fake.invoke(systemToolsChannels.updateDownload,view())) as {state:string}).state).toBe('downloading');
   await started;
-  expect(host.stopScope('mote.system-tools')).toEqual([]);
+  await host.requestQuit();
   expect(aborted).toBe(true);
-  await plugin.close();
   expect(plugin.updateStatus().state).toBe('error');
   expect(plugin.updateStatus().message).toContain('取消');
   expect(fake.has(systemToolsChannels.updateStatus)).toBe(false);

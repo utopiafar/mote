@@ -146,14 +146,3 @@ export const pushChannels = {
   navigate: 'mote:navigate',
   status: 'mote:status',
 } as const;
-
-/** Durable jobs registered by plugin scopes. The inventory test stops each
- * package scope and verifies these disappear with their channels. */
-export const desktopJobIds = {
-  capabilityPublication: 'capability-publication',
-  systemToolsUpdater: 'system-tools-updater',
-  chromeNativeMessaging: 'chrome-native-messaging',
-  captureRuntime: 'capture-runtime',
-  sourcesManager: 'sources-manager',
-  notesDraft: 'notes-draft',
-} as const;

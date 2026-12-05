@@ -13,11 +13,8 @@ import type { DurableQueue } from '../queue';
 import type { LocalSourceManager } from '../source-manager';
 import type { SyncHistory } from '../sync-history';
 import { failureCode, safeErrorName, type EventJournal, type EventStage } from '../support';
-import {captureChannels, desktopJobIds} from '../desktop-ipc-channels';
-import type { BuiltinDesktopPlugin, BuiltinPluginContext } from './index';
-
-export const captureReadCapability = 'capture.read';
-export const captureWriteCapability = 'capture.write';
+import {captureChannels} from '../desktop-ipc-channels';
+import type { DesktopModule, DesktopModuleContext } from '../ipc-host';
 
 export {captureChannels};
 
@@ -48,7 +45,7 @@ export interface CapturePluginOptions {
   readonly changed?: () => void;
 }
 
-export interface CapturePlugin extends BuiltinDesktopPlugin {
+export interface CapturePlugin extends DesktopModule {
   readonly collector: Collector;
   initialize(): void;
   shutdown(): void;
@@ -85,53 +82,47 @@ export function createCapturePlugin(options: CapturePluginOptions): CapturePlugi
     collector,
     initialize: () => collector.initialize(),
     shutdown: () => collector.shutdown(),
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({instanceId: 'mote.capture', capabilities: [captureReadCapability, captureWriteCapability]});
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl]};
-        const register = (channel: string, capability: string, handler: (args: readonly unknown[]) => unknown) =>
-          plugin.registerIpc({channel, capability, windowRoles: ['main'], callerCapability: capability, roleFrameUrls}, (_view, args) => handler(args));
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      const roleFrameUrls = {main: [pageUrl]};
+      const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
+        host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));
 
-        register(captureChannels.start, captureWriteCapability, () =>
-          execute(captureChannels.start, 'CAPTURE', moteText('正在准备采集'), () =>
-            serialize(async () => { await collector.start(); return options.status(); })));
-        register(captureChannels.stop, captureWriteCapability, () => {
-          collector.stop();
-          return execute(captureChannels.stop, 'CAPTURE', moteText('正在结束当前采集'), () =>
-            serialize(async () => { await collector.settleCapture(); return options.status(); }));
-        });
-        register(captureChannels.retry, captureWriteCapability, () =>
-          execute(captureChannels.retry, 'UPLOAD', moteText('正在同步待发记录'), async () => {
-            const scan = options.sources?.sync(true);
-            await collector.retry();
-            await scan;
-            await collector.retry();
-            return options.status();
-          }));
-        register(captureChannels.reviewPending, captureReadCapability, () =>
-          execute(captureChannels.reviewPending, undefined, undefined, () => options.queue.reviewPending()));
-        register(captureChannels.reviewReject, captureWriteCapability, args =>
-          execute(captureChannels.reviewReject, undefined, undefined, () => {
-            const id = args[0];
-            if (typeof id !== 'string') throw Error('Invalid review ID');
-            return options.queue.rejectReview(id);
-          }));
-        register(captureChannels.reviewApprove, captureWriteCapability, args =>
-          execute(captureChannels.reviewApprove, undefined, undefined, () => {
-            const id = args[0];
-            if (typeof id !== 'string') throw Error('Invalid review ID');
-            return options.queue.approveReview(id);
-          }));
-
-        // Closing the window keeps capture alive; an explicit quit drains the
-        // current capture before the collector stops its timers and watchers.
-        plugin.registerJob({id: desktopJobIds.captureRuntime, durable: true, drain: async () => {
-          collector.stop();
-          await collector.settleCapture();
-        }});
-        plugin.defer(() => collector.shutdown());
+      register(captureChannels.start, () =>
+        execute(captureChannels.start, 'CAPTURE', moteText('正在准备采集'), () =>
+          serialize(async () => { await collector.start(); return options.status(); })));
+      register(captureChannels.stop, () => {
+        collector.stop();
+        return execute(captureChannels.stop, 'CAPTURE', moteText('正在结束当前采集'), () =>
+          serialize(async () => { await collector.settleCapture(); return options.status(); }));
       });
-      if (!outcome.started) throw outcome.error;
+      register(captureChannels.retry, () =>
+        execute(captureChannels.retry, 'UPLOAD', moteText('正在同步待发记录'), async () => {
+          const scan = options.sources?.sync(true);
+          await collector.retry();
+          await scan;
+          await collector.retry();
+          return options.status();
+        }));
+      register(captureChannels.reviewPending, () =>
+        execute(captureChannels.reviewPending, undefined, undefined, () => options.queue.reviewPending()));
+      register(captureChannels.reviewReject, args =>
+        execute(captureChannels.reviewReject, undefined, undefined, () => {
+          const id = args[0];
+          if (typeof id !== 'string') throw Error('Invalid review ID');
+          return options.queue.rejectReview(id);
+        }));
+      register(captureChannels.reviewApprove, args =>
+        execute(captureChannels.reviewApprove, undefined, undefined, () => {
+          const id = args[0];
+          if (typeof id !== 'string') throw Error('Invalid review ID');
+          return options.queue.approveReview(id);
+        }));
+
+      host.onQuit(async () => {
+        collector.stop();
+        await collector.settleCapture();
+      });
+      host.defer(() => collector.shutdown());
     },
   };
 }

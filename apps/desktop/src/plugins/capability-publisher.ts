@@ -18,8 +18,8 @@ import {connectionToken} from '../login-session';
 import type {CalendarActions} from '../calendar-actions';
 import type {Config, SyncStatus} from '../contracts';
 import type {SourceStatus} from '../source-types';
-import {capabilityPublisherChannels, desktopJobIds} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
+import {capabilityPublisherChannels} from '../desktop-ipc-channels';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
 type DeviceCapabilityResponse={connectionId:string;declaration:ActionDeviceCapability|null;projection:DeviceCapabilityProjection};
 export type PublishedCalendarCapability={
@@ -79,7 +79,6 @@ export function collectorStatusView(sync:SyncStatus,blocked=0,inventoryAvailable
     errorCode:!inventoryAvailable?'local_state_unavailable':blocked?'retained_conflict':null,retryAt:sync.nextUploadAt});
 }
 
-export const capabilityPublisherCapability='capabilities.publish';
 export {capabilityPublisherChannels};
 
 type PublisherSettings=Pick<Config,'deviceId'|'serverUrl'|'token'|'syncPaused'|'syncMode'|'authSignedOut'|'authExpiresAt'>;
@@ -92,7 +91,7 @@ export interface CapabilityPublisherPluginOptions{
   readonly platform?:NodeJS.Platform;
   readonly intervalMs?:number;
 }
-export interface CapabilityPublisherPlugin extends BuiltinDesktopPlugin{
+export interface CapabilityPublisherPlugin extends DesktopModule{
   connect():Promise<{deviceId:string}>;
   deliver():Promise<void>;
   close():void;
@@ -131,17 +130,12 @@ export function createCapabilityPublisherPlugin(options:CapabilityPublisherPlugi
     connect,
     deliver,
     close,
-    async register({host,pageUrl}:BuiltinPluginContext):Promise<void>{
-      const scope=host.createScope({instanceId:'mote.capability-publisher',capabilities:[capabilityPublisherCapability]});
-      const outcome=await host.startPlugin(scope,plugin=>{
-        plugin.registerIpc({channel:capabilityPublisherChannels.calendarConnect,capability:capabilityPublisherCapability,
-          windowRoles:['main'],callerCapability:capabilityPublisherCapability,roleFrameUrls:{main:[pageUrl]}},()=>connect());
-        plugin.registerJob({id:desktopJobIds.capabilityPublication,durable:true,drain:async()=>{close();await inFlight?.catch(()=>{});}});
-        plugin.defer(close);
-        timer=setInterval(()=>{void deliver().catch(()=>{});},options.intervalMs??60000);
-        timer.unref();
-      });
-      if(!outcome.started)throw outcome.error;
+    async register({host,pageUrl}:DesktopModuleContext):Promise<void>{
+      host.handle({channel:capabilityPublisherChannels.calendarConnect,windowRoles:['main'],roleFrameUrls:{main:[pageUrl]}},()=>connect());
+      host.onQuit(async()=>{close();await inFlight?.catch(()=>{});});
+      host.defer(close);
+      timer=setInterval(()=>{void deliver().catch(()=>{});},options.intervalMs??60000);
+      timer.unref();
     },
   };
 }

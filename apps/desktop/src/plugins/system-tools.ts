@@ -19,11 +19,8 @@ import {DesktopUpdater, type UpdateDependencies} from '../updater';
 import {createUpdateNetwork} from '../update-network';
 import {createChromiumUpdateFetch} from '../electron-update-fetch';
 import {acknowledgeInstalledUpdate} from '../update-install';
-import {desktopJobIds, systemToolsChannels} from '../desktop-ipc-channels';
-import type {BuiltinDesktopPlugin, BuiltinPluginContext} from './index';
-
-export const systemToolsReadCapability = 'system-tools.read';
-export const systemToolsManageCapability = 'system-tools.manage';
+import {systemToolsChannels} from '../desktop-ipc-channels';
+import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
 export {systemToolsChannels};
 
@@ -61,7 +58,7 @@ export interface SystemToolsInitializeOptions {
   readonly updaterDependencies?: Partial<UpdateDependencies>;
 }
 
-export interface SystemToolsPlugin extends BuiltinDesktopPlugin {
+export interface SystemToolsPlugin extends DesktopModule {
   /** Shared configurable event journal; its records are fixed safe fields only. */
   readonly events: EventJournal;
   initialize(options: SystemToolsInitializeOptions): Promise<void>;
@@ -155,73 +152,63 @@ export function createSystemToolsPlugin(options: SystemToolsOptions): SystemTool
       catch (error) { await showTraySendFailure(error, options.showMessage); }
     },
     close,
-    async register({host, pageUrl}: BuiltinPluginContext): Promise<void> {
-      const scope = host.createScope({
-        instanceId: 'mote.system-tools',
-        capabilities: [systemToolsReadCapability, systemToolsManageCapability],
-      });
-      const outcome = await host.startPlugin(scope, plugin => {
-        const roleFrameUrls = {main: [pageUrl]};
-        const register = (channel: string, capability: string, handler: (args: readonly unknown[]) => unknown) =>
-          plugin.registerIpc({channel, capability, windowRoles: ['main'], callerCapability: capability, roleFrameUrls}, (_view, args) => handler(args));
+    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+      const roleFrameUrls = {main: [pageUrl]};
+      const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
+        host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));
 
-        register(systemToolsChannels.updateStatus, systemToolsReadCapability, () =>
-          execute(systemToolsChannels.updateStatus, undefined, undefined, currentStatus));
-        register(systemToolsChannels.updateChannel, systemToolsManageCapability, args =>
-          execute(systemToolsChannels.updateChannel, undefined, undefined, () => requireUpdater().setChannel(args[0])));
-        register(systemToolsChannels.updateCheck, systemToolsReadCapability, () =>
-          execute(systemToolsChannels.updateCheck, 'UPDATE', '正在检查更新', () => options.developmentBuild ? developmentStatus() : requireUpdater().check()));
-        register(systemToolsChannels.updateDownload, systemToolsManageCapability, () =>
-          execute(systemToolsChannels.updateDownload, 'UPDATE', '正在下载更新', () => requireUpdater().download()));
-        register(systemToolsChannels.updateCancel, systemToolsManageCapability, () =>
-          execute(systemToolsChannels.updateCancel, undefined, undefined, () => requireUpdater().cancel()));
-        register(systemToolsChannels.updateInstall, systemToolsManageCapability, () =>
-          execute(systemToolsChannels.updateInstall, 'UPDATE', '正在准备安装更新', () =>
-            serialize(() => requireUpdater().install(options.beforeInstall, options.quit))));
-        register(systemToolsChannels.updateReveal, systemToolsManageCapability, () =>
-          execute(systemToolsChannels.updateReveal, undefined, undefined, () => {
-            const archive = requireUpdater().archivePath();
-            if (archive) options.reveal(archive);
-          }));
-        register(systemToolsChannels.updateNotes, systemToolsManageCapability, () =>
-          execute(systemToolsChannels.updateNotes, undefined, undefined, async () => {
-            const url = options.developmentBuild ? options.devDownloadsUrl : requireUpdater().status().notesUrl;
-            if (url) await options.openExternal(url);
-          }));
-        register(systemToolsChannels.supportExport, systemToolsManageCapability, args =>
-          execute(systemToolsChannels.supportExport, 'SUPPORT', '正在导出支持包', async () => {
-            const hours = args[0] === undefined ? 24 : Number(args[0]);
-            if (![1, 24, 168].includes(hours)) throw new Error('Invalid log range');
-            const path = await options.chooseSupportPath();
-            if (!path) return {canceled: true};
-            await options.sampleDiagnostics?.();
-            const logs = await events.exportRange(Date.now() - hours * 3600000);
-            await writeFile(path, JSON.stringify({
-              ...buildSupportBundle(options.profile, options.currentVersion, options.status(), logs.events), ...logs,
-            }, null, 2), {mode: 0o600});
-            return {canceled: false};
-          }));
-        register(systemToolsChannels.eventsRead, systemToolsReadCapability, () =>
-          execute(systemToolsChannels.eventsRead, undefined, undefined, () => events.read(true)));
-        register(systemToolsChannels.eventsRaw, systemToolsReadCapability, () =>
-          execute(systemToolsChannels.eventsRaw, undefined, undefined, () => events.readRaw()));
-        register(systemToolsChannels.logSettings, systemToolsReadCapability, () => logSettings.read());
-        register(systemToolsChannels.logSettingsSave, systemToolsManageCapability, args => logSettings.save(args[0]));
-        register(systemToolsChannels.logDirectoryOpen, systemToolsManageCapability, () => options.openLogDirectory?.(logSettings.directory));
-        register(systemToolsChannels.logExport, systemToolsManageCapability, async () => {
-          const path = await options.chooseLogPath?.();
-          if (!path) return {canceled:true};
-          const result = await events.exportRange(0, Date.now() + 1);
-          await writeFile(path, result.events.map(event => JSON.stringify(event)).join('\n') + (result.events.length ? '\n' : ''), {mode:0o600});
-          return {canceled:false};
-        });
-
-        // An explicit quit waits for the updater to finish aborting; disabling
-        // the scope aborts immediately and leaves the durable queue untouched.
-        plugin.registerJob({id: desktopJobIds.systemToolsUpdater, durable: true, drain: close});
-        plugin.defer(() => { void close(); });
+      register(systemToolsChannels.updateStatus, () =>
+        execute(systemToolsChannels.updateStatus, undefined, undefined, currentStatus));
+      register(systemToolsChannels.updateChannel, args =>
+        execute(systemToolsChannels.updateChannel, undefined, undefined, () => requireUpdater().setChannel(args[0])));
+      register(systemToolsChannels.updateCheck, () =>
+        execute(systemToolsChannels.updateCheck, 'UPDATE', '正在检查更新', () => options.developmentBuild ? developmentStatus() : requireUpdater().check()));
+      register(systemToolsChannels.updateDownload, () =>
+        execute(systemToolsChannels.updateDownload, 'UPDATE', '正在下载更新', () => requireUpdater().download()));
+      register(systemToolsChannels.updateCancel, () =>
+        execute(systemToolsChannels.updateCancel, undefined, undefined, () => requireUpdater().cancel()));
+      register(systemToolsChannels.updateInstall, () =>
+        execute(systemToolsChannels.updateInstall, 'UPDATE', '正在准备安装更新', () =>
+          serialize(() => requireUpdater().install(options.beforeInstall, options.quit))));
+      register(systemToolsChannels.updateReveal, () =>
+        execute(systemToolsChannels.updateReveal, undefined, undefined, () => {
+          const archive = requireUpdater().archivePath();
+          if (archive) options.reveal(archive);
+        }));
+      register(systemToolsChannels.updateNotes, () =>
+        execute(systemToolsChannels.updateNotes, undefined, undefined, async () => {
+          const url = options.developmentBuild ? options.devDownloadsUrl : requireUpdater().status().notesUrl;
+          if (url) await options.openExternal(url);
+        }));
+      register(systemToolsChannels.supportExport, args =>
+        execute(systemToolsChannels.supportExport, 'SUPPORT', '正在导出支持包', async () => {
+          const hours = args[0] === undefined ? 24 : Number(args[0]);
+          if (![1, 24, 168].includes(hours)) throw new Error('Invalid log range');
+          const path = await options.chooseSupportPath();
+          if (!path) return {canceled: true};
+          await options.sampleDiagnostics?.();
+          const logs = await events.exportRange(Date.now() - hours * 3600000);
+          await writeFile(path, JSON.stringify({
+            ...buildSupportBundle(options.profile, options.currentVersion, options.status(), logs.events), ...logs,
+          }, null, 2), {mode: 0o600});
+          return {canceled: false};
+        }));
+      register(systemToolsChannels.eventsRead, () =>
+        execute(systemToolsChannels.eventsRead, undefined, undefined, () => events.read(true)));
+      register(systemToolsChannels.eventsRaw, () =>
+        execute(systemToolsChannels.eventsRaw, undefined, undefined, () => events.readRaw()));
+      register(systemToolsChannels.logSettings, () => logSettings.read());
+      register(systemToolsChannels.logSettingsSave, args => logSettings.save(args[0]));
+      register(systemToolsChannels.logDirectoryOpen, () => options.openLogDirectory?.(logSettings.directory));
+      register(systemToolsChannels.logExport, async () => {
+        const path = await options.chooseLogPath?.();
+        if (!path) return {canceled:true};
+        const result = await events.exportRange(0, Date.now() + 1);
+        await writeFile(path, result.events.map(event => JSON.stringify(event)).join('\n') + (result.events.length ? '\n' : ''), {mode:0o600});
+        return {canceled:false};
       });
-      if (!outcome.started) throw outcome.error;
+
+      host.onQuit(close);
     },
   };
 }
