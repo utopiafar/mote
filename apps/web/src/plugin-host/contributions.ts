@@ -6,7 +6,6 @@
  * mount. Mount lifecycle reuses the shared ViewLifetime, never a second one. */
 import { ViewLifetime } from '@mote/shared/plugin-view-lifetime';
 import { contributionDescriptor, type WebContribution, type WebFeatureHost } from '../features/host';
-import { customPageContributions, type CustomPageDeclaration, type CustomPageInstallation } from './custom-page-navigation';
 
 export type InstanceLoader = 'react' | 'external';
 
@@ -21,9 +20,6 @@ export interface InstanceSnapshot {
   readonly compatible: boolean;
   readonly loader: InstanceLoader;
   readonly contributions: readonly WebContribution[];
-  /** Manifest page contributions whose entry document runs isolated from the
-   * trusted React bundle. Mounted through host-owned navigation entries. */
-  readonly customPages?: readonly CustomPageDeclaration[];
 }
 
 export type MountOutcome =
@@ -41,7 +37,6 @@ export class PluginContributionScope {
   readonly lifetime = new ViewLifetime();
   #host: WebFeatureHost;
   #disposers: (() => unknown)[] = [];
-  #customPages?: CustomPageInstallation;
   #mounted = false;
 
   constructor(host: WebFeatureHost, instance: InstanceSnapshot) {
@@ -51,8 +46,6 @@ export class PluginContributionScope {
 
   get mounted(): boolean { return this.#mounted; }
   get instanceId(): string { return this.instance.instanceId; }
-  /** Host-owned custom page installation, including its live bridge mounts. */
-  get customPages(): CustomPageInstallation | undefined { return this.#customPages; }
 
   /** Scope-owned resources; revoked on unmount/rollback. Disposers may be
    * asynchronous and are always awaited before rollback completes. */
@@ -65,17 +58,8 @@ export class PluginContributionScope {
     if (this.#mounted) return { observed: 'mounted' };
     if (inst.desired !== 'active') return { observed: 'skipped', reason: 'not-desired' };
     if (!inst.compatible) return { observed: 'skipped', reason: 'incompatible' };
-    // A custom page document is isolated by the host renderer, so no external
-    // code enters the trusted bundle and no isolated loader is required for a
-    // manifest page alone. Any other external contribution still needs one.
-    if (inst.loader === 'external' && !isolated && !inst.customPages?.length) return { observed: 'skipped', reason: 'unsupported-loader' };
+    if (inst.loader === 'external' && !isolated) return { observed: 'skipped', reason: 'unsupported-loader' };
     try {
-      if (inst.customPages?.length) {
-        const installation = customPageContributions(inst, this.lifetime, inst.customPages);
-        this.#customPages = installation;
-        await this.install(installation.contributions);
-        this.defer(() => installation.revoke());
-      }
       if (inst.loader === 'react') await this.install(inst.contributions);
       else await isolated?.mount(this);
       this.#mounted = true;
@@ -123,9 +107,6 @@ export class PluginContributionScope {
    * failures are returned, not swallowed. */
   async rollback(): Promise<{ errors: unknown[] }> {
     const errors: unknown[] = [];
-    // Admission closes before awaiting fiber cleanup. Invoked server work has
-    // its own authorization/lifetime and is never owned by this view scope.
-    this.#customPages?.revoke();
     for (const dispose of this.#disposers.splice(0)) {
       try { await dispose(); } catch (error) { errors.push(error); }
     }

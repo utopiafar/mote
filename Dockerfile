@@ -10,7 +10,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
 COPY package.json package-lock.json ./
 COPY packages/plugin-api/package.json ./packages/plugin-api/package.json
 COPY packages/plugin-host/package.json ./packages/plugin-host/package.json
-COPY packages/plugin-sdk/package.json ./packages/plugin-sdk/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
 COPY packages/agent/package.json ./packages/agent/package.json
 COPY apps/server/package.json ./apps/server/package.json
@@ -61,11 +60,7 @@ COPY \
   scripts/mote_ocr.py \
   scripts/mote_qwen_asr.py \
   scripts/mote_vlm.py \
-  scripts/native-application-backup.mjs \
   scripts/ocr-server.py \
-  scripts/plugin-dev.mjs \
-  scripts/plugin-dev-package.mjs \
-  scripts/plugin-dev-server.mjs \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
   scripts/qwen-asr-models.json \
@@ -144,7 +139,6 @@ COPY \
   scripts/docker-runtime-probe.mjs \
   scripts/mote.mjs \
   scripts/mote-options.mjs \
-  scripts/native-application-backup.mjs \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
   scripts/storage-owner-entry.mjs \

@@ -52,7 +52,6 @@ export function affectedComponents(paths, graph = workspaceGraph()) {
       result.tooling = true;
       continue;
     }
-    if (path.startsWith('packages/plugin-sdk/')) { result.tooling = true; continue; }
     const workspace = graph.find(entry => path.startsWith(entry.path + '/'));
     if (workspace) {
       mark(groups.filter(group => roots[group].some(root => uses(root, workspace.name))));

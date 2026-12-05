@@ -19,7 +19,38 @@ function fixture(t:import('node:test').TestContext,limits:ConstructorParameters<
 
 test('a deployed namespaced pack synchronizes, executes its flow, exposes one logical item and consumes an opted-in product',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-library-pack-'));
- const journal=await import(pathToFileURL(fileURLToPath(new URL('../../../examples/journal-plugin/plugin.mjs',import.meta.url))).href);
+ const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+ const {sourceItemSchema}=await import('@mote/shared');
+ const journal={
+  connector:{apiVersion:1 as const,id:'journal',sourceKinds:[{kind:'fixture.journal',capabilities:{lifecycle:'external-push' as const,discovery:'explicit-selection' as const,listening:'none' as const,readOriginal:'none' as const,synchronization:'push-only' as const,externalWrite:false}}],create(){return {};}},
+  backendPlugin:{
+   name:'fixture-journal',inject:['moteSourceRecipes','moteSourcePipelines','moteMaterialCatalog','moteContextProcessors','moteMaterialConsumers'],
+   apply(ctx:any){
+    const recipes=ctx.moteSourceRecipes;
+    ctx.effect(()=>recipes.registerGroup({id:'fixture.journal-group',version:'1',kind:'group'},()=>'journal'));
+    ctx.effect(()=>recipes.registerRawReader({id:'fixture.journal-reader',version:'1',kind:'raw-reader'},async(reader:any,source:any,group:any,signal:AbortSignal)=>{
+     const collectionRef='raw-collection:v1:'+Buffer.from(JSON.stringify([source.id,group])).toString('base64url');
+     const items:any[]=[];let cursor:string|undefined,checkpoint:string|undefined,totalBytes=0;
+     do{signal.throwIfAborted();const page=await reader.page({collectionRef,cursor,limit:100});if(page.status!=='available')throw Error('Journal snapshot unavailable');if(checkpoint&&checkpoint!==page.snapshot)throw Error('Journal snapshot changed');checkpoint=page.snapshot;for(const entry of page.items){let offset=0;const chunks:Buffer[]=[];do{const read=await reader.read(entry.ref,{offset,length:65536});if(read.status!=='available'||read.totalBytes>1024*1024)throw Error('Journal item unavailable');totalBytes+=read.bytes.length;chunks.push(read.bytes);offset=read.nextOffset??0;}while(offset);items.push(sourceItemSchema.parse(JSON.parse(Buffer.concat(chunks).toString())));}cursor=page.nextCursor??undefined;}while(cursor);
+     return {items,checkpoint,mode:'full'};
+    }));
+    ctx.effect(()=>recipes.registerWindow({id:'fixture.journal-window',version:'1',kind:'window'},({snapshot}:any)=>snapshot.items));
+    ctx.effect(()=>recipes.registerJoin({id:'fixture.journal-join',version:'1',kind:'join'},({snapshot}:any)=>snapshot.items));
+    ctx.effect(()=>recipes.registerAggregation({id:'fixture.journal-count',version:'1',kind:'aggregation'},({items}:any)=>({entries:items.length})));
+    ctx.effect(()=>recipes.registerStep({id:'fixture.journal-text',version:'1',kind:'step'},({items}:any)=>items.filter((item:any)=>!item.deleted&&item.layer!=='reference').map((item:any)=>({id:'entry-'+digest(item.externalId),kind:'text',format:'plain',text:item.text,memberIds:['archive']}))));
+    ctx.effect(()=>recipes.registerPublisher({id:'fixture.journal-publish',version:'1',kind:'publish'},({source,group,items,outputs}:any)=>({
+     id:'mat_'+digest([source.id,group]),kind:'fixture.journal',schemaVersion:1,title:source.name,
+     origin:{sourceId:source.id,externalId:group,deviceId:source.deviceId,firstAt:items.map((item:any)=>item.observedAt).sort()[0],lastAt:items.map((item:any)=>item.observedAt).sort().at(-1)},
+     blocks:[...outputs.text,{id:'counts',kind:'text',format:'plain',text:JSON.stringify(outputs.aggregation),memberIds:['archive']}],members:[{id:'archive',kind:'archive',ref:'archive:'+digest([source.id,group])}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready',revision:digest(outputs.text),blockIds:outputs.text.map((block:any)=>block.id)},{key:'counts',state:'ready',revision:digest(outputs.aggregation),blockIds:['counts']}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+    })));
+    ctx.effect(()=>recipes.installRecipe({schemaVersion:1,id:'fixture.journal',version:'1',accepts:{sourceKind:'fixture.journal'},raw:{writer:{id:'mote.source-archive-writer'},reader:{id:'fixture.journal-reader'},retention:{id:'mote.retain-source-archive'}},trigger:{policy:{id:'mote.on-receive'}},group:{policy:{id:'fixture.journal-group'}},window:{policy:{id:'fixture.journal-window'}},join:{policy:{id:'fixture.journal-join'}},aggregation:{policy:{id:'fixture.journal-count'}},steps:[{id:'text',use:{id:'fixture.journal-text'},dependsOn:[]}],publish:{use:{id:'fixture.journal-publish'}},index:{use:{id:'mote.material-index'}},exposure:{use:{id:'mote.coding-exposure'},routes:[]}}));
+    ctx.effect(()=>ctx.moteSourcePipelines.register({id:'fixture.journal',featureId:'fixture.journal',version:'1',sourceKinds:['fixture.journal'],storage:'archive',index:'material',modelInput:'material',reprocess:'deterministic',recipe:{id:'fixture.journal',version:'1'}}));
+    ctx.effect(()=>ctx.moteMaterialCatalog.register({id:'fixture.journal',kind:'fixture.journal',schemaVersion:1,label:'Generated journal',card:'fixture.journal-card',detail:'fixture.journal-detail'}));
+    ctx.effect(()=>ctx.moteContextProcessors.register({id:'fixture.journal-statistics',version:'1',lane:'extract',deterministic:true,produces:[{key:'statistics',kind:'fixture.statistics'}],async process({materials}:any){return [{kind:'fixture.statistics',text:String(materials.reduce((count:number,page:any)=>count+page.text.length,0)),metadata:{productKey:'statistics',schemaVersion:1}}];}}));
+    ctx.effect(()=>ctx.moteMaterialConsumers.register({id:'fixture.journal-statistics',version:'1',processor:'fixture.journal-statistics',processorVersion:'1',accepts:{kind:'fixture.journal',schemaVersion:1,key:'body'}}));
+   },
+  },
+ };
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'},connectors:{directory:join(directory,'connectors'),mcpEnabled:false,mcpReadToken:'',mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[],googleClientId:'',googleClientSecret:'',googleRedirectUri:'',syncIntervalMs:900000,allowLocalMcp:false}}};
  const node=await buildApp(config,{backgroundWorker:false,connectorManifests:[journal.connector],processingPlugins:[journal.backendPlugin]});t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+config.privateCredential!.token,'x-mote-ingress-version':'2'};

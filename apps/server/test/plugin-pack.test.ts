@@ -124,7 +124,7 @@ test('archive validation rejects traversal, missing entries and tampered payload
   assert.throws(() => validatePluginArchive(zipSync({'other.mjs': new Uint8Array([0])}), packed.manifest));
 });
 
-test('validation requires an ingress, processing or service-runtime data contribution', () => {
+test('validation requires ingress or processing service contributions only', () => {
   assert.deepEqual(releaseCompatibilityFailures(manifest), []);
   assert.deepEqual(releaseCompatibilityFailures({...manifest, runtime: 'service'}).map(failure => failure.code), ['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({
@@ -132,9 +132,19 @@ test('validation requires an ingress, processing or service-runtime data contrib
     contributions: [{id: 'generated.ingress', version: '1', surface: 'ingress', runtime: 'service', entry: 'plugin.mjs', capabilities: ['source.connector']}],
     capabilities: ['source.connector'],
   }), []);
-  assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[{id:'generated.domain',version:'1',surface:'data',runtime:'service',entry:'plugin.mjs'}]}),[]);
+  assert.deepEqual(releaseCompatibilityFailures({
+    ...manifest, runtime: 'service',
+    contributions: [{id: 'generated.processing', version: '1', surface: 'processing', runtime: 'service', entry: 'plugin.mjs', capabilities: ['processing.pack']}],
+    capabilities: ['processing.pack'],
+  }), []);
+  assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[{id:'generated.domain',version:'1',surface:'data',runtime:'service',entry:'plugin.mjs'}]}).map(failure=>failure.code),['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[{id:'generated.page',version:'1',surface:'page',runtime:'host'}]}).map(failure=>failure.code),['unsupported_runtime']);
+  assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[{id:'generated.agent',version:'1',surface:'agent',runtime:'native',entry:'plugin.mjs'}]}).map(failure=>failure.code),['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[{id:'generated.data',version:'1',surface:'data',runtime:'host'}]}).map(failure=>failure.code),['unsupported_runtime']);
+  assert.deepEqual(releaseCompatibilityFailures({...manifest,runtime:'service',contributions:[
+    {id:'generated.ingress',version:'1',surface:'ingress',runtime:'service',entry:'plugin.mjs',capabilities:['source.connector']},
+    {id:'generated.page',version:'1',surface:'page',runtime:'host'},
+  ]}).map(failure=>failure.code),['unsupported_runtime']);
 });
 
 test('a packed release is accepted by the real GitHubPluginReleases resolve/install/verify consumer', async t => {
@@ -156,4 +166,82 @@ test('a packed release is accepted by the real GitHubPluginReleases resolve/inst
   const installed = await releases.install(release);
   releases.verifyInstalled(installed, packed.digest, release.manifest);
   assert.equal(readFileSync(join(installed, 'main.mjs'), 'utf8').includes('createMemoryProvider'), true);
+});
+
+test('GitHubPluginReleases rejects removed service runtimes during resolve and PluginCenter blocks upgraded persisted instances on restart', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.directory, {recursive: true, force: true}));
+  const zip = zipSync({'plugin.mjs': new TextEncoder().encode('export default {};'), 'page.html': new TextEncoder().encode('<p>generated</p>')});
+  const digest = createHash('sha256').update(zip).digest('hex');
+  const commit = 'b'.repeat(40);
+  const base = 'https://github.com/generated/retired/releases/download/v1/';
+  const retiredManifests = [
+    {...manifest, id: 'generated.domain', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['domain.read'], contributions: [{id: 'generated.domain', version: '1', surface: 'data' as const, runtime: 'service' as const, entry: 'plugin.mjs', capabilities: ['domain.read']}]},
+    {...manifest, id: 'generated.page', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['page.view'], contributions: [{id: 'generated.page', version: '1', surface: 'page' as const, runtime: 'host' as const, entry: 'page.html', capabilities: ['page.view']}]},
+    {...manifest, id: 'generated.native', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['agent.native'], contributions: [{id: 'generated.native', version: '1', surface: 'agent' as const, runtime: 'native' as const, entry: 'plugin.mjs', capabilities: ['agent.native']}]},
+    {...manifest, id: 'generated.mixed', runtime: 'service' as const, entry: 'plugin.mjs', archive: {asset: 'plugin.zip', sha256: digest}, capabilities: ['source.connector', 'page.view'], contributions: [
+      {id: 'generated.ingress', version: '1', surface: 'ingress' as const, runtime: 'service' as const, entry: 'plugin.mjs', capabilities: ['source.connector']},
+      {id: 'generated.page', version: '1', surface: 'page' as const, runtime: 'host' as const, entry: 'page.html', capabilities: ['page.view']},
+    ]},
+  ];
+  for (const candidate of retiredManifests) {
+    const releases = new GitHubPluginReleases(join(f.directory, 'packages'), async url => {
+      if (url === 'https://api.github.com/repos/generated/retired/releases/tags/v1') return {bytes: new TextEncoder().encode(JSON.stringify({tag_name: 'v1', draft: false, assets: [{name: 'mote-plugin.json', browser_download_url: base + 'mote-plugin.json'}, {name: 'plugin.zip', browser_download_url: base + 'plugin.zip'}]}))};
+      if (url === 'https://api.github.com/repos/generated/retired/commits/v1') return {bytes: new TextEncoder().encode(JSON.stringify({sha: commit}))};
+      if (url === base + 'mote-plugin.json') return {bytes: new TextEncoder().encode(JSON.stringify(candidate))};
+      if (url === base + 'plugin.zip') return {bytes: zip};
+      throw Error('Unexpected generated release URL');
+    });
+    await assert.rejects(() => releases.resolve({repository: 'generated/retired', tag: 'v1'}), /service runtime that this host does not provide/);
+  }
+
+  // Simulate an upgraded vault containing persisted enabled domain-only and mixed instances.
+  const {EvidenceStore} = await import('../src/evidence-store.js');
+  const {ExecutionEngine} = await import('../src/execution-engine.js');
+  const {PluginCenter} = await import('../src/plugin-center.js');
+  const {createVaultPluginControlStore} = await import('../src/plugin-control-storage.js');
+  const vaultDir = join(f.directory, 'vault');
+  const store = new EvidenceStore(vaultDir);
+  const executor = new ExecutionEngine(store);
+  const control = createVaultPluginControlStore(store, () => {});
+  const releases = new GitHubPluginReleases(join(vaultDir, 'plugins'));
+  const center = new PluginCenter(store, executor, releases, control);
+  t.after(async () => { await center.close(); await executor.close(); store.close(); });
+
+  for (const [idx, candidate] of [retiredManifests[0]!, retiredManifests[3]!].entries()) {
+    const pkgId = `${candidate.id}@${digest}`;
+    const instId = `inst-${idx}`;
+    const source = {repository: 'generated/retired', tag: 'v1', commit, digest};
+    control.saveBuild({
+      id: pkgId, packageId: pkgId, version: candidate.version, installationId: `install-${idx}`, revision: 1, desired: null, retired: false, observed: 'stopped', blockers: [], operationId: `op-pkg-${idx}`, kind: 'package',
+      package: {installationId: `install-${idx}`, previewId: `prev-${idx}`, manifest: candidate, view: {id: pkgId, name: candidate.name, version: candidate.version, source, runtime: 'service', state: 'installed', desired: false, observed: 'installed', issues: [], instanceIds: [instId], allowedActions: []}},
+    });
+    const selection = {packageId: pkgId, version: candidate.version, configurationRevision: 1};
+    control.saveBuild({
+      id: instId, packageId: pkgId, version: candidate.version, installationId: `install-${idx}`, revision: 1, desired: selection, retired: false, observed: 'active', activeSelection: selection, blockers: [], operationId: `op-inst-${idx}`, kind: 'instance',
+      instance: {view: {id: instId, packageId: pkgId, name: candidate.name, scope: 'default', revision: 1, configurationSchema: [], configuration: {}, secretStatus: {}, capabilities: candidate.capabilities.map(id => ({id, state: 'verified' as const})), desired: true, observed: 'ready', issues: [], allowedActions: ['disable']}},
+    });
+  }
+
+  await center.startBuilds();
+  const domainView = center.instanceView('inst-0');
+  assert.equal(domainView.observed, 'blocked');
+  assert.equal(domainView.desired, false);
+  assert.equal(domainView.capabilities[0]?.state, 'unsupported');
+  assert.ok(domainView.issues.includes('unsupported_contribution:generated.domain'));
+
+  const mixedView = center.instanceView('inst-1');
+  assert.equal(mixedView.observed, 'blocked');
+  assert.equal(mixedView.desired, false);
+  assert.equal(mixedView.capabilities.find(c => c.id === 'page.view')?.state, 'unsupported');
+  assert.ok(mixedView.issues.includes('unsupported_contribution:generated.page'));
+
+  // A subsequent restart must stay idempotent without bumping revision again.
+  const rev0 = domainView.revision, rev1 = mixedView.revision;
+  await center.close();
+  const center2 = new PluginCenter(store, executor, releases, control);
+  t.after(() => center2.close());
+  await center2.startBuilds();
+  assert.equal(center2.instanceView('inst-0').revision, rev0);
+  assert.equal(center2.instanceView('inst-1').revision, rev1);
 });

@@ -21,7 +21,7 @@ import {MemoryBindings} from '../src/memory-bindings.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
 import {MemoryPublication} from '../src/plugins/memory-publication.js';
 import {ModelSettingsStore} from '../src/model-settings.js';
-import {createMemoryProvider} from '../../../examples/worker-plugin/main.mjs';
+import {createMemoryProvider} from './fixtures/worker-memory-plugin.mjs';
 
 // Self-contained generated worker payload: immutable records, exact opId
 // replay, deletion history and scoped retrieval over one private JSON file.

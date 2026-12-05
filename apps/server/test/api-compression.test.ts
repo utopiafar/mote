@@ -72,7 +72,6 @@ test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None
  const mainId=(mainConversation.json() as {id:string}).id;
  const endpoints=[
   '/api/features',
-  '/api/plugins/presentation',
   '/api/plugins',
   '/api/plugin-builds',
   `/api/assistant/goals?scope=${scope}&group=matter`,

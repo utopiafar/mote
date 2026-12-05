@@ -9,8 +9,19 @@
     ".plugin-inventory > summary"
   ],
   "api": {
-    "GET /api/configuration": {"status": 200, "body": {"domains": []}},
-    "GET /api/devices": {"status": 200, "body": {"items": [], "disconnectedDeviceIds": []}},
+    "GET /api/configuration": {
+      "status": 200,
+      "body": {
+        "domains": []
+      }
+    },
+    "GET /api/devices": {
+      "status": 200,
+      "body": {
+        "items": [],
+        "disconnectedDeviceIds": []
+      }
+    },
     "GET /api/memory-settings": {
       "status": 200,
       "body": {
@@ -94,7 +105,13 @@
     },
     "GET /api/model-authorization": {
       "status": 200,
-      "body": {"authorization": {"revision": 2, "state": "on", "excludedSourceIds": []}}
+      "body": {
+        "authorization": {
+          "revision": 2,
+          "state": "on",
+          "excludedSourceIds": []
+        }
+      }
     },
     "GET /api/nav-state": {
       "status": 200,
@@ -108,41 +125,75 @@
           "sources": "fixture-sources-1",
           "plugins": "fixture-plugins-1"
         },
-        "badges": {"ideas": 3, "connections": true}
+        "badges": {
+          "ideas": 3,
+          "connections": true
+        }
       }
     },
-    "GET /api/operations/changes": {"status": 200, "body": {"cursor": 0, "ids": [], "hasMore": false, "reset": false}},
-    "GET /api/plugin-builds": {"status": 200, "body": []},
+    "GET /api/operations/changes": {
+      "status": 200,
+      "body": {
+        "cursor": 0,
+        "ids": [],
+        "hasMore": false,
+        "reset": false
+      }
+    },
+    "GET /api/plugin-builds": {
+      "status": 200,
+      "body": []
+    },
     "GET /api/plugins": {
       "status": 200,
       "body": {
         "revision": 5,
-        "installation": {"supported": true, "runtime": "worker", "restartRequired": false},
+        "installation": {
+          "supported": true,
+          "runtime": "worker",
+          "restartRequired": false
+        },
         "packages": [],
         "instances": [],
         "catalog": [],
         "sourceContributions": []
       }
     },
-    "GET /api/plugins/presentation": {"status": 200, "body": {"instances": []}},
     "GET /api/status": {
       "status": 200,
       "body": {
         "profile": "fixture",
-        "agent": {"configured": false, "model": null, "provider": ""},
+        "agent": {
+          "configured": false,
+          "model": null,
+          "provider": ""
+        },
         "storage": {
           "captures": 3,
           "blobs": 0,
           "bytes": 0,
           "imageBytes": 0,
           "logicalBytes": 0,
-          "indexing": [{"status": "text_ready", "count": 3}]
+          "indexing": [
+            {
+              "status": "text_ready",
+              "count": 3
+            }
+          ]
         },
-        "index": {"mode": "text", "model": null},
+        "index": {
+          "mode": "text",
+          "model": null
+        },
         "insightIntervalHours": 0,
         "serverTime": "2026-11-21T09:30:00+08:00"
       }
     },
-    "POST /api/login/exchange": {"status": 200, "body": {"token": "generated-page-snapshot-session-only"}}
+    "POST /api/login/exchange": {
+      "status": 200,
+      "body": {
+        "token": "generated-page-snapshot-session-only"
+      }
+    }
   }
 }

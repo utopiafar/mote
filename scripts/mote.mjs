@@ -30,7 +30,6 @@ const help = `Mote central profiles (Node 24+, default: dev; prod requires --pro
   check-update [--profile NAME] [--home PATH] [--version VERSION]
   update [--profile NAME] [--home PATH] [--version VERSION]
   rollback --restore-data [--profile NAME] [--home PATH]
-  plugin-dev create|dev|stop ... (external plugin templates; private generated profile/dynamic port)
   plugin-pack --manifest FILE --payload DIR --out DIR
   plugin-validate --manifest FILE --zip FILE [--host central] [--host-dependencies JSON]
 Prefix commands with: node scripts/mote.mjs
@@ -41,12 +40,6 @@ Only token intentionally prints a central credential. Backups exclude credential
 if (['plugin-pack','plugin-validate'].includes(process.argv[2])) {
   const script = fileURLToPath(new URL(`./${process.argv[2]}.mjs`, import.meta.url));
   try { await execute(process.execPath,[script,...process.argv.slice(3)],{cwd:process.cwd()}); }
-  catch (error) { console.error(`Mote: ${error.message}`); process.exitCode = 1; }
-  process.exit(process.exitCode ?? 0);
-}
-if (process.argv[2] === 'plugin-dev') {
-  const {runPluginDev} = await import('./plugin-dev.mjs');
-  try { await runPluginDev(process.argv.slice(3)); }
   catch (error) { console.error(`Mote: ${error.message}`); process.exitCode = 1; }
   process.exit(process.exitCode ?? 0);
 }

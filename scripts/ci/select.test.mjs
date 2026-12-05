@@ -14,7 +14,7 @@ test('Web, Agent, translations and shared wire changes retain their actual consu
   assert.deepEqual(changed('apps/server/src/connections.ts').scopes, ['server', 'i18n']);
   assert.deepEqual(changed('packages/agent/src/prompt.md').scopes, ['server', 'agent']);
   for (const path of ['packages/shared/src/i18n.ts', 'packages/shared/src/i18n-server.ts', 'packages/shared/src/i18n-desktop.ts', 'packages/shared/i18n/en/web.json', 'packages/shared/i18n/ja/desktop.json', 'packages/shared/i18n/ru/shared.json', 'apps/android/app/src/main/assets/i18n-en.json', 'apps/android/app/src/main/assets/i18n-de.json']) assert.deepEqual(changed(path).scopes, ['i18n']);
-  for (const path of ['packages/shared/src/protocol.ts', 'protocol/contract.json']) assert.deepEqual(changed(path).scopes, scopes.filter(name => name !== 'tooling' && name !== 'plugin-sdk'));
+  for (const path of ['packages/shared/src/protocol.ts', 'protocol/contract.json']) assert.deepEqual(changed(path).scopes, scopes.filter(name => name !== 'tooling'));
 });
 test('iOS scaffolding changes select only the iOS simulator check', () => {
   const selection = changed('apps/ios/project.yml');
@@ -28,18 +28,15 @@ test('unknown inputs and locks conservatively select all light scopes and explai
 });
 test('new plugin API/host paths select their real consumers without all-light fallback', () => {
   const api = changed('packages/plugin-api/src/index.ts');
-  assert.deepEqual(api, { scopes: ['web', 'server', 'agent', 'shared', 'plugin-sdk', 'desktop', 'tooling'], fallback: [], serverGroups: ['all'] });
+  assert.deepEqual(api, { scopes: ['web', 'server', 'agent', 'shared', 'desktop', 'tooling'], fallback: [], serverGroups: ['all'] });
   const apiTasks = automaticTasks(api).tasks;
-  assert.deepEqual(apiTasks, ['tooling', 'plugin-sdk', 'shared', 'web', 'agent', 'desktop', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
+  assert.deepEqual(apiTasks, ['tooling', 'shared', 'web', 'agent', 'desktop', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   assert.ok(!apiTasks.some(task => /benchmark|scale|recovery/.test(task)));
   const host = changed('packages/plugin-host/src/host.ts');
-  assert.deepEqual(host, { scopes: ['server', 'plugin-sdk', 'tooling'], fallback: [], serverGroups: ['all'] });
+  assert.deepEqual(host, { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
   const hostTasks = automaticTasks(host).tasks;
-  assert.deepEqual(hostTasks, ['tooling', 'plugin-sdk', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
+  assert.deepEqual(hostTasks, ['tooling', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   assert.ok(!hostTasks.some(task => /benchmark|scale|recovery/.test(task)));
-  const sdk = changed('packages/plugin-sdk/src/browser.ts');
-  assert.deepEqual(sdk, { scopes: ['plugin-sdk'], fallback: [] });
-  assert.deepEqual(automaticTasks(sdk).tasks, ['plugin-sdk']);
 });
 test('unknown scripts fall back conservatively to all scopes', () => {
   for (const path of ['scripts/test-web-login.cjs.bak', 'scripts/test-web-login-other.cjs', 'scripts/test-web-unknown.cjs']) {

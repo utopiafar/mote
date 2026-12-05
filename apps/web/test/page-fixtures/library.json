@@ -18,16 +18,28 @@
       "status": 200,
       "body": {
         "profile": "fixture",
-        "agent": { "configured": false, "model": null, "provider": "" },
+        "agent": {
+          "configured": false,
+          "model": null,
+          "provider": ""
+        },
         "storage": {
           "captures": 3,
           "blobs": 0,
           "bytes": 0,
           "imageBytes": 0,
           "logicalBytes": 0,
-          "indexing": [{ "status": "text_ready", "count": 3 }]
+          "indexing": [
+            {
+              "status": "text_ready",
+              "count": 3
+            }
+          ]
         },
-        "index": { "mode": "text", "model": null },
+        "index": {
+          "mode": "text",
+          "model": null
+        },
         "insightIntervalHours": 0,
         "serverTime": "2026-11-21T09:30:00+08:00"
       }
@@ -66,7 +78,9 @@
     },
     "GET /api/connections": {
       "status": 200,
-      "body": { "items": [] }
+      "body": {
+        "items": []
+      }
     },
     "GET /api/sources": {
       "status": 200,
@@ -82,7 +96,9 @@
             "retention": "archive",
             "createdAt": "2026-11-01T09:00:00+08:00",
             "updatedAt": "2026-11-21T09:20:00+08:00",
-            "capabilities": { "discovery": "provider-list" }
+            "capabilities": {
+              "discovery": "provider-list"
+            }
           },
           {
             "id": "generated-notion",
@@ -94,7 +110,9 @@
             "retention": "archive",
             "createdAt": "2026-11-02T09:00:00+08:00",
             "updatedAt": "2026-11-21T09:15:00+08:00",
-            "capabilities": { "discovery": "provider-list" }
+            "capabilities": {
+              "discovery": "provider-list"
+            }
           }
         ]
       }
@@ -117,10 +135,6 @@
         }
       }
     },
-    "GET /api/plugins/presentation": {
-      "status": 200,
-      "body": { "instances": [] }
-    },
     "GET /api/features": {
       "status": 200,
       "body": {
@@ -128,10 +142,34 @@
         "revision": 1,
         "features": [],
         "capabilities": [
-          { "id": "http:GET:/api/library/browse", "featureId": "mote.materials", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/capture-browser/timeline", "featureId": "mote.capture", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/capture-browser/timeline/members", "featureId": "mote.capture", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/coding/uploads", "featureId": "mote.coding", "version": "1", "surface": "data", "state": "active" }
+          {
+            "id": "http:GET:/api/library/browse",
+            "featureId": "mote.materials",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/capture-browser/timeline",
+            "featureId": "mote.capture",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/capture-browser/timeline/members",
+            "featureId": "mote.capture",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/coding/uploads",
+            "featureId": "mote.coding",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          }
         ]
       }
     },
@@ -141,17 +179,48 @@
         "schemaVersion": 1,
         "revision": "generated-library-revision",
         "types": [
-          { "id": "mote.note", "kind": "mote.note", "schemaVersion": 1, "label": "记录" },
-          { "id": "mote.file", "kind": "mote.file", "schemaVersion": 1, "label": "文件与录音" },
-          { "id": "mote.screen-segment", "kind": "mote.screen-segment", "schemaVersion": 1, "label": "屏幕片段" }
+          {
+            "id": "mote.note",
+            "kind": "mote.note",
+            "schemaVersion": 1,
+            "label": "记录"
+          },
+          {
+            "id": "mote.file",
+            "kind": "mote.file",
+            "schemaVersion": 1,
+            "label": "文件与录音"
+          },
+          {
+            "id": "mote.screen-segment",
+            "kind": "mote.screen-segment",
+            "schemaVersion": 1,
+            "label": "屏幕片段"
+          }
         ],
         "sources": [
-          { "id": "generated-feishu", "label": "飞书", "count": 1 },
-          { "id": "generated-notion", "label": "Notion", "count": 1 },
-          { "id": "generated-library-mac", "label": "这台 Mac", "count": 2 }
+          {
+            "id": "generated-feishu",
+            "label": "飞书",
+            "count": 1
+          },
+          {
+            "id": "generated-notion",
+            "label": "Notion",
+            "count": 1
+          },
+          {
+            "id": "generated-library-mac",
+            "label": "这台 Mac",
+            "count": 2
+          }
         ],
         "sourcesTruncated": false,
-        "noteOrigin": { "origin": "notes", "label": "记录", "count": 2 },
+        "noteOrigin": {
+          "origin": "notes",
+          "label": "记录",
+          "count": 2
+        },
         "items": [
           {
             "entryType": "material",
@@ -167,14 +236,18 @@
               "sequence": 1,
               "textLength": 1200,
               "blockCount": 2,
-              "coverage": { "state": "complete" },
+              "coverage": {
+                "state": "complete"
+              },
               "origin": {
                 "sourceId": "generated-feishu",
                 "deviceId": "generated-feishu",
                 "firstAt": "2026-11-21T09:12:00+08:00",
                 "lastAt": "2026-11-21T09:12:00+08:00"
               },
-              "retention": { "original": "kept" },
+              "retention": {
+                "original": "kept"
+              },
               "updatedAt": "2026-11-21T09:12:00+08:00"
             }
           },
@@ -194,7 +267,9 @@
               "windowTitle": "发布评审预演",
               "durationMs": 0,
               "hasImage": false,
-              "ocr": { "status": "not_applicable" },
+              "ocr": {
+                "status": "not_applicable"
+              },
               "textPreview": "录音 32 分钟，整理出三个待确认的发布门槛。"
             }
           },
@@ -212,14 +287,18 @@
               "sequence": 2,
               "textLength": 640,
               "blockCount": 1,
-              "coverage": { "state": "complete" },
+              "coverage": {
+                "state": "complete"
+              },
               "origin": {
                 "sourceId": "generated-notion",
                 "deviceId": "generated-notion",
                 "firstAt": "2026-11-20T18:40:00+08:00",
                 "lastAt": "2026-11-20T18:40:00+08:00"
               },
-              "retention": { "original": "kept" },
+              "retention": {
+                "original": "kept"
+              },
               "updatedAt": "2026-11-20T18:40:00+08:00"
             }
           },
@@ -239,7 +318,9 @@
               "windowTitle": "跑了 5 公里，膝盖有点酸",
               "durationMs": 0,
               "hasImage": false,
-              "ocr": { "status": "not_applicable" },
+              "ocr": {
+                "status": "not_applicable"
+              },
               "textPreview": "记录"
             }
           }

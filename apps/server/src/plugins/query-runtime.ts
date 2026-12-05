@@ -52,7 +52,6 @@ import {assistantDraftScope,currentArchiveTaskScope,type AssistantDrafts} from '
 import {currentInstructionRequestId} from '../assistant-current-instruction.js';
 import type {ConversationActionHandoff} from '../owner-calendar-control.js';
 import {centralServices,type QueryDomain} from './central-contracts.js';
-import {nativeApplicationContext} from '../dsh-application-context.js';
 import {openingMemoryContext} from '../opening-memory.js';
 import {canonicalRecipeJson} from '../recipe-contract.js';
 import type {ExternalCalendarReview} from '../external-calendar-contract.js';
@@ -288,7 +287,6 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       if(memoryPins.size)assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
       if(observed.conversation?.historyContext)conversations.assertHistoryContext(observed.conversation.historyContext);
     };
-    observed.nativeApplicationContext=()=>nativeApplicationContext(observed,{store,conversations,assertModelEvidence,assertCurrent:()=>modelAuthorization.assertCurrent()});
     if(moduleId==='conversations'&&observed.hostControlChannel&&observed.executionLane==='interactive'&&observed.traceContext?.operationId&&(!observed.responseMode||observed.responseMode==='answer')){
       const operationId=observed.traceContext.operationId,previous=observed.onRuntimeControl;
       observed.onRuntimeControl=control=>{

@@ -4,7 +4,6 @@ import { mkdir, readdir, readFile, writeFile, copyFile, rm, realpath, lstat, chm
 import { resolve, join, relative, dirname, basename, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import {pluginMemoryBackup} from './plugin-memory-backup.mjs';
-import {nativeApplicationBackup,sanitizeNativeApplicationSnapshot,assertNativeApplicationBackupLock} from './native-application-backup.mjs';
 import {LEGACY_ENCRYPTION_ERROR,hasLegacyEncryptedSqliteState} from '../apps/server/src/legacy-encryption-check.mjs';
 
 const args = process.argv.slice(2);
@@ -80,8 +79,6 @@ try {
     if(hasLegacyEncryptedSqliteState(db))throw new Error(LEGACY_ENCRYPTION_ERROR);
     const assets=db.prepare('SELECT hash,parts,format FROM assets WHERE hash IN (SELECT hash FROM asset_references)').all() as {hash:string;parts:number;format:string}[];
     const pluginMemory=await pluginMemoryBackup(source,db);
-    const nativeApplications=await nativeApplicationBackup(source,db);
-    const appLock=nativeApplications.controls.length?await assertNativeApplicationBackupLock(argument('--profile-lock','')):undefined;
     const paths:string[]=[];
     for(const asset of assets){
       if(!/^[a-f0-9]{64}$/.test(asset.hash)||!Number.isSafeInteger(asset.parts)||asset.parts<0||asset.parts>Math.ceil(Number.MAX_SAFE_INTEGER/(4*1024*1024)))throw new Error('Invalid asset metadata');
@@ -100,8 +97,6 @@ try {
       snapshot.exec('PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
       const hasTable=(name:string)=>!!snapshot.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
       try{
-        if(appLock!==undefined&&await assertNativeApplicationBackupLock(argument('--profile-lock',''))!==appLock)throw Error('Profile backup lifecycle lock changed');
-        sanitizeNativeApplicationSnapshot(snapshot,nativeApplications);
         // Upload staging is excluded. Clients open new sessions from their own durable queues.
         if(hasTable('file_uploads'))snapshot.exec('DELETE FROM file_uploads');
         if(hasTable('asset_pins'))snapshot.exec('DELETE FROM asset_pins');
@@ -136,7 +131,7 @@ try {
       await copyFile(join(source,path),join(out,path),constants.COPYFILE_EXCL);
       await chmod(join(out,path),0o600);checksums[path]=await sum(join(out,path));
     }
-    for(const path of [...pluginMemory.paths,...nativeApplications.paths]){
+    for(const path of pluginMemory.paths){
       await ordinarySource(join(source,path));await mkdir(dirname(join(out,path)),{recursive:true,mode:0o700});await copyFile(join(source,path),join(out,path),constants.COPYFILE_EXCL);await chmod(join(out,path),0o600);checksums[path]=await sum(join(out,path));
     }
     // SQLite backup includes committed WAL pages. Copying only the .db bytes
@@ -146,6 +141,6 @@ try {
     }
   } finally { db.close(); }
   checksums['mote.sqlite'] = await sum(join(out, 'mote.sqlite'));
-  await writeFile(join(out, 'backup-manifest.json'), JSON.stringify({ version: 1, storageEpoch:7, createdAt: new Date().toISOString(), checksums, note: 'Storage epoch 7 referenced chunked originals and source archive batches use the .plain format. Fixed installed plugin artifacts, stopped provider databases and complete sealed native-application generations are included with the same SQLite control/receipt facts; only copied APP process-writer leases are removed. Unsealed APP working state is refused. Provider locks/pids, endpoint credentials, model profiles, unrelated HOME credential stores, import workspaces/scripts and access tokens are excluded. A later owner-started Central follows existing execution recovery and current authorization; restoring an APP does not start an old interaction or add a grant. Generic external engines require a separately verified native service snapshot. Unfinished imports require fresh analysis and preview. Rely on OS/volume encryption for data at rest, and restore provider/model credentials separately before external retrieval.' }, null, 2), { mode: 0o600, flag: 'wx' });
+  await writeFile(join(out, 'backup-manifest.json'), JSON.stringify({ version: 1, storageEpoch:7, createdAt: new Date().toISOString(), checksums, note: 'Storage epoch 7 referenced chunked originals and source archive batches use the .plain format. Fixed installed plugin artifacts and stopped provider databases are included with the same SQLite control/receipt facts. Provider locks/pids, endpoint credentials, model profiles, unrelated HOME credential stores, import workspaces/scripts and access tokens are excluded. A later owner-started Central follows existing execution recovery and current authorization. Generic external engines require a separately verified native service snapshot. Unfinished imports require fresh analysis and preview. Rely on OS/volume encryption for data at rest, and restore provider/model credentials separately before external retrieval.' }, null, 2), { mode: 0o600, flag: 'wx' });
   console.info(`Consistent vault backup written to ${out}. Restore into an empty data directory.`);
 } catch (error) { await rm(out, { recursive: true, force: true }); throw error; }

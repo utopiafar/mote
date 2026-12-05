@@ -16,7 +16,6 @@ import { actionsRuntimeSettingsSchema } from './actions-configuration.js';
 import { workflowConfigurationSchema } from './workflow-configuration.js';
 import { activityConfigurationSchema } from './activity-configuration.js';
 import { notificationSettingsSchema } from './notification-configuration.js';
-import { dshConfigurationSchema, validateDshModelProfiles } from './dsh-configuration.js';
 import type { ConfigDomainReference, ConfigDomainRegistration, ConfigService } from './config-service.js';
 import { defaultLogMaxBytes, logRetentionFromDocument, LogRetentionError, MAX_LOG_FILE_BYTES, DEFAULT_LOG_RETENTION, type LogRetention, MiB } from './log-retention-config.mjs';
 
@@ -104,7 +103,6 @@ export interface ConfigurationBootstrap {
 export const serverConfigDomain = Object.freeze({id:'server',schema:serverConfigSchema}) satisfies ConfigDomainReference<typeof serverConfigSchema>;
 export const storageConfigDomain = Object.freeze({id:'storage',schema:storageConfigSchema}) satisfies ConfigDomainReference<typeof storageConfigSchema>;
 export {modelsConfigDomain} from './model-settings.js';
-export const dshConfigDomain = Object.freeze({id:'dsh',schema:dshConfigurationSchema}) satisfies ConfigDomainReference<typeof dshConfigurationSchema>;
 export const connectorsConfigDomain = Object.freeze({id:'connectors',schema:connectorsConfigSchema}) satisfies ConfigDomainReference<typeof connectorsConfigSchema>;
 export const pluginsConfigDomain = Object.freeze({id:'plugins',schema:pluginsConfigSchema}) satisfies ConfigDomainReference<typeof pluginsConfigSchema>;
 export const updatesConfigDomain = Object.freeze({id:'updates',schema:updatesConfigSchema}) satisfies ConfigDomainReference<typeof updatesConfigSchema>;
@@ -176,7 +174,6 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
       { path: 'profiles.*.settings.apiKey', sensitive: true }, { path: 'profiles.*.settings.headers', sensitive: true }, { path: 'profiles.*.settings.extraBody', sensitive: true },
       { path: 'embedding', effect: 'restart' }, { path: 'embedding.apiKey', sensitive: true }, { path: 'codex', effect: 'restart' },
     ]),
-    definition(dshConfigDomain.id, dshConfigDomain.schema, true, [{path: 'profiles', effect: 'restart'}]),
     definition(connectorsConfigDomain.id, connectorsConfigDomain.schema, false, [
       { path: 'syncIntervalMs', effect: 'immediate' }, ...['directory', 'mcpEnabled', 'mcpReadToken', 'mcpWriteEnabled', 'mcpWriteToken', 'mcpWriteSourceIds', 'allowLocalMcp', 'googleClientId', 'googleClientSecret', 'googleRedirectUri'].map(path => ({ path, effect: 'restart' as const, ...(['mcpReadToken', 'mcpWriteToken', 'googleClientId', 'googleClientSecret'].includes(path) ? { sensitive: true } : {}) })),
     ]),
@@ -216,8 +213,6 @@ export function validateResolvedConfigDocument(document: ConfigDocument, private
   catch (error) { if (error instanceof LogRetentionError) throw new ConfigError(error.field, 'Configuration validation failed; values are suppressed'); throw error; }
   const server = document.server as z.infer<typeof serverConfigSchema>;
   const connectors = document.connectors as z.infer<typeof connectorsConfigSchema>;
-  try { validateDshModelProfiles(dshConfigurationSchema.parse(document.dsh ?? {}), modelDomainSchema.parse(document.models ?? {})); }
-  catch { throw new ConfigError('dsh.profiles'); }
   const ownerTokens = [server.token.trim(), privateOwnerToken].filter((value): value is string => Boolean(value));
   if (connectors.mcpReadToken && ownerTokens.includes(connectors.mcpReadToken)) throw new ConfigError('connectors.mcpReadToken');
   if (connectors.mcpWriteToken && ownerTokens.includes(connectors.mcpWriteToken)) throw new ConfigError('connectors.mcpWriteToken');

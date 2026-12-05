@@ -106,7 +106,7 @@ test('an invalid processing export or unsupported registration dependency is blo
 });
 
 test('a packaged file extension publishes its format, typed output and recipe into the actual file pipeline',async t=>{
- const entry=await readFile(new URL('../../../examples/media-intake-plugin/plugin.mjs',import.meta.url),'utf8'),f=await fixture(t,entry),instance=await f.configure();
+ const entry=await readFile(new URL('./fixtures/media-intake-plugin.mjs',import.meta.url),'utf8'),f=await fixture(t,entry),instance=await f.configure();
  assert.equal((await f.check(instance.id)).observed,'ready');assert.equal((await f.enable(instance.id)).observed,'ready');
  const settings=await f.request('GET','/api/file-processing');settings.policy.profiles.push({id:'generated-recipe',name:'Generated recipe',processorId:'community.text-extract',parameters:{},diarizationProcessor:'audio.diarize',summarize:false});settings.policy.rules.unshift({type:'application/vnd.mote.text',profileId:'generated-recipe'});await f.request('PUT','/api/file-processing',{revision:settings.revision,settings:settings.settings,policy:settings.policy});
  f.node.sources.register({id:'generated-recipe-files',kind:'local-files',name:'Generated recipe files',deviceId:'generated',platform:'import',retention:'archive'});

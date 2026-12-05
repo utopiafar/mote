@@ -740,7 +740,7 @@ export class EvidenceStore {
   /** Measure physical disk usage synchronously (tests/CLI). */
   measurePhysicalStorage(){
     let bytes=0;const visit=(path:string)=>{if(!existsSync(path))return;for(const entry of readdirSync(path,{withFileTypes:true})){const child=join(path,entry.name);if(entry.isDirectory())visit(child);else if(entry.isFile())try{bytes+=statSync(child).size;}catch{/* concurrent retention */}}};
-    visit(join(this.directory,'files'));visit(join(this.directory,'source-archive'));visit(join(this.directory,'native-applications'));
+    visit(join(this.directory,'files'));visit(join(this.directory,'source-archive'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=statSync(join(this.directory,name)).size;}catch{}
     const snapshot={bytes,asOf:new Date().toISOString()};
     this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));return snapshot;
@@ -759,7 +759,6 @@ export class EvidenceStore {
     };
     await visit(join(this.directory,'files'));
     await visit(join(this.directory,'source-archive'));
-    await visit(join(this.directory,'native-applications'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=(await stat(join(this.directory,name))).size;}catch{}
     const snapshot={bytes,asOf:new Date().toISOString()};
     if(this.db.isOpen)this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));

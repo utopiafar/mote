@@ -3,10 +3,10 @@ import { type ModelSettings, type ModelTestResult } from '@mote/shared/models';
 import type { QueryAgent } from './query-agent.js';
 
 /** Trusted adapters must retain the host's admission and fresh transport fence. */
-export type ModelAgentHostHooks=Readonly<Pick<AgentOptions,'runModel'|'authorizeModelRequest'|'nativeDsh'>>;
+export type ModelAgentHostHooks=Readonly<Pick<AgentOptions,'runModel'|'authorizeModelRequest'>>;
 export type ModelAgentIdentity={kind:'profile'|'file-service'|'probe';id:string};
 export type ModelAgentFactory = (settings: ModelSettings, reader: ContextReader,host?:ModelAgentHostHooks,identity?:ModelAgentIdentity) => Promise<QueryAgent>;
-export const createModelAgent = async (settings:ModelSettings, reader:ContextReader, codex?:AgentOptions['codex'],runModel?:AgentOptions['runModel'],authorizeModelRequest?:AgentOptions['authorizeModelRequest'],nativeDsh?:AgentOptions['nativeDsh']):Promise<QueryAgent> => createAgent({ ...settings, reader, runModel, authorizeModelRequest, nativeDsh, requestTimeoutMs: settings.modelRequestTimeoutMs, agentTimeoutMs: settings.agentTimeoutMs, codex });
+export const createModelAgent = async (settings:ModelSettings, reader:ContextReader, codex?:AgentOptions['codex'],runModel?:AgentOptions['runModel'],authorizeModelRequest?:AgentOptions['authorizeModelRequest']):Promise<QueryAgent> => createAgent({ ...settings, reader, runModel, authorizeModelRequest, requestTimeoutMs: settings.modelRequestTimeoutMs, agentTimeoutMs: settings.agentTimeoutMs, codex });
 
 /** This reader is intentionally independent from the archive, source store and indexer. */
 export async function testModelConnection(settings: ModelSettings, factory: ModelAgentFactory = (settings,reader)=>createModelAgent(settings,reader)): Promise<ModelTestResult> {

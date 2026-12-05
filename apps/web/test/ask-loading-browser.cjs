@@ -60,7 +60,6 @@ async function run(){
     if(path==='/api/actions/by-evidence/'+record.id){json(res,{items:[]});return;}
     if(path==='/api/memories'){json(res,{items:[],nextCursor:null});return;}
     if(path==='/api/nav-state'){json(res,{revisions:{library:String(libraryRevision),cards:'1',commitments:'1',matters:'1',memory:'1',sources:'1',plugins:'1'},badges:{ideas:0,connections:false}});return;}
-    if(path==='/api/plugins/presentation'){json(res,{instances:[]});return;}
     if(path==='/api/connectors/status'){json(res,{items:[]});return;}
     if(path==='/api/configuration'){json(res,{profile:'generated-fixture',groups:[]});return;}
     if(path==='/api/status'){json(res,{profile:'generated-fixture',agent:{configured:true,model:'generated-model',provider:'custom',agentTimeoutMs:120000},storage:{captures:0,blobs:0,bytes:0,imageBytes:0,logicalBytes:0,indexing:[]},index:{mode:'none',model:null},insightIntervalHours:0,serverTime:when});return;}

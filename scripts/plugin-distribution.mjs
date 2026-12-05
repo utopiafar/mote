@@ -5,7 +5,7 @@
  * builds Central, Web, Mac and Android from the current candidate, writes the
  * default composition/dependency descriptors beside those artifacts, checks
  * that a deliberately mismatched client is rejected with a concrete reason,
- * and can start Central plus an SDK sample from a clean directory.
+ * and can start Central from a clean directory.
  *
  * It is intentionally a manual/stage runner: it is not part of test globs and
  * it never publishes, tags or uploads an artifact. */
@@ -493,35 +493,15 @@ async function cleanRun(artifact, manifest) {
     const read = await request(url + `/api/notes/${note.id}`, token);
     if (read.ocrText !== note.text) throw Error('Packaged Central did not read back the generated note');
 
-    const sdkDirectory = join(clean, 'sdk');
-    const tarballs = (await readdir(sdkDirectory)).filter(name => name.endsWith('.tgz'));
-    if (tarballs.length !== 1) throw Error('Central artifact must carry exactly one packed SDK tarball');
-    const sample = join(temporary, 'sdk-connector');
-    const createOutput = run(process.execPath, [join(clean, 'scripts/plugin-dev.mjs'), 'create', sample, '--template', 'connector', '--sdk-tarball', join(sdkDirectory, tarballs[0])], {cwd: clean});
-    const created = jsonLines(createOutput).at(-1);
-    if (!created?.created || !(await exists(join(sample, 'mote-plugin.json')))) throw Error(`Packaged SDK sample was not created: ${JSON.stringify(created)}; output=${createOutput.slice(-1000)}`);
-    runVisible('npm', ['run', 'build'], {cwd: sample, env: {...process.env, MOTE_REPOSITORY: clean}});
-    const dev = jsonLines(run(process.execPath, [join(clean, 'scripts/plugin-dev.mjs'), 'dev', '--plugin', sample, '--home', join(temporary, 'sdk-home'), '--once', '--seed'], {cwd: clean}));
-    const result = dev.at(-1);
-    if (result?.stopped !== true) throw Error(`Packaged SDK sample did not stop its private Central: ${JSON.stringify(result)}`);
-    if (result.connectors?.['example-external-source']?.ready !== true) throw Error(`Packaged SDK sample connector did not become ready: ${JSON.stringify(result.connectors)}`);
-    if (!dev.some(value => value.itemCount === 1)) throw Error('Packaged SDK sample did not write its generated item');
     const stopped = run(process.execPath, [cli, 'stop', '--profile', 'distcheck', '--home', home], {cwd: clean});
     started = false;
-    return {health, features: manifest.features.length, packages: manifest.packages.length, noteId: note.id, sdk: result.package ?? sample, stopped: jsonLines(stopped).at(-1)?.stopped ?? true};
+    return {health, features: manifest.features.length, packages: manifest.packages.length, noteId: note.id, stopped: jsonLines(stopped).at(-1)?.stopped ?? true};
   } finally {
     if (started) {
       try { run(process.execPath, [join(clean, 'scripts/mote.mjs'), 'stop', '--profile', 'distcheck', '--home', home], {cwd: clean}); } catch { /* best effort after a failed clean run */ }
     }
     await rm(temporary, {recursive: true, force: true});
   }
-}
-async function packageSdk(directory) {
-  await mkdir(directory, {recursive: true, mode: 0o700});
-  runVisible('npm', ['run', 'pack:sdk', '-w', '@mote/plugin-sdk', '--', '--pack-destination', directory]);
-  const tarballs = (await readdir(directory)).filter(name => name.endsWith('.tgz'));
-  if (tarballs.length !== 1) throw Error('SDK pack must produce exactly one tarball');
-  return join(directory, tarballs[0]);
 }
 async function npmProductionClosure() {
   const args = ['ls', '--omit=dev', '--all', '--parseable', '--workspace', '@mote/server', '--workspace', '@mote/agent', '--workspace', '@mote/shared', '--workspace', '@mote/plugin-api', '--workspace', '@mote/plugin-host'];
@@ -556,7 +536,6 @@ async function stageCentralDependencies(artifact) {
   for (const [name, folder, extras] of [
     ['@mote/plugin-api', 'packages/plugin-api', []],
     ['@mote/plugin-host', 'packages/plugin-host', []],
-    ['@mote/plugin-sdk', 'packages/plugin-sdk', []],
     ['@mote/shared', 'packages/shared', ['i18n']],
     ['@mote/agent', 'packages/agent', ['skills']],
   ]) await copyWorkspaceModule(artifact, name, folder, extras);
@@ -588,13 +567,11 @@ async function buildCentral(output, contract, protocol) {
   await copyFileTree(join(repository, 'apps/server/dist'), join(directory, 'apps/server/dist'));
   await copyFileTree(join(repository, 'apps/web/dist'), join(directory, 'apps/web/dist'));
   await copyFileTree(join(repository, 'scripts'), join(directory, 'scripts'));
-  await copyFileTree(join(repository, 'examples'), join(directory, 'examples'));
   await stageCentralDependencies(directory);
-  const sdk = await packageSdk(join(directory, 'sdk'));
   const manifest = await centralManifest(contract, protocol);
   await writeJson(join(directory, 'plugin-distribution.json'), manifest);
   await writeJson(join(directory, 'apps/server/dist/plugin-distribution.json'), manifest);
-  const readme = `# Mote packaged Central distribution\n\nBuilt from ${manifest.source.commit ?? 'unknown'}${manifest.source.dirty ? ' (dirty working tree)' : ''}.\n\nThis directory is a self-contained verification artifact. Start it with:\n\n\`\`\`sh\nnode scripts/mote.mjs init --profile distcheck --home /absolute/private-home\nnode scripts/mote.mjs start --profile distcheck --home /absolute/private-home\nnode scripts/mote.mjs token --profile distcheck --home /absolute/private-home\n\`\`\`\n\nThe packed SDK is \`/sdk/${basename(sdk)}\`. It is build evidence, not a published release.\n`;
+  const readme = `# Mote packaged Central distribution\n\nBuilt from ${manifest.source.commit ?? 'unknown'}${manifest.source.dirty ? ' (dirty working tree)' : ''}.\n\nThis directory is a self-contained verification artifact. Start it with:\n\n\`\`\`sh\nnode scripts/mote.mjs init --profile distcheck --home /absolute/private-home\nnode scripts/mote.mjs start --profile distcheck --home /absolute/private-home\nnode scripts/mote.mjs token --profile distcheck --home /absolute/private-home\n\`\`\`\n`;
   await writeFile(join(directory, 'README.md'), readme);
   return {directory, manifest};
 }
@@ -699,9 +676,8 @@ build writes self-contained artifacts under artifacts/plugin-distribution by
 default and never publishes them. verify checks the default composition and
 dependency descriptors and deliberately rejects a client whose plugin contract
 version differs. clean-run copies the Central artifact to a temporary directory,
-starts it from a private generated profile, checks the full default feature
-inventory plus a generated note readback, then installs and runs an SDK sample
-from the packed SDK tarball. Android build verification requires a JDK and SDK;
+starts it from a private generated profile, and checks the full default feature
+inventory plus a generated note readback. Android build verification requires a JDK and SDK;
 Mac packaging additionally needs macOS.`);
     return;
   }

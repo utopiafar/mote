@@ -18,16 +18,28 @@
       "status": 200,
       "body": {
         "profile": "fixture",
-        "agent": { "configured": false, "model": null, "provider": "" },
+        "agent": {
+          "configured": false,
+          "model": null,
+          "provider": ""
+        },
         "storage": {
           "captures": 8,
           "blobs": 0,
           "bytes": 0,
           "imageBytes": 0,
           "logicalBytes": 0,
-          "indexing": [{ "status": "text_ready", "count": 8 }]
+          "indexing": [
+            {
+              "status": "text_ready",
+              "count": 8
+            }
+          ]
         },
-        "index": { "mode": "text", "model": null },
+        "index": {
+          "mode": "text",
+          "model": null
+        },
         "insightIntervalHours": 0,
         "serverTime": "2026-11-20T09:00:00+08:00"
       }
@@ -56,12 +68,6 @@
         }
       }
     },
-    "GET /api/plugins/presentation": {
-      "status": 200,
-      "body": {
-        "instances": []
-      }
-    },
     "GET /api/features": {
       "status": 200,
       "body": {
@@ -69,12 +75,48 @@
         "revision": 1,
         "features": [],
         "capabilities": [
-          { "id": "http:GET:/api/assistant/ideas", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:POST:/api/assistant/ideas/ignore-all", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/assistant-cards", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/assistant-cards/:id", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:POST:/api/assistant-cards/:id/feedback", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:POST:/api/assistant/tasks", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" }
+          {
+            "id": "http:GET:/api/assistant/ideas",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:POST:/api/assistant/ideas/ignore-all",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/assistant-cards",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/assistant-cards/:id",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:POST:/api/assistant-cards/:id/feedback",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:POST:/api/assistant/tasks",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          }
         ]
       }
     },
@@ -93,7 +135,11 @@
             "detail": "陈默在发布小组分享，和周四的评审直接相关。读完列出改动和风险。",
             "revision": 3,
             "seq": 4,
-            "actions": ["start", "later", "ignore"]
+            "actions": [
+              "start",
+              "later",
+              "ignore"
+            ]
           },
           {
             "id": "10000000-0000-4000-8000-000000000002",
@@ -103,7 +149,11 @@
             "detail": "周四 10:30 发布评审，上次会议还有两件事没定。",
             "revision": 2,
             "seq": 6,
-            "actions": ["start", "later", "ignore"]
+            "actions": [
+              "start",
+              "later",
+              "ignore"
+            ]
           },
           {
             "id": "10000000-0000-4000-8000-000000000003",
@@ -113,7 +163,11 @@
             "detail": "你说过每版都要看改了什么。第二稿今晚到。",
             "revision": 1,
             "seq": 8,
-            "actions": ["start", "later", "ignore"]
+            "actions": [
+              "start",
+              "later",
+              "ignore"
+            ]
           }
         ],
         "yours": [
@@ -125,7 +179,11 @@
             "detail": "林舟说「公告我来吧」，排期表上写的是你。",
             "revision": 2,
             "seq": 10,
-            "actions": ["answer", "later", "ignore"]
+            "actions": [
+              "answer",
+              "later",
+              "ignore"
+            ]
           },
           {
             "id": "10000000-0000-4000-8000-000000000005",
@@ -135,7 +193,9 @@
             "detail": "日历上周六 11:00 有读书会。",
             "revision": 4,
             "seq": 0,
-            "actions": ["answer"]
+            "actions": [
+              "answer"
+            ]
           }
         ],
         "started": [

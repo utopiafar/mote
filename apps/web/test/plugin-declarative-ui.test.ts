@@ -110,24 +110,6 @@ test('a command rejected in an old generation reports stale, not failed', async 
   assert.deepEqual(await pending, { ok: false, reason: 'stale' }, 'late rejection stays stale');
 });
 
-test('the desktop mirror accepts the same fixture with full field metadata', async () => {
-  const { parseDesktopDeclarative } = await import('../../desktop/src/plugin-host/declarative-view');
-  const fixture = { components: [
-    { type: 'status', state: 'pending', textKey: 'loading' },
-    { type: 'list', itemKey: 'items', fields: [{ key: 'name', labelKey: 'name', format: 'text' }] },
-    { type: 'form', fields: [{ key: 'enabled', input: 'boolean', required: true, labelKey: 'enabled' }], submitCommand: 'save' },
-    { type: 'action', command: 'save', labelKey: 'save' },
-  ] };
-  const parsed = parseDesktopDeclarative(fixture, descriptor());
-  assert.equal(parsed.length, 4);
-  const list = parsed[1] as { fields: readonly { key: string; labelKey?: string }[] };
-  assert.equal(list.fields[0]?.labelKey, 'name', 'field metadata preserved');
-  const form = parsed[2] as { submitCommand?: string; fields: readonly { input: string }[] };
-  assert.equal(form.submitCommand, 'save');
-  assert.equal(form.fields[0]?.input, 'boolean');
-  assert.throws(() => parseDesktopDeclarative({ components: [{ type: 'status', state: 'pending', input: 'x' }] }, descriptor()), /Invalid object fields/, 'component-level field keys rejected');
-});
-
 test('plugins-domain adapter emits only allowed actions and the real invoker carries id+revision', async () => {
   const { pluginInstanceDescriptor, pluginInstanceSpec, pluginInstanceInvoker } = await import('../src/features/runtime');
   const instance = { id: 'inst:one', packageId: 'pkg.x', name: 'One', revision: 7, scope: 'owner', desired: true, observed: 'enabled', allowedActions: ['enable', 'disable'], issues: [], capabilities: [] } as any;

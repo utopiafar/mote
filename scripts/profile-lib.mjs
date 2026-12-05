@@ -9,7 +9,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import {safePluginBackupPath} from './plugin-memory-backup.mjs';
-import {safeNativeApplicationBackupPath,nativeApplicationBackup} from './native-application-backup.mjs';
 import { validateTunnel, tunnelTokenPath, dockerTunnelUser, removeTunnelSidecars, assertTunnelToken } from './tunnel-lib.mjs';
 import { logRetentionFromDocument, MiB } from '../apps/server/src/log-retention-config.mjs';
 import { LEGACY_ENCRYPTION_ERROR, hasLegacyEncryptedSqliteState } from '../apps/server/src/legacy-encryption-check.mjs';
@@ -512,7 +511,7 @@ export async function verifiedBackup(backup) {
     if (legacyAes) throw Error(LEGACY_ENCRYPTION_ERROR);
     const part=/^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)\.plain$/.exec(name);
     const sourceBatch=/^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}\.plain$/.test(name);
-    if (!(name === 'mote.sqlite' || sourceBatch || (part && Number.isSafeInteger(Number(part[1])) && Number.isSafeInteger(Number(part[1])*4*1024*1024)) || safePluginBackupPath(name)||safeNativeApplicationBackupPath(name)) || !/^[a-f0-9]{64}$/.test(hash)) throw Error('Unsafe backup manifest entry');
+    if (!(name === 'mote.sqlite' || sourceBatch || (part && Number.isSafeInteger(Number(part[1])) && Number.isSafeInteger(Number(part[1])*4*1024*1024)) || safePluginBackupPath(name)) || !/^[a-f0-9]{64}$/.test(hash)) throw Error('Unsafe backup manifest entry');
     const info = await lstat(join(directory, name));
     if (!info.isFile() || info.nlink !== 1 || (await realpath(join(directory, name))) !== join(directory, name)) throw Error('Backup links are not allowed');
     if (await sha(join(directory, name)) !== hash) throw Error('Backup checksum mismatch; active data was not changed');
@@ -535,8 +534,6 @@ export async function verifiedBackup(backup) {
       const part=/^files\/objects\/([a-f0-9]{64})\/(0|[1-9][0-9]*)\.plain$/.exec(name);if(!part)continue;
       const asset=selected.get(part[1]);if(!asset||Number(part[2])>=asset.parts)throw Error('Backup contains an undeclared asset part');
     }
-    const nativeApplications=await nativeApplicationBackup(directory,db);
-    if(nativeApplications.controls.some(row=>row.value.writer!==undefined)||nativeApplications.paths.some(path=>!Object.hasOwn(manifest.checksums,path))||Object.keys(manifest.checksums).some(path=>safeNativeApplicationBackupPath(path)&&!nativeApplications.paths.includes(path)))throw Error('Backup native application files do not match their retained control facts');
   } finally { db.close(); }
   return { directory, names: Object.keys(manifest.checksums), checksums: manifest.checksums };
 }
