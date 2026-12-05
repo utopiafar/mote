@@ -67,7 +67,7 @@ test('a prepare failure releases the delegation timer and leaves no transaction 
   globalThis.setInterval=((handler:TimerHandler,timeout?:number,...args:unknown[])=>{const handle=originalSetInterval(handler,timeout,...args);timers.add(handle);created++;return handle;}) as typeof setInterval;
   globalThis.clearInterval=((handle:ReturnType<typeof setInterval>)=>{if(timers.delete(handle))cleared++;return originalClearInterval(handle);}) as typeof clearInterval;
   const dependencies={
-    store,executor:engine,executionObserver:{hostTick(){}},runtimeSettings:{execution:()=>({agentConcurrency:1,interactiveConcurrency:1})},
+    store,executor:engine,runtimeSettings:{execution:()=>({agentConcurrency:1,interactiveConcurrency:1})},
     evidenceReader:{},sourceContexts:{},assertModelEvidence(){},files:{},conversations:{},working:{},lifecycleSettings:()=>({}),archiveReader:{},agent:{configured:true},
     modelEvidenceAuthority:{},modelSettings:{select(){throw Error('unused');},view(){throw Error('unused');}},queryRuntime:()=>({}) as never,usageLedger:{operation(){return {items:[],modelDurationMs:0} as never;}},
   } as unknown as QueryRunDependencies;

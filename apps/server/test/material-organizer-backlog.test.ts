@@ -71,7 +71,6 @@ test('restart repairs legacy organizer membership without rerunning successful o
  const old=store.db.prepare('SELECT id FROM execution_steps WHERE operation_id=? ORDER BY created_at,id LIMIT 1').get(operation.id)!;
  store.db.prepare("UPDATE execution_steps SET state='stale',error='input_changed' WHERE id=?").run(old.id);
  store.db.prepare("UPDATE execution_operation_steps SET slot='',generation='',active=1 WHERE operation_id=?").run(operation.id);
- store.db.prepare('DELETE FROM operation_generations WHERE operation_id=?').run(operation.id);
  assert.equal(new Operations(store).detail(operation.id).operation.state,'stale');
  const receipts=store.db.prepare('SELECT id,state,attempts,input FROM execution_steps ORDER BY id').all(),revision=materials.get(materialId('generated','legacy'))!.revision;
  const reopened=new Store(store.directory),currentMaterials=new MaterialStore(reopened),restarted=new MaterialOrganizerRuntime(reopened,currentMaterials);

@@ -15,6 +15,7 @@ import {recipeFingerprint} from './recipe-contract.js';
 import type {InstalledRecipe} from './recipe-registry.js';
 import {SourceArchiveRawReader} from './source-archive-reader.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
+import {publishStepOperationChanges} from './operation-projection.js';
 
 type WorkRow={id:string;source_id:string;pipeline_id:string;version:string;group_key:string;state:string;generation:number;archive_checkpoint:string|null;memory_trigger:'source'|'rebuild';
   recipe_id:string|null;recipe_version:string|null;recipe_definition_fingerprint:string|null;recipe_config_fingerprint:string|null;recipe_component_pins:string|null};
@@ -142,7 +143,7 @@ export class SourcePipelineRuntime {
       {id:stepId(row.id,row.generation),generation:{slot:'archive-group',version:String(row.generation)}});
   }
   private revoke(id:string){
-    this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='superseded',updated_at=? WHERE id=? AND state IN ('waiting','running')").run(Date.now(),id);
+    if(this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='superseded',updated_at=? WHERE id=? AND state IN ('waiting','running')").run(Date.now(),id).changes)publishStepOperationChanges(this.store.db,id);
   }
   private validWork(step:ExecutionStep){
     try{

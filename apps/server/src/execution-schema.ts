@@ -20,8 +20,12 @@ function executionSchema(db:DatabaseSync){
    CREATE INDEX IF NOT EXISTS execution_membership_step ON execution_operation_steps(step_id,active,operation_id);
    CREATE INDEX IF NOT EXISTS execution_ready ON execution_steps(pool,state,available_at,created_at);
    CREATE INDEX IF NOT EXISTS execution_operations ON execution_steps(operation_id,created_at);
-   CREATE TABLE IF NOT EXISTS execution_sequence(pool TEXT PRIMARY KEY,next INTEGER NOT NULL);
-   CREATE TABLE IF NOT EXISTS execution_fairness(pool TEXT NOT NULL,operation_id TEXT NOT NULL,last_started INTEGER NOT NULL,PRIMARY KEY(pool,operation_id));`);
+   DROP TABLE IF EXISTS execution_sequence;
+   DROP TABLE IF EXISTS execution_fairness;
+   DROP TABLE IF EXISTS run_execution_owners;`);
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get()){
+   db.exec("DELETE FROM storage_ledger_meters WHERE name IN ('execution_sequence','execution_fairness','run_execution_owners')");
+  }
   db.exec('CREATE TABLE IF NOT EXISTS execution_failures(step_id TEXT PRIMARY KEY REFERENCES execution_steps(id) ON DELETE CASCADE,json TEXT NOT NULL)');
   db.exec('CREATE INDEX IF NOT EXISTS execution_recovery_deadline ON execution_steps(state,recovery_deadline)');
 }

@@ -22,7 +22,7 @@ import {AssistantRoutines} from './assistant-routines.js';
 import {ServerResources} from './server-resources.js';
 import {createServerFoundation,DEFAULT_FEATURE_ORDER,ServerRouteRegistry} from './foundation.js';
 import {featureInventory} from './feature-inventory.js';
-import {assemblePlatform,prepareBlockingMonitor,prepareUsageStatistics} from './assembly/platform.js';
+import {assemblePlatform,prepareUsageStatistics} from './assembly/platform.js';
 import {assembleSources,prepareDevicesDomain,prepareSourceFeatureRoutes} from './assembly/sources.js';
 import {assembleMaterials,prepareMaterials} from './assembly/materials.js';
 import {assembleMedia,assemblePerception,assembleProcessing,assembleLocalImages,type MediaAssemblyDependencies} from './assembly/processing.js';
@@ -39,7 +39,6 @@ import type {ProcessingConfiguration} from './processing-configuration.js';
 import {modelConnection,type ModelConnection} from './background-model-authorization.js';
 import {agentModelConnection,captureModelIdentity} from './model-authorization-host.js';
 import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER,modelProvider} from '@mote/shared/models';
-import type {ObservationName} from './execution-observability.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
 import {imageOutput} from './evidence-image.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
@@ -211,7 +210,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     playbackAuthorization:()=>false,
   };
   const availableModelConnections=()=>late.availableModelConnections();
-  const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,executionObserver,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor,observeMemory,observeMemoryAsync}=await assemblePlatform({
+  const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor}=await assemblePlatform({
     readFeatureInventory,
     foundation,routes,resources,serverVersion,
     availableModelConnections:()=>late.availableModelConnections(),connections:dependencies?.connections,
@@ -301,8 +300,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     reader:evidenceReader,conversations,sourceContexts,
     authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence:ids=>memories.readEvidence(ids)});
   const {pinProcessingEvidence}=modelEvidenceAuthority;
-  const assertModelEvidence=(input:QueryInput|undefined)=>observeMemory(input,'query_assert',()=>modelEvidenceAuthority.assert(input));
-  const assertModelEvidenceAsync=(input:QueryInput)=>observeMemoryAsync(input,'query_assert',()=>modelEvidenceAuthority.assertAsync(input));
+  const assertModelEvidence=(input:QueryInput|undefined)=>modelEvidenceAuthority.assert(input);
+  const assertModelEvidenceAsync=(input:QueryInput)=>modelEvidenceAuthority.assertAsync(input);
   // Owner inspection and external read-only clients do not send to our model.
   // The same reader enforces model disclosure scope inside an admitted model run.
   const readingForModel=()=>Boolean(modelContext.getStore()||modelAuthorization.currentId);
@@ -353,15 +352,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       return imageOutput(Buffer.concat(parts),direct.mimeType,input,()=>directImageAllowed(id));
     },
   };
-  // The current Memory host shares the archive reader with Ask. Observe only
-  // Memory calls inside its existing async context; no new reader or grant.
-  const observeRead=<Args extends unknown[],Result>(name:ObservationName,read:(...args:Args)=>Promise<Result>)=>(...args:Args)=>observeMemoryAsync(modelContext.getStore(),name,()=>read(...args));
-  const reader:ContextReader={...baseReader,
-    search:observeRead('reader_search',baseReader.search),timeline:observeRead('reader_timeline',baseReader.timeline),
-    evidence:observeRead('reader_evidence',baseReader.evidence),activity:observeRead('reader_activity',baseReader.activity),devices:observeRead('reader_devices',baseReader.devices),
-    ...(baseReader.readImage?{readImage:observeRead('reader_image',baseReader.readImage)}:{}),
-    ...(baseReader.memories?{memories:observeRead('reader_memories',baseReader.memories)}:{}),
-  };
+  const reader:ContextReader=baseReader;
   const {agent,factory,codex}=await assembleAgent({
     bootstrap:facts,resources,diagnostics,routes,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
     createModelAgent:dependencies?.createModelAgent,authorization:modelAuthorization,admission:providerAdmission,
@@ -451,14 +442,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
   });
-  const blockingMonitor=prepareBlockingMonitor(resources,diagnostics);
   // Reuse the existing Central poll; the routine does not depend on a material
   // change, and a change-feed failure cannot suppress a due occurrence.
   setMaterialConsumerTick(()=>{
-    try{blockingMonitor.run('assistant-changes',()=>assistantChanges.tick());late.tickAssistantFollowup();}
+    try{assistantChanges.tick();late.tickAssistantFollowup();}
     finally{
-      try{blockingMonitor.run('assistant-routines',()=>assistantRoutines.tick());}
-      finally{void blockingMonitor.run('assistant-onboarding',()=>late.assistantOnboarding?.tick())?.catch(()=>{});}
+      try{assistantRoutines.tick();}
+      finally{void late.assistantOnboarding?.tick()?.catch(()=>{});}
     }
   });
   resources.beforeClose(()=>setMaterialConsumerTick(undefined));
@@ -497,7 +487,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       if(artifact.kind!=='segment'||artifact.metadata.complete!==true)continue;
       const jobs=workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
       if(operationId)linkOperationParent(store,operationId,executor.get(jobs.semantic)!.operationId);
-      await blockingMonitor.run('processing',()=>workflows.tick());
+      await workflows.tick();
       const row=store.db.prepare('SELECT state,json,error,available_at FROM processing_jobs WHERE id=?').get(jobs.semantic)!;
       if(row.state==='stale')continue;
       if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),Number(row.available_at)>Date.now()?Math.max(1000,Number(row.available_at)-Date.now()):5000);
@@ -509,12 +499,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   app.addHook('onReady',async()=>{batchProcessing.start();});
   app.addHook('onReady',async()=>{
-    try{blockingMonitor.run('assistant-changes',()=>assistantChanges.tick());}
-    finally{blockingMonitor.run('assistant-routines',()=>assistantRoutines.tick());}
+    try{assistantChanges.tick();}
+    finally{assistantRoutines.tick();}
   });
   app.addHook('onReady',async()=>{
-    void blockingMonitor.run('source-pipelines',()=>sourcePipelines.tick()).catch(()=>{});
-    void blockingMonitor.run('material-organizer',()=>materialOrganizer.tick(200)).catch(()=>{});
+    void sourcePipelines.tick().catch(()=>{});
+    void materialOrganizer.tick(200).catch(()=>{});
   });
   const sourceIntegration=createC10Integration({
     sources:sourceControl,
@@ -634,7 +624,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
-  const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({configService,routes,resources,store,executor,executionObserver,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
+  const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
     lifecycleSettings:queryLifecycleSettings,archiveReader,agent,modelEvidenceAuthority,modelSettings,conversationMemory,queryRuntime:()=>queryRuntimeServices.runtime,
     semanticContextTime:dependencies?.semanticContextTime,usageLedger,
     modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),assistantDrafts,assistantTasks,
@@ -740,7 +730,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
   });
   late.assistantFollowup=assistantFollowup;
-  late.tickAssistantFollowup=()=>{void blockingMonitor.run('assistant-followup',()=>assistantFollowup.tick(assistantChanges)).catch(()=>{});};
+  late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
   app.addHook('onReady',async()=>{late.tickAssistantFollowup();});
   const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,assistantFollowup,availableModelConnections,ids=>{
@@ -748,7 +738,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines.archive,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
-  app.addHook('onReady',async()=>{void blockingMonitor.run('assistant-onboarding',()=>assistantOnboarding.tick()).catch(()=>{});});
+  app.addHook('onReady',async()=>{void assistantOnboarding.tick().catch(()=>{});});
   workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
@@ -767,7 +757,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     archivedFiles,maintenanceWorker,store,modelSettings,connections,developerAccess,modelAuthorizationHost,
     jobId,mediaRange,
   });
-  const featureRoutes=new FeatureRoutes(backendContext,app,()=>diagnostics.record('request.failed',{category:'internal'},'error'));
+  const featureRoutes=new FeatureRoutes(backendContext,app,()=>diagnostics.record('request.failed',{category:'internal'},'error'),store);
   resources.defer(()=>featureRoutes.close());
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
@@ -786,7 +776,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await installFeatureRoutes(featureRoutes,routes.routes(DEFAULT_FEATURE_ORDER,id=>agentFeatures.dispose(id)));
   await configurationPlatform.start();
   diagnostics.record('server.started');
-  installServerLifecycleHooks(app,{lifecycle:serverLifecycle,configurationPlatform,sourcePipelines,executionPlatform,executor,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics});
+  installServerLifecycleHooks(app,{lifecycle:serverLifecycle,configurationPlatform,sourcePipelines,executionPlatform,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics});
   // Rebuilding built-in registrations before readers exist is not a change.
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;

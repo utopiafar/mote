@@ -9,6 +9,7 @@ import {FILE_PART_BYTES,noteCapture,noteSchema} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {sha256} from '../src/evidence-store.js';
+import {Operations} from '../src/operations.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import type {TranscriptionProvider} from '../src/file-processing.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
@@ -25,7 +26,7 @@ const note=(patch:Record<string,unknown>={})=>({id:randomUUID(),deviceId:'genera
 test('context tree and classifier disposers after app close never query the closed Store',async t=>{
  const {app,store,featureServices,headers}=await fixture(t);await app.ready();
  const trees=featureServices.contextTrees;
- const cursor=Number(store.db.prepare('SELECT max(seq) seq FROM operation_changes').get()!.seq)||0;
+ const cursor=new Operations(store).page().changeCursor;
  const disposeTree=trees.register({id:'generated.close',version:'1',label:'Generated close',nodes:[{id:'one',label:'One',select:{}}]});
  const disposeClassifier=trees.automatic!.register({id:'generated.close',version:'1',classify:async()=>({trees:[]})});
  const changes=await app.inject({url:'/api/operations/changes?since='+cursor,headers});assert.equal(changes.statusCode,200);
@@ -44,7 +45,7 @@ test('a real app restart without catalog changes preserves operation notificatio
  let node=await buildApp(config,dependencies);
  t.after(async()=>{try{await node.app.close();}finally{rmSync(dataDir,{recursive:true,force:true});}});
  await node.app.ready();
- const snapshot=()=>({bytes:node.store.logicalBytes(),changes:node.store.db.prepare('SELECT * FROM operation_changes ORDER BY seq').all().map(row=>({...row}))});
+ const snapshot=()=>({bytes:node.store.logicalBytes(),changes:new Operations(node.store).changes(0).ids});
  const before=snapshot();
  assert.equal(before.changes.length,0,'the built-in classifier bootstrap must not publish a change');
  await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();

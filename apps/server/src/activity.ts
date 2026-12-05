@@ -8,6 +8,7 @@ import type {Operations} from './operations.js';
 import type {MemoryJob,MemoryBatch} from './memory-pipeline.js';
 import type {ImportJob} from '@mote/shared';
 import {ActivityMemoryIndex} from './activity-memory-index.js';
+import {OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL} from './operation-projection.js';
 
 /** Only public metadata crosses this adapter. The runtime retains private values and evidence receipts. */
 export type ActivityDelegationReader={list():{id:string}[];get(id:string):{id:string;operationId:string;goal:string;status:string;createdAt:string;updatedAt:string;units:{id:string;title:string;status:string;artifactId?:string;stepId:string;error?:string}[];events:{id?:number;type:string;at:string;message?:string;unitId?:string}[]};artifactMetadata(workId:string):{id:string;summary?:string;unitId:string}[]};
@@ -161,9 +162,13 @@ export class ActivityProjection {
   const fallback=!persisted?this.options.delegation?.list().map(({id})=>{const work=this.options.delegation!.get(id);return {id:work.operationId,lookupId:id,updatedAt:work.updatedAt,rank:stateRank(work.status)};})??[]:[];
   const delegated=persisted?`SELECT json_extract(json,'$.operationId') id,id lookup_id,'delegation' category,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM delegation_works`:`SELECT json_extract(value,'$.id'),json_extract(value,'$.lookupId'),'delegation',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)`;
   const filter=args.state==='active'?'rank IN (2,6)':args.state==='attention'?'rank IN (3,4,5)':args.state==='completed'?'rank<=0':'1=1',start=args.cursor??0,limit=args.limit??20;
-  const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory AS (SELECT id,id lookup_id,'memory' category,updated_at,rank FROM (${groups.sql})), delegated(id,lookup_id,category,updated_at,rank) AS (${delegated}), candidates AS (
+  const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory AS (SELECT id,id lookup_id,'memory' category,updated_at,rank FROM (${groups.sql})), delegated(id,lookup_id,category,updated_at,rank) AS (${delegated}), operation_grouped AS (
+    SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.active=1 AND (o.operation_id<'memory:' OR o.operation_id>='memory;') GROUP BY o.operation_id
+   ), operation_projected AS (
+    SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state FROM operation_grouped
+   ), candidates AS (
     SELECT * FROM memory UNION ALL SELECT * FROM delegated UNION ALL
-    SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_progress p WHERE p.total>0 AND p.kind!='memory' AND NOT EXISTS(SELECT 1 FROM delegated d WHERE d.id=p.id))
+    SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM delegated d WHERE d.id=p.id))
     SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),...groups.parameters,...(persisted?[]:[JSON.stringify(fallback)]),limit+1,start);
   const items=rows.slice(0,limit).map(row=>{
    let work:WorkActivity;if(row.category==='memory')return this.memoryList(String(row.id),groups.sources.get(String(row.id))??[]);else if(row.category==='delegation')work=this.delegated(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);

@@ -201,7 +201,7 @@ export class ProcessingRuntime {
     this.store.db.prepare('UPDATE processing_jobs SET state=?,attempts=?,available_at=?,lease_until=0,fence=NULL,error=? WHERE id=?').run(step.state,step.attempts,step.availableAt,step.error??null,step.id);
   }
   /** All execution ownership is in the shared engine, including dependency admission. */
-  async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id FROM execution_steps WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND (state='waiting' OR (state='running' AND lease_until<=?)) ORDER BY rowid LIMIT 1000").all(this.now()).map(row=>String(row.id));await this.engine.drain(ids);}
+  async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM execution_steps WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
   private attributionFingerprint(id:string){
     const record=this.store.evidence([id])[0],context=record&&this.materials?.contextForEvidence(record);
     return fingerprint(context&&(context.basis!=='default'||context.correction||context.sourceDeclaration||context.materialDeclarations||context.declarations||context.ownerStatements||context.importDeclarations||context.importStatements||context.sourceContextDeclarations?.length||context.sourceContextStatements?.length||context.recordContextDeclarations?.length||context.recordContextStatements?.length)?context:null);

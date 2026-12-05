@@ -58,20 +58,17 @@ test('cancellation facts project an unexecuted obligation once without acquiring
 test('cancellation facts propagate projection write errors and roll back their execution record',async t=>{
  const {engine,store}=await fixture(t,{}),input={id:'generated-cancellation-write',operationId:'generated-parent',kind:'delegation.unit.generated',pool:'delegated-agents',input:{unitId:'generated-cancellation-write'}};
  store.db.exec("CREATE TEMP TRIGGER generated_cancellation_write BEFORE INSERT ON execution_operation_steps BEGIN SELECT RAISE(ABORT,'generated cancellation projection failure'); END");
- assert.throws(()=>engine.recordCancellation(input),/generated cancellation projection failure/);assert.equal(store.db.isTransaction,false);assert.equal(engine.get(input.id),undefined);assert.equal(store.db.prepare('SELECT count(*) n FROM operation_progress WHERE id=?').get(input.operationId)!.n,0);
+ assert.throws(()=>engine.recordCancellation(input),/generated cancellation projection failure/);assert.equal(store.db.isTransaction,false);assert.equal(engine.get(input.id),undefined);assert.equal(store.db.prepare('SELECT count(*) n FROM execution_operation_steps WHERE operation_id=?').get(input.operationId)!.n,0);
  store.db.exec('DROP TRIGGER generated_cancellation_write');engine.recordCancellation(input);assert.equal(new Operations(store).detail(input.operationId).operation.state,'cancelled');
 });
 
-test('a full execution-sequence RETURNING write keeps its cause, blocks admission and resumes the same queued input',async t=>{
+test('a storage-full claim write keeps its cause, blocks admission and resumes the same queued input',async t=>{
  const {store,engine}=await fixture(t),input={body:'Generated queued execution input'};let calls=0;
- engine.register({...base,execute:async step=>{calls++;assert.deepEqual(step.input,input);return null;}});const id=engine.enqueue('generated-sequence-full','fixture',input);
- store.db.exec("CREATE TABLE generated_sequence_pressure(body TEXT);CREATE TRIGGER generated_sequence_full BEFORE INSERT ON execution_sequence BEGIN INSERT INTO generated_sequence_pressure VALUES(zeroblob(1000000)); END");store.logicalBytes();
+ engine.register({...base,execute:async step=>{calls++;assert.deepEqual(step.input,input);return null;}});const id=engine.enqueue('generated-claim-full','fixture',input);
+ store.db.exec("CREATE TABLE generated_claim_pressure(body TEXT);CREATE TRIGGER generated_claim_full BEFORE UPDATE OF state ON execution_steps WHEN new.state='running' BEGIN INSERT INTO generated_claim_pressure VALUES(zeroblob(1000000)); END");store.logicalBytes();
  const pages=Number(store.db.prepare('PRAGMA page_count').get()!.page_count);store.db.exec(`PRAGMA max_page_count=${pages+8}`);
- const sequence='INSERT INTO execution_sequence(pool,next) VALUES(?,1) ON CONFLICT(pool) DO UPDATE SET next=next+1 RETURNING next';
- assert.throws(()=>store.db.prepare(sequence).get('generated-cause'),(error:any)=>error.statusCode===507&&(error.cause?.errcode&255)===13);assert.equal(store.db.isTransaction,false);
- await engine.tick();const blocked=engine.get(id)!;assert.equal(blocked.state,'blocked');assert.equal(blocked.error,'storage_full');assert.equal(blocked.attempts,0);assert.deepEqual(blocked.input,input);assert.equal(calls,0);assert.equal(store.db.prepare('SELECT count(*) n FROM execution_sequence').get()!.n,0);assert.equal(store.db.prepare('SELECT count(*) n FROM execution_fairness').get()!.n,0);
- store.db.exec('PRAGMA max_page_count=4294967294;DROP TRIGGER generated_sequence_full');engine.retry(id,true);await engine.drain([id]);assert.equal(engine.get(id)!.state,'succeeded');assert.equal(calls,1);assert.equal(store.db.prepare('SELECT next FROM execution_sequence WHERE pool=?').get('fixture')!.next,1);
- assert.throws(()=>store.db.prepare('INSERT INTO execution_sequence VALUES(?,1) RETURNING next').get('fixture'),(error:any)=>(error.errcode&255)===19&&error.statusCode!==507);
+ await engine.tick();const blocked=engine.get(id)!;assert.equal(blocked.state,'blocked');assert.equal(blocked.error,'storage_full');assert.equal(blocked.attempts,0);assert.deepEqual(blocked.input,input);assert.equal(calls,0);
+ store.db.exec('PRAGMA max_page_count=4294967294;DROP TRIGGER generated_claim_full');engine.retry(id,true);await engine.drain([id]);assert.equal(engine.get(id)!.state,'succeeded');assert.equal(calls,1);
 });
 
 test('complete validated inputs remain durable and idempotent beyond the former metadata cap',async t=>{
@@ -179,108 +176,56 @@ test('FTS deletion receipts cannot break failure, retry, cancellation or commit 
  assert.equal(db.isTransaction,false);
 });
 
-test('two database connections respect pool capacity, durable leases and fenced recovery',async t=>{
- const {dir,store,engine,advance}=await fixture(t),other=new Store(dir),second=new ExecutionEngine(other);
- let release!:()=>void,enter!:()=>void;const held=new Promise<void>(r=>release=r),entered=new Promise<void>(r=>enter=r);let calls=0;
- engine.register({...base,execute:async()=>{calls++;enter();await held;return null;}});second.register({...base,execute:async()=>{calls++;return null;}});
- t.after(async()=>{release();await second.close();other.close();});
- const a=engine.enqueue('a','fixture',{}),b=engine.enqueue('b','fixture',{}),run=engine.drain([a]);await entered;
- await second.tick();assert.equal(calls,1,'second connection exceeded the shared pool limit');
- // Simulate the dead process lease; its late commit must not win over recovery.
- store.db.prepare('UPDATE execution_steps SET lease_until=0 WHERE id=?').run(a);await second.drain([a,b]);assert.equal(calls,3);assert.equal(second.get(a)!.state,'succeeded');
- release();await run;assert.equal(engine.get(a)!.state,'succeeded');assert.equal(engine.get(a)!.attempts,1);
+test('startup recovery immediately reclaims orphaned running steps without a 30s lease wait',async t=>{
+ const {dir,store,engine}=await fixture(t);let calls=0;
+ engine.register({...base,execute:async()=>{calls++;return null;}});
+ const a=engine.enqueue('a','fixture',{});
+ // Simulate a crashed previous process leaving a running step in SQLite.
+ store.db.prepare("UPDATE execution_steps SET state='running',attempts=1,fence='crashed-process-fence' WHERE id=?").run(a);
+ const other=new Store(dir),restarted=new ExecutionEngine(other);
+ t.after(async()=>{await restarted.close();other.close();});
+ restarted.register({...base,execute:async()=>{calls++;return null;}});
+ await restarted.drain([a]);
+ assert.equal(calls,1);assert.equal(restarted.get(a)!.state,'succeeded');assert.equal(restarted.get(a)!.attempts,1);
 });
 
-
-test('resource claims serialize shared evidence across connections without blocking independent work',async t=>{
- const {dir,engine}=await fixture(t),other=new Store(dir),second=new ExecutionEngine(other);let release!:()=>void,enter!:()=>void;
+test('resource claims serialize shared evidence without blocking independent work',async t=>{
+ const {engine}=await fixture(t);let release!:()=>void,enter!:()=>void;
  const held=new Promise<void>(r=>release=r),entered=new Promise<void>(r=>enter=r),calls:string[]=[];
  const handler={...base,concurrency:()=>3,resourceKeys:(step:any)=>[step.input.evidence]};
- engine.register({...handler,execute:async step=>{calls.push(step.operationId);enter();await held;return null;}});
- second.register({...handler,execute:async step=>{calls.push(step.operationId);return null;}});
+ engine.register({...handler,execute:async step=>{calls.push(step.operationId);if(step.operationId==='held'){enter();await held;}return null;}});
  const a=engine.enqueue('held','fixture',{evidence:'shared'}),run=engine.drain([a]);await entered;
- const b=second.enqueue('same','fixture',{evidence:'shared'}),c=second.enqueue('independent','fixture',{evidence:'other'});
- await second.drain([b,c]);assert.deepEqual(calls,['held','independent']);assert.equal(second.get(b)!.attempts,0);
- release();await run;await engine.drain([b]);await second.drain([b]);assert.equal(second.get(b)!.state,'succeeded');assert.equal(calls.filter(id=>id==='same').length,1);
- await second.close();other.close();
+ const b=engine.enqueue('same','fixture',{evidence:'shared'}),c=engine.enqueue('independent','fixture',{evidence:'other'});
+ await engine.drain([c]);assert.deepEqual(calls,['held','independent']);assert.equal(engine.get(b)!.attempts,0);
+ release();await run;await engine.drain([b]);assert.equal(engine.get(b)!.state,'succeeded');assert.equal(calls.filter(id=>id==='same').length,1);
 });
 
-test('slow input validation and running projection leave the newly admitted grant a full lease',async t=>{
- const {engine,advance}=await fixture(t);let validations=0,executions=0;
- engine.register({...base,validate:()=>{if(++validations===2)advance(31000);return true;},
-  project:step=>{if(step.state==='running')advance(31000);},
-  execute:async(_step,_signal,grant)=>{grant.assert();executions++;return null;}});
- const id=engine.enqueue('generated-slow-admission','fixture',{});
- await engine.tick();
- assert.equal(executions,1);
- assert.equal(engine.get(id)!.state,'succeeded');
- assert.equal(engine.get(id)!.attempts,1);
-});
-
-test('an expired lease cannot commit even before another host reclaims it',async t=>{
- const {engine,advance}=await fixture(t);let calls=0;const committed:number[]=[];
- engine.register({...base,execute:async()=>{calls++;if(calls===1)advance(30001);return calls;},commit:(_step,result)=>{committed.push(Number(result));}});
- const id=engine.enqueue('expired-before-recovery','fixture',{});await engine.drain([id]);
- assert.deepEqual(committed,[2],'the expired first attempt must be discarded and recovered');
+test('long-running single-process steps never expire a spurious lease and commit on attempt one',async t=>{
+ const {engine,advance}=await fixture(t);let calls=0,committed=0;
+ engine.register({...base,
+  execute:async(_step,_signal,grant)=>{calls++;advance(120_000);grant.assert();return 'done';},
+  commit:()=>{committed++;}});
+ const id=engine.enqueue('generated-long-running','fixture',{});
+ await engine.drain([id]);
+ assert.equal(calls,1);assert.equal(committed,1);
  assert.equal(engine.get(id)!.state,'succeeded');assert.equal(engine.get(id)!.attempts,1);
 });
 
-test('an expired lease cannot publish a permanent failure before recovery',async t=>{
- const {engine,advance}=await fixture(t);let calls=0;
- engine.register({...base,execute:async()=>{if(++calls===1){advance(30001);throw new ExecutionFailure('permanent','late_failure');}return null;}});
- const id=engine.enqueue('expired-failure','fixture',{});await engine.drain([id]);
- assert.equal(engine.get(id)!.state,'succeeded');assert.equal(engine.get(id)!.attempts,1);assert.equal(engine.get(id)!.error,undefined);
-});
-
-test('a missed lease renewal interrupts parent and child work instead of cancelling the child',async t=>{
- t.mock.timers.enable({apis:['setInterval']});
- const {engine,advance}=await fixture(t);let entered!:()=>void,release!:()=>void,childRuns=0;
+test('shutdown interrupts parent and child work instead of cancelling the child so restart resumes once',async t=>{
+ const {dir,engine}=await fixture(t);let entered!:()=>void,release!:()=>void,childRuns=0,committed:string|undefined;
  const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
  engine.register({...base,kind:'fixture-parent',pool:'fixture-parent',execute:async(_step,signal)=>engine.runStep({id:'generated-child',operationId:'generated-parent',kind:'fixture-child',pool:'fixture-child',input:{},signal,validate:()=>true,
-     execute:async()=>{if(++childRuns===1)entered();await held;return 'generated child';},commit:()=>{},read:()=>'generated child',project:()=>{}}),commit:()=>{}});
+   execute:async childSignal=>{if(++childRuns===1){entered();await new Promise<void>((_,reject)=>childSignal.addEventListener('abort',()=>reject(childSignal.reason),{once:true}));}return 'generated child';},commit:value=>{committed=String(value);},read:()=>committed,project:()=>{}}),commit:()=>{}});
  const parent=engine.enqueue('generated-parent','fixture-parent',{}),running=engine.drain([parent]);await started;
- advance(30001);t.mock.timers.tick(10000);
- assert.notEqual(engine.get('generated-child')!.state,'cancelled','a missed parent renewal must not permanently cancel its child');
- release();await running;
- await engine.drain([parent,'generated-child']);
- assert.equal(engine.get('generated-child')!.state,'succeeded');assert.equal(engine.get(parent)!.state,'succeeded');assert.equal(childRuns,2);
-});
-
-test('recovered child work runs under a fresh parent after both leases expire',async t=>{
- t.mock.timers.enable({apis:['setInterval']});
- const {engine,advance}=await fixture(t);
- const child='generated-recovered-child',operation='generated-recovered-parent';
- const {promise:started,resolve:entered}=Promise.withResolvers<void>();
- const {promise:held,resolve:release}=Promise.withResolvers<void>();
- let childRuns=0,parentRuns=0,committed:string|undefined;
- engine.register({...base,kind:'recovered-parent',pool:'recovered-parent',execute:async(_step,signal)=>{
-  parentRuns++;
-  return engine.runStep({id:child,operationId:operation,kind:'recovered-child',pool:'recovered-child',input:{},
-   signal:AbortSignal.any([signal]),validate:()=>true,project:()=>{},read:()=>committed,
-   execute:async childSignal=>{
-    childSignal.throwIfAborted();
-    if(++childRuns===1){entered();await held;}
-    childSignal.throwIfAborted();
-    return 'generated child result';
-   },commit:result=>{committed=String(result);}});
- }});
- const parent=engine.enqueue(operation,'recovered-parent',{}),running=engine.drain([parent]);
- await started;
- try{
-  advance(30001);
-  await engine.tick();
-  assert.equal(engine.get(parent)!.state,'waiting');
-  assert.equal(engine.get(child)!.state,'waiting');
-  t.mock.timers.tick(10000);
- }finally{release();}
- await running;
- await engine.drain([parent,child]);
- assert.equal(engine.get(child)!.state,'succeeded');
- assert.equal(engine.get(parent)!.state,'succeeded');
- assert.equal(engine.get(child)!.attempts,1);
- assert.equal(parentRuns,2);
- assert.equal(childRuns,2);
- assert.equal(committed,'generated child result');
+ await engine.close();release();await running;
+ assert.equal(engine.get('generated-child')!.state,'waiting','shutdown interrupts child instead of cancelling it');
+ assert.equal(engine.get(parent)!.state,'waiting');
+ const reopened=new Store(dir),next=new ExecutionEngine(reopened);
+ t.after(async()=>{await next.close();reopened.close();});
+ next.register({...base,kind:'fixture-parent',pool:'fixture-parent',execute:async(_step,signal)=>next.runStep({id:'generated-child',operationId:'generated-parent',kind:'fixture-child',pool:'fixture-child',input:{},signal,validate:()=>true,
+   execute:async()=>{childRuns++;return 'generated child';},commit:value=>{committed=String(value);},read:()=>committed,project:()=>{}}),commit:()=>{}});
+ await next.drain([parent,'generated-child']);
+ assert.equal(next.get('generated-child')!.state,'succeeded');assert.equal(next.get(parent)!.state,'succeeded');assert.equal(committed,'generated child');assert.equal(childRuns,2);
 });
 
 test('handler disposal interrupts local work and preserves queued, blocked and terminal tasks',async t=>{
@@ -298,17 +243,7 @@ test('handler disposal interrupts local work and preserves queued, blocked and t
 });
 
 
-test('a locally expired lease waits for its old physical task to settle before readmission',async t=>{
- const {engine,advance}=await fixture(t);let release!:()=>void,entered!:()=>void,calls=0;const commits:number[]=[];
- const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
- engine.register({...base,concurrency:()=>2,execute:async()=>{const call=++calls;if(call===1){entered();await held;}return call;},commit:(_step,value)=>{commits.push(Number(value));}});
- const id=engine.enqueue('generated-local-expiry','fixture',{}),running=engine.drain([id]);await started;
- try{
-  advance(30001);await engine.tick();await engine.tick();
-  assert.equal(engine.get(id)!.state,'waiting');assert.equal(engine.isActiveStep(id),true);assert.equal(calls,1,'expired local cleanup still owns its physical task');
- }finally{release();}
- await running;await engine.drain([id]);assert.equal(calls,2);assert.deepEqual(commits,[2]);assert.equal(engine.get(id)!.state,'succeeded');assert.equal(engine.get(id)!.attempts,1);
-});
+
 
 test('nested stop effects follow the outer commit once, discard rollback wakes and finish cleanup after one effect fails',async t=>{
  const {engine,store}=await fixture(t);let entered!:()=>void,release!:()=>void,signal!:AbortSignal,commits=0,wakes=0;

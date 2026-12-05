@@ -88,7 +88,7 @@ test('orchestration null creates no task deadline while cancellation still fence
  try{
   f.engine.register({...base,policy:EXECUTION_POLICIES.orchestration,execute:async()=>{entered();await held;},commit:()=>{committed=true;}});
   const id=f.engine.enqueue('generated:long','generated',{}),run=f.engine.drain([id]);await started;
-  assert.deepEqual(timers,[10000],'the renewable lease remains independent of an absent task deadline');f.engine.cancel(id);await run;release();await new Promise(resolve=>setImmediate(resolve));assert.equal(committed,false);assert.equal(f.engine.get(id)!.state,'cancelled');
+  assert.deepEqual(timers,[],'orchestration null creates neither a task deadline nor a periodic lease timer');f.engine.cancel(id);await run;release();await new Promise(resolve=>setImmediate(resolve));assert.equal(committed,false);assert.equal(f.engine.get(id)!.state,'cancelled');
  }finally{hook.disable();release?.();}
 });
 

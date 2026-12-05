@@ -11,7 +11,6 @@ import {DelegatedQueryRuns} from '../delegated-query-runs.js';
 import type {RunDeadline} from '../run-execution.js';
 import {StoreError,sha256} from '../evidence-store.js';
 import {ExecutionFailure,type ExecutionEngine} from '../execution-engine.js';
-import type {ExecutionObservability} from '../execution-observability.js';
 import type {ExecutionSettings} from '../execution-settings.js';
 import type {EvidenceReader} from '../evidence-reader.js';
 import {EvidenceExposurePolicy} from '../evidence-exposure.js';
@@ -61,7 +60,6 @@ export type QueryRunsPort=Pick<DelegatedQueryRuns,'list'|'get'|'start'|'cancel'|
 export interface QueryRunDependencies {
   readonly store:ConstructorParameters<typeof DelegationRuntime>[0];
   readonly executor:ExecutionEngine;
-  readonly executionObserver:Pick<ExecutionObservability,'hostTick'>;
   readonly diagnostics:Pick<ServerDiagnostics,'record'>;
   readonly runtimeSettings:Pick<ExecutionSettings,'execution'>;
   readonly evidenceReader:EvidenceReader;
@@ -107,9 +105,8 @@ export interface QueryRunsPlatform extends Omit<PluginLifecycle,'start'> {
 const unavailable=()=>new StoreError('Query runs are unavailable',503);
 
 function delegationOptions(dependencies:QueryRunDependencies){
-  const {executionObserver,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence}=dependencies;
+  const {runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence}=dependencies;
   return {
-    observePump:()=>executionObserver.hostTick(),
     concurrency:()=>runtimeSettings.execution().agentConcurrency,
     interactiveConcurrency:()=>runtimeSettings.execution().interactiveConcurrency,
     validateDependencies:(ids:readonly string[])=>assertModelEvidence({question:'',contextEvidenceDependencies:{version:1 as const,complete:true,ids:[...ids]}}),

@@ -105,15 +105,11 @@ test('real SQLite execution writes one admitted receipt and keeps diagnostic, do
   const assembly=f.platform.forAssembly(f.owner.scope),diagnostics=assembly.diagnostics;
   const engine=new ExecutionEngine(f.store),meters=new Map<string,ReturnType<typeof assembly.admittedUsage>>();
   t.after(()=>engine.close());
-  engine.bindObserver(value=>assembly.observer.lease(value),()=>assembly.observer.enabled());
   engine.register({kind:'generated.observation',pool:'generated.observation',policy:EXECUTION_POLICIES.deterministic,concurrency:()=>1,validate:()=>true,
     execute:async step=>{
-      // Handoff (31): step.id/attempts identify the diagnostic execution; the domain
-      // job id and the ledger receipt identity stay independent namespaces.
       const domainJobId=String(step.input.domainJobId),meter=assembly.admittedUsage('fixture','fixture-model','generated-operation',{operationId:step.operationId,jobId:domainJobId,agentId:'generated-agent',moduleId:'generated-module',skillId:null});
       meters.set(step.id,meter);meter.modelStarted();meter.modelStarted();
-      // Real observer producer: the 110ms archive read crosses the observed latency floor.
-      assembly.observer.sync('reader_evidence',{taskId:step.id,attempt:step.attempts,phase:'extract',...{prompt:secret,token:secret}} as never,()=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,110);return step.id;});
+      diagnostics.record('agent.harness_timing',{taskKey:step.id,attempt:step.attempts,durationMs:110,...{prompt:secret,token:secret}} as never);
       meter.update(tokens);return step.id;
     },commit:(step,value)=>{assert.equal(value,step.id);}});
   engine.register({kind:'generated.queued',pool:'generated.queued',policy:EXECUTION_POLICIES.deterministic,concurrency:()=>1,validate:()=>true,
@@ -146,14 +142,12 @@ test('real SQLite execution writes one admitted receipt and keeps diagnostic, do
   assert.equal(usage.statusCode,200,usage.body);const summary=usage.json();
   assert.equal(summary.itemsTotal,1);assert.equal(summary.items[0].attribution.jobId,domainJobId);assert.equal(summary.items[0].attribution.operationId,operationId);assert.equal(summary.items[0].status,'completed');
   const eventPage=await app.inject('/api/diagnostics/events?afterSeq=0&limit=200');assert.equal(eventPage.statusCode,200,eventPage.body);
-  const observed=eventPage.json().items.find((event:{name?:string;taskKey?:string})=>event.name==='reader_evidence');
-  assert.ok(observed,'the real execution observer output is consumed by diagnostics');assert.equal(observed.taskKey,id);assert.equal(observed.attempt,1);assert.notEqual(observed.taskKey,domainJobId,'diagnostic execution identity and domain job id stay distinct');
-  const recovered=eventPage.json().items.find((event:{event?:string;taskKey?:string})=>event.event==='task.lease_recovered');
-  assert.ok(recovered,'the real engine recovery is consumed by diagnostics');assert.equal(recovered.taskKey,leaseId);assert.equal(recovered.attempt,1);
+  const observed=eventPage.json().items.find((event:{event?:string;taskKey?:string})=>event.event==='agent.harness_timing');
+  assert.ok(observed,'the real diagnostic event is consumed by diagnostics');assert.equal(observed.taskKey,id);assert.equal(observed.attempt,1);assert.notEqual(observed.taskKey,domainJobId,'diagnostic execution identity and domain job id stay distinct');
   assert.equal((await app.inject('/api/diagnostics/logs?file=100001')).statusCode,400,'diagnostic HTTP errors keep their validation mapping');
   await diagnostics.flush();const persisted=readdirSync(f.logs).filter(name=>name.endsWith('.ndjson')).map(name=>readFileSync(join(f.logs,name),'utf8')).join('');
-  assert.ok(persisted.includes('reader_evidence'));assert.ok(!persisted.includes(secret));
-  engine.bindObserver(undefined);await app.close();
+  assert.ok(persisted.includes('agent.harness_timing'));assert.ok(!persisted.includes(secret));
+  await app.close();
 });
 
 test('sanitized reads stay flat, a write failure is visible, and disposal still stops timers and the updater',async t=>{
@@ -164,18 +158,16 @@ test('sanitized reads stay flat, a write failure is visible, and disposal still 
   assert.ok(Object.values(snapshot).every(value=>value===null||['string','number','boolean'].includes(typeof value)));
   assert.equal(Object.hasOwn(snapshot,'limits'),false);assert.equal(typeof snapshot.instanceId,'string');
   assembly.diagnostics.record('server.started');
-  assembly.observer.sync('reader_evidence',{jobId:randomUUID(),attempt:1,phase:'extract',...{prompt:secret}} as never,()=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,110);});
+  assembly.diagnostics.record('agent.harness_timing',{jobId:randomUUID(),attempt:1,durationMs:110,...{prompt:secret}} as never);
   const page=read.events(0,200);
   assert.ok(page.items.length>=2);for(const item of page.items){assert.equal(Object.hasOwn(item,'trace'),false);assert.ok(Object.values(item).every(value=>value===null||['string','number','boolean'].includes(typeof value)));}
   assert.ok(!JSON.stringify(page).includes(secret));
 
-  const observer=assembly.observer;
   let disabled=0;const eventLoop=assembly.eventLoop,disable=eventLoop.disable.bind(eventLoop);eventLoop.disable=()=>{disabled++;disable();};
   chmodSync(f.logs,0o500);
   try{assembly.diagnostics.record('server.started');await assembly.diagnostics.flush();assert.ok(assembly.diagnostics.snapshot().writeFailures>=1,'the failed writer is observable');}
   finally{chmodSync(f.logs,0o700);}
   await f.platform.stop('shutdown');assert.ok(disabled>=1,'the event loop watcher is disabled during disposal');
-  assert.equal(observer.enabled(),false);
   const reopened=new ServerDiagnostics({directory:f.logs});try{await reopened.init();assert.equal(reopened.snapshot().writeFailures,0,'the failed writer still released its log lock');}finally{await reopened.close();}
 });
 
@@ -228,11 +220,10 @@ test('closing the update service aborts an in-flight check before disposal retur
 test('a failing updater close stays observable without blocking the rest of scope cleanup',async t=>{
   const f=await fixture(t);
   await f.platform.prepare();await f.platform.start();
-  const assembly=f.platform.forAssembly(f.owner.scope),observer=assembly.observer;
+  const assembly=f.platform.forAssembly(f.owner.scope);
   let disabled=0;const eventLoop=assembly.eventLoop,disable=eventLoop.disable.bind(eventLoop);eventLoop.disable=()=>{disabled++;disable();};
   assembly.softwareUpdate.close=async()=>{throw new Error('generated updater close failure');};
   await assert.rejects(f.platform.stop('disabled'),/Observability platform disposal failed/);
   assert.ok(disabled>=1,'diagnostics and timer cleanup continue after an updater failure');
-  assert.equal(observer.enabled(),false);
   const reopened=new ServerDiagnostics({directory:f.logs});try{await reopened.init();assert.ok(reopened.snapshot());}finally{await reopened.close();}
 });

@@ -653,16 +653,6 @@
     },
     {
       "type": "index",
-      "name": "operation_progress_filter",
-      "fingerprint": "0a87bd33b52159d390ed35718e0fd0834bcc02ea0731f313927de54f61a4caef"
-    },
-    {
-      "type": "index",
-      "name": "operation_progress_kind",
-      "fingerprint": "5767145bf39cd5b48320b7f8078171886cfa63a2e1c57442ab86c223a7e9ae82"
-    },
-    {
-      "type": "index",
       "name": "outbound_export_items_material",
       "fingerprint": "de47b3992dd443a76619055c33e40c81c1b39a3129383353551388a89e1b56aa"
     },
@@ -1308,11 +1298,6 @@
     },
     {
       "type": "table",
-      "name": "execution_fairness",
-      "fingerprint": "8315811d5c52d03298ec1b3d80e7d2165b5befcc13787c71f040fcf00364debc"
-    },
-    {
-      "type": "table",
       "name": "execution_operation_steps",
       "fingerprint": "2dfdad3fd292fdc961af32127b52c5a772219f74277dc41d65958c286eb35803"
     },
@@ -1320,11 +1305,6 @@
       "type": "table",
       "name": "execution_resources",
       "fingerprint": "bee08fc42a72d5064895db5f703ce110f5a23037bd2fe3d89a81073eca1e3edc"
-    },
-    {
-      "type": "table",
-      "name": "execution_sequence",
-      "fingerprint": "e3365567bffb4d9e495cf2c3cf187f448d66a7478e52b090697a523acc9fc02e"
     },
     {
       "type": "table",
@@ -1943,23 +1923,8 @@
     },
     {
       "type": "table",
-      "name": "operation_changes",
-      "fingerprint": "dde826eb95371bccded6e4da4709d3b8d0047ce2621dcb93637d37b3344c224d"
-    },
-    {
-      "type": "table",
-      "name": "operation_generations",
-      "fingerprint": "f4eaa8faa7cd1504db48ec7ce5663c9b916cf71c10946744b6af40826afa7714"
-    },
-    {
-      "type": "table",
       "name": "operation_parents",
       "fingerprint": "f7da6d07ecef0b5208c91fae8f4890a0546eeac344b6a7627d431902527946fd"
-    },
-    {
-      "type": "table",
-      "name": "operation_progress",
-      "fingerprint": "986ccdadd9a18be991dce00ddaa357f355e209b756032d6fcfd2e0e1655964ab"
     },
     {
       "type": "table",
@@ -2080,11 +2045,6 @@
       "type": "table",
       "name": "recording_media",
       "fingerprint": "6cab2c98feb8a3a9d4764014763dcd5e577f0ce3d2cce139544ac06d75dd833a"
-    },
-    {
-      "type": "table",
-      "name": "run_execution_owners",
-      "fingerprint": "d501c6845b4cdd4affb0f542d97bda1813a0cbd0c87b3de96cd7900d354271ce"
     },
     {
       "type": "table",
@@ -2945,71 +2905,6 @@
       "type": "trigger",
       "name": "memory_private_original_deleted",
       "fingerprint": "dbdeb393a0c1908c675afa441b1b97bc79023856d95298aa91f1fcae595f837e"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_changed",
-      "fingerprint": "75af6315fed927ee0b3fa86b356d87fae151be56fbcc3373863d4cfadcb69cbe"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_changes_bounded",
-      "fingerprint": "b179ede302d9c5b1d10a3ba1ca24f2c62712f7bfa2dad0b455ef1a051efe6479"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_child_added",
-      "fingerprint": "7fa2b7529189bb58c1d0e9a298562f6a62cacbc6a252e24c91214b82331fee85"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_child_changed",
-      "fingerprint": "7d2a62d260727e04f79d8aa97438d5b7b57b537d4a9421dbc42e91edb4178448"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_child_removed",
-      "fingerprint": "b9159692d68eb684cceccd556f3d783c80c32b5af61a798e969614b8a79d211d"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_created",
-      "fingerprint": "be68afc6746d51bdcac5e85446634e1d8ee503053f939d814972c1d4c3a7afc3"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_link_added",
-      "fingerprint": "b04ad072ea6566ce0175ea42d5f935d4ad006e31858546b63a7f52d973735415"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_link_changed",
-      "fingerprint": "8b3fdacfef34b1a499bb7203d247cf63f7a8b042b032cd8ca7b8f945f5466211"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_link_removed",
-      "fingerprint": "0f9ba08a0c31b51f6081fc91d2112240accb03dd411d8a9223a8f52f363f4afd"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_memory_changed",
-      "fingerprint": "8dab34bea1dd92eeb2662bb3236e11e0c55dfef70ed01aa6b6f3d32db4fc85b7"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_memory_removed",
-      "fingerprint": "d68c25c87850168ff8b23295a7a910e8efab80654ec2166c7ba0a4c6718b073d"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_step_changed",
-      "fingerprint": "654c734cf26e131b1fcaaf0a2375018032062dee110fac22fcaa251557b4a6ca"
-    },
-    {
-      "type": "trigger",
-      "name": "operation_step_removed",
-      "fingerprint": "00a05f5dfa088ec54eda3bafd93683da0f2c43fbc9ce55e158df36e6a825e9cf"
     },
     {
       "type": "trigger",

@@ -64,7 +64,7 @@ export class DelegationRuntime {
  private timer?:ReturnType<typeof setInterval>;
  private closed=false;
  private admitting=true;
- constructor(readonly store:Store,readonly engine:ExecutionEngine,private options:{concurrency?:()=>number;interactiveConcurrency?:()=>number;revalidateEvidence?:(records:readonly ContextRecord[],scope:DelegationScope)=>Promise<readonly ContextRecord[]>;validateDependencies?:(ids:readonly string[])=>void;validateSourceContextDependencies?:(pins:readonly SourceContextDeclaration[])=>void;autoPump?:boolean;observePump?:()=>void}={}){
+ constructor(readonly store:Store,readonly engine:ExecutionEngine,private options:{concurrency?:()=>number;interactiveConcurrency?:()=>number;revalidateEvidence?:(records:readonly ContextRecord[],scope:DelegationScope)=>Promise<readonly ContextRecord[]>;validateDependencies?:(ids:readonly string[])=>void;validateSourceContextDependencies?:(pins:readonly SourceContextDeclaration[])=>void;autoPump?:boolean}={}){
   this.journal=new DelegationStore(store);
   installSchemaPlan(store.db,[delegationSourceContextSchemaInstallation]);
   engine.configurePool('delegated-agents',{concurrency:{background:options.concurrency??(()=>4),interactive:options.interactiveConcurrency??options.concurrency??(()=>2)},lane:step=>{
@@ -75,7 +75,7 @@ export class DelegationRuntime {
     return this.coordinators.get(String(profileId))?.lane??'background';}
    catch{return 'background';}
   }});
-  if(options.autoPump!==false){this.timer=setInterval(()=>{try{this.options.observePump?.();}catch{/* Observation cannot skip the existing pump. */}void this.tick().catch(()=>{});},500);this.timer.unref();}
+  if(options.autoPump!==false){this.timer=setInterval(()=>{void this.tick().catch(()=>{});},500);this.timer.unref();}
  }
  register(capability:DelegationCapability){
   assertHostDelegationCapability(capability);

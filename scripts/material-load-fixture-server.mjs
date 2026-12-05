@@ -7,6 +7,7 @@ import fixtureHelpers from './material-load-fixture.cjs';
 import {randomUUID} from 'node:crypto';
 import {buildApp} from '../apps/server/dist/app.js';
 import {Conversations} from '../apps/server/dist/conversations.js';
+import {readOperationProgress} from '../apps/server/dist/operation-projection.js';
 const {config,fixturePath,ready,recoveryOnly}=JSON.parse(readFileSync(process.argv[2],'utf8'));
 const fixture=JSON.parse(readFileSync(fixturePath,'utf8')),interactive=fixture.profile==='interactive-400',calls=[],ticks=[];
 // Provider code receives only this explicit factory. Fail closed for all outbound fetches.
@@ -66,7 +67,7 @@ if(interactive){
 }
 const catalog=()=>node.store.db.prepare('SELECT id FROM material_heads WHERE retired=0').all().map(row=>{const m=node.materials.get(row.id);return {id:m.id,ref:m.ref,title:m.title,kind:m.kind,revision:m.revision};});
 const publications=()=>node.store.db.prepare('SELECT material_id AS materialId,revision,created_at AS publishedAt FROM material_revisions ORDER BY created_at,material_id,revision').all();
-const state=()=>({...(recovery?{recovery:recovery.snapshot(),historicalUsageIds:recoveryOnly.usageIds,memoryHashes:Object.fromEntries(node.store.db.prepare('SELECT id,json FROM memories').all().map(r=>[r.id,fixtureHelpers.sha(r.json)])),usageCount:Number(node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get().n)}:{}),publications:publications(),count:catalog().length,catalog:catalog(),peakRss,cpuUsage:process.cpuUsage(),calls,ticks,jobs:node.memoryPipeline.list().map(job=>({...node.memoryPipeline.get(job.id),operation:node.store.db.prepare('SELECT state FROM operation_progress WHERE id=?').get('memory:'+job.id)})),control:interactive?{recordId:controlRecord.id,material:node.materials.get(fixture.control.materialId)}:undefined});
+const state=()=>({...(recovery?{recovery:recovery.snapshot(),historicalUsageIds:recoveryOnly.usageIds,memoryHashes:Object.fromEntries(node.store.db.prepare('SELECT id,json FROM memories').all().map(r=>[r.id,fixtureHelpers.sha(r.json)])),usageCount:Number(node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get().n)}:{}),publications:publications(),count:catalog().length,catalog:catalog(),peakRss,cpuUsage:process.cpuUsage(),calls,ticks,jobs:node.memoryPipeline.list().map(job=>{const progress=readOperationProgress(node.store,'memory:'+job.id);return {...node.memoryPipeline.get(job.id),operation:progress?{state:progress.state}:undefined};}),control:interactive?{recordId:controlRecord.id,material:node.materials.get(fixture.control.materialId)}:undefined});
 node.app.post('/api/fixture/configure',async()=>node.sourcePipelines.configure('generated-load',{settleSeconds:0}));
 node.app.post('/api/fixture/drain',async()=>{const start=Date.now(),beforeCount=catalog().length;await node.sourcePipelines.tick(100);await node.materialOrganizer.tick(200);ticks.push({start,end:Date.now(),beforeCount,afterCount:catalog().length});return state();});
 node.app.get('/api/fixture/state',async()=>state());

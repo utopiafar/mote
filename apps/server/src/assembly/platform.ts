@@ -7,22 +7,13 @@ import {serverConfigDomain,connectorsConfigDomain,diagnosticsConfigDomain,update
 import type {Connections} from '../connections.js';
 import {moteText} from '../i18n.js';
 import type {ModelConnection} from '../background-model-authorization.js';
-import type {ObservationIdentity,ObservationName} from '../execution-observability.js';
 import type {ServerResources} from '../server-resources.js';
 import type {ServerFoundation,ServerRouteRegistry} from '../foundation.js';
 import {createAuthorizationPlatform} from '../plugins/authorization-platform.js';
 import {createObservabilityPlatform} from '../plugins/observability-platform.js';
 import {createExecutionPlatform} from '../plugins/execution-platform.js';
-import {createBlockingMonitor} from '../blocking-monitor.js';
-import type {ServerDiagnostics} from '../diagnostics.js';
 import {sendConditionalJson} from '../http-etag.js';
 export {prepareUsageStatistics} from '../plugins/observability-platform.js';
-
-export function prepareBlockingMonitor(resources:ServerResources,diagnostics:ServerDiagnostics){
-  const monitor=createBlockingMonitor(sample=>diagnostics.record('event-loop.blocked',sample,'warn'));
-  resources.beforeClose(monitor.close);
-  return monitor;
-}
 
 export interface PlatformAssemblyDependencies {
   readonly readFeatureInventory:()=>FeatureInventory;
@@ -67,7 +58,7 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
   await observabilityPlatform.prepare();
   observabilityPlatform.start();
   const observabilityAssembly=observabilityPlatform.forAssembly(observabilityScope);
-  const diagnostics=observabilityAssembly.diagnostics,executionObserver=observabilityAssembly.observer,eventLoop=observabilityAssembly.eventLoop,usageLedger=observabilityAssembly.usage,softwareUpdate=observabilityAssembly.softwareUpdate;
+  const diagnostics=observabilityAssembly.diagnostics,eventLoop=observabilityAssembly.eventLoop,usageLedger=observabilityAssembly.usage,softwareUpdate=observabilityAssembly.softwareUpdate;
   const executionPlatform=createExecutionPlatform({vault,modelAuthorization,settings:runtimeSettings});
   resources.defer(()=>executionPlatform.stop('shutdown'));
   await executionPlatform.prepare();executionPlatform.start();
@@ -89,10 +80,5 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
       finally{diagnostics.record('agent.harness_timing',{jobId:input?.traceContext?.jobId,batchId:input?.traceContext?.batchId,lane,unit:'harness_session',queueWaitMs,durationMs:performance.now()-admittedAt,status},'info');}
     },signal??input?.signal,input?.traceContext?.operationId??modelOperation.getStore());
   };
-  const observationIdentity=(input:QueryInput):ObservationIdentity=>({jobId:input.traceContext?.jobId,batchId:input.traceContext?.batchId,attempt:input.traceContext?.attempt,
-    phase:input.traceContext?.phase==='coding-understanding'?'coding_understanding':input.traceContext?.phase==='review'?'review':'extract'});
-  const observeMemory=<T>(input:QueryInput|undefined,name:ObservationName,work:()=>T):T=>input?.responseMode==='memory-extraction'?executionObserver.sync(name,observationIdentity(input),work):work();
-  const observeMemoryAsync=<T>(input:QueryInput|undefined,name:ObservationName,work:()=>Promise<T>):Promise<T>=>input?.responseMode==='memory-extraction'?executionObserver.async(name,observationIdentity(input),work):work();
-  executor.bindObserver(value=>executionObserver.lease(value),()=>executionObserver.enabled());
-  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,executionObserver,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor,observeMemory,observeMemoryAsync});
+  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor});
 }

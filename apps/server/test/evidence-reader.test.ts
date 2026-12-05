@@ -96,6 +96,21 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
  assert.deepEqual(await call('mote_evidence',{ids:['capture:'+screen]}),[],'MCP has no trusted original-expansion grant for a known screen UUID');
  assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[screen]})),[],'the internal Agent also needs its own current Material or segment expansion grant');
 
+ // Historical Material membership must not continue authorizing a removed raw screenshot UUID.
+ const {materialId}=await import('../src/materials.js');
+ const matId=materialId('generated-port-source','screen-history');
+ const firstRev=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get()
+  ? (await import('../src/materials.js')).MaterialStore
+  : undefined;
+ if(firstRev){
+  const mats=new firstRev(store);
+  const rev1=mats.publish({id:matId,kind:'mote.message',schemaVersion:1,title:'Screen rev 1',origin:{sourceId:'generated-port-source',externalId:'screen-history'},members:[{id:screen,kind:'capture',ref:'capture:'+screen}],blocks:[{id:'b1',kind:'text',format:'plain',text:'Generated undisclosed screen body',memberIds:[screen]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+  assert.equal((await call('mote_evidence',{ids:['capture:'+screen]})).length,1,'current Material revision grants screen expansion');
+  mats.publish({id:matId,kind:'mote.message',schemaVersion:1,title:'Screen rev 2',origin:{sourceId:'generated-port-source',externalId:'screen-history'},members:[{id:original.id,kind:'capture',ref:ref}],blocks:[{id:'b2',kind:'text',format:'plain',text:item.text,memberIds:[original.id]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}},{expectedRevision:rev1.revision});
+  assert.deepEqual(await call('mote_evidence',{ids:['capture:'+screen]}),[],'removing screenshot from newer Material revision revokes raw UUID expansion');
+  assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[screen]})),[],'Agent also cannot expand removed historical screenshot UUID');
+ }
+
  await sources.upsert('generated-port-source',{...item,revision:'2',observedAt:'2026-09-20T03:00:00.000Z',text:'',deleted:true});
  const retained=await app.inject({url:'/api/captures/'+original.id,headers});
  assert.equal(retained.statusCode,200,retained.body);assert.equal(retained.json().ocrText,item.text,'owner history retains the exact immutable original');

@@ -1,6 +1,11 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { filterBlockingJobLabels, isDiagnosticRouteTemplate } from '../apps/server/src/blocking-monitor.ts';
+
+const legacyBlockingJobLabels = ['assistant-changes', 'assistant-followup', 'assistant-onboarding', 'assistant-routines', 'material-organizer', 'processing', 'source-pipelines'];
+const filterBlockingJobLabels = value => Array.isArray(value) ? legacyBlockingJobLabels.filter(label => value.includes(label)) : undefined;
+const routeSegment = String.raw`(?:[a-z]+(?:-[a-z]+)*|v[0-9]+|:[A-Za-z][A-Za-z0-9_]*|\.well-known)`;
+const routeTemplatePattern = new RegExp(`^(?:/${routeSegment})*(?:/\\*|/)?$`);
+const isDiagnosticRouteTemplate = value => typeof value === 'string' && value.length <= 200 && value.startsWith('/') && routeTemplatePattern.test(value);
 
 const centralDailySegment = /^central\.(?:debug|info|warn|error)\.\d{4}-\d{2}-\d{2}\.\d{3,}\.ndjson$/;
 const centralLegacySegment = /^central\.(?:debug|info|warn|error)\.\d{13}\.\d{13}\.([a-f0-9-]{36})\.ndjson$/;

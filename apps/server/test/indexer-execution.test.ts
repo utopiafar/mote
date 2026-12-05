@@ -11,6 +11,7 @@ import {Indexer} from '../src/indexer.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
+import {Operations} from '../src/operations.js';
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};};
 const vector=()=>new Response(JSON.stringify({data:[{embedding:[1,0]}],usage:{prompt_tokens:12,total_tokens:12}}),{status:200});
 const config={model:'generated',baseUrl:'http://127.0.0.1:9/v1',apiKey:'generated'};
@@ -39,7 +40,7 @@ test('shutdown preserves an admitted background embedding for another indexer to
 });
 
 test('a failed optional vector lookup keeps the completed parent successful and exposes the reason',async t=>{
- const parent='query:'+randomUUID(),f=fixture(t,async()=>new Response('{}',{status:503}),()=>parent);await f.add();f.engine.register({kind:'generated-query',pool:'generated-query',concurrency:()=>1,validate:()=>true,execute:async()=>true,commit:()=>{}});f.engine.enqueue(parent,'generated-query',{});await f.engine.tick();const result=await f.indexer.search({query:'needle'});assert.equal(result.retrieval.degraded,true);assert.equal(result.length,1);const row=f.store.db.prepare("SELECT state,error FROM execution_steps WHERE kind LIKE 'embedding.query.%'").get()!;assert.equal(row.state,'failed');assert.equal(row.error,'provider_unavailable');assert.equal(f.store.db.prepare('SELECT state FROM operation_progress WHERE id=?').get(parent)!.state,'succeeded');
+ const parent='query:'+randomUUID(),f=fixture(t,async()=>new Response('{}',{status:503}),()=>parent);await f.add();f.engine.register({kind:'generated-query',pool:'generated-query',concurrency:()=>1,validate:()=>true,execute:async()=>true,commit:()=>{}});f.engine.enqueue(parent,'generated-query',{});await f.engine.tick();const result=await f.indexer.search({query:'needle'});assert.equal(result.retrieval.degraded,true);assert.equal(result.length,1);const row=f.store.db.prepare("SELECT state,error FROM execution_steps WHERE kind LIKE 'embedding.query.%'").get()!;assert.equal(row.state,'failed');assert.equal(row.error,'provider_unavailable');assert.equal(new Operations(f.store).detail(parent).operation.state,'succeeded');
 });
 
 
@@ -47,7 +48,7 @@ test('a standalone lookup records its deadline as failure and external cancellat
  const f=fixture(t,async()=>new Promise<Response>(()=>{}));
  await assert.rejects(f.indexer.embed('Generated slow question',25));
  let row=f.store.db.prepare("SELECT id,operation_id,state,error FROM execution_steps WHERE kind LIKE 'embedding.query.%' ORDER BY rowid DESC").get()!;
- assert.equal(row.state,'failed');assert.equal(row.error,'embedding_timeout');assert.equal(f.store.db.prepare('SELECT state FROM operation_progress WHERE id=?').get(row.operation_id)!.state,'failed');
+ assert.equal(row.state,'failed');assert.equal(row.error,'embedding_timeout');assert.equal(new Operations(f.store).detail(String(row.operation_id)).operation.state,'failed');
  const controller=new AbortController(),pending=f.indexer.embed('Generated cancelled question',1000,controller.signal);controller.abort();await assert.rejects(pending);
  row=f.store.db.prepare("SELECT id,operation_id,state,error FROM execution_steps WHERE kind LIKE 'embedding.query.%' ORDER BY rowid DESC").get()!;assert.equal(row.state,'cancelled');assert.equal(row.error,'cancelled');
 });

@@ -6,7 +6,6 @@ import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/cont
 import {currentServiceAccess,type HostPluginContext,type HostScope} from '@mote/plugin-host';
 import type {TokenUsage,UsageAttribution,UsageReceipt} from '@mote/shared';
 import {ServerDiagnostics,diagnosticStageFilters,type ServerDiagnosticsOptions} from '../diagnostics.js';
-import {ExecutionObservability,type ObservationClock} from '../execution-observability.js';
 import {scopeFields} from '../query-scope.js';
 import {UsageLedger,type OperationUsage} from '../usage.js';
 import {UsageStatistics} from '../usage-statistics.js';
@@ -27,7 +26,6 @@ export interface ObservabilityPlatformOptions {
   readonly update:UpdateContext;
   readonly eventLoopResolutionMs?:number;
   readonly updateDependencies?:{checkRelease?:ReleaseCheck;clock?:()=>number};
-  readonly observerClock?:()=>ObservationClock|undefined;
 }
 export interface ObservabilityPlatformDependencies {
   /** Vault opens the usage domain for this activation, without handing out SQLite. */
@@ -78,11 +76,6 @@ export interface ObservabilityRouteViews {
 /** Trusted host assembly only. Raw writer/handles never become an ordinary plugin port. */
 export interface ObservabilityAssembly {
   readonly diagnostics:ServerDiagnostics;
-  /** The host assembly binds value=>observer.lease(value), ()=>observer.enabled() on the real engine
-   * and must call bindObserver(undefined) before execution/vault disposal. step.id and
-   * claimed attempts are the diagnostic identity; the domain job id and the ledger's
-   * receipt UUID remain independent namespaces. */
-  readonly observer:ExecutionObservability;
   readonly usage:UsageLedger;
   readonly admittedUsage:AdmittedUsageFactory;
   readonly eventLoop:IntervalHistogram;
@@ -159,7 +152,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
   const config={...options};
   if(!config.logDirectory)throw unavailable();
   if(!Number.isSafeInteger(config.eventLoopResolutionMs??20)||(config.eventLoopResolutionMs??20)<1)throw unavailable();
-  let diagnostics:ServerDiagnostics|undefined,observer:ExecutionObservability|undefined;
+  let diagnostics:ServerDiagnostics|undefined;
   let ledger:UsageLedger|undefined;
   let eventLoop:IntervalHistogram|undefined,softwareUpdate:ReturnType<typeof createUpdateService>|undefined;
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopping'|'stopped'|'disposed'='created';
@@ -199,7 +192,6 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
     const usage=new UsageLedger(ledger!,check),admitted=createAdmittedUsage(usage,check);
     return Object.freeze({
       get diagnostics(){check();return diagnostics!;},
-      get observer(){check();return observer!;},
       get usage(){check();return usage;},
       get admittedUsage(){check();return admitted;},
       get eventLoop(){check();return eventLoop!;},
@@ -217,7 +209,6 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       // Timers and the updater stop first; accepted diagnostics writes then drain.
       await clean(()=>{eventLoop?.disable();});
       await clean(()=>softwareUpdate?.close());
-      await clean(()=>{observer?.close();});
       await clean(()=>{if(diagnostics){diagnostics.record('server.stopping');return diagnostics.close();}});
       phase='disposed';
       if(errors.length)throw new AggregateError(errors,'Observability platform disposal failed');
@@ -287,7 +278,6 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
         diagnostics=new ServerDiagnostics({...config.diagnostics,directory:config.logDirectory});
         await diagnostics.init();
         if(phase!=='created'){await diagnostics.close();throw unavailable();}
-        observer=new ExecutionObservability(diagnostics,config.observerClock);
         ledger=dependencies.usageForScope(owner);
         eventLoop=monitorEventLoopDelay({resolution:config.eventLoopResolutionMs??20});
         softwareUpdate=createUpdateService(config.update,config.updateDependencies);

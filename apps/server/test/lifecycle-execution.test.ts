@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
+import {Operations} from '../src/operations.js';
 import {MemoryLifecycle} from '../src/memory-lifecycle.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
@@ -38,10 +39,10 @@ test('a cancelled lifecycle window rejects late commits and does not silently re
  assert.equal(calls,1);assert.equal(lifecycle.view().extensions[0].status,'cancelled');assert.equal(lifecycle.view().extensions[0].cursor,0);assert.equal(store.db.prepare("SELECT 1 FROM settings WHERE key='late-lifecycle-result'").get(),undefined);
 });
 
-test('another lifecycle host cannot replace a live checkpoint or execute the same window',async t=>{
- const {store,engine,closers}=fixture(t),first=new MemoryLifecycle(store,()=>true,Date.now,engine),otherEngine=new ExecutionEngine(store),second=new MemoryLifecycle(store,()=>true,Date.now,otherEngine),entered=deferred(),release=deferred();closers.push(()=>otherEngine.close(),()=>first.close(),()=>second.close());let secondCalls=0;
+test('another lifecycle instance on the shared engine cannot replace a live checkpoint or execute the same window',async t=>{
+ const {store,engine,closers}=fixture(t),first=new MemoryLifecycle(store,()=>true,Date.now,engine),second=new MemoryLifecycle(store,()=>true,Date.now,engine),entered=deferred(),release=deferred();closers.push(()=>first.close(),()=>second.close());let secondCalls=0;
  first.register({id:'extraction',version:'fixture',stream:'evidence',async run(_window,checkpoint){checkpoint('live-child');entered.resolve();await release.promise;}});second.register({id:'extraction',version:'fixture',stream:'evidence',async run(){secondCalls++;}});configure(first);event(store);
- const running=first.tick();await entered.promise;await second.tick();assert.equal(secondCalls,0);assert.equal(second.view().extensions[0].active?.checkpoint,'live-child');release.resolve();await running;await second.tick();assert.equal(secondCalls,0);assert.equal(second.view().extensions[0].cursor,1);
+ const running=first.tick();await entered.promise;const concurrent=second.tick();await new Promise<void>(r=>setImmediate(r));assert.equal(secondCalls,0);assert.equal(second.view().extensions[0].active?.checkpoint,'live-child');release.resolve();await Promise.all([running,concurrent]);await second.tick();assert.equal(secondCalls,0);assert.equal(second.view().extensions[0].cursor,1);
 });
 
 test('shutdown preserves the replayable checkpoint and restart resumes it once',async t=>{
@@ -56,7 +57,7 @@ test('automatic insights use versioned snapshots and real parent-child execution
  registerMemoryExtensions({store,files,memories,pipeline,insights,lifecycle,working:new WorkingMemory(store,new Conversations(store)),model:()=> 'generated',query:async(input,module)=>{calls++;assert.equal(module,'insights');assert.ok(input.insightSnapshot);assert.equal(input.traceContext?.operationId,'insight:'+input.insightSnapshot.id);assert.ok(store.db.prepare('SELECT 1 FROM execution_steps WHERE operation_id=? AND state=\'running\'').get(input.traceContext!.operationId!));return {runId:randomUUID(),answer:JSON.stringify({title:'Generated fixed report '+calls,markdown:'Generated fixed report '+calls,html:'<p>Generated fixed report</p>'}),citations:[],trace:[]};}});
  const settings=lifecycle.settings();lifecycle.configure({...settings,consolidation:{...settings.consolidation,enabled:false},working:{...settings.working,enabled:false},insights:{...settings.insights,minChanges:1,intervalHours:1}});
  const add=async(n:number)=>{const record=await sources.upsert('fixture',{externalId:String(n),revision:'1',observedAt:'2025-02-01T00:00:30.000Z',kind:'message',layer:'original',text:'Generated late original '+n});const id=String(n).repeat(64);store.archive.save(id,id,id,{kind:'semantic',text:'Generated semantics '+n,metadata:{complete:true}},[{id:record.id,fingerprint:store.archive.fingerprint(record.id)!}],'fixture','1','fixture');};
- await add(1);await lifecycle.tick();assert.equal(calls,0,'increments alone cannot bypass the Insight interval');now+=3600000;await lifecycle.tick();assert.equal(calls,1);const first=insights.list()[0];assert.equal(first.status,'completed');const saved=JSON.stringify(insights.detail(first.id));const relation=store.db.prepare('SELECT parent_id FROM operation_parents WHERE child_id=?').get(first.operationId!);assert.ok(String(relation?.parent_id).startsWith('workflow:lifecycle:'));assert.equal(store.db.prepare('SELECT state FROM operation_progress WHERE id=?').get(String(relation!.parent_id))!.state,'succeeded');
+ await add(1);await lifecycle.tick();assert.equal(calls,0,'increments alone cannot bypass the Insight interval');now+=3600000;await lifecycle.tick();assert.equal(calls,1);const first=insights.list()[0];assert.equal(first.status,'completed');const saved=JSON.stringify(insights.detail(first.id));const relation=store.db.prepare('SELECT parent_id FROM operation_parents WHERE child_id=?').get(first.operationId!);assert.ok(String(relation?.parent_id).startsWith('workflow:lifecycle:'));assert.equal(new Operations(store).detail(String(relation!.parent_id)).operation.state,'succeeded');
  await add(2);now+=3600000;await lifecycle.tick();assert.equal(calls,2);const next=insights.list().find(run=>run.id!==first.id)!;assert.equal(next.snapshot!.seriesId,first.snapshot!.seriesId);assert.equal(next.snapshot!.version,2);assert.equal(next.snapshot!.previousRunId,first.id);assert.equal(JSON.stringify(insights.detail(first.id)),saved);assert.equal(store.db.prepare('SELECT count(*) n FROM insights').get()!.n,2);
 });
 
