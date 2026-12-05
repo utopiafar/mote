@@ -29,20 +29,6 @@ import { DesktopNavigation, desktopPages, needsCollectionSetup, restoreDesktopSe
 import {showSkeleton} from './loading-ui';
 const desktopApi = window.mote;
 const captureContextUi=createCaptureContextUi(desktopApi,document,markSettingsDirty);
-let builtinRulesDraftRevision=0;
-for(const event of ['input','change','submit'])document.getElementById('settings')!.addEventListener(event,()=>{builtinRulesDraftRevision++;},true);
-document.getElementById('settings-reset')!.addEventListener('click',()=>{builtinRulesDraftRevision++;});
-document.getElementById('ui-page-builtins')!.addEventListener('click',()=>void(async()=>{
-  if(busy)return;
-  const editor=byId<HTMLTextAreaElement>('ui-page-rules'),draft=editor.value,draftRevision=builtinRulesDraftRevision,revision=pageRevision,epoch=statusReadEpoch;
-  const owner=()=>JSON.stringify([currentStatus?.authorizationGeneration,currentStatus?.config.deviceId,currentStatus?.config.serverUrl,currentStatus?.config.tokenConfigured,currentStatus?.config.authSignedOut,currentStatus?.config.authExpiresAt,currentStatus?.config.authSourceBinding]);
-  const scope=owner(),current=()=>!busy&&revision===pageRevision&&epoch===statusReadEpoch&&draftRevision===builtinRulesDraftRevision&&editor.value===draft&&scope===owner();
-  try{
-    const {builtinUiRules}=await import('./ui-builtins');
-    if(!current())return;
-    editor.value=JSON.stringify(builtinUiRules,null,2);appCaptureUi.refreshRules();markSettingsDirty();
-  }catch(error){if(current())renderReadableFailure(byId('feedback'),moteText('操作未完成。检查权限和配置后重试。'),error instanceof Error?error.message:String(error));}
-})());
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 let currentStatus: import('./contracts').Status;
 let sourceSyncPreview:ReturnType<typeof createSourceSyncPreview>|undefined;

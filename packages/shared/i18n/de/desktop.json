@@ -840,8 +840,6 @@
   "明确违规时丢弃。仅审查失败时应用失败策略。关闭审查不会放行旧待复核记录。": "Bei Treffern einer Blockierregel wird das Bild verworfen. Die Fehlerrichtlinie gilt nur, wenn die Überprüfung nicht abgeschlossen werden kann. Das Deaktivieren der Überprüfung gibt zuvor zurückgehaltene Aufzeichnungen nicht frei.",
   "查看待复核记录": "Auf Überprüfung wartende Aufzeichnungen anzeigen",
   "只读取获准应用及页面的可见文字。需要辅助功能权限，过滤输入框、密码和遮挡区域。默认关闭。": "Sichtbaren Text nur aus explizit konfigurierten Apps und Seiten lesen. Erfordert die Berechtigung für Bedienungshilfen. Eingabefelder, Passwörter und maskierte Bereiche werden gefiltert. Standardmäßig deaktiviert.",
-  "载入实验规则": "Experimentelle Regeln laden",
-  "实验规则仅使用生成样本检查，可能采到导航文字。编辑限定页面和节点，保存后生效。": "Experimentelle Regeln wurden nur mit erzeugten Testdaten geprüft und können Navigationstext enthalten. Bearbeiten Sie Regeln, um Seiten und Knoten einzuschränken; Änderungen gelten nach dem Speichern.",
   "记录来源": "Aufzeichnungsquelle",
   "页面记录：{0} 条": "Seitenaufzeichnungen: {0}",
   "有未保存的修改，离开前会提醒。保存后立即生效。": "Sie haben ungespeicherte Änderungen. Vor dem Verlassen werden Sie gefragt. Speichern wendet Änderungen sofort an.",

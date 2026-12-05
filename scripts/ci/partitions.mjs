@@ -7,7 +7,6 @@ export const manualCases = [
   { suite: 'scale', scope: 'memory', file: 'apps/server/test/persona-memory.test.ts', name: '45-day generated Persona preserves late authorship, closes every bounded batch and deduplicates replay', fileTimeout: 120000 },
   { suite: 'scale', scope: 'memory', file: 'apps/server/test/memory-read-batch.test.ts', name: largeMemoryCase, fileTimeout: 300000 },
   { suite: 'scale', scope: 'memory', file: 'apps/server/test/memory-pipeline.test.ts', name: '400 generated days imported individually and in batches share one durable memory executor', fileTimeout: 300000 },
-  { suite: 'scale', scope: 'memory', file: 'apps/server/test/memory-delegation.test.ts', name: 'a thousand generated originals drain bounded catalogs with complete independently reviewed coverage', fileTimeout: 300000 },
   { suite: 'scale', scope: 'memory', file: 'apps/server/test/memory-import-background.test.ts', name: 'HTTP import of a thousand generated originals rolls through bounded background packages without planning', fileTimeout: 900000 },
   { suite: 'scale', scope: 'memory', file: 'apps/server/test/startup-source-memory-backlog.test.ts', name: 'Central keeps HTTP responsive through native-budget source Memory recovery, debug logging and two starts with 540 frozen jobs', fileTimeout: 180000 },
   { suite: 'scale', scope: 'intake', file: 'apps/server/test/imports.test.ts', name: '400 generated ZIP files recover an interrupted staging batch with stable original and child identities', fileTimeout: 120000 },

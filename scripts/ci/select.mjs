@@ -10,7 +10,7 @@ const documentation = path => path.startsWith('docs/') || path.startsWith('relea
   // Root Markdown is project documentation; workspace runtime prompts remain inputs.
   || /^[^/]+\.md$/.test(path) || /(?:^|\/)AGENTS\.md$/.test(path)
   || /^\.agents\/skills\/.*\.(?:md|yaml)$/.test(path)
-  || ['protocol/README.md', 'adapters/ui/README.md'].includes(path);
+  || ['protocol/README.md'].includes(path);
 
 // Real file intake producers and the Kotlin consumer exercised by the light
 // upload contract. Unrelated Server/Android modules keep their existing scopes.
@@ -56,7 +56,7 @@ export function selectScopes(paths) {
     if (path.startsWith('scripts/ci/') || /^scripts\/release\/(?:check-affected|affected-components)(?:\.test)?\.mjs$/.test(path)) { add('tooling'); continue; }
     if (path.startsWith('.github/workflows/') || path.startsWith('scripts/release/') || path.startsWith('release/')) { add('tooling'); continue; }
     if (path.startsWith('plugins/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { add('server', 'tooling'); broadServer = true; continue; }
-    if (path.startsWith('adapters/') || path.startsWith('licenses/')) { add('desktop', 'android'); continue; }
+    if (path.startsWith('licenses/')) { add('desktop', 'android'); continue; }
     // Unknown code, root config and lock changes run every LIGHT scope, never a heavy suite.
     add(...scopes); broadServer = true; androidContract = true; fallback.push(path);
   }
