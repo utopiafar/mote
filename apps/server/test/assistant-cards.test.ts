@@ -457,3 +457,37 @@ for(const failure of ['full','rollback'] as const)test(`SQLite ${failure} inside
  if(failure==='full')store.db.exec('PRAGMA max_page_count=4294967294');else store.db.exec('DROP TRIGGER generated_card_abort');const saved=cards.publish(publication,undefined,all,()=>{});assert.equal(cards.get(saved.id,all).body,publication.body);
  const ack=await files.commit(upload.uploadId,()=>{});assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);assert.equal(cards.publish(publication,undefined,all,()=>{}).revision,saved.revision);
 });
+
+test('review suppression_only mode skips unsuppressed stale cards and narrow selections probe large out-of-scope cards cheaply',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-card-stale-fast-')),store=new Store(directory),sources=new SourceStore(store),reader=new EvidenceReader(store,sources),cards=new AssistantCards(store,reader);
+ t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+ const sourceId='generated-card-fast-source',at='2026-10-01T00:00:00.000Z';
+ sources.register({id:sourceId,name:'Generated fast source',kind:'custom',deviceId:'generated',platform:'import'});
+ const ids:string[]=[];
+ for(let i=0;i<80;i++){
+  const rec=await sources.upsert(sourceId,{externalId:`doc-${i}`,revision:'1',observedAt:at,kind:'message',layer:'original',text:`Generated capture ${i}`});
+  ids.push(rec.id);
+ }
+ const inScope=await sources.upsert(sourceId,{externalId:'in-scope',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated in-scope capture'});
+ const staleUnsuppressed=cards.publish({id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated large stale card',body:'Generated body',
+  evidence:[{id:ids[0],offset:0,quote:'Generated capture 0'}],evidenceDependencies:dependencies(ids)},undefined,all,()=>{});
+ store.db.prepare("UPDATE assistant_cards SET state='stale' WHERE id=?").run(staleUnsuppressed.id);
+ store.db.prepare('UPDATE assistant_card_versions SET stale=1 WHERE card_id=?').run(staleUnsuppressed.id);
+ const staleSuppressed=cards.publish({id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated suppressed stale card',body:'Generated suppressed body',
+  evidence:[{id:inScope.id,offset:0,quote:'Generated in-scope capture'}],evidenceDependencies:dependencies([inScope.id])},undefined,all,()=>{});
+ cards.feedback(staleSuppressed.id,{expectedRevision:staleSuppressed.revision,action:'never_remind'},all);
+ store.db.prepare("UPDATE assistant_cards SET state='stale' WHERE id=?").run(staleSuppressed.id);
+ store.db.prepare('UPDATE assistant_card_versions SET stale=1 WHERE card_id=?').run(staleSuppressed.id);
+ const openCard=cards.publish({id:randomUUID(),kind:'activity',matterId:null,version:'v1',state:'open',title:'Generated open card',body:'Generated open body',
+  evidence:[{id:inScope.id,offset:0,quote:'Generated in-scope capture'}],evidenceDependencies:dependencies([inScope.id])},undefined,all,()=>{});
+ const readBatches:number[]=[];
+ const originalRead=reader.memories.readEvidence.bind(reader.memories);
+ t.mock.method(reader.memories,'readEvidence',(batch:string[])=>{readBatches.push(batch.length);return originalRead(batch);});
+ const filtered=cards.review(all,30,{staleMode:'suppression_only'}).items;
+ assert.deepEqual(new Set(filtered.map(card=>card.id)),new Set([openCard.id,staleSuppressed.id]));
+ assert.ok(!readBatches.some(size=>size>=80),'suppression_only skips decoding the 80-evidence unsuppressed stale card');
+ readBatches.length=0;
+ const narrow=cards.review({kind:'selection',evidenceIds:[inScope.id]}).items;
+ assert.deepEqual(new Set(narrow.map(card=>card.id)),new Set([openCard.id,staleSuppressed.id]));
+ assert.ok(readBatches.every(size=>size<=32),'narrow selection rejects the 80-evidence out-of-scope card via a bounded <=32 probe');
+});

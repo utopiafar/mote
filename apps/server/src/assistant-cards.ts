@@ -144,6 +144,21 @@ export class AssistantCards {
  private validateEvidence(ids:readonly string[],scope:QueryScope,historical:boolean,sourceIds:readonly string[],review?:ReviewEvidence):boolean{
   // Empty selections remain empty, including cards with no evidence.
   if(scope.kind==='selection'&&((scope.sourceIds&&scope.sourceIds.length===0)||(scope.evidenceIds&&scope.evidenceIds.length===0)))return false;
+  let selected:Set<string>|undefined;
+  if(scope.evidenceIds!==undefined){
+   selected=review?.selection??new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
+   if(review)review.selection=selected;
+   const outside=ids.filter(id=>!selected!.has(id));
+   // Large historical cards can hold thousands of dependencies. Probe a small
+   // out-of-scope slice first so non-matching cards reject without decoding
+   // every record or running policy checks across thousands of IDs.
+   if(outside.length>32){
+    for(let offset=0;offset<outside.length;offset+=32){
+     const probe=this.readEvidence(outside.slice(offset,offset+32),historical,review);
+     if(!probe||probe.length>0)return false;
+    }
+   }
+  }
   if(this.reader.hasWithdrawnMemory(ids))return false;
   if(!this.reader.contextDependenciesAllowed(ids,undefined,historical))return false;
   if(!historical&&this.store.db.prepare(`SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?))
@@ -153,11 +168,6 @@ export class AssistantCards {
   const scoped=scope.kind==='selection'||scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined||scope.evidenceIds!==undefined;
   if(ids.length>0&&!records.length)return false;
   if(scoped&&!records.length&&(!sourceIds.length||scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined||scope.evidenceIds!==undefined))return false;
-  let selected:Set<string>|undefined;
-  if(scope.evidenceIds!==undefined){
-   selected=review?.selection??new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
-   if(review)review.selection=selected;
-  }
   for(const record of records){
    if(record.privacy?.excluded||!withinEvidenceScope(record,scope))return false;
    const sourceId=record.provenance?.sourceId;
@@ -247,8 +257,11 @@ export class AssistantCards {
   return {taskScope,taskEvidence:records.map(record=>({id:record.id,title:record.windowTitle||record.appName||'',
    ...(record.provenance?.sourceId?{sourceId:record.provenance.sourceId}:{}),deviceId:record.deviceId,at:record.capturedAt}))};
  }
+ private feedbackRows(id:string):FeedbackRow[]{
+  return this.store.db.prepare('SELECT seq,version,action,stale,private_json,created_at FROM assistant_card_feedback WHERE card_id=? ORDER BY seq').all(id) as FeedbackRow[];
+ }
  private visibleFeedback(id:string,scope:QueryScope,review?:ReviewEvidence){
-  return (this.store.db.prepare('SELECT seq,version,action,stale,private_json,created_at FROM assistant_card_feedback WHERE card_id=? ORDER BY seq').all(id) as FeedbackRow[]).flatMap(entry=>{
+  return this.feedbackRows(id).flatMap(entry=>{
    const prior=this.versionRow(id,entry.version);
    const ids=this.store.db.prepare('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=? ORDER BY evidence_id').all(entry.seq).map(value=>String(value.evidence_id));
    const sources=this.store.db.prepare('SELECT source_id FROM assistant_card_feedback_context WHERE feedback_seq=? ORDER BY source_id').all(entry.seq).map(value=>String(value.source_id));
@@ -675,9 +688,10 @@ export class AssistantCards {
  /** Internal analysis input. Read all visible cards and feedback in one
   * scoped snapshot unless the caller asks for a bounded preview. Historical
   * versions remain explicitly marked stale. */
- review(scope:QueryScope,limit?:number){
+ review(scope:QueryScope,limit?:number,options?:{staleMode?:'all'|'suppression_only'}){
   const selected=queryScopeSchema.parse(scope);
   if(limit!==undefined&&(!Number.isSafeInteger(limit)||limit<1||limit>100))throw new StoreError('Invalid assistant review limit');
+  const suppressionOnlyStale=options?.staleMode==='suppression_only';
   return this.transaction(()=>{
    // Cards and earlier feedback often share originals. Keep their canonical
    // reads within this transaction and scope, with separate historical reads.
@@ -690,7 +704,12 @@ export class AssistantCards {
     const rows=this.store.db.prepare('SELECT * FROM assistant_cards WHERE seq<? ORDER BY seq DESC LIMIT 100').all(before) as CardRow[];
     if(!rows.length)break;
     for(const row of rows){
-     before=row.seq;const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,selected,false,evidence);
+     before=row.seq;
+     // Automatic consumers without a historical grant only need suppression
+     // constraints from stale cards. Skipping unsuppressed stale rows avoids
+     // decoding and validating thousands of retired evidence links.
+     if(suppressionOnlyStale&&row.state==='stale'&&!this.feedbackRows(row.id).some(entry=>entry.action==='never_remind'))continue;
+     const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,selected,false,evidence);
      if(visible){
       // Retain each card's complete lineage, including feedback about earlier
       // versions, so consumers can distinguish evidence from owner constraints.
