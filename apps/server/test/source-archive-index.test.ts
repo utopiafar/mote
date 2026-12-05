@@ -76,3 +76,20 @@ test('legacy file manifest imports once with stable checkpoint and recovery grou
   assert.equal(statSync(manifestPath,{bigint:true}).mtimeNs,manifestMtime);
   assert.equal(archive.currentHeadsPage(sourceId,group,0,10).total,1);
 });
+
+test('upgrading a legacy vault drops source_archive_batches and source_archive_recovery_groups idempotently',t=>{
+  const {store,receive}=fixture(t);
+  receive([item(1)]);
+  const db=store.db;
+  db.exec(`
+    CREATE TABLE source_archive_batches(source_id TEXT NOT NULL,batch_hash TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(source_id,batch_hash),FOREIGN KEY(source_id) REFERENCES source_archive_indexed_sources(source_id) ON DELETE CASCADE);
+    CREATE TABLE source_archive_recovery_groups(source_id TEXT NOT NULL,group_hash TEXT NOT NULL,PRIMARY KEY(source_id,group_hash),FOREIGN KEY(source_id) REFERENCES source_archive_indexed_sources(source_id) ON DELETE CASCADE);
+  `);
+  db.prepare('INSERT INTO source_archive_batches VALUES(?,?,?)').run(sourceId,archiveHash([item(1)]),123);
+  db.prepare('INSERT INTO source_archive_recovery_groups VALUES(?,?)').run(sourceId,archiveHash(group));
+  const upgraded=new SourceArchive(store);
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('source_archive_batches','source_archive_recovery_groups')").all(),[]);
+  assert.equal(upgraded.currentHeadsPage(sourceId,group,0,10).total,1);
+  // Idempotent on second construction.
+  new SourceArchive(store);
+});

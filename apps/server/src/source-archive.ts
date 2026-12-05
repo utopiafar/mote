@@ -1,7 +1,7 @@
 import {installSchemaPlan} from './schema-installation.js';
 import {sourceArchiveSchemaInstallation} from './source-state-schema.js';
 import {z} from 'zod';
-import {existsSync,lstatSync,readdirSync,rmSync} from 'node:fs';
+import {existsSync,lstatSync,rmSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
@@ -12,12 +12,41 @@ export const archiveHash=(value:unknown)=>createHash('sha256').update(JSON.strin
 export const sourceReceiptId=(sourceId:string,item:Pick<SourceItem,'externalId'|'revision'>)=>{
   const h=archiveHash([sourceId,item.externalId,item.revision]);return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;
 };
-type Entry={hash:string;batch:string;index:number;observedAt:string;group:string};
-type Manifest={versions:Record<string,Entry>;heads:Record<string,string>;pendingGroups:string[]};
 type VersionRow={version_key:string;content_hash:string;batch_hash:string;batch_index:number;observed_at:string;group_hash:string};
 export type ArchiveHead={versionKey:string;observedAt:string};
 const hashSchema=z.string().regex(/^[a-f0-9]{64}$/);
-const batchFile=/^([a-f0-9]{64})\.plain$/;
+const LEGACY_SOURCE_ARCHIVE_TABLES=['source_archive_recovery_groups','source_archive_batches'] as const;
+
+/** Idempotently drop retired SourceArchive helper tables on vault upgrade. */
+export function retireLegacySourceArchiveTables(store:Store){
+  const db=store.db,names=JSON.stringify(LEGACY_SOURCE_ARCHIVE_TABLES);
+  const inspect=()=>({
+    tables:new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN (SELECT value FROM json_each(?))").all(names).map(row=>String(row.name))),
+    hasMeters:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+      &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(names)),
+  });
+  const initial=inspect();
+  if(!initial.tables.size&&!initial.hasMeters)return;
+  const own=!db.isTransaction,needSecureDelete=initial.tables.size>0&&own;
+  const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+  try{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+    if(own)db.exec('BEGIN IMMEDIATE');
+    const live=inspect();
+    for(const table of LEGACY_SOURCE_ARCHIVE_TABLES){
+      if(!live.tables.has(table))continue;
+      db.exec(`DELETE FROM ${table}`);
+      db.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
+    if(live.hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(names);
+    if(own)db.exec('COMMIT');
+  }catch(error){
+    if(own&&db.isTransaction)db.exec('ROLLBACK');
+    throw error;
+  }finally{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+  }
+}
 
 /** Immutable raw batches stay in private files. Their lookup index is transactional
  * SQLite metadata: an interrupted receive leaves only an unreferenced batch file.
@@ -25,21 +54,13 @@ const batchFile=/^([a-f0-9]{64})\.plain$/;
 export class SourceArchive {
   constructor(private store:Store) {
     installSchemaPlan(store.db,[sourceArchiveSchemaInstallation]);
+    retireLegacySourceArchiveTables(store);
     privateDirectory(join(store.directory,'source-archive'));
   }
   private directory(sourceId:string){const path=join(this.store.directory,'source-archive',archiveHash(sourceId));privateDirectory(path);return path;}
   private key(item:Pick<SourceItem,'externalId'|'revision'>){return archiveHash([item.externalId,item.revision]);}
   private emptyCheckpoint(sourceId:string,group:string){return archiveHash([sourceId,group,[]]);}
   private groupHash(group:string){return archiveHash(group);}
-  private physicalFiles(directory:string){
-    let bytes=0;const batches=new Map<string,number>();
-    for(const name of readdirSync(directory)){
-      const info=lstatSync(join(directory,name));if(!info.isFile())continue;
-      bytes+=info.size;const match=batchFile.exec(name);
-      if(match)batches.set(match[1],(batches.get(match[1])??0)+info.size);
-    }
-    return {bytes,batches};
-  }
   private batchBytes(directory:string,batch:string){
     const path=join(directory,batch+'.plain');
     if(existsSync(path)){const info=lstatSync(path);if(info.isFile())return info.size;}
@@ -129,8 +150,6 @@ export class SourceArchive {
     if(items.length!==groups.length)throw new StoreError('Archive groups do not match items',400);
     this.ensureIndexed(sourceId,true);
     const touched=new Set<string>();
-    for(const row of db.prepare(`SELECT g.group_key FROM source_archive_recovery_groups r JOIN source_archive_groups g
-      ON g.source_id=r.source_id AND g.group_hash=r.group_hash WHERE r.source_id=?`).all(sourceId) as {group_key:string}[])touched.add(row.group_key);
     const knownGroups=new Map<string,string>(),groupNames=new Map<string,string>();
     const versionLookup=db.prepare('SELECT content_hash FROM source_archive_versions WHERE source_id=? AND version_key=?');
     const versions=items.map((item,index)=>{
@@ -146,9 +165,7 @@ export class SourceArchive {
     if(hasNew){
       writeContentFile(join(directory,batch),bytes);
       const size=this.batchBytes(directory,batch);
-      const previous=db.prepare('SELECT bytes FROM source_archive_batches WHERE source_id=? AND batch_hash=?').get(sourceId,batch) as {bytes:number}|undefined;
-      db.prepare('INSERT INTO source_archive_batches VALUES(?,?,?) ON CONFLICT(source_id,batch_hash) DO UPDATE SET bytes=excluded.bytes').run(sourceId,batch,size);
-      db.prepare('UPDATE source_archive_sizes SET bytes=bytes+? WHERE source_id=?').run(size-(previous?.bytes??0),sourceId);
+      db.prepare('UPDATE source_archive_sizes SET bytes=bytes+? WHERE source_id=?').run(size,sourceId);
     }
     const changes=new Map<string,string[][]>(),rewritten=new Set<string>(),deletedGroups=new Set<string>(),countDeltas=new Map<string,number>();
     const changed=(group:string,event:string[])=>{const list=changes.get(group)??[];list.push(event);changes.set(group,list);};
@@ -181,7 +198,6 @@ export class SourceArchive {
       const prior=this.indexedCheckpoint(sourceId,group);
       updateGroup.run(archiveHash([prior,events]),Number(rewritten.has(group)),countDeltas.get(group)??0,sourceId,this.groupHash(group));
     }
-    db.prepare('DELETE FROM source_archive_recovery_groups WHERE source_id=?').run(sourceId);
     const groupCheckpoints=Object.fromEntries([...touched].map(group=>[group,this.indexedCheckpoint(sourceId,group)]));
     return {checkpoint:archiveHash([sourceId,batch,groupCheckpoints]),groups:[...touched],changedGroups:[...changes.keys()],deletedGroups:[...deletedGroups],groupCheckpoints,
       receipts:versions.map(({item,duplicate})=>({id:sourceReceiptId(sourceId,item),sourceId,externalId:item.externalId,revision:item.revision,duplicate}))};

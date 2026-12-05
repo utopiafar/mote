@@ -978,36 +978,6 @@
     },
     {
       "type": "table",
-      "name": "captures_fts",
-      "fingerprint": "3254e2fb3797a3745104001a39b05b50814fb0fc688355aa23a9f19e70f83b3a"
-    },
-    {
-      "type": "table",
-      "name": "captures_fts_config",
-      "fingerprint": "a0f0f4df2078a8213e50a705808dfec79997d6164efc128667413b9402b95a8f"
-    },
-    {
-      "type": "table",
-      "name": "captures_fts_content",
-      "fingerprint": "a006ac6bbd6f1be12ae81ad70c07c77b48256bba617f7ba2f5949f38847f98ac"
-    },
-    {
-      "type": "table",
-      "name": "captures_fts_data",
-      "fingerprint": "e9a745d8706aa5a9382c9af57c3b3f3500180cacd73fd688551d7086ac8186aa"
-    },
-    {
-      "type": "table",
-      "name": "captures_fts_docsize",
-      "fingerprint": "654b91fecf2e5f7b83a573b2639b23d7a812553c68136134dd527e15a292dfe4"
-    },
-    {
-      "type": "table",
-      "name": "captures_fts_idx",
-      "fingerprint": "1ed8a764def7b7c2f42480bc44f557b244aea9aede1dd53e2451cdab849aa028"
-    },
-    {
-      "type": "table",
       "name": "captures_trigram",
       "fingerprint": "e6069c0a82e901db384b4877d5c1f905c96d7c6d72d13625b8d479d07c64171d"
     },
@@ -1193,36 +1163,6 @@
     },
     {
       "type": "table",
-      "name": "file_chunks_fts",
-      "fingerprint": "d9056d0b504399244052155cf647f41f645e7f40b6757f197ad41293007ab11c"
-    },
-    {
-      "type": "table",
-      "name": "file_chunks_fts_config",
-      "fingerprint": "4ea63f8f671792f58e76d1e78f5f82068efd2fd882f303aea32de039fa776e9d"
-    },
-    {
-      "type": "table",
-      "name": "file_chunks_fts_content",
-      "fingerprint": "692655e4b073545a16a6e7aaff3677dca996133aa49cdae3e824c5db21f85e1e"
-    },
-    {
-      "type": "table",
-      "name": "file_chunks_fts_data",
-      "fingerprint": "400453dfdde3c279936007dc3ae4876d5096267c8e4ec137684b6f925478e5a0"
-    },
-    {
-      "type": "table",
-      "name": "file_chunks_fts_docsize",
-      "fingerprint": "5226126b6280944af13b17aa995523425a3764be2866bcb66cd9d4de2f25c341"
-    },
-    {
-      "type": "table",
-      "name": "file_chunks_fts_idx",
-      "fingerprint": "a2579edacf723f8f6e62949e00fd23702f8ae83713cd676b5b8260b60104e146"
-    },
-    {
-      "type": "table",
       "name": "file_chunks_trigram",
       "fingerprint": "8e83776e1ff69e60b3466e899b2630c1bd27a9c52a30e58f1f64c185d52f408c"
     },
@@ -1345,11 +1285,6 @@
       "type": "table",
       "name": "file_uploads",
       "fingerprint": "0ddd1c2392ae9e58340d7b8448ce6f4b901764f649609c75ebb3a79b9b5642fd"
-    },
-    {
-      "type": "table",
-      "name": "file_usage",
-      "fingerprint": "db6504106bb748da49a55441a37ecaa1734720203e6cfdb27ed97ab5bbc64f07"
     },
     {
       "type": "table",
@@ -1893,11 +1828,6 @@
     },
     {
       "type": "table",
-      "name": "source_archive_batches",
-      "fingerprint": "cb11e595a585adfb2478f0182d48d2d5387a9e9c7f4636dc9d00117f1f429e0a"
-    },
-    {
-      "type": "table",
       "name": "source_archive_groups",
       "fingerprint": "505999c62403f0a50e95c3e5d2325058e09250747b787f60df49848d3ac1327f"
     },
@@ -1910,11 +1840,6 @@
       "type": "table",
       "name": "source_archive_indexed_sources",
       "fingerprint": "b0efbcab30ca9f154ceee6c9f86a6ccc2b7bfdc2b70394103bd89ade8f8fc4e4"
-    },
-    {
-      "type": "table",
-      "name": "source_archive_recovery_groups",
-      "fingerprint": "2c893025c9c9d1341968886f4e6a5987852cd1c22364cb9a5017048e4fb37299"
     },
     {
       "type": "table",
@@ -2413,11 +2338,6 @@
     },
     {
       "type": "trigger",
-      "name": "captures_words_delete",
-      "fingerprint": "9fa3a4f6b7e30f48672020582d7793275d643c77ea6849f4db00c6ca1d5a41ea"
-    },
-    {
-      "type": "trigger",
       "name": "context_evidence_change",
       "fingerprint": "323091a27aa9537ac4b2a7a7b7c00e04cd5a3336efc1bcd8566f3ddd1c9cc9aa"
     },
@@ -2468,16 +2388,6 @@
     },
     {
       "type": "trigger",
-      "name": "file_chunk_fts_delete",
-      "fingerprint": "7597aa96c9c19d33de799ef5ba6c73fda0fd266b9c0d8232ffdc77e6cbf2ba55"
-    },
-    {
-      "type": "trigger",
-      "name": "file_chunk_fts_insert",
-      "fingerprint": "4efdf88e7605239811f6332ed6057441d9a837e3e0d73d707701991f3c038ab5"
-    },
-    {
-      "type": "trigger",
       "name": "file_chunk_trigram_delete",
       "fingerprint": "113a0b4bad3dc2d1ce6fd19fee3f661babb78c040f8d39fedbc9dc0cdf58c6bc"
     },
@@ -2489,7 +2399,7 @@
     {
       "type": "trigger",
       "name": "file_chunk_trigram_update",
-      "fingerprint": "da74c42f0e3a010bc7854940d8d8c09009b3c76f8e0a76957dca44bb06240293"
+      "fingerprint": "dc83e284d7f7e4fef06121c5f2ffdfbf37027405b6a3fd31b7fe67850167e9ae"
     },
     {
       "type": "trigger",

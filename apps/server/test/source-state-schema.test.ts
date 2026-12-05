@@ -18,7 +18,7 @@ const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM s
 const exists=(db:DatabaseSync,name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 const prerequisites=(db:DatabaseSync)=>db.exec('CREATE TABLE source_connections(id TEXT PRIMARY KEY,json TEXT NOT NULL)');
 const installations=[
- {installation:sourceArchiveSchemaInstallation,last:'source_archive_recovery_groups',first:'source_archive_sizes'},
+ {installation:sourceArchiveSchemaInstallation,last:'source_archive_heads',first:'source_archive_sizes'},
  {installation:sourceContextSchemaInstallation,last:'source_context_declarations',first:'source_context_declarations'},
  {installation:sourcePipelineSchemaInstallation,last:'source_pipeline_config',first:'source_pipeline_bindings'},
 ];

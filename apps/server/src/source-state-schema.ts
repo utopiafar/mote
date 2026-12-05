@@ -18,11 +18,7 @@ function sourceArchiveSchema(db:DatabaseSync){
       CREATE TABLE IF NOT EXISTS source_archive_heads(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL,external_key TEXT NOT NULL,
         version_key TEXT NOT NULL,group_hash TEXT NOT NULL,observed_at TEXT NOT NULL,content_hash TEXT NOT NULL,
         UNIQUE(source_id,external_key),FOREIGN KEY(source_id) REFERENCES source_archive_indexed_sources(source_id) ON DELETE CASCADE);
-      CREATE INDEX IF NOT EXISTS source_archive_heads_group ON source_archive_heads(source_id,group_hash,id);
-      CREATE TABLE IF NOT EXISTS source_archive_batches(source_id TEXT NOT NULL,batch_hash TEXT NOT NULL,bytes INTEGER NOT NULL,
-        PRIMARY KEY(source_id,batch_hash),FOREIGN KEY(source_id) REFERENCES source_archive_indexed_sources(source_id) ON DELETE CASCADE);
-      CREATE TABLE IF NOT EXISTS source_archive_recovery_groups(source_id TEXT NOT NULL,group_hash TEXT NOT NULL,
-        PRIMARY KEY(source_id,group_hash),FOREIGN KEY(source_id) REFERENCES source_archive_indexed_sources(source_id) ON DELETE CASCADE);`);
+      CREATE INDEX IF NOT EXISTS source_archive_heads_group ON source_archive_heads(source_id,group_hash,id);`);
 }
 
 /** Activated only at the existing source-context.ts constructor boundary. */

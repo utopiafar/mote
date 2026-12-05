@@ -25,16 +25,12 @@ export function fileSchema(db:DatabaseSync){db.exec(`
  CREATE TABLE IF NOT EXISTS file_artifacts(id TEXT PRIMARY KEY,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,kind TEXT NOT NULL,created_at TEXT NOT NULL,config_revision TEXT NOT NULL,json TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS file_chunks(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL REFERENCES file_artifacts(id) ON DELETE CASCADE,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,start_ms REAL,end_ms REAL,text TEXT NOT NULL,embedding TEXT,embedding_model TEXT,index_error TEXT,metadata TEXT NOT NULL DEFAULT '{}',ordinal INTEGER);
  CREATE INDEX IF NOT EXISTS file_chunk_capture ON file_chunks(capture_id);
- CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_fts USING fts5(id UNINDEXED,text,tokenize='unicode61');
- CREATE TRIGGER IF NOT EXISTS file_chunk_fts_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_fts_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM file_chunks_fts WHERE id=OLD.id; END;
  CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_trigram USING fts5(id UNINDEXED,text,tokenize='trigram');
  CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;
  CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); DELETE FROM file_chunks_fts WHERE id=OLD.id; INSERT INTO file_chunks_fts VALUES(NEW.id,NEW.text); END;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;
 
 
- CREATE TABLE IF NOT EXISTS file_usage(day TEXT PRIMARY KEY,audio_ms REAL NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS file_artifact_capture_kind ON file_artifacts(capture_id,kind,current);
  CREATE TABLE IF NOT EXISTS file_steps(capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,step TEXT NOT NULL,processor TEXT NOT NULL,version TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,artifact_id TEXT,error TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(capture_id,step));
  CREATE TABLE IF NOT EXISTS file_assets(artifact_id TEXT NOT NULL REFERENCES file_artifacts(id) ON DELETE CASCADE,name TEXT NOT NULL,mime TEXT NOT NULL,object_hash TEXT NOT NULL REFERENCES file_objects(hash),PRIMARY KEY(artifact_id,name));

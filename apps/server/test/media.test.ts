@@ -38,7 +38,7 @@ test('current media search triggers survive reopening without changing immutable
   const value=record();await store.ingest(value);const saved=store.evidence([value.id])[0];
   store.close();store=new Store(directory);
   assert.deepEqual(store.evidence([value.id])[0],saved);assert.equal((await store.ingest(value)).duplicate,true);
-  assert.equal(store.db.prepare('SELECT id FROM captures_fts WHERE captures_fts MATCH ?').get('"Generated narrator"')?.id,value.id);
+  assert.equal(store.db.prepare('SELECT id FROM captures_trigram WHERE captures_trigram MATCH ?').get('"Generated narrator"')?.id,value.id);
   assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('search_text_version')?.value,undefined);
   store.close();store=new Store(directory);assert.equal(store.previews().totalCount,1);assert.equal(store.search({query:'海边'})[0].id,value.id);
 });
