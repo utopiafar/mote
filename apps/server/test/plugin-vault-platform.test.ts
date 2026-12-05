@@ -93,18 +93,17 @@ const draft=(text='Generated material text'):MaterialDraft=>({
   coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
 });
 
-test('scoped real FileStore and MaterialStore retain IDs, revisions, encrypted bytes and accounting across restart',async t=>{
+test('scoped real FileStore and MaterialStore retain IDs, revisions, bytes and accounting across restart',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-vault-restart-')),auth=boundary();
-  const config={dataDir:directory,dataKey:'ab'.repeat(32),contentEncryptionEnabled:true,};
+  const config={dataDir:directory};
   let platform=createVaultPlatform(config,auth.authorization);const owner=consumer();
   t.after(async()=>{owner.close();await platform.close();rmSync(directory,{recursive:true,force:true});});
   await platform.prepare();await platform.start();let access=platform.repositoriesForAssembly(owner.scope);
   assert.equal('store' in access,false);assert.equal('db' in access.transactions,false);assert.equal('directory' in access.originals,false);
   const bytes=Buffer.from('Generated archived bytes'),original=access.originals.put({name:'generated.txt',bytes},auth.token);
   const portable=access.exportPortable(200_000);assert.equal(portable.files[0].id,original.id);
-  assert.equal(access.content.snapshot().enabled,true);
-  const encrypted=join(directory,'files','objects',original.hash,'0.aes');
-  assert.ok(existsSync(encrypted));assert.notDeepEqual(readFileSync(encrypted),bytes);
+  const stored=join(directory,'files','objects',original.hash,'0.plain');
+  assert.ok(existsSync(stored));assert.deepEqual(readFileSync(stored),bytes);
   access.sources.register({id:'generated-source',name:'Generated source',kind:'local-files',deviceId:'generated-device',platform:'android',retention:'archive'},auth.token);
   const input=Buffer.from([12,0,255,5,4,3]);
   const upload=access.files.begin({sourceId:'generated-source',previousRevision:null,item:{externalId:'generated-item',revision:'v1',observedAt:'2026-11-02T00:00:00Z',title:'Generated file',kind:'file',layer:'original',text:'',mimeType:'application/octet-stream',deleted:false},relativePath:'generated.bin',sizeBytes:input.length,sha256:sha256(input)},auth.token);
@@ -122,7 +121,7 @@ test('scoped real FileStore and MaterialStore retain IDs, revisions, encrypted b
   assert.equal(access.materials.get(first.ref)?.revision,first.revision);assert.equal(access.materials.get(second.id)?.revision,second.revision);
   assert.equal(access.materials.read(second.ref).text,'Generated revised text\n');
   const after=access.stats();
-  for(const key of ['captures','blobs','imageBytes','fileBytes','assetBytes','logicalBytes','imagesEncrypted'] as const)assert.equal(after[key],before[key],key);
+  for(const key of ['captures','blobs','imageBytes','fileBytes','assetBytes','logicalBytes'] as const)assert.equal(after[key],before[key],key);
   assert.ok(auth.checks>0,'write methods must invoke the fixed external verifier');
 });
 
@@ -226,10 +225,8 @@ test('trusted bootstrap assembly owns newly created storage and borrows injected
   t.after(async()=>{await owned.close();await borrowed.close();borrowedStore.close();rmSync(directory,{recursive:true,force:true});rmSync(borrowedDirectory,{recursive:true,force:true});});
   await owned.prepare();const own=owned.store;assert.equal(own.db.isOpen,true);await owned.close();assert.equal(own.db.isOpen,false);assert.throws(()=>owned.store,/unavailable/);
   await borrowed.prepare();assert.equal(borrowed.store,borrowedStore);
-  const service=borrowed.contentStorage;assert.equal(service.snapshot().enabled,false);
-  assert.equal(borrowed.contentStorage,service,'the vault owns exactly one content storage service');
   await borrowed.close();assert.equal(borrowedStore.db.isOpen,true);assert.equal(borrowedStore.stats().captures,0);
-  assert.throws(()=>borrowed.contentStorage,/unavailable/);
+  assert.throws(()=>borrowed.store,/unavailable/);
 });
 
 test('a missing C04 verifier cannot activate the scoped writer factory',t=>{

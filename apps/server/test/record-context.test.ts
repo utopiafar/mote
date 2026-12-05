@@ -17,17 +17,16 @@ import {RecordContextStore} from '../src/record-context.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
-import {ContentStorageService} from '../src/content-storage.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 
 const at='2026-10-01T00:00:00Z',description='  Generated description: this note concerns one record only.\nExact owner wording.  ';
 const capture=(ownerDescription:string|undefined=description)=>captureSchema.parse({id:randomUUID(),deviceId:'generated-phone',deviceName:'Generated phone',platform:'android',source:'note',durationMs:0,capturedAt:at,ocrText:'Generated original note',metadata:{version:1,observedAt:at,...(ownerDescription===undefined?{}:{ownerDescription})}});
-function fixture(t:TestContext,options:{encrypted?:boolean}={}){
-  const directory=mkdtempSync(join(tmpdir(),'mote-record-context-'));let store=new Store(directory,{dataKey:'ab'.repeat(32),contentEncryptionEnabled:options.encrypted,});
+function fixture(t:TestContext){
+  const directory=mkdtempSync(join(tmpdir(),'mote-record-context-'));let store=new Store(directory);
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store),contexts=new RecordContextStore(store),ingress=new IngressService(store,sources,files);
-  return {directory,store,sources,files,materials,contexts,ingress,reopen(encrypted=options.encrypted){store.close();store=new Store(directory,{dataKey:'ab'.repeat(32),contentEncryptionEnabled:encrypted});return store;}};
+  return {directory,store,sources,files,materials,contexts,ingress,reopen(){store.close();store=new Store(directory);return store;}};
 }
 function draft(ids:string[]):MaterialDraft {
   const sourceId='generated-authored-material',externalId='generated-note';
@@ -97,11 +96,11 @@ test('a semantic processor receives separate scoped description, and deletion fe
   assert.equal(f.contexts.export().declarations.length,0);
 });
 
-test('portable backup and encryption retain exact record context and reject missing, tampered or unrelated scope',async t=>{
-  const f=fixture(t,{encrypted:true}),input=capture(),other=capture('');await f.ingress.capture(input);await f.ingress.capture(other);
-  const material=f.materials.publish(draft([input.id]));const row=f.store.db.prepare('SELECT json FROM record_context_declarations WHERE capture_id=?').get(input.id)!;assert.match(String(row.json),/^aes:/);
-  assert.ok(!String(row.json).includes(description));const archive=f.store.exportArchive(2_000_000);assert.equal(archive.materials?.recordContext?.declarations[0].description,description);
-  const target=fixture(t,{encrypted:true});await target.store.importArchive(archive);
+test('portable backup retains exact record context and rejects missing, tampered or unrelated scope',async t=>{
+  const f=fixture(t),input=capture(),other=capture('');await f.ingress.capture(input);await f.ingress.capture(other);
+  const material=f.materials.publish(draft([input.id]));
+  const archive=f.store.exportArchive(2_000_000);assert.equal(archive.materials?.recordContext?.declarations[0].description,description);
+  const target=fixture(t);await target.store.importArchive(archive);
   assert.equal(target.materials.get(material.id)?.attributionContext?.recordContextStatements?.[0].description,description);
   await target.store.importArchive(archive);assert.equal(target.contexts.export().declarations.length,1);
   for(const mutation of ['missing','fingerprint','scope','pin'] as const){
@@ -112,8 +111,7 @@ test('portable backup and encryption retain exact record context and reject miss
     else{const r=altered.materials!.revisions[0],manifest=JSON.parse(String(r.manifest));delete manifest.attributionContext.recordContextDeclarations;r.manifest=JSON.stringify(manifest);}
     reseal(altered);const empty=fixture(t);await assert.rejects(empty.store.importArchive(altered));assert.equal(empty.store.stats().captures,0);
   }
-  const reopened=f.reopen(true);assert.equal(new RecordContextStore(reopened).export().declarations[0].description,description);
-  reopened.contentEncryption.setEnabled(false);const storage=new ContentStorageService(reopened,new FileStore(reopened,new SourceStore(reopened)),new ArchivedFileStore(reopened));storage.start();for(let i=0;i<1000&&storage.snapshot().job.state==='running';i++)await setImmediate();assert.equal(storage.snapshot().job.failed,0);await storage.close();assert.match(String(reopened.db.prepare('SELECT json FROM record_context_declarations WHERE capture_id=?').get(input.id)!.json),/^json:/);
+  const reopened=f.reopen();assert.equal(new RecordContextStore(reopened).export().declarations[0].description,description);
 });
 
 test('HTTP owner note reads private context while collector description attempts preserve ordinary capture capability',async t=>{

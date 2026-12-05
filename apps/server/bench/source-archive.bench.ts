@@ -30,9 +30,6 @@ try{
   const sourceBytesBefore=Number(store.db.prepare('SELECT bytes FROM source_archive_sizes WHERE source_id=?').get(sourceId)!.bytes);
   const checkpointBefore=archive.groupCheckpoint(sourceId,group),ledgerBefore=store.ledger.bytes();
   store.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-  const originalWrite=store.contentEncryption.write.bind(store.contentEncryption);
-  const archiveWrites:{path:string;bytes:number}[]=[];
-  store.contentEncryption.write=(path,bytes)=>{archiveWrites.push({path,bytes:bytes.length});originalWrite(path,bytes);};
   const appendStarted=performance.now();receive(fixture.slice(seedCount));const appendMs=performance.now()-appendStarted;
   const newFiles=readdirSync(archiveDirectory),added=newFiles.filter(name=>!oldFiles.has(name));
   const changedOldFiles=[...oldFiles].filter(([name,before])=>{
@@ -44,14 +41,13 @@ try{
   const headCount=Number(store.db.prepare('SELECT COUNT(*) n FROM source_archive_heads WHERE source_id=?').get(sourceId)!.n);
   const checkpointChanged=archive.groupCheckpoint(sourceId,group)!==checkpointBefore;
   const snapshotStarted=performance.now(),snapshot=archive.currentSnapshot(sourceId,group),snapshotMs=performance.now()-snapshotStarted;
-  assert.equal(archiveWrites.length,1);assert.equal(added.length,1);assert.equal(changedOldFiles.length,0);
+  assert.equal(added.length,1);assert.equal(changedOldFiles.length,0);
   assert.equal(versionCount,seedCount+appendCount);assert.equal(headCount,seedCount+appendCount);
   assert.equal(snapshot.items.length,seedCount+appendCount);
   assert.equal(sourceBytesAfter-sourceBytesBefore,statSync(join(archiveDirectory,added[0])).size);
   assert.ok(checkpointChanged);
   console.log(JSON.stringify({seedCount,appendCount,batchSize,seedMs:Math.round(seedMs),appendMs:Math.round(appendMs),snapshotMs:Math.round(snapshotMs),
     oldRawBlocks:oldFiles.size,addedRawBlocks:added.length,changedOldRawBlocks:changedOldFiles.length,
-    archiveWriteCalls:archiveWrites.length,archiveWriteBytes:archiveWrites.reduce((n,write)=>n+write.bytes,0),
     physicalArchiveByteDelta:sourceBytesAfter-sourceBytesBefore,sqliteWalBytes:walBytes,
     logicalLedgerByteDelta:store.ledger.bytes()-ledgerBefore,versionCount,headCount,checkpointChanged},null,2));
 }finally{store.close();rmSync(directory,{recursive:true,force:true});}

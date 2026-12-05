@@ -197,18 +197,18 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 
-test('exact owner replies remain encrypted, scoped to one material and recoverable after reopen',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-generated-owner-declarations-')),options={dataKey:'ac'.repeat(32),contentEncryptionEnabled:true};let store=new Store(directory,options),materials=new MaterialStore(store);
+test('exact owner replies remain scoped to one material and recoverable after reopen',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-generated-owner-declarations-'));let store=new Store(directory),materials=new MaterialStore(store);
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
  const sources=new SourceStore(store);sources.register({id:'generated',name:'Generated conversations',kind:'custom',deviceId:'generated',platform:'import'});
  const publish=async(externalId:string)=>{const source=await sources.upsert('generated',{externalId,revision:'1',kind:'message',layer:'original',observedAt:'2026-09-01T00:00:00Z',text:original});return materials.publish({id:materialId('generated',externalId),kind:'mote.message',schemaVersion:1,title:'Generated anonymous conversation',origin:{sourceId:'generated',externalId},blocks:[{id:'body',kind:'text',format:'plain',text:original,memberIds:[source.id]}],members:[{id:source.id,kind:'capture',ref:'capture:'+source.id}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});};
  const target=await publish('target'),other=await publish('other'),marker='GENERATED_OWNER_DECLARATION_EXACT_REPLY',declaration={id:randomUUID(),question:question.prompt,answer:marker+' I am the person describing pressure, but not the respondent.'};
  const revised=materials.declareContext(target.id,target.revision,declaration);assert.notEqual(revised.revision,target.revision);assert.deepEqual(revised.attributionContext?.ownerStatements,[declaration]);assert.equal(materials.get(other.id)?.attributionContext?.ownerStatements,undefined,'a speaker label never establishes correspondence in another material');
  const duplicate=materials.declareContext(target.id,revised.revision,declaration);assert.equal(duplicate.revision,revised.revision);
- const declarationRows=store.db.prepare('SELECT json FROM material_owner_declarations').all();assert.equal(declarationRows.length,1);assert.match(String(declarationRows[0].json),/aes:/);assert.ok(!String(declarationRows[0].json).includes(marker));
+ const declarationRows=store.db.prepare('SELECT json FROM material_owner_declarations').all();assert.equal(declarationRows.length,1);
  for(const row of store.db.prepare('SELECT manifest FROM material_revisions').all())assert.ok(!String(row.manifest).includes(marker),'public material manifests contain declaration fingerprints, not owner prose');
  const proof=materials.evidence(materials.evidenceIds(revised.ref))[0];assert.deepEqual(proof.attributionContext?.ownerStatements,[declaration]);
- store.close();store=new Store(directory,options);materials=new MaterialStore(store);assert.deepEqual(materials.get(target.id)?.attributionContext?.ownerStatements,[declaration]);assert.equal(materials.get(other.id)?.attributionContext?.ownerStatements,undefined);
+ store.close();store=new Store(directory);materials=new MaterialStore(store);assert.deepEqual(materials.get(target.id)?.attributionContext?.ownerStatements,[declaration]);assert.equal(materials.get(other.id)?.attributionContext?.ownerStatements,undefined);
 });
 
 test('supported context in the questioned range commits without a full-range checkpoint',{timeout:30000},async t=>{
@@ -223,21 +223,6 @@ test('removing the selected recipe prevents an old owner question from creating 
  const removeRecipe=f.node.memoryStrategies.registerRecipe({...recipe,workContract:'range-evaluation@1',extract:{id:base.extract.id,version:base.extract.version},review});t.after(()=>{removeRecipe();removeReview();});
  const job=await f.start([id],recipe),[pending]=await f.questions(job.id);assert.ok(pending);removeRecipe();const before=f.calls.length;
  const response=await f.api('POST','/api/owner-questions/'+pending.id+'/reply',{requestId:randomUUID(),expectedRevision:pending.revision,action:'answer',choiceId:'describing'});assert.equal(response.statusCode,409,response.body);assert.equal(f.calls.length,before);assert.equal(f.node.memoryPipeline.list().length,1);
-});
-
-import {ContentStorageService} from '../src/content-storage.js';
-import {OwnerQuestions} from '../src/owner-questions.js';
-import {FileStore} from '../src/files.js';
-import {ArchivedFileStore} from '../src/archived-files.js';
-
-test('managed decryption converts owner questions and declarations before retiring the encryption key',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-owner-declarations-decryption-')),store=new Store(directory,{dataKey:'ac'.repeat(32),contentEncryptionEnabled:true}),sources=new SourceStore(store),materials=new MaterialStore(store),files=new FileStore(store,sources),archived=new ArchivedFileStore(store),service=new ContentStorageService(store,files,archived);
- t.after(async()=>{await service.close();store.close();rmSync(directory,{recursive:true,force:true});});sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
- const originalRecord=await sources.upsert('generated',{externalId:'one',revision:'1',observedAt:'2026-09-01T00:00:00Z',text:original,kind:'message',layer:'original'}),material=materials.publish({id:materialId('generated','one'),kind:'mote.message',schemaVersion:1,title:'Generated declaration migration',origin:{sourceId:'generated',externalId:'one'},blocks:[{id:'body',kind:'text',format:'plain',text:original,memberIds:[originalRecord.id]}],members:[{id:originalRecord.id,kind:'capture',ref:'capture:'+originalRecord.id}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),declaration={id:randomUUID(),question:question.prompt,answer:'I am the person describing the pressure in this generated dialogue.'};
- materials.declareContext(material.id,material.revision,declaration);assert.match(String(store.db.prepare('SELECT json FROM material_owner_declarations').get()!.json),/aes:/);
- const questions=new OwnerQuestions(store),provider={id:'generated.decryption',version:'1'};questions.register({...provider,installationEpoch:'generated-decryption@1',validate:()=>true,answer:async()=>({kind:'closed',outcome:'Generated test only.'})});const pending=questions.create(provider,{key:'generated',operationId:'generated-decryption',workId:'generated-decryption',title:'Generated encryption question',prompt:question.prompt,choices:question.choices,evidence:[{id:originalRecord.id,quote:'I felt pressured at work.'}],dependencyIds:[originalRecord.id]});assert.match(String(store.db.prepare('SELECT json FROM owner_questions').get()!.json),/aes:/);
- service.configure(false);service.start();for(let attempt=0;attempt<1000&&service.snapshot().job.state==='running';attempt++)await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(service.snapshot().job.state,'completed');assert.equal(service.snapshot().job.failed,0);assert.match(String(store.db.prepare('SELECT json FROM material_owner_declarations').get()!.json),/json:/);assert.deepEqual(materials.get(material.id)?.attributionContext?.ownerStatements,[declaration]);
- const reopened=new Store(directory);try{assert.deepEqual(new MaterialStore(reopened).get(material.id)?.attributionContext?.ownerStatements,[declaration]);assert.equal(new OwnerQuestions(reopened).get(pending.id).prompt,question.prompt);assert.match(String(reopened.db.prepare('SELECT json FROM owner_questions').get()!.json),/json:/);}finally{reopened.close();}
 });
 
 for(const version of ['5'])test(`mixed owner questions and actual context gaps preserve independent results and plan only the evidence gap under personal-v${version}`,{timeout:30000},async t=>{

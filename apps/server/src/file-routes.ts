@@ -26,8 +26,8 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   const reviews=new FileReviews(files,processing);
   const attachments=new FileAttachments(files);
   const thumbnails=createFileThumbnails({
-    diskCache:files.store?.directory&&files.store?.contentEncryption
-      ?{directory:join(files.store.directory,'cache','thumbnails'),encryption:files.store.contentEncryption}
+    diskCache:files.store?.directory
+      ?{directory:join(files.store.directory,'cache','thumbnails')}
       :undefined,
   });
   // The files-source plugin owns the grant scope. The local registry is only

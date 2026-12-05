@@ -12,7 +12,7 @@ import {MemoryStore} from '../src/memory.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
-function destination(t:TestContext){const directory=mkdtempSync(join(tmpdir(),'mote-portable-material-')),store=new Store(directory,{contentEncryptionEnabled:true,dataKey:'31'.repeat(32)}),beforeClose:(()=>Promise<void>)[]=[];t.after(async()=>{for(const close of beforeClose.reverse())await close();store.close();rmSync(directory,{recursive:true,force:true});});return {directory,store,materials:new MaterialStore(store),beforeClose};}
+function destination(t:TestContext){const directory=mkdtempSync(join(tmpdir(),'mote-portable-material-')),store=new Store(directory,{}),beforeClose:(()=>Promise<void>)[]=[];t.after(async()=>{for(const close of beforeClose.reverse())await close();store.close();rmSync(directory,{recursive:true,force:true});});return {directory,store,materials:new MaterialStore(store),beforeClose};}
 async function fixture(t:TestContext){
   const f=destination(t),sources=new SourceStore(f.store),organizers=new MaterialOrganizerRuntime(f.store,f.materials);
   f.beforeClose.push(()=>organizers.close());sources.register({id:'generated',name:'Generated authored notes',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});

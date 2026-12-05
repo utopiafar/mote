@@ -23,7 +23,7 @@ const reached=(signal:Promise<void>)=>Promise.race([signal,new Promise<never>((_
 async function until(check:()=>boolean){const end=Date.now()+10000;while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Timed out waiting for generated batch state');}
 async function fixture(t:TestContext,model:(input:QueryInput,lease?:QueryRunLease)=>Promise<QueryResult>,configured=true){
   const dataDir=mkdtempSync(join(tmpdir(),'mote-batch-'));
-  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-batch-owner-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,dataKey:'43'.repeat(32),contentEncryptionEnabled:true,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-batch-owner-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
   const build=()=>buildApp(config,{backgroundWorker:false,agent:{configured,query:model,close:async()=>{}}});
   let node=await build();
   let batch=node.batchProcessing;await node.app.ready();
@@ -43,8 +43,6 @@ test('completed items survive a real server restart and only the interrupted ite
   const ids=[await f.note('one'),await f.note('two'),await f.note('three')],batch=f.batch.submit(request(ids),manual(f.node));
   await reached(entered.promise);
   assert.equal(f.batch.progress(batch.id).completed,2);
-  const stored=f.node.store.db.prepare("SELECT input_json,result_json FROM task_records WHERE kind LIKE 'batch%'").all();
-  assert.ok(stored.every(row=>String(row.input_json).startsWith('aes:')&&(row.result_json===null||String(row.result_json).startsWith('aes:'))));
   assert.ok(f.batch.progress(batch.id).items.every(step=>!JSON.stringify(step.input).includes('Generated item')));
   const closing=(async()=>{await f.batch.close();await f.node.app.close();})();await until(()=>!f.node.executor.isActiveStep(f.batch.progress(batch.id).items[2].id));
   block=false;third.release();await closing;
@@ -415,7 +413,7 @@ test('one executor recovers interrupted batch and owner query while retaining ch
  const progress=f.batch.progress(batch.id),completed=progress.items.slice(0,2).map(step=>({stepId:step.id,taskId:String(step.input.itemId)}));
  assert.equal(progress.completed,2);
  const retained=()=>completed.map(({stepId,taskId})=>({stepId,state:f.node.executor.get(stepId)?.state,...f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(taskId)}));
- const before=retained();assert.ok(before.every(row=>row.state==='succeeded'&&String(row.input_json).startsWith('aes:')&&String(row.result_json).startsWith('aes:')));
+ const before=retained();assert.ok(before.every(row=>row.state==='succeeded'&&Boolean(row.input_json)&&Boolean(row.result_json)));
  const queryId=randomUUID(),accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:queryId,input:{question:'Generated restart owner query'}}});
  assert.equal(accepted.statusCode,202,accepted.body);await reached(queryEntered.promise);
  const queryWork=f.node.delegation.get('query:'+queryId),queryStep=queryWork.id+':coordinator:'+queryWork.revision;

@@ -25,7 +25,7 @@ const empty=()=>({answer:JSON.stringify({memories:[]}),citations:[],trace:[],run
 
 test('current epoch 7 backup restores original identities, Memory history and interrupted execution without replaying completed work',async t=>{
  const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-combined-restore-'))),source=join(root,'source'),before=join(root,'earlier-snapshot'),snapshot=join(root,'snapshot'),target=join(root,'restored'),rollback=join(root,'rollback'),key='31'.repeat(32);
- const original=new Store(source,{dataKey:key,contentEncryptionEnabled:true}),sources=new SourceStore(original),archived=new ArchivedFileStore(original),memories=new MemoryStore(original);
+ const original=new Store(source,{}),sources=new SourceStore(original),archived=new ArchivedFileStore(original),memories=new MemoryStore(original);
  const stores=[original],engines:ExecutionEngine[]=[],pipelines:MemoryPipeline[]=[],insights:InsightRuns[]=[];
  t.after(async()=>{for(const pipeline of pipelines)await pipeline.close();for(const runs of insights)await runs.close();for(const engine of engines)await engine.close();for(const store of stores)store.close();rmSync(root,{recursive:true,force:true});});
  sources.register({id:'generated-source',name:'Generated backup records',kind:'custom',deviceId:'generated',platform:'import'});
@@ -71,7 +71,7 @@ test('current epoch 7 backup restores original identities, Memory history and in
  const history=sources.history('generated-source','generated-note').map(row=>({id:row.captureId,revision:row.revision}));
  takeBackup(source,snapshot);await verifiedBackup(snapshot);
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'missing-process')},snapshot);
- const restored=new Store(target,{dataKey:key});stores.push(restored);const restoredSources=new SourceStore(restored),restoredFiles=new ArchivedFileStore(restored),restoredMemory=new MemoryStore(restored),executor=new ExecutionEngine(restored);engines.push(executor);
+ const restored=new Store(target,{});stores.push(restored);const restoredSources=new SourceStore(restored),restoredFiles=new ArchivedFileStore(restored),restoredMemory=new MemoryStore(restored),executor=new ExecutionEngine(restored);engines.push(executor);
  assert.equal(restored.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()!.value,'7');assert.equal(restored.db.prepare('PRAGMA user_version').get()!.user_version,7);
  assert.deepEqual(restoredFiles.read(legacy.id),bytes);assert.equal(sha256(restoredFiles.read(legacy.id)),legacy.hash);assert.deepEqual(restoredSources.history('generated-source','generated-note').map(row=>({id:row.captureId,revision:row.revision})),history);
  const restoredBinary=new FileStore(restored,restoredSources);assert.deepEqual(Buffer.concat([...restoredBinary.bytes(fileAck.id)]),binary);assert.equal(restoredBinary.detail(fileAck.id).sha256,sha256(binary));
@@ -91,6 +91,6 @@ test('current epoch 7 backup restores original identities, Memory history and in
  // Restore an earlier current snapshot into a separate empty destination.
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:rollback,processFile:join(root,'missing-process')},before);
  const raw=new DatabaseSync(join(rollback,'mote.sqlite'));assert.equal(raw.prepare("SELECT name FROM sqlite_master WHERE name='execution_steps'").get(),undefined);assert.equal(String(raw.prepare('SELECT json FROM memories WHERE id=?').get(prior.id)!.json),preMemory);raw.close();
- const rolledBack=new Store(rollback,{dataKey:key});stores.push(rolledBack);assert.deepEqual(new ArchivedFileStore(rolledBack).read(legacy.id),bytes);assert.equal(new SourceStore(rolledBack).history('generated-source','generated-note').length,2);assert.equal(new MemoryStore(rolledBack).get(prior.id).supersededBy,undefined);
+ const rolledBack=new Store(rollback,{});stores.push(rolledBack);assert.deepEqual(new ArchivedFileStore(rolledBack).read(legacy.id),bytes);assert.equal(new SourceStore(rolledBack).history('generated-source','generated-note').length,2);assert.equal(new MemoryStore(rolledBack).get(prior.id).supersededBy,undefined);
  assert.ok(first.id!==current.id);assert.equal(readFileSync(join(before,'backup-manifest.json'),'utf8').includes(legacy.hash),true);
 });

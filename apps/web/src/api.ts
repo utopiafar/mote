@@ -110,7 +110,6 @@ export interface Status {
     imageBytes: number;
     imageCaptures?: number;
     logicalBytes: number;
-    imagesEncrypted: boolean;
     firstCaptureAt?: string;
     lastCaptureAt?: string;
     indexing: { status: string; count: number }[];

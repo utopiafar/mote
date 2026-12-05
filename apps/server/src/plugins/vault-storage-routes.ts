@@ -1,10 +1,8 @@
 import type {FastifyInstance} from 'fastify';
 import {storageStatistics} from '@mote/shared/storage-statistics';
-import {z} from 'zod';
 import {StoreError} from '../evidence-store.js';
 import type {PluginResourceScope} from '@mote/plugin-host';
 import type {ArchivedFileStore} from '../archived-files.js';
-import type {ContentStorageService} from '../content-storage.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileStore} from '../files.js';
 import type {RetrievalIndex} from './central-contracts.js';
@@ -13,16 +11,6 @@ import {registerArchiveExport} from './archive-export.js';
 import type {MemoryBackup} from './memory-backup.js';
 import type {DomainRouteContribution} from './domain-routes.js';
 import {UploadHttpProtection} from '../local-rate-limits.js';
-
-/** Vault-owned storage transport. Content storage is constructed by the vault
- * platform plugin; every handler resolves the current activation instead of
- * capturing a snapshot at mount time. */
-export function registerContentStorage(app:FastifyInstance,service:ContentStorageService){
-  app.get('/api/content-storage',async()=>service.snapshot());
-  app.put('/api/content-storage',async req=>service.save(z.object({enabled:z.boolean(),revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict().parse(req.body)));
-  app.post('/api/content-storage/decrypt',async(req,reply)=>{z.object({}).strict().parse(req.body??{});return reply.code(202).send(service.start());});
-  app.post('/api/content-storage/decrypt/cancel',async()=>service.cancel());
-}
 
 export interface VaultStorageRouteDependencies {
   readonly archivedFiles:ArchivedFileStore;
@@ -34,13 +22,12 @@ export interface VaultStorageRouteDependencies {
   readonly store:MaterialStore['store'];
 }
 
-export function vaultStorageRoutes(content:()=>ContentStorageService,dependencies:VaultStorageRouteDependencies):DomainRouteContribution{
+export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):DomainRouteContribution{
   const {archivedFiles,config,diagnostics,memoryBackup,files,indexer,store}=dependencies;
   return Object.freeze({mount(app:FastifyInstance,scope?:PluginResourceScope){
     const archiveUploads=new UploadHttpProtection(Date.now,{perIdentity:1,total:2});archiveUploads.install(app);
     const maintain=()=>files.sweep();
     if(scope)void scope.run(maintain);else void maintain();scope?.every(3600000,maintain);
-    registerContentStorage(app,content());
     app.post('/api/index/retry',async()=>{if(!indexer)throw new StoreError('Material index is unavailable',404);if(!indexer.configured)throw new StoreError('Embedding model is not configured',409);const result=indexer.retry();diagnostics.record('queue.snapshot',{pending:result.queued});void indexer.tick();return result;});
     registerArchiveExport(app,store,files,archivedFiles,config.maxExportBytes,memoryBackup);
     app.get('/api/export',async(_req,reply)=>{

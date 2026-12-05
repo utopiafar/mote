@@ -7,7 +7,6 @@ import {JSDOM} from 'jsdom';
 import {ConfigurationBuilder} from '../src/ConfigurationBuilder.js';
 import {RuntimeSettings} from '../src/RuntimeSettings.js';
 import {MemorySettings} from '../src/plugins/plugin-center/MemorySettings.js';
-import {ContentStorage} from '../src/plugins/maintenance/ContentStorage.js';
 import {PerceptionSettings} from '../src/plugins/models-processing/PerceptionSettings.js';
 import {Actions} from '../src/plugins/work/Actions.js';
 import {AdvancedConfiguration} from '../src/ServerSettings.js';
@@ -120,26 +119,21 @@ test('memory timing settings save their draft with the configuration revision an
   await act(async()=>button(d,'重新读取并还原草稿').click());assert.equal(d.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked,true);
 });
 
-test('content encryption toggle saves with the file revision while decryption remains an explicit command',async t=>{
-  const {root,d}=await fixture(t),writes:any[]=[];
-  const api={request:async(path:string,init?:RequestInit)=>{if(init?.method){writes.push({path,body:JSON.parse(String(init.body))});}return {revision:6,enabled:false,job:{state:'idle',total:0,processed:0,converted:0,skipped:0,failed:0}};}} as Api;
-  await act(async()=>root.render(React.createElement(ContentStorage,{api})));
-  await act(async()=>d.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
-  assert.deepEqual(writes,[{path:'/api/content-storage',body:{revision:6,enabled:true}}]);
-  await act(async()=>button(d,'一次性批量解密').click());
-  assert.deepEqual(writes[1],{path:'/api/content-storage/decrypt',body:{}});
-});
-
 test('saving one clean configuration editor reloads the shared revision in another editor',async t=>{
-  const {root,d}=await fixture(t),writes:any[]=[];let revision=2,enabled=true,encrypted=false;
+  const {root,d}=await fixture(t),writes:any[]=[];let revision=2,enabled=true;
+  const policy={enabled:true,intervalHours:6,maxWaitHours:6,minChanges:1,maxItems:10},settings={drainWindows:5,extraction:policy,consolidation:policy,insights:policy,working:policy,batchCharacters:500,recentTurns:2,contextCharacters:4000,summaryCharacters:1000};
   const api={request:async(path:string,init?:RequestInit)=>{
-    if(init?.method==='PUT'){const body=JSON.parse(String(init.body));writes.push({path,body});assert.equal(body.revision,revision);revision++;if(path==='/api/diagnostics-settings')enabled=body.enabled;else encrypted=body.enabled;}
-    return path==='/api/diagnostics-settings'?{revision,enabled,debug:false,traceEnabled:false,level:'info'}:{revision,enabled:encrypted,job:{state:'idle',total:0,processed:0,converted:0,skipped:0,failed:0}};
+    if(path==='/api/memory-settings'&&init?.method==='PUT'){const body=JSON.parse(String(init.body));writes.push({path,body});assert.equal(body.revision,revision);revision++;return {revision,settings:body.settings,extensions:[]};}
+    if(path==='/api/diagnostics-settings'&&init?.method==='PUT'){const body=JSON.parse(String(init.body));writes.push({path,body});assert.equal(body.revision,revision);revision++;enabled=body.enabled;}
+    if(path==='/api/diagnostics-settings')return {revision,enabled,debug:false,traceEnabled:false,level:'info'};
+    if(path==='/api/memory-settings')return {revision,settings,extensions:[]};
+    return {items:[]};
   }} as Api;
-  await act(async()=>root.render(React.createElement(React.Fragment,null,React.createElement(RuntimeSettings,{api,kind:'diagnostics'}),React.createElement(ContentStorage,{api}))));
-  await act(async()=>d.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());await act(async()=>button(d,'保存并应用').click());
-  await act(async()=>d.querySelector<HTMLInputElement>('.check-field input')!.click());
-  assert.equal(writes[0].body.revision,2);assert.equal(writes[1].body.revision,3);assert.equal(writes[1].path,'/api/content-storage');
+  await act(async()=>root.render(React.createElement(React.Fragment,null,React.createElement(RuntimeSettings,{api,kind:'diagnostics'}),React.createElement(MemorySettings,{api}))));
+  const checkboxes=Array.from(d.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+  await act(async()=>checkboxes[0]!.click());await act(async()=>button(d,'保存并应用').click());
+  await act(async()=>checkboxes.at(-1)!.click());await act(async()=>button(d,'保存记忆设置').click());
+  assert.equal(writes[0].body.revision,2);assert.equal(writes[1].body.revision,3);assert.equal(writes[1].path,'/api/memory-settings');
 });
 
 test('image settings submit the shared revision and retain their original draft revision after an external update',async t=>{

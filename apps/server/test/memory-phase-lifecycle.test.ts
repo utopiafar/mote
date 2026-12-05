@@ -8,17 +8,14 @@ import {ProviderFailure} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
-import {FileStore} from '../src/files.js';
-import {ArchivedFileStore} from '../src/archived-files.js';
-import {ContentStorageService} from '../src/content-storage.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
 import {MemoryPhaseOutputs} from '../src/memory-phase-outputs.js';
 import {generatedMemoryOutput} from './fixtures/memory-planning.js';
 
-async function fixture(t:import('node:test').TestContext,encrypted=false){
- const directory=mkdtempSync(join(tmpdir(),'mote-phase-lifecycle-')),key='ab'.repeat(32);let store=new Store(directory,encrypted?{dataKey:key,contentEncryptionEnabled:true}:{}),sources=new SourceStore(store),memories=new MemoryStore(store);
+async function fixture(t:import('node:test').TestContext){
+ const directory=mkdtempSync(join(tmpdir(),'mote-phase-lifecycle-'));let store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
  sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
  const record=await sources.upsert('generated',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated',kind:'file',layer:'original',text:'Generated complete original for durable independent Memory phases.'});
  const state={extractCalls:0,reviewCalls:0,native:false,nativeCalls:0,reviewOrigins:[] as unknown[],extractFailures:0,reviewFailures:0,retryAfterMs:0,extractAt:[] as number[],held:undefined as Promise<void>|undefined,entered:undefined as (()=>void)|undefined};
@@ -29,8 +26,7 @@ async function fixture(t:import('node:test').TestContext,encrypted=false){
   review:(input,draft,_strategy,draftOrigin)=>{state.reviewOrigins.push(draftOrigin);return reviewMemory(input,draft,async request=>{state.reviewCalls++;state.entered?.();if(state.held)await state.held;if(state.reviewFailures-->0)throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});return response(request,'generated-review-'+state.reviewCalls);},{draftOrigin});}}});
  let pipeline=open();t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
  return {get store(){return store;},get pipeline(){return pipeline;},get sources(){return sources;},state,record,directory,
-  async restart(withKey=true){await pipeline.close();store.close();store=new Store(directory,encrypted&&withKey?{dataKey:key}:{});sources=new SourceStore(store);memories=new MemoryStore(store);pipeline=open();},
-  async decrypt(){store.contentEncryption.setEnabled(false);const service=new ContentStorageService(store,new FileStore(store,sources),new ArchivedFileStore(store));service.start();for(let i=0;i<1000&&service.snapshot().job.state==='running';i++)await setImmediate();assert.equal(service.snapshot().job.failed,0);assert.equal(service.snapshot().job.state,'completed');}};
+  async restart(){await pipeline.close();store.close();store=new Store(directory);sources=new SourceStore(store);memories=new MemoryStore(store);pipeline=open();}};
 }
 
 test('extraction and independent review each receive three attempts without multiplying the parent budget',async t=>{
@@ -52,12 +48,11 @@ test('a runnable Memory batch defers owner-question validation until it can affe
  assert.equal(result.status,'waiting_for_input');assert.equal(result.errorCode,'memory_owner_input_required');assert.ok(validations>0);
 });
 
-for(const encrypted of [false,true])test(`restart and owner retry preserve completed extraction and its independent receipt (${encrypted?'encrypted':'plain'})`,async t=>{
- const f=await fixture(t,encrypted);f.state.reviewFailures=3;
+test('restart and owner retry preserve completed extraction and its independent receipt',async t=>{
+ const f=await fixture(t);f.state.reviewFailures=3;
  const failed=await f.pipeline.run(f.pipeline.create({evidenceIds:[f.record.id]}).id);assert.equal(failed.status,'failed');assert.equal(f.state.extractCalls,1);assert.equal(f.state.reviewCalls,3);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,1);
- if(encrypted){const raw=String(f.store.db.prepare('SELECT json FROM memory_phase_outputs').get()!.json);assert.match(raw,/aes:/);assert.ok(!raw.includes('generated-extract'));await f.decrypt();}
- await f.restart(!encrypted);
+ await f.restart();
  const availableAt=Math.max(...failed.batches.map(batch=>batch.availableAt??0));if(availableAt>Date.now())await new Promise(resolve=>setTimeout(resolve,availableAt-Date.now()+5));
  const automatic=await f.pipeline.retry(failed.id,false);assert.equal(automatic.status,'failed');assert.equal(f.state.reviewCalls,3);
  const completed=await f.pipeline.retry(failed.id);assert.equal(completed.status,'completed');assert.equal(f.state.extractCalls,1);assert.equal(f.state.reviewCalls,4);

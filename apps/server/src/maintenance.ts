@@ -1,6 +1,6 @@
 import {EvidenceStore as Store} from './evidence-store.js';
 
-export interface MaintenanceConfig {dataDir:string;dataKey?:string;contentEncryptionEnabled?:boolean;embeddingEnabled?:boolean}
+export interface MaintenanceConfig {dataDir:string;embeddingEnabled?:boolean}
 
 /** Single-process async maintenance loop sharing the primary SQLite owner.
  * Eliminates the forked second writer process and cross-process DB contention. */
@@ -21,8 +21,6 @@ export class MaintenanceWorker {
     }else{
       this.store=new Store(storeOrConfig.dataDir,{
         maintenance:true,
-        dataKey:storeOrConfig.dataKey,
-        contentEncryptionEnabled:storeOrConfig.contentEncryptionEnabled,
         embeddingEnabled:storeOrConfig.embeddingEnabled,
       });
       this.ownsStore=true;
@@ -31,10 +29,6 @@ export class MaintenanceWorker {
   }
 
   snapshot(){return {...this.state};}
-
-  configureContentEncryption(enabled:boolean){
-    if(this.ownsStore&&!this.closed&&this.store.db.isOpen)this.store.contentEncryption.setEnabled(enabled);
-  }
 
   private schedule(delayMs:number){
     if(this.closed)return;

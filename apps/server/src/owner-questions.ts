@@ -29,9 +29,6 @@ export class OwnerQuestions {
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_heads'").get())db.exec(`CREATE TRIGGER IF NOT EXISTS owner_question_material_deleted BEFORE DELETE ON material_heads BEGIN
    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='obsolete' AND json_extract(json,'$.materialId')=old.id;
   END;`);
-  if(store.contentEncryption.enabled)this.transaction(()=>{
-   for(const row of db.prepare("SELECT id,identity,json FROM owner_questions WHERE json_extract(json,'$.private') LIKE 'json:%'").all() as Row[]){const value=this.decode(row);this.save(value.record,value.stored.installationEpoch);}
-  });
  }
  register(provider:OwnerQuestionProvider){
   ownerQuestionProviderInstallationSchema.parse({id:provider.id,version:provider.version,installationEpoch:provider.installationEpoch});

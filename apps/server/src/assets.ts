@@ -1,11 +1,11 @@
 import {installSchemaPlan} from './schema-installation.js';
 import {assetSchemaInstallation,assetReferenceSchemaInstallations} from './asset-evidence-schema.js';
-import {createHash,createDecipheriv,randomUUID} from 'node:crypto';
-import {existsSync,readFileSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
+import {createHash,randomUUID} from 'node:crypto';
+import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
-import {privateDirectory,privateFile} from './private-storage.js';
+import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,writeContentFile} from './private-storage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {prepareAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine,type AssetPart} from './asset-part-metadata.js';
@@ -41,7 +41,7 @@ export class AssetStore {
  retained(hash:string){
   const asset=this.get(hash);
   if(asset.parts!==Math.ceil(asset.bytes/FILE_PART_BYTES))return false;
-  for(let part=0;part<asset.parts;part++)if(!this.store.contentEncryption.exists(join(this.directory,hash,String(part))))return false;
+  for(let part=0;part<asset.parts;part++)if(!contentFileExists(join(this.directory,hash,String(part))))return false;
   return true;
  }
  hold(hash:string){const id=randomUUID();this.store.db.prepare('INSERT INTO asset_pins VALUES(?,?,?)').run(id,hash,Date.now()+86400000);return ()=>{this.store.db.prepare('DELETE FROM asset_pins WHERE id=?').run(id);};}
@@ -63,14 +63,11 @@ export class AssetStore {
    const input=openSync(join(staging,'input-parts'),'wx',0o600);let count=0;
    try{for(const part of parts){signal?.throwIfAborted();if(part.part!==count||!Number.isSafeInteger(part.part)||!Number.isSafeInteger(part.bytes)||part.bytes!==Math.min(FILE_PART_BYTES,expectedBytes-count*FILE_PART_BYTES)||!/^[a-f0-9]{64}$/.test(part.hash))throw new StoreError('Invalid asset part',409);writeAssetPart(input,part);count++;}fsyncSync(input);}finally{closeSync(input);}
    if(count!==Math.ceil(expectedBytes/FILE_PART_BYTES))throw new StoreError('Invalid asset part count',409);
-   const encryption=this.store.contentEncryption;
-   const enabled=encryption.enabled;
-   const result=await prepareAsset({directory,staging,destinationRoot:this.directory,hash:expectedHash,bytes:expectedBytes,partBytes:FILE_PART_BYTES,encryption:{enabled,key:encryption.key?.toString('hex')}},signal);
+   const result=await prepareAsset({directory,staging,destinationRoot:this.directory,hash:expectedHash,bytes:expectedBytes,partBytes:FILE_PART_BYTES},signal);
    signal?.throwIfAborted();
    const actualHash=result.hash;if(!/^[a-f0-9]{64}$/.test(actualHash)||expectedHash&&actualHash!==expectedHash||result.parts!==count)throw new StoreError('Asset checksum mismatch',409);
    if(actualHash!==initialHash){const releaseInitial=release;release=this.hold(actualHash);releaseInitial();}
    const destination=join(this.directory,actualHash);
-   if(encryption.enabled!==enabled)throw new StoreError('Content storage settings changed; retry commit',409);
    // Another writer or conversion may have changed the destination while the
    // worker ran. Retry, rather than synchronously scanning it on the HTTP thread.
    if(existsSync(destination)){
@@ -101,7 +98,7 @@ export class AssetStore {
   const digest=createHash('sha256');let size=0,part=0,pending=Buffer.alloc(0);const metadataPath=join(staging,'verified-parts');let metadataFd:number|undefined=openSync(metadataPath,'wx',0o600);
   // A single stored part has the same checksum as the complete asset.
   const singlePart=expectedBytes>0&&expectedBytes<=FILE_PART_BYTES;
-  const write=(bytes:Buffer)=>{if(!singlePart)writeAssetPart(metadataFd!,{part,hash:hashOf(bytes),bytes:bytes.length});this.store.contentEncryption.write(join(staging,String(part++)),bytes);};
+  const write=(bytes:Buffer)=>{if(!singlePart)writeAssetPart(metadataFd!,{part,hash:hashOf(bytes),bytes:bytes.length});writeContentFile(join(staging,String(part++)),bytes);};
   try{
    for(const chunk of chunks){
     if(!Buffer.isBuffer(chunk)||size+chunk.length>expectedBytes)throw new StoreError('Asset exceeds declared size',409);
@@ -128,7 +125,7 @@ export class AssetStore {
    return {hash,bytes:size,parts:part,format:'chunks',release:release!};
   }finally{if(metadataFd!==undefined)closeSync(metadataFd);rmSync(staging,{recursive:true,force:true});}
  }
- private part(asset:Asset,index:number){this.directories();const parent=join(this.directory,asset.hash);privateDirectory(parent);const path=join(parent,String(index)),selected=existsSync(path+'.plain')?path+'.plain':path+'.aes';privateFile(selected);if(statSync(selected).size>FILE_PART_BYTES+28)throw new StoreError('Asset part exceeds request resources',500);const bytes=this.store.contentEncryption.read(path);const expected=this.store.db.prepare('SELECT checksum FROM asset_parts WHERE hash=? AND part=?').get(asset.hash,index);if(expected&&hashOf(bytes)!==expected.checksum)throw new StoreError('Asset checksum mismatch',500);return bytes;}
+ private part(asset:Asset,index:number){this.directories();const parent=join(this.directory,asset.hash);privateDirectory(parent);const path=join(parent,String(index)),plain=path+'.plain';if(existsSync(plain)){privateFile(plain);if(statSync(plain).size>FILE_PART_BYTES)throw new StoreError('Asset part exceeds request resources',500);}const bytes=readContentFile(path);const expected=this.store.db.prepare('SELECT checksum FROM asset_parts WHERE hash=? AND part=?').get(asset.hash,index);if(expected&&hashOf(bytes)!==expected.checksum)throw new StoreError('Asset checksum mismatch',500);return bytes;}
  verify(asset:Asset){const digest=createHash('sha256');let total=0;for(const bytes of this.parts(asset)){total+=bytes.length;digest.update(bytes);}if(total!==asset.bytes||digest.digest('hex')!==asset.hash)throw new StoreError('Asset checksum mismatch',500);}
  private *parts(asset:Asset){for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
  *bytes(hash:string,start=0,end?:number):Generator<Buffer>{
@@ -145,11 +142,16 @@ export class AssetStore {
   try{
   this.store.db.prepare('DELETE FROM asset_pins WHERE expires<=?').run(now);
   let removed=0;
+  const assertNoAesDir=(dir:string)=>{
+   if(!existsSync(dir))return;
+   if(readdirSync(dir).some(entry=>entry.endsWith('.aes')))throw new StoreError(LEGACY_ENCRYPTION_ERROR,409);
+  };
   for(const row of this.store.db.prepare('SELECT * FROM assets a WHERE NOT EXISTS(SELECT 1 FROM asset_references r WHERE r.hash=a.hash) AND NOT EXISTS(SELECT 1 FROM asset_pins p WHERE p.hash=a.hash)').all() as Asset[]){
    this.get(row.hash);
-   this.store.db.prepare('DELETE FROM assets WHERE hash=?').run(row.hash);rmSync(join(this.directory,row.hash),{recursive:true,force:true});removed++;
+   const assetDir=join(this.directory,row.hash);assertNoAesDir(assetDir);
+   this.store.db.prepare('DELETE FROM assets WHERE hash=?').run(row.hash);rmSync(assetDir,{recursive:true,force:true});removed++;
   }
-  for(const name of readdirSync(this.directory))if(/^[a-f0-9]{64}(?:\.[a-f0-9-]+\.tmp)?$/.test(name)&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)&&!this.store.db.prepare('SELECT 1 FROM asset_pins WHERE hash=?').get(name.split('.')[0])){const path=join(this.directory,name);if(/^[a-f0-9]{64}$/.test(name)||now-statSync(path).mtimeMs>3600000)rmSync(path,{recursive:true,force:true});}
+  for(const name of readdirSync(this.directory))if(/^[a-f0-9]{64}(?:\.[a-f0-9-]+\.tmp)?$/.test(name)&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)&&!this.store.db.prepare('SELECT 1 FROM asset_pins WHERE hash=?').get(name.split('.')[0])){const path=join(this.directory,name);if(/^[a-f0-9]{64}$/.test(name)||now-statSync(path).mtimeMs>3600000){assertNoAesDir(path);rmSync(path,{recursive:true,force:true});}}
   if(own)db.exec('COMMIT');
   const liveAssets=new Set((this.store.db.prepare('SELECT hash FROM assets').all() as {hash:string}[]).map(row=>row.hash));
   purgeThumbnailCache(join(this.store.directory,'cache','thumbnails'),'a',liveAssets);

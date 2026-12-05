@@ -8,7 +8,7 @@ import {installSchemaPlan} from './schema-installation.js';
 import {importUploadsSchemaInstallation} from './import-schema.js';
 import {ArchivedFileStore,archiveRelativePath} from './archived-files.js';
 import {FILE_MAX_BYTES,FILE_PART_RECEIPTS} from '@mote/shared';
-import {privateDirectory} from './private-storage.js';
+import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
 import {UploadHttpProtection} from './local-rate-limits.js';
 const PART=4*1024*1024;
 const manifestSchema=z.object({id:z.string().uuid().optional(),name:z.string().min(1).max(1000),sizeBytes:z.number().int().safe().min(0).max(FILE_MAX_BYTES),mimeType:z.string().max(200).optional()}).strict();
@@ -33,7 +33,7 @@ export class ImportUploads {
  status(id:string,afterPart=-1){this.assertOpen();if(!Number.isSafeInteger(afterPart)||afterPart< -1)throw new StoreError('Invalid upload receipt cursor');const value=this.load(id),rows=this.store.db.prepare('SELECT part,bytes,hash FROM import_upload_parts WHERE upload_id=? AND part>? ORDER BY part LIMIT ?').all(id,afterPart,FILE_PART_RECEIPTS+1),parts=rows.slice(0,FILE_PART_RECEIPTS);return {id,partBytes:PART,fileId:value.fileId,parts,nextPart:rows.length>FILE_PART_RECEIPTS?Number(parts.at(-1)!.part):null};}
  part(id:string,part:number,bytes:Buffer){this.assertOpen();const manifest=this.load(id),expected=Math.min(PART,manifest.sizeBytes-part*PART);if(!Buffer.isBuffer(bytes)||!Number.isSafeInteger(part)||part<0||part>=Math.ceil(manifest.sizeBytes/PART)||!Number.isSafeInteger(part*PART)||bytes.length!==expected)throw new StoreError('Invalid import part');
   const hash=sha256(bytes),prior=this.store.db.prepare('SELECT hash FROM import_upload_parts WHERE upload_id=? AND part=?').get(id,part);if(prior){if(prior.hash!==hash)throw new StoreError('Import part conflicts',409);return {part,bytes:bytes.length,hash};}if(manifest.fileId)throw new StoreError('Upload already committed',409);
-  const directory=join(this.directory,id);privateDirectory(directory);this.store.contentEncryption.write(join(directory,String(part)),bytes);this.store.db.prepare('INSERT INTO import_upload_parts VALUES(?,?,?,?)').run(id,part,bytes.length,hash);return {part,bytes:bytes.length,hash};
+  const directory=join(this.directory,id);privateDirectory(directory);writeContentFile(join(directory,String(part)),bytes);this.store.db.prepare('INSERT INTO import_upload_parts VALUES(?,?,?,?)').run(id,part,bytes.length,hash);return {part,bytes:bytes.length,hash};
  }
  close():Promise<void>{return this.closingTask??=(async()=>{this.closed=true;this.closing.abort();await Promise.allSettled([...this.pending.values()]);})();}
  async commit(id:string,signal?:AbortSignal){this.assertOpen();const prior=this.pending.get(id)??Promise.resolve(),next=prior.catch(()=>{}).then(()=>this.commitOnce(id,signal));this.pending.set(id,next);try{return await next;}finally{if(this.pending.get(id)===next)this.pending.delete(id);}}
@@ -41,8 +41,8 @@ export class ImportUploads {
  private async commitOnce(id:string,signal?:AbortSignal){const cancellation=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);cancellation.throwIfAborted();const manifest=this.load(id);if(manifest.fileId){const file=this.files.get(manifest.fileId);await this.releaseParts(id);return file;}
   const count=Number(this.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n);if(count!==Math.ceil(manifest.sizeBytes/PART))throw new StoreError('Import upload incomplete',409);
   const parts=this.store.db.prepare('SELECT part,bytes,hash FROM import_upload_parts WHERE upload_id=? ORDER BY part').iterate(id) as Iterable<{part:number;bytes:number;hash:string}>;
-  const store=this.store,directory=this.directory;
-  function* buffers(){let index=0;for(const part of parts){if(Number(part.part)!==index)throw new StoreError('Missing import part',409);const bytes=store.contentEncryption.read(join(directory,id,String(index++)));if(bytes.length!==part.bytes||sha256(bytes)!==part.hash)throw new StoreError('Import checksum mismatch',409);yield bytes;}}
+  const directory=this.directory;
+  function* buffers(){let index=0;for(const part of parts){if(Number(part.part)!==index)throw new StoreError('Missing import part',409);const bytes=readContentFile(join(directory,id,String(index++)));if(bytes.length!==part.bytes||sha256(bytes)!==part.hash)throw new StoreError('Import checksum mismatch',409);yield bytes;}}
   // A single part is bounded at 4 MiB; larger originals use the shared worker.
   const file=manifest.sizeBytes<=PART?this.files.putParts({name:manifest.name,mimeType:manifest.mimeType},buffers(),manifest.sizeBytes):await this.files.putUpload({name:manifest.name,mimeType:manifest.mimeType},join(directory,id),parts,manifest.sizeBytes,cancellation,()=>{this.load(id);});
   cancellation.throwIfAborted();this.load(id);

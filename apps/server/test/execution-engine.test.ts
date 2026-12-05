@@ -44,7 +44,7 @@ test('a coordinator can yield a queued child while its pool is full and the sche
 });
 
 test('cancellation facts project an unexecuted obligation once without acquiring model authority',async t=>{
- const {engine,store}=await fixture(t,{contentEncryptionEnabled:true,dataKey:'7'.repeat(64)}),operations=new Operations(store);let captures=0,executions=0;
+ const {engine,store}=await fixture(t,{}),operations=new Operations(store);let captures=0,executions=0;
  engine.bindModelAuthority({captureStep:()=>{captures++;},assertStep:()=>{},commitStep:(_step,task)=>task(),runStep:(_step,task,signal)=>task(signal)});
  const input={id:'generated-withdrawn-unit',operationId:'generated-parent',kind:'delegation.unit.generated',pool:'delegated-agents',input:{unitId:'generated-withdrawn-unit'}};
  const cancelled=engine.recordCancellation(input);assert.equal(cancelled.state,'cancelled');assert.equal(cancelled.attempts,0);assert.equal(captures,0);
@@ -56,7 +56,7 @@ test('cancellation facts project an unexecuted obligation once without acquiring
 });
 
 test('cancellation facts propagate projection write errors and roll back their execution record',async t=>{
- const {engine,store}=await fixture(t,{contentEncryptionEnabled:true,dataKey:'7'.repeat(64)}),input={id:'generated-cancellation-write',operationId:'generated-parent',kind:'delegation.unit.generated',pool:'delegated-agents',input:{unitId:'generated-cancellation-write'}};
+ const {engine,store}=await fixture(t,{}),input={id:'generated-cancellation-write',operationId:'generated-parent',kind:'delegation.unit.generated',pool:'delegated-agents',input:{unitId:'generated-cancellation-write'}};
  store.db.exec("CREATE TEMP TRIGGER generated_cancellation_write BEFORE INSERT ON execution_operation_steps BEGIN SELECT RAISE(ABORT,'generated cancellation projection failure'); END");
  assert.throws(()=>engine.recordCancellation(input),/generated cancellation projection failure/);assert.equal(store.db.isTransaction,false);assert.equal(engine.get(input.id),undefined);assert.equal(store.db.prepare('SELECT count(*) n FROM operation_progress WHERE id=?').get(input.operationId)!.n,0);
  store.db.exec('DROP TRIGGER generated_cancellation_write');engine.recordCancellation(input);assert.equal(new Operations(store).detail(input.operationId).operation.state,'cancelled');

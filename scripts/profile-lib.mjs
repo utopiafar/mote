@@ -12,6 +12,7 @@ import {safePluginBackupPath} from './plugin-memory-backup.mjs';
 import {safeNativeApplicationBackupPath,nativeApplicationBackup} from './native-application-backup.mjs';
 import { validateTunnel, tunnelTokenPath, dockerTunnelUser, removeTunnelSidecars, assertTunnelToken } from './tunnel-lib.mjs';
 import { logRetentionFromDocument, MiB } from '../apps/server/src/log-retention-config.mjs';
+import { LEGACY_ENCRYPTION_ERROR, hasLegacyEncryptedSqliteState } from '../apps/server/src/legacy-encryption-check.mjs';
 import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,assertDockerMediaRuntime,dockerMediaRoles} from './docker-media.mjs';
 import {DEPLOYMENT_CONTRACT_VERSION,validateDeploymentContract} from './deployment-contract.mjs';
 
@@ -89,7 +90,7 @@ function connectionValues(document, baseDir) {
   const server = document.server ?? {}, storage = document.storage ?? {}, models = document.models ?? {}, diagnostics = document.diagnostics ?? {}, media = document.media ?? {};
   const model = models.deployment ?? {}, embedding = models.embedding ?? {}, tls = server.tls ?? {}, limits = logRetentionFromDocument(document);
   return { MOTE_TOKEN: server.token ?? '', MOTE_PROFILE: server.profile ?? 'default', MOTE_PORT: String(server.port ?? 47832), MOTE_HOST: server.host ?? '127.0.0.1', MOTE_PUBLIC_URL: server.publicUrl ?? '',
-    MOTE_DATA_DIR: storage.dataDir ?? './data', MOTE_DATA_KEY: storage.dataKey ?? '', MOTE_CONTENT_ENCRYPTION: storage.contentEncryptionEnabled ? '1' : '0',
+    MOTE_DATA_DIR: storage.dataDir ?? './data',
     MOTE_MODEL: model.model ?? '', MOTE_MODEL_API_KEY: model.apiKey ?? '', MOTE_MODEL_BASE_URL: model.baseUrl ?? '', MOTE_EMBEDDING_MODEL: embedding.model ?? '', MOTE_EMBEDDING_API_KEY: embedding.apiKey ?? '', MOTE_EMBEDDING_BASE_URL: embedding.baseUrl ?? '',
     MOTE_LOG_DIR: diagnostics.directory ?? './logs', MOTE_LOG_MAX_MB: String(limits.maxBytes / MiB), MOTE_LOG_MAX_ENTRIES: String(limits.maxEntries), MOTE_AGENT_TRACE_ENABLED: diagnostics.traceEnabled ? '1' : '0',
     MOTE_MAX_EXPORT_MB: String((storage.maxExportBytes ?? 64 * 1024 * 1024) / 1024 / 1024),
@@ -160,7 +161,7 @@ export function effectiveConfiguration(p) {
     ...(p.meta.runtime==='docker'?{image:{reference:p.meta.image,...dockerMediaSelection(p)}}:{}),
     document: redacted,
     listener: { host: p.document.server.host, port: p.port, publishedUrl: p.url, publicUrl: redacted.server?.publicUrl || null },
-    storage: { kind: p.document.storage.kind, source: p.document.storage.source, mount: p.document.storage.mount || null, logPath: p.env.MOTE_LOG_DIR, dataKeyConfigured: Boolean(p.env.MOTE_DATA_KEY) },
+    storage: { kind: p.document.storage.kind, source: p.document.storage.source, mount: p.document.storage.mount || null, logPath: p.env.MOTE_LOG_DIR },
     credentials: { accessTokenConfigured: Boolean(p.env.MOTE_TOKEN), modelKeyConfigured: Boolean(p.env.MOTE_MODEL_API_KEY), embeddingKeyConfigured: Boolean(p.env.MOTE_EMBEDDING_API_KEY) },
     diagnostics: effectiveLogRetention(p),
     models: { model: p.env.MOTE_MODEL || '', endpoint: redacted.models?.deployment?.baseUrl ?? '', embeddingModel: p.env.MOTE_EMBEDDING_MODEL || '', embeddingEndpoint: redacted.models?.embedding?.baseUrl ?? '' },
@@ -489,31 +490,12 @@ export async function backupProfile(p, out, { instance } = {}) {
       // A stopped container's PID namespace is unrelated to host PIDs. Remove only the copied lock.
       await rm(join(stage, 'server.pid'), { force: true }); source = stage;
     }
-    await execute(process.execPath, [join(repository, 'scripts/backup.ts'), '--data', source, '--out', destination,'--profile-lock',join(await realpath(p.directory),'lifecycle.lock'),...(instance?['--mote-backup-instance='+instance]:[])], { env: isolatedEnvironment(p,{...(p.env.MOTE_DATA_KEY?{MOTE_DATA_KEY:p.env.MOTE_DATA_KEY}:{}),...(process.env.MOTE_DEPLOY_DOCKER_CLI==='1'?{MOTE_DEPLOY_DOCKER_CLI:'1'}:{})}) });
+    await execute(process.execPath, [join(repository, 'scripts/backup.ts'), '--data', source, '--out', destination,'--profile-lock',join(await realpath(p.directory),'lifecycle.lock'),...(instance?['--mote-backup-instance='+instance]:[])], { env: isolatedEnvironment(p,{...(process.env.MOTE_DEPLOY_DOCKER_CLI==='1'?{MOTE_DEPLOY_DOCKER_CLI:'1'}:{})}) });
     return destination;
   } finally { if (stage) await rm(stage, { recursive: true, force: true }); }
 }
 async function sha(path) { const hash = createHash('sha256'); for await (const chunk of createReadStream(path)) hash.update(chunk); return hash.digest('hex'); }
-/** The original content key stays outside the archive. Only the profile owner
- * reads this fixed private file; it is never printed or passed as an argument. */
-export async function profileContentKey(p){
-  if(p.env.MOTE_DATA_KEY){if(!/^[a-f0-9]{64}$/i.test(p.env.MOTE_DATA_KEY))throw Error('Invalid original content key');return p.env.MOTE_DATA_KEY;}
-  let path,temporary;
-  try{
-    if(p.meta.runtime==='docker'){
-      const ids=(await execute('docker',['ps','--all','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+p.project,'--filter','label=com.docker.compose.service=mote'],{capture:true})).split(/\s+/).filter(Boolean);
-      if(!ids.length)return;if(ids.length!==1||!/^[a-f0-9]{64}$/.test(ids[0]))throw Error('Cannot identify the profile content-key owner');
-      const generated=join(await realpath(p.directory),'generated'),folder=await lstat(generated);if(!folder.isDirectory()||folder.isSymbolicLink()||await realpath(generated)!==generated)throw Error('Profile generated directory must be an ordinary directory');
-      temporary=join(generated,'.backup-key-'+randomUUID());path=temporary;
-      try{await execute('docker',['cp',ids[0]+':/data/content-key',path],{capture:true,failureCode:output=>/Could not find the file \/data\/content-key in container/.test(output)?'ENOENT':undefined});}
-      catch(error){if(error.code==='ENOENT')return;throw error;}
-    }else path=join(await realpath(p.dataDir),'content-key');
-    const info=await lstat(path);if(!info.isFile()||info.nlink!==1||(info.mode&0o077)!==0||process.getuid&&info.uid!==process.getuid()||await realpath(path)!==path)throw Error('Original content key must be a private owned regular file');
-    const value=(await readFile(path,'utf8')).trim();if(!/^[a-f0-9]{64}$/i.test(value))throw Error('Invalid original content key');return value;
-  }catch(error){if(error.code==='ENOENT')return;throw error;}
-  finally{if(temporary)await rm(temporary,{force:true});}
-}
-export async function verifiedBackup(backup,{dataKey}={}) {
+export async function verifiedBackup(backup) {
   const requested=resolve(backup),rootInfo=await lstat(requested);if(!rootInfo.isDirectory()||rootInfo.isSymbolicLink())throw Error('Backup root must be an ordinary directory');
   const directory = await realpath(requested);
   const manifestPath = join(directory, 'backup-manifest.json');
@@ -523,8 +505,13 @@ export async function verifiedBackup(backup,{dataKey}={}) {
   if (manifest.version !== 1 || !manifest.checksums || !Object.hasOwn(manifest.checksums, 'mote.sqlite')) throw Error('Invalid backup manifest');
   if (manifest.storageEpoch !== 7) throw Error('Unsupported backup storage epoch; restore older backups with their matching older binary');
   for (const [name, hash] of Object.entries(manifest.checksums)) {
-    const part=/^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)(?:\.plain|\.aes)$/.exec(name);
-    const sourceBatch=/^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}(?:\.plain|\.aes)$/.test(name);
+    const legacyAes =
+      /^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)\.aes$/.test(name) ||
+      /^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}\.aes$/.test(name) ||
+      /^native-applications\/[a-f0-9]{64}\/generations\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/(manifest|0|[1-9][0-9]*)\.aes$/.test(name);
+    if (legacyAes) throw Error(LEGACY_ENCRYPTION_ERROR);
+    const part=/^files\/objects\/[a-f0-9]{64}\/(0|[1-9][0-9]*)\.plain$/.exec(name);
+    const sourceBatch=/^source-archive\/[a-f0-9]{64}\/[a-f0-9]{64}\.plain$/.test(name);
     if (!(name === 'mote.sqlite' || sourceBatch || (part && Number.isSafeInteger(Number(part[1])) && Number.isSafeInteger(Number(part[1])*4*1024*1024)) || safePluginBackupPath(name)||safeNativeApplicationBackupPath(name)) || !/^[a-f0-9]{64}$/.test(hash)) throw Error('Unsafe backup manifest entry');
     const info = await lstat(join(directory, name));
     if (!info.isFile() || info.nlink !== 1 || (await realpath(join(directory, name))) !== join(directory, name)) throw Error('Backup links are not allowed');
@@ -534,28 +521,29 @@ export async function verifiedBackup(backup,{dataKey}={}) {
   try {
     const settings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get();
     if (!settings || db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value !== '7') throw Error('Unsupported backup database epoch; existing destination data was not changed');
+    if (hasLegacyEncryptedSqliteState(db)) throw Error(LEGACY_ENCRYPTION_ERROR);
     const referenced=db.prepare('SELECT a.hash,a.parts,a.format FROM assets a WHERE a.hash IN (SELECT hash FROM asset_references)');
     for(const asset of referenced.iterate()){
       if(!/^[a-f0-9]{64}$/.test(asset.hash)||asset.format!=='chunks'||!Number.isSafeInteger(asset.parts)||asset.parts<0||asset.parts>Math.ceil(Number.MAX_SAFE_INTEGER/(4*1024*1024)))throw Error('Invalid backup asset metadata');
       for(let part=0;part<asset.parts;part++){
-        const path=`files/objects/${asset.hash}/${part}`,plain=Object.hasOwn(manifest.checksums,path+'.plain'),encrypted=Object.hasOwn(manifest.checksums,path+'.aes');
-        if(plain===encrypted)throw Error('Backup manifest does not match referenced asset parts');
+        const path=`files/objects/${asset.hash}/${part}.plain`;
+        if(!Object.hasOwn(manifest.checksums,path))throw Error('Backup manifest does not match referenced asset parts');
       }
     }
     const selected=db.prepare('SELECT a.parts FROM assets a WHERE a.hash=? AND a.hash IN (SELECT hash FROM asset_references)');
     for(const name of Object.keys(manifest.checksums)){
-      const part=/^files\/objects\/([a-f0-9]{64})\/(0|[1-9][0-9]*)(?:\.plain|\.aes)$/.exec(name);if(!part)continue;
+      const part=/^files\/objects\/([a-f0-9]{64})\/(0|[1-9][0-9]*)\.plain$/.exec(name);if(!part)continue;
       const asset=selected.get(part[1]);if(!asset||Number(part[2])>=asset.parts)throw Error('Backup contains an undeclared asset part');
     }
-    const nativeApplications=await nativeApplicationBackup(directory,db,{dataKey});
+    const nativeApplications=await nativeApplicationBackup(directory,db);
     if(nativeApplications.controls.some(row=>row.value.writer!==undefined)||nativeApplications.paths.some(path=>!Object.hasOwn(manifest.checksums,path))||Object.keys(manifest.checksums).some(path=>safeNativeApplicationBackupPath(path)&&!nativeApplications.paths.includes(path)))throw Error('Backup native application files do not match their retained control facts');
   } finally { db.close(); }
   return { directory, names: Object.keys(manifest.checksums), checksums: manifest.checksums };
 }
 /** Shared offline restore preparation. Callers own and remove the returned
  * stage; no Central/application is started and no active vault is changed. */
-export async function prepareBackupRestore(backup,parent,{dataKey}={}) {
-  const checked = await verifiedBackup(backup,{dataKey});
+export async function prepareBackupRestore(backup,parent) {
+  const checked = await verifiedBackup(backup);
   const stage = join(parent, `.mote-restore-${randomUUID()}`); await mkdir(join(stage, 'blobs'), { recursive: true, mode: 0o700 });
   try {
     for (const name of checked.names) {
@@ -567,10 +555,9 @@ export async function prepareBackupRestore(backup,parent,{dataKey}={}) {
     return {stage,checked};
   }catch(error){await rm(stage,{recursive:true,force:true});throw error;}
 }
-export async function restoreProfile(p, backup,{dataKey}={}) {
+export async function restoreProfile(p, backup) {
   await assertDeploymentCompatible(p);
-  dataKey??=await profileContentKey(p);
-  const {stage,checked}=await prepareBackupRestore(backup,p.meta.runtime==='native'?dirname(p.dataDir):p.directory,{dataKey});
+  const {stage,checked}=await prepareBackupRestore(backup,p.meta.runtime==='native'?dirname(p.dataDir):p.directory);
   try {
     if (p.meta.runtime === 'docker') {
       const existing = (await compose(p, ['ps', '--all', '--quiet', 'mote'], { capture: true })).trim();

@@ -69,8 +69,6 @@
   "日历 · {0}": "Calendario · {0}",
   "Google 日历已连接。返回 Mote 选择需要同步的日历。": "Google Calendar conectado. Vuelve a Mote y selecciona los calendarios a sincronizar.",
   "授权未完成或已过期。返回 Mote 重新连接 Google 日历。": "Autorización incompleta o vencida. Vuelve a Mote y reconecta Google Calendar.",
-  "批量解密期间，等待完成或取消后再修改加密设置": "Espera a que termine el descifrado masivo o cancélalo antes de cambiar el cifrado",
-  "先关闭内容加密，再批量解密已有文件": "Desactiva el cifrado de contenido antes de descifrar los archivos existentes",
   "模型未返回可验证的回答，重试或检查模型配置。": "El modelo no devolvió una respuesta verificable. Reintenta o revisa la configuración del modelo.",
   "模型返回的回答格式不完整或无效，重试。": "Formato de respuesta del modelo incompleto o no válido. Reintenta.",
   "模型返回的回答或引用列表格式无效，重试。": "La respuesta o la lista de citas del modelo tiene un formato no válido. Reintenta.",

@@ -42,8 +42,7 @@ storage:
 | `actions.enabled/timeZone` | 运行时应用；设备授权仍在领域数据库 |
 | `memory` | 新接纳窗口使用新设置；在途窗口保留快照，历史授权不扩大 |
 | `server`、`updates`、`media`、`models.embedding/codex`、模块/OAuth/MCP配置 | 需要重启；保存不自动重启或部署Worker |
-| `storage.dataDir/dataKey` | 需要明确的数据搬迁或密钥处理；保存不移动数据、不转换密文 |
-| `storage.contentEncryptionEnabled` | 改变后续内容写入；旧对象保持原格式并可读 |
+| `storage.dataDir` | 需要明确的数据搬迁；保存不移动数据 |
 | 其他`storage`启动参数 | 容量、保留周期及导出预算需重启 |
 
 完整字段、默认值和生效元数据以[配置注册](../apps/server/src/config.ts)和已认证配置视图为准。

@@ -137,9 +137,9 @@ try {
   const entries = await readdir(snapshot); assert.deepEqual(entries.sort(), ['backup-manifest.json', 'files', 'mote.sqlite']);
   const manifest = JSON.parse(await readFile(join(snapshot, 'backup-manifest.json'), 'utf8'));
   assert.ok(Object.hasOwn(manifest.checksums, 'mote.sqlite')); assert.ok(Object.keys(manifest.checksums).length >= 2, 'Backup includes the database and encrypted evidence; formal Material assets may add objects');
-  const blob = Object.keys(manifest.checksums).find(name => name.startsWith('files/objects/') && name.endsWith('/0.aes'));
-  assert.notDeepEqual(await readFile(join(snapshot, blob)), image, 'Encrypted stored blob must not become plaintext in backup');
-  const restored = await initializeFixture(restoreHome, 'test', { dataKey: dev.env.MOTE_DATA_KEY }); profiles.push(restored);
+  const blob = Object.keys(manifest.checksums).find(name => name.startsWith('files/objects/') && name.endsWith('/0.plain'));
+  assert.deepEqual(await readFile(join(snapshot, blob)), image, 'Stored plain blob preserves original image bytes');
+  const restored = await initializeFixture(restoreHome, 'test'); profiles.push(restored);
   // An unrelated central process's vault lock also prevents restore, even without our process.json.
   await writeFile(join(restored.dataDir, 'server.pid'), String(process.pid));
   await cli(restoreHome, 'test', 'restore', ['--from', snapshot], { fail: true }); await rm(join(restored.dataDir, 'server.pid'));

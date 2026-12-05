@@ -311,7 +311,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   const service=imageService!;
   // The vault owns content storage and its storage transport; this assembly
   // only wires the already-prepared activation into the shared route table.
-  contributeDomainRoutes(backendContext,{'mote.storage':vaultStorageRoutes(()=>bootstrap.vault.contentStorage,{archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,memoryBackup,files,indexer,store})});
+  contributeDomainRoutes(backendContext,{'mote.storage':vaultStorageRoutes({archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,memoryBackup,files,indexer,store})});
   registerImageProcessingServiceForAssembly(service,processing);
   return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:service});
 }

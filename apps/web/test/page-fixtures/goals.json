@@ -21,7 +21,6 @@
           "bytes": 0,
           "imageBytes": 0,
           "logicalBytes": 0,
-          "imagesEncrypted": false,
           "indexing": [{ "status": "text_ready", "count": 3 }]
         },
         "index": { "mode": "text", "model": null },

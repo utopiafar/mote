@@ -185,7 +185,7 @@ async function run(){
 
   const landmarks={
     archive:'.library-workspace',notes:'.notes-history',agentView:'.agent-inspector',
-    ask:'.conversation-layout',vault:'.content-storage',statistics:'.owner-maintenance-page',
+    ask:'.conversation-layout',vault:'.owner-maintenance-page',statistics:'.owner-maintenance-page',
     sourceCatalog:'.discovery-source-catalog',sources:'.connections-overview',lark:'.final-source-connector',
     imports:'.imports-page',activity:'.activity-centre',actions:'.actions-page',processing:'.processing-centre',
     extensions:'.plugin-center',usage:'.usage-page',insights:'.insights-page',settings:'.server-settings',

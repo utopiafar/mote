@@ -79,12 +79,12 @@ test('backup containment rejects dot-dot names and symlink aliases into the acti
 }));
 
 test('backup includes private file originals, excludes workspaces, and restores checksum-verified files',async()=>fixture(async directory=>{
-  const {source}=await vault(directory),out=join(directory,'snapshot'),original=Buffer.from('synthetic encrypted-looking original'),hash=createHash('sha256').update(original).digest('hex');
-  await currentAsset(source,hash,[original],['.aes']);await writeFile(join(source,'files','unreferenced'),'do not copy');
+  const {source}=await vault(directory),out=join(directory,'snapshot'),original=Buffer.from('synthetic plain original'),hash=createHash('sha256').update(original).digest('hex');
+  await currentAsset(source,hash,[original],['.plain']);await writeFile(join(source,'files','unreferenced'),'do not copy');
   await mkdir(join(source,'imports','synthetic'),{recursive:true});await writeFile(join(source,'imports','synthetic','script.mjs'),'throw new Error("synthetic generated script")');
   const job={id:'synthetic',status:'importing',workspace:join(source,'imports','synthetic'),inputs:[{path:join(source,'imports','synthetic','input.txt')}],captureIds:['retained-evidence-id'],progress:{total:2,processed:1,imported:1,duplicates:0},preview:{count:2},manifestHash:'old-manifest'};
   const db=new DatabaseSync(join(source,'mote.sqlite'));db.exec('CREATE TABLE import_jobs(id TEXT PRIMARY KEY,json TEXT)');db.prepare('INSERT INTO import_jobs VALUES(?,?)').run('synthetic',JSON.stringify(job));db.close();
-  const file=`files/objects/${hash}/0.aes`;
+  const file=`files/objects/${hash}/0.plain`;
   await backup(source,out);assert.deepEqual((await readdir(out)).sort(),['backup-manifest.json','files','mote.sqlite']);assert.deepEqual(await readdir(join(out,'files')),['objects']);
   assert.equal((await stat(join(out,'files'))).mode&0o777,0o700);assert.equal((await stat(join(out,file))).mode&0o777,0o600);
   const checked=await verifiedBackup(out);assert.ok(checked.names.includes(file));
@@ -102,9 +102,9 @@ test('backup rejects unsafe file-original hashes and links just as it rejects im
   const file=join(source,'files','objects',hash,'0.plain');await rm(file);await writeFile(join(source,'secret'),'synthetic token');await symlink(join(source,'secret'),file);await assert.rejects(backup(source,join(directory,'linked-file')),/links and special files/);
 }));
 
-test('backup preserves current plain/encrypted chunks and processing history while recovering only interrupted stages',async()=>fixture(async directory=>{
+test('backup preserves current plain chunks and processing history while recovering only interrupted stages',async()=>fixture(async directory=>{
   const {source}=await vault(directory),out=join(directory,'snapshot'),hash='b'.repeat(64),original=Buffer.from('synthetic sealed import bytes'),parts=[Buffer.from('synthetic sealed part zero'),Buffer.from('synthetic sealed part one')];
-  const originalHash=createHash('sha256').update(original).digest('hex');await currentAsset(source,originalHash,[original],['.aes']);await currentAsset(source,hash,parts,['.plain','.aes']);
+  const originalHash=createHash('sha256').update(original).digest('hex');await currentAsset(source,originalHash,[original],['.plain']);await currentAsset(source,hash,parts,['.plain','.plain']);
   await mkdir(join(source,'files','uploads','pending'),{recursive:true});await writeFile(join(source,'files','uploads','pending','0'),'uncommitted staging');
   await writeFile(join(source,'file-processing.json'),'synthetic processing credentials');
   const db=new DatabaseSync(join(source,'mote.sqlite'));
@@ -120,12 +120,12 @@ test('backup preserves current plain/encrypted chunks and processing history whi
   const insert=db.prepare('INSERT INTO file_jobs VALUES(?,?,?,?,?,?,?,?)');insert.run(...Object.values(job));insert.run('done','succeeded','succeeded','indexed',2,999,'{}','{}');insert.run('blocked','blocked','blocked','transcribe',1,555,'{}','{}');
   db.exec("INSERT INTO file_steps VALUES('running','running',2,'cached'); INSERT INTO file_steps VALUES('done','succeeded',1,'artifact')");db.close();
   await backup(source,out);const checked=await verifiedBackup(out);
-  for(const name of [`files/objects/${originalHash}/0.aes`,`files/objects/${hash}/0.plain`,`files/objects/${hash}/1.aes`])assert.ok(checked.names.includes(name));
+  for(const name of [`files/objects/${originalHash}/0.plain`,`files/objects/${hash}/0.plain`,`files/objects/${hash}/1.plain`])assert.ok(checked.names.includes(name));
   assert.deepEqual((await readdir(join(out,'files'))).sort(),['objects']);
   await assert.rejects(lstat(join(out,'file-processing.json')),{code:'ENOENT'});
   const target=join(directory,'restored'),profile={meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(directory,'absent-process.json')};await restoreProfile(profile,out);
-  assert.deepEqual(await readFile(join(target,'files','objects',originalHash,'0.aes')),original);
-  for(const [index,bytes] of parts.entries())assert.deepEqual(await readFile(join(target,'files','objects',hash,index+(index?'.aes':'.plain'))),bytes);
+  assert.deepEqual(await readFile(join(target,'files','objects',originalHash,'0.plain')),original);
+  for(const [index,bytes] of parts.entries())assert.deepEqual(await readFile(join(target,'files','objects',hash,index+'.plain')),bytes);
   for(const path of [target,join(target,'files'),join(target,'files','objects'),join(target,'files','objects',hash)])assert.equal((await stat(path)).mode&0o777,0o700);
   for(const name of checked.names)assert.equal((await stat(join(target,name))).mode&0o777,0o600);
   const restored=new DatabaseSync(join(target,'mote.sqlite'),{readOnly:true});
@@ -135,8 +135,8 @@ test('backup preserves current plain/encrypted chunks and processing history whi
   for(const table of ['file_uploads','file_parts'])assert.equal(restored.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n,0);
   assert.equal(restored.prepare('SELECT audio_ms FROM file_usage').get().audio_ms,3456);assert.equal(restored.prepare('SELECT json FROM file_artifacts').get().json,'{"preserved":true}');assert.equal(restored.prepare('SELECT json FROM file_reviews').get().json,'{"approved":true}');restored.close();
   const untouched=new DatabaseSync(join(source,'mote.sqlite'),{readOnly:true});assert.equal(untouched.prepare("SELECT state FROM file_jobs WHERE capture_id='running'").get().state,'running');assert.equal(untouched.prepare('SELECT COUNT(*) n FROM file_parts').get().n,1);untouched.close();
-  await assert.rejects(restoreProfile(profile,out),/empty data directory/);assert.deepEqual(await readFile(join(target,'files','objects',originalHash,'0.aes')),original);
-  await writeFile(join(out,'files','objects',hash,'1.aes'),'changed part');await assert.rejects(verifiedBackup(out),/checksum mismatch/);
+  await assert.rejects(restoreProfile(profile,out),/empty data directory/);assert.deepEqual(await readFile(join(target,'files','objects',originalHash,'0.plain')),original);
+  await writeFile(join(out,'files','objects',hash,'1.plain'),'changed part');await assert.rejects(verifiedBackup(out),/checksum mismatch/);
 }));
 
 test('backup rejects invalid part counts, linked parts and missing committed bytes without leaving partial output',async()=>fixture(async directory=>{
@@ -171,8 +171,8 @@ test('verified restore requires exactly the database-declared referenced parts',
   const extra=`files/objects/${hash}/1.plain`;await writeFile(join(out,extra),'generated extra');
   await writeFile(manifestPath,JSON.stringify({...manifest,checksums:{...manifest.checksums,[extra]:createHash('sha256').update('generated extra').digest('hex')}}));
   await assert.rejects(verifiedBackup(out),/undeclared asset part/);
-  const encrypted=`files/objects/${hash}/0.aes`;await writeFile(join(out,encrypted),'generated duplicate format');
-  await writeFile(manifestPath,JSON.stringify({...manifest,checksums:{...manifest.checksums,[encrypted]:createHash('sha256').update('generated duplicate format').digest('hex')}}));
-  await assert.rejects(verifiedBackup(out),/does not match referenced asset parts/);
+  const encrypted=`files/objects/${hash}/0.aes`;await writeFile(join(out,encrypted),'generated unsupported format');
+  await writeFile(manifestPath,JSON.stringify({...manifest,checksums:{...manifest.checksums,[encrypted]:createHash('sha256').update('generated unsupported format').digest('hex')}}));
+  await assert.rejects(verifiedBackup(out),/decrypt-legacy-vault\.mjs/);
   await writeFile(manifestPath,JSON.stringify(manifest));assert.ok((await verifiedBackup(out)).names.includes(path));
 }));

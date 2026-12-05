@@ -1,7 +1,7 @@
 import {timingSafeEqual} from 'node:crypto';
 import {join} from 'node:path';
 import type {ManifestContribution} from '@mote/plugin-api';
-import {configurationBootstrap,storageConfigDomain,modelsConfigDomain} from '../config.js';
+import {configurationBootstrap,modelsConfigDomain} from '../config.js';
 import {createConfigurationPlatform} from '../plugins/configuration-platform.js';
 import {createVaultPlatformAssembly} from '../plugins/vault-platform.js';
 import {plugins as platformPlugins} from '../assembly/platform.js';
@@ -40,10 +40,10 @@ export const configurationProvider:FoundationProvider<'configuration'>=Object.fr
   }});
 export const storageProvider:FoundationProvider<'storage'>=Object.freeze<FoundationProvider<'storage'>>({kind:'storage',id:'mote.vault-platform',version:'1.0.0',contribution:contribution('storage'),
   async create(context,{bootstrap,store:supplied,backgroundWorker,configService}){
-    const storage=configService.current(storageConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
+    const embedding=configService.current(modelsConfigDomain).embedding;
     // C02's trusted assembly bridge owns the actual resources. Its raw access is
     // private to this transitional root, never a published scoped write service.
-    const assembly=createVaultPlatformAssembly({dataDir:bootstrap.dataDir,dataKey:storage.dataKey||undefined,contentEncryptionEnabled:storage.contentEncryptionEnabled,
+    const assembly=createVaultPlatformAssembly({dataDir:bootstrap.dataDir,
       embeddingEnabled:Boolean(embedding.model),maintenance:Boolean(backgroundWorker)},{
       ...(supplied?{store:supplied}:{}),configService,
     });

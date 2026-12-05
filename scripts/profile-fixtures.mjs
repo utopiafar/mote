@@ -1,7 +1,7 @@
 // Shared synthetic inputs and real subprocess transport for deployment validation.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID, randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -34,7 +34,7 @@ export async function cli(home, profile, action, args = [], options = {}) {
 export async function updateEnvironment(p, values) {
   const fields = {
     MOTE_HOST: ['server.host', 'string'], MOTE_PORT: ['server.port', 'number'], MOTE_TOKEN: ['server.token', 'string'], MOTE_PUBLIC_URL: ['server.publicUrl', 'string'],
-    MOTE_DATA_DIR: ['storage.dataDir', 'string'], MOTE_DATA_KEY: ['storage.dataKey', 'string'], MOTE_CONTENT_ENCRYPTION: ['storage.contentEncryptionEnabled', 'boolean'],
+    MOTE_DATA_DIR: ['storage.dataDir', 'string'],
     MOTE_MAX_EXPORT_MB: ['storage.maxExportBytes', 'MiB'],
     MOTE_MODEL: ['models.deployment.model', 'string'], MOTE_MODEL_API_KEY: ['models.deployment.apiKey', 'string'], MOTE_MODEL_BASE_URL: ['models.deployment.baseUrl', 'string'],
     MOTE_EMBEDDING_MODEL: ['models.embedding.model', 'string'], MOTE_EMBEDDING_API_KEY: ['models.embedding.apiKey', 'string'],
@@ -60,7 +60,7 @@ export async function initializeFixture(home, profile, options = {}) {
     // Lifecycle journeys have no media models or dependency-installation side effects.
     document.media.workerToken = '';
   });
-  return updateEnvironment(p, { MOTE_CONTENT_ENCRYPTION: '1', MOTE_DATA_KEY: options.dataKey ?? randomBytes(32).toString('hex'), MOTE_DIAGNOSTICS_ENABLED: '1' });
+  return updateEnvironment(p, { MOTE_DIAGNOSTICS_ENABLED: '1' });
 }
 export async function request(p, path, { status = 200, method = 'GET', body, token = p.env.MOTE_TOKEN, binary = false } = {}) {
   const response = await fetch(p.url + path, { method, redirect: 'error', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${token}`, 'X-Mote-Ingress-Version':'2', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });

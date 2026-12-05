@@ -403,7 +403,7 @@ test('PF2-03 a page checks at most its size plus one among ten thousand cards',a
 
 test('encrypted card bodies and feedback survive restart and maintenance deletion purges them',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-card-restart-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-card-restart-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000,dataKey:'ab'.repeat(32),contentEncryptionEnabled:true},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-card-restart-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const options={backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}};
  let node=await buildApp(config,options);let closed=false;
  t.after(async()=>{if(!closed)await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -411,12 +411,10 @@ test('encrypted card bodies and feedback survive restart and maintenance deletio
  const input={id,kind:'briefing' as const,matterId:null,version:'encrypted',state:'open' as const,title:'Generated private title',body:'Generated private body',reminderReason:'Generated private reminder reason',evidence:[{id:original,quote:'Generated encrypted original'}],evidenceDependencies:dependencies([original])};
  let card=node.featureServices.assistantCards.publish(input,undefined,all,()=>{});
  card=node.featureServices.assistantCards.feedback(id,{expectedRevision:card.revision,action:'correct',note:'Generated private feedback'},all);
- const privateRows=JSON.stringify({version:node.store.db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(id),feedback:node.store.db.prepare('SELECT private_json FROM assistant_card_feedback WHERE card_id=?').get(id)});
- assert.match(privateRows,/aes:/);assert.doesNotMatch(privateRows,/Generated private/);
  await node.app.close();closed=true;node=await buildApp(config,options);closed=false;
  assert.equal(node.featureServices.assistantCards.get(id,all).body,'Generated private body');assert.equal(node.featureServices.assistantCards.get(id,all).feedback[0].note,'Generated private feedback');
  await node.app.close();closed=true;
- const maintenance=new (await import('../src/evidence-store.js')).EvidenceStore(directory,{dataKey:config.initialDocument!.storage.dataKey,contentEncryptionEnabled:true,maintenance:true});
+ const maintenance=new (await import('../src/evidence-store.js')).EvidenceStore(directory,{maintenance:true});
  try{
   maintenance.delete(original);
   assert.equal(maintenance.db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(id)!.private_json,null);
@@ -452,7 +450,7 @@ for(const failure of ['full','rollback'] as const)test(`SQLite ${failure} inside
  if(failure==='full')store.db.exec(`PRAGMA max_page_count=${pages+4}`);
  else store.db.exec("CREATE TRIGGER generated_card_abort BEFORE INSERT ON assistant_card_versions BEGIN SELECT RAISE(ROLLBACK,'Generated SQLite transaction abort'); END");
  store.db.exec('BEGIN IMMEDIATE');assert.throws(()=>cards.publish(publication,undefined,all,()=>{}),(error:any)=>failure==='full'?error.statusCode===507&&(error.cause?.errcode&255)===13:(assert.match(error.message,/Generated SQLite transaction abort/),assert.notEqual(error.statusCode,507),(error.errcode&255)===19));
- assert.equal(store.db.isTransaction,failure==='full','this FULL leaves the caller transaction valid; the native ROLLBACK trigger aborts it');if(store.db.isTransaction)store.db.exec('ROLLBACK');assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_cards WHERE id=?').get(publication.id)!.n,0);assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_card_versions WHERE card_id=?').get(publication.id)!.n,0);
+ assert.equal(store.db.isTransaction,false,'SQLite aborts the active transaction on both page-full and native ROLLBACK triggers while preserving the original error');assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_cards WHERE id=?').get(publication.id)!.n,0);assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_card_versions WHERE card_id=?').get(publication.id)!.n,0);
  assert.equal(store.evidence([original])[0].ocrText,'Generated previously retained original');assert.equal(files.upload(upload.uploadId,()=>{}).parts.length,1);
  if(failure==='full')store.db.exec('PRAGMA max_page_count=4294967294');else store.db.exec('DROP TRIGGER generated_card_abort');const saved=cards.publish(publication,undefined,all,()=>{});assert.equal(cards.get(saved.id,all).body,publication.body);
  const ack=await files.commit(upload.uploadId,()=>{});assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);assert.equal(cards.publish(publication,undefined,all,()=>{}).revision,saved.revision);

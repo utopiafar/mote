@@ -76,10 +76,6 @@ export class ArchivedFileStore {
   }
   *bytes(id:string){const file=this.get(id);for(const part of this.store.assets.bytes(file.hash)){this.get(id);yield part;}}
   stream(id:string){return Readable.from(this.bytes(id));}
-  decrypt(hash:string):boolean {
-    if(!/^[a-f0-9]{64}$/.test(hash))throw new StoreError('Invalid file hash');
-    return this.store.contentEncryption.decrypt(join(this.directory,hash),bytes=>{if(sha256(bytes)!==hash)throw new StoreError('Archived file checksum mismatch',500);});
-  }
 
   attach(captureId:string,fileIds:string[]):void {
     if(!this.store.evidence([captureId]).length)throw new StoreError('Attachment evidence is missing',409);
@@ -115,7 +111,7 @@ export class ArchivedFileStore {
   sweepOrphans(){
     this.store.assets.sweep();
     const known=new Set((this.store.db.prepare('SELECT hash FROM file_blobs').all() as {hash:string}[]).map(row=>row.hash));
-    for(const name of readdirSync(this.directory))if((/^[a-f0-9]{64}(?:\.plain|\.aes)?$/.test(name)&&!known.has(name.split('.')[0])&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name.split('.')[0]))||/^[a-f0-9]{64}(?:\.plain|\.aes)?\.[a-f0-9-]+\.tmp$/.test(name))unlinkSync(join(this.directory,name));
+    for(const name of readdirSync(this.directory))if((/^[a-f0-9]{64}(?:\.plain)?$/.test(name)&&!known.has(name.split('.')[0])&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name.split('.')[0]))||/^[a-f0-9]{64}(?:\.plain)?\.[a-f0-9-]+\.tmp$/.test(name))unlinkSync(join(this.directory,name));
   }
   removeUnreferenced(fileIds:string[],retained:Set<string>):{files:number;bytes:number}{
     let files=0,bytes=0;

@@ -18,13 +18,13 @@ import {buildApp} from '../src/app.js';
 import {configurationFromFile} from '../src/config.js';
 import {serializeConfigDocument} from '@mote/shared/config-file';
 
-function fixture(t:any,key?:string){const dir=mkdtempSync(join(tmpdir(),'mote-files-'));const options={dataKey:key,contentEncryptionEnabled:Boolean(key),};const store=new Store(dir,options);const sources=new SourceStore(store),files=new FileStore(store,sources);sources.register({id:'phone',name:'Synthetic phone',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});return {dir,store,sources,files,options};}
+function fixture(t:any){const dir=mkdtempSync(join(tmpdir(),'mote-files-'));const options={};const store=new Store(dir);const sources=new SourceStore(store),files=new FileStore(store,sources);sources.register({id:'phone',name:'Synthetic phone',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});return {dir,store,sources,files,options};}
 const owner=()=>{};
 function manifest(bytes:Buffer,revision='v1',previousRevision:string|null=null):FileRevision{return {sourceId:'phone',previousRevision,item:{externalId:'content://generated/recording',revision,observedAt:new Date().toISOString(),title:'合成录音.wav',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},relativePath:'calls/合成录音.wav',sizeBytes:bytes.length,sha256:sha256(bytes)};}
 async function upload(files:FileStore,input:FileRevision,bytes:Buffer){const session=files.begin(input,owner);for(let n=0;n<Math.ceil(bytes.length/FILE_PART_BYTES);n++)files.part(session.uploadId,n,bytes.subarray(n*FILE_PART_BYTES,(n+1)*FILE_PART_BYTES),owner);return files.commit(session.uploadId,owner);}
 
-test('original bytes resume after reconstruction, ACK loss, encryption and ranged reads',async t=>{
- const {store,sources,files}=fixture(t,'41'.repeat(32)),bytes=Buffer.alloc(FILE_PART_BYTES+100123,7),m=manifest(bytes);
+test('original bytes resume after reconstruction, ACK loss and ranged reads',async t=>{
+ const {store,sources,files}=fixture(t),bytes=Buffer.alloc(FILE_PART_BYTES+100123,7),m=manifest(bytes);
  const begun=files.begin(m,owner);files.part(begun.uploadId,0,bytes.subarray(0,FILE_PART_BYTES),owner);
  await assert.rejects(files.commit(begun.uploadId,owner),{statusCode:409});
  const resumed=new FileStore(store,sources);assert.equal(resumed.begin(m,owner).uploadId,begun.uploadId);assert.equal(resumed.upload(begun.uploadId,owner).parts.length,1);
@@ -32,7 +32,7 @@ test('original bytes resume after reconstruction, ACK loss, encryption and range
  resumed.part(begun.uploadId,1,bytes.subarray(FILE_PART_BYTES),owner);const ack=await resumed.commit(begun.uploadId,owner);
  assert.equal(ack.sha256,sha256(bytes));assert.deepEqual(await resumed.commit(begun.uploadId,owner),ack);
  assert.deepEqual(Buffer.concat([...resumed.bytes(ack.id)]),bytes);assert.deepEqual(Buffer.concat([...resumed.bytes(ack.id,FILE_PART_BYTES-20,FILE_PART_BYTES+20)]),bytes.subarray(FILE_PART_BYTES-20,FILE_PART_BYTES+21));
- assert.notDeepEqual(readFileSync(join(resumed.objects,ack.sha256,'0.aes')),bytes.subarray(0,FILE_PART_BYTES));
+ assert.deepEqual(readFileSync(join(resumed.objects,ack.sha256,'0.plain')),bytes.subarray(0,FILE_PART_BYTES));
  assert.equal(store.list().items.length,1);assert.equal(resumed.list().items.length,1);assert.equal(store.prune('2099-01-01T00:00:00Z'),0);
  assert.throws(()=>store.exportArchive(10000000),{statusCode:409});
  resumed.sweep();assert.throws(()=>resumed.upload(begun.uploadId,owner),{statusCode:404});

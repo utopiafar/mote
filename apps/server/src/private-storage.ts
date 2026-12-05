@@ -1,4 +1,9 @@
-import {constants,closeSync,chmodSync,fchmodSync,fstatSync,lstatSync,mkdirSync,openSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {constants,closeSync,chmodSync,existsSync,fchmodSync,fstatSync,fsyncSync,lstatSync,mkdirSync,openSync,readFileSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
+import {dirname} from 'node:path';
+import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
+
+export {LEGACY_ENCRYPTION_ERROR};
 
 const owned=(uid:number)=>!process.getuid||uid===process.getuid();
 
@@ -45,4 +50,35 @@ export function privateSqliteFile(path:string,create=false) {
   if((info.mode&0o777)!==0o600)chmodSync(path,0o600);
   const current=lstatSync(path);
   if(!current.isFile()||current.isSymbolicLink()||current.nlink!==1||!owned(current.uid)||current.dev!==info.dev||current.ino!==info.ino)throw new Error('Private SQLite storage changed');
+}
+
+export function replaceContentFile(path:string,bytes:Buffer) {
+  const temporary=path+'.'+randomUUID()+'.tmp';
+  try {
+    writeFileSync(temporary,bytes,{mode:0o600,flag:'wx'});
+    const fd=openSync(temporary,'r');try{fsyncSync(fd);}finally{closeSync(fd);}
+    renameSync(temporary,path);
+    const parent=openSync(dirname(path),'r');try{fsyncSync(parent);}finally{closeSync(parent);}
+  }finally{if(existsSync(temporary))unlinkSync(temporary);}
+}
+
+export function contentFileExists(path:string):boolean {
+  if(existsSync(path+'.aes'))throw new Error(LEGACY_ENCRYPTION_ERROR);
+  return existsSync(path+'.plain');
+}
+
+export function readContentFile(path:string):Buffer {
+  if(existsSync(path+'.aes'))throw new Error(LEGACY_ENCRYPTION_ERROR);
+  const plain=path+'.plain';
+  if(existsSync(plain)){privateFile(plain);return readFileSync(plain);}
+  throw new Error('Content object must use .plain format');
+}
+
+export function writeContentFile(path:string,bytes:Buffer) {
+  replaceContentFile(path+'.plain',bytes);
+}
+
+export function removeContentFile(path:string) {
+  const plain=path+'.plain';
+  if(existsSync(plain))unlinkSync(plain);
 }

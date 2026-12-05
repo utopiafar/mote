@@ -5,10 +5,11 @@ import { resolve, join, relative, dirname, basename, isAbsolute, sep } from 'nod
 import { createHash } from 'node:crypto';
 import {pluginMemoryBackup} from './plugin-memory-backup.mjs';
 import {nativeApplicationBackup,sanitizeNativeApplicationSnapshot,assertNativeApplicationBackupLock} from './native-application-backup.mjs';
+import {LEGACY_ENCRYPTION_ERROR,hasLegacyEncryptedSqliteState} from '../apps/server/src/legacy-encryption-check.mjs';
 
 const args = process.argv.slice(2);
 const usage = 'Stop the central node first. Usage: npm run backup -- --data ./data --out /absolute/new-backup-directory';
-if (args.includes('--help')) { console.info(usage + '\nBacks up storage epoch 7 SQLite, referenced chunked originals, source archive batches, processing layers and checksums. Current .plain and .aes content keeps its stored format. Older vaults require their matching older binary or a stopped full-directory backup. Import scripts/workspaces and tokens/keys are excluded; unfinished imports must be analyzed again after restore. Preserve MOTE_DATA_KEY or the vault content-key file separately when encryption has been used.'); process.exit(0); }
+if (args.includes('--help')) { console.info(usage + '\nBacks up storage epoch 7 SQLite, referenced chunked originals, source archive batches, processing layers and checksums. Older vaults require their matching older binary or a stopped full-directory backup; legacy encrypted vaults must first be decrypted with scripts/decrypt-legacy-vault.mjs. Import scripts/workspaces and tokens/keys are excluded; unfinished imports must be analyzed again after restore.'); process.exit(0); }
 function argument(name: string, fallback?: string) {
   const index = args.indexOf(name);
   if (index < 0 && fallback !== undefined) return fallback;
@@ -56,16 +57,19 @@ async function ordinarySource(path: string) {
   if (!info.isFile() || info.nlink !== 1 || await realpath(path) !== path) throw new Error('Backup source links and special files are not allowed');
 }
 async function selectedContentPath(base: string): Promise<string> {
-  // Match the mixed-format reader without opening or decrypting content. A present
-  // unsafe preferred variant is an error, never permission to follow a fallback.
-  for (const suffix of ['.plain', '.aes']) {
-    const path = base + suffix;
-    try { await lstat(join(source, path)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
-    await ordinarySource(join(source, path));
-    return path;
+  // Always detect legacy .aes before accepting .plain so mixed-format states fail closed.
+  try { await lstat(join(source, base + '.aes')); throw new Error(LEGACY_ENCRYPTION_ERROR); }
+  catch (aesError) { if ((aesError as NodeJS.ErrnoException).code !== 'ENOENT') throw aesError; }
+  const path = base + '.plain';
+  try { await lstat(join(source, path)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw Object.assign(new Error(`ENOENT: referenced content is missing: ${base}`), { code: 'ENOENT' });
+    }
+    throw error;
   }
-  throw Object.assign(new Error(`ENOENT: referenced content is missing: ${base}`), { code: 'ENOENT' });
+  await ordinarySource(join(source, path));
+  return path;
 }
 try {
   await ordinarySource(join(source, 'mote.sqlite'));
@@ -73,9 +77,10 @@ try {
   try {
     const hasSettings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get();
     if(!hasSettings||db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value!=='7')throw new Error('Unsupported Mote vault epoch. Back up older vaults with their matching older binary or a stopped full-directory copy. Existing source data was preserved.');
+    if(hasLegacyEncryptedSqliteState(db))throw new Error(LEGACY_ENCRYPTION_ERROR);
     const assets=db.prepare('SELECT hash,parts,format FROM assets WHERE hash IN (SELECT hash FROM asset_references)').all() as {hash:string;parts:number;format:string}[];
     const pluginMemory=await pluginMemoryBackup(source,db);
-    const nativeApplications=await nativeApplicationBackup(source,db,{dataKey:process.env.MOTE_DATA_KEY});
+    const nativeApplications=await nativeApplicationBackup(source,db);
     const appLock=nativeApplications.controls.length?await assertNativeApplicationBackupLock(argument('--profile-lock','')):undefined;
     const paths:string[]=[];
     for(const asset of assets){
@@ -84,7 +89,7 @@ try {
       for(let part=0;part<asset.parts;part++)paths.push(await selectedContentPath(`files/objects/${asset.hash}/${part}`));
     }
     // Restored databases are data, never authority to read arbitrary vault files.
-    try{for(const folder of await readdir(join(source,'source-archive'))){if(!/^[a-f0-9]{64}$/.test(folder))throw new Error('Invalid archive directory');for(const name of await readdir(join(source,'source-archive',folder))){if(!/^[a-f0-9]{64}(\.plain|\.aes)$/.test(name))throw new Error('Invalid archive file');paths.push('source-archive/'+folder+'/'+name);}}}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    try{for(const folder of await readdir(join(source,'source-archive'))){if(!/^[a-f0-9]{64}$/.test(folder))throw new Error('Invalid archive directory');for(const name of await readdir(join(source,'source-archive',folder))){if(/^[a-f0-9]{64}\.aes$/.test(name))throw new Error(LEGACY_ENCRYPTION_ERROR);if(!/^[a-f0-9]{64}\.plain$/.test(name))throw new Error('Invalid archive file');paths.push('source-archive/'+folder+'/'+name);}}}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     for(const path of paths)await ordinarySource(join(source,path));
     await backup(db, join(out, 'mote.sqlite'));
     await chmod(join(out, 'mote.sqlite'), 0o600);
@@ -141,6 +146,6 @@ try {
     }
   } finally { db.close(); }
   checksums['mote.sqlite'] = await sum(join(out, 'mote.sqlite'));
-  await writeFile(join(out, 'backup-manifest.json'), JSON.stringify({ version: 1, storageEpoch:7, createdAt: new Date().toISOString(), checksums, note: 'Storage epoch 7 referenced chunked originals and source archive batches retain their selected .plain/.aes formats. Fixed installed plugin artifacts, stopped provider databases and complete sealed native-application generations are included with the same SQLite control/receipt facts; only copied APP process-writer leases are removed. Unsealed APP working state is refused. Provider locks/pids, endpoint credentials, model profiles, unrelated HOME credential stores, import workspaces/scripts, tokens and encryption keys are excluded. A later owner-started Central follows existing execution recovery and current authorization; restoring an APP does not start an old interaction or add a grant. Generic external engines require a separately verified native service snapshot. Unfinished imports require fresh analysis and preview. Preserve the original MOTE_DATA_KEY or vault content-key separately, including after disabling new encrypted writes; encrypted APP integrity verification and restore require that key. Restore provider/model credentials separately before external retrieval.' }, null, 2), { mode: 0o600, flag: 'wx' });
-  console.info(`Consistent vault backup written to ${out}. Restore into an empty data directory; separately restore the original MOTE_DATA_KEY or content-key when encryption has been used.`);
+  await writeFile(join(out, 'backup-manifest.json'), JSON.stringify({ version: 1, storageEpoch:7, createdAt: new Date().toISOString(), checksums, note: 'Storage epoch 7 referenced chunked originals and source archive batches use the .plain format. Fixed installed plugin artifacts, stopped provider databases and complete sealed native-application generations are included with the same SQLite control/receipt facts; only copied APP process-writer leases are removed. Unsealed APP working state is refused. Provider locks/pids, endpoint credentials, model profiles, unrelated HOME credential stores, import workspaces/scripts and access tokens are excluded. A later owner-started Central follows existing execution recovery and current authorization; restoring an APP does not start an old interaction or add a grant. Generic external engines require a separately verified native service snapshot. Unfinished imports require fresh analysis and preview. Rely on OS/volume encryption for data at rest, and restore provider/model credentials separately before external retrieval.' }, null, 2), { mode: 0o600, flag: 'wx' });
+  console.info(`Consistent vault backup written to ${out}. Restore into an empty data directory.`);
 } catch (error) { await rm(out, { recursive: true, force: true }); throw error; }

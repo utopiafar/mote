@@ -70,12 +70,12 @@ test('unchanged authorization preserves the exact checksum failure and allows a 
  writeFileSync(join(files.uploads,id,'0.plain'),bytes.subarray(0,FILE_PART_BYTES));const ack=await files.commit(id,()=>{});assert.equal(held.releases,1);assert.equal(ack.sha256,sha256(bytes));assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);assert.deepEqual(await files.commit(id,()=>{}),ack);clean(store);
 });
 
-test('corrupt upload parts, failed SQLite commit and policy changes cannot publish an original',async t=>{
- const {store,files,options}=fixture(t),bytes=Buffer.alloc(FILE_PART_BYTES,47),id=upload(files,bytes);
+test('corrupt upload parts and failed SQLite commit cannot publish an original',async t=>{
+ const {store,files}=fixture(t),bytes=Buffer.alloc(FILE_PART_BYTES,47),id=upload(files,bytes);
  writeFileSync(join(files.uploads,id,'0.plain'),Buffer.alloc(FILE_PART_BYTES,48));await assert.rejects(files.commit(id,()=>{}),{statusCode:409});clean(store);assert.equal(files.upload(id,()=>{}).ack,null);
  writeFileSync(join(files.uploads,id,'0.plain'),bytes);const recover=rejectSqliteWrites(store,'file_versions');
  await assert.rejects(files.commit(id,()=>{}),/Generated SQLite write failure/);assert.equal(files.list().items.length,0);clean(store);
- recover();const pending=files.commit(id,()=>{});await turn();store.contentEncryption.setEnabled(true);await assert.rejects(pending,{statusCode:409});clean(store);
+ recover();
  const ack=await files.commit(id,()=>{});assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);clean(store);
 });
 

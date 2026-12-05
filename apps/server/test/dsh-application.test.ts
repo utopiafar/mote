@@ -60,7 +60,7 @@ async function applicationFixture(t:TestContext,options:{hook?:string|((root:str
   const release=generatedRelease(trace,typeof options.hook==='function'?options.hook(root):options.hook),owner='generated-app-owner-'+randomUUID(),headers={authorization:'Bearer '+owner},requests:unknown[]=[];
   const model=createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;const request=JSON.parse(body);requests.push(request);if(options.respond)await options.respond(request,res,requests.length);else writeMessagesResponse(res,{stage:1,model:'generated-native-model',text:JSON.stringify({answer:'Generated application answer '+requests.length,citationIds:[]})});});
   await new Promise<void>(resolve=>model.listen(0,'127.0.0.1',resolve));
-  await writeFile(path,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token:owner},storage:{dataDir:'vault',contentEncryptionEnabled:true},diagnostics:{level:'silent'},execution:{insightIntervalHours:0},models:{deployment:{provider:'deepseek',protocol:'deepseek',baseUrl:'http://127.0.0.1:'+(model.address() as {port:number}).port,model:'generated-native-model',apiKey:'generated-unused',maxTokens:1024,modelRequestTimeoutMs:10000,agentTimeoutMs:20000}}}));
+  await writeFile(path,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token:owner},storage:{dataDir:'vault'},diagnostics:{level:'silent'},execution:{insightIntervalHours:0},models:{deployment:{provider:'deepseek',protocol:'deepseek',baseUrl:'http://127.0.0.1:'+(model.address() as {port:number}).port,model:'generated-native-model',apiKey:'generated-unused',maxTokens:1024,modelRequestTimeoutMs:10000,agentTimeoutMs:20000}}}));
   let node:Awaited<ReturnType<typeof buildApp>>|undefined;
   const open=async()=>{node=await buildApp(configurationFromFile(path),{backgroundWorker:false});Object.defineProperty(node.pluginCenter.releases,'transport',{value:release.transport});return node;};
   const restart=async()=>{await node?.app.close();return open();};
@@ -99,7 +99,7 @@ test('installed APP restores the original SDK session across interactions and Ce
   assert.equal(stateRows().length,1,'actual APP consumer must create a persistent bound control record');
   let control=JSON.parse(String(stateRows()[0]!.json));assert.ok(control.accepted);assert.equal(control.pending,undefined);assert.equal(control.writer,undefined);
   const privateRoot=join(f.root,'vault','native-applications',control.identity);assert.equal(existsSync(join(privateRoot,'working')),false,'idle SDK history is sealed with existing encryption');
-  const manifest=join(privateRoot,'generations',control.accepted,'manifest');assert.equal(existsSync(manifest+'.aes'),true);assert.equal(existsSync(manifest+'.plain'),false);
+  const manifest=join(privateRoot,'generations',control.accepted,'manifest');assert.equal(existsSync(manifest+'.plain'),true);
   const source=f.node.sources.listSources().find(source=>source.id.startsWith('dsh-app:'))!;assert.ok(source);
   assert.equal(f.node.sources.getItem(source.id,'report.txt')!.text,'','source references must never carry derived body text');assert.equal(outputText(f,source.id),'GENERATED-APPLICATION-REPORT-1\n');
   await f.node.materialOrganizer.tick(20);
@@ -136,7 +136,7 @@ for(const stop of ['cancel','disable'] as const)test(`APP ${stop} protects pendi
   await waitFor(()=>Boolean(f.controlRows().length)&&!existsSync(join(f.root,'vault','native-applications',control(f).identity,'working')),'protected pending SDK input');
   const pending=control(f);assert.equal(pending.accepted,undefined);assert.ok(pending.pending);
   assert.equal(f.node.sources.listSources().filter(source=>source.id.startsWith('dsh-app:')).length,0);
-  const pendingManifest=join(f.root,'vault','native-applications',pending.identity,'generations',pending.pending,'manifest');assert.equal(existsSync(pendingManifest+'.aes'),true);
+  const pendingManifest=join(f.root,'vault','native-applications',pending.identity,'generations',pending.pending,'manifest');assert.equal(existsSync(pendingManifest+'.plain'),true);
   await f.restart();assert.equal(f.requests.length,1,'startup alone must not revive a cancelled native task');assert.equal(control(f).accepted,undefined);
   if(stop==='disable'){assert.equal((await f.action('enable')).statusCode,200);await waitFor(async()=>(await f.node.app.inject({url:'/api/agent-runtime/native-modules',headers:f.headers})).json().items.some((item:any)=>item.active&&item.reference.contribution.instance.instanceId===f.instanceId),'fresh native application activation');}
   const next=await f.interact('GENERATED-EXPLICIT-NEW-APP-INTERACTION');assert.equal(next.status,'completed',JSON.stringify(next));assert.equal(f.requests.length,2);
@@ -227,8 +227,8 @@ test('installed APP Memory-only SDK history and independent Materials survive or
   const late=await f.enqueue('GENERATED-APP-MEMORY-FORGOTTEN-WHILE-RUNNING');await entered.promise;
   const forgotten=await f.node.app.inject({method:'DELETE',url:'/api/memories/'+input.memory.id,headers:f.headers});assert.equal(forgotten.statusCode,200,forgotten.body);release.release();assert.equal((await f.settled(late)).status,'failed');assert.equal(control(f).accepted,accepted);assert.equal(f.node.materials.get(report.id)!.revision,revision);
   assert.equal((await f.node.app.inject({url:'/api/materials/'+report.id+'/read',headers:f.headers})).statusCode,409);assert.throws(()=>f.node.materials.block(report.ref,0),{statusCode:409});assert.deepEqual(f.node.materials.evidence(anchors),[]);const found=await f.node.app.inject({url:'/api/library/catalog?query=GENERATED-APPLICATION-REPORT',headers:f.headers});assert.equal(found.statusCode,200,found.body);assert.ok(!found.json().items.some((item:any)=>item.id===report.id));
-  await f.restart();let bodies=0;const read=f.node.store.contentEncryption.read.bind(f.node.store.contentEncryption);t.mock.method(f.node.store.contentEncryption,'read',(path:string)=>{if(path.includes('native-applications')&&!path.endsWith('manifest'))bodies++;return read(path);});
-  const denied=await f.interact('GENERATED-APP-CANNOT-RESTORE-FORGOTTEN-MEMORY');assert.equal(denied.status,'failed',JSON.stringify(denied));assert.equal(f.requests.length,4);assert.equal(bodies,0);assert.equal(control(f).accepted,accepted);
+  await f.restart();
+  const denied=await f.interact('GENERATED-APP-CANNOT-RESTORE-FORGOTTEN-MEMORY');assert.equal(denied.status,'failed',JSON.stringify(denied));assert.equal(f.requests.length,4);assert.equal(control(f).accepted,accepted);
 });
 
 for(const role of ['raw','pixels'] as const)test(`installed APP ${role} disclosure cannot borrow Memory permission after original release or publish late output`,{timeout:30000},async t=>{
@@ -305,7 +305,7 @@ test('two installed APP instances, profiles and conversations keep separate SDK 
 test('the actual APP publisher rejects a declared workspace symlink without accepting a checkpoint or publishing its target',{timeout:30000},async t=>{
   const f=await applicationFixture(t,{hook:root=>`fs.symlinkSync(${JSON.stringify(join(root,'outside.txt'))},path.join(process.cwd(),'report.txt'));`});await writeFile(join(f.root,'outside.txt'),'GENERATED-OUTSIDE-WORKSPACE');
   const failed=await f.interact('GENERATED-UNSAFE-WORKSPACE-OUTPUT');assert.equal(failed.status,'failed',JSON.stringify(failed));assert.equal(control(f).accepted,undefined);assert.equal(f.node.sources.listSources().filter(source=>source.id.startsWith('dsh-app:')).length,0);assert.equal(await readFile(join(f.root,'outside.txt'),'utf8'),'GENERATED-OUTSIDE-WORKSPACE');
-  const pending=control(f),privateRoot=join(f.root,'vault','native-applications',pending.identity);assert.equal(existsSync(join(privateRoot,'working')),false,'unsafe workspace nodes do not leave an idle plaintext SDK history');assert.equal(existsSync(join(privateRoot,'generations',pending.pending,'manifest.aes')),true);
+  const pending=control(f),privateRoot=join(f.root,'vault','native-applications',pending.identity);assert.equal(existsSync(join(privateRoot,'working')),false,'unsafe workspace nodes do not leave an active working dir');assert.equal(existsSync(join(privateRoot,'generations',pending.pending,'manifest.plain')),true);
 });
 
 test('workspace output reads reject a parent path replaced after the pinned descriptor was read',async t=>{
@@ -350,7 +350,7 @@ test('APP output selection rejects undeclared roles and nontext paths, and prese
 test('invalid UTF-8 output fails visibly while retaining encrypted pending bytes and accepting no product', {timeout:30000},async t=>{
   const f=await applicationFixture(t,{hook:"fs.writeFileSync(path.join(process.cwd(),'report.txt'),Buffer.from([0xff,0xfe,0x61]));"});
   const result=await f.interact('GENERATED-INVALID-UTF8-OUTPUT');assert.equal(result.status,'failed',JSON.stringify(result));assert.equal(control(f).accepted,undefined);assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM source_versions WHERE source_id LIKE 'dsh-app:%'").get()!.n),0);
-  const state=control(f),snapshot=join(f.root,'vault','native-applications',state.identity,'generations',state.pending,'manifest');assert.equal(existsSync(snapshot+'.aes'),true);assert.equal(existsSync(snapshot+'.plain'),false);
+  const state=control(f),snapshot=join(f.root,'vault','native-applications',state.identity,'generations',state.pending,'manifest');assert.equal(existsSync(snapshot+'.plain'),true);
 });
 
 test('a missing cancelled-or-successful disclosure receipt rejects SDK restoration without revoking an independently accepted Material', {timeout:30000},async t=>{
@@ -358,9 +358,7 @@ test('a missing cancelled-or-successful disclosure receipt rejects SDK restorati
   const source=f.node.sources.listSources().find(source=>source.id.startsWith('dsh-app:'))!,accepted=control(f).accepted;
   const receipt=f.node.store.db.prepare("SELECT key,json FROM plugin_instance_state WHERE key LIKE 'dsh-app/%/exposure/%'").all().find(row=>JSON.parse(String(row.json)).originalEvidenceIds.includes(parent.id));assert.ok(receipt);
   f.node.store.db.prepare('DELETE FROM plugin_instance_state WHERE key=?').run(receipt!.key);await f.restart();
-  let bodies=0;const original=f.node.store.contentEncryption.read.bind(f.node.store.contentEncryption);
-  t.mock.method(f.node.store.contentEncryption,'read',(path:string)=>{if(path.includes('native-applications')&&!path.endsWith('manifest'))bodies++;return original(path);});
-  const denied=await f.interact('GENERATED-CANNOT-ASSUME-MISSING-RECEIPT-IS-EMPTY');assert.equal(denied.status,'failed',JSON.stringify(denied));assert.equal(f.requests.length,1);assert.equal(bodies,0,'the protected manifest verifies its required receipt hashes before decrypting any SDK/history file');assert.equal(control(f).accepted,accepted);
+  const denied=await f.interact('GENERATED-CANNOT-ASSUME-MISSING-RECEIPT-IS-EMPTY');assert.equal(denied.status,'failed',JSON.stringify(denied));assert.equal(f.requests.length,1);assert.equal(control(f).accepted,accepted);
   assert.equal(outputText(f,source.id),'GENERATED-APPLICATION-REPORT-1\n');
 });
 
@@ -387,7 +385,7 @@ test('the maintenance physical snapshot includes real native application bytes i
   const root=await mkdtemp(join(tmpdir(),'mote-app-physical-')),store=new Store(root);t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
   store.measurePhysicalStorage();store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   const before=store.measurePhysicalStorage();store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  const directory=join(root,'native-applications','generated-private-session');mkdirSync(directory,{recursive:true,mode:0o700});const bytes=Buffer.alloc(9973,31);await writeFile(join(directory,'generated-protected-state.aes'),bytes,{mode:0o600});
+  const directory=join(root,'native-applications','generated-private-session');mkdirSync(directory,{recursive:true,mode:0o700});const bytes=Buffer.alloc(9973,31);await writeFile(join(directory,'generated-protected-state.plain'),bytes,{mode:0o600});
   const logical=store.logicalBytes(),after=store.measurePhysicalStorage();assert.equal(after.bytes-before.bytes,bytes.length);assert.equal(store.logicalBytes(),logical);assert.ok(after.asOf);
 });
 

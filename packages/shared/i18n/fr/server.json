@@ -69,8 +69,6 @@
   "日历 · {0}": "Calendrier · {0}",
   "Google 日历已连接。返回 Mote 选择需要同步的日历。": "Google Agenda connecté. Retournez dans Mote et sélectionnez les calendriers à synchroniser.",
   "授权未完成或已过期。返回 Mote 重新连接 Google 日历。": "Autorisation incomplète ou expirée. Retournez dans Mote et reconnectez Google Agenda.",
-  "批量解密期间，等待完成或取消后再修改加密设置": "Attendez la fin du déchiffrement en masse ou annulez-le avant de modifier le chiffrement",
-  "先关闭内容加密，再批量解密已有文件": "Désactivez le chiffrement du contenu avant de déchiffrer les fichiers existants",
   "模型未返回可验证的回答，重试或检查模型配置。": "Le modèle n'a renvoyé aucune réponse vérifiable. Réessayez ou vérifiez les paramètres du modèle.",
   "模型返回的回答格式不完整或无效，重试。": "Format de réponse du modèle incomplet ou invalide. Réessayez.",
   "模型返回的回答或引用列表格式无效，重试。": "La réponse du modèle ou la liste de citations a un format invalide. Réessayez.",

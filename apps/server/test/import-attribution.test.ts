@@ -16,7 +16,6 @@ import {FileStore} from '../src/files.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
-import {ContentStorageService} from '../src/content-storage.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
@@ -24,12 +23,12 @@ import {generatedMemoryOutput} from './fixtures/memory-planning.js';
 
 const original={externalId:'entry',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',title:'Generated entry',text:'I planned a walk. The visitor said, "I prefer staying home."'} as const;
 const note='  This diary is mine. The visitor and quoted AI remain separate actors.\nUse only the original narrator scope.  ';
-function fixture(t:TestContext,encrypted=false){
-  const directory=mkdtempSync(join(tmpdir(),'mote-import-context-'));let store=new Store(directory,{dataKey:'ab'.repeat(32),contentEncryptionEnabled:encrypted});
+function fixture(t:TestContext){
+  const directory=mkdtempSync(join(tmpdir(),'mote-import-context-'));let store=new Store(directory);
   const cleanup:Array<()=>Promise<void>>=[];t.after(async()=>{for(const close of cleanup.reverse())await close();store.close();rmSync(directory,{recursive:true,force:true});});
   const sourceId='generated-import',sources=new SourceStore(store),materials=new MaterialStore(store),attribution=new ImportAttributionStore(store);
   sources.register({id:sourceId,name:'Generated import',kind:'custom',deviceId:'fixture',platform:'import'});
-  return {directory,store,sources,materials,attribution,sourceId,cleanup,reopen(contentEncryptionEnabled=false){store.close();store=new Store(directory,{dataKey:'ab'.repeat(32),contentEncryptionEnabled});return store;}};
+  return {directory,store,sources,materials,attribution,sourceId,cleanup,reopen(){store.close();store=new Store(directory);return store;}};
 }
 function draft(sourceId:string,captureId:string,externalId='entry'):MaterialDraft {
   return {id:materialId(sourceId,externalId),origin:{sourceId,externalId},title:'Generated mixed-actor text',kind:'mote.message',schemaVersion:1,
@@ -146,18 +145,11 @@ test('portable import rejects unbound private declarations and rolls back origin
   assert.equal(target.db.prepare('SELECT count(*) n FROM capture_import_declarations').get()!.n,1);
 });
 
-test('encrypted note conversion and restart follow managed private storage policy',async t=>{
+test('import note declarations survive restart and retire on capture deletion',async t=>{
   const f=fixture(t),id=randomUUID(),pin=f.attribution.freeze({id,version:1,sourceId:f.sourceId,instruction:note})!;
   const ack=await f.sources.upsert(f.sourceId,original,undefined,result=>f.attribution.bind(result.id,pin));
-  assert.match(String(f.store.db.prepare('SELECT json FROM import_owner_declarations').get()!.json),/^json:/);
-  f.store.contentEncryption.setEnabled(true);let store=f.reopen(true),materials=new MaterialStore(store);
-  assert.match(String(store.db.prepare('SELECT json FROM import_owner_declarations').get()!.json),/^aes:/);
+  const store=f.reopen(),materials=new MaterialStore(store);
   assert.equal(materials.contextForEvidence(store.evidence([ack.id])[0]).importStatements?.[0].instruction,note);
-  store.contentEncryption.setEnabled(false);
-  const service=new ContentStorageService(store,new FileStore(store,new SourceStore(store)),new ArchivedFileStore(store));service.start();
-  for(let i=0;i<1000&&service.snapshot().job.state==='running';i++)await setImmediate();assert.equal(service.snapshot().job.failed,0);
-  assert.match(String(store.db.prepare('SELECT json FROM import_owner_declarations').get()!.json),/^json:/);
-  store=f.reopen();materials=new MaterialStore(store);assert.equal(materials.contextForEvidence(store.evidence([ack.id])[0]).importStatements?.[0].instruction,note);
   store.delete(ack.id);assert.equal(store.db.prepare('SELECT count(*) n FROM import_owner_declarations').get()!.n,0);
 });
 

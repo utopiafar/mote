@@ -37,8 +37,7 @@ Prefix commands with: node scripts/mote.mjs
 No command installs launchd, publishes images, deletes old volumes or changes a legacy configuration or archive automatically.
 Tunnel tokens are accepted only through private files, never argument values or environment.
 Native tunnel-run is foreground; generated launchd services are never installed automatically.
-Only token intentionally prints a central credential. Backups exclude credentials and encryption keys.
-When encryption has been used, preserve storage.dataKey or the vault content-key file separately for restore.`;
+Only token intentionally prints a central credential. Backups exclude credentials.`;
 if (['plugin-pack','plugin-validate'].includes(process.argv[2])) {
   const script = fileURLToPath(new URL(`./${process.argv[2]}.mjs`, import.meta.url));
   try { await execute(process.execPath,[script,...process.argv.slice(3)],{cwd:process.cwd()}); }

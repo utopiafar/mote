@@ -287,7 +287,7 @@ test('URL and credential failures do not expose supplied values or create storag
     { models: { deployment: { baseUrl: 'http://fixture.invalid/v1' } } },
     { server: { publicUrl: 'http://192.0.2.2' } }, { server: { publicUrl: 'https://fixture.invalid/prefix' } },
     { server: { allowedOrigins: ['https://fixture.invalid/path'] } }, { server: { token: 'short-synthetic-secret' } },
-    { storage: { dataDir: './vault', dataKey: 'synthetic-secret' } },
+    { storage: { dataDir: './vault', contentEncryptionEnabled: true } },
     { models: { embedding: { model: 'fixture' } } },
     { connectors: { mcpEnabled: true, mcpReadToken: 'short-synthetic-secret' } },
     { connectors: { googleClientId: 'synthetic-secret' } },
@@ -434,4 +434,16 @@ test('partial processing settings inherit managed media defaults from the same Y
   const domain = configDocumentDomains().find(domain => domain.id === 'processing')!;
   const parsed = domain.schema.parse(domain.resolve?.({ settings: { timeoutMs: 6000 } },config)) as typeof processing;
   assert.equal(parsed.settings.localEndpoint, processing.settings.localEndpoint); assert.equal(parsed.settings.timeoutMs, 6000);
+});
+
+test('legacy contentEncryptionEnabled:true fails closed while legacy unencrypted storage fields upgrade cleanly', t => {
+  const { file, write, vault } = fixture(t, 'legacy-encryption-config');
+  write({ storage: { dataDir: './vault', contentEncryptionEnabled: true, dataKey: 'synthetic-legacy-key' } });
+  assert.throws(() => readEffective(file), (error: ConfigError) => error.field === 'storage.contentEncryptionEnabled' && error.message.includes('decrypt-legacy-vault.mjs') && !error.message.includes('synthetic-legacy-key'));
+  assert.equal(existsSync(vault), false);
+  write({ storage: { dataDir: './vault', contentEncryptionEnabled: false, dataKey: '${ABSENT_LEGACY_DATA_KEY}' } });
+  const loaded = readEffective(file);
+  assert.equal(loaded.storage.dataDir, './vault');
+  assert.equal('contentEncryptionEnabled' in loaded.storage, false);
+  assert.equal('dataKey' in loaded.storage, false);
 });

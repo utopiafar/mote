@@ -582,7 +582,7 @@ export class AssistantCards {
   });
  }
  private feedSign(value:unknown){
-  return createHmac('sha256',this.store.key??Buffer.from('mote.feed.cursor')).update(canonicalRecipeJson(value)).digest('hex');
+  return createHmac('sha256',Buffer.from('mote.feed.cursor')).update(canonicalRecipeJson(value)).digest('hex');
  }
  private feedFilter(query:FeedQuery,timeZone:string){
   return sha256(canonicalRecipeJson({scope:query.scope,kinds:query.kinds??null,window:query.window,timeZone,

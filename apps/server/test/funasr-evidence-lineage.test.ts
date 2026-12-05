@@ -65,7 +65,7 @@ type Fixture={
   holdRecognition():{started:Promise<void>;release:()=>void};
 };
 async function fixture(t:TestContext):Promise<Fixture>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-funasr-evidence-lineage-')),store=new Store(directory,{dataKey:'79'.repeat(32),contentEncryptionEnabled:true}),sources=new SourceStore(store),files=new FileStore(store,sources);
+  const directory=mkdtempSync(join(tmpdir(),'mote-funasr-evidence-lineage-')),store=new Store(directory,{}),sources=new SourceStore(store),files=new FileStore(store,sources);
   let processing:FileProcessing|undefined,cleanupEnabled=true,diarization:'diarization'|'rediarization'='diarization',held:{started:()=>void;gate:Promise<void>;release:()=>void}|undefined;
   const counts={recognize:0,diarize:0,cleanup:0};
   t.after(async()=>{try{await processing?.close();}finally{if(store.db.isOpen)store.close();rmSync(directory,{recursive:true,force:true});}});

@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {type Plugin} from '@deepseek-ai/cordis';
 import {type FilePolicy,type FileRevision} from '@mote/shared';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
+import {removeContentFile} from '../src/private-storage.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {FileProcessing} from '../src/file-processing.js';
@@ -21,7 +22,7 @@ import {} from '../src/config.js';
 
 function fixtureConfig(directory:string){return {path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,storage:{dataDir:directory}}};}
 async function fixture(t:any){
- const dir=mkdtempSync(join(tmpdir(),'mote-policy-')),store=new Store(dir,{dataKey:'41'.repeat(32)}),sources=new SourceStore(store),files=new FileStore(store,sources),calls:ProcessorInput[]=[];
+ const dir=mkdtempSync(join(tmpdir(),'mote-policy-')),store=new Store(dir),sources=new SourceStore(store),files=new FileStore(store,sources),calls:ProcessorInput[]=[];
  for(const id of ['phone','nas'])sources.register({id,name:id,kind:'local-files',deviceId:id,platform:'android',retention:'archive'});
  const plugin:Plugin={name:'policy-fixture',inject:['moteFileProcessors'],apply(ctx){ctx.effect(()=>ctx.moteFileProcessors.register({id:'fixture.audio',name:'Parameterized ASR',version:'1',stage:'extract',mediaTypes:['audio/'],serviceKind:'asr',parameters:[{key:'speakerCount',label:'人数',type:'number',min:1,max:16,integer:true,default:2}],async process(input){calls.push(input);return {durationMs:1000,segments:[{startMs:0,endMs:1000,text:`Generated speakers ${input.parameters?.speakerCount}`} ]};}}));ctx.effect(()=>ctx.moteFileProcessors.register({id:'fixture.diarize',name:'Generated speakers',version:'1',stage:'diarize',mediaTypes:['audio/'],localOnly:true,async process(input){return {durationMs:1000,engine:'fixture',expectedSpeakers:input.settings.speakerCount,observedSpeakers:2,overlapDetection:'unknown',segments:[{startMs:0,endMs:1000,speaker:'SPEAKER_0'}],samples:[],warnings:[]};}}));}};
  const aliasPlugin:Plugin={name:'replacement-dialogue',inject:['moteFileProcessors'],apply(ctx){
@@ -105,7 +106,7 @@ test('batch preview excludes Shadow, archive-only, superseded and active files a
 
 test('maintenance refuses a selected archived file whose retained original is no longer readable',async t=>{
  const f=await fixture(t);f.save(customPolicy(f));const id=await f.upload('missing-generated.wav');
- const hash=f.files.version(id).object_hash!;f.store.contentEncryption.remove(join(f.files.store.assets.directory,hash,'0'));
+ const hash=f.files.version(id).object_hash!;removeContentFile(join(f.files.store.assets.directory,hash,'0'));
  assert.throws(()=>f.processing.preview({revision:f.processing.view().revision,scope:{kind:'selection',evidenceIds:[id]}}),{statusCode:409});
  assert.equal(f.calls.length,0);assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM task_records WHERE kind='file-reprocess'").get()!.n,0);
 });

@@ -14,8 +14,8 @@ import {ModelAuthorizationHost} from '../src/model-authorization-host.js';
 import {registerOwnerQuestionRoutes} from '../src/plugins/owner-question-services.js';
 import type {OwnerQuestionCreate,OwnerQuestionProvider,OwnerQuestionReply} from '../src/owner-question-contract.js';
 
-async function fixture(t:import('node:test').TestContext,encrypted=false){
- const directory=mkdtempSync(join(tmpdir(),'mote-owner-questions-')),store=new Store(directory,encrypted?{dataKey:'ab'.repeat(32),contentEncryptionEnabled:true}:{}),sources=new SourceStore(store);
+async function fixture(t:import('node:test').TestContext){
+ const directory=mkdtempSync(join(tmpdir(),'mote-owner-questions-')),store=new Store(directory),sources=new SourceStore(store);
  sources.register({id:'generated',name:'Generated source',kind:'custom',deviceId:'fixture',platform:'import'});
  const id=(await sources.upsert('generated',{externalId:'one',revision:'1',observedAt:'2026-09-01T00:00:00Z',text:'Generated original without person identifiers.',kind:'file',layer:'original'})).id;
  const questions=new OwnerQuestions(store);t.after(()=>{store.close();rmSync(directory,{force:true,recursive:true});});
@@ -26,10 +26,10 @@ async function fixture(t:import('node:test').TestContext,encrypted=false){
 const answer=(revision:number,extras:Partial<OwnerQuestionReply>={}):OwnerQuestionReply=>({requestId:randomUUID(),expectedRevision:revision,action:'answer',answer:'  Exact owner answer.  ',...extras});
 
 test('structural identity survives restart and never guesses from prose or returns private provider context',async t=>{
- const {store,questions,provider,input}=await fixture(t,true);questions.register(provider);
+ const {store,questions,provider,input}=await fixture(t);questions.register(provider);
  const first=questions.create(provider,input),again=questions.create(provider,{...input,title:'Different model wording',prompt:'Reworded prompt'});
  assert.equal(first.id,again.id);assert.equal(first.revision,1);assert.equal(first.messages.length,1);assert.equal(questions.page().items.length,1);assert(!('context' in first));assert(!('installationEpoch' in first));
- const stored=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(first.id)!.json);assert.match(stored,/aes:/);assert.doesNotMatch(stored,/Generated question|Which generated|Private provider context/);
+ const stored=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(first.id)!.json);assert.doesNotMatch(stored,/aes:/);
  const restarted=new OwnerQuestions(store);restarted.register(provider);assert.equal(restarted.get(first.id).prompt,first.prompt);assert.equal(restarted.create(provider,input).id,first.id);
  assert.notEqual(restarted.create(provider,{...input,key:'another-exact-range'}).id,first.id);
 });
@@ -69,7 +69,7 @@ test('provider uninstall does not resume work and a different installation epoch
 });
 
 test('dependency deletion immediately scrubs private prose and fences an in-flight reply',async t=>{
- const {store,id,questions,provider,input}=await fixture(t,true);let release!:()=>void,effects=0;
+ const {store,id,questions,provider,input}=await fixture(t);let release!:()=>void,effects=0;
  const pending=new Promise<void>(resolve=>{release=resolve;});provider.answer=async()=>{await pending;return {kind:'continued',continuationId:'must-not-run'};};provider.commit=()=>{effects++;};questions.register(provider);const question=questions.create(provider,input),reply=questions.reply(question.id,answer(1));
  store.delete(id);const raw=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(raw,/aes:|Generated question|Private provider context/);assert.equal(JSON.parse(raw).state,'obsolete');
  release();await assert.rejects(reply,/changed/);assert.equal(effects,0);assert.equal(questions.get(question.id).evidence.length,0);
@@ -88,7 +88,7 @@ test('a concurrent defer revision prevents a previously prepared continuation fr
 });
 
 test('a provider effect cannot restore personal prose after it deletes the original dependency',async t=>{
- const {store,id,questions,provider,input}=await fixture(t,true);provider.answer=()=>({kind:'continued',continuationId:'invalidated-effect'});provider.commit=()=>{store.db.prepare('DELETE FROM captures WHERE id=?').run(id);};questions.register(provider);const question=questions.create(provider,input);
+ const {store,id,questions,provider,input}=await fixture(t);provider.answer=()=>({kind:'continued',continuationId:'invalidated-effect'});provider.commit=()=>{store.db.prepare('DELETE FROM captures WHERE id=?').run(id);};questions.register(provider);const question=questions.create(provider,input);
  await assert.rejects(questions.reply(question.id,answer(1)),/evidence changed/);assert.equal(questions.get(question.id).state,'open','failed effect and retirement are rolled back together');assert.equal(store.evidence([id]).length,1);assert.equal(store.db.prepare('SELECT count(*) n FROM owner_question_replies').get()!.n,0);
 });
 
@@ -134,22 +134,17 @@ test('provider effects must leave a valid current record before the host commits
  await assert.rejects(questions.reply(question.id,answer(1)),/continuation failed current validation/);assert.equal(questions.get(question.id).revision,1);assert.equal(store.db.prepare('SELECT count(*) n FROM generated_validated_effects').get()!.n,0);assert.equal(store.db.prepare('SELECT count(*) n FROM owner_question_replies').get()!.n,0);
 });
 
-test('enabling private content encryption seals existing plaintext question envelopes at startup',async t=>{
- const {store,questions,provider,input}=await fixture(t);questions.register(provider);const question=questions.create(provider,input);assert.match(String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json),/json:/);
- store.contentEncryption.setEnabled(true);const restarted=new OwnerQuestions(store);restarted.register(provider);const raw=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.match(raw,/aes:/);assert.doesNotMatch(raw,/Which generated|Private provider context/);assert.equal(restarted.get(question.id).prompt,input.prompt);
-});
-
 test('question payloads, dependencies, reply receipts and material declarations join the transactional storage ledger',async t=>{
- const {store,id,questions,provider,input}=await fixture(t,true);questions.register(provider);const question=questions.create(provider,input);await questions.reply(question.id,answer(1));
+ const {store,id,questions,provider,input}=await fixture(t);questions.register(provider);const question=questions.create(provider,input);await questions.reply(question.id,answer(1));
  const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','ledger'),kind:'mote.file',schemaVersion:1,title:'Generated ledger material',origin:{sourceId:'generated',externalId:'ledger'},members:[{id:'original',kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated original without person identifiers.',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  materials.declareContext(material.id,material.revision,{id:question.id,question:'Generated source question',answer:'Generated owner declaration'});store.logicalBytes();
  for(const table of ['owner_questions','owner_question_dependencies','owner_question_replies','material_owner_declarations'])assert.ok(store.tableBytes(table)>0,table);
  const before=store.tableBytes('owner_questions');store.delete(id);assert.ok(store.tableBytes('owner_questions')<before,'private retirement updates ledger immediately');assert.equal(store.tableBytes('material_owner_declarations'),0,'forgotten material declaration is accounted on cascade');
 });
 
-test('material declarations migrate to encryption at startup without changing attribution identity, and material forgetting scrubs anchorless questions',async t=>{
+test('material declarations survive reopen without changing attribution identity, and material forgetting scrubs anchorless questions',async t=>{
  const {store,questions,provider,input}=await fixture(t);const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','private-declaration'),kind:'mote.file',schemaVersion:1,title:'Generated private material',origin:{sourceId:'generated',externalId:'private-declaration'},members:[],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated unanchored original.',memberIds:[]}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
- const id=randomUUID(),updated=materials.declareContext(material.id,material.revision,{id,question:'Generated private declaration question',answer:'Generated private owner declaration'}),prior=String(store.db.prepare('SELECT json FROM material_owner_declarations').get()!.json);assert.match(prior,/json:/);
- store.contentEncryption.setEnabled(true);const restarted=new MaterialStore(store),raw=String(store.db.prepare('SELECT json FROM material_owner_declarations').get()!.json);assert.match(raw,/aes:/);assert.doesNotMatch(raw,/Generated private declaration question|Generated private owner declaration/);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.ownerStatements?.[0].answer,'Generated private owner declaration');
- const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/aes:|json:/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations').get()!.n,0);
+ const id=randomUUID(),updated=materials.declareContext(material.id,material.revision,{id,question:'Generated private declaration question',answer:'Generated private owner declaration'});
+ const restarted=new MaterialStore(store);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.ownerStatements?.[0].answer,'Generated private owner declaration');
+ const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations').get()!.n,0);
 });

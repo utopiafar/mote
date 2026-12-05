@@ -6,7 +6,6 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
 import {AgentYieldError,HOST_DELEGATION_CONTROL_DEFINITIONS} from '@mote/agent';
-import {ContentStorageService} from '../src/content-storage.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
 import {createAgentDelegationPlugin,registerQueryDelegation} from '../src/agent-delegation-plugin.js';
@@ -163,18 +162,15 @@ test('a product already failed before plan acceptance cannot be reported as a co
 });
 
 
-test('private branch prose and replay metadata honor encryption and bulk key retirement',async t=>{
- const {runtime,store}=fixture(t,1,{contentEncryptionEnabled:true,dataKey:'a'.repeat(64)}),secret='Generated secret for encrypted delegation';
+test('private branch prose and replay metadata retire cleanly on conversation invalidation',async t=>{
+ const {runtime,store}=fixture(t,1),secret='Generated secret for delegation';
  runtime.register({id:'fixture',version:'1',description:'Generated fixture',execute:async()=>({value:{secret},summary:secret,coverage:{note:secret}})});
  runtime.registerCoordinator({id:'coordinator',execute:async({work,controls})=>{
   if(!work.units.length){await controls.execute('delegation_submit',{units:[{...proposal('a'),title:secret,goal:secret,input:{secret}}]});await controls.execute('delegation_yield',{message:secret});throw new AgentYieldError();}
   return {secret};
  }});runtime.start({id:'encrypted-work',profileId:'coordinator',goal:secret,input:{secret},allowedCapabilities:['fixture']});await settle(runtime,'encrypted-work');
- for(const table of ['delegation_works','delegation_units','delegation_artifacts','delegation_payloads','delegation_results','delegation_events'])assert.ok(!JSON.stringify(store.db.prepare(`SELECT * FROM ${table}`).all()).includes(secret),table+' stores no plaintext prose');
  assert.equal(runtime.get('encrypted-work').goal,secret);assert.equal(runtime.get('encrypted-work').units[0].input.secret,secret);assert.equal(runtime.artifactMetadata('encrypted-work')[0].summary,secret);
- store.contentEncryption.setEnabled(false);const objects=join(store.directory,'objects'),uploads=join(store.directory,'uploads');mkdirSync(objects);mkdirSync(uploads);
- const service=new ContentStorageService(store,{objects,uploads} as any,{directory:store.directory} as any);t.after(()=>service.close());service.start();for(let i=0;i<100&&service.snapshot().job.state==='running';i++)await new Promise(resolve=>setImmediate(resolve));assert.equal(service.snapshot().job.state,'completed');assert.equal(service.snapshot().job.failed,0);
- assert.ok(JSON.stringify(store.db.prepare('SELECT * FROM delegation_payloads').all()).includes(secret));assert.equal(runtime.result<any>('encrypted-work').secret,secret);
+ assert.equal(runtime.result<any>('encrypted-work').secret,secret);
  store.invalidateConversationAnswers();assert.equal(runtime.get('encrypted-work').goal,'');assert.deepEqual(runtime.get('encrypted-work').units[0].input,{});assert.ok(!JSON.stringify(store.db.prepare('SELECT * FROM delegation_units').all()).includes(secret));
 });
 

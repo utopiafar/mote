@@ -55,7 +55,7 @@ wave.write('RIFF');wave.writeUInt32LE(wave.length-8,4);wave.write('WAVEfmt ',8);
 assert.equal(sha256(wave),checkpoint.source.audioSha256);
 
 async function fixture(t:TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-funasr-export-review-')),store=new Store(directory,{dataKey:'68'.repeat(32),contentEncryptionEnabled:true}),sources=new SourceStore(store),files=new FileStore(store,sources);
+  const directory=mkdtempSync(join(tmpdir(),'mote-funasr-export-review-')),store=new Store(directory,{}),sources=new SourceStore(store),files=new FileStore(store,sources);
   let processing:FileProcessing|undefined;
   t.after(async()=>{try{await processing?.close();}finally{if(store.db.isOpen)store.close();rmSync(directory,{recursive:true,force:true});}});
   sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-phone',platform:'android',retention:'archive'});

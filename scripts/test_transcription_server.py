@@ -553,7 +553,7 @@ import {requestLocalJson} from './apps/server/src/local-http.ts';
 import {parseFunasrResponse,parseFunasrArchive,projectFunasrTranscript} from './apps/server/src/funasr-contract.ts';
 const input=JSON.parse(await new Promise(resolve=>{let s='';process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>resolve(s));}));
 const directory=await mkdtemp(join(tmpdir(),'mote-asr02-late-central-'));
-const store=new Store(directory,{dataKey:'61'.repeat(32),contentEncryptionEnabled:true});
+const store=new Store(directory);
 const sources=new SourceStore(store),files=new FileStore(store,sources);
 let received,issued=0;
 const provider={async transcribe(call){

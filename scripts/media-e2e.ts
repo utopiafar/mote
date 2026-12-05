@@ -34,7 +34,7 @@ const fixture=createServer(async(req,res)=>{
   res.end('data: [DONE]\n\n');
 });
 await new Promise<void>(resolve=>fixture.listen(0,'127.0.0.1',resolve));
-const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-only-credential',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,contentEncryptionEnabled:true,dataKey:'4a'.repeat(32),maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-provider',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(fixture.address() as AddressInfo).port}/v1`,apiKey:'generated-fixture',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-only-credential',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-provider',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(fixture.address() as AddressInfo).port}/v1`,apiKey:'generated-fixture',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
 const {app}=await buildApp(config,{backgroundWorker:false});
 const headers={authorization:`Bearer ${config.privateCredential!.token}`};
 try {

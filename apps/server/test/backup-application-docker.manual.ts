@@ -1,13 +1,13 @@
 // Explicit Docker-only check; excluded from the default *.test.ts suite.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {cp,mkdir,readFile,realpath,rm,writeFile,chmod} from 'node:fs/promises';
+import {cp,mkdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {serializeConfigDocument,readConfigDocument} from '@mote/shared/config-file';
 import {applicationFixture} from './fixtures/backup-application.js';
 import {cli,command,freePort,note,request} from '../../../scripts/profile-fixtures.mjs';
-import {loadProfile,profilePaths,repository,profileContentKey} from '../../../scripts/profile-lib.mjs';
+import {loadProfile,profilePaths,repository} from '../../../scripts/profile-lib.mjs';
 
 const digest=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 test('Docker-only CLI carries a real sealed APP archive through stopped volume backup, empty restore and owner HTTP bytes',{timeout:120000},async t=>{
@@ -32,20 +32,14 @@ test('Docker-only CLI carries a real sealed APP archive through stopped volume b
  f.addCleanup(async()=>{for(const p of owned.reverse()){await dc(p.profile,'compose',['--','down','--volumes','--remove-orphans']);const check=await command('docker',['volume','inspect',p.volume]);assert.notEqual(check.code,0,'only the generated named volume is removed');}});
  for(const profile of ['o3-backup-a','o3-backup-b']){
   await dc(profile,'init',['--runtime','docker','--image',core!,'--port',String(await freePort())]);let p=await loadProfile(profilePaths(profile,home));owned.push({profile,volume:p.meta.volume,project:p.project});
-  const document=readConfigDocument(p.configFile).savedDocument;document.storage.dataKey=native.env.MOTE_DATA_KEY;document.diagnostics.level='silent';await writeFile(p.configFile,serializeConfigDocument(document),{mode:0o600});p=await loadProfile(profilePaths(profile,home));
+  const document=readConfigDocument(p.configFile).savedDocument;document.diagnostics.level='silent';await writeFile(p.configFile,serializeConfigDocument(document),{mode:0o600});p=await loadProfile(profilePaths(profile,home));
   await dc(profile,'restore',['--from',profile.endsWith('a')?staged:join(home,'docker-snapshot')]);await dc(profile,'start');
   assert.deepEqual(await request(p,'/api/files/'+fileId+'/content',{binary:true}),original);assert.equal((await request(p,'/api/notes/'+saved.id)).ocrText,saved.text);
   const materials=await request(p,'/api/library/catalog');assert.ok(JSON.stringify(materials).includes('report.txt')||JSON.stringify(materials).includes('Generated application'));
   assert.equal(f.requests.length,1,'ordinary Docker startup does not replay a prior APP interaction');await dc(profile,'stop');
   if(profile.endsWith('a')){
-   // A separately retained local key is not part of the backup format.
-   const keyFile=join(home,'separate-original-key');await writeFile(keyFile,native.env.MOTE_DATA_KEY+'\n',{mode:0o600});await chmod(keyFile,0o600);
-   const id=await command('docker',['ps','-aq','--no-trunc','--filter','label=com.docker.compose.project='+p.project,'--filter','label=com.docker.compose.service=mote']);assert.equal(id.code,0,id.stderr);assert.match(id.stdout.trim(),/^[a-f0-9]{64}$/);
-   const copy=await command('docker',['cp',keyFile,id.stdout.trim()+':/data/content-key']);assert.equal(copy.code,0,copy.stderr);
-   document.storage.dataKey='';await writeFile(p.configFile,serializeConfigDocument(document));p=await loadProfile(profilePaths(profile,home));assert.equal(await profileContentKey(p),native.env.MOTE_DATA_KEY);
-   await dc(profile,'backup',['--out',join(home,'docker-snapshot')]);const archive=JSON.parse(await readFile(join(home,'docker-snapshot/backup-manifest.json'),'utf8'));assert.equal(Object.hasOwn(archive.checksums,'content-key'),false);assert.ok(Object.keys(archive.checksums).some(path=>path.startsWith('native-applications/')&&path.endsWith('/manifest.aes')));
+   await dc(profile,'backup',['--out',join(home,'docker-snapshot')]);const archive=JSON.parse(await readFile(join(home,'docker-snapshot/backup-manifest.json'),'utf8'));assert.equal(Object.hasOwn(archive.checksums,'content-key'),false);assert.ok(Object.keys(archive.checksums).some(path=>path.startsWith('native-applications/')&&path.endsWith('/manifest.plain')));
    const {DatabaseSync}=await import('node:sqlite'),db=new DatabaseSync(join(home,'docker-snapshot/mote.sqlite'),{readOnly:true});try{assert.deepEqual(db.prepare("SELECT key,json,revision FROM plugin_instance_state WHERE key LIKE 'dsh-app/%/control'").all().map(row=>({...row})),controls);}finally{db.close();}
-   await rm(keyFile);
   }
  }
 });

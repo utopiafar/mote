@@ -1,15 +1,18 @@
-import {createHash,createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {existsSync,readFileSync,openSync,closeSync,fsyncSync,statSync} from 'node:fs';
 import {join} from 'node:path';
-import {privateDirectory,privateFile} from './private-storage.js';
-import {replaceContentFile} from './content-encryption.js';
+import {LEGACY_ENCRYPTION_ERROR,privateDirectory,privateFile,replaceContentFile} from './private-storage.js';
 import type {AssetPreparation,PreparedAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine} from './asset-part-metadata.js';
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 function prepare(task:AssetPreparation):PreparedAsset{
- const key=task.encryption.key?Buffer.from(task.encryption.key,'hex'):undefined;
- const read=(path:string)=>{const selected=existsSync(path+'.plain')?{path:path+'.plain',encrypted:false}:{path:path+'.aes',encrypted:true};privateFile(selected.path);if(statSync(selected.path).size>task.partBytes+(selected.encrypted?28:0))throw Error('invalid_part');const bytes=readFileSync(selected.path);if(!selected.encrypted)return bytes;if(!key||bytes.length<28)throw Error('missing_key');const decipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));decipher.setAuthTag(bytes.subarray(-16));return Buffer.concat([decipher.update(bytes.subarray(12,-16)),decipher.final()]);};
- const write=(path:string,bytes:Buffer)=>{if(!task.encryption.enabled){replaceContentFile(path+'.plain',bytes);return;}if(!key)throw Error('missing_key');const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv);replaceContentFile(path+'.aes',Buffer.concat([iv,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]));};
+ const read=(path:string)=>{
+  if(existsSync(path+'.aes'))throw Error(LEGACY_ENCRYPTION_ERROR);
+  const plain=path+'.plain';
+  if(!existsSync(plain))throw Error('invalid_part');
+  privateFile(plain);if(statSync(plain).size>task.partBytes)throw Error('invalid_part');return readFileSync(plain);
+ };
+ const write=(path:string,bytes:Buffer)=>{replaceContentFile(path+'.plain',bytes);};
  privateDirectory(task.directory);privateDirectory(task.staging);const digest=createHash('sha256'),metadata=createHash('sha256');let total=0,count=0;
  const metadataPath=join(task.staging,'verified-parts'),output=openSync(metadataPath,'wx',0o600);
  try{for(const part of readAssetParts(join(task.staging,'input-parts'))){

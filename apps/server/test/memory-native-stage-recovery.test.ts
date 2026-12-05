@@ -10,11 +10,10 @@ import {MemoryNativeStages} from '../src/memory-native-stages.js';
 
 test('native recovery SQLite failure after handler registration leaves no callback and permits same-engine retry',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-h5-native-resource-'));
-  const store=new Store(directory,{dataKey:'39'.repeat(32),contentEncryptionEnabled:true});
+  const store=new Store(directory,{});
   const engine=new ExecutionEngine(store),sibling=new ExecutionEngine(store);
   let retry:MemoryNativeStages|undefined,callbackCalls=0,siblingCalls=0,deniedReads=0;
   let firstError:unknown,retryError:unknown,orphanEnqueueError:unknown,orphanStep:string|undefined;
-  const originalKey=Buffer.from(store.key);
   store.db.prepare('INSERT INTO settings VALUES(?,?)').run('generated-h5-resource-history','retained');
   sibling.register({kind:'generated.h5-healthy',pool:'generated-h5',concurrency:()=>1,validate:()=>true,
     execute:async()=>{siblingCalls++;},commit:()=>{}});
@@ -49,7 +48,6 @@ test('native recovery SQLite failure after handler registration leaves no callba
     assert.equal(siblingCalls,1,'a sibling engine on the same SQLite handle must remain usable');
     assert.equal(engine.closed,false);assert.equal(sibling.closed,false);
     assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-h5-resource-history')?.value,'retained');
-    assert.deepEqual(store.key,originalKey);
     try{retry=new MemoryNativeStages(store,engine,{settle:async()=>{}});}
     catch(error){retryError=error;}
     assert.equal(callbackCalls,0,'a failed constructor left a live native cleanup callback');
