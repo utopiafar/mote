@@ -1,4 +1,4 @@
-import {parseMoteLink,resolveMoteLink,type MoteLink,type MoteLinkFacts,type MoteLinkResolution,type MoteViewRoute} from '@mote/shared';
+import {parseMoteLink,resolveMoteLink,type MoteLink,type MoteLinkFacts,type MoteLinkResolution,type MoteViewRoute} from '@mote/shared/web-shell';
 import {webFeatures} from './features/registry';
 
 /** The page entry id a plugin-contributed view registered under, if this

@@ -1,4 +1,4 @@
-import { FeatureRegistry,officialNavigation,type FeatureComponent,type FeatureManifest,type NavItemId } from '@mote/shared';
+import { FeatureRegistry,officialNavigation,type FeatureComponent,type FeatureManifest,type NavItemId } from '@mote/shared/web-shell';
 import type { CollectionEntry,PageEntry,ViewEntry,HomeEntry,ActionEntry } from './types';
 export type WebContribution={surface:'page';entry:PageEntry}|{surface:'renderer'|'panel'|'card';entry:ViewEntry}|{surface:'collection';entry:CollectionEntry}|{surface:'home';entry:HomeEntry}|{surface:'action';entry:ActionEntry};
 export interface WebFeatureRegistration {

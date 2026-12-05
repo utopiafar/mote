@@ -6,6 +6,7 @@ export const memoryStorageSchemaInstallation={owner:'memory',requires:[],install
 /** Memory owns native cards, work/checkpoints, evidence dependencies and durable provider revocations. */
 export function memoryStorageSchema(db:DatabaseSync){db.exec(`
  CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS memories_version ON memories(json_extract(json,'$.version'));
  CREATE TABLE IF NOT EXISTS memory_provider_evidence_revocations(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,json TEXT NOT NULL,state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS memory_dependencies (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(memory_id,evidence_id));
  CREATE INDEX IF NOT EXISTS memory_dependencies_evidence ON memory_dependencies(evidence_id);

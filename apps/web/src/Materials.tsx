@@ -15,6 +15,7 @@ import {ConversationOrigin} from './NoteOrigin';
 import {readEvidenceRoute} from './plugins/reader/evidence-route';
 import {verifyCompleteNoteQuote} from './note-material-quote';
 import { useResource } from './useResource';
+import { FEATURE_INVENTORY_POLL_MS } from './resource-cache';
 import type { LibraryCatalogDescriptor } from '@mote/shared';
 import { FeatureActions, FeaturePanels, FeatureView } from './features/runtime';
 import { AnswerMarkdown } from './plugins/ask/AnswerMarkdown';
@@ -174,7 +175,7 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
             name: string;
         }[];
     }>(api, !agent && tab === 'origin' ? '/api/sources' : null);
-    const presentation = useResource<LibraryCatalogDescriptor>(api, agent ? null : '/api/library/descriptor', 5000);
+    const presentation = useResource<LibraryCatalogDescriptor>(api, agent ? null : '/api/library/descriptor', FEATURE_INVENTORY_POLL_MS);
     const selected = current.error === undefined && current.data?.revision === material.revision ? current.data : read.error === undefined ? read.data?.material ?? material : material;
     const rebuilding = selected.coverage.reason === 'source_evidence_changed' || read.error instanceof ApiError && read.error.status === 409;
     const historical = current.error === undefined && current.data && current.data.revision !== material.revision;

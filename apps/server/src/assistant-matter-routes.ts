@@ -85,10 +85,10 @@ export function registerAssistantMatterRoutes(app:FastifyInstance,deps:{store:St
  app.get('/api/assistant/commitments/:id',async request=>{
   owner(request);const {scope}=querySchema.pick({scope:true}).parse(request.query);return commitments.get(idOf(request),scopeValue(scope));
  });
- app.get('/api/assistant/routines',async request=>{
+ app.get('/api/assistant/routines',async(request,reply)=>{
   owner(request);const {scope:raw,matterId,...args}=querySchema.parse(request.query),scope=scopeValue(raw);
-  if(empty(scope))return {items:[],nextCursor:null};
-  return visiblePage(args,options=>routines.page(options),item=>contains(scope,item.scope)&&(!matterId||item.matterId===matterId));
+  const value=empty(scope)?{items:[],nextCursor:null}:visiblePage(args,options=>routines.page(options),item=>contains(scope,item.scope)&&(!matterId||item.matterId===matterId));
+  return sendConditionalJson(request,reply,value);
  });
  app.get('/api/assistant/routines/:id',async request=>{
   owner(request);const {scope:raw}=querySchema.pick({scope:true}).parse(request.query),scope=scopeValue(raw),rule=routines.get(idOf(request));

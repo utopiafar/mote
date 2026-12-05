@@ -1,4 +1,4 @@
-import {useCallback, useRef, useState, type ReactNode} from 'react';
+import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import {CalendarDays, Copy, MoreHorizontal} from 'lucide-react';
 import {isCentralConnectorActionTarget, pageHash, type ActionConnectorChoice, type ActionProposal,
   type CurrentActionReference, type WorkActivity} from '@mote/shared';
@@ -91,8 +91,11 @@ function TaskAmendment({api, turn, cancelling, onCancel}: {api: Api; turn: ChatT
   const receipt = turn.taskSteering!;
   const path = '/api/assistant/tasks/' + encodeURIComponent(receipt.targetTaskId) + '?' +
     new URLSearchParams({scope: JSON.stringify(receipt.scope)});
-  const read = useResource<AssistantTaskResultItem>(api, path, 2000, turn.version);
+  const [pollMs, setPollMs] = useState(2000);
+  const read = useResource<AssistantTaskResultItem>(api, path, pollMs, turn.version);
   const state = !read.error && read.data?.task.id === receipt.targetTaskId ? read.data.task.state : undefined;
+  const isActive = !read.error && (read.data === undefined || state === 'running' || state === 'waiting');
+  useEffect(() => { setPollMs(isActive ? 2000 : 30_000); }, [isActive]);
   const labels = {completed: moteText('已完成'), running: moteText('正在进行'), waiting: moteText('排队中'),
     stale: moteText('已失效'), cancelled: moteText('已取消'), failed: moteText('未完成'),
     needs_input: moteText('待补充'), excluded: moteText('未完成')};

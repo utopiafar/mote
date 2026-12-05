@@ -1,6 +1,8 @@
 import {ownerRelationSchema,sourceDescriptionDeclarationSchema} from './material-context.js';
 import type {SourceCapabilities} from './source-capabilities.js';
 import {z} from 'zod';
+import {sourceItemKinds} from './source-kinds.js';
+export {sourceItemKinds};
 import {sourceMetadataSchema} from './metadata.js';
 
 /** Positions are UTF-16 text offsets in the central parser's versioned output.
@@ -199,7 +201,6 @@ export const sourceStatusSchema=z.object({state:z.enum(['idle','syncing','error'
 export type SourceStatus=z.infer<typeof sourceStatusSchema>;
 export type SourceConnection=z.infer<typeof sourceConnectionSchema>&{capabilities?:SourceCapabilities;createdAt:string;updatedAt:string;status?:SourceStatus};
 export const calendarSchema=z.object({start:timestamp,end:timestamp,allDay:z.boolean(),timeZone:z.string().max(100).optional(),status:z.enum(['confirmed','tentative','cancelled']).default('confirmed')}).strict().refine(v=>Date.parse(v.end)>=Date.parse(v.start),{message:'Calendar end must not precede start'});
-export const sourceItemKinds=['calendar','file','event','message','metric','memory'] as const;
 export const sourceItemSchema=z.object({
   externalId:z.string().min(1).max(1000),revision:z.string().min(1).max(200),observedAt:timestamp.describe('Actual source observation time. For document imports without an explicit source observation timestamp, copy the request importedAt exactly. Never substitute recordedAt, createdAt, modifiedAt, or an event date.'),modifiedAt:timestamp.optional(),
   title:z.string().default(''),text:z.string().default(''),

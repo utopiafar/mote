@@ -67,6 +67,9 @@ test('API responses >= 1 KiB negotiate zstd, br and gzip while keeping small and
 test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None-Match with bodyless 304, and change ETag after writes',async t=>{
  const {app,headers}=await fixture(t);
  const scope=encodeURIComponent(JSON.stringify({kind:'all'}));
+ const mainConversation=await app.inject({url:'/api/conversations/main',headers});
+ assert.equal(mainConversation.statusCode,200);
+ const mainId=(mainConversation.json() as {id:string}).id;
  const endpoints=[
   '/api/features',
   '/api/plugins/presentation',
@@ -74,6 +77,20 @@ test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None
   '/api/plugin-builds',
   `/api/assistant/goals?scope=${scope}&group=matter`,
   `/api/assistant/matters?scope=${scope}&limit=100`,
+  '/api/devices',
+  '/api/configuration',
+  '/api/sources',
+  '/api/library/browse',
+  '/api/library/descriptor',
+  `/api/assistant-cards?scope=${scope}`,
+  `/api/assistant/ideas?scope=${scope}`,
+  `/api/assistant/commitments?scope=${scope}`,
+  `/api/assistant/routines?scope=${scope}`,
+  '/api/memories',
+  '/api/model-settings',
+  '/api/model-authorization',
+  '/api/memory-spaces/default/binding',
+  `/api/conversations/${mainId}/assistant-tasks`,
  ];
 
  for(const url of endpoints){
@@ -83,10 +100,17 @@ test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None
   const etag=String(first.headers.etag??'');
   assert.ok(etag.length>4,`expected ETag on ${url}, got ${etag}`);
 
-  const notModified=await app.inject({url,headers:{...headers,'accept-encoding':'br','if-none-match':etag}});
-  assert.equal(notModified.statusCode,304,`${url} should return 304 for matching ETag ${etag}`);
+  const strongEtag=etag.replace(/^W\//i,'');
+  const weakEtag=`W/${strongEtag}`;
+
+  const notModified=await app.inject({url,headers:{...headers,'accept-encoding':'br','if-none-match':strongEtag}});
+  assert.equal(notModified.statusCode,304,`${url} should return 304 for matching strong ETag ${strongEtag}`);
   assert.equal(notModified.headers['cache-control'],'no-store',url);
   assert.equal(notModified.rawPayload.byteLength,0,`${url} 304 must be bodyless`);
+
+  const weakNotModified=await app.inject({url,headers:{...headers,'if-none-match':weakEtag}});
+  assert.equal(weakNotModified.statusCode,304,`${url} should honor weak If-None-Match ${weakEtag}`);
+  assert.equal(weakNotModified.rawPayload.byteLength,0,`${url} weak 304 must be bodyless`);
  }
 
  // Mutating goals must invalidate the previous ETag and return 200 with updated data.
@@ -107,4 +131,21 @@ test('conditional JSON endpoints return no-store ETag, honor strong/weak If-None
  assert.equal(after.statusCode,200,'mutated goals must not return 304');
  assert.notEqual(String(after.headers.etag),beforeEtag);
  assert.match(after.body,/Generated conditional goal/);
+
+ // Mutating UI configuration must invalidate the previous /api/configuration ETag.
+ const cfgBefore=await app.inject({url:'/api/configuration',headers});
+ assert.equal(cfgBefore.statusCode,200);
+ const cfgBeforeEtag=String(cfgBefore.headers.etag);
+ const cfgRev=(cfgBefore.json() as {revision:number}).revision;
+ const cfgPut=await app.inject({
+  method:'PUT',
+  url:'/api/configuration/ui',
+  headers:{...headers,'content-type':'application/json'},
+  payload:JSON.stringify({revision:cfgRev,value:{pinnedPages:['generated-pin-page']}}),
+ });
+ assert.equal(cfgPut.statusCode,200,cfgPut.body);
+ const cfgAfter=await app.inject({url:'/api/configuration',headers:{...headers,'if-none-match':cfgBeforeEtag}});
+ assert.equal(cfgAfter.statusCode,200,'mutated configuration must not return 304');
+ assert.notEqual(String(cfgAfter.headers.etag),cfgBeforeEtag);
+ assert.match(cfgAfter.body,/generated-pin-page/);
 });

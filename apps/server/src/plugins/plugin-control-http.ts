@@ -58,7 +58,7 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
   });
   app.post('/api/plugin-builds/:id/retire', async request => { owner(request); return plugins.retireBuild(id(request), request.body); });
 
-  app.get('/api/memory-spaces/default/binding', async request => { owner(request); return bindings.view(); });
+  app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, bindings.view()); });
   for (const action of ['pause', 'resume', 'stop'] as const)
     app.post('/api/memory-spaces/default/binding/' + action, async request => { owner(request); automation.command(action, request.body); return bindings.view(); });
   app.post('/api/memory-spaces/default/binding/prepare', async request => { owner(request); return bindings.prepare(request.body); });

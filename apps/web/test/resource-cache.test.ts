@@ -166,12 +166,12 @@ test('Resource reuses cached data on 304 via requestConditional, drops ETag on r
   },
  } as unknown as Api;
 
- const cache=resources(api),features=cache.get<{revision:number}>('/api/features'),presentation=cache.get<{revision:number}>('/api/plugins/presentation');
- const offFeatures=features.subscribe(()=>{}),offPres=presentation.subscribe(()=>{});
+ const cache=resources(api),features=cache.get<{revision:number}>('/api/features'),presentation=cache.get<{revision:number}>('/api/plugins/presentation'),descriptor=cache.get<{revision:number}>('/api/library/descriptor');
+ const offFeatures=features.subscribe(()=>{}),offPres=presentation.subscribe(()=>{}),offDesc=descriptor.subscribe(()=>{});
  await turn();
  const firstRef=features.getSnapshot().data;
  assert.deepEqual(firstRef,{revision:1});
- assert.deepEqual(sentEtags,[undefined,undefined]);
+ assert.deepEqual(sentEtags,[undefined,undefined,undefined]);
 
  // 304 keeps exact object reference and sends stored ETag.
  mode='304';
@@ -180,13 +180,14 @@ test('Resource reuses cached data on 304 via requestConditional, drops ETag on r
  assert.equal(features.getSnapshot().data,firstRef,'304 must preserve cached object reference');
  assert.equal(sentEtags.at(-1),'W/"e1"');
 
- // Plugins revision change invalidates both /api/features and /api/plugins/presentation.
+ // Plugins revision change invalidates /api/features, /api/plugins/presentation, and /api/library/descriptor.
  mode='v2';
  const base={revisions:{library:'l1',cards:'c1',commitments:'k1',matters:'m1',memory:'mem1',sources:'s1',plugins:'p1'},badges:{ideas:0,connections:false}};
  invalidateNavigationResources(api,base,{...base,revisions:{...base.revisions,plugins:'p2'}});
  await turn();
  assert.deepEqual(features.getSnapshot().data,{revision:2});
  assert.deepEqual(presentation.getSnapshot().data,{revision:2});
+ assert.deepEqual(descriptor.getSnapshot().data,{revision:2});
 
  // Retire drops stored ETag so the next refresh is unconditional.
  features.invalidate(true);
@@ -202,7 +203,7 @@ test('Resource reuses cached data on 304 via requestConditional, drops ETag on r
  features.refresh();
  await turn();
  assert.equal(sentEtags.at(-1),undefined,'403 revocation must clear stored ETag');
- offFeatures();offPres();
+ offFeatures();offPres();offDesc();
 
  // Wire-level createApi.requestConditional forwards If-None-Match and decodes 200 vs 304.
  const seenHeaders:Record<string,string>[]=[];

@@ -3,6 +3,7 @@ import {queryScopeSchema} from '@mote/shared';
 import {z} from 'zod';
 import type {AssistantCommitments} from './assistant-commitments.js';
 import {StoreError} from './evidence-store.js';
+import {sendConditionalJson} from './http-etag.js';
 
 /** Shared owner read of the existing commitment projection. Memory and
  * matter details use the same list; register it once per server. */
@@ -27,7 +28,6 @@ export function registerAssistantCommitmentList(
     owner(request);
     const {scope:raw,...query}=listQuery.parse(request.query);
     let scope:unknown;try{scope=JSON.parse(raw);}catch{throw new StoreError('Invalid assistant detail scope');}
-    reply.header('Cache-Control','no-store');
-    return commitments.page({...query,scope:queryScopeSchema.parse(scope)});
+    return sendConditionalJson(request,reply,commitments.page({...query,scope:queryScopeSchema.parse(scope)}));
   });
 }

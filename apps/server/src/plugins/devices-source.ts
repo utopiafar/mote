@@ -4,6 +4,7 @@ import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
 import type {HostPluginContext} from '@mote/plugin-host';
 import {StoreError} from '../evidence-store.js';
+import {sendConditionalJson} from '../http-etag.js';
 import type {RequestAuthority} from './central-contracts.js';
 import type {AuthorizationPlatform} from './authorization-platform.js';
 import type {firstDeviceData} from '../first-device-data.js';
@@ -98,11 +99,11 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
       options.recordQueueSnapshot?.(beat);
       return result;
     });
-    app.get('/api/devices',async request=>{
+    app.get('/api/devices',async(request,reply)=>{
       const requestPin=pin(request);reading();
       const items=devices.devices(),now=Date.now();
       reading();authority.requests.assertCurrent(requestPin);
-      return {items,disconnectedDeviceIds:items.filter(device=>contactLost(device,now)).map(device=>device.deviceId)};
+      return sendConditionalJson(request,reply,{items,disconnectedDeviceIds:items.filter(device=>contactLost(device,now)).map(device=>device.deviceId)});
     });
     // Owner-only through the host's default-deny collector allowlist. This module
     // never loosens it: no collector/MCP route is registered for first data.

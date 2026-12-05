@@ -197,6 +197,12 @@
       "import": "./dist/plugin-i18n.js",
       "require": "./dist/plugin-i18n.js",
       "default": "./dist/plugin-i18n.js"
+    },
+    "./web-shell": {
+      "types": "./dist/web-shell.d.ts",
+      "import": "./dist/web-shell.js",
+      "require": "./dist/web-shell.js",
+      "default": "./dist/web-shell.js"
     }
   },
   "typesVersions": {
@@ -299,6 +305,9 @@
       ],
       "plugin-i18n": [
         "dist/plugin-i18n.d.ts"
+      ],
+      "web-shell": [
+        "dist/web-shell.d.ts"
       ]
     }
   },

@@ -1,14 +1,7 @@
 import {z} from 'zod';
 import {fileSpeakerAttributionSchema,imageLocationSchema,transcriptionEvidenceSchema} from './files.js';
 import {documentSchema,sourceItemKinds} from './sources.js';
-
-export const collectedMaterialVersions: Readonly<Record<string, number>> = {
-  'mote.capture-event': 1,
-  'mote.screen-segment': 1,
-  'mote.ui-page-object': 1,
-  'mote.state-series': 1,
-  'mote.notification': 2,
-};
+export {collectedMaterialVersions} from './source-kinds.js';
 
 /** These are organizer-owned serializations, not JSON guessed from captured prose. */
 export type SourceTextFormat='source-record-json-v1'|'speech-json-v1'|'speech-text-v2';

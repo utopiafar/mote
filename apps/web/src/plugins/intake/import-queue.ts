@@ -1,4 +1,5 @@
-import {FILE_MAX_BYTES,type ImportJob} from '@mote/shared';
+import {FILE_MAX_BYTES} from '@mote/shared/web-shell';
+import type {ImportJob} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
 import {ApiError,errorMessage,type Api} from '../../api';
 import {uploadImportFiles} from './import-upload-scheduler';

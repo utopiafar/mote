@@ -1,6 +1,6 @@
 import {log,routeCategory,safeErrorName} from './logger';
 import {failureMessage} from './failure-message';
-import {httpStatusMessage,responseFailureCode} from '@mote/shared';
+import {httpStatusMessage,responseFailureCode} from '@mote/shared/web-shell';
 import { moteText, getLocale } from '@mote/shared/i18n';
 import type {RecordMetadata, SourceMetadata, OcrResult, CaptureRecord} from '@mote/shared';
 export interface Connection {

@@ -1,4 +1,4 @@
-import {collectedMaterialVersions,sourceItemKinds} from '@mote/shared';
+import {collectedMaterialVersions,sourceItemKinds} from '@mote/shared/web-shell';
 import React,{createElement,lazy} from 'react';
 import type {ViewEntry,ViewProps} from '../features/types';
 import type {BuiltinWebPlugin} from './types';

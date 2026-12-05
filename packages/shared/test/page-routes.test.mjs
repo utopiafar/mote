@@ -60,3 +60,22 @@ test('the table only holds route paths, never credentials or query data', () => 
     assert.equal(/token|ticket|bearer|credential/i.test(route), false, key);
   }
 });
+
+test('web-shell subpath export stays free of zod runtime imports across its transitive dist graph', async () => {
+  const distDir = join(root, 'packages/shared/dist');
+  const seen = new Set();
+  const queue = ['web-shell.js'];
+  while (queue.length) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const source = await readFile(join(distDir, file), 'utf8');
+    for (const match of source.matchAll(/(?:import|export)[\s\S]*?from\s*['"]([^'"]+)['"]/g)) {
+      const target = match[1];
+      assert.notEqual(target, 'zod', `web-shell graph ${file} must not import zod`);
+      if (target.startsWith('./') && target.endsWith('.js')) queue.push(target.slice(2));
+    }
+  }
+  assert.ok(seen.has('page-routes.js'));
+  assert.ok(seen.has('source-kinds.js'));
+});

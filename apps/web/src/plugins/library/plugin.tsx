@@ -1,5 +1,5 @@
 import {moteText} from '@mote/shared/i18n';
-import {pageRoutes} from '@mote/shared';
+import {pageRoutes} from '@mote/shared/web-shell';
 import React from 'react';
 import {queryString,errorMessage,type Activity} from '../../api';
 import type {CollectionEntry,CollectionProps,PageEntry,PageProps} from '../../features/types';

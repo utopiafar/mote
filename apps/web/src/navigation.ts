@@ -1,4 +1,4 @@
-import {navigationFor,pageRoutes,type NavItem,type NavItemId} from '@mote/shared';
+import {navigationFor,pageRoutes,type NavItem,type NavItemId} from '@mote/shared/web-shell';
 import {webFeatures} from './features/registry';
 /** Navigation is contributed by installed, trusted UI entries; never inferred from content. */
 export type Page=string;

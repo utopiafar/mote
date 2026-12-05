@@ -1,6 +1,6 @@
 import {ArrowLeft} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
-import {pageHash,pageRoutes} from '@mote/shared';
+import {pageHash,pageRoutes} from '@mote/shared/web-shell';
 import React,{useEffect,useState} from 'react';
 import type {PageEntry,PageProps} from '../../features/types';
 

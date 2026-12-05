@@ -1,5 +1,5 @@
 import {webAppearance} from './appearance';
-import { UiPresentationHost, applyAppearanceTheme, desktopUiLayout, linearUiTheme, type UiLayoutProfile } from '@mote/shared';
+import { UiPresentationHost, applyAppearanceTheme, desktopUiLayout, linearUiTheme, type UiLayoutProfile } from '@mote/shared/web-shell';
 import React, { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { revealWorkspaceFocus } from './workspace-focus';

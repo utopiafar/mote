@@ -56,15 +56,15 @@ const BOOT_RE = /(?:\/(?:apps\/web\/src\/boot\.ts|packages\/shared\/(?:dist|src)
 const SHELL_RE = new RegExp(
   [
     String.raw`\/node_modules\/lucide-react\/`,
-    String.raw`\/apps\/web\/src\/(?:main|api|logger|login-handoff|session|resource-cache|useResource|use-nav-state|navigation|pinned-pages|workspace-route|device-route|deep-link|WorkspaceSidebar|WorkspaceNavigation|presentation|shell-primitives|Loading|quick-note-context|unsaved|import-navigation|failure-message|appearance|dialog-focus|assistant-entrypoints)\.tsx?$`,
+    String.raw`\/apps\/web\/src\/(?:main|api|logger|login-handoff|session|resource-cache|useResource|use-nav-state|navigation|route-query|workspace-route|device-route|deep-link|WorkspaceSidebar|WorkspaceNavigation|presentation|shell-primitives|Loading|quick-note-context|unsaved|import-navigation|failure-message|appearance|dialog-focus|assistant-entrypoints)\.tsx?$`,
     String.raw`\/apps\/web\/src\/features\/(?:runtime|bootstrap|registry|host|types)\.tsx?$`,
     String.raw`\/apps\/web\/src\/plugin-host\/`,
     String.raw`\/apps\/web\/src\/plugins\/default-inventory\.ts$`,
-    String.raw`\/apps\/web\/src\/plugins\/ask\/chat-drafts\.ts$`,
+    String.raw`\/apps\/web\/src\/plugins\/ask\/chat-draft-scope\.ts$`,
     String.raw`\/apps\/web\/src\/plugins\/reader\/evidence-route\.ts$`,
     String.raw`\/apps\/web\/src\/plugins\/intake\/(?:lifecycle|import-queue|upload-part)\.ts$`,
     String.raw`\/apps\/web\/src\/plugins\/search\/GlobalRetrieval\.tsx$`,
-    String.raw`\/apps\/web\/src\/plugins\/plugin-center\/rescue\.tsx$`,
+    String.raw`\/apps\/web\/src\/plugins\/plugin-center\/(?:rescue\.tsx|pinned-pages\.ts|page\.tsx)$`,
     String.raw`\/apps\/web\/src\/plugins\/(?:[^/]+\/plugin\.tsx|(?:assistant|coding|devices|diagnostics|features|owner-questions|saved-record-views|source-material|system)\.tsx?)$`,
   ].join('|'),
 );

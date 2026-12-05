@@ -1,4 +1,4 @@
-import {featureRequirementsAvailable,type FeatureInventory,type FeatureRequirement} from '@mote/shared';
+import {featureRequirementsAvailable,type FeatureInventory,type FeatureRequirement} from '@mote/shared/web-shell';
 import type {CollectionEntry,PageEntry} from './features/types';
 
 export type DiscoveryTarget={pageId:string;href:string;collectionId?:string|null;categoryId?:string|null;requires?:readonly FeatureRequirement[];requiredCollectionIds?:readonly string[]};

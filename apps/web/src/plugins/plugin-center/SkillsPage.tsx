@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
 import {Clock,Package,Plug,Plus,RefreshCw,Search} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
 import {pageHash,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type QueryScope,type Routine,type ServerConfiguration} from '@mote/shared';
@@ -45,11 +45,19 @@ export function routineScopeSummary(scope:QueryScope):string{
 }
 
 export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
-  const pluginResource=useResource<PluginCenterView>(api,'/api/plugins',3000),buildResource=useResource<PluginBuildView[]>(api,'/api/plugin-builds',3000);
-  const configuration=useResource<ServerConfiguration>(api,'/api/configuration'),routineResource=useResource<{items:Routine[];nextCursor:string|null}>(api,routinesPath,3000);
+  const [pollMs,setPollMs]=useState(15_000);
+  const pluginResource=useResource<PluginCenterView>(api,'/api/plugins',pollMs),buildResource=useResource<PluginBuildView[]>(api,'/api/plugin-builds',pollMs);
+  const configuration=useResource<ServerConfiguration>(api,'/api/configuration'),routineResource=useResource<{items:Routine[];nextCursor:string|null}>(api,routinesPath,pollMs);
   useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration',routinesPath]);
   const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState('');
   const view=pluginResource.data,builds=buildResource.data??[],pinned=pinnedPageIds(configuration.data);
+  const transitioning=Boolean(
+    busy||
+    builds.some(build=>build.observed==='queued'||build.observed==='starting'||build.observed==='draining')||
+    view?.instances.some(instance=>instance.observed==='installing'||instance.observed==='starting'||instance.observed==='draining'||instance.observed==='stopping'||instance.observed==='queued')||
+    view?.packages.some(pkg=>pkg.state==='installing'),
+  );
+  useEffect(()=>{setPollMs(transitioning?3000:15_000);},[transitioning]);
   /** A page contribution keeps its declaring package ID even when an external
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);

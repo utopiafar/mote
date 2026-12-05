@@ -39,6 +39,7 @@ export function installAssistantCommitments(store:Store){
  const db=store.db;
  db.exec(`CREATE TABLE IF NOT EXISTS assistant_commitments(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,cursor_key TEXT NOT NULL,revision INTEGER NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS assistant_commitments_revision ON assistant_commitments(revision);
  CREATE TABLE IF NOT EXISTS assistant_commitment_events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT NOT NULL UNIQUE,commitment_id TEXT NOT NULL REFERENCES assistant_commitments(id) ON DELETE CASCADE,
   target_event_id TEXT,request_hash TEXT NOT NULL,stale INTEGER NOT NULL DEFAULT 0,private_json TEXT,created_at TEXT NOT NULL);

@@ -1,4 +1,4 @@
-import {parseDeepLinkHash,type MoteViewRoute} from '@mote/shared';
+import {parseDeepLinkHash,type MoteViewRoute} from '@mote/shared/web-shell';
 /** Current routes use explicit collection query parameters. */
 export function canonicalDestination(page: string, collection: string, available: readonly string[]) {
   if (page === 'archive' && collection === 'work-activity') return { page: 'activity', collection: 'materials' };

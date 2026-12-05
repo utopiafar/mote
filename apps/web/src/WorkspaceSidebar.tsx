@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import {useContext,useEffect,useRef} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {moteBrand,navigationFor,type PinnedNavPage} from '@mote/shared';
+import {moteBrand,navigationFor,type PinnedNavPage} from '@mote/shared/web-shell';
 import {MoteMark} from './Loading';
 import {primaryDestination} from './WorkspaceNavigation';
 import {webFeatures} from './features/registry';

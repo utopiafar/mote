@@ -4,6 +4,7 @@ import {z} from 'zod';
 import {MaterialStore,formatMaterialRef} from './materials.js';
 import type {MaterialOrganizerRuntime} from './material-organizers.js';
 import {StoreError} from './evidence-store.js';
+import {sendConditionalJson} from './http-etag.js';
 
 const id=z.string().regex(/^mat_[a-f0-9]{64}$/);
 const revision=z.string().regex(/^[a-f0-9]{64}$/);
@@ -20,7 +21,7 @@ const memberQuery=z.object({revision:revision.optional(),offset:z.coerce.number(
 /** Mounted after the application's owner bearer authorization hook. */
 export function registerMaterialRoutes(app:FastifyInstance,materials:MaterialStore,organizers?:MaterialOrganizerRuntime){
   if(organizers)app.get('/api/materials/status',async()=>organizers.status());
-  app.get('/api/library/descriptor',async()=>materials.catalog.registry.describe());
+  app.get('/api/library/descriptor',async(request,reply)=>sendConditionalJson(request,reply,materials.catalog.registry.describe()));
   app.get('/api/library/catalog',async req=>materials.catalog.list(catalogQuery.parse(req.query),String(req.headers.authorization??'')));
   app.patch('/api/materials/:id/context',async req=>{const materialId=id.parse((req.params as {id:string}).id);const body=z.object({expectedRevision:revision,ownerRelation:ownerRelationSchema.nullable()}).strict().parse(req.body);return materials.correctContext(materialId,body.expectedRevision,body.ownerRelation);});
   app.get('/api/materials',async req=>materials.list(listQuery.parse(req.query)));
