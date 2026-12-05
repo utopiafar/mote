@@ -1,9 +1,8 @@
 import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { watch, type FSWatcher } from 'chokidar';
 import { parseDocument, stringify } from 'yaml';
 import {z,type ZodType} from 'zod';
 import type { ConfigFieldMetadata, ConfigServiceView } from '@mote/shared';
@@ -49,7 +48,6 @@ type RegisteredDomain = ConfigDomainRegistration<any> & { documentPath?: string[
 export interface ConfigServiceOptions {
   path: string;
   initialDocument?: ConfigDocument;
-  watch?: boolean;
   fileSystem?: Partial<FileSystem>;
 }
 export type ConfigErrorCode = 'config_invalid' | 'config_conflict' | 'config_unavailable' | 'config_prepare_failed' | 'config_apply_failed' | 'config_save_failed' | 'config_commit_uncertain';
@@ -150,10 +148,6 @@ export class ConfigService {
   private effectiveInputs = new Map<string, unknown>();
   private diskText: string | null = null;
   private tail: Promise<void> = Promise.resolve();
-  private watcher?: FSWatcher;
-  private watcherStopping?: Promise<void>;
-  private watcherGeneration=0;
-  private cancelWatcherReady?: () => void;
   private closing = false;
   private quiescing = false;
   private quiescePromise?: Promise<void>;
@@ -528,35 +522,6 @@ export class ConfigService {
     this.lastError = error instanceof ConfigServiceError ? { code: error.code, ...(error.domain ? { domain: error.domain } : {}) } : { code: 'config_unavailable' };
     this.notify();
   }
-  async startWatching(): Promise<void> {
-    if (this.closing || this.quiescing) throw new ConfigServiceError('config_unavailable');
-    const generation=this.watcherGeneration;
-    // Acquire ownership without yielding when no teardown is pending. A stop during a wait fences this start.
-    if(this.watcherStopping)await this.watcherStopping;
-    this.state(); if (this.closing||this.quiescing||generation!==this.watcherGeneration) throw new ConfigServiceError('config_unavailable');
-    if (this.watcher || this.options.watch === false) return;
-    this.watcherStopping=undefined;
-    const watcher=this.watcher=watch(dirname(this.path), { depth: 0, ignoreInitial: true, followSymlinks: false, atomic: true, awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 25 } });
-    watcher.on('all', (_event, file) => { if (this.watcher===watcher && basename(file) === basename(this.path) && !this.closing && !this.quiescing) void this.reload().catch(() => {}); });
-    watcher.on('error', () => { if(this.watcher===watcher&&!this.closing&&!this.quiescing){this.lastError = { code: 'config_unavailable' }; this.notify();} });
-    try {
-      await new Promise<void>((resolveReady, reject) => {
-        this.cancelWatcherReady=()=>reject(new ConfigServiceError('config_unavailable'));
-        watcher.once('ready', resolveReady); watcher.once('error', () => reject(new ConfigServiceError('config_unavailable')));
-      });
-    } finally { if(this.watcher===watcher)this.cancelWatcherReady=undefined; }
-    if(this.closing||this.watcher!==watcher)throw new ConfigServiceError('config_unavailable');
-    // Changes between the initial read and watcher readiness cannot be represented by ignoreInitial events.
-    await this.reload().catch(() => {});
-  }
-  /** Stop file admissions during plugin quiescence without retiring accepted transactions. */
-  stopWatching(): Promise<void> {
-    this.watcherGeneration++;
-    if(this.watcherStopping)return this.watcherStopping;
-    const watcher=this.watcher;this.watcher=undefined;
-    this.cancelWatcherReady?.();this.cancelWatcherReady=undefined;
-    return this.watcherStopping=Promise.resolve().then(()=>watcher?.close());
-  }
   view(): ConfigServiceView {
     const state = this.state();
     const domains = [...this.domains.values()].map(domain => {
@@ -566,14 +531,12 @@ export class ConfigService {
     });
     return { version: 1, revision: state.revision, configFile: this.path, domains, lastError: clone(this.lastError) };
   }
-  /** Fence new raw file work synchronously, then retire the watcher and drain
-   * operations already accepted by serialize(). Reads keep their current state;
-   * private commit/reload helpers remain usable by those accepted operations. */
+  /** Fence new raw file work synchronously, then drain operations already
+   * accepted by serialize(). Reads keep their current state; private
+   * commit/reload helpers remain usable by those accepted operations. */
   quiesce(): Promise<void> {
     this.quiescing = true;
-    return this.quiescePromise ??= (async () => {
-      try { await this.stopWatching(); } finally { await this.tail; }
-    })();
+    return this.quiescePromise ??= this.tail;
   }
   close(): Promise<void> {
     return this.closePromise ??= (async () => {

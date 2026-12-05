@@ -31,7 +31,10 @@ async function start(name){
   const health=()=>command(process.execPath,[join(repository,'apps/server/dist/healthcheck.js')],{env:{...env,MOTE_CONFIG_FILE:file}});
   assert.equal((await health()).code,0);
   await writeFile(file,serializeConfigDocument({version:1,revision:0,server:{profile:'test',runtime:'native',host:'127.0.0.1',port:port===65535?port-1:port+1,token},storage:{dataDir},models:{deployment:{model:''}},diagnostics:{traceEnabled:false}}),{mode:0o600});
-  await until(async()=>{const response=await fetch(base+'/api/configuration',{headers:{authorization:'Bearer '+token}});const view=await response.json();return view.domains?.find(domain=>domain.id==='server')?.status==='restart-required';},'pending port change');
+  const reloaded=await fetch(base+'/api/configuration/reload',{method:'POST',headers:{authorization:'Bearer '+token}});
+  assert.equal(reloaded.status,200);
+  const reloadedView=await reloaded.json();
+  assert.equal(reloadedView.domains?.find(domain=>domain.id==='server')?.status,'restart-required','pending port change');
   assert.equal((await health()).code,0,'the Docker health command must check the startup port while a different port is saved');
   return async(method,path,payload)=>{const response=await fetch(base+path,{method,headers:{authorization:'Bearer '+token,'x-mote-ingress-version':'2',...(payload===undefined?{}:{'content-type':'application/json'})},...(payload===undefined?{}:{body:JSON.stringify(payload)})});const body=await response.json();assert.ok(response.ok,`${method} ${path}: ${response.status}`);return body;};
 }

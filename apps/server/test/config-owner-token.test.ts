@@ -13,7 +13,7 @@ test('canonical source drives the actual owner HTTP consumer and keeps restart s
   const directory=mkdtempSync(join(tmpdir(),'mote-canonical-source-')),file=join(directory,'mote.yaml'),owner='generated-canonical-owner-credential-for-tests';
   let node:Awaited<ReturnType<typeof buildApp>>|undefined;
   t.after(async()=>{await node?.app.close();rmSync(directory,{recursive:true,force:true});});
-  node=await buildApp({path:file,watch:false,initialDocument:{version:1,revision:0,server:{profile:'test',token:owner},storage:{dataDir:'./vault'},diagnostics:{level:'silent'},connectors:{syncIntervalMs:60000}}});
+  node=await buildApp({path:file,initialDocument:{version:1,revision:0,server:{profile:'test',token:owner},storage:{dataDir:'./vault'},diagnostics:{level:'silent'},connectors:{syncIntervalMs:60000}}});
   const headers={authorization:'Bearer '+owner},get=()=>node!.app.inject({url:'/api/configuration',headers});
   const before=await get();assert.equal(before.statusCode,200,before.body);
   assert.equal(Object.hasOwn(before.json(),'envFile'),false);assert.equal(Object.hasOwn(before.json(),'groups'),false);assert.equal(before.body.includes(owner),false);
@@ -24,7 +24,7 @@ test('canonical source drives the actual owner HTTP consumer and keeps restart s
   assert.equal(node.configService.current(connectorsConfigDomain).directory,'');
   assert.equal(node.configService.saved<{directory:string}>('connectors').directory,'./next-connectors');
   assert.deepEqual(node.configService.current(modelsConfigDomain),unchanged);
-  await node.app.close();node=await buildApp({path:file,watch:false});
+  await node.app.close();node=await buildApp({path:file});
   assert.equal((await get()).statusCode,200);assert.equal(node.configService.current(connectorsConfigDomain).directory,'./next-connectors');
 });
 
@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
   writeFileSync(file, 'version: 1\nrevision: 0\nstorage:\n  dataDir: ./vault\n');
   mkdirSync(vault); writeFileSync(join(vault, 'access-token'), ownerToken + '\n');
   const pure = configurationFromFile(file); assert.equal(Object.hasOwn(pure,'token'),false);
-  const service = new ConfigService({ path: file, watch: false }); registerBuiltinDomains(service); await service.initialize();
+  const service = new ConfigService({ path: file }); registerBuiltinDomains(service); await service.initialize();
   const node = await buildApp(pure, { configService: service, backgroundWorker: false });
   t.after(async () => { await node.app.close(); rmSync(directory, { recursive: true, force: true }); });
   return { node, service, file, ownerToken, headers: { authorization: 'Bearer ' + ownerToken } };
@@ -86,7 +86,7 @@ for (const nestedValue of [undefined, 'generated-value-must-not-be-substituted']
   t.after(async () => { await node?.app.close(); await service?.close(); if (originalOwner === undefined) delete process.env.MOTE_FIXTURE_LITERAL_OWNER; else process.env.MOTE_FIXTURE_LITERAL_OWNER = originalOwner; if (originalNested === undefined) delete process.env.MOTE_FIXTURE_OTHER; else process.env.MOTE_FIXTURE_OTHER = originalNested; rmSync(directory, { recursive: true, force: true }); });
   writeFileSync(file, 'version: 1\nrevision: 0\nserver:\n  token: ${MOTE_FIXTURE_LITERAL_OWNER}\nstorage:\n  dataDir: ./vault\n');
   const pure = configurationFromFile(file); assert.equal(Object.hasOwn(pure,'token'),false);
-  service = new ConfigService({ path: file, watch: false }); registerBuiltinDomains(service); await service.initialize();
+  service = new ConfigService({ path: file }); registerBuiltinDomains(service); await service.initialize();
   node = await buildApp(pure, { configService: service, backgroundWorker: false });
   const response = await node.app.inject({ url: '/api/configuration', headers: { authorization: 'Bearer ' + ownerToken } });
   assert.equal(response.statusCode, 200, response.body); assert.equal(response.body.includes(ownerToken), false);
@@ -99,7 +99,7 @@ test('startup hands the pinned private owner facts to the foundation before list
   const directory=mkdtempSync(join(tmpdir(),'mote-pinned-bootstrap-')),file=join(directory,'mote.yaml'),vault=join(directory,'vault');
   const owner='generated-pinned-startup-owner-token',replacement='generated-next-startup-owner-token';
   mkdirSync(vault);writeFileSync(join(vault,'access-token'),owner+'\n',{mode:0o600});writeFileSync(file,'version: 1\nrevision: 0\nstorage:\n  dataDir: ./vault\n');
-  const source=configurationFromFile(file),service=new ConfigService({...source,watch:false});let node:Awaited<ReturnType<typeof buildApp>>|undefined;
+  const source=configurationFromFile(file),service=new ConfigService({...source});let node:Awaited<ReturnType<typeof buildApp>>|undefined;
   t.after(async()=>{await node?.app.close();await service.close();rmSync(directory,{recursive:true,force:true});});
   registerBuiltinDomains(service);await service.initialize();const pinned=configurationBootstrap(service);
   writeFileSync(pinned.owner.tokenPath,replacement+'\n',{mode:0o600});
@@ -138,7 +138,7 @@ test('a supplied bootstrap service retains its pinned owner validator before pla
   const directory=mkdtempSync(join(tmpdir(),'mote-owner-service-handoff-')),file=join(directory,'mote.yaml'),vault=join(directory,'vault');
   const owner='generated-current-handoff-owner-token',replacement='generated-pending-handoff-owner-token';
   mkdirSync(vault);writeFileSync(join(vault,'access-token'),owner+'\n',{mode:0o600});writeFileSync(file,'version: 1\nrevision: 0\nstorage:\n  dataDir: ./vault\n');
-  const source=configurationFromFile(file),service=new ConfigService({...source,watch:false});registerBuiltinDomains(service);await service.initialize();const pinned=configurationBootstrap(service);
+  const source=configurationFromFile(file),service=new ConfigService({...source});registerBuiltinDomains(service);await service.initialize();const pinned=configurationBootstrap(service);
   await service.update('server',{token:replacement},service.revision);const revision=service.revision,before=readFileSync(file,'utf8');
   const platform=createConfigurationPlatform({...source,privateCredential:pinned.owner},{configService:service});
   t.after(async()=>{await platform.close();rmSync(directory,{recursive:true,force:true});});

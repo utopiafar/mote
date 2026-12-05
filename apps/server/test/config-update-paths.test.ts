@@ -50,7 +50,7 @@ test('real Host registered raw update paths drive owner HTTP, YAML, only-domain 
 });
 
 async function platformFixture(t:import('node:test').TestContext){
- const {createConfigurationPlatform}=await import('../src/plugins/configuration-platform.js'),root=await mkdtemp(join(tmpdir(),'mote-config-input-paths-')),path=join(root,'mote.yaml'),platform=createConfigurationPlatform({path,initialDocument:{version:1,revision:0,server:{token}},watch:false});
+ const {createConfigurationPlatform}=await import('../src/plugins/configuration-platform.js'),root=await mkdtemp(join(tmpdir(),'mote-config-input-paths-')),path=join(root,'mote.yaml'),platform=createConfigurationPlatform({path,initialDocument:{version:1,revision:0,server:{token}}});
  t.after(async()=>{await platform.close();await rm(root,{recursive:true,force:true});});await platform.prepare();return {platform,path};
 }
 

@@ -1,12 +1,11 @@
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
-import type {QueryInput} from '@mote/agent';
 import {calendarExpired,isCentralConnectorActionTarget,type ActionProposal,type CentralConnectorActionTarget,type ExternalCalendarOrigin} from '@mote/shared';
 import type {Actions} from './actions.js';
 import {ConnectionError,type Connections,type McpCalendarGrant} from './connections.js';
 import {ConnectorError} from './connectors/types.js';
 import type {EvidenceStore} from './evidence-store.js';
-import {externalCalendarCreateSchema,type ExternalCalendarContext,type ExternalCalendarCreate,type ExternalCalendarReceipt,type ExternalCalendarReview} from './external-calendar-contract.js';
+import {externalCalendarCreateSchema,type ExternalCalendarCreate,type ExternalCalendarReceipt} from './external-calendar-contract.js';
 import {moteText} from './i18n.js';
 import type {ActionCapabilities} from './plugins/action-capabilities.js';
 import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
@@ -14,23 +13,20 @@ import {recipeFingerprint} from './recipe-contract.js';
 
 export interface ExternalCalendarAuthority {
   enabled:()=>boolean;
-  review:ExternalCalendarReview;
-  assertContext:(input:QueryInput)=>void;
 }
 type Admission={
   actionId:string;
   inputHash:string;
   eventHash:string;
-  context:ExternalCalendarContext;
 };
 const receiptKey=({connectionId,requestId}:ExternalCalendarOrigin)=>`external-calendar:${connectionId}:${requestId}`;
 const unavailable=()=>new ConnectorError('calendar_target_unavailable',409);
 const conflict=()=>new ConnectorError('calendar_request_conflict',409);
 
-/** The connection pins one target. Only an accepted current instruction can
- * add a create to the regular Actions queue for that target. */
+/** The connection pins one writable target. Authorized MCP calendar requests
+ * admit directly into the regular Actions queue with deterministic target,
+ * expiration and idempotency checks. */
 export class ExternalCalendarActions {
-  private readonly pending=new Map<string,{inputHash:string;work:Promise<ExternalCalendarReceipt>}>();
   private readonly stop=new AbortController();
 
   constructor(
@@ -94,51 +90,37 @@ export class ExternalCalendarActions {
   }
   async create(connectionId:string,raw:ExternalCalendarCreate,signal:AbortSignal){
     const {requestId,instruction,event}=externalCalendarCreateSchema.parse(raw);
-    const origin={connectionId,requestId},key=receiptKey(origin),inputHash=recipeFingerprint({instruction,event});
+    const origin={connectionId,requestId},inputHash=recipeFingerprint({instruction,event});
+    const currentSignal=AbortSignal.any([signal,this.stop.signal]);
+    currentSignal.throwIfAborted();
     const grant=this.grant(connectionId),prior=this.read(origin);
     if(prior){
       if(prior.inputHash!==inputHash)throw conflict();
       return this.present(origin,prior);
     }
-    const pending=this.pending.get(key);
-    if(pending){
-      if(pending.inputHash!==inputHash)throw conflict();
-      return pending.work;
-    }
-    const currentSignal=AbortSignal.any([signal,this.stop.signal]);
-    const assertCurrent=()=>{
-      currentSignal.throwIfAborted();
-      if(!isDeepStrictEqual(grant,this.grant(connectionId))||!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
-    };
-    assertCurrent();
-    const work=(async()=>{
-      const context=await this.authority.review({instruction,event,calendarName:grant.name,signal:currentSignal,assertCurrent});
-      if(!context)throw new ConnectorError('calendar_instruction_not_authorized',409);
-      assertCurrent();
-      const admission=this.accept(origin,{actionId:randomUUID(),inputHash,eventHash:recipeFingerprint(event),context},event,grant.target);
-      this.wake(admission.actionId);
-      return admission;
-    })();
-    this.pending.set(key,{inputHash,work});
-    try{return await work;}finally{this.pending.delete(key);}
+    if(!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
+    const {receipt,created}=this.accept(origin,{actionId:randomUUID(),inputHash,eventHash:recipeFingerprint(event)},event,grant);
+    if(created)this.wake(receipt.actionId);
+    return receipt;
   }
-  private accept(origin:ExternalCalendarOrigin,record:Admission,event:ExternalCalendarCreate['event'],target:CentralConnectorActionTarget){
+  private accept(origin:ExternalCalendarOrigin,record:Admission,event:ExternalCalendarCreate['event'],grant:McpCalendarGrant){
     const db=this.store.db;
     db.exec('BEGIN IMMEDIATE');
     try{
       const prior=this.read(origin);
       if(prior){
         if(prior.inputHash!==record.inputHash)throw conflict();
-        const result=this.present(origin,prior);
+        const receipt=this.present(origin,prior);
         db.exec('COMMIT');
-        return result;
+        return {receipt,created:false};
       }
+      if(!isDeepStrictEqual(grant,this.grant(origin.connectionId))||!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
       db.prepare('INSERT INTO action_meta VALUES(?,?)').run(receiptKey(origin),JSON.stringify({private:encodeMemoryPrivate(this.store,record)}));
-      const action=this.actions.proposeExternalCalendar(record.actionId,event,target,origin);
+      const action=this.actions.proposeExternalCalendar(record.actionId,event,grant.target,origin);
       this.actions.confirm(action.id,{version:action.version,event:action.event,target:action.target});
-      const result=this.present(origin,record);
+      const receipt=this.present(origin,record);
       db.exec('COMMIT');
-      return result;
+      return {receipt,created:true};
     }catch(error){
       if(db.isTransaction)db.exec('ROLLBACK');
       throw error;
@@ -150,9 +132,7 @@ export class ExternalCalendarActions {
       !isCentralConnectorActionTarget(action.target)||calendarExpired(action.event))return false;
     try{
       const grant=this.grant(origin.connectionId),record=this.read(origin);
-      if(record?.actionId!==action.id||record.eventHash!==recipeFingerprint(action.event)||!isDeepStrictEqual(grant.target,action.target)||!this.targetCurrent(grant))return false;
-      this.authority.assertContext({question:'',executionLane:'interactive',...record.context});
-      return true;
+      return record?.actionId===action.id&&record.eventHash===recipeFingerprint(action.event)&&isDeepStrictEqual(grant.target,action.target)&&this.targetCurrent(grant);
     }catch{return false;}
   }
   quiesce(){
@@ -160,6 +140,5 @@ export class ExternalCalendarActions {
   }
   async close(){
     this.quiesce();
-    await Promise.allSettled([...this.pending.values()].map(({work})=>work));
   }
 }

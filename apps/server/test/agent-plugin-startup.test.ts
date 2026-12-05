@@ -85,7 +85,7 @@ function profile(t:TestContext,deployment:Partial<ModelSettings>={}){
   const root=mkdtempSync(join(tmpdir(),'mote-agent-startup-'));
   const config:ConfigurationPlatformOptions={path:(join(root,'data'))+'/mote.yaml',privateCredential:{token:'generated-startup-owner-token',tokenPath:join(root,'owner.token')},initialDocument:{version:1,revision:0,storage:{dataDir:join(root,'data'),maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
   Object.assign((config.initialDocument!.models as {deployment:object}).deployment,deployment);
-  const configService=new ConfigService({path:join(root,'mote.yaml'),initialDocument:config.initialDocument!,watch:false});registerBuiltinDomains(configService);
+  const configService=new ConfigService({path:join(root,'mote.yaml'),initialDocument:config.initialDocument!});registerBuiltinDomains(configService);
   const cleanup:Array<()=>unknown|Promise<unknown>>=[];
   t.after(async()=>{try{for(const close of cleanup)await close();}finally{await configService.close();rmSync(root,{recursive:true,force:true});}});
   return {root,config,configService,own:(close:()=>unknown|Promise<unknown>)=>cleanup.unshift(close),headers:{authorization:`Bearer ${config.privateCredential!.token}`}};

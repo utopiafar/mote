@@ -6,7 +6,6 @@ import {join} from 'node:path';
 import {setImmediate} from 'node:timers/promises';
 import {parse,stringify} from 'yaml';
 import {z} from 'zod';
-import {FSWatcher} from 'chokidar';
 import {PluginHost} from '@mote/plugin-host';
 import type {ScopeIdentity} from '@mote/plugin-api/contracts';
 import {createConfigurationPlatform,createConfigurationPlatformFactory,configurationPlatformDeclaration,configurationServices} from '../src/plugins/configuration-platform.js';
@@ -23,9 +22,9 @@ import {createExecutionPlatform} from '../src/plugins/execution-platform.js';
 const owner='generated-configuration-owner-token';
 const seed=()=>({version:1 as const,revision:0,server:{token:owner},models:{deployment:{...defaultModelSettings(),model:'generated-model',apiKey:'generated-private-key',headers:{'X-Generated':'generated-private-header'},extraBody:{credential:'generated-private-body'}}}});
 function barrier(){let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};}
-async function fixture(t:TestContext,watch=false){
+async function fixture(t:TestContext){
   const directory=await mkdtemp(join(tmpdir(),'mote-configuration-platform-')),path=join(directory,'mote.yaml');
-  const platform=createConfigurationPlatform({path,initialDocument:seed(),watch});
+  const platform=createConfigurationPlatform({path,initialDocument:seed()});
   t.after(async()=>{await platform.close();await rm(directory,{recursive:true,force:true});});
   await platform.prepare();return {platform,path};
 }
@@ -44,13 +43,13 @@ test('real ExecutionSettings consumes detached domain values, saves once and res
   await platform.configService.reload();
   await platform.configService.update('diagnostics',{debug:true},1);
   assert.equal(events.length,1,'unrelated domains and no-op reloads do not publish execution changes');
-  await platform.close();const restarted=createConfigurationPlatform({path,watch:false});t.after(()=>restarted.close());
+  await platform.close();const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());
   await restarted.prepare();assert.equal(restarted.runtimeSettings.execution().agentConcurrency,5);assert.equal(restarted.execution.snapshot().revision,2);
   assert.equal((await stat(path)).mode&0o777,0o600);
 });
 
-test('public domain patches cannot reach hidden deployment fields and watcher startup can be cancelled',async t=>{
-  const {platform,path}=await fixture(t,true);
+test('public domain patches cannot reach hidden deployment fields and startup can be cancelled',async t=>{
+  const {platform,path}=await fixture(t);
   await assert.rejects(platform.execution.update({insightIntervalHours:24} as never,0),{code:'config_invalid'});
   await assert.rejects(platform.diagnostics.update({directory:'/generated/not-used'} as never,0),{code:'config_invalid'});
   assert.equal(platform.execution.snapshot().revision,0);
@@ -60,15 +59,14 @@ test('public domain patches cannot reach hidden deployment fields and watcher st
   assert.throws(()=>platform.execution.snapshot(),{code:'config_unavailable'});
   // close is idempotent, including its observable startup cancellation result.
   assert.equal(platform.close(),closed);
-  const restarted=createConfigurationPlatform({path,watch:true});t.after(()=>restarted.close());await restarted.prepare();await restarted.start();
+  const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();await restarted.start();
 });
 
-test('actual file watcher publishes one registered-domain change and unsubscribed consumers stay silent',async t=>{
-  const {platform,path}=await fixture(t,true),seen:number[]=[],changed=barrier();
-  const unsubscribe=platform.execution.subscribe(({revision,value})=>{seen.push(revision);assert.equal(value.memoryConcurrency,4);changed.release();});
-  await platform.start();
+test('explicit reload and startup reconcile publish one registered-domain change and unsubscribed consumers stay silent',async t=>{
+  const {platform,path}=await fixture(t),seen:number[]=[];
+  const unsubscribe=platform.execution.subscribe(({revision,value})=>{seen.push(revision);assert.equal(value.memoryConcurrency,4);});
   await edit(path,document=>{document.execution.memoryConcurrency=4;});
-  await changed.promise;
+  await platform.start();
   await platform.configService.reload();assert.deepEqual(seen,[1]);
   unsubscribe();await platform.runtimeSettings.saveExecution({...platform.runtimeSettings.execution(),revision:1,memoryConcurrency:5});
   assert.deepEqual(seen,[1]);
@@ -88,7 +86,7 @@ test('close removes callbacks before held accepted configuration work drains and
   finish.release();await closing;await rejected;assert.deepEqual(events,[]);
   assert.equal(parse(await readFile(path,'utf8')).execution.agentConcurrency,6,'accepted file transaction drains before shutdown completes');
   await service.reload().then(()=>assert.fail('closed service accepted reload'),error=>assert.equal(error.code,'config_unavailable'));
-  const restarted=createConfigurationPlatform({path,watch:false});t.after(()=>restarted.close());await restarted.prepare();
+  const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
   assert.equal(restarted.runtimeSettings.execution().agentConcurrency,6);
 });
 
@@ -119,7 +117,7 @@ test('hot plugin edits preserve saved restart-only fields and restart applies th
   assert.deepEqual(parse(await readFile(path,'utf8')).plugins.configuration.restartable,{cold:1,hot:1});
   assert.deepEqual(events,[{revision:2,value:{cold:0,hot:1}}]);
   await platform.close();
-  const restarted=createConfigurationPlatform({path,watch:false});t.after(()=>restarted.close());await restarted.prepare();
+  const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
   const reloaded=await restarted.registerDomain(registration);
   assert.deepEqual(reloaded.snapshot(),{revision:2,value:{cold:1,hot:1}});
 });
@@ -252,49 +250,21 @@ test('effective hot and restart-only inputs satisfy cross-field invariants befor
   }
 });
 
-test('concurrent platform close waits for the actual watcher teardown started by quiescence',async t=>{
-  const {platform}=await fixture(t,true);await platform.start();
-  const entered=barrier(),finish=barrier(),original=FSWatcher.prototype.close;
-  let quiescing:Promise<void>|undefined,closing:Promise<void>|undefined,closed=false;
-  FSWatcher.prototype.close=function(){entered.release();return finish.promise.then(()=>original.call(this));};
+test('quiescence cancels in-flight startup reconcile and fences further start admissions',async t=>{
+  const {platform,path}=await fixture(t),entered=barrier(),finish=barrier();
+  await edit(path,document=>{document.execution.agentConcurrency=6;});
+  platform.configService.setHandler(executionConfigDomain,async()=>{entered.release();await finish.promise;return {apply(){}};});
+  let starting:Promise<{ok:boolean;error:any}>|undefined,quiescing:Promise<void>|undefined;
   try{
-    quiescing=platform.quiesce('restart');await entered.promise;
-    closing=platform.close();void closing.then(()=>{closed=true;});
-    await setImmediate();assert.equal(closed,false,'close must join the earlier in-flight watcher cleanup');
-    finish.release();await quiescing;await closing;assert.equal(closed,true);
-  }finally{
-    finish.release();FSWatcher.prototype.close=original;
-    await Promise.allSettled([quiescing,closing]);
-  }
-});
-
-test('quiescence cancels startup before watcher readiness and releases the acquired watcher',async t=>{
-  const {platform}=await fixture(t,true),original=FSWatcher.prototype.close,retired:FSWatcher[]=[];
-  FSWatcher.prototype.close=function(){retired.push(this);return original.call(this);};
-  try{
-    const starting=platform.start().then(()=>({ok:true,error:undefined}),error=>({ok:false,error}));
-    await platform.quiesce('restart');
-    const result=await starting;assert.equal(result.ok,false,'startup cannot publish a watcher after quiescence');
-    assert.equal(result.error.code,'config_unavailable');
-    assert.equal(retired.length,1);assert.deepEqual(retired[0].getWatched(),{});
+    starting=platform.start().then(()=>({ok:true,error:undefined}),error=>({ok:false,error}));
+    await entered.promise;
+    quiescing=platform.quiesce('restart');
     assert.throws(()=>platform.start(),{code:'config_unavailable'});
-  }finally{FSWatcher.prototype.close=original;}
-});
-
-test('stop during a pending watcher restart cancels that startup instead of admitting a new watcher',async t=>{
-  const {platform}=await fixture(t,true);await platform.start();const service=platform.configService;
-  const original=FSWatcher.prototype.close,entered=barrier(),finish=barrier();
-  FSWatcher.prototype.close=function(){entered.release();return finish.promise.then(()=>original.call(this));};
-  let stopping:Promise<void>|undefined,quiescing:Promise<void>|undefined,starting:Promise<{ok:boolean;error:any}>|undefined;
-  try{
-    stopping=service.stopWatching();await entered.promise;
-    starting=service.startWatching().then(()=>({ok:true,error:undefined}),error=>({ok:false,error}));
-    quiescing=platform.quiesce('restart');finish.release();await quiescing;
-    const result=await starting;assert.equal(result.ok,false,'a stop requested during teardown fences the waiting startup');
+    finish.release();
+    await quiescing;
+    const result=await starting;assert.equal(result.ok,false,'startup cannot report active after quiescence');
     assert.equal(result.error.code,'config_unavailable');
-  }finally{
-    finish.release();FSWatcher.prototype.close=original;await Promise.allSettled([stopping,quiescing,starting]);
-  }
+  }finally{finish.release();await Promise.allSettled([starting,quiescing]);}
 });
 
 test('model selection fails closed until AGENT binding and returns no credentials or endpoint',async t=>{
@@ -318,15 +288,15 @@ test('restart-only saved values stay pinned until restart and owner token confli
   assert.equal(platform.configService.view().domains.find(domain=>domain.id==='server')!.status,'restart-required');
   await assert.rejects(platform.configService.update('connectors',{mcpReadToken:owner},1),{code:'config_invalid'});
   assert.equal(JSON.stringify(platform.configService.view()).includes(owner),false);
-  await platform.close();const restarted=createConfigurationPlatform({path,watch:false});t.after(()=>restarted.close());await restarted.prepare();
+  await platform.close();const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
   assert.equal(restarted.configService.current(serverConfigDomain).port,49101);
 });
 
-test('real H04 factory owns watcher and stores, exact leases fence after provider shutdown',async t=>{
+test('real H04 factory owns stores and exact leases fence after provider shutdown',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-configuration-host-')),path=join(directory,'mote.yaml'),hostId={kind:'central' as const,id:'generated-host'};
   const host=new PluginHost(hostId),identity:ScopeIdentity={packageId:'generated.configuration',installationId:'generated-build',instanceId:'default',activationId:'first',host:hostId};
   t.after(async()=>{await host.close();await rm(directory,{recursive:true,force:true});});
-  const provider=await host.install({identity,contributions:[configurationPlatformDeclaration],restartRequired:true,factory:createConfigurationPlatformFactory({path,initialDocument:seed(),watch:true},modelDependencies())});
+  const provider=await host.install({identity,contributions:[configurationPlatformDeclaration],restartRequired:true,factory:createConfigurationPlatformFactory({path,initialDocument:seed()},modelDependencies())});
   const binding={provider:{scope:identity,contributionId:configurationPlatformDeclaration.id},service:configurationServices.execution,revision:0};
   const lease=await host.acquire(configurationServices.execution,binding),events:unknown[]=[];
   lease.value.subscribe(value=>events.push(value));await lease.value.update({agentConcurrency:3},0);
@@ -335,13 +305,13 @@ test('real H04 factory owns watcher and stores, exact leases fence after provide
   assert.equal(selection.value.select('chat').settings.model,'generated-model');
   await provider.close('restart');assert.equal(lease.signal.aborted,true);assert.throws(()=>lease.value.snapshot());
   assert.equal(host.snapshot().contributions.length,0);
-  const restarted=createConfigurationPlatform({path,watch:false});t.after(()=>restarted.close());await restarted.prepare();
+  const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
   await restarted.execution.update({agentConcurrency:4},1);await setImmediate();assert.equal(events.length,1);
 });
 
 // ROOTS-1 initializes configuration before constructing its AGENT callbacks.
 // The platform must adopt that exact service, not create a second file owner.
-test('adopted initialized service supplies early execution settings, late AGENT binding and the single watcher owner',async t=>{
+test('adopted initialized service supplies early execution settings, late AGENT binding and single file owner',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-config-adopt-')),path=join(directory,'mote.yaml');
   const service=new ConfigService({path,initialDocument:seed()});registerBuiltinDomains(service);await service.initialize();
   let closes=0;const close=service.close.bind(service);service.close=()=>{closes++;return close();};
@@ -361,25 +331,13 @@ test('adopted initialized service supplies early execution settings, late AGENT 
   assert.throws(()=>platform.bindModels(modelDependencies()),{code:'config_conflict'});
   let applied=settings.execution().agentConcurrency;service.setHandler(executionConfigDomain,(next,previous)=>({apply(){},publish(){applied=next.agentConcurrency;},rollback(){applied=previous.agentConcurrency;}}));
   const changed=barrier();platform.execution.subscribe(next=>{if(next.value.agentConcurrency===4)changed.release();});
-  await platform.start();await edit(path,document=>{document.execution.agentConcurrency=4;});await changed.promise;
+  await platform.start();await edit(path,document=>{document.execution.agentConcurrency=4;});await service.reload();await changed.promise;
   assert.equal(applied,4);assert.equal(settings.execution().agentConcurrency,4);assert.equal(platform.configService,service);
   const lastSettings=models.current(),lastRevision=service.revision;
   await Promise.all([platform.close(),platform.close()]);assert.equal(closes,1);
   await assert.rejects(service.reload(),{code:'config_unavailable'});await assert.rejects(models.update({revision:lastRevision,settings:lastSettings}),{code:'model_settings_unavailable'});
   assert.equal(agent.configured,true,'AGENT dependencies retain their separate owner');
   await assert.rejects(readFile(join(directory,'unused.yaml')),{code:'ENOENT'});
-});
-
-test('adopted service retains its explicit watch false while platform still owns close',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-config-no-watch-')),path=join(directory,'mote.yaml');
-  const service=new ConfigService({path,initialDocument:seed(),watch:false});registerBuiltinDomains(service);await service.initialize();
-  const platform=createConfigurationPlatform({path,watch:true},{configService:service});
-  const original=FSWatcher.prototype.close,retired:FSWatcher[]=[];FSWatcher.prototype.close=function(){retired.push(this);return original.call(this);};
-  try{
-    await platform.prepare();assert.equal(platform.configService,service);await platform.start();await platform.close();
-    assert.equal(retired.length,0,'adoption must not replace the supplied service watch option');
-    await assert.rejects(service.reload(),{code:'config_unavailable'});
-  }finally{await platform.close();await service.close();FSWatcher.prototype.close=original;await rm(directory,{recursive:true,force:true});}
 });
 
 for(const failure of ['initialize','models'] as const)test(`adopted service closes on H04 startup failure during ${failure}`,async t=>{
@@ -398,7 +356,7 @@ for(const failure of ['initialize','models'] as const)test(`adopted service clos
 
 test('platform quiesce fences raw and model writes and publishes accepted settings before C05 closes',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'mote-config-drain-')),path=join(directory,'mote.yaml');
-  const platform=createConfigurationPlatform({path,initialDocument:seed(),watch:false});await platform.prepare();
+  const platform=createConfigurationPlatform({path,initialDocument:seed()});await platform.prepare();
   const store=new Store(join(directory,'vault')),vault=await testVault(store,directory),authority=new BackgroundModelAuthorization(store,()=>[]),execution=createExecutionPlatform({vault,modelAuthorization:authority,settings:platform.runtimeSettings});
   t.after(async()=>{await platform.close();await execution.close();authority.close();await vault.close();store.close();await rm(directory,{recursive:true,force:true});});
   await execution.prepare();execution.start();await platform.bindModels(modelDependencies());
@@ -425,15 +383,18 @@ test('platform quiesce fences raw and model writes and publishes accepted settin
   }finally{finish.release();await observed;if(second)await second;if(stopping)await stopping;}
 });
 
-test('raw quiesce rejects watcher admission before an existing watcher finishes teardown',async t=>{
-  const {platform}=await fixture(t,true);await platform.start();const service=platform.configService;
-  const original=FSWatcher.prototype.close,entered=barrier(),finish=barrier();
-  FSWatcher.prototype.close=function(){entered.release();return finish.promise.then(()=>original.call(this));};
-  let draining:Promise<void>|undefined,starting:Promise<void>|undefined,outcome:{code?:string}|undefined;
-  try{
-    draining=service.quiesce();await entered.promise;
-    starting=service.startWatching().then(()=>{outcome={};},error=>{outcome=error;});
-    await setImmediate();assert.equal(outcome?.code,'config_unavailable','new watcher admission must not wait for the old teardown');
-    finish.release();await draining;await starting;assert.ok(service.current(executionConfigDomain));
-  }finally{finish.release();FSWatcher.prototype.close=original;await Promise.allSettled([draining,starting]);}
+test('platform start rejects when ConfigService became permanently unavailable or was quiesced before startup',async t=>{
+  {
+    const {platform}=await fixture(t);
+    await assert.rejects(platform.registerDomain({
+      id:'uncertain',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:true},
+      prepare:()=>({apply:()=>{throw Error('synthetic apply fault');},rollback:()=>{throw Error('synthetic rollback fault');}}),
+    }),{code:'config_commit_uncertain'});
+    await assert.rejects(platform.start(),{code:'config_unavailable'});
+  }
+  {
+    const {platform}=await fixture(t);
+    await platform.configService.quiesce();
+    await assert.rejects(platform.start(),{code:'config_unavailable'});
+  }
 });

@@ -27,7 +27,7 @@ type FixtureOptions=Partial<Omit<ModelSettingsStoreOptions,'configService'>>&{en
 async function fixture(t: TestContext, overrides: FixtureOptions = {}) {
   const directory = await fs.mkdtemp(join(tmpdir(), 'mote-model-settings-fixture-')),path=join(directory,'mote.yaml');
   const prepared: ModelSettings[] = [], activated: ModelSettings[] = [], disposed: ModelSettings[] = [],probes:ModelSettings[]=[];
-  const service=new ConfigService({path,initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment:overrides.environment??environment}},watch:false,fileSystem:overrides.fileSystem});
+  const service=new ConfigService({path,initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment:overrides.environment??environment}},fileSystem:overrides.fileSystem});
   service.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain(),fields:['deployment.apiKey','deployment.headers','deployment.extraBody','profiles.*.settings.apiKey','profiles.*.settings.headers','profiles.*.settings.extraBody'].map(path=>({path,sensitive:true}))});
   const options: ModelSettingsStoreOptions = {
     configService:service,
@@ -38,7 +38,7 @@ async function fixture(t: TestContext, overrides: FixtureOptions = {}) {
   const store = new ModelSettingsStore(options);
   t.after(async()=>{await service.close();await store.close();await fs.rm(directory,{recursive:true,force:true});});
   const restart=async()=>{
-    const configService=new ConfigService({path,watch:false});configService.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});
+    const configService=new ConfigService({path});configService.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});
     const next=new ModelSettingsStore({...options,configService});await next.initialize();
     t.after(async()=>{await configService.close();await next.close();});return next;
   };

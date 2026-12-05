@@ -193,7 +193,7 @@ test('feature close waits for work, retires capabilities last, and attempts ever
 });
 
 const startupConfig=(directory:string):ConfigurationPlatformOptions=>({path:(directory)+'/mote.yaml',privateCredential:{token:'generated-startup-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}});
-for(const boundary of ['connections','connector','feature','watcher'] as const)test(`startup reclaims acquired SQLite, plugins, and watcher after ${boundary} initialization fails`,async t=>{
+for(const boundary of ['connections','connector','feature','config-start'] as const)test(`startup reclaims acquired SQLite, plugins, and config after ${boundary} initialization fails`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-startup-cleanup-')),config=startupConfig(directory),failure=Error('Generated '+boundary+' startup failure');
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  let closedStore:Store|undefined,closedPipelines=0,closedConfig=0,connectorManifests:ConnectorManifest[]|undefined;
@@ -211,9 +211,9 @@ for(const boundary of ['connections','connector','feature','watcher'] as const)t
    const install=FeatureRoutes.prototype.install;let count=0;
    t.mock.method(FeatureRoutes.prototype,'install',async function(this:FeatureRoutes,...args:Parameters<typeof install>){if(++count===3)throw failure;return install.apply(this,args);});
  }
- if(boundary==='watcher'){
-   const watch=ConfigService.prototype.startWatching;
-   t.mock.method(ConfigService.prototype,'startWatching',async function(this:ConfigService){await watch.call(this);throw failure;});
+ if(boundary==='config-start'){
+   const reload=ConfigService.prototype.reload;
+   t.mock.method(ConfigService.prototype,'reload',async function(this:ConfigService){await reload.call(this);throw failure;});
  }
  await assert.rejects(buildApp(config,connectorManifests?{connectorManifests}:undefined),error=>{assert.match(String(error instanceof AggregateError?error.cause:error),/Generated .* startup failure/);return true;});
  assert.ok(closedStore);assert.throws(()=>closedStore!.db.prepare('SELECT 1').get(),/not open/);assert.ok(closedPipelines>0);assert.ok(closedConfig>0);

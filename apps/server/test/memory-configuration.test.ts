@@ -14,7 +14,7 @@ import { EvidenceStore as Store } from '../src/evidence-store.js';
 
 test('Memory settings save to the single YAML, ignore the old SQLite key and use revision conflicts', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-memory-config-')), file = join(directory, 'mote.yaml'), store = new Store(join(directory, 'vault'));
-  const service = new ConfigService({ path: file, watch: false, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nmemory:\n  batchCharacters: 1000\n') });
+  const service = new ConfigService({ path: file, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nmemory:\n  batchCharacters: 1000\n') });
   registerBuiltinDomains(service); await service.initialize();
   store.db.exec('CREATE TABLE memory_lifecycle_settings(id INTEGER PRIMARY KEY,json TEXT NOT NULL)');
   store.db.prepare('INSERT INTO memory_lifecycle_settings VALUES(1,?)').run(JSON.stringify({ batchCharacters: 600 }));
@@ -35,7 +35,7 @@ test('Memory settings save to the single YAML, ignore the old SQLite key and use
 
 test('external Memory budget edits affect the next admitted window while active snapshots and restart persist', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-memory-window-config-')), file = join(directory, 'mote.yaml'), store = new Store(join(directory, 'vault'));
-  let service = new ConfigService({ path: file, watch: false, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nmemory:\n  batchCharacters: 1000\n  extraction:\n    minChanges: 1\n    maxItems: 1\n') });
+  let service = new ConfigService({ path: file, initialDocument: parseConfigDocument('version: 1\nrevision: 0\nmemory:\n  batchCharacters: 1000\n  extraction:\n    minChanges: 1\n    maxItems: 1\n') });
   registerBuiltinDomains(service); await service.initialize();
   let lifecycle = new MemoryLifecycle(store, () => true, () => 0, undefined, undefined, service);
   let release!: () => void, entered!: () => void;
@@ -51,7 +51,7 @@ test('external Memory budget edits affect the next admitted window while active 
   assert.deepEqual(snapshots.map(window => window.settings.batchCharacters), [1000, 256]);
   const persisted = readFileSync(file, 'utf8'); assert.equal((readConfigDocument(file).memory as { batchCharacters: number }).batchCharacters, 256);
   await lifecycle.close(); await service.close();
-  service = new ConfigService({ path: file, watch: false }); registerBuiltinDomains(service); await service.initialize();
+  service = new ConfigService({ path: file }); registerBuiltinDomains(service); await service.initialize();
   lifecycle = new MemoryLifecycle(store, () => true, () => 0, undefined, undefined, service);
   assert.equal(lifecycle.settings().batchCharacters, 256); assert.equal(service.revision, 1); assert.equal(readFileSync(file, 'utf8'), persisted);
 });

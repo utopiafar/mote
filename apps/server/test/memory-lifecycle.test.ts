@@ -20,7 +20,7 @@ import {seedMemoryFixtures} from '../../../scripts/memory-fixtures.js';
 const empty=()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:randomUUID()});
 function fixture(t:TestContext){const directory=mkdtempSync(join(tmpdir(),'mote-lifecycle-fixture-')),store=new Store(directory);t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});return store;}
 function event(store:Store,id=randomUUID()){store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(id,new Date().toISOString());return id;}
-async function memoryService(store:Store){const service=new ConfigService({path:join(store.directory,'mote.yaml'),watch:false,initialDocument:{version:1,revision:0,memory:structuredClone(defaultLifecycleSettings)}});service.register({id:'memory',schema:lifecycleSettingsSchema,defaultValue:defaultLifecycleSettings});await service.initialize();return service;}
+async function memoryService(store:Store){const service=new ConfigService({path:join(store.directory,'mote.yaml'),initialDocument:{version:1,revision:0,memory:structuredClone(defaultLifecycleSettings)}});service.register({id:'memory',schema:lifecycleSettingsSchema,defaultValue:defaultLifecycleSettings});await service.initialize();return service;}
 
 test('automatic insights require both the configured interval and increments across restart; manual requests remain immediate',async t=>{
  const store=fixture(t);let now=0,calls=0,service=await memoryService(store),lifecycle=new MemoryLifecycle(store,()=>true,()=>now,undefined,undefined,service);

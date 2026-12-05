@@ -33,8 +33,8 @@ export type RegisteredConfigurationDomain<Input,Output>=Omit<ConfigurationDomain
 };
 type DomainInput<S extends z.ZodTypeAny,R>=R extends z.AnyZodObject?z.input<R>:z.input<S>;
 
-/** Owns the file/transaction queue, watcher, domain subscriptions, settings stores and their shutdown.
- * A supplied bootstrap service transfers into this lifecycle unchanged, including its watch option.
+/** Owns the file/transaction queue, domain subscriptions, settings stores and their shutdown.
+ * A supplied bootstrap service transfers into this lifecycle unchanged.
  * Its builtin domains are already registered by the bootstrap caller; model binding remains late.
  * The raw assembly getters are trusted roots-only; none is published through ordinary services. */
 export function createConfigurationPlatform(options:ConfigurationPlatformOptions,deps:{configService?:ConfigService}={}) {
@@ -101,7 +101,13 @@ export function createConfigurationPlatform(options:ConfigurationPlatformOptions
   })();
   return {
     prepare,
-    start(){assertAdmission();return starting??=service.startWatching();},
+    start(){assertAdmission();return starting??=(async()=>{
+      try{await service.reload();}catch(error){
+        if(closing||quiescing)throw new ConfigServiceError('config_unavailable');
+        if(!(error instanceof ConfigServiceError)||error.code==='config_unavailable'||error.code==='config_commit_uncertain')throw error;
+      }
+      if(closing||quiescing)throw new ConfigServiceError('config_unavailable');
+    })();},
     quiesce(_reason:StopReason){quiescing=true;for(const unsubscribe of [...subscriptions])unsubscribe();return service.quiesce();},
     stop(_reason:StopReason){return close();},dispose:close,close,
     execution,diagnostics,selection,

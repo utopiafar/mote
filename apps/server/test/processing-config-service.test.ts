@@ -28,7 +28,7 @@ async function fixture(t:any){
   await writeFile(join(directory,'file-processing.json'),stale);
   store.db.prepare("INSERT INTO settings VALUES('perception',?)").run(JSON.stringify({enabled:false}));
   store.db.prepare("INSERT INTO settings VALUES('processing-policy',?)").run(JSON.stringify({extract:{enabled:false,concurrency:8}}));
-  const service=new ConfigService({path,watch:false,initialDocument:{version:1,revision:0,processing:defaultProcessingConfiguration(),perception:defaultPerceptionConfiguration(),workflows:defaultWorkflowConfiguration()}});
+  const service=new ConfigService({path,initialDocument:{version:1,revision:0,processing:defaultProcessingConfiguration(),perception:defaultPerceptionConfiguration(),workflows:defaultWorkflowConfiguration()}});
   service.register({id:'processing',schema:processingConfigurationSchema,defaultValue:defaultProcessingConfiguration(),fields:[{path:'settings.apiKey',sensitive:true},{path:'settings.localWorkerApiKey',sensitive:true},{path:'policy.services.*.apiKey',sensitive:true}]});
   service.register({id:'perception',schema:perceptionConfigurationSchema,defaultValue:defaultPerceptionConfiguration()});
   service.register({id:'workflows',schema:workflowConfigurationSchema,defaultValue:defaultWorkflowConfiguration()});

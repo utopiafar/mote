@@ -82,7 +82,7 @@ test('draft catalogs use the selected preset credentials, not the legacy default
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const directory=await mkdtemp(join(tmpdir(),'mote-catalog-credentials-'));
   const baseUrl=`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`;
-  const configService=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment:{...settings,baseUrl,headers:{}}}},watch:false});configService.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});
+  const configService=new ConfigService({path:join(directory,'mote.yaml'),initialDocument:{version:1,revision:0,models:{...defaultModelDomain(),deployment:{...settings,baseUrl,headers:{}}}}});configService.register({id:'models',schema:modelDomainSchema,defaultValue:defaultModelDomain()});
   const store=new ModelSettingsStore({configService,prepare:async()=>({activate(){},async dispose(){}}),probe:async()=>({ok:true,code:'ok',message:'',durationMs:0})});
   t.after(async()=>{await store.close();await new Promise<void>(resolve=>server.close(()=>resolve()));await rm(directory,{recursive:true,force:true});});
   await store.initialize();
