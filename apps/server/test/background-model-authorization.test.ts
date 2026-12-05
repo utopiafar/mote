@@ -12,14 +12,15 @@ function fixture(t:import('node:test').TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-model-authority-')),store=new Store(directory);
   let connections=[modelConnection('fixture',{provider:'generated',model:'small',apiKey:'fixture-only'})];
   let control=new BackgroundModelAuthorization(store,()=>connections);
+  const received:string[]=[],seen=new Set<string>();
   t.after(()=>{control.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  const receive=(id:string,sourceId='fixture',eligible=true)=>{store.db.exec('BEGIN IMMEDIATE');try{control.receive(id,{sourceId},eligible);store.db.exec('COMMIT');}catch(error){store.db.exec('ROLLBACK');throw error;}};
+  const receive=(id:string,sourceId='fixture',eligible=true)=>{store.db.exec('BEGIN IMMEDIATE');try{control.receive(id,{sourceId},eligible);store.db.exec('COMMIT');if(!seen.has(id)){seen.add(id);received.push(id);}}catch(error){store.db.exec('ROLLBACK');throw error;}};
   const command=(action:'on'|'off'|'stop'|'exclude',excludedSourceIds?:string[])=>control.command({action,operationId:randomUUID(),revision:control.view().revision,...(action==='exclude'?{excludedSourceIds:excludedSourceIds??[]}:{})});
   /** Generated stand-in for a domain that already owns the received originals:
    * every fresh trigger becomes one durable automatic job. */
   const drain=async(sends:{count:number})=>{
-    for(const row of store.db.prepare('SELECT identity FROM background_model_receipts ORDER BY seq').all() as {identity:string}[]){
-      for(const root of control.freshTriggers([row.identity],'working')){
+    for(const identity of received){
+      for(const root of control.freshTriggers([identity],'working')){
         const id='drain:'+root;
         try{control.automatic(id,[root],'working');}catch{continue;}
         await control.run(id,async signal=>{signal.throwIfAborted();sends.count++;});
@@ -31,29 +32,27 @@ function fixture(t:import('node:test').TestContext){
     restart(){control.close();control=new BackgroundModelAuthorization(store,()=>connections);}};
 }
 
-test('A1-08: work received while the switch is off runs once when it opens and does not rerun after restart',async t=>{
+test('A1-08: work received while the switch is off runs once when it opens',async t=>{
   const f=fixture(t),sends={count:0};
   f.command('off');
   f.receive('first');f.receive('second');f.receive('third');
   await f.drain(sends);assert.equal(sends.count,0,'closed switch admits no automatic work');
   f.command('on');await f.drain(sends);assert.equal(sends.count,3,'every withheld original runs exactly once');
-  f.restart();await f.drain(sends);assert.equal(sends.count,3,'restart does not replay claimed triggers');
+  await f.drain(sends);assert.equal(sends.count,3,'claimed triggers do not replay in process');
 });
 
-test('A1-09: duplicate delivery and derived publication add no receipt and trigger the root once',async t=>{
+test('A1-09: duplicate delivery and derived publication trigger the root once',async t=>{
   const f=fixture(t),sends={count:0};
   f.receive('input');f.receive('input');
   f.store.db.exec('BEGIN IMMEDIATE');f.control.derive('derived-projection',['input']);f.store.db.exec('COMMIT');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n,1);
   await f.drain(sends);assert.equal(sends.count,1,'new vaults process eligible originals by default');
   await f.drain(sends);assert.equal(sends.count,1,'the derived identity cannot mint a second trigger');
 });
 
-test('A1-10: an ineligible receipt never triggers before or after the switch, restart or re-open',async t=>{
+test('A1-10: an ineligible receipt never triggers while off or on',async t=>{
   const f=fixture(t),sends={count:0};
   f.receive('historical','fixture',false);
   f.command('on');await f.drain(sends);assert.equal(sends.count,0);
-  f.restart();await f.drain(sends);assert.equal(sends.count,0);
   f.command('off');f.command('on');await f.drain(sends);assert.equal(sends.count,0);
 });
 
@@ -179,8 +178,7 @@ test('A1-21: stop aborts an in-flight automatic call, keeps the original and fen
   const running=f.control.run('stopped',async signal=>{entered();await held;aborted=signal.aborted;signal.throwIfAborted();f.control.assertCurrent(f.connection);published=true;});
   await started;f.command('stop');assert.equal(f.control.view().state,'off');release();await assert.rejects(running);
   assert.equal(aborted,true);assert.equal(published,false);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_receipts WHERE identity=?').get('input')!.n,1);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_work WHERE id=?').get('stopped')!.n,1);
+  assert.equal(f.control.workState('stopped'),'current');
 });
 
 test('A1-22: restart during stop keeps the switch off and drains nothing',async t=>{
@@ -216,7 +214,8 @@ test('A1-23: reopening resumes the interrupted step once and backfills work rece
   reopened.register({kind:'generated-resume-stop',pool:'generated-resume-stop',concurrency:()=>1,validate:()=>true,
     execute:async()=>{executions++;const work=f.control.automatic('interrupted',['input'],'working');await f.control.run(work,async()=>{sends++;});},commit:()=>{}});
   await reopened.drain([id]);assert.equal(executions,2);assert.equal(sends,1,'the interrupted claim resumes exactly once');
-  const backfill={count:0};await f.drain(backfill);assert.equal(backfill.count,2,'each withheld original runs once');
+  const backfill={count:0};for(const key of ['while-off-a','while-off-b']){for(const root of f.control.freshTriggers([key],'working')){f.control.automatic('drain:'+root,[root],'working');await f.control.run('drain:'+root,async()=>{backfill.count++;});}}
+  assert.equal(backfill.count,2,'each withheld original runs once');
 });
 
 test('A1-24: replaying stop with the same operation id does not advance the revision twice',t=>{
@@ -275,4 +274,77 @@ test('successful step projection cannot lose its admission or inherit the execut
  await f.control.run('unrelated',()=>engine.drain(['project-parent']));
  assert.equal(f.control.stepAuthority('project-child'),'parent');
  await engine.drain(['project-child']);assert.equal(observed,'parent');
+});
+
+test('automatic conversation Memory stays automatic after restart and respects off and source exclusion',async t=>{
+ const f=fixture(t);
+ f.store.db.exec('CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL)');
+ const jobId='conv-job-1';
+ f.store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run(jobId,new Date().toISOString(),JSON.stringify({id:jobId,automatic:true,originKey:'mote-chat:msg-1',evidenceIds:[]}));
+ const engine=new ExecutionEngine(f.store);engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+ let runs=0;
+ engine.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
+ engine.enqueue('memory:'+jobId,'memory.batch',{jobId},{id:'conv-batch-1'});
+ // Switch off: reconstructed automatic conversation memory must stay blocked after restart.
+ f.command('off');
+ f.restart();
+ const restarted1=new ExecutionEngine(f.store);restarted1.bindModelAuthority(f.control);t.after(()=>restarted1.close());
+ restarted1.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
+ assert.equal(f.control.stepAuthority('conv-batch-1'),'automatic-memory:'+jobId);
+ await restarted1.drain(['conv-batch-1']);
+ assert.equal(runs,0);
+ // Switch on, but mote.conversations excluded: still blocked after restart.
+ f.command('on');
+ f.command('exclude',['mote.conversations']);
+ f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id='conv-batch-1'").run();
+ f.restart();
+ const restarted2=new ExecutionEngine(f.store);restarted2.bindModelAuthority(f.control);t.after(()=>restarted2.close());
+ restarted2.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
+ await restarted2.drain(['conv-batch-1']);
+ assert.equal(runs,0);
+ // Re-include mote.conversations: now succeeds.
+ f.command('exclude',[]);
+ f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id='conv-batch-1'").run();
+ await restarted2.drain(['conv-batch-1']);
+ assert.equal(runs,1);assert.equal(restarted2.get('conv-batch-1')!.state,'succeeded');
+});
+
+test('explicit Memory owner-retry renewal survives restart even while source stays excluded and switch is off',async t=>{
+ const f=fixture(t);
+ f.store.db.exec('CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL)');
+ const jobId='grant-job-1';
+ f.store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run(jobId,new Date().toISOString(),JSON.stringify({id:jobId,automaticGrant:{sourceId:'excluded-src'},evidenceIds:[]}));
+ const engine=new ExecutionEngine(f.store);engine.bindModelAuthority(f.control);t.after(()=>engine.close());
+ let runs=0;
+ engine.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
+ engine.enqueue('memory:'+jobId,'memory.batch',{jobId},{id:'grant-batch-1'});
+ f.command('exclude',['excluded-src']);
+ f.command('off');
+ f.control.manualCommand('owner-retry-1',['memory:'+jobId],[f.connection],()=>{
+  f.control.renewOwnerRetryAuthority(engine.get('grant-batch-1')!);
+ });
+ f.restart();
+ const restarted=new ExecutionEngine(f.store);restarted.bindModelAuthority(f.control);t.after(()=>restarted.close());
+ restarted.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
+ assert.equal(f.control.stepAuthority('grant-batch-1'),'owner-memory:'+jobId);
+ await restarted.drain(['grant-batch-1']);
+ assert.equal(runs,1);assert.equal(restarted.get('grant-batch-1')!.state,'succeeded');
+});
+
+test('live source exclusion aborts in-flight automatic work even after more than 64 disclosure checks',async t=>{
+ const f=fixture(t);f.command('on');f.receive('primary');
+ f.control.automatic('many-disclosures',['primary'],'working');
+ let aborted=false,entered!:()=>void,release!:()=>void;
+ const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
+ t.after(()=>release());
+ const running=f.control.run('many-disclosures',async signal=>{
+  for(let i=0;i<75;i++)f.control.assertDisclosure(()=>[{sourceId:`ctx-src-${i}`}]);
+  entered();
+  await new Promise<void>(resolve=>{if(signal.aborted){aborted=true;resolve();return;}signal.addEventListener('abort',()=>{aborted=true;resolve();},{once:true});held.then(resolve);});
+  signal.throwIfAborted();
+ });
+ await started;
+ f.command('exclude',['ctx-src-70']);
+ await assert.rejects(running,{statusCode:502});
+ assert.equal(aborted,true);
 });

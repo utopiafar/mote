@@ -131,7 +131,6 @@ test('two Central processes waking the same due rule commit only one occurrence 
  await f.restart();
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_routine_occurrences').get()!.n,1);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,1);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_receipts WHERE identity LIKE 'routine:%'").get()!.n,1);
 });
 
 test('a process killed after task enqueue leaves the occurrence due for recovery',async t=>{
@@ -149,7 +148,6 @@ test('a process killed after task enqueue leaves the occurrence due for recovery
   assert.equal(db.prepare('SELECT next_due FROM assistant_routines WHERE id=?').get(rule.id)!.next_due,rule.nextDue);
   assert.equal(db.prepare('SELECT count(*) n FROM assistant_routine_occurrences').get()!.n,0);
   assert.equal(db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0);
-  assert.equal(db.prepare("SELECT count(*) n FROM background_model_receipts WHERE identity LIKE 'routine:%'").get()!.n,0);
  }finally{db.close();}
  f.setClock('2026-11-01T09:00:00Z');await f.restart();
  const recovered=f.node.assistantRoutines.admit(due);
@@ -163,8 +161,7 @@ test('a failure after enqueue rolls back receipt, task and due advancement befor
  const failure=t.mock.method(f.node.batchProcessing,'submit',(...args:Parameters<typeof original>)=>{original(...args);throw Error('Generated crash before commit');});
  assert.throws(()=>f.node.assistantRoutines.admit(due),/Generated crash/);failure.mock.restore();
  assert.equal(f.node.assistantRoutines.get(rule.id).nextDue,rule.nextDue);
- for(const table of ['assistant_routine_occurrences','background_model_work','background_model_trigger_claims','assistant_task_scopes'])assert.equal(f.node.store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0,table);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_receipts WHERE identity LIKE 'routine:%'").get()!.n,0);
+ for(const table of ['assistant_routine_occurrences','assistant_task_scopes'])assert.equal(f.node.store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0,table);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind IN ('assistant.task','batch','batch.item')").get()!.n,0);
  await f.restart();
  // Startup's existing poll may already have admitted the due occurrence.
@@ -256,7 +253,6 @@ test('only an owner can configure a rule, and arbitrary or future occurrences ca
  f.node.store.db.exec('BEGIN IMMEDIATE');
  try{assert.throws(()=>f.node.modelAuthorization.receiveRoutineOccurrence(rule.id,rule.revision,rule.nextDue));}
  finally{f.node.store.db.exec('ROLLBACK');}
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_receipts WHERE identity LIKE 'routine:%'").get()!.n,0);
 });
 
 for(const action of ['edit','pause','exclude','stop'] as const)test(`${action} before a queued routine sends prevents the model call`,async t=>{

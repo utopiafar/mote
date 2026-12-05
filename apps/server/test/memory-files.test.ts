@@ -166,9 +166,9 @@ test('deleting file Memory retains the original, rejects reprocessed chunk alias
  const intents=memories.deletions.export();assert.deepEqual(intents[0].originalTexts,[record.ocrText]);assert.deepEqual(intents[0].dependencies,[parent.id]);
  assert.throws(()=>store.exportArchive(1_000_000),{statusCode:409},'Typed-file vaults still require the complete backup, not lossy portable JSON');
  assert.deepEqual(new MemoryStore(store,ids=>[...store.evidence(ids),...files.evidence(ids)],id=>files.isCurrentEvidence(id)||store.isCurrentEvidence(id)).deletions.export(),intents,'A reconstructed service reads the durable deletion intent without replay');
- const rerun=artifact(store,parent.id,'corrected-dialogue',record.ocrText),candidate=result(rerun.chunkId,record.ocrText);let comparisons=0;
- const reviewed=await memories.deletions.review({question:'Generated extraction',skill:'memory-extraction'},candidate,async input=>{comparisons++;assert.equal(input.responseMode,'answer');assert.deepEqual(input.derivedContextEvidenceIds,[parent.id]);assert.equal(input.evidenceIds,undefined);return {...candidate,answer:JSON.stringify({sameConclusion:true,newSupportEvidenceIds:[]})};});
- assert.equal(comparisons,1);assert.equal(JSON.parse(reviewed.answer).memories.length,0);
+ const rerun=artifact(store,parent.id,'corrected-dialogue',record.ocrText),candidate=result(rerun.chunkId,record.ocrText);
+ const reviewed=await memories.deletions.review({question:'Generated extraction',skill:'memory-extraction'},candidate);
+ assert.equal(JSON.parse(reviewed.answer).memories.length,0);
  files.forget(parent.id);assert.deepEqual(memories.deletions.export(),[]);
 });
 

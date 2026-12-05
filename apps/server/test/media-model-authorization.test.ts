@@ -138,7 +138,7 @@ test('local dialogue preserves one original authority across ASR, diarization an
  f.processing.update({revision:f.processing.view().revision,settings,policy});f.command('on');const id=await f.upload();await f.processing.tick();
  assert.equal(f.files.detail(id).job?.state,'succeeded');assert.deepEqual(native.originals.map(r=>r.path),['/transcribe','/diarize']);for(const request of native.originals)assert.deepEqual(request.bytes,audio);
  assert.ok(f.files.detail(id).artifacts.some(a=>a.kind==='dialogue'&&a.semanticGrouping===true));assert.ok(f.seen.some(r=>r.stage==='diarization'));assert.ok(f.seen.some(r=>r.stage==='semantic-turns'));
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_work WHERE id=?').get('automatic-media:'+id)!.n,1);
+ assert.equal(f.control.workState('automatic-media:'+id),'current');
 });
 
 test('manual image retry leaves the old terminal step and preserves its new owner scope',async t=>{

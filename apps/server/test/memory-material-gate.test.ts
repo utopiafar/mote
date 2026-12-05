@@ -124,8 +124,8 @@ test('Memory deletion review reads authorized historical roots without admitting
  const draft={answer:JSON.stringify({memories:[{title:'Generated decision',statement:`Generated conclusion [${anchor}]`,uncertainty:'Fixture',admission:{layer:'memory',reason:'Generated decision',scope:'Fixture',attribution:'user'},evidenceIds:[anchor],evidence:[{id:anchor,quote:body}]}]}),citations:[{id:anchor,capturedAt:record.capturedAt,appName:'Fixture',excerpt:body}],trace:[],runId:randomUUID()};
  const card=f.memories.extract(fixtureMemoryResult(f.memories,draft),'fixture').items[0];f.memories.delete(card.id);
  assert.throws(()=>f.pipeline.inputs.assert([f.raw]),{statusCode:409});assert.doesNotThrow(()=>f.pipeline.inputs.assert([anchor]));assert.doesNotThrow(()=>f.pipeline.inputs.assertDeletion([f.raw]));
- let comparisons=0;const result=await reviewMemory({question:'Generated extraction',skill:'memory-extraction'},draft,async input=>{if(input.question.startsWith('Host Memory deletion review.')){comparisons++;return {...draft,answer:JSON.stringify({sameConclusion:true,newSupportEvidenceIds:[]})};}return draft;},{deletions:f.memories.deletions,authorizeDeletionEvidence:ids=>f.pipeline.inputs.assertDeletion(ids)});
- assert.equal(comparisons,1);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,result),'fixture',{reviewReceipt:memoryReviewReceipt(result)}).items.length,0);
+ let comparisons=0;const result=await reviewMemory({question:'Generated extraction',skill:'memory-extraction'},draft,async input=>{if(input.question.startsWith('Host Memory deletion review.'))comparisons++;return draft;},{deletions:f.memories.deletions});
+ assert.equal(comparisons,0);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,result),'fixture',{reviewReceipt:memoryReviewReceipt(result)}).items.length,0);
  allowed=false;assert.throws(()=>f.pipeline.inputs.assertDeletion([f.raw]),{statusCode:409});assert.throws(()=>f.pipeline.inputs.assert([anchor]),{statusCode:409});
 });
 

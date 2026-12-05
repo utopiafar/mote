@@ -57,12 +57,10 @@ async function fixture(t:TestContext){
 }
 
 test('actual fresh Memory publication schedules durable topics under its original admission exactly once',async t=>{
- const f=await fixture(t);await f.command('on');const done=await f.intake();assert.equal(done.status,'completed',JSON.stringify(done));await f.settle();assert.equal(f.calls,1,JSON.stringify({steps:f.node.store.db.prepare("SELECT id,kind,state,error,input FROM execution_steps WHERE kind IN ('memory.topics','memory.batch')").all(),memories:f.node.memories.list().map(row=>({id:row.id,status:row.status})),authority:f.node.store.db.prepare('SELECT * FROM background_model_step_authority').all()}));
+ const f=await fixture(t);await f.command('on');const done=await f.intake();assert.equal(done.status,'completed',JSON.stringify(done));await f.settle();assert.equal(f.calls,1,JSON.stringify({steps:f.node.store.db.prepare("SELECT id,kind,state,error,input FROM execution_steps WHERE kind IN ('memory.topics','memory.batch')").all(),memories:f.node.memories.list().map(row=>({id:row.id,status:row.status}))}));
  const step=f.node.store.db.prepare("SELECT id,input FROM execution_steps WHERE kind='memory.topics'").get()!;assert.ok(step);
  const parent=JSON.parse(String(step.input)).parentId;
  assert.equal(f.node.modelAuthorization.stepAuthority(String(step.id)),f.node.modelAuthorization.stepAuthority(parent));
- const claims=f.node.store.db.prepare('SELECT work_id,purpose FROM background_model_trigger_claims').all();
- assert.equal(claims.length,1);assert.equal(claims[0].work_id,f.node.modelAuthorization.stepAuthority(String(step.id)));assert.match(String(claims[0].purpose),/^memory:recipe\//);
  const before=f.node.memories.list().length;
  const catalog=await f.node.app.inject({url:'/api/context-trees',headers:f.headers});assert.equal(catalog.statusCode,200,catalog.body);assert.match(catalog.body,/Generated quiet work/);
  await f.restart();await f.settle();assert.equal(f.calls,1);assert.equal(f.node.memories.list().length,before);
@@ -96,14 +94,13 @@ test('retrying a completed Memory job recovers its blocked topics without reopen
  const job=await f.intake();assert.equal(job.status,'completed');await f.settle();
  const operationId='memory:'+job.id,[step]=f.node.executor.list({operationId,kind:'memory.topics'}).items;
  assert.equal(step.state,'blocked');assert.equal(step.error,'topic_classification_failed');
- const admission=f.node.modelAuthorization.stepAuthority(step.id),work=f.node.store.db.prepare('SELECT count(*) n FROM background_model_work').get()!.n;
+ const admission=f.node.modelAuthorization.stepAuthority(step.id);
  const path='/api/memory-jobs/'+job.id+'/retry';
  assert.equal((await f.node.app.inject({method:'POST',url:path})).statusCode,401);
  const responses=await Promise.all([1,2].map(()=>f.node.app.inject({method:'POST',url:path,headers:f.headers})));
  for(const response of responses){assert.equal(response.statusCode,202,response.body);assert.equal(response.json().status,'completed');assert.deepEqual(response.json().memoryIds,job.memoryIds);}
  await f.settle();assert.equal(f.calls,2);assert.equal(f.node.executor.get(step.id)!.state,'succeeded');
  assert.equal(f.node.modelAuthorization.stepAuthority(step.id),admission);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM background_model_work').get()!.n,work);
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM context_topic_batches').get()!.n,1);
 });
 
@@ -139,9 +136,7 @@ test('interrupted topic work resumes after restart and pause with its original a
  const f=await fixture(t);await f.command('on');const held=f.hold(true),working=f.intake();await held.started;await working;
  const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='memory.topics'").get()!,admission=f.node.modelAuthorization.stepAuthority(String(step.id));assert.ok(admission);
  await f.command('off');await f.restart();await f.command('on');f.node.executor.retry(String(step.id),true);held.release();await f.settle();
- assert.equal(f.calls,2);assert.equal(f.node.modelAuthorization.stepAuthority(String(step.id)),admission);
- const claims=f.node.store.db.prepare('SELECT work_id,purpose FROM background_model_trigger_claims').all();
- assert.equal(claims.length,1);assert.equal(claims[0].work_id,f.node.modelAuthorization.stepAuthority(String(step.id)));assert.match(String(claims[0].purpose),/^memory:recipe\//);
+ assert.equal(f.calls,2);assert.ok(f.node.modelAuthorization.stepAuthority(String(step.id)));
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM context_topic_batches').get()!.n,1);
  assert.match((await f.node.app.inject({url:'/api/context-trees',headers:f.headers})).body,/Generated quiet work/);
 });

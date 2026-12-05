@@ -14,7 +14,6 @@ import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
 import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
 import {MemoryReviewCache} from '../src/memory-review-cache.js';
-import {openMemoryDeletions} from '../src/plugins/memory-deletions.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {codingSourcePlugin} from '../src/coding-source-plugin.js';
@@ -30,13 +29,14 @@ type Fixture=Awaited<ReturnType<typeof fixture>>;
 // release keeps the remaining semantic refusal, exercised by retention tests.
 function eraseOriginal(f:Fixture,id:string){f.store.db.exec('BEGIN IMMEDIATE');try{f.store.deleteInTransaction(id);f.store.db.exec('COMMIT');}catch(error){if(f.store.db.isTransaction)f.store.db.exec('ROLLBACK');throw error;}}
 function output(f:Fixture,ids:string[],statement='Generated personal conclusion',extra:Record<string,unknown>={}):QueryResult{return {answer:JSON.stringify({memories:[{title:'Generated Memory',statement:statement+' '+ids.map(id=>`[${id}]`).join(' '),uncertainty:'Generated fixture, no real personal data.',evidenceIds:ids,evidence:ids.map(id=>({id,quote:f.store.evidence([id])[0].ocrText})),admission:{layer:'memory',scope:'fixture',reason:'Explicit owner statement in generated evidence',attribution:'user'},...extra}]}),runId:randomUUID(),trace:[],citations:ids.map(id=>({id,capturedAt:f.store.evidence([id])[0].capturedAt,appName:'Generated fixture',excerpt:''}))};}
-async function reviewed(f:Fixture,result:QueryResult,decision={sameConclusion:true,newSupportEvidenceIds:[] as string[]},options:{authorize?:(ids:string[])=>void;signal?:AbortSignal;onDeletion?:(input:QueryInput)=>Promise<void>|void;skill?:QueryInput['skill']}={}){
+async function reviewed(f:Fixture,result:QueryResult,options:{signal?:AbortSignal;onQuery?:(input:QueryInput)=>Promise<void>|void;skill?:QueryInput['skill']}={}){
  let comparisons=0;
  const input:QueryInput={question:'Extract generated memory',signal:options.signal,skill:options.skill??'memory-extraction',responseMode:'memory-extraction',evidenceIds:result.citations.map(c=>c.id)};
  const answer=await reviewMemory(input,result,async query=>{
-   if(query.question.startsWith('Host Memory deletion review.')){comparisons++;await options.onDeletion?.(query);return {...result,answer:JSON.stringify(decision)};}
+   if(query.question.startsWith('Host Memory deletion review.'))comparisons++;
+   await options.onQuery?.(query);
    return {...result};
- },{deletions:f.memories.deletions,authorizeDeletionEvidence:options.authorize});
+ },{deletions:f.memories.deletions});
  return {result:answer,receipt:memoryReviewReceipt(answer)!,comparisons};
 }
 async function save(f:Fixture,result:QueryResult){const r=await reviewed(f,result);return f.memories.extract(fixtureMemoryResult(f.memories,r.result),'fixture',{requireAdmission:true,reviewReceipt:r.receipt}).items;}
@@ -93,30 +93,27 @@ test('archive restore distinguishes a corrected unpublished proposal from an est
  assert.equal(corrupted.memories.get(next.id).status,'stale');
 });
 
-test('deletion survives restart and rejects a paraphrase from duplicated originals and another strategy version',async t=>{
+test('deletion survives restart and deterministically rejects duplicated originals and another strategy version',async t=>{
  const f=await fixture(t),text='I tried a pottery workshop once.',id=await f.add(text),[old]=await save(f,output(f,[id],'Pottery is a lasting hobby'));
  f.memories.delete(old.id);assert.equal(f.store.evidence([id]).length,1);f.restart();
  const duplicate=await f.add(text),paraphrase=output(f,[duplicate],'The user has an enduring enthusiasm for ceramics');
- const check=await reviewed(f,paraphrase);assert.equal(check.comparisons,1);assert.deepEqual(JSON.parse(check.result.answer).memories,[]);
+ const check=await reviewed(f,paraphrase);assert.equal(check.comparisons,0);assert.deepEqual(JSON.parse(check.result.answer).memories,[]);
  assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,check.result),'fixture',{reviewReceipt:check.receipt,skillVersion:'entirely-different-strategy@9'}).items.length,0);assert.equal(f.memories.list().length,0);
 });
 
-for(const rejectAll of [false,true])test(`deletion review remaps selected candidate ownership when ${rejectAll?'all candidates':'the first and middle candidates'} are removed`,async t=>{
- const f=await fixture(t),id=await f.add('Generated deletion routing original.'),[old]=await save(f,output(f,[id],'Generated removed conclusion'));
+for(const rejectAll of [false,true])test(`deletion filter remaps selected candidate ownership when ${rejectAll?'all candidates':'the first and middle candidates'} are removed`,async t=>{
+ const f=await fixture(t),id=await f.add('Generated deletion routing original.'),freshId=await f.add('Generated independent fresh original.','2026-02-01T00:00:00Z'),[old]=await save(f,output(f,[id],'Generated removed conclusion'));
  f.memories.delete(old.id);f.restart();
- const candidates=Array.from({length:4},(_,index)=>({...JSON.parse(output(f,[id]).answer).memories[0],title:'Generated candidate '+index}));
+ const candidates=Array.from({length:4},(_,index)=>({...JSON.parse(output(f,[rejectAll||index%2===0?id:freshId]).answer).memories[0],title:'Generated candidate '+index}));
  const coverage=[{key:'a'.repeat(64),state:'checked',candidateIndexes:[0,1,2,3]},{key:'b'.repeat(64),state:'checked',candidateIndexes:[0,2]},{key:'c'.repeat(64),state:'incomplete',candidateIndexes:[0,2],reason:'Generated final passage was not assessed'}];
- const draft={...output(f,[id]),answer:JSON.stringify({memories:candidates,coverage})};let comparisons=0;
- const reviewed=await f.memories.deletions.review({question:'Generated deletion constraints',responseMode:'memory-extraction',evidenceIds:[id],taskContext:{turns:[],memoryWork:{workContract:'range-evaluation@1'}}},draft,async input=>{
-  comparisons++;assert.match(input.question,/Host Memory deletion review/);const candidate=(input.taskContext!.untrustedMemoryDraft as {candidate:{title:string}}).candidate;
-  return {...draft,runId:'generated-deletion-verdict-'+comparisons,answer:JSON.stringify({sameConclusion:rejectAll||['Generated candidate 0','Generated candidate 2'].includes(candidate.title),newSupportEvidenceIds:[]})};
- });
- const value=JSON.parse(reviewed.answer);assert.equal(comparisons,4);assert.deepEqual(value.memories.map((candidate:{title:string})=>candidate.title),rejectAll?[]:['Generated candidate 1','Generated candidate 3']);
+ const draft={...output(f,[id,freshId]),answer:JSON.stringify({memories:candidates,coverage})};
+ const checked=await f.memories.deletions.review({question:'Generated deletion constraints',responseMode:'memory-extraction',evidenceIds:[id,freshId],taskContext:{turns:[],memoryWork:{workContract:'range-evaluation@1'}}},draft);
+ const value=JSON.parse(checked.answer);assert.deepEqual(value.memories.map((candidate:{title:string})=>candidate.title),rejectAll?[]:['Generated candidate 1','Generated candidate 3']);
  assert.deepEqual(value.coverage,[{...coverage[0],state:rejectAll?'no_candidates':'checked',candidateIndexes:rejectAll?[]:[0,1]},{...coverage[1],state:'no_candidates',candidateIndexes:[]},{...coverage[2],candidateIndexes:[]}]);
  assert.equal(f.memories.list().length,0);assert.equal(f.store.evidence([id])[0].ocrText,'Generated deletion routing original.');
 });
 
-test('deleting a twice-corrected Memory routes every superseded original through bounded semantic review',async t=>{
+test('deleting a twice-corrected Memory tracks every superseded original and allows reconsideration on fresh evidence',async t=>{
  const f=await fixture(t),text='Generated owner wanted an Android quick-recording entry for a sample project.',originalId=await f.add(text),[original]=await save(f,output(f,[originalId],'Generated quick-recording plan'));
  const unrelatedId=await f.add('Generated unrelated preference for a different sample.'),[unrelated]=await save(f,output(f,[unrelatedId],'Unrelated generated preference'));
  const first=await f.memories.correct(original.id,{version:original.version,title:'First owner correction',statement:'Generated correction: it was a tentative idea, not a completed feature.'});
@@ -131,20 +128,14 @@ test('deleting a twice-corrected Memory routes every superseded original through
  assert.equal(f.memories.get(unrelated.id).status,'published','unrelated Memory remains');
  assert.equal(f.memories.get(original.id).supersededBy,first.id,'historical Memory is not resurrected');
  f.restart();
- const replay=await f.add(text),candidate=output(f,[replay],'A lasting Android quick-recording preference');let authorized:string[][]=[];
- let judged=false;
- await assert.rejects(reviewed(f,candidate,undefined,{authorize:()=>{throw Error('Generated source authorization denied');},onDeletion:()=>{judged=true;}}),/Generated source authorization denied/);
- assert.equal(judged,false,'authorization precedes the semantic model call');
- const blocked=await reviewed(f,candidate,undefined,{authorize:ids=>authorized.push(ids),skill:'coding-memory'});
- assert.equal(blocked.comparisons,1,'reimported old event reaches the model deletion verdict');
- assert.deepEqual(authorized.map(ids=>[...ids].sort()),[expected]);
+ const replay=await f.add(text),candidate=output(f,[replay],'A lasting Android quick-recording preference');
+ const blocked=await reviewed(f,candidate,{skill:'coding-memory'});
+ assert.equal(blocked.comparisons,0,'reimported old event is rejected deterministically with no extra LLM judge call');
  assert.deepEqual(JSON.parse(blocked.result.answer).memories,[]);
  assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,blocked.result),'fixture',{reviewReceipt:blocked.receipt,skillVersion:'changed-recipe@9'}).items.length,0);
- const distinct=await reviewed(f,output(f,[replay],'A different generated conclusion'),{sameConclusion:false,newSupportEvidenceIds:[]});
- assert.equal(distinct.comparisons,1);assert.equal(JSON.parse(distinct.result.answer).memories.length,1,'sharing evidence does not blanket-suppress a distinct conclusion');
  const fresh=await f.add('Generated later owner confirms using the quick entry every day.','2026-02-01T00:00:00Z');
- const reconsidered=await reviewed(f,output(f,[replay,fresh],'Generated quick-recording preference with new support'),{sameConclusion:true,newSupportEvidenceIds:[fresh]});
- assert.equal(reconsidered.comparisons,1);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,reconsidered.result),'fixture',{reviewReceipt:reconsidered.receipt}).items[0].status,'published');
+ const reconsidered=await reviewed(f,output(f,[replay,fresh],'Generated quick-recording preference with new support'));
+ assert.equal(reconsidered.comparisons,0);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,reconsidered.result),'fixture',{reviewReceipt:reconsidered.receipt}).items[0].status,'published');
 });
 
 test('missing or mismatched supersession ancestors do not leave a partial deletion intent',async t=>{
@@ -179,29 +170,28 @@ test('a cyclic stored supersession lineage fails closed before changing deletion
  assert.ok(f.store.db.prepare('SELECT id FROM memories WHERE id=?').get(current.id));
 });
 
-test('new evidence must support reconsideration; unrelated new citations do not remove the deletion constraint',async t=>{
+test('deleted evidence alone stays suppressed while genuinely new evidence allows reconsideration',async t=>{
  const f=await fixture(t),id=await f.add('I tried pottery once.'),[old]=await save(f,output(f,[id],'Pottery is a lasting hobby'));f.memories.delete(old.id);
- const unrelated=await f.add('The generated sky was cloudy.','2026-02-01T00:00:00Z'),candidate=output(f,[id,unrelated],'Pottery remains my lasting hobby');
- const denied=await reviewed(f,candidate);assert.equal(JSON.parse(denied.result.answer).memories.length,0);
+ const denied=await reviewed(f,output(f,[id],'Pottery remains my lasting hobby'));assert.equal(denied.comparisons,0);assert.equal(JSON.parse(denied.result.answer).memories.length,0);
  const fresh=await f.add('I have now joined a weekly pottery club because this is my long-term hobby.','2026-03-01T00:00:00Z');
- const allowed=await reviewed(f,output(f,[id,fresh],'Pottery has become an ongoing hobby'),{sameConclusion:true,newSupportEvidenceIds:[fresh]});
- assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,allowed.result),'fixture',{reviewReceipt:allowed.receipt}).items[0].status,'published');
- await assert.rejects(reviewed(f,candidate,{sameConclusion:true,newSupportEvidenceIds:[id]}),{statusCode:502});
+ const allowed=await reviewed(f,output(f,[id,fresh],'Pottery has become an ongoing hobby'));
+ assert.equal(allowed.comparisons,0);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,allowed.result),'fixture',{reviewReceipt:allowed.receipt}).items[0].status,'published');
 });
 
-test('an independent later expression is new evidence and unrelated private deletions never enter its review',async t=>{
+test('an independent later expression is new evidence and unrelated private deletions never trigger extra calls',async t=>{
  const f=await fixture(t),text='I enjoy pottery.',id=await f.add(text),[old]=await save(f,output(f,[id]));f.memories.delete(old.id);
  const later=await f.add(text,'2026-02-01T00:00:00Z');
- const result=await reviewed(f,output(f,[later]),undefined,{authorize:()=>assert.fail('Unrelated private deletion must not be disclosed')});
+ const result=await reviewed(f,output(f,[later]));
  assert.equal(result.comparisons,0);assert.equal(f.memories.extract(fixtureMemoryResult(f.memories,result.result),'fixture',{reviewReceipt:result.receipt}).items.length,1);
- await assert.rejects(reviewed(f,output(f,[id]),undefined,{authorize:()=>{throw Object.assign(new Error('evidence-revoked'),{statusCode:403});}}),{statusCode:403});
+ const blocked=await reviewed(f,output(f,[id]));
+ assert.equal(blocked.comparisons,0);assert.equal(JSON.parse(blocked.result.answer).memories.length,0);
 });
 
 test('a cached or in-flight verdict cannot commit after a new deletion, and cancellation issues no receipt',async t=>{
  const f=await fixture(t),id=await f.add('Generated preference'),draft=output(f,[id]),[old]=await save(f,draft);
  const prior=await reviewed(f,{...draft,answer:draft.answer.replace('Generated personal conclusion','Different wording')});f.memories.delete(old.id);
  assert.throws(()=>f.memories.extract(fixtureMemoryResult(f.memories,prior.result),'fixture',{reviewReceipt:prior.receipt}),{statusCode:409});
- const abort=new AbortController();await assert.rejects(reviewed(f,draft,undefined,{signal:abort.signal,onDeletion:()=>abort.abort()}),{name:'AbortError'});assert.equal(f.memories.list().length,0);
+ const abort=new AbortController();await assert.rejects(reviewed(f,draft,{signal:abort.signal,onQuery:()=>abort.abort()}),{name:'AbortError'});assert.equal(f.memories.list().length,0);
 });
 
 test('deletion invalidates dependent consolidation cards and raw retention removes private deletion payloads',async t=>{
@@ -226,47 +216,27 @@ test('changing a source revision with only unrelated appended text does not make
  const f=await fixture(t),external='stable-document',id=await f.add('I tried pottery once.','2026-01-01T00:00:00Z',external),[old]=await save(f,output(f,[id],'Pottery is a lasting hobby'));f.memories.delete(old.id);
  const sources=new SourceStore(f.store),changed=(await sources.upsert('generated',{externalId:external,revision:'2',observedAt:'2026-02-01T00:00:00Z',kind:'message',layer:'original',text:'I tried pottery once. The generated sky is cloudy.'})).id;
  const draft=output(f,[changed],'Pottery is a lasting hobby',{evidence:[{id:changed,quote:'I tried pottery once.'}]});
- const denied=await reviewed(f,draft);assert.equal(denied.comparisons,1);assert.equal(JSON.parse(denied.result.answer).memories.length,0);
- await assert.rejects(reviewed(f,draft,{sameConclusion:true,newSupportEvidenceIds:[changed]}),{statusCode:502});
+ const denied=await reviewed(f,draft);assert.equal(denied.comparisons,0);assert.equal(JSON.parse(denied.result.answer).memories.length,0);
 });
 
-test('deletion invalidates a bounded review cache and a simultaneous second deletion fences the semantic verdict',async t=>{
+test('deletion invalidates a bounded review cache and a simultaneous second deletion fences the review',async t=>{
  const f=await fixture(t),id=await f.add('Generated interest'),draft=output(f,[id]),[old]=await save(f,draft);
  const cache=new MemoryReviewCache(),input:QueryInput={question:'Generated extraction',contextTime:'2026-01-01T00:00:00Z',skill:'memory-extraction',evidenceIds:[id],evidenceRanges:[{id,offset:0,length:18}],validateOutput:()=>undefined};let reviews=0,comparisons=0;
- const query=async(request:QueryInput)=>{if(request.question.startsWith('Host Memory deletion review.')){comparisons++;return {...draft,answer:JSON.stringify({sameConclusion:true,newSupportEvidenceIds:[]})};}reviews++;return {...draft};};
+ const query=async(request:QueryInput)=>{if(request.question.startsWith('Host Memory deletion review.'))comparisons++;reviews++;return {...draft};};
  const options={cache,snapshot:()=> 'fixed-original',deletions:f.memories.deletions};await reviewMemory(input,draft,query,options);await reviewMemory(input,draft,query,options);assert.equal(reviews,1);
- f.memories.delete(old.id);const checked=await reviewMemory(input,draft,query,options);assert.equal(reviews,2);assert.equal(comparisons,1);assert.equal(JSON.parse(checked.answer).memories.length,0);
+ f.memories.delete(old.id);const checked=await reviewMemory(input,draft,query,options);assert.equal(reviews,2);assert.equal(comparisons,0);assert.equal(JSON.parse(checked.answer).memories.length,0);
  const unrelated=await f.add('A genuinely independent new record.','2026-03-01T00:00:00Z'),[second]=await save(f,output(f,[unrelated]));
- await assert.rejects(reviewed(f,draft,undefined,{onDeletion:()=>{f.memories.delete(second.id);}}),{statusCode:409});
+ await assert.rejects(reviewed(f,draft,{onQuery:()=>{f.memories.delete(second.id);}}),{statusCode:409});
 });
 
 test('portable archives retain deletion intent, reject identity tampering atomically, and reject incomplete archives',async t=>{
  const f=await fixture(t),id=await f.add('Generated temporary interest'),[old]=await save(f,output(f,[id]));f.memories.delete(old.id);
  const archive=f.store.exportArchive(2_000_000),restored=await fixture(t);await restored.store.importArchive(archive);
- const checked=await reviewed(restored,output(restored,[id],'Paraphrased generated interest'));assert.equal(checked.comparisons,1);assert.equal(JSON.parse(checked.result.answer).memories.length,0);
+ const checked=await reviewed(restored,output(restored,[id],'Paraphrased generated interest'));assert.equal(checked.comparisons,0);assert.equal(JSON.parse(checked.result.answer).memories.length,0);
  await restored.store.importArchive(archive);assert.equal(Number(restored.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),1);
  const bad=structuredClone(archive);bad.memoryDeletions[0].originKeys=['event:'+sha256('tampered')];const target=await fixture(t);
  await assert.rejects(target.store.importArchive(bad),/identity mismatch/);assert.equal(target.store.evidence([id]).length,0);assert.equal(Number(target.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),0);
  const legacy={...archive,version:1,memoryDeletions:undefined};await assert.rejects(target.store.importArchive(legacy));assert.equal(target.store.evidence([id]).length,0);
-});
-
-
-test('an explicitly bounded deletion comparison times out even when a model ignores cancellation',async t=>{
- const f=await fixture(t),id=await f.add('Generated bounded review'),draft=output(f,[id]),[old]=await save(f,draft);f.memories.delete(old.id);
- const guard=openMemoryDeletions(f.store,{records:{read:ids=>f.store.evidence([...ids])},reviewTimeoutMs:20});let signal:AbortSignal|undefined;
- await assert.rejects(guard.review({question:'Generated'},draft,async input=>{signal=input.signal;return new Promise(()=>{});}),{name:'AgentTimeoutError'});
- assert.equal(signal?.aborted,true);assert.equal(f.memories.list().length,0);
-});
-
-test('default multi-call deletion review does not inherit the former five-minute workflow deadline',async t=>{
- const f=await fixture(t),id=await f.add('Generated long deletion review'),draft=output(f,[id]),[old]=await save(f,draft);f.memories.delete(old.id);
- let entered!:()=>void,release!:()=>void,signal:AbortSignal|undefined;
- const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
- t.after(()=>release());t.mock.timers.enable({apis:['setTimeout']});
- const pending=f.memories.deletions.review({question:'Generated'},draft,async input=>{signal=input.signal;entered();await held;return {...draft,answer:JSON.stringify({sameConclusion:true,newSupportEvidenceIds:[]})};});
- const outcome=pending.then(result=>({result,error:undefined}),error=>({result:undefined,error}));
- await started;t.mock.timers.tick(300001);await new Promise<void>(resolve=>setImmediate(resolve));
- assert.equal(signal?.aborted,false);release();const completed=await outcome;assert.equal(completed.error,undefined);assert.equal(JSON.parse(completed.result!.answer).memories.length,0);
 });
 
 
@@ -280,7 +250,7 @@ test('portable merge applies owner deletion to an existing active card and its c
 test('partial original retention keeps the independent owner rule until explicit privacy deletion and drops proof text',async t=>{
  const f=await fixture(t),a=await f.add('Generated source A old proof.'),b=await f.add('Generated source B old proof.','2026-03-01T00:00:00Z'),[old]=await save(f,output(f,[a,b],'Generated conclusion explicitly deleted by owner'));
  f.memories.delete(old.id);f.store.prune('2026-02-01T00:00:00Z');const [intent]=f.memories.deletions.export();assert.deepEqual(intent.dependencies,[b]);assert.deepEqual(intent.originalTexts,[]);assert.equal(intent.statement,old.statement);
- const checked=await reviewed(f,output(f,[b],'Same generated conclusion in other wording'));assert.equal(checked.comparisons,1);assert.equal(JSON.parse(checked.result.answer).memories.length,0);
+ const checked=await reviewed(f,output(f,[b],'Same generated conclusion in other wording'));assert.equal(checked.comparisons,0);assert.equal(JSON.parse(checked.result.answer).memories.length,0);
  const restored=await fixture(t);await restored.store.importArchive(f.store.exportArchive(2_000_000));assert.deepEqual(restored.memories.deletions.export(),[intent]);
  eraseOriginal(f,b);assert.deepEqual(f.memories.deletions.export(),[]);
 });
@@ -310,7 +280,8 @@ test('explicit source forgetting erases mixed-source owner rules before removing
  assert.equal(memories.deletions.export().length,2);
  assert.deepEqual(runtime.forget('coding-a'),{erased:true,sourcePaused:true});
  const [remaining]=memories.deletions.export();assert.equal(memories.deletions.export().length,1);assert.equal(remaining.statement,'Generated independent B conclusion');assert.deepEqual(remaining.dependencies,bIds);assert.equal(materials.list().items.length,1);
- await memories.deletions.review({question:'Generated fixture',evidenceIds:bIds},make(bIds,'Generated independent new B conclusion'),async input=>{assert.ok(!JSON.stringify(input.taskContext).includes('A PRIVATE'));return {...make(bIds,''),answer:JSON.stringify({sameConclusion:false,newSupportEvidenceIds:[]})};});
+ const checked=await memories.deletions.review({question:'Generated fixture',evidenceIds:bIds},make(bIds,'Generated independent new B conclusion'));
+ assert.equal(JSON.parse(checked.answer).memories.length,0);
 });
 
 test('source lineage survives prune, restart and portable restore before explicit source forgetting',async t=>{
@@ -325,7 +296,8 @@ test('source lineage survives prune, restart and portable restore before explici
  for(const target of [f,restored]){
   const runtime=new SourcePipelineRuntime(target.store,new MaterialStore(target.store),[codingSourcePlugin],testScope(t));await runtime.ready;t.after(()=>runtime.close());runtime.configure('coding-a',{pipelineId:'mote.coding',settleSeconds:0});
   assert.equal(runtime.forget('coding-a').erased,true);assert.deepEqual(target.memories.deletions.export(),[]);assert.equal(target.store.evidence([b]).length,1);
-  await target.memories.deletions.review({question:'Generated'},output(target,[b]),async()=>assert.fail('Forgotten A text must not enter subsequent B review'));
+  const allowed=await target.memories.deletions.review({question:'Generated'},output(target,[b]));
+  assert.equal(JSON.parse(allowed.answer).memories.length,1,'forgotten A rule no longer blocks B');
  }
 });
 

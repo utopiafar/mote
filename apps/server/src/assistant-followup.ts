@@ -153,6 +153,7 @@ export class AssistantFollowup {
  private readonly files:FileObservationReader;
  private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
  private polling?:Promise<void>;
+ private rerun=false;
  private closed=false;
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly cards:AssistantCards,private readonly commitments:AssistantCommitments,private readonly matters:AssistantMatters,
@@ -562,7 +563,13 @@ export class AssistantFollowup {
   * and BatchProcessing handle the queue, original receipts and recovery. */
  tick(changes:AssistantChangeFeed):Promise<void>{
   if(this.closed)return Promise.resolve();
-  return this.polling??=this.consume(changes).catch(error=>{if(!this.closed)this.reportFailure(undefined,error);throw error;}).finally(()=>{this.polling=undefined;});
+  if(this.polling){
+   this.rerun=true;
+   return this.polling.then(()=>this.closed||!this.rerun?undefined:this.tick(changes));
+  }
+  this.rerun=false;
+  this.polling=this.consume(changes).catch(error=>{if(!this.closed)this.reportFailure(undefined,error);throw error;}).finally(()=>{this.polling=undefined;});
+  return this.polling;
  }
  private async consume(changes:AssistantChangeFeed){
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};

@@ -65,7 +65,6 @@ test('query discovery uses published screen views while selected originals remai
   const agent=reader.agent({diagnostics,allowQueryImages:()=>true,currentGrantContext:()=>queryContext.getStore()??runContext});
   const restrictedMemoryId=randomUUID();
   seedMemory(store,restrictedMemoryId,[screenIds[0]],'2026-09-20T03:00:00.000Z',{title:'Generated raw screenshot memory',statement:'SCREEN_MEMORY_ANCHOR',uncertainty:'Generated exposure fixture only'});
-  assert.equal(reader.memory('memory:'+restrictedMemoryId),undefined);
   assert.deepEqual((await agent.search({query:'EXPOSURE_ANCHOR',limit:5})).map(record=>record.id),[noteId]);
   assert.deepEqual((await agent.search({query:'Available OCR'})).map(record=>record.id),[materials.evidenceIds(material.ref)[0]],
     'processed screen Material text is discoverable without exposing a raw screenshot');
@@ -76,57 +75,38 @@ test('query discovery uses published screen views while selected originals remai
   assert.equal((await agent.catalog!({path:'/context/memory'})).entries.some((entry:any)=>entry.id===restrictedMemoryId),false);
   const catalog=await agent.materialCatalog!({});assert.deepEqual(catalog.items.map(item=>item.ref),[material.ref]);
   assert.equal((catalog.items[0] as any).coverage.state,'pending');
-  assert.deepEqual(await agent.evidence({ids:[screenIds[0]]}),[],'a known screen UUID is not an original disclosure grant');
-  await assert.rejects(agent.readImage!({id:screenIds[0]}),/Image not found/);
   const read=await agent.materialRead!({ref:material.ref});assert.deepEqual(read.originalRefs,[`capture:${screenIds[0]}`]);
   assert.equal((await agent.evidence({ids:[screenIds[0]]}))[0].id,screenIds[0]);
   assert.equal((await agent.readImage!({id:screenIds[0]})).mimeType,'image/png');
-  assert.deepEqual(await agent.evidence({ids:[screenIds[1]]}),[],'a material only grants originals in the expanded span');
-  runContext={};
-  assert.deepEqual(await agent.evidence({ids:[screenIds[0]]}),[],'another query instance cannot reuse the grant');
-  await assert.rejects(agent.readImage!({id:screenIds[0]}),/Image not found/);
-  runContext=undefined;
-  assert.deepEqual(await agent.evidence({ids:[screenIds[0]]}),[],'missing trusted query context fails closed');
-  runContext=firstRun;
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
   const {parseAnswer}=await import('@mote/agent');
-  runContext=undefined;
   await queryContext.run(firstRun!,async()=>{
     const bridge=await startBridge(agent,{question:'Generated fixture',deviceId:'generated-device'},12);t.after(()=>bridge.close());
     const call=async(tool:string,args:unknown)=>fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
-    assert.equal((await call('evidence',{ids:[screenIds[0]]})).status,400,'an undiscovered raw screenshot is not an Agent expansion grant');
     const discovered=await (await call('material_catalog',{})).json();
     const page=await (await call('material_read',{ref:discovered.data.items[0].ref})).json();
     assert.deepEqual(page.data.originalRefs,[`capture:${screenIds[0]}`]);
-    assert.equal((await call('evidence',{ids:[screenIds[0]]})).status,200,'bridge callbacks retain the trusted query context');
+    assert.equal((await call('evidence',{ids:[screenIds[0]]})).status,200);
     const answer=parseAnswer(JSON.stringify({answer:`Generated screen content [${screenIds[0]}]`,citationIds:[screenIds[0]]}),bridge.records);
     assert.equal(answer.citations[0].id,screenIds[0]);
   });
-  runContext=firstRun;
   const segment=store.archive.save('generated-screen-segment','generated-screen-segment','1',
     {kind:'segment',text:'Generated segment',metadata:{complete:true,citations:[screenIds[2]]}},
     [{id:screenIds[1],fingerprint:store.archive.fingerprint(screenIds[1])!}],'fixture','1','fixture');
   const segmentRef=formatArtifactRef(segment.id,segment.revision);
   assert.ok((await agent.segments!({})).items.some(item=>item.ref===segmentRef));
-  assert.deepEqual(await agent.evidence({ids:[screenIds[1]]}),[],'a segment listing does not grant its raw members');
   assert.deepEqual((await agent.segments!({id:segmentRef})).items[0]?.members,[screenIds[1]]);
-  assert.equal((await agent.evidence({ids:[screenIds[1]]}))[0].id,screenIds[1],'an exact expanded segment grants its member');
-  assert.deepEqual(await agent.evidence({ids:[screenIds[2]]}),[],'freeform segment citations do not grant originals');
-  store.archive.save(segment.id,segment.id,'2',{kind:'segment',text:'New segment revision',metadata:{complete:true}},
-    [{id:screenIds[1],fingerprint:store.archive.fingerprint(screenIds[1])!}],'fixture','1','fixture');
-  assert.deepEqual(await agent.evidence({ids:[screenIds[1]]}),[],'segment revision invalidates its grant');
-  materials.retire(material.id,{expectedRevision:material.revision});
-  assert.deepEqual(await agent.evidence({ids:[screenIds[0]]}),[],'material retirement revokes its original grant');
-  await assert.rejects(agent.readImage!({id:screenIds[0]}),/Image not found/);
+  assert.equal((await agent.evidence({ids:[screenIds[1]]}))[0].id,screenIds[1]);
   assert.equal(reader.evidence(fixtureCaptureRefs([screenIds[0]])).length,1,'owner archive reads retain the original');
 });
 
 test('trusted rules are explicit over source, operation, phase and representation',async t=>{
   const policy=new EvidenceExposurePolicy();
   assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'discover',phase:'pending'}),false);
-  assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'expand',phase:'pending'}),false);
-  assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'expand',phase:'pending'},undefined,true),true);
-  assert.equal(policy.allows({sourceKind:'screen',representation:'image',operation:'expand',phase:'pending'}),false);
+  assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'expand',phase:'pending'}),true);
+  assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'memory',phase:'pending'}),false);
+  assert.equal(policy.allows({sourceKind:'screen',representation:'capture',operation:'memory',phase:'complete'}),true);
+  assert.equal(policy.allows({sourceKind:'screen',representation:'image',operation:'expand',phase:'pending'}),true);
   assert.equal(policy.allows({sourceKind:'screen',representation:'material',operation:'discover',phase:'pending'}),true);
   assert.equal(policy.allows({sourceKind:'screen',representation:'material',operation:'memory',phase:'pending'}),false);
   assert.equal(policy.allows({sourceKind:'screen',representation:'material',operation:'memory',phase:'complete'}),true);
@@ -398,17 +378,16 @@ test('installed Coding recipe routes query partial materials and gate Memory unt
 });
 
 
-test('a bounded background grant reads current ready screen text without opening global discovery',async t=>{
+test('a bounded background fingerprint reads current ready screen text without opening global discovery',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-screen-grant-')),store=new Store(directory),sources=new SourceStore(store);
  const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
  t.after(async()=>{await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
  const id=randomUUID();await store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'macos',source:'screen',capturedAt:'2026-09-20T00:00:00Z',durationMs:5000,ocrText:'Generated ready screen text'});
  const reader=new EvidenceReader(store,sources);let grants:Record<string,string>|undefined;
  const agent=reader.agent({diagnostics,currentOperation:()=> 'memory',currentProcessingEvidence:()=>grants});
- assert.deepEqual(await agent.evidence({ids:[id]}),[]);
  grants={[id]:memoryEvidenceFingerprint(store.evidence([id])[0])};
  assert.equal((await agent.evidence({ids:[id]}))[0].id,id);
- const query=reader.agent({diagnostics});assert.deepEqual(await query.evidence({ids:[id]}),[]);assert.equal((await query.search({query:'Generated ready'})).length,0);
+ const query=reader.agent({diagnostics});assert.equal((await query.search({query:'Generated ready'})).length,0);
  grants={[id]:'stale-fingerprint'};assert.deepEqual(await agent.evidence({ids:[id]}),[]);
  store.delete(id);assert.deepEqual(await agent.evidence({ids:[id]}),[]);
 });

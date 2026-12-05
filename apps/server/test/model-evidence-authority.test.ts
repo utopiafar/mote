@@ -10,7 +10,6 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {createModelEvidenceAuthority} from '../src/model-evidence-authority.js';
 import {resolveDependencies} from '../src/conversation-lineage.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
-import {assertMemoryImageGrants} from '../src/memory-image-grants.js';
 import {SourceContextStore} from '../src/source-context.js';
 import {openingMemoryLead} from '../src/opening-memory.js';
 
@@ -19,7 +18,7 @@ async function fixture(t:import('node:test').TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-authority-usecase-')),node=await buildApp(cfg(directory),{backgroundWorker:false});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const resolveLineage=t.mock.fn((value:Parameters<typeof resolveDependencies>[1])=>resolveDependencies(node.store,value));
- const authority=createModelEvidenceAuthority({resolveLineage,assertImageGrants:(inputs,images)=>assertMemoryImageGrants(node.store,inputs,images),reader:node.featureServices.evidenceReader,conversations:node.conversations,sourceContexts:new SourceContextStore(node.store),authorization:node.modelAuthorization,host:node.modelAuthorizationHost,readEvidence:ids=>node.memories.readEvidence(ids)});
+ const authority=createModelEvidenceAuthority({resolveLineage,reader:node.featureServices.evidenceReader,conversations:node.conversations,sourceContexts:new SourceContextStore(node.store),authorization:node.modelAuthorization,host:node.modelAuthorizationHost,readEvidence:ids=>node.memories.readEvidence(ids)});
  const add=async()=>{const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated fixture',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated authority corpus '+id});return id;};
  const publish=async(id:string)=>{
   const original=node.memories.readEvidence([id])[0];

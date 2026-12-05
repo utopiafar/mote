@@ -243,14 +243,15 @@ export class BatchProcessing {
       const parent=this.tasks.create({operationId:request.operationId,kind:'batch',requestId:'batch:'+sha256(request.requestId),
         input:{items:items.map(item=>item.id),contextTime:items[0].createdAt,...(request.reduce===undefined?{}:{reduce:request.reduce})} satisfies Plan,evidenceDependencies:deps(allIds)},this.assertCurrent);
       if(this.engine.get(itemStep(parent.id,0)))return parent;
+      const prior=admission.kind==='continuation'?this.engine.get(admission.parentStepId):undefined;
+      const automatic=admission.kind==='automatic'?true:admission.kind==='manual'?false:Boolean(prior?.input.automatic);
       const enqueue=()=>{
-        for(const [index,item] of items.entries())this.engine.enqueue(request.operationId,'batch.item',{batchId:parent.id,itemId:item.id,index,revision:parent.revision},{id:itemStep(parent.id,index)});
-        if(request.reduce!==undefined)this.engine.enqueue(request.operationId,'batch.reduce',{batchId:parent.id,revision:parent.revision},{id:reduceStep(parent.id),dependencies:items.map((_,index)=>itemStep(parent.id,index))});
+        for(const [index,item] of items.entries())this.engine.enqueue(request.operationId,'batch.item',{batchId:parent.id,itemId:item.id,index,revision:parent.revision,automatic},{id:itemStep(parent.id,index)});
+        if(request.reduce!==undefined)this.engine.enqueue(request.operationId,'batch.reduce',{batchId:parent.id,revision:parent.revision,automatic},{id:reduceStep(parent.id),dependencies:items.map((_,index)=>itemStep(parent.id,index))});
       };
       if(admission.kind==='automatic')this.control.automaticCommand('batch:'+parent.id,admission.roots,admission.purpose,enqueue);
       else if(admission.kind==='manual')this.control.manualCommand('batch:'+parent.id,admission.identities,admission.connections,enqueue);
       else{
-        const prior=this.engine.get(admission.parentStepId);
         if(!prior||prior.kind!=='batch.item'||prior.operationId!==request.operationId||!this.control.stepAuthority(prior.id))throw new StoreError('Batch continuation authority is unavailable',409);
         this.control.commitStep(prior,()=>{enqueue();for(const [index] of items.entries())this.control.inheritStep(prior.id,itemStep(parent.id,index));if(request.reduce!==undefined)this.control.inheritStep(prior.id,reduceStep(parent.id));});
       }
@@ -290,9 +291,8 @@ export class BatchProcessing {
     if(abortLocal)for(const step of steps)this.engine.abortLocal(step.id);
   }
   private stopAutomatic(){
-    const rows=this.store.db.prepare(`SELECT DISTINCT json_extract(e.input,'$.batchId') AS id FROM execution_steps e
-      JOIN background_model_step_authority a ON a.step_id=e.id JOIN background_model_work w ON w.id=a.work_id
-      WHERE e.kind IN ('batch.item','batch.reduce') AND e.state NOT IN ('succeeded','cancelled','stale') AND json_extract(w.json,'$.kind')='automatic'`).all();
+    const rows=this.store.db.prepare(`SELECT DISTINCT json_extract(input,'$.batchId') AS id FROM execution_steps
+      WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','stale') AND json_extract(input,'$.automatic')=1`).all();
     for(const row of rows)this.cancelBatch(String(row.id),false);
   }
   retry(id:string){

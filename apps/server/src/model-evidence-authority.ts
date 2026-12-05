@@ -10,7 +10,6 @@ import {assertSourceContextDependencies,combineSourceContextDependencies} from '
 import {combineDependencies} from './conversation-lineage.js';
 import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import {memoryEvidenceFingerprint} from './memory.js';
-import type {assertMemoryImageGrants} from './memory-image-grants.js';
 import {StoreError} from './evidence-store.js';
 import {querySourcePolicy} from './query-source-scope.js';
 import type {QueryScope} from './query-scope.js';
@@ -18,7 +17,6 @@ import type {QueryScope} from './query-scope.js';
 export const contextFailure=(code:'context_lineage_incomplete'|'context_evidence_restricted')=>Object.assign(new StoreError(code,409),{code});
 export interface ModelEvidenceAuthorityDependencies {
   resolveLineage:(value:EvidenceDependencies|undefined)=>EvidenceDependencies|undefined;
-  assertImageGrants:(materials:Parameters<typeof assertMemoryImageGrants>[1],images:Parameters<typeof assertMemoryImageGrants>[2])=>void;
   reader:Pick<EvidenceReader,'sources'|'deletionContextAllowed'|'contextDependenciesAllowed'|'contextDependencyGroups'|'currentMemoryLeadsAllowed'|'hasWithdrawnMemory'|'evidence'|'memoryCatalogMetadataAllowed'|'processingEvidenceAllowed'|'memoryCatalogMetadata'|'queryMaterialReference'>;
   conversations:Pick<Conversations,'assertHistoryContext'|'historyOriginalDependencies'|'retiredSelection'>;
   sourceContexts:SourceContextStore;
@@ -28,7 +26,7 @@ export interface ModelEvidenceAuthorityDependencies {
 }
 /** One authority fence shared by preparation, outbound model requests and publication. */
 export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthorityDependencies){
-  const {resolveLineage,assertImageGrants,reader:evidenceReader,conversations,sourceContexts,authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence}=dependencies;
+  const {resolveLineage,reader:evidenceReader,conversations,sourceContexts,authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence}=dependencies;
   const sourceAllowed=(id:string)=>{
     try{const source=evidenceReader.sources.getSource(id);return source.enabled&&source.retention!=='reference'&&(!modelAuthorization.currentId||modelAuthorization.allowsDisclosure({sourceId:id}));}catch{return false;}
   };
@@ -104,7 +102,6 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     if(catalog&&!evidenceReader.memoryCatalogMetadataAllowed(catalog,new EvidenceExposurePolicy()))throw Object.assign(new ProviderFailure({category:'permanent',code:'context_evidence_restricted'}),{statusCode:409,code:'context_evidence_restricted'});
     assertModelContext(input);
     if(input?.processingImages?.length){
-      assertImageGrants(input.processingMaterialInputs??[],input.processingImages);
       if(!evidenceReader.processingEvidenceAllowed(input.processingImages.map(image=>image.id),input.processingEvidence,input.processingMaterialInputs,new EvidenceExposurePolicy()))throw contextFailure('context_evidence_restricted');
     }
     // Derived nodes remain in the fence alongside every original ancestor.

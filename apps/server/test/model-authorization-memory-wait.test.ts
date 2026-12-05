@@ -218,10 +218,8 @@ test('an owner retry admits only the selected formerly excluded Memory job with 
  const done=await node.memoryPipeline.run(selected.id);assert.equal(done.status,'completed');assert.equal(done.configuration?.model,'generated-new-model');assert.ok(calls.length>=3,'the restarted extraction and independent review reached the generated model');
  assert.ok(calls.every(call=>call.jobId===selected.id),'the owner retry must not authorize the sibling');
  assert.equal(node.memoryPipeline.get(sibling.id).errorCode,'configuration_changed');
- const grants=()=>Number(node.store.db.prepare("SELECT count(*) n FROM background_model_work WHERE id LIKE 'owner-memory-retry:%'").get()!.n);
  assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/cancel',headers,payload:{}})).statusCode,200);
- const beforeRejectedRetry=grants();assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/retry',headers,payload:{}})).statusCode,409);
- assert.equal(grants(),beforeRejectedRetry,'a rejected retry cannot retain a manual grant');
+ assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/retry',headers,payload:{}})).statusCode,409);
 });
 
 
