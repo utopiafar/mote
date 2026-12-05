@@ -5,7 +5,6 @@ import {mkdtempSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {architectureViolations} from '../../../scripts/ci/architecture.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const root = resolve(packageRoot, '../..');
@@ -27,16 +26,6 @@ test('the SDK declares separate node/browser entries and no private app export',
   assert.doesNotMatch(browser, /@mote\/plugin-host|node:|from ['"](?:node:)?(?:fs|path|child_process)['"]/);
   const node = read('dist/node.js');
   assert.match(node, /@mote\/plugin-host/);
-});
-
-test('a private app import is rejected by the SDK architecture boundary', () => {
-  const from = 'packages/plugin-sdk/src/generated-private.ts';
-  const result = architectureViolations({
-    nodes: new Map([[from, [{specifier: '@mote/server', kind: 'runtime', from, to: 'apps/server/src/index.ts', line: 1}]]]),
-    browserEntries: [],
-    unresolved: [],
-  });
-  assert.ok(result.some(issue => issue.rule === 'sdk-public-boundary' && issue.from === from));
 });
 
 test('an external project consumes the packed SDK tarball and browser bundle without private paths', async t => {

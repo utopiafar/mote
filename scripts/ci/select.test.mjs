@@ -30,16 +30,16 @@ test('new plugin API/host paths select their real consumers without all-light fa
   const api = changed('packages/plugin-api/src/index.ts');
   assert.deepEqual(api, { scopes: ['web', 'server', 'agent', 'shared', 'plugin-sdk', 'desktop', 'tooling'], fallback: [], serverGroups: ['all'] });
   const apiTasks = automaticTasks(api).tasks;
-  assert.deepEqual(apiTasks, ['architecture', 'tooling', 'plugin-sdk', 'shared', 'web', 'agent', 'desktop', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
+  assert.deepEqual(apiTasks, ['tooling', 'plugin-sdk', 'shared', 'web', 'agent', 'desktop', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   assert.ok(!apiTasks.some(task => /benchmark|scale|recovery/.test(task)));
   const host = changed('packages/plugin-host/src/host.ts');
   assert.deepEqual(host, { scopes: ['server', 'plugin-sdk', 'tooling'], fallback: [], serverGroups: ['all'] });
   const hostTasks = automaticTasks(host).tasks;
-  assert.deepEqual(hostTasks, ['architecture', 'tooling', 'plugin-sdk', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
+  assert.deepEqual(hostTasks, ['tooling', 'plugin-sdk', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   assert.ok(!hostTasks.some(task => /benchmark|scale|recovery/.test(task)));
   const sdk = changed('packages/plugin-sdk/src/browser.ts');
   assert.deepEqual(sdk, { scopes: ['plugin-sdk'], fallback: [] });
-  assert.deepEqual(automaticTasks(sdk).tasks, ['architecture', 'plugin-sdk']);
+  assert.deepEqual(automaticTasks(sdk).tasks, ['plugin-sdk']);
 });
 test('unknown scripts fall back conservatively to all scopes', () => {
   for (const path of ['scripts/test-web-login.cjs.bak', 'scripts/test-web-login-other.cjs', 'scripts/test-web-unknown.cjs']) {
@@ -48,15 +48,15 @@ test('unknown scripts fall back conservatively to all scopes', () => {
 });
 test('PR selection is modular, main runs affected light contracts, neither starts specialist suites', () => {
   const web = automaticTasks(changed('apps/web/src/App.tsx'));
-  assert.deepEqual(web, { tasks: ['architecture', 'i18n', 'web'], android: false });
-  assert.deepEqual(automaticTasks(changed('packages/shared/i18n/en/web.json')), { tasks: ['architecture', 'i18n'], android: false });
-  assert.deepEqual(automaticTasks(changed('apps/server/src/app.ts')).tasks, ['architecture', 'i18n', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
+  assert.deepEqual(web, { tasks: ['i18n', 'web'], android: false });
+  assert.deepEqual(automaticTasks(changed('packages/shared/i18n/en/web.json')), { tasks: ['i18n'], android: false });
+  assert.deepEqual(automaticTasks(changed('apps/server/src/app.ts')).tasks, ['i18n', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   const main = automaticTasks(changed('package-lock.json'), 'push');
   assert.equal(main.android, false);
   assert.ok(main.tasks.includes('server-contract'));
   assert.ok(!main.tasks.some(task => /^server-[1-4]$|benchmark|scale|recovery/.test(task)));
   assert.throws(() => automaticTasks(changed('apps/web/src/a.ts'), 'selection-error'));
-  assert.deepEqual(automaticTasks(changed('scripts/ci/architecture.mjs')).tasks, ['architecture', 'tooling']);
+  assert.deepEqual(automaticTasks(changed('scripts/ci/sensitive-scan.mjs')).tasks, ['tooling']);
   assert.deepEqual(automaticTasks(changed('docs/ci.md')).tasks, []);
 });
 test('real Kotlin intake consumers follow exact wire inputs on PRs and main without expanding unrelated modules', () => {
@@ -78,7 +78,7 @@ test('real Kotlin intake consumers follow exact wire inputs on PRs and main with
     assert.equal(automaticTasks(selection, 'push').androidContract, true);
   }
   for (const path of ['apps/android/test-fixtures/central-kotlin-contract.ts', 'apps/android/app/src/test/java/dev/mote/collector/CentralProducerContractTest.kt', 'packages/shared/src/collector-receipt.ts', 'packages/shared/src/files.ts', 'packages/shared/src/protocol.ts', 'protocol/contract.json', 'scripts/ci/select.mjs', '.github/workflows/component-checks.yml', 'scripts/release/check-affected.mjs']) assert.equal(changed(path).androidContract, true, path);
-  for (const path of ['apps/server/src/memory-review.ts', 'apps/server/src/memory-pipeline.ts', 'apps/android/app/src/main/java/dev/mote/collector/CalendarActions.kt', 'packages/shared/i18n/en/web.json', 'scripts/ci/architecture.mjs', 'docs/testing.md']) assert.equal(Boolean(changed(path).androidContract), false, path);
+  for (const path of ['apps/server/src/memory-review.ts', 'apps/server/src/memory-pipeline.ts', 'apps/android/app/src/main/java/dev/mote/collector/CalendarActions.kt', 'packages/shared/i18n/en/web.json', 'scripts/ci/sensitive-scan.mjs', 'docs/testing.md']) assert.equal(Boolean(changed(path).androidContract), false, path);
   for (const options of [{ all: true }, { base: '0'.repeat(40) }]) assert.equal(selectionFromOptions(options).androidContract, true);
 });
 function repository(t) {

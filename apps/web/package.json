@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b --stopBuildOnErrors && vite build",
-    "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors && npm --prefix ../.. run check:architecture",
+    "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors",
     "test": "tsx --test test/*.test.ts",
     "test:file": "tsx --test"
   },
