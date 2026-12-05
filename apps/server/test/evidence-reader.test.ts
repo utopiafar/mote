@@ -68,7 +68,7 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
  const original=await sources.upsert('generated-port-source',item),ref='capture:'+original.id;
  const owner=await app.inject({url:'/api/captures/'+original.id+'?deviceId=generated-device',headers});
  assert.equal(owner.statusCode,200,owner.body);
- const mcp=await call('mote_evidence',{ids:[ref],deviceId:'generated-device'}),agent=await ownerRead(()=>agentReader.evidence({ids:[original.id],deviceId:'generated-device'}));
+ const mcp=(await call('mote_read',{refs:[ref],view:'evidence',deviceId:'generated-device'}) as any).items,agent=await ownerRead(()=>agentReader.evidence({ids:[original.id],deviceId:'generated-device'}));
  assert.deepEqual(mcp.map((record:any)=>({id:record.id,text:record.text})),[{id:original.id,text:owner.json().ocrText}]);
  assert.deepEqual(agent.map(record=>({id:record.id,text:record.ocrText})),[{id:original.id,text:item.text}]);
  const contextRead=async(ref:string,deviceId?:string)=>{
@@ -82,7 +82,7 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
  assert.deepEqual((await contextRead(ref,'outside')).items,[]);
  assert.deepEqual((await call('mote_read',{refs:[ref],deviceId:'outside'})).items,[]);
  assert.equal((await app.inject({url:'/api/captures/'+original.id+'?deviceId=outside',headers})).statusCode,404);
- assert.deepEqual(await call('mote_evidence',{ids:[ref],deviceId:'outside'}),[]);
+ assert.deepEqual((await call('mote_read',{refs:[ref],view:'evidence',deviceId:'outside'}) as any).items,[]);
  assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[original.id],deviceId:'outside'})),[]);
 
  const screen=randomUUID();
@@ -93,7 +93,7 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
   'owner ContextQuery preserves its archive audience for an undisclosed raw original');
  assert.deepEqual((await call('mote_read',{refs:['capture:'+screen]})).items,[],
   'MCP cannot reuse the owner ContextQuery archive authority');
- assert.deepEqual(await call('mote_evidence',{ids:['capture:'+screen]}),[],'MCP has no trusted original-expansion grant for a known screen UUID');
+ assert.deepEqual((await call('mote_read',{refs:['capture:'+screen],view:'evidence'}) as any).items,[],'MCP has no trusted original-expansion grant for a known screen UUID');
  assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[screen]})),[],'the internal Agent also needs its own current Material or segment expansion grant');
 
  // Historical Material membership must not continue authorizing a removed raw screenshot UUID.
@@ -105,9 +105,10 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
  if(firstRev){
   const mats=new firstRev(store);
   const rev1=mats.publish({id:matId,kind:'mote.message',schemaVersion:1,title:'Screen rev 1',origin:{sourceId:'generated-port-source',externalId:'screen-history'},members:[{id:screen,kind:'capture',ref:'capture:'+screen}],blocks:[{id:'b1',kind:'text',format:'plain',text:'Generated undisclosed screen body',memberIds:[screen]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
-  assert.equal((await call('mote_evidence',{ids:['capture:'+screen]})).length,1,'current Material revision grants screen expansion');
+  assert.equal((await ownerRead(()=>agentReader.evidence({ids:[screen]}))).length,1,'current Material revision grants internal Agent screen expansion');
+  assert.deepEqual((await call('mote_read',{refs:['capture:'+screen],view:'evidence'}) as any).items,[],'external MCP never expands raw screenshot UUIDs');
   mats.publish({id:matId,kind:'mote.message',schemaVersion:1,title:'Screen rev 2',origin:{sourceId:'generated-port-source',externalId:'screen-history'},members:[{id:original.id,kind:'capture',ref:ref}],blocks:[{id:'b2',kind:'text',format:'plain',text:item.text,memberIds:[original.id]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}},{expectedRevision:rev1.revision});
-  assert.deepEqual(await call('mote_evidence',{ids:['capture:'+screen]}),[],'removing screenshot from newer Material revision revokes raw UUID expansion');
+  assert.deepEqual((await call('mote_read',{refs:['capture:'+screen],view:'evidence'}) as any).items,[],'removing screenshot from newer Material revision keeps external MCP expansion denied');
   assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[screen]})),[],'Agent also cannot expand removed historical screenshot UUID');
  }
 
@@ -117,7 +118,7 @@ test('shared read grants agree across HTTP MCP and Agent while owner archive acc
  assert.equal((await contextRead(ref)).items[0].text,item.text,'owner ContextQuery retains the immutable archived original');
  assert.deepEqual((await contextRead(ref,'outside')).items,[],'owner archive reads retain the requested device scope');
  assert.deepEqual((await call('mote_read',{refs:[ref]})).items,[],'MCP rechecks withdrawal after ContextQuery resolves the archived ref');
- assert.deepEqual(await call('mote_evidence',{ids:[ref]}),[],'a source tombstone revokes external model disclosure');
+ assert.deepEqual((await call('mote_read',{refs:[ref],view:'evidence'}) as any).items,[],'a source tombstone revokes external model disclosure');
  assert.deepEqual(await ownerRead(()=>agentReader.evidence({ids:[original.id]})),[],'a source tombstone also revokes internal model disclosure');
 });
 
@@ -160,29 +161,29 @@ test('Web, MCP and Agent share ranked refs and scoped expansions across 400 gene
  for(const [source,items] of batches)await sources.upsertBatch(source,items);
  const scope={deviceId:'a',after:'2024-06-01T00:00:00.000Z',before:'2024-12-01T00:00:00.000Z',query:'SHARED_READER_ANCHOR',limit:20};
  const web=await app.inject({url:'/api/context/retrieve?'+new URLSearchParams(Object.entries(scope).map(([k,v])=>[k,String(v)])),headers});assert.equal(web.statusCode,200,web.body);
- const mcp:any=await call('mote_retrieve',scope),agent=await ownerRead(()=>agentReader.search(scope));
+ const mcp:any=await call('mote_search',{...scope,mode:'retrieve'}),agent=await ownerRead(()=>agentReader.search(scope));
  assert.deepEqual(web.json().items.map((r:any)=>r.id),agent.map(r=>r.id));assert.deepEqual(mcp.items,web.json().items);
  assert.equal(agent.length,20);
- for(const name of ['mote_browse','mote_search','mote_retrieve']){
-  const query=name==='mote_browse'?undefined:'SHARED_READER_ANCHOR';
+ for(const mode of ['browse','search','retrieve'] as const){
+  const query=mode==='browse'?undefined:'SHARED_READER_ANCHOR';
   const found:string[]=[];let cursor:string|null=null,firstCursor:string|null=null;
   for(let pageNumber=0;pageNumber<100;pageNumber++){
-   const page:any=await call(name,{...(query?{query}:{}),limit:17,...(cursor?{cursor}:{})});
+   const page:any=await call('mote_search',{mode,...(query?{query}:{}),limit:17,...(cursor?{cursor}:{})});
    found.push(...page.items.map((item:any)=>item.id));
    if(pageNumber===0)firstCursor=page.nextCursor;
    cursor=page.nextCursor;
    if(!cursor)break;
-   assert.ok(pageNumber<99,`${name} pagination did not terminate`);
+   assert.ok(pageNumber<99,`${mode} pagination did not terminate`);
   }
-  assert.equal(found.length,400,`${name} lost query-visible records`);
-  assert.equal(new Set(found).size,400,`${name} duplicated a record across pages`);
-  assert.ok(firstCursor,`${name} must return a continuation cursor`);
-  const denied=await client.callTool({name,arguments:{...(query?{query}:{}),limit:17,cursor:firstCursor,deviceId:'other-device'}});
-  assert.equal(denied.isError,true,`${name} cursor must bind the query scope`);
-  if(name==='mote_search'){
-   const modeDenied=await client.callTool({name:'mote_browse',arguments:{query,limit:17,cursor:firstCursor}});
+  assert.equal(found.length,400,`${mode} lost query-visible records`);
+  assert.equal(new Set(found).size,400,`${mode} duplicated a record across pages`);
+  assert.ok(firstCursor,`${mode} must return a continuation cursor`);
+  const denied=await client.callTool({name:'mote_search',arguments:{mode,...(query?{query}:{}),limit:17,cursor:firstCursor,deviceId:'other-device'}});
+  assert.equal(denied.isError,true,`${mode} cursor must bind the query scope`);
+  if(mode==='search'){
+   const modeDenied=await client.callTool({name:'mote_search',arguments:{mode:'browse',query,limit:17,cursor:firstCursor}});
    assert.equal(modeDenied.isError,true,'a search cursor cannot be replayed as a browse cursor');
-   const normalized:any=await call(name,{query:'  SHARED_READER_ANCHOR  ',limit:17,cursor:firstCursor});
+   const normalized:any=await call('mote_search',{mode,query:'  SHARED_READER_ANCHOR  ',limit:17,cursor:firstCursor});
    assert.ok(normalized.items.length,'query whitespace normalization must preserve the cursor');
   }
  }
@@ -202,7 +203,7 @@ test('Web, MCP and Agent share ranked refs and scoped expansions across 400 gene
  const denied:any=await call('mote_read',{refs,deviceId:'b'});assert.equal(denied.items.length,0);assert.deepEqual(denied.missingRefs,refs);
  // A shared service never retains the previous request's filter.
  assert.equal((await call('mote_read',{refs}) as any).items.length,5);
- const navigation=(await call('mote_browse',{...scope,query:undefined}) as any).items[0];
+ const navigation=(await call('mote_search',{...scope,mode:'browse',query:undefined}) as any).items[0];
  const webNavigation=(await app.inject({method:'POST',url:'/api/context/read',headers,payload:{refs:[navigation.ref],...readScope}})).json();
  assert.equal(webNavigation.items[0].kind,'message');
  assert.deepEqual(await call('mote_read',{refs:[navigation.ref],...readScope}),webNavigation);
@@ -260,7 +261,7 @@ test('typed Memory refs cannot select a capture with the same UUID; adapters rec
  }
  assert.equal((await app.inject({url:'/api/memories?appId=outside',headers})).json().items.length,0);
  const captureRef=`CAPTURE:${id.toUpperCase()}`;
- assert.equal((await call('mote_evidence',{ids:[captureRef]}) as any)[0].text,'Different capture in another namespace');
+ assert.equal((await call('mote_read',{refs:[captureRef],view:'evidence'}) as any).items[0].text,'Different capture in another namespace');
  assert.equal((await ownerRead(()=>agentReader.evidence({ids:[id]})))[0].id,id);
  assert.equal((await app.inject({url:'/api/captures/'+id,headers})).json().id,id);
  assert.equal((await app.inject({url:'/api/captures/'+encodeURIComponent(ref),headers})).statusCode,400);

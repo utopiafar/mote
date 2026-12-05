@@ -1,13 +1,12 @@
 import {moteText} from '../i18n.js';
 import type {ConnectorManifest} from '../connectors/registry.js';
 import {GmailConnector} from '../connectors/gmail.js';
-import {gmailContext} from '../connectors/gmail-context.js';
-import type {GoogleDependencies} from '../connectors/google.js';
+import {gmailContext,type GoogleDependencies} from '../connectors/google-oauth.js';
 
 export type {GoogleDependencies};
 
-/** C13B's Gmail connector. This module owns connectors/gmail.ts, gmail-context.ts
- * and gmail-state.ts: the producer, its private credentials file, full-sync
+/** C13B's Gmail connector. This module owns connectors/gmail.ts, its gmailContext
+ * projection and gmail-state.ts: the producer, its private credentials file, full-sync
  * membership and page checkpoints live and die with the instance. It runs as one
  * instance under the connector host adapter, which supplies the install scope,
  * owner routes, OAuth callbacks, host-bound state and per-instance stop/restart. */

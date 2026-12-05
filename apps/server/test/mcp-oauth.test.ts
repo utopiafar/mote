@@ -128,7 +128,7 @@ test('OAuth registration, owner approval, PKCE exchange and existing read MCP to
   const granted=tokens.json();assert.match(granted.access_token,/^[A-Za-z0-9_-]{43}$/);assert.equal(granted.token_type,'Bearer');assert.equal(granted.scope,'mote.read');assert.ok(granted.refresh_token);
   const list=await mcpCall(app,granted.access_token,{jsonrpc:'2.0',id:2,method:'tools/list',params:{}});
   assert.equal(list.statusCode,200,list.body);const tools=list.json().result.tools.map((tool:{name:string})=>tool.name);
-  assert.ok(tools.includes('mote_timeline'));assert.ok(tools.includes('mote_status'));assert.ok(!tools.includes('mote_put_item'));
+  assert.ok(tools.includes('mote_search'));assert.ok(tools.includes('mote_status'));assert.ok(!tools.includes('mote_put_item'));
   const status=await mcpCall(app,granted.access_token,{jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'mote_status',arguments:{}}});
   assert.equal(status.statusCode,200,status.body);assert.equal(status.json().result.isError,undefined);assert.ok(status.json().result.structuredContent);
   mcp.publicUrl='https://other.invalid';

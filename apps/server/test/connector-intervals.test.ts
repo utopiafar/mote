@@ -1,7 +1,6 @@
 import {testRegisterConnectors as registerConnectors} from './fixtures/plugin-storage.js';
 import {larkContext} from '../src/connectors/lark-context.js';
-import {gmailContext} from '../src/connectors/gmail-context.js';
-import {googleCalendarContext} from '../src/connectors/google-context.js';
+import {gmailContext,googleCalendarContext} from '../src/connectors/google-oauth.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';

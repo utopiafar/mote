@@ -21,7 +21,7 @@ import {PluginCenter} from '../src/plugin-center.js';
 import {GitHubPluginReleases} from '../src/plugin-release.js';
 import {officialPluginCatalog} from '../src/official-plugin-catalog.js';
 import {GoogleCalendarConnector,type GoogleDependencies} from '../src/connectors/google.js';
-import {googleCalendarContext} from '../src/connectors/google-context.js';
+import {googleCalendarContext} from '../src/connectors/google-oauth.js';
 import {LarkConnector,LARK_SCOPES,LARK_CALENDAR_WRITE_SCOPES} from '../src/connectors/lark.js';
 import {larkContext} from '../src/connectors/lark-context.js';
 import type {LarkCommand,LarkRunner} from '../src/connectors/lark-cli.js';

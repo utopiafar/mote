@@ -34,10 +34,10 @@ try {
   await app.listen({host:'127.0.0.1',port:0});listening=true;const node=app.listeningOrigin;
   server=new Client({name:'generated-external-query-client',version:'1'});
   await server.connect(new StreamableHTTPClientTransport(new URL('/mcp',node),{requestInit:{headers:{Authorization:`Bearer ${token}`}}}));
-  const list=await server.listTools();const names=list.tools.map(tool=>tool.name);for(const name of ['mote_browse','mote_search','mote_read','mote_context','mote_status'])assert.ok(names.includes(name),`missing ${name}`);
+  const list=await server.listTools();const names=list.tools.map(tool=>tool.name);for(const name of ['mote_search','mote_read','mote_context','mote_status'])assert.ok(names.includes(name),`missing ${name}`);
   const timings:Record<string,number>={};
   const measured=async(name:string,args:Record<string,unknown>)=>{const started=performance.now();const result=await server!.callTool({name,arguments:args});timings[name]=(timings[name]??0)+(performance.now()-started);return structured(result);};
-  const browse=await measured('mote_browse',{query:'utopiafar/mote',limit:10});assert.equal(browse.items.length,1);assert.equal(browse.items[0].kind,'project-candidate');
+  const browse=await measured('mote_search',{mode:'browse',query:'utopiafar/mote',limit:10});assert.equal(browse.items.length,1);assert.equal(browse.items[0].kind,'project-candidate');
   const found=await measured('mote_search',{query:'MCP_CONTEXT_ANCHOR',projectKey:'github:utopiafar/mote',limit:10});assert.equal(found.items.length,2);assert.ok(found.items.every((item:any)=>item.locator&&item.evidenceRefs.length===1));
   const read=await measured('mote_read',{refs:[found.items[0].ref],offset:found.items[0].locator.offset,length:120});assert.match(read.items[0].text,/MCP_CONTEXT_ANCHOR/);
   const context=await measured('mote_context',{query:'MCP_CONTEXT_ANCHOR',projectKey:'github:utopiafar/mote',includeMemories:false,maxCharacters:8000});assert.equal(context.recentRecords.length,2);

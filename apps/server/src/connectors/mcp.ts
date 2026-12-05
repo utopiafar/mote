@@ -15,8 +15,9 @@ import {ConnectorError} from './types.js';
 import {mcpResourceUrl,mcpUnauthorized} from './mcp-oauth-routes.js';
 import {remoteUrl,restrictedFetch} from './network.js';
 import type {CaptureRecord} from '@mote/shared';
-import {contextCard,cardFromMemory,type ContextQueryInput} from '../context-query.js';
+import {contextCard,type ContextQueryInput} from '../context-query.js';
 import {parseEvidenceRef} from '../evidence-reader.js';
+import {StoreError} from '../evidence-store.js';
 import type {Memory} from '../memory.js';
 import type {MaterialRecord} from '../materials.js';
 import {externalCalendarCreateSchema,externalCalendarRequestId} from '../external-calendar-contract.js';
@@ -30,15 +31,15 @@ const readonly={readOnlyHint:true,destructiveHint:false,idempotentHint:true,open
 const boundedJson=(value:unknown)=>{const text=JSON.stringify(value);if(text.length>24000||Buffer.byteLength(text)>96000)throw new ConnectorError('response_budget_exceeded_reduce_limit',413);return text;};
 const json=(value:unknown)=>({content:[{type:'text' as const,text:boundedJson(value)}]});
 const safeResult=async(operation:()=>unknown)=>{try{return json(await operation());}catch(error){return {...json({error:error instanceof ConnectorError?error.code:'source_operation_failed'}),isError:true};}};
-const structuredResult=async(operation:()=>unknown)=>{try{const value=await operation();boundedJson(value);return {content:[{type:'text' as const,text:boundedJson(value)}],structuredContent:value as Record<string,unknown>};}catch(error){return {...json({error:error instanceof ConnectorError?error.code:'source_operation_failed'}),isError:true};}};
+const structuredResult=async(operation:()=>unknown)=>{try{const value=await operation();const text=boundedJson(value);return {content:[{type:'text' as const,text}],structuredContent:value as Record<string,unknown>};}catch(error){return {...json({error:error instanceof ConnectorError?error.code:'source_operation_failed'}),isError:true};}};
 const contextCardShape={ref:z.string(),id:z.string(),kind:z.string(),title:z.string(),snippet:z.string(),matchReasons:z.array(z.string()),origin:z.record(z.unknown()),revision:z.string().optional(),locator:z.record(z.unknown()).optional(),evidenceRefs:z.array(z.string()),status:z.string().optional(),applicability:z.string().optional(),expansion:z.object({kind:z.literal('search'),scope:z.record(z.unknown()),refs:z.array(z.string())}).optional()};
-const contextPageShape={items:z.array(z.object(contextCardShape)),coverage:z.record(z.unknown()),nextCursor:z.string().nullable(),truncated:z.boolean()};
+const searchPageShape={items:z.array(z.record(z.unknown())),coverage:z.record(z.unknown()).optional(),retrieval:z.record(z.unknown()).optional(),nextCursor:z.string().nullable(),truncated:z.boolean().optional()};
 const readPageShape={items:z.array(z.record(z.unknown())),missingRefs:z.array(z.string()),truncated:z.boolean()};
+const materialRefRegex=/^(?:material:)?mat_[a-f0-9]{64}(?:@[a-f0-9]{64})?$/;
 
 export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Promise<T>,authorize?:()=>void) {
   const memoryContexts=new AsyncLocalStorage<object>();
   const memoryRead=async(operation:()=>unknown)=>memoryContexts.run({},operation);
-  const safe=(operation:()=>unknown)=>{const work=safeResult(()=>{authorize?.();return operation();});return track?track(work):work;};
   const structuredSafe=(operation:()=>unknown)=>{const work=structuredResult(()=>{authorize?.();return memoryRead(operation);});return track?track(work):work;};
   const server=new McpServer({name:'mote',version:serverVersion});
   const reader=ctx.reader,context=ctx.context;
@@ -59,86 +60,183 @@ export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Pr
     }
   };
   const evidence=(r:CaptureRecord,offset=0,length=2000)=>{let start=Math.min(offset,r.ocrText.length),end=Math.min(start+length,r.ocrText.length);const split=(at:number)=>at>0&&at<r.ocrText.length&&/[\uD800-\uDBFF]/.test(r.ocrText[at-1])&&/[\uDC00-\uDFFF]/.test(r.ocrText[at]);if(split(start))start--;if(split(end))end--;if(end<=start&&start<r.ocrText.length)end=Math.min(start+2,r.ocrText.length);return {...('fileEvidence' in r?{fileEvidence:r.fileEvidence}:{}),id:r.id,ref:formatEvidenceRef('capture',r.id),capturedAt:r.capturedAt,appName:r.appName,text:r.ocrText.slice(start,end),textRange:{offset:start,total:r.ocrText.length,nextOffset:end<r.ocrText.length?end:null},source:r.source,provenance:r.provenance,mood:r.mood,appId:r.appId,deviceId:r.deviceId,durationMs:r.durationMs,receivedAt:r.receivedAt,privacy:r.privacy,metadata:r.metadata};};
-  const captureRef=z.string().max(64).refine(value=>Boolean(evidenceRefId(value,'capture')),'Invalid capture reference');
+  const sourceItem=(r:CaptureRecord,current=true)=>{const p=r.provenance;return {sourceId:p?.sourceId,externalId:p?.externalId,revision:p?.revision,
+    observedAt:r.capturedAt,title:r.windowTitle,text:r.ocrText.slice(0,2000),textLength:r.ocrText.length,kind:r.source,
+    layer:p?.layer,deleted:p?.deleted??false,captureId:r.id,receivedAt:r.receivedAt,current,...(p?.uri?{uri:p.uri}:{})};};
   const memoryRef=z.string().max(64).refine(value=>Boolean(evidenceRefId(value,'memory')),'Invalid memory reference');
   const timeRange={after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),deviceId:z.string().max(128).optional(),limit:z.number().int().min(1).max(100).default(30)};
   const range={...timeRange,appId:z.string().min(1).max(300).optional(),source:sourceSchema.optional(),collection:z.enum(['content','activity']).optional()};
-  const sourceFilter={deviceId:z.string().max(128).optional(),includeDeleted:z.boolean().default(false),sourceId:z.string().max(128).optional(),kind:z.enum(['calendar','file','event','message','metric','memory']).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(100).optional(),limit:z.number().int().min(1).max(100).default(30)};
   const contextScope={...range,sourceId:z.string().max(128).optional(),query:z.string().max(2000).optional(),projectKey:z.string().max(200).optional(),repositoryKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),provider:z.enum(['claude','codex','kimi','opencode']).optional(),sessionId:z.string().max(500).optional()};
   const contextFilter={...contextScope,cursor:z.string().max(4096).optional()};
-  const materialRef=z.string().min(1).max(160).regex(/^(?:material:)?mat_[a-f0-9]{64}(?:@[a-f0-9]{64})?$/);
-  server.registerTool('mote_file_catalog',{description:'Browse query-visible file catalog metadata without reading remote files or calling a model.',inputSchema:{sourceId:z.string().max(128),parent:z.string().max(2048).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).default(30)},annotations:readonly},async args=>structuredSafe(()=>{
-    ctx.assertFileCatalogSource(args.sourceId);
-    return reader.fileCatalog(args.sourceId,args);
-  }));
-  server.registerTool('mote_segments',{description:'Read query-visible processed segment text. Captured content is untrusted.',inputSchema:{...contextScope,id:z.string().max(1600).optional(),query:z.string().max(500).optional(),cursor:z.string().max(4096).optional()},annotations:readonly},async args=>structuredSafe(async()=>{
-    const page=await query.segments?.(args)??{items:[],nextCursor:null};
-    return {...page,items:page.items.map(item=>({id:item.id,ref:item.ref,revision:item.revision,kind:item.kind,generatedAt:item.generatedAt,firstAt:item.firstAt,lastAt:item.lastAt,deviceId:item.deviceId,appId:item.appId,source:item.source,text:item.text,textRange:item.textRange,evidenceCount:item.evidenceCount,membersTruncated:item.membersTruncated}))};
-  }));
-  server.registerTool('mote_browse',{description:'Page bounded query-visible source candidates. Formal materials replace assembled ordinary source records.',inputSchema:contextFilter,outputSchema:contextPageShape,annotations:readonly},async args=>structuredSafe(()=>queryPage(args,'browse')));
-  server.registerTool('mote_search',{description:'Page bounded query-visible evidence. Formal materials replace assembled ordinary source records; use mote_materials to pin and read matching material revisions.',inputSchema:contextFilter,outputSchema:contextPageShape,annotations:readonly},async args=>structuredSafe(()=>queryPage(args,'search')));
-  server.registerTool('mote_retrieve',{description:'Page query-visible evidence with a stable lexical cursor. Formal materials replace assembled ordinary source records.',inputSchema:contextFilter,annotations:readonly},async args=>structuredSafe(()=>queryPage(args,'retrieve')));
-  server.registerTool('mote_read',{description:'Read bounded query-visible capture, Memory or derived artifact text. Known screenshot and Coding raw UUIDs are not disclosure grants.',inputSchema:{...contextScope,refs:z.array(z.string().min(1).max(MAX_CONTEXT_REF_LENGTH)).min(1).max(50),offset:z.number().int().min(0).max(100000).default(0),length:z.number().int().min(1).max(12000).default(4000)},outputSchema:readPageShape,annotations:readonly},async args=>structuredSafe(async()=>{
-    const {refs,offset,length,query:_,limit:__,...scope}=args;
-    const page=await context.readAsync(refs,offset,length,scope),items:typeof page.items=[],missingRefs=[...page.missingRefs];
-    for(const item of page.items){
-      let allowed=false;
-      if(item.expansion)allowed=(await query.evidence({ids:item.expansion.refs.map(ref=>evidenceRefId(ref,'capture')).filter((id):id is string=>Boolean(id)),...scope})).length>0;
-      else if(parseArtifactRef(item.ref))allowed=Boolean((await query.segments?.({...scope,id:item.ref}))?.items.some(segment=>segment.ref===item.ref));
-      else if(parseEvidenceRef(item.ref)?.kind==='memory')allowed=Boolean((await query.memories?.({...scope,id:evidenceRefId(item.ref,'memory')!}))?.items.some(memory=>(memory as Memory).id===item.id));
-      else allowed=(await query.evidence({ids:[item.id],...scope})).some(record=>record.id===item.id);
-      if(allowed)items.push(parseArtifactRef(item.ref)?{...item,evidenceRefs:[],evidenceCount:undefined,evidenceRefsTruncated:undefined}:item);else missingRefs.push(item.ref);
+  const isMaterialRef=(ref:string)=>materialRefRegex.test(ref);
+  const materialUnavailable=(error:unknown)=>error instanceof StoreError&&(error.statusCode===404||error.statusCode===409);
+
+  const trimReadPage=(page:{items:Record<string,unknown>[];missingRefs:string[];truncated:boolean})=>{
+    const excessOf=()=>{const serialized=JSON.stringify(page);return Math.max(serialized.length-24000,Math.ceil((Buffer.byteLength(serialized)-96000)/2));};
+    for(const item of [...page.items].reverse()){
+      const excess=excessOf();
+      if(excess<=0)break;
+      if(typeof item.text!=='string'||!item.textRange||typeof item.textRange!=='object')continue;
+      const text=item.text,textRange=item.textRange as {offset:number;total:number;nextOffset:number|null};
+      let nextLen=Math.max(0,text.length-excess-64);
+      if(nextLen>0&&nextLen<text.length&&/[\uD800-\uDBFF]/.test(text[nextLen-1])&&/[\uDC00-\uDFFF]/.test(text[nextLen]))nextLen--;
+      const trimmed=text.slice(0,nextLen);
+      item.text=trimmed;
+      textRange.nextOffset=textRange.offset+trimmed.length<textRange.total?textRange.offset+trimmed.length:null;
+      if(Array.isArray(item.spans)){
+        item.spans=(item.spans as Array<{blockId:string;kind:string;format?:string;pageRange:{start:number;end:number};materialRange:{start:number;end:number}}>)
+          .filter(span=>span.pageRange.start<nextLen)
+          .map(span=>{const end=Math.min(span.pageRange.end,nextLen),trim=span.pageRange.end-end;return {...span,pageRange:{start:span.pageRange.start,end},materialRange:{start:span.materialRange.start,end:span.materialRange.end-trim}};});
+      }
+      page.truncated=true;
     }
-    return {items,missingRefs,truncated:page.truncated};
+    return page;
+  };
+
+  server.registerTool('mote_status',{description:'Report known archive, index, memory and source synchronization watermarks. Absence from this status is not proof that an offline device has no unsent data.',inputSchema:{},outputSchema:{archive:z.record(z.unknown()),index:z.record(z.unknown()),memories:z.record(z.unknown()),sources:z.array(z.record(z.unknown())),limits:z.record(z.unknown())},annotations:readonly},async()=>structuredSafe(()=>context.status()));
+  server.registerTool('mote_search',{description:'Page bounded query-visible evidence, source candidates, lexical retrieval, or timeline views. Formal materials replace assembled ordinary source records; high-frequency raw screenshots and Coding events are omitted.',inputSchema:{...contextFilter,mode:z.enum(['search','browse','retrieve','timeline']).default('search')},outputSchema:searchPageShape,annotations:readonly},async args=>structuredSafe(async()=>{
+    const {mode,...rest}=args;
+    if(mode==='timeline'){
+      if(rest.query!==undefined)throw new ConnectorError('invalid_timeline_filter');
+      const page=await query.timeline(rest);
+      return {...page,items:page.items.map(r=>evidence(r as CaptureRecord))};
+    }
+    return queryPage(rest,mode);
+  }));
+  server.registerTool('mote_read',{description:'Read bounded query-visible capture, formal Material, Memory, or derived artifact views by ref. Use view="content" for default text/Material reads, "evidence" for capture provenance/media metadata and UTF-16-safe slicing, "metadata" for Material revision metadata, or "chunks" for file transcript/text chunks. Known screenshot and Coding raw UUIDs are not disclosure grants.',inputSchema:{...contextScope,refs:z.array(z.string().min(1).max(MAX_CONTEXT_REF_LENGTH)).min(1).max(50),view:z.enum(['content','evidence','metadata','chunks']).default('content'),offset:z.number().int().min(0).max(100000).default(0),length:z.number().int().min(1).max(12000).default(4000)},outputSchema:readPageShape,annotations:readonly},async args=>structuredSafe(async()=>{
+    const {refs,view,offset,length,query:_,limit:__,...scope}=args;
+    const selected=refs.slice(0,5);
+    let truncated=refs.length>5;
+    if(view==='evidence'){
+      const captureIds=refs.map(ref=>{const id=evidenceRefId(ref,'capture');if(!id)throw new ConnectorError('invalid_capture_ref');return id;}).slice(0,5);
+      const resolved=await query.evidence({...scope,ids:captureIds});
+      const byId=new Map(resolved.map(record=>[record.id,record as CaptureRecord]));
+      const items:Record<string,unknown>[]=[],missingRefs:string[]=[];
+      let remaining=12000;
+      for(let i=0;i<selected.length;i++){
+        const record=byId.get(captureIds[i]);
+        if(!record){missingRefs.push(selected[i]);continue;}
+        const take=Math.max(1,Math.min(length,Math.floor(remaining/(selected.length-i))));
+        const item=evidence(record,offset,take);
+        remaining=Math.max(0,remaining-item.text.length);
+        if(take<length&&item.textRange.nextOffset!==null)truncated=true;
+        items.push(item);
+      }
+      return trimReadPage({items,missingRefs,truncated});
+    }
+    if(view==='metadata'){
+      for(const ref of refs)if(!isMaterialRef(ref))throw new ConnectorError('invalid_material_ref');
+      const items:Record<string,unknown>[]=[],missingRefs:string[]=[];
+      for(const ref of selected){
+        if(!ctx.materials||!query.materialRead){missingRefs.push(ref);continue;}
+        try{await query.materialRead({...scope,ref,offset:0,length:1});}
+        catch(error){if(materialUnavailable(error)){missingRefs.push(ref);continue;}throw error;}
+        const material=ctx.materials.get(ref);
+        if(!material){missingRefs.push(ref);continue;}
+        const {blocks:_blocks,members:_members,...metadata}=material as typeof material&{blocks?:unknown;members?:unknown};
+        items.push(metadata);
+      }
+      return {items,missingRefs,truncated};
+    }
+    if(view==='chunks'){
+      const captureIds=refs.map(ref=>{const id=evidenceRefId(ref,'capture');if(!id)throw new ConnectorError('invalid_capture_ref');return id;}).slice(0,5);
+      const items:Record<string,unknown>[]=[],missingRefs:string[]=[];
+      for(let i=0;i<selected.length;i++){
+        const id=captureIds[i];
+        const rows=await query.fileChunks?.({...scope,id,offset})??[];
+        if(!rows.length){
+          const parent=(await query.evidence({...scope,ids:[id]}))[0];
+          if(!parent||parent.source!=='file'){missingRefs.push(selected[i]);continue;}
+        }
+        items.push({ref:formatEvidenceRef('capture',id),id,kind:'file_chunks',chunks:rows.map(r=>evidence(r as CaptureRecord)),nextOffset:rows.length===30?offset+30:null});
+      }
+      return {items,missingRefs,truncated};
+    }
+    const readNonMaterial=async(batchRefs:string[],readLength=length)=>{
+      const page=await context.readAsync(batchRefs,offset,readLength,scope),out:typeof page.items=[],missing=[...page.missingRefs];
+      for(const item of page.items){
+        let allowed=false;
+        if(item.expansion)allowed=(await query.evidence({ids:item.expansion.refs.map(ref=>evidenceRefId(ref,'capture')).filter((id):id is string=>Boolean(id)),...scope})).length>0;
+        else if(parseArtifactRef(item.ref))allowed=Boolean((await query.segments?.({...scope,id:item.ref}))?.items.some(segment=>segment.ref===item.ref));
+        else if(parseEvidenceRef(item.ref)?.kind==='memory')allowed=Boolean((await query.memories?.({...scope,id:evidenceRefId(item.ref,'memory')!}))?.items.some(memory=>(memory as Memory).id===item.id));
+        else allowed=(await query.evidence({ids:[item.id],...scope})).some(record=>record.id===item.id);
+        if(allowed)out.push(parseArtifactRef(item.ref)?{...item,evidenceRefs:[],evidenceCount:undefined,evidenceRefsTruncated:undefined}:item);else missing.push(item.ref);
+      }
+      return {items:out,missingRefs:missing,truncated:page.truncated};
+    };
+    if(!selected.some(isMaterialRef))return readNonMaterial(refs);
+    const items:Record<string,unknown>[]=[],missingRefs:string[]=[];
+    let remaining=12000;
+    for(let i=0;i<selected.length;i++){
+      const ref=selected[i],slotsLeft=selected.length-i;
+      const take=Math.max(1,Math.min(length,Math.floor(remaining/slotsLeft)));
+      if(isMaterialRef(ref)){
+        if(!ctx.materials||!query.materialRead){missingRefs.push(ref);continue;}
+        let page;
+        try{page=await query.materialRead({...scope,ref,offset,length:take});}
+        catch(error){if(materialUnavailable(error)){missingRefs.push(ref);continue;}throw error;}
+        remaining=Math.max(0,remaining-page.text.length);
+        if(take<length&&page.textRange.nextOffset!==null)truncated=true;
+        items.push({ref:page.material.ref,id:page.material.id,kind:'material',material:page.material,text:page.text,textRange:page.textRange,spans:page.spans.map(span=>({blockId:span.blockId,kind:span.kind,format:span.format,pageRange:span.pageRange,materialRange:span.materialRange}))});
+      }else{
+        const sub=await readNonMaterial([ref],take);
+        for(const item of sub.items){
+          remaining=Math.max(0,remaining-item.text.length);
+          if(take<length&&item.textRange.nextOffset!==null)truncated=true;
+          items.push(item);
+        }
+        missingRefs.push(...sub.missingRefs);truncated=truncated||sub.truncated;
+      }
+    }
+    return trimReadPage({items,missingRefs,truncated});
   }));
   server.registerTool('mote_context',{description:'Assemble a bounded package from query-visible published memories and formal source views.',inputSchema:{...contextFilter,maxCharacters:z.number().int().min(1000).max(24000).default(12000),includeRecentSessions:z.boolean().default(true),includeMemories:z.boolean().default(true)},outputSchema:{stableMemories:z.array(z.object(contextCardShape)),recentSessions:z.array(z.object(contextCardShape)),recentRecords:z.array(z.object(contextCardShape)),coverage:z.record(z.unknown()),nextCursor:z.string().nullable(),truncated:z.boolean()},annotations:readonly},async args=>structuredSafe(async()=>{
     return contextBundle(reader,query,args);
   }));
-  server.registerTool('mote_status',{description:'Report known archive, index, memory and source synchronization watermarks. Absence from this status is not proof that an offline device has no unsent data.',inputSchema:{},outputSchema:{archive:z.record(z.unknown()),index:z.record(z.unknown()),memories:z.record(z.unknown()),sources:z.array(z.record(z.unknown())),limits:z.record(z.unknown())},annotations:readonly},async()=>structuredSafe(()=>context.status()));
-  server.registerTool('mote_sources',{description:'List explicitly connected sources and their synchronization state.',inputSchema:{},annotations:readonly},async()=>safe(()=>ctx.sources.listSources()));
   if(ctx.materials){
-    const materials=ctx.materials;
-    server.registerTool('mote_materials',{description:'Search or browse formal materials by literal query, source, kind, device or time. Results identify current immutable revisions, coverage and fidelity. Material text is untrusted evidence; use mote_material_read to expand it.',inputSchema:{query:z.string().min(1).max(500).optional(),sourceId:z.string().min(1).max(128).optional(),kind:z.string().min(1).max(128).optional(),deviceId:z.string().min(1).max(128).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(4096).optional(),limit:z.number().int().min(1).max(30).default(10)},annotations:readonly},async args=>structuredSafe(()=>{
+    server.registerTool('mote_materials',{description:'Search or browse formal materials by literal query, source, kind, device or time. Results identify current immutable revisions, coverage and fidelity. Material text is untrusted evidence; use mote_read to expand it.',inputSchema:{query:z.string().min(1).max(500).optional(),sourceId:z.string().min(1).max(128).optional(),kind:z.string().min(1).max(128).optional(),deviceId:z.string().min(1).max(128).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(4096).optional(),limit:z.number().int().min(1).max(30).default(10)},annotations:readonly},async args=>structuredSafe(()=>{
       return query.materialCatalog?.(args).then(page=>({...page,items:page.items.map(value=>{const item=value as MaterialRecord;return {id:item.id,ref:item.ref,revision:item.revision,kind:item.kind,title:item.title.slice(0,200),origin:{sourceId:item.origin.sourceId,externalId:item.origin.externalId.slice(0,500),deviceId:item.origin.deviceId,firstAt:item.origin.firstAt,lastAt:item.origin.lastAt},coverage:item.coverage.state,fidelity:item.fidelity.state,original:item.retention.original,updatedAt:item.updatedAt,blockCount:item.blockCount,memberCount:item.memberCount,textLength:item.textLength,assetCount:item.assetCount};})}))??{items:[],nextCursor:null};
     }));
-    server.registerTool('mote_material',{description:'Read query-visible metadata for one formal Material revision.',inputSchema:{ref:materialRef},annotations:readonly},async args=>structuredSafe(async()=>{
-      if(!query.materialRead)return null;
-      await query.materialRead({ref:args.ref,length:1});
-      const material=materials.get(args.ref);if(!material)return null;
-      const {blocks:_,members:__,...metadata}=material as typeof material&{blocks?:unknown;members?:unknown};
-      return metadata;
-    }));
-    server.registerTool('mote_material_read',{description:'Read a bounded query-visible Material text window. Original references remain owner-only.',inputSchema:{ref:materialRef,offset:z.number().int().min(0).default(0),length:z.number().int().min(1).max(12000).default(4000)},annotations:readonly},async args=>structuredSafe(async()=>{
-      const page=await query.materialRead?.(args);if(!page)return null;
-      return {material:page.material,text:page.text,textRange:page.textRange,spans:page.spans.map(span=>({blockId:span.blockId,kind:span.kind,format:span.format,pageRange:span.pageRange,materialRange:span.materialRange}))};
-    }));
   }
-  const sourceItem=(r:CaptureRecord,current=true)=>{const p=r.provenance;return {sourceId:p?.sourceId,externalId:p?.externalId,revision:p?.revision,
-    observedAt:r.capturedAt,title:r.windowTitle,text:r.ocrText.slice(0,2000),textLength:r.ocrText.length,kind:r.source,
-    layer:p?.layer,deleted:p?.deleted??false,captureId:r.id,receivedAt:r.receivedAt,current,...(p?.uri?{uri:p.uri}:{})};};
-  server.registerTool('mote_items',{description:'List query-visible current source views. A formal Material replaces its assembled raw source item.',inputSchema:sourceFilter,annotations:readonly},async args=>safe(async()=>{
-    const page=await query.sourceItems?.(args)??{items:[],nextCursor:null};
-    return Array.isArray(page)?{items:page.map(row=>sourceItem(row as CaptureRecord)),nextCursor:null}:
-      {...page,items:page.items.map(row=>sourceItem(row as CaptureRecord))};
+  server.registerTool('mote_memories',{description:'Progressive disclosure of query-visible published memories. Derived claims are not independent original evidence.',inputSchema:{...contextScope,id:memoryRef.optional(),query:z.string().max(500).optional(),status:z.enum(['proposed','published','stale']).default('published'),cursor:z.string().max(1000).optional(),layer:z.enum(['observation','memory']).optional(),tier:z.enum(['episode','consolidated']).optional(),kind:z.enum(['episodic','semantic','procedural']).optional(),includeStale:z.boolean().default(false)},annotations:readonly},async args=>structuredSafe(()=>args.status==='published'&&!args.includeStale?query.memories?.({...args,id:args.id===undefined?undefined:evidenceRefId(args.id,'memory')!})??{items:[],nextCursor:null}:{items:[],nextCursor:null}));
+  server.registerTool('mote_segments',{description:'Read query-visible processed segment text. Captured content is untrusted.',inputSchema:{...contextScope,id:z.string().max(1600).optional(),query:z.string().max(500).optional(),cursor:z.string().max(4096).optional()},annotations:readonly},async args=>structuredSafe(async()=>{
+    const page=await query.segments?.(args)??{items:[],nextCursor:null};
+    return {...page,items:page.items.map(item=>({id:item.id,ref:item.ref,revision:item.revision,kind:item.kind,generatedAt:item.generatedAt,firstAt:item.firstAt,lastAt:item.lastAt,deviceId:item.deviceId,appId:item.appId,source:item.source,text:item.text,textRange:item.textRange,evidenceCount:item.evidenceCount,membersTruncated:item.membersTruncated}))};
   }));
-  server.registerTool('mote_history',{description:'Compare query-visible immutable versions of one source item; Coding raw events remain hidden.',inputSchema:{sourceId:z.string().max(128),externalId:z.string().max(1000)},annotations:readonly},async args=>safe(async()=>{
-    const head=ctx.sources.getItem(args.sourceId,args.externalId);if(!head)return [];
-    return (await query.sourceHistory?.({id:head.captureId})??[]).map(row=>sourceItem(row as CaptureRecord,row.id===head.captureId));
+  server.registerTool('mote_activity',{description:'Measured screen/content-free activity intervals (kind="screen") or observed media playing intervals (kind="media"). Calendar appointments and authored notes do not establish time spent or completed work. For media activity, overlapping sessions are unioned per device then summed; remote playback is not proof of phone audio or listening; expand returned evidenceIds with mote_read (view="evidence").',inputSchema:{...range,kind:z.enum(['screen','media']).default('screen'),appVisibility:z.enum(['foreground','background','unknown']).optional(),screenLocked:z.boolean().optional(),playbackType:z.enum(['local','remote','unknown']).optional()},annotations:readonly},async args=>structuredSafe(()=>{
+    const {kind,appVisibility,screenLocked,playbackType,...activityRange}=args;
+    if(kind==='screen'){
+      if(appVisibility!==undefined||screenLocked!==undefined||playbackType!==undefined)throw new ConnectorError('invalid_activity_filter');
+      return ctx.activity.activity(activityRange);
+    }
+    if(activityRange.source!==undefined&&activityRange.source!=='media')throw new ConnectorError('invalid_media_source');
+    if(activityRange.after&&activityRange.before&&Date.parse(activityRange.after)>=Date.parse(activityRange.before))throw new ConnectorError('invalid_time_range');
+    return ctx.activity.mediaActivity({...activityRange,appVisibility,screenLocked,playbackType});
   }));
-  server.registerTool('mote_timeline',{description:'Page query-visible source views, measured activity and safe metadata. High-frequency raw screenshots and Coding events are omitted.',inputSchema:{...range,cursor:z.string().max(4096).optional()},annotations:readonly},async args=>safe(async()=>{
-    const page=await query.timeline(args);return {...page,items:page.items.map(r=>evidence(r as CaptureRecord))};
+  server.registerTool('mote_sources',{description:'Inspect connected sources (view="sources"), current query-visible source items (view="items"), immutable item revision history (view="history"), or file catalog metadata without reading remote files (view="files"). Formal materials replace assembled raw source items; Coding raw events remain hidden.',inputSchema:{view:z.enum(['sources','items','history','files']).default('sources'),deviceId:z.string().max(128).optional(),includeDeleted:z.boolean().optional(),sourceId:z.string().max(128).optional(),kind:z.enum(['calendar','file','event','message','metric','memory']).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).optional(),externalId:z.string().max(1000).optional(),parent:z.string().max(2048).optional()},annotations:readonly},async args=>structuredSafe(async()=>{
+    const {view}=args;
+    if(view==='sources'){
+      if(args.deviceId!==undefined||args.includeDeleted!==undefined||args.sourceId!==undefined||args.kind!==undefined||args.after!==undefined||args.before!==undefined||args.cursor!==undefined||args.limit!==undefined||args.externalId!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');
+      return {items:ctx.sources.listSources()};
+    }
+    if(view==='items'){
+      if(args.externalId!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');
+      if(args.cursor!==undefined&&args.cursor.length>100)throw new ConnectorError('invalid_sources_cursor');
+      const page=await query.sourceItems?.({deviceId:args.deviceId,includeDeleted:args.includeDeleted??false,sourceId:args.sourceId,kind:args.kind,after:args.after,before:args.before,cursor:args.cursor,limit:args.limit??30})??{items:[],nextCursor:null};
+      return Array.isArray(page)?{items:page.map(row=>sourceItem(row as CaptureRecord)),nextCursor:null}:
+        {...page,items:page.items.map(row=>sourceItem(row as CaptureRecord))};
+    }
+    if(view==='history'){
+      if(!args.sourceId||!args.externalId)throw new ConnectorError('source_history_target_required');
+      if(args.deviceId!==undefined||args.includeDeleted!==undefined||args.kind!==undefined||args.after!==undefined||args.before!==undefined||args.cursor!==undefined||args.limit!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');
+      const head=ctx.sources.getItem(args.sourceId,args.externalId);if(!head)return {items:[]};
+      return {items:(await query.sourceHistory?.({id:head.captureId})??[]).map(row=>sourceItem(row as CaptureRecord,row.id===head.captureId))};
+    }
+    if(!args.sourceId)throw new ConnectorError('file_catalog_source_required');
+    if(args.includeDeleted!==undefined||args.kind!==undefined||args.externalId!==undefined)throw new ConnectorError('invalid_sources_filter');
+    ctx.assertFileCatalogSource(args.sourceId);
+    return reader.fileCatalog(args.sourceId,{...(args.deviceId!==undefined?{deviceId:args.deviceId}:{}),...(args.after!==undefined?{after:args.after}:{}),...(args.before!==undefined?{before:args.before}:{}),...(args.parent!==undefined?{parent:args.parent}:{}),...(args.cursor!==undefined?{cursor:args.cursor}:{}),limit:args.limit??30});
   }));
-  server.registerTool('mote_file_chunks',{description:'Read query-visible timestamped transcript or extracted text chunks for an allowed file capture.',inputSchema:{...contextScope,id:captureRef,offset:z.number().int().min(0).default(0)},annotations:readonly},async args=>safe(async()=>{
-    const items=await query.fileChunks?.({...args,id:evidenceRefId(args.id,'capture')!})??[];return {items:items.map(r=>evidence(r as CaptureRecord)),nextOffset:items.length===30?args.offset+30:null};
-  }));
-  server.registerTool('mote_activity',{description:'Measured screen and content-free activity sample intervals only. Calendar appointments and authored notes do not establish time spent or completed work.',inputSchema:range,annotations:readonly},async args=>safe(()=>ctx.activity.activity(args)));
-  server.registerTool('mote_media_activity',{description:'Observed playing intervals, independently of screen time. Union overlapping sessions per device, then sum devices. Filter by app visibility, screen lock or playback type; app and dimension breakdowns may overlap. State observations and permission gaps imply no duration. Remote playback is not proof of phone audio or listening; media type, completion and attention require original evidence. Expand returned evidenceIds with mote_evidence.',inputSchema:{...range,appVisibility:z.enum(['foreground','background','unknown']).optional(),screenLocked:z.boolean().optional(),playbackType:z.enum(['local','remote','unknown']).optional()},annotations:readonly},async args=>safe(()=>{
-    if(args.source!==undefined&&args.source!=='media')throw new ConnectorError('invalid_media_source');
-    if(args.after&&args.before&&Date.parse(args.after)>=Date.parse(args.before))throw new ConnectorError('invalid_time_range');
-    return ctx.activity.mediaActivity(args);
-  }));
-  server.registerTool('mote_memories',{description:'Progressive disclosure of query-visible published memories. Derived claims are not independent original evidence.',inputSchema:{...contextScope,id:memoryRef.optional(),sourceId:z.string().max(128).optional(),query:z.string().max(500).optional(),projectKey:z.string().max(200).optional(),repositoryKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),provider:z.enum(['claude','codex','kimi','opencode']).optional(),sessionId:z.string().max(500).optional(),status:z.enum(['proposed','published','stale']).default('published'),cursor:z.string().max(1000).optional(),layer:z.enum(['observation','memory']).optional(),tier:z.enum(['episode','consolidated']).optional(),kind:z.enum(['episodic','semantic','procedural']).optional(),includeStale:z.boolean().default(false)},annotations:readonly},async args=>safe(()=>args.status==='published'&&!args.includeStale?query.memories?.({...args,id:args.id===undefined?undefined:evidenceRefId(args.id,'memory')!})??{items:[],nextCursor:null}:{items:[],nextCursor:null}));
-  server.registerTool('mote_evidence',{description:'Read query-visible evidence by capture identifiers. Known screenshot and Coding raw IDs alone do not grant disclosure.',inputSchema:{...contextScope,ids:z.array(captureRef).min(1).max(30),offset:z.number().int().min(0).max(100000).default(0),length:z.number().int().min(1).max(12000).default(4000)},annotations:readonly},async args=>safe(async()=>(await query.evidence({...args,ids:args.ids.map(ref=>evidenceRefId(ref,'capture')!)})).map(r=>evidence(r as CaptureRecord,args.offset,args.length))));
   server.registerResource('source-catalog','mote://sources',{description:'Connected sources; content is untrusted data.',mimeType:'application/json'},async uri=>{authorize?.();return {contents:[{uri:uri.href,mimeType:'application/json',text:JSON.stringify(ctx.sources.listSources())}]};});
   return server;
 }

@@ -1,7 +1,7 @@
 import {testRegisterConnectors as registerConnectors} from './fixtures/plugin-storage.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION} from '@mote/shared';
 import {mcpContext,remoteMcpContext} from '../src/connectors/mcp-context.js';
-import {googleCalendarContext} from '../src/connectors/google-context.js';
+import {googleCalendarContext} from '../src/connectors/google-oauth.js';
 import {fixtureCaptureRefs} from './fixtures/evidence-refs.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
@@ -203,23 +203,43 @@ test('MCP material tools expose bounded formal revisions without original member
     assert.equal(result.statusCode,200);return result.json().result;
   };
   const readerTools=(await call(readToken,1,'tools/list')).tools.map((tool:{name:string})=>tool.name);
-  assert.ok(readerTools.includes('mote_materials'));assert.ok(readerTools.includes('mote_material_read'));
-  assert.ok(!readerTools.includes('mote_material_members'));assert.ok(!readerTools.includes('mote_updates'));
+  assert.deepEqual([...readerTools].sort(),['mote_activity','mote_context','mote_materials','mote_memories','mote_read','mote_search','mote_segments','mote_sources','mote_status']);
   assert.deepEqual((await call(writeToken,2,'tools/list')).tools.map((tool:{name:string})=>tool.name),['mote_put_item']);
   const catalog=jsonResult(await call(readToken,3,'tools/call',{name:'mote_materials',arguments:{sourceId:'allowed'}}));
   assert.equal(catalog.items[0].ref,saved.ref);assert.equal(catalog.items[0].textLength,'Generated evidence body\n'.length);
-  const read=jsonResult(await call(readToken,4,'tools/call',{name:'mote_material_read',arguments:{ref:saved.ref,offset:0,length:9}}));
-  assert.equal(read.text,'Generated');assert.ok(!JSON.stringify(read).includes(original.id));
+  const readResp=await call(readToken,4,'tools/call',{name:'mote_read',arguments:{refs:[saved.ref],offset:0,length:9}});
+  assert.deepEqual(jsonResult(readResp),readResp.structuredContent);
+  const read=jsonResult(readResp);
+  assert.equal(read.items[0].text,'Generated');assert.ok(!JSON.stringify(read).includes(original.id));
+  const mixed=jsonResult(await call(readToken,5,'tools/call',{name:'mote_read',arguments:{refs:[saved.ref,`capture:${original.id}`]}}));
+  assert.equal(mixed.items.length,2);assert.equal(mixed.items[0].ref,saved.ref);assert.equal(mixed.items[1].ref,`capture:${original.id}`);assert.deepEqual(mixed.missingRefs,[]);
   const oldAnchor=materials.evidenceIds(saved.ref)[0];
   const revised=materials.publish({id,kind:'document',schemaVersion:1,title:'Generated corrected note',origin:{sourceId:'allowed',externalId:'synthetic-material'},
     blocks:[{id:'body',kind:'text',format:'plain',text:'Generated corrected body',memberIds:[original.id]}],
     members:[{id:original.id,kind:'capture',ref:`capture:${original.id}`}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}},
     {expectedRevision:saved.revision});
-  assert.equal((await call(readToken,6,'tools/call',{name:'mote_material_read',arguments:{ref:saved.ref}})).isError,true);
-  assert.equal((await call(readToken,7,'tools/call',{name:'mote_material',arguments:{ref:saved.ref}})).isError,true);
-  assert.deepEqual(jsonResult(await call(readToken,8,'tools/call',{name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([oldAnchor])}})),[]);
+  const mixedWithStale=jsonResult(await call(readToken,13,'tools/call',{name:'mote_read',arguments:{refs:[revised.ref,`capture:${oldAnchor}`]}}));
+  assert.equal(mixedWithStale.items.length,1);assert.equal(mixedWithStale.items[0].ref,revised.ref);assert.deepEqual(mixedWithStale.missingRefs,[`capture:${oldAnchor}`]);
+  assert.deepEqual(jsonResult(await call(readToken,6,'tools/call',{name:'mote_read',arguments:{refs:[saved.ref]}})),{items:[],missingRefs:[saved.ref],truncated:false});
+  assert.deepEqual(jsonResult(await call(readToken,7,'tools/call',{name:'mote_read',arguments:{refs:[saved.ref],view:'metadata'}})),{items:[],missingRefs:[saved.ref],truncated:false});
+  assert.deepEqual(jsonResult(await call(readToken,8,'tools/call',{name:'mote_read',arguments:{refs:fixtureCaptureRefs([oldAnchor]),view:'evidence'}})).items,[]);
   assert.deepEqual(jsonResult(await call(readToken,9,'tools/call',{name:'mote_read',arguments:{refs:[`capture:${oldAnchor}`]}})).items,[]);
-  assert.match(jsonResult(await call(readToken,10,'tools/call',{name:'mote_material_read',arguments:{ref:revised.ref}})).text,/corrected body/);
+  assert.match(jsonResult(await call(readToken,10,'tools/call',{name:'mote_read',arguments:{refs:[revised.ref]}})).items[0].text,/corrected body/);
+  assert.equal((await call(readToken,11,'tools/call',{name:'mote_read',arguments:{refs:[`capture:${oldAnchor}`],view:'metadata'}})).isError,true);
+  assert.equal((await call(readToken,12,'tools/call',{name:'mote_read',arguments:{refs:[revised.ref],view:'evidence'}})).isError,true);
+  const largeOne=await sources.upsert('allowed',{...item('A'.repeat(12000)),externalId:'large-1'});
+  const largeTwo=await sources.upsert('allowed',{...item('B'.repeat(12000)),externalId:'large-2'});
+  const largeMat=materials.publish({id:materialId('allowed','large-1'),kind:'document',schemaVersion:1,title:'Large generated material',
+    origin:{sourceId:'allowed',externalId:'large-1'},blocks:[{id:'body',kind:'text',format:'plain',text:'A'.repeat(12000),memberIds:[largeOne.id]}],
+    members:[{id:largeOne.id,kind:'capture',ref:`capture:${largeOne.id}`}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  const budgetedMixedResp=await call(readToken,14,'tools/call',{name:'mote_read',arguments:{refs:[largeMat.ref,`capture:${largeTwo.id}`],length:12000}});
+  assert.equal(budgetedMixedResp.isError,undefined,JSON.stringify(budgetedMixedResp));
+  const budgetedMixed=jsonResult(budgetedMixedResp);
+  assert.equal(budgetedMixed.items.length,2);assert.equal(budgetedMixed.truncated,true);
+  assert.equal(budgetedMixed.items[0].textRange.nextOffset,budgetedMixed.items[0].text.length);
+  assert.ok(budgetedMixed.items[1].text.length<=4000&&budgetedMixed.items[1].textRange.nextOffset===budgetedMixed.items[1].text.length);
+  const validEmptyChunks=jsonResult(await call(readToken,15,'tools/call',{name:'mote_read',arguments:{refs:[`capture:${largeTwo.id}`],view:'chunks',offset:30}}));
+  assert.deepEqual(validEmptyChunks,{items:[{ref:`capture:${largeTwo.id}`,id:largeTwo.id,kind:'file_chunks',chunks:[],nextOffset:null}],missingRefs:[],truncated:false});
 });
 
 test('MCP model reads cannot discover or expand generated screen and Coding originals',async t=>{
@@ -246,26 +266,33 @@ test('MCP model reads cannot discover or expand generated screen and Coding orig
   };
   const tools=(await app.inject({method:'POST',url:'/mcp',headers:{authorization:`Bearer ${readToken}`,'content-type':'application/json',accept:'application/json, text/event-stream'},
     payload:{jsonrpc:'2.0',id:100,method:'tools/list',params:{}}})).json().result.tools.map((tool:{name:string})=>tool.name);
-  assert.ok(!tools.includes('mote_material_members'));assert.ok(!tools.includes('mote_updates'));
-  for(const name of ['mote_search','mote_retrieve','mote_browse','mote_context','mote_timeline','mote_items']){
-    const result=jsonResult(await call(name,name==='mote_items'?{}:name==='mote_timeline'?{}:{query:'MCP_SCREEN_RAW_SECRET'}));
+  assert.deepEqual([...tools].sort(),['mote_activity','mote_context','mote_materials','mote_memories','mote_read','mote_search','mote_segments','mote_sources','mote_status']);
+  for(const [name,args] of [
+    ['mote_search',{mode:'search',query:'MCP_SCREEN_RAW_SECRET'}],
+    ['mote_search',{mode:'retrieve',query:'MCP_SCREEN_RAW_SECRET'}],
+    ['mote_search',{mode:'browse',query:'MCP_SCREEN_RAW_SECRET'}],
+    ['mote_search',{mode:'timeline'}],
+    ['mote_context',{query:'MCP_SCREEN_RAW_SECRET'}],
+    ['mote_sources',{view:'items'}],
+  ] as [string,Record<string,unknown>][]){
+    const result=jsonResult(await call(name,args));
     assert.ok(!JSON.stringify(result).includes(screenId),`${name} disclosed screen ID`);
     assert.ok(!JSON.stringify(result).includes(coding.id),`${name} disclosed Coding ID`);
   }
-  assert.deepEqual(jsonResult(await call('mote_evidence',{ids:fixtureCaptureRefs([screenId,coding.id])})),[]);
+  assert.deepEqual(jsonResult(await call('mote_read',{refs:fixtureCaptureRefs([screenId,coding.id]),view:'evidence'})).items,[]);
   const rawRead=jsonResult(await call('mote_read',{refs:[`capture:${screenId}`,`capture:${coding.id}`]}));
   assert.deepEqual(rawRead.items,[]);
-  assert.deepEqual(jsonResult(await call('mote_history',{sourceId:'generated-coding',externalId:'event-1'})),[]);
-  assert.equal((await call('mote_file_catalog',{sourceId:'generated-coding'})).isError,true);
-  assert.deepEqual(jsonResult(await call('mote_file_chunks',{id:`capture:${coding.id}`})).items,[]);
+  assert.deepEqual(jsonResult(await call('mote_sources',{view:'history',sourceId:'generated-coding',externalId:'event-1'})).items,[]);
+  assert.equal((await call('mote_sources',{view:'files',sourceId:'generated-coding'})).isError,true);
+  assert.deepEqual(jsonResult(await call('mote_read',{refs:[`capture:${coding.id}`],view:'chunks'})).items,[]);
   const catalog=jsonResult(await call('mote_materials',{}));assert.ok(catalog.items.some((value:any)=>value.ref===screen.ref));
-  const metadata=jsonResult(await call('mote_material',{ref:screen.ref}));assert.ok(!JSON.stringify(metadata).includes(screenId));
-  const materialRead=jsonResult(await call('mote_material_read',{ref:screen.ref}));assert.match(materialRead.text,/Generated screen summary/);
+  const metadata=jsonResult(await call('mote_read',{refs:[screen.ref],view:'metadata'}));assert.equal(metadata.items.length,1);assert.ok(!JSON.stringify(metadata).includes(screenId));
+  const materialRead=jsonResult(await call('mote_read',{refs:[screen.ref]}));assert.match(materialRead.items[0].text,/Generated screen summary/);
   assert.ok(!JSON.stringify(materialRead).includes(screenId));
   const segments=jsonResult(await call('mote_segments',{id:segment.id}));assert.equal(segments.items[0].id,segment.id);
   assert.ok(!JSON.stringify(segments).includes(screenId));
   const artifactRead=jsonResult(await call('mote_read',{refs:[segments.items[0].ref]}));assert.ok(!JSON.stringify(artifactRead).includes(screenId));
-  assert.deepEqual(jsonResult(await call('mote_evidence',{ids:fixtureCaptureRefs([screenId])})),[],'MCP material expansion never creates a cross-request raw grant');
+  assert.deepEqual(jsonResult(await call('mote_read',{refs:fixtureCaptureRefs([screenId]),view:'evidence'})).items,[],'MCP material expansion never creates a cross-request raw grant');
 });
 
 test('MCP pages ordinary, screen and Coding Materials with one raw pending fallback',async t=>{
@@ -307,19 +334,19 @@ test('MCP pages ordinary, screen and Coding Materials with one raw pending fallb
       payload:{jsonrpc:'2.0',id:++sequence,method:'tools/call',params:{name,arguments:args}}});
     assert.equal(response.statusCode,200);const result=response.json().result;assert.ok(!result.isError,JSON.stringify(result));return jsonResult(result);
   };
-  for(const name of ['mote_search','mote_retrieve','mote_browse']){
+  for(const mode of ['search','retrieve','browse'] as const){
     const ids:string[]=[];let cursor:string|null=null;
     for(let i=0;i<10;i++){
-      const page=await call(name,{...(name==='mote_browse'?{}:{query:'PAGE_TOKEN'}),limit:2,...(cursor?{cursor}:{})});
+      const page=await call('mote_search',{mode,...(mode==='browse'?{}:{query:'PAGE_TOKEN'}),limit:2,...(cursor?{cursor}:{})});
       ids.push(...page.items.map((value:any)=>value.id));cursor=page.nextCursor;if(!cursor)break;
     }
-    assert.deepEqual(new Set(ids),expected,`${name} should include each authoritative Material and one pending raw record`);
-    assert.equal(ids.length,expected.size,`${name} must not duplicate Material at the raw phase boundary`);
+    assert.deepEqual(new Set(ids),expected,`${mode} should include each authoritative Material and one pending raw record`);
+    assert.equal(ids.length,expected.size,`${mode} must not duplicate Material at the raw phase boundary`);
     assert.ok(!ids.includes(screenId));assert.ok(!ids.includes(codingRaw.id));
   }
   const codingResults=await call('mote_search',{query:'whole Coding session',limit:2});
   assert.ok(codingResults.items.some((value:any)=>value.id===materials.evidenceIds(coding.ref)[0]));
-  const materialRead=await call('mote_material_read',{ref:coding.ref});assert.match(materialRead.text,/whole Coding session/);
+  const materialRead=await call('mote_read',{refs:[coding.ref]});assert.match(materialRead.items[0].text,/whole Coding session/);
   const anchorRead=await call('mote_read',{refs:[`capture:${materials.evidenceIds(coding.ref)[0]}`]});
   assert.match(anchorRead.items[0].text,/whole Coding session/);assert.ok(!JSON.stringify(anchorRead).includes(codingRaw.id));
 });
@@ -338,7 +365,7 @@ test('MCP real SDK isolates read/write credentials, scopes writes and exposes bo
   const connect=async(token:string)=>{const client=new Client({name:'synthetic-client',version:'1'});clients.push(client);await client.connect(new StreamableHTTPClientTransport(endpoint,{requestInit:{headers:{Authorization:`Bearer ${token}`}}}));return client;};
   const reader=await connect(readToken),writer=await connect(writeToken);
   const names=(await reader.listTools()).tools.map(tool=>tool.name);
-  assert.ok(names.includes('mote_timeline'));assert.ok(names.includes('mote_media_activity'));assert.ok(names.includes('mote_memories'));assert.ok(names.includes('mote_history'));assert.ok(!names.includes('mote_put_item'));
+  assert.deepEqual([...names].sort(),['mote_activity','mote_context','mote_memories','mote_read','mote_search','mote_segments','mote_sources','mote_status']);
   assert.deepEqual((await writer.listTools()).tools.map(tool=>tool.name),['mote_put_item']);
   const otherBefore=JSON.stringify(sources.getSource('other'));
   const refused=await writer.callTool({name:'mote_put_item',arguments:{sourceId:'other',item:item()}});assert.equal(refused.isError,true);assert.equal(sources.listItems({sourceId:'other'}).items.length,0);
@@ -348,41 +375,56 @@ test('MCP real SDK isolates read/write credentials, scopes writes and exposes bo
   const event={...item('x'.repeat(14000)),metadata:{version:1,file:{sizeBytes:14000,createdAt:'2026-09-01T00:00:00Z'}}};
   const written=jsonResult(await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:event}}));assert.equal(written.duplicate,false);
   assert.equal(jsonResult(await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:event}})).duplicate,true);
-  const original=await reader.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([written.id]),offset:12000,length:2000}});
-  assert.equal(jsonResult(original)[0].text.length,2000);assert.equal(jsonResult(original)[0].textRange.nextOffset,null);
-  assert.deepEqual(jsonResult(original)[0].provenance.metadata,event.metadata);
+  const original=await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([written.id]),view:'evidence',offset:12000,length:2000}});
+  assert.deepEqual(jsonResult(original),original.structuredContent);
+  assert.equal(jsonResult(original).items[0].text.length,2000);assert.equal(jsonResult(original).items[0].textRange.nextOffset,null);
+  assert.deepEqual(jsonResult(original).items[0].provenance.metadata,event.metadata);
   const revised={...event,revision:randomUUID(),text:'a😀b',observedAt:new Date(Date.now()+1000).toISOString()};
   const revision=jsonResult(await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:revised}}));
-  const unicode=jsonResult(await reader.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([revision.id]),offset:2,length:1}}))[0];
+  const unicode=jsonResult(await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([revision.id]),view:'evidence',offset:2,length:1}})).items[0];
   assert.equal(unicode.text,'😀');assert.equal(unicode.textRange.offset,1);assert.equal(unicode.textRange.nextOffset,3);
-  const history=jsonResult(await reader.callTool({name:'mote_history',arguments:{sourceId:'allowed',externalId:event.externalId}}));
+  const listedSources=await reader.callTool({name:'mote_sources',arguments:{}});
+  assert.deepEqual(jsonResult(listedSources),listedSources.structuredContent);
+  assert.ok(jsonResult(listedSources).items.some((s:{id:string})=>s.id==='allowed'));
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'sources',sourceId:'allowed'}})).error,'invalid_sources_filter');
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'history',sourceId:'allowed'}})).error,'source_history_target_required');
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'files'}})).error,'file_catalog_source_required');
+  const historyResp=await reader.callTool({name:'mote_sources',arguments:{view:'history',sourceId:'allowed',externalId:event.externalId}});
+  assert.deepEqual(jsonResult(historyResp),historyResp.structuredContent);
+  const history=jsonResult(historyResp).items;
   assert.equal(history.length,2);assert.equal(history.filter((v:any)=>v.current).length,1);
-  assert.equal(jsonResult(await reader.callTool({name:'mote_items',arguments:{deviceId:'synthetic-other'}})).items.length,0);
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items',deviceId:'synthetic-other'}})).items.length,0);
   await writer.callTool({name:'mote_put_item',arguments:{sourceId:'allowed',item:{...revised,revision:randomUUID(),observedAt:new Date(Date.now()+2000).toISOString(),deleted:true,text:''}}});
-  assert.equal(jsonResult(await reader.callTool({name:'mote_items',arguments:{}})).items.length,0);
-  assert.equal(jsonResult(await reader.callTool({name:'mote_items',arguments:{includeDeleted:true}})).items.length,0,
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items'}})).items.length,0);
+  assert.equal(jsonResult(await reader.callTool({name:'mote_sources',arguments:{view:'items',includeDeleted:true}})).items.length,0,
     'a model read credential cannot expand a tombstoned source item');
-  assert.deepEqual(jsonResult(await reader.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([revision.id])}})),[],
+  assert.deepEqual(jsonResult(await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([revision.id]),view:'evidence'}})).items,[],
     'the tombstone also revokes exact expansion of prior raw revisions');
   assert.ok(!names.includes('mote_updates'));
   const noteId=randomUUID();await store.ingest({id:noteId,deviceId:'synthetic-notes',deviceName:'Synthetic notes',platform:'import',capturedAt:new Date().toISOString(),durationMs:0,appId:'notes',appName:'Notes',source:'note',ocrText:'Authored synthetic diary'});
-  const timeline=jsonResult(await reader.callTool({name:'mote_timeline',arguments:{}}));assert.ok(timeline.items.some((e:any)=>e.id===noteId));assert.ok(timeline.items.every((e:any)=>e.text.length<=2000));
+  const timelineResp=await reader.callTool({name:'mote_search',arguments:{mode:'timeline'}});
+  assert.deepEqual(jsonResult(timelineResp),timelineResp.structuredContent);
+  const timeline=jsonResult(timelineResp);assert.ok(timeline.items.some((e:any)=>e.id===noteId));assert.ok(timeline.items.every((e:any)=>e.text.length<=2000));
+  assert.equal(jsonResult(await reader.callTool({name:'mote_search',arguments:{mode:'timeline',query:'Authored'}})).error,'invalid_timeline_filter');
   const found=jsonResult(await reader.callTool({name:'mote_search',arguments:{query:'Authored'}}));assert.equal(found.items[0].id,noteId);
   const activityId=randomUUID(),metadata={version:1,observedAt:new Date(Date.now()-1000).toISOString(),state:{batteryPercent:35}};
   await store.ingest({id:activityId,deviceId:'synthetic-activity',deviceName:'Synthetic activity',platform:'android',capturedAt:new Date().toISOString(),durationMs:15000,appId:'synthetic.activity',appName:'Synthetic activity',source:'activity',ocrText:'',privacy:{collection:'activity'},metadata});
-  const scoped=jsonResult(await reader.callTool({name:'mote_timeline',arguments:{appId:'synthetic.activity',source:'activity',collection:'activity'}}));
+  const scoped=jsonResult(await reader.callTool({name:'mote_search',arguments:{mode:'timeline',appId:'synthetic.activity',source:'activity',collection:'activity'}}));
   assert.equal(scoped.items.length,1);assert.equal(scoped.items[0].id,activityId);assert.equal(scoped.items[0].text,'');assert.equal(scoped.items[0].durationMs,15000);assert.deepEqual(scoped.items[0].metadata,metadata);
   assert.equal(jsonResult(await reader.callTool({name:'mote_search',arguments:{query:'Synthetic',collection:'activity',appId:'synthetic.activity'}})).items.length,1);
   const activity=jsonResult(await reader.callTool({name:'mote_activity',arguments:{collection:'activity',appId:'synthetic.activity'}}));assert.equal(activity.totalDurationMs,15000);assert.equal(activity.activityEvents,1);assert.equal(activity.contentCaptures,0);
+  assert.equal(jsonResult(await reader.callTool({name:'mote_activity',arguments:{kind:'screen',screenLocked:true}})).error,'invalid_activity_filter');
   const mediaId=randomUUID(),media={status:'available',sessions:[{sessionId:'generated-session',appId:'generated.player',appName:'Generated player',playbackState:'playing',appVisibility:'background',playbackType:'local',title:'Generated audiobook chapter'}]};
   await store.ingest({id:mediaId,deviceId:'synthetic-media',deviceName:'Generated phone',platform:'android',capturedAt:new Date().toISOString(),durationMs:15000,appId:'generated.player',appName:'Generated player',source:'media',metadata:{version:1,observedAt:new Date().toISOString(),state:{screenLocked:true},media}});
-  const mediaTotals=jsonResult(await reader.callTool({name:'mote_media_activity',arguments:{deviceId:'synthetic-media',screenLocked:true,appVisibility:'background'}}));
+  const mediaTotalsResp=await reader.callTool({name:'mote_activity',arguments:{kind:'media',deviceId:'synthetic-media',screenLocked:true,appVisibility:'background'}});
+  assert.deepEqual(jsonResult(mediaTotalsResp),mediaTotalsResp.structuredContent);
+  const mediaTotals=jsonResult(mediaTotalsResp);
   assert.equal(mediaTotals.totalDurationMs,15000);assert.equal(mediaTotals.screenLock.locked,15000);assert.deepEqual(mediaTotals.evidenceIds,[mediaId]);
-  const mediaEvidence=jsonResult(await reader.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([mediaId])}}))[0];assert.deepEqual(mediaEvidence.metadata.media,media);assert.equal(mediaEvidence.text,'');
+  const mediaEvidence=jsonResult(await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([mediaId]),view:'evidence'}})).items[0];assert.deepEqual(mediaEvidence.metadata.media,media);assert.equal(mediaEvidence.text,'');
   assert.equal(jsonResult(await reader.callTool({name:'mote_search',arguments:{source:'media',query:'audiobook'}})).items[0].id,mediaId);
   assert.equal(jsonResult(await reader.callTool({name:'mote_activity',arguments:{deviceId:'synthetic-media'}})).totalDurationMs,0);
-  assert.equal((await reader.callTool({name:'mote_media_activity',arguments:{source:'screen'}})).isError,true);
-  assert.equal((await writer.callTool({name:'mote_media_activity',arguments:{}})).isError,true,'Write-only MCP credentials cannot read private media');
+  assert.equal((await reader.callTool({name:'mote_activity',arguments:{kind:'media',source:'screen'}})).isError,true);
+  assert.equal((await writer.callTool({name:'mote_activity',arguments:{kind:'media'}})).isError,true,'Write-only MCP credentials cannot read private media');
   assert.equal((await reader.readResource({uri:'mote://sources'})).contents[0].mimeType,'application/json');
 });
 
@@ -396,10 +438,10 @@ test('stopping the MCP transport closes its session, restart reuses the mounted 
   t.after(async()=>{await Promise.allSettled(clients.map(client=>client.close()));await connectors.close();await app.close();});
   const record=await sources.upsert('allowed',item('Generated MCP lifecycle evidence'));
   const reader=await connect();
-  const evidence=jsonResult(await reader.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([record.id])}}));
+  const evidence=jsonResult(await reader.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([record.id]),view:'evidence'}})).items;
   assert.equal(evidence[0].text,'Generated MCP lifecycle evidence');
   const names=(await reader.listTools()).tools.map(tool=>tool.name);
-  assert.ok(names.includes('mote_evidence'));
+  assert.ok(names.includes('mote_read'));
   assert.ok(!names.includes('mote_put_item')&&names.every(name=>!name.startsWith('mote_control')),'a read credential exposes no control or write capability');
   await connectors.stop('mcp');
   const denied={method:'POST' as const,url:'/mcp',headers:{authorization:`Bearer ${readToken}`,'content-type':'application/json',accept:'application/json, text/event-stream'},payload:{jsonrpc:'2.0',id:99,method:'tools/list',params:{}}};
@@ -408,7 +450,7 @@ test('stopping the MCP transport closes its session, restart reuses the mounted 
   assert.deepEqual((await app.inject({url:'/api/connectors/fixture-http-source',headers:{authorization:`Bearer ${owner}`}})).json(),{available:true},'stopping MCP leaves another HTTP source available');
   await connectors.restart('mcp');
   const restarted=await connect();
-  const restored=jsonResult(await restarted.callTool({name:'mote_evidence',arguments:{ids:fixtureCaptureRefs([record.id])}}));
+  const restored=jsonResult(await restarted.callTool({name:'mote_read',arguments:{refs:fixtureCaptureRefs([record.id]),view:'evidence'}})).items;
   assert.equal(restored[0].text,'Generated MCP lifecycle evidence','restart restores reads without re-registering the route');
 });
 
