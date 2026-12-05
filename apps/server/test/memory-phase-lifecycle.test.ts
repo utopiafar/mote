@@ -18,12 +18,12 @@ async function fixture(t:import('node:test').TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-phase-lifecycle-'));let store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
  sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
  const record=await sources.upsert('generated',{externalId:'one',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated',kind:'file',layer:'original',text:'Generated complete original for durable independent Memory phases.'});
- const state={extractCalls:0,reviewCalls:0,native:false,nativeCalls:0,reviewOrigins:[] as unknown[],extractFailures:0,reviewFailures:0,retryAfterMs:0,extractAt:[] as number[],held:undefined as Promise<void>|undefined,entered:undefined as (()=>void)|undefined};
+ const state={extractCalls:0,reviewCalls:0,extractFailures:0,reviewFailures:0,retryAfterMs:0,extractAt:[] as number[],held:undefined as Promise<void>|undefined,entered:undefined as (()=>void)|undefined};
  const response=(input:QueryInput,runId:string)=>({answer:generatedMemoryOutput(input,[]),citations:[],trace:[],runId});
  const open=()=>new MemoryPipeline({store,memories,concurrency:()=>2,
-  nativeStages:{prepare:async(input,context)=>{if(!state.native)return;state.nativeCalls++;context.provider={instanceId:'generated-native',configurationIdentity:'generated-config',namespace:{ownerId:'mote-owner',instanceId:'generated-native',bindingRevision:1}};return response(input,context.opId);}},models:{configured:()=>true,model:()=> 'generated'},phases:{
+  models:{configured:()=>true,model:()=> 'generated'},phases:{
   query:async input=>{state.extractCalls++;state.extractAt.push(Date.now());if(state.extractFailures-->0)throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:state.retryAfterMs});return response(input,'generated-extract-'+state.extractCalls);},
-  review:(input,draft,_strategy,draftOrigin)=>{state.reviewOrigins.push(draftOrigin);return reviewMemory(input,draft,async request=>{state.reviewCalls++;state.entered?.();if(state.held)await state.held;if(state.reviewFailures-->0)throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});return response(request,'generated-review-'+state.reviewCalls);},{draftOrigin});}}});
+  review:(input,draft)=>reviewMemory(input,draft,async request=>{state.reviewCalls++;state.entered?.();if(state.held)await state.held;if(state.reviewFailures-->0)throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});return response(request,'generated-review-'+state.reviewCalls);})}});
  let pipeline=open();t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
  return {get store(){return store;},get pipeline(){return pipeline;},get sources(){return sources;},state,record,directory,
   async restart(){await pipeline.close();store.close();store=new Store(directory);sources=new SourceStore(store);memories=new MemoryStore(store);pipeline=open();}};
@@ -77,13 +77,4 @@ test('a child backoff and its consumed failure survive an actual Store restart',
  const retained=f.store.db.prepare("SELECT attempts,available_at FROM execution_steps WHERE kind LIKE 'memory.phase.%'").get()!;
  assert.equal(retained.attempts,1);assert.equal(retained.available_at,saved.available_at);
  const recovering=f.pipeline.run(job.id);if(saved.available_at>Date.now())await new Promise(resolve=>setTimeout(resolve,saved.available_at-Date.now()+5));await f.pipeline.engine.tick();const completed=await recovering;assert.equal(completed.status,'completed');assert.equal(f.state.extractCalls,2);assert.ok(f.state.extractAt[1]>=saved.available_at);assert.equal(f.state.reviewCalls,1);
-});
-
-test('native extraction origin and provider draft pins survive failed review and restart without native replay',async t=>{
- const f=await fixture(t);f.state.native=true;f.state.reviewFailures=3;
- const failed=await f.pipeline.run(f.pipeline.create({evidenceIds:[f.record.id]}).id);assert.equal(failed.status,'failed');assert.equal(f.state.nativeCalls,1);assert.equal(f.state.extractCalls,0);
- const row=f.store.db.prepare("SELECT step_id,input_hash FROM memory_phase_outputs WHERE phase='extract'").get()!;
- const saved=new MemoryPhaseOutputs(f.store,f.pipeline.engine).read<{draftOrigin:string;nativeDraft:{context:{provider:unknown}};engineDrafts:unknown[]}>(String(row.step_id),String(row.input_hash))!;
- assert.equal(saved.draftOrigin,'native-engine');assert.deepEqual(saved.nativeDraft.context.provider,{instanceId:'generated-native',configurationIdentity:'generated-config',namespace:{ownerId:'mote-owner',instanceId:'generated-native',bindingRevision:1}});assert.equal(saved.engineDrafts.length,1);
- await f.restart();const completed=await f.pipeline.retry(failed.id);assert.equal(completed.status,'completed');assert.equal(f.state.nativeCalls,1);assert.equal(f.state.extractCalls,0);assert.equal(f.state.reviewCalls,4);assert.deepEqual(f.state.reviewOrigins,Array(4).fill('native-engine'));
 });

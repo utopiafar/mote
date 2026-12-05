@@ -8,14 +8,13 @@ import {
   type CaptureIntake, type MaterialPublication, type VaultTransactions, type CommitAuthority, type CommitAuthorization,
   type CaptureImageRead, type ContextNavigationRead, type ContextInventoryRead, type ContextTreesRead,
 } from '../src/plugins/central-contracts.js';
-import type {CaptureRead, CaptureContextRead, MemoryRead, MemoryReadSnapshots, MemoryInputSelection} from '../src/evidence-read-ports.js';
+import type {CaptureRead, CaptureContextRead, MemoryRead, MemoryInputSelection} from '../src/evidence-read-ports.js';
 import type {CaptureInput} from '@mote/shared';
 import type {IngressService} from '../src/ingress.js';
 import type {ContextQuery} from '../src/context-query.js';
 import type {EvidenceReader} from '../src/evidence-reader.js';
 import type {registerEvidenceRoutes} from '../src/evidence-routes.js';
-import type {MemoryExtractRouteDependencies,MemoryOwnerRouteDependencies} from '../src/features/memory/publication.js';
-import type {MemoryOwnerPublication} from '../src/plugins/memory-publication-contract.js';
+import type {MemoryExtractRouteDependencies,MemoryOwnerPublication,MemoryOwnerRouteDependencies} from '../src/features/memory/publication.js';
 import * as contractExports from '../src/plugins/central-contracts.js';
 
 // These are declaration/type checks. No provider/host or runtime authorization is implemented
@@ -47,7 +46,7 @@ test('missing authorization is a concrete startup blocker for Note intake, never
 
 test('context browsing cannot start with only exact evidence reads and its other declared dependencies', () => {
   const missing = centralServices.captureContextRead;
-  const required = requirements('mote.context',['captureRead','captureImageRead','captureContextRead','contextNavigationRead','contextInventoryRead','contextTreesRead','memoryRead','memorySnapshots']);
+  const required = requirements('mote.context',['captureRead','captureImageRead','captureContextRead','contextNavigationRead','contextInventoryRead','contextTreesRead','memoryRead']);
   const declared = required.filter(item => item.service.id !== missing.id).map(item => ({service:item.service,provider:provider('context-reader')}));
   assert.deepEqual(checkCentralServiceDeclarations(declared, required), [
     {code:'dependency_unavailable',service:missing,consumer:'mote.context',providers:[]},
@@ -58,7 +57,7 @@ test('context browsing cannot start with only exact evidence reads and its other
 
 for (const key of ['memoryInputSelection','memoryOwnerPublication'] as const) test(`Memory cannot start without its ${key} dependency`, () => {
   const missing = centralServices[key];
-  const required = requirements('mote.memory',['memoryCandidates','memoryRead','memorySnapshots','memoryInputSelection','memoryStagePublication','memoryOwnerPublication','modelAdmission']);
+  const required = requirements('mote.memory',['memoryCandidates','memoryRead','memoryInputSelection','memoryOwnerPublication','modelAdmission']);
   const declared = required.filter(item => item.service.id !== missing.id).map(item => ({service:item.service,provider:provider('memory-services')}));
   assert.deepEqual(checkCentralServiceDeclarations(declared, required), [
     {code:'dependency_unavailable',service:missing,consumer:'mote.memory',providers:[]},
@@ -177,15 +176,14 @@ void checkDomainTypes;
 // can be assembled from the separate read capabilities. This is compile evidence, not a runtime journey.
 function checkContextReadTypes(exact: CaptureRead, browse: CaptureContextRead, images: CaptureImageRead,
   navigation: ContextNavigationRead, inventory: ContextInventoryRead, trees: ContextTreesRead,
-  memory: MemoryRead, snapshots: MemoryReadSnapshots, context: object) {
+  memory: MemoryRead) {
   const queryCaptures: ConstructorParameters<typeof ContextQuery>[0] = browse;
   const queryMemories: ConstructorParameters<typeof ContextQuery>[1] = memory;
   const queryMetadata: ConstructorParameters<typeof ContextQuery>[2] = inventory;
-  const retain: ConstructorParameters<typeof ContextQuery>[3] = () => snapshots.retainMemorySnapshot(context);
   const evidenceRoutes: Parameters<typeof registerEvidenceRoutes>[1] = {...exact,...memory,store:images};
   const segments: EvidenceReader['segments'] = navigation.segments;
   const catalog: EvidenceReader['catalogAsync'] = navigation.catalogAsync;
-  void [queryCaptures,queryMemories,queryMetadata,retain,evidenceRoutes,segments,catalog];
+  void [queryCaptures,queryMemories,queryMetadata,evidenceRoutes,segments,catalog];
   // @ts-expect-error exact original reads cannot satisfy real ContextQuery browse/search
   const exactIsNotBrowse: ConstructorParameters<typeof ContextQuery>[0] = exact;
   // @ts-expect-error navigation readers cannot publish Material

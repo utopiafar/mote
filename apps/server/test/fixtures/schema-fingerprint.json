@@ -563,11 +563,6 @@
     },
     {
       "type": "index",
-      "name": "memory_engine_stage_checkpoint",
-      "fingerprint": "7af56ee58a05cd779ee9ac4774bd7363a96bb5ba61fade5349d122fcc8b8d132"
-    },
-    {
-      "type": "index",
       "name": "memory_events_stream",
       "fingerprint": "2b0c44e716c49bf8959fc8d63c117b9f699c35cb6886a911293956c8d7e6b60f"
     },
@@ -620,11 +615,6 @@
       "type": "index",
       "name": "memory_phase_batch",
       "fingerprint": "74b35556a12cc0128b2447cfd0ec97f47b383da48a6bc1d9c69096dfc116b8a9"
-    },
-    {
-      "type": "index",
-      "name": "memory_publication_original_dependencies",
-      "fingerprint": "b19fcb0d64281d00dda0c66bd8ddd510fddbd75b6b53dd9ef4cef0cb670633db"
     },
     {
       "type": "index",
@@ -1863,11 +1853,6 @@
     },
     {
       "type": "table",
-      "name": "memory_binding_commands",
-      "fingerprint": "4895afd6131d19928d3285c6c4b6cad1d84e9e719854a9ce0bf0cb3c925dfd41"
-    },
-    {
-      "type": "table",
       "name": "memory_catalog",
       "fingerprint": "b1b9cc867d7393384db7cd7824c61aa198ad8642ac6d455e4bb8e658872fa680"
     },
@@ -1895,16 +1880,6 @@
       "type": "table",
       "name": "memory_dependencies",
       "fingerprint": "d78e7e262c0dd1959af0661b173bed5533fc04e08fc99f58a36d8bb8e5c1ddc2"
-    },
-    {
-      "type": "table",
-      "name": "memory_engine_stage_cleanups",
-      "fingerprint": "e6d3b2f38311767042204d16220663f5e8000eeeba45bc5d05f621470e8f862e"
-    },
-    {
-      "type": "table",
-      "name": "memory_engine_stage_drafts",
-      "fingerprint": "b457d2bb5d1ac6718e64e55fab2285494f073db972a4d3058256f42550f96d27"
     },
     {
       "type": "table",
@@ -1963,68 +1938,13 @@
     },
     {
       "type": "table",
-      "name": "memory_owner_mutations",
-      "fingerprint": "ac25198c0a006df71937568cad4e8d0f062dfec138e8489a3affbad18568cf28"
-    },
-    {
-      "type": "table",
       "name": "memory_phase_outputs",
       "fingerprint": "43b66f138f31a3ee078455d4bc1354a2affe3a7a1e1e11856f11e8bd13674a71"
     },
     {
       "type": "table",
-      "name": "memory_plan_binding",
-      "fingerprint": "d845ba586fefcea95f488126eb29df52412575ee4b11b88807bae0cca5970bd7"
-    },
-    {
-      "type": "table",
-      "name": "memory_preparation",
-      "fingerprint": "c1bf6c88c0366d8ba2d13b15cacfd8e17eabec1b98bcdfb46d6aa83fc14f47a5"
-    },
-    {
-      "type": "table",
-      "name": "memory_provider_configurations",
-      "fingerprint": "2ad5e9d86ae9175bf5037d17db0945e88c399ca209e7b9b76ab2b66c27fb3e54"
-    },
-    {
-      "type": "table",
-      "name": "memory_provider_erases",
-      "fingerprint": "dfbe411b44f74822f89cb9b32400adaf2f5f1bd293b19ebfab1d58ad891987c5"
-    },
-    {
-      "type": "table",
       "name": "memory_provider_evidence_revocations",
       "fingerprint": "5017204ce5e01d07d0874c8bce1dfc3927c7140694fb829d5cb02156a2d1ed99"
-    },
-    {
-      "type": "table",
-      "name": "memory_provider_receipts",
-      "fingerprint": "e42e2e71cf55bf1b78a8bcc08748cda2b6ef68f0656f22699ee83efdfb2069dd"
-    },
-    {
-      "type": "table",
-      "name": "memory_provider_writes",
-      "fingerprint": "ed9c53575021393ed09c6e5d079bf8f61d2169a1cf2df1970cdd5ff4ff1a87a6"
-    },
-    {
-      "type": "table",
-      "name": "memory_publication_dependencies",
-      "fingerprint": "bd7bb6e63b63a8a45bbd35862c46f9875ea48739299a2c4556250621be80ea05"
-    },
-    {
-      "type": "table",
-      "name": "memory_publication_outputs",
-      "fingerprint": "673e55219a8696623aa8667c3ab3cb370f4c0037e3e31a25da6510ca5bd7c812"
-    },
-    {
-      "type": "table",
-      "name": "memory_publication_retirements",
-      "fingerprint": "c10fcc208f38900213188fd87ffe06865324c817f3e44742440df0ec3e8f56ee"
-    },
-    {
-      "type": "table",
-      "name": "memory_publications",
-      "fingerprint": "6c4dc3c2bc08c2e98c09c7ba965e56587d7e94090512809b8958f0743f97ac39"
     },
     {
       "type": "table",
@@ -3028,16 +2948,6 @@
     },
     {
       "type": "trigger",
-      "name": "memory_owner_mutations_private_retired_insert",
-      "fingerprint": "236cccbb3d8cfbf556061e58e18ce826ba31f7702d04f00a0801d3fd6093a7ac"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_owner_mutations_private_retired_update",
-      "fingerprint": "fc1b2df39d5b78bab9e7bd64077e85b8fee6ac782a6daaf4e07aa4d010d166de"
-    },
-    {
-      "type": "trigger",
       "name": "memory_phase_batch_retired",
       "fingerprint": "30dc49387e36af335a16e688d2e608f5e3ccf1e7a6a6160d0115bdf933a36109"
     },
@@ -3070,56 +2980,6 @@
       "type": "trigger",
       "name": "memory_private_original_deleted",
       "fingerprint": "dbdeb393a0c1908c675afa441b1b97bc79023856d95298aa91f1fcae595f837e"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_provider_writes_private_retired_insert",
-      "fingerprint": "de1d06203ed51b4ee159d7f2f3ee96a0d805bac9d079d9183976b8f7c7518c0f"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_provider_writes_private_retired_update",
-      "fingerprint": "53ff9092360fa39d527b55db75eafd1c1118767c04aefab46dff9210b455e793"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_memory_retired",
-      "fingerprint": "2b5b82973f941d46c66915337518296138cc12e04a68b1fb3eb3b448b60f9564"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_operation_retired",
-      "fingerprint": "f2424eaeb9682c9132952453366349f1aefd33814e697e072ffd6e126e3d365a"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_original_retired_insert",
-      "fingerprint": "4fc5573b5dd18ac449919ced013ff695f081efb6d4d73043af6f979c082a54c0"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_original_retired_update",
-      "fingerprint": "054c60cd9f312341a4f89594d552caf02864afa61209eb7cf21fe21dc6e92ece"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_outputs_private_retired_insert",
-      "fingerprint": "5d05e7489ee21a23f3ba1c84df96e7e380073dd5092da1853114577e76da604b"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publication_outputs_private_retired_update",
-      "fingerprint": "11db82446cd1c5cc911bf61563188be516cf6e4c10c90527e37437ef04125d84"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publications_private_retired_insert",
-      "fingerprint": "a7a758d2d218479180471d9d28eb5355033d93f48ce93760149a2dff27d7e5a9"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_publications_private_retired_update",
-      "fingerprint": "270f57d48e7bd79b80648dc813f80a894d11625ea717ed790333cec555d9b647"
     },
     {
       "type": "trigger",

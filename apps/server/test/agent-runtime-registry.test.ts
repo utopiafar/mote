@@ -33,14 +33,14 @@ type FixtureAgent=QueryAgent&{settings:ModelSettings;closes:number};
 interface FixtureOptions {fileSystem?:ConfigServiceOptions['fileSystem'];profiles?:ModelProfile[]}
 function registry(
   createModelAgent:ModelAgentFactory,
-  overrides:Partial<Pick<AgentRuntimeRegistryDependencies,'assertEvidence'|'assertEvidenceAsync'|'retainSnapshot'|'releaseSnapshot'>>={},
+  overrides:Partial<Pick<AgentRuntimeRegistryDependencies,'assertEvidence'|'assertEvidenceAsync'>>={},
 ){
   const dependencies:AgentRuntimeRegistryDependencies={
     codex:undefined,createModelAgent,
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
     agentGate:new ConcurrencyGate(1),interactiveGate:new ConcurrencyGate(1),modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
-    archiveImagesEnabled:()=>false,retainSnapshot(){},releaseSnapshot(){},agentStarted(){},recordTiming(){},...overrides,
+    archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},...overrides,
   };
   return new AgentRuntimeRegistry(dependencies);
 }
@@ -73,7 +73,7 @@ async function fixture(t:TestContext,options:FixtureOptions={}) {
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 const receipt=(error:unknown)=>[String(error),(error as Error)?.message,(error as Error)?.stack,JSON.stringify(error)].join('\n');
 
-test('scoped background Memory reads keep evidence checks without opening a catalog snapshot',async t=>{
+test('scoped background Memory reads and interactive queries keep evidence checks',async t=>{
   const events:string[]=[];
   const runtime=registry(async()=>({
     configured:true,
@@ -82,8 +82,6 @@ test('scoped background Memory reads keep evidence checks without opening a cata
   }),{
     assertEvidenceAsync:async()=>{events.push('validate scope');},
     assertEvidence:()=>{events.push('recheck scope');},
-    retainSnapshot:()=>{events.push('retain catalog');},
-    releaseSnapshot:()=>{events.push('release catalog');},
   });
   t.after(()=>runtime.close());
   const agent=await runtime.factory(environment,reader,undefined,{kind:'profile',id:'generated-profile'});
@@ -96,8 +94,7 @@ test('scoped background Memory reads keep evidence checks without opening a cata
 
   await agent.query({question:'Find memories',executionLane:'interactive'});
   await agent.query({...memory,hostToolSelection:['evidence']});
-  const withSnapshot=['validate scope','retain catalog','recheck scope','query','release catalog'];
-  assert.deepEqual(events,[...withSnapshot,...withSnapshot]);
+  assert.deepEqual(events,['validate scope','recheck scope','query','validate scope','recheck scope','query']);
 });
 
 test('a failed prepare keeps the old runtime usable and releases its partial candidate once',async t=>{

@@ -17,7 +17,7 @@ export function registerContextRoutes(app:FastifyInstance,context:ContextQuery){
   app.post('/api/context/read',{bodyLimit:32768},async req=>{
     const {refs,offset,length,...scope}=read.parse(req.body);
     const singleMemory=refs.length===1&&parseEvidenceRef(refs[0])?.kind==='memory';
-    const page=await context.readAsync(refs,offset,length,scope,undefined,singleMemory);
+    const page=await context.readAsync(refs,offset,length,scope,singleMemory);
     if(singleMemory&&!page.items.length)throw new StoreError('Memory not found',404);
     return page;
   });

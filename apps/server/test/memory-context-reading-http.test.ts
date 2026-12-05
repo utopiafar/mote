@@ -16,7 +16,6 @@ import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
-import {memoryProviderKey} from '../src/memory-provider-contract.js';
 
 // Entirely generated evidence. Exact boundaries reproduce a diary header and a
 // sentence continuation being separated from the event's extraction target.
@@ -251,10 +250,10 @@ test('a reviewer-only context read gains durable dependencies; ordinary deletion
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
  assert.equal(f.node.store.db.prepare('SELECT json FROM memory_extraction_drafts WHERE batch_id=?').get(leaf.id),undefined);
  const withdrawn=await f.api('GET','/api/memories/'+dependent.id);assert.equal(withdrawn.statusCode,410,withdrawn.body);assert.ok(!withdrawn.body.includes(dependent.statement));assert.equal((await f.api('GET','/api/captures/'+f.otherCaptureId)).statusCode,404);
- const binding=f.node.memoryBindings.binding(),key=memoryProviderKey(dependent);assert.equal((await f.node.memoryBindings.read(dependent.id,binding,key)).id,dependent.id);
- f.node.store.db.exec(`CREATE TEMP TRIGGER generated_import_source_failure BEFORE DELETE ON source_connections WHEN old.id='${f.material.origin.sourceId}' BEGIN SELECT RAISE(ABORT,'generated import source failure');END;`);assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);assert.equal((await f.node.memoryBindings.read(dependent.id,binding,key)).id,dependent.id,'failed source withdrawal rolls back Memory and its provider revocation with the source');assert.equal(f.node.sources.getSource(f.material.origin.sourceId).enabled,true);f.node.store.db.exec('DROP TRIGGER generated_import_source_failure');
- const forgotten=await f.api('DELETE','/api/imports/'+f.importId);assert.equal(forgotten.statusCode,200,forgotten.body);assert.equal(forgotten.json().retainedSharedSource,false);const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);await f.node.memoryPublication.reconcile();
- if(binding.namespace)assert.equal(await f.node.memoryBindings.provider(binding.namespace.instanceId,binding.namespace).read({namespace:binding.namespace,key}),null);else await assert.rejects(()=>f.node.memoryBindings.read(dependent.id,binding,key),{statusCode:404});
+ assert.equal(f.node.memories.get(dependent.id).id,dependent.id);
+ f.node.store.db.exec(`CREATE TEMP TRIGGER generated_import_source_failure BEFORE DELETE ON source_connections WHEN old.id='${f.material.origin.sourceId}' BEGIN SELECT RAISE(ABORT,'generated import source failure');END;`);assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);assert.equal(f.node.memories.get(dependent.id).id,dependent.id,'failed source withdrawal rolls back Memory with the source');assert.equal(f.node.sources.getSource(f.material.origin.sourceId).enabled,true);f.node.store.db.exec('DROP TRIGGER generated_import_source_failure');
+ const forgotten=await f.api('DELETE','/api/imports/'+f.importId);assert.equal(forgotten.statusCode,200,forgotten.body);assert.equal(forgotten.json().retainedSharedSource,false);const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
+ assert.throws(()=>f.node.memories.get(dependent.id),{statusCode:404});
  assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);await f.restart();assert.equal((await f.api('GET','/api/memories/'+dependent.id)).statusCode,404);assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);assert.throws(()=>f.node.memories.publish(dependent.id,dependent.version),{statusCode:404});
 });
 

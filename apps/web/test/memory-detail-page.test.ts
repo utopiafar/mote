@@ -58,7 +58,7 @@ test('unmounting an exact Memory detail during committed deletion cannot close a
  await act(async()=>root.render(React.createElement(MemoryDetailPage,{api:old,id:a,onOpen:()=>{},onBack:()=>oldBack++})));
  await click(d,'更多');await click(d,'删除记忆');await click(d,'确认删除');
  await act(async()=>root.render(React.createElement(MemoryDetailPage,{api:next,id:b,onOpen:()=>{},onBack:()=>nextBack++})));
- await act(async()=>resolve({externalErase:'acknowledged',physicalEraseVerified:false}));
+ await act(async()=>resolve({deleted:1}));
  assert.equal(d.querySelector('.memory-detail-heading h2')?.textContent,'Generated Memory b');assert.equal(oldBack,0);assert.equal(nextBack,0);assert.equal(window.location.hash,'#/search?q=generated');
 });
 test('leaving a Memory detail aborts a pending download and a late response cannot create a download',async t=>{

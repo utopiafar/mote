@@ -101,7 +101,7 @@ export async function prepareMaterials(dependencies:MaterialInputDependencies){
   return Object.freeze({materials,materialMemoryWork});
 }
 
-export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'|'memoryProviderRead'>> {
+export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceReaderAssemblyDependencies,'memoryRecords'>> {
   readonly bootstrap:Awaited<ReturnType<typeof bootstrapCentral>>;
   readonly store:Store;
   readonly embedding:Readonly<ModelDomain['embedding']>;
@@ -158,7 +158,7 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
   // receives Store, repositories or the raw class.
   const sourceContexts=sources.contexts;
   const evidenceReader=createEvidenceReaderForAssembly({store,sources,files,indexer,fileEvidence,materials,sourcePipelines,
-    memoryRecords:dependencies.memoryRecords,memoryProviderRead:dependencies.memoryProviderRead,
+    memoryRecords:dependencies.memoryRecords,
     sourceItemRecipes:materialOrganizer.sourceItemRecipes,materialMemoryReady:ref=>materialMemoryWork.readyForMemory(ref),sourceContexts});
   const readerFacade=createEvidenceReaderFacade(evidenceReader);
   const contextTrees=createContextTrees();

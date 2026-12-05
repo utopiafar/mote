@@ -38,11 +38,8 @@ import {memoryReviewReceiptSchema,type MemoryReviewReceipt} from './memory-schem
 import {MemoryPhaseOutputs} from './memory-phase-outputs.js';
 import {MemoryExtractionDrafts} from './memory-extraction-drafts.js';
 import {memoryReadRanges,assertMemoryTargetSupport,mergeMemoryReadRanges,retainedMemoryReadReceipt} from './memory-read-context.js';
-import type {MemoryStagePublication,MemoryOwnerPublication,MemoryPublicationReceipt} from './plugins/memory-publication-contract.js';
-import {MemoryProviderError} from './memory-provider-contract.js';
-import {MemoryNativeStages} from './memory-native-stages.js';
+import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import type {MemoryOwnerContinuationView,MemoryOwnerQuestionHandler} from './memory-owner-continuation.js';
-import {memoryEngineDraftPin,type MemoryEngineDraftContext,type MemoryEngineDraftPin,type MemoryNativeStageAdapter,type MemoryNativeStagePort} from './memory-native-stage-contract.js';
 
 export type MemoryValidationFailure={at:string;code:string;phase:'extract'|'review';attempt?:number;runId?:string;details?:MemoryValidationDetails};
 export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;batchId:string;batchIndex:number};
@@ -50,7 +47,7 @@ export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;b
 type Chunk=EvidenceRange&{materialInputFingerprints?:string[];strategy?:MemoryRecipeBinding;reviewFingerprint?:string;profile?:'personal'|'coding';profileVersion?:string;group?:string;fingerprint:string;key:string};
 export type MemoryBatch={contextFeedbackChildId?:string;failureReceipt?:ExecutionFailureReceipt;workContract?:MemoryWorkContract;evaluation?:{workContract:MemoryWorkContract;selectedCandidates:number;assessedTargets:number;incompleteTargets:number;reviewRunId?:string;resultHash:string;checkedAt:string};generationContract?:string;replanRound?:number;feedbackRound?:number;feedbackWorkId?:string;workerGoal?:string;workerInstruction?:string;contextRanges?:EvidenceRange[];coverage?:MemoryWorkMember[];reviewReceipt?:MemoryReviewReceipt;supersededBy?:string[];strategy?:MemoryRecipeBinding;configuration?:ModelConfiguration;id:string;index:number;status:'pending'|'running'|'completed'|'failed'|'invalidated';evidenceRanges:EvidenceRange[];attempts:number;memoryIds:string[];availableAt?:number;errorCode?:string;validationFailures?:MemoryValidationFailure[];phase?:'extract'|'review';stage?:string;startedAt?:string;lastActivityAt?:string;execution?:ExecutionEnvelope};
 type BatchInputScope={planIds?:string[];materialInputs:MaterialInputPin[];materialRefs:Record<string,string>};
-type StoredBatch=MemoryBatch&BatchInputScope&{readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;transitionStamp?:string;nativeDraft?:{key:string;context:MemoryEngineDraftPin};engineDrafts?:MemoryEngineDraftPin[];feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
+type StoredBatch=MemoryBatch&BatchInputScope&{readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;transitionStamp?:string;feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
 type EvidenceSnapshot=ReadonlyMap<string,ReturnType<MemoryStore['readEvidence']>[number]>;
 type MemorySizingSnapshot={images:ReadonlyMap<string,MemoryImageLocator>;grants:MemoryImageGrant[];batches:StoredBatch[];members:Map<string,MemoryWorkMember>};
 export type MemoryJob={failureReceipt?:ExecutionFailureReceipt;priorValidationFailure?:(MemoryValidationFailure&{batchId:string;batchIndex:number});outcome?:'completed'|'processing_failed'|'input_invalidated';invalidatedBatches?:number;workContract?:MemoryWorkContract;continuationOf?:string;cancellationCause?:'authority'|'owner';authorizedChunks:Chunk[];activationRequired:boolean;automatic?:true;inputPlanVersion:1;inputPlans:MemoryPlanSummary;recipeProgress:MemoryRecipeProgress[];materialInputs:MaterialInputPin[];batchCharacters:number;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage;contextTime:string;recipes?:MemoryStrategyRef[];configuration?:ModelConfiguration;artifactRefs?:{id:string;revision:string}[];materialRefs:Record<string,string>;language:Locale;id:string;modelProfileId?:string;modelOverride?:string;importJobId?:string;originKey?:string;timeZone?:string;status:'queued'|'running'|'completed'|'failed'|'waiting_for_model'|'waiting_for_input'|'cancelled'|'paused'|'pausing';createdAt:string;updatedAt:string;evidenceIds:string[];skillVersion:string;totalBatches:number;completedBatches:number;failedBatches:number;skippedChunks:number;memoryIds:string[];memoryCount:number;availableAt?:number;errorCode?:string;queuePosition?:number;runningBatches?:number;pendingBatches?:number;lastSavedAt?:string;execution?:ExecutionEnvelope};
@@ -73,9 +70,9 @@ export interface MemoryPhasePorts {
   query:(input:MemoryPipelineQuery)=>Promise<QueryResult>;
   skillVersion?:string;
 }
-export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void;assertIntegrationAuthority?:()=>void;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>;assertIntegrationReadable?:(cards:readonly Memory[])=>void;assertNewManualWork?:()=>void;admission?:MemoryInputAdmissionOptions;nativeStages?:MemoryNativeStageAdapter;publication?:MemoryStagePublication;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;requireAdmission?:boolean;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
+export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void;assertIntegrationAuthority?:()=>void;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>;assertIntegrationReadable?:(cards:readonly Memory[])=>void;admission?:MemoryInputAdmissionOptions;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;requireAdmission?:boolean;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
 
-type EvaluatedBatchOutput={contextReadChunks?:Chunk[];workContract?:MemoryWorkContract;engineDrafts?:MemoryEngineDraftPin[];publication?:MemoryPublicationReceipt;feedbackPlan?:MemoryFeedbackPlan;coverage?:MemoryWorkCoverage;strategy?:MemoryRecipeBinding;result:QueryResult;reviewReceipt?:MemoryReviewReceipt;model:string;profile:'personal'|'coding';skillVersion:string;ranges:EvidenceRange[];chunks:Chunk[]};
+type EvaluatedBatchOutput={contextReadChunks?:Chunk[];workContract?:MemoryWorkContract;feedbackPlan?:MemoryFeedbackPlan;coverage?:MemoryWorkCoverage;strategy?:MemoryRecipeBinding;result:QueryResult;reviewReceipt?:MemoryReviewReceipt;model:string;profile:'personal'|'coding';skillVersion:string;ranges:EvidenceRange[];chunks:Chunk[]};
 type BatchOutput={transportBatches:StoredBatch[]}|EvaluatedBatchOutput;
 
 function memoryReadRangeKey({id,offset,length}:EvidenceRange){
@@ -84,17 +81,13 @@ function memoryReadRangeKey({id,offset,length}:EvidenceRange){
 
 /** Jobs reference originals. Validated drafts have a separate private, dependency-bound stage store. */
 export class MemoryPipeline {
-  get publication(){return this.options.publication;}
   /** Owner publication remains on the pipeline bridge until its routes move to
-   * a domain contribution; it never shares the read-only stage port. */
+   * a domain contribution. */
   get ownerPublication(){return this.options.ownerPublication;}
-  assertNewManualWork(){this.options.assertNewManualWork?.();}
   assertIntegrationReadable(cards:readonly Memory[]){this.options.assertIntegrationReadable?.(cards);}
   assertIntegrationAuthority(){this.options.assertIntegrationAuthority?.();}
   withIntegrationAuthority<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>){return this.options.withIntegrationAuthority?.(id,manual,evidenceIds,task)??task();}
   integrationReadInput(cards:readonly Memory[]){return this.options.integrationReadInput?.(cards)??{};}
-  readonly nativeStages:MemoryNativeStagePort;
-  private nativeRuntime:MemoryNativeStages;
   private phaseOutputs!:MemoryPhaseOutputs;
   private ownerQuestions?:MemoryOwnerQuestionHandler;
   setOwnerQuestionHandler(handler?:MemoryOwnerQuestionHandler){this.ownerQuestions=handler;}
@@ -234,7 +227,6 @@ export class MemoryPipeline {
     this.engine=options.executor??new ExecutionEngine(this.store);this.owned=!options.executor;
     this.phaseOutputs=new MemoryPhaseOutputs(this.store,this.engine);
     this.engine.configurePool('memory.phase',{concurrency:{background:options.concurrency??(()=>1),interactive:options.concurrency??(()=>1)},lane:()=> 'background'});
-    this.nativeRuntime=new MemoryNativeStages(this.store,this.engine,options.nativeStages);this.nativeStages=this.nativeRuntime;
     this.recover();
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
       readyToSettle:options.phases.understand?now=>this.terminalPreparationParents(now):undefined,
@@ -256,18 +248,19 @@ export class MemoryPipeline {
         }
       },
       execute:async(step,signal)=>{const fence=this.store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(step.id)?.fence,current=()=>typeof fence==='string'&&this.engine.isCurrentGrant(step.id,fence);
-        const publication=this.options.publication,job=this.storedJob(String(step.input.jobId)),batch=this.batch(String(step.input.batchId));
+        const job=this.storedJob(String(step.input.jobId)),batch=this.batch(String(step.input.batchId));
         const output=await this.execute(job.id,batch.id,signal,current);
         if(!output||'transportBatches' in output)return output;
         await yieldTurn();
-        const assertAuthority=()=>{signal.throwIfAborted();if(!current()||!this.validateStep(step))throw new ExecutionFailure('stale','memory_publication_revoked');const job=this.storedJob(String(step.input.jobId)),batch=this.batch(String(step.input.batchId));this.assertAutomatic(job);this.assertConfiguration(job);this.assertStrategies(batch);this.admitBatch(job,batch);this.assertImageDisclosure(output.chunks);this.assertContextReadScope(job,batch,output.contextReadChunks??[]);};
-        assertAuthority();for(const pin of output.engineDrafts??[])await this.nativeStages.settle(pin);
+        signal.throwIfAborted();
+        if(!current()||!this.validateStep(step))throw new ExecutionFailure('stale','memory_publication_revoked');
+        const liveJob=this.storedJob(String(step.input.jobId)),liveBatch=this.batch(String(step.input.batchId));
+        this.assertAutomatic(liveJob);this.assertConfiguration(liveJob);this.assertStrategies(liveBatch);this.admitBatch(liveJob,liveBatch);this.assertImageDisclosure(output.chunks);this.assertContextReadScope(liveJob,liveBatch,output.contextReadChunks??[]);
         if(output.feedbackPlan)return output;
-        this.assertOwnerQuestionMaterials(this.storedJob(String(step.input.jobId)),this.batch(String(step.input.batchId)),output);
-        output.publication=await publication?.stageExtract(step.id,output.result,output.model,{workContract:output.workContract,strategy:output.strategy,profile:output.profile,requireAdmission:this.options.requireAdmission,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?output.result.runId:undefined,skillVersion:output.skillVersion,evidenceRanges:output.ranges,expectedFingerprints:Object.fromEntries([...output.chunks,...(this.batch(String(step.input.batchId)).contextChunks??[]),...(output.contextReadChunks??[])].map(chunk=>[chunk.id,chunk.fingerprint]))},assertAuthority,Boolean(job.automatic||job.automaticGrant||job.automaticGrants?.length));
+        this.assertOwnerQuestionMaterials(liveJob,liveBatch,output);
         return output;
       },
-      classify:error=>error instanceof MemoryProviderError?new ExecutionFailure(error.code==='unknown_result'||error.code==='unavailable'?'blocked':'permanent','memory_provider_'+error.code):new ExecutionFailure('permanent','memory_publication_failed'),
+      classify:()=>new ExecutionFailure('permanent','memory_publication_failed'),
       failureContext:step=>{const batch=this.batch(String(step.input.batchId));return {jobId:String(step.input.jobId),batchId:batch.id,phase:batch.stage==='planning'?'feedback-planning':batch.phase??'extract'};},
       commit:(step,output)=>this.commitBatch(step,output as BatchOutput|undefined),
       project:step=>this.projectStep(step),
@@ -387,7 +380,7 @@ export class MemoryPipeline {
     const errorCode=(status==='failed'?batches.find(b=>b.status==='failed'&&b.errorCode)?.errorCode:undefined)??job.errorCode??batches.find(b=>b.errorCode)?.errorCode;
     return {...job,...plans,status,outcome,errorCode,priorValidationFailure:this.priorValidationFailure(id),invalidatedBatches,queuePosition:this.queuePosition(id),runningBatches:batches.filter(b=>b.status==='running').length,pendingBatches:batches.filter(b=>b.status==='pending').length,lastSavedAt:(this.store.db.prepare("SELECT max(created_at) AS at FROM memories WHERE id IN (SELECT value FROM json_each(?))").get(JSON.stringify(memoryIds)) as {at?:string})?.at??undefined,totalBatches:batches.length,completedBatches:batches.filter(b=>b.status==='completed').length,failedBatches,memoryIds,memoryCount:memoryIds.length,
       execution:executionEnvelope({status:outcome==='input_invalidated'?'skipped':status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts,errorCode,availableAt:job.availableAt,updatedAt:job.updatedAt}),
-      failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({nativeDraft:_nativeDraft,engineDrafts:_engineDrafts,chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
+      failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
   private lastFailureReceipt(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare("SELECT f.json FROM execution_failures f JOIN execution_steps e ON e.id=f.step_id WHERE e.operation_id=? ORDER BY json_extract(f.json,'$.at') DESC LIMIT 1").get('memory:'+id);return row?JSON.parse(String(row.json)):undefined;}
   /** Repair only a proven terminal planner failure, never restart or rebind work. */
@@ -978,7 +971,6 @@ export class MemoryPipeline {
         if(job.status==='cancelled')throw new StoreError('Cancelled memory job cannot be retried',409);
       if(!batchId)this.assertRetryWindow(job,changingProvider);
       const batches=this.batches(id);
-      if(batches.some(batch=>batch.errorCode==='memory_provider_unknown_result'&&db.prepare("SELECT 1 FROM memory_provider_writes WHERE parent_id=? AND state='submitted'").get(batch.id)))throw new StoreError('Previous Memory publication outcome requires reconciliation before retry',409);
       if(batches.some(batch=>{const fence=db.prepare("SELECT fence FROM execution_steps WHERE id=? AND state='running'").get(batch.id)?.fence;return typeof fence==='string'&&this.engine.isCurrentGrant(batch.id,fence);}))throw new StoreError('Memory job is already running',409);
       const previousConfiguration=job.configuration?.fingerprint,retries=batches.filter(batch=>retryable(job,batch));
       if(batchId){
@@ -1055,7 +1047,6 @@ export class MemoryPipeline {
     return batch.status!=='invalidated'&&(batch.artifactRefs??[]).every(ref=>this.store.archive.revision(ref.id)===ref.revision);
   }
   private projectStep(step:ExecutionStep){
-    this.nativeRuntime.finalize(step);
     const id=String(step.input.jobId),batchId=String(step.input.batchId);
     if(!this.store.db.prepare('SELECT 1 FROM memory_batches WHERE id=?').get(batchId))return;
     const availableAt=['rate_limited','provider_unavailable','provider_timeout','provider_network'].includes(step.error??'')?step.availableAt:undefined;
@@ -1166,14 +1157,12 @@ export class MemoryPipeline {
     this.assertStrategies(batch);this.admitBatch(job,batch);this.assertImageDisclosure(chunks);this.assertContextReadScope(job,batch,output.contextReadChunks??[]);
     assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
     this.assertOwnerQuestionMaterials(job,batch,output);
-    this.options.publication?.assert(output.publication,result);
-    this.options.memories.extract(result,model,{prepared:output.publication?.prepared,workContract:output.workContract,strategy:output.strategy,profile,requireAdmission:this.options.requireAdmission,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
+    this.options.memories.extract(result,model,{workContract:output.workContract,strategy:output.strategy,profile,requireAdmission:this.options.requireAdmission,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
       for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare('INSERT INTO memory_artifact_dependencies VALUES(?,?)').run(item.id,ref.id);
       this.options.onPublished?.(step,items,job);
       batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);
       if(output.coverage)batch.coverage=this.workMembers(job,batch,chunks).map(member=>{const row=output.coverage!.find(row=>row.key===member.key)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});
       this.saveBatch(batch);
-      this.options.publication?.committed(output.publication);
       for(const member of batch.coverage??[])if(member.state==='needs_owner_input'&&member.question){
         if(!this.ownerQuestions)throw new StoreError('Memory owner question provider unavailable',409);
         member.questionId=this.ownerQuestions.create({job,batchId:batch.id,member,question:member.question});
@@ -1281,7 +1270,6 @@ export class MemoryPipeline {
             return retainFailureContext(new ExecutionFailure('permanent','model_output_capacity'),failureContext(failure));
           }
           if(providerCause)return providerCause;
-          if(error instanceof MemoryProviderError)return retainFailureContext(new ExecutionFailure(error.code==='unknown_result'||error.code==='unavailable'?'blocked':'permanent','memory_provider_'+error.code),failureContext(error));
           if(error instanceof ProviderFailure&&error.details.category==='transient'&&!recoverableProviderFailure(error))return retainFailureContext(new ProviderFailure({category:'permanent',code:error.details.code,retryAfterMs:error.details.retryAfterMs,...(error.details.executionStarted===false?{executionStarted:false as const}:{})},undefined,error.diagnostic),failureContext(error));
           if(error instanceof AgentResponseError&&error.reason==='image_disclosure_disabled')return retainFailureContext(new ExecutionFailure('blocked','image_disclosure_disabled'),failureContext(error));
           if(error instanceof AgentTimeoutError)return retainFailureContext(new ExecutionFailure('permanent','provider_timeout'),failureContext(error));
@@ -1344,7 +1332,7 @@ export class MemoryPipeline {
           // deletion policy must recheck the raw draft, not replay its verdict.
           const extractionPhaseKey=selected?.review===null?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,this.options.memories.deletions.snapshot()])):savedDraftKey;
 
-        type Extracted={result:QueryResult;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string;nativeDraft?:StoredBatch['nativeDraft'];engineDrafts?:MemoryEngineDraftPin[]};
+        type Extracted={result:QueryResult;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
         await yieldTurn();assertGrant();
         // The engine already runs this batch's current input validator.
         const phaseValid=()=>this.engine.isCurrentInputAuthority(batch.id);
@@ -1361,39 +1349,34 @@ export class MemoryPipeline {
             try{
           let cached:QueryResult|undefined;
           if(!observeCurrent(()=>{batch.phase='extract';this.saveBatch(batch);if(this.options.phases.review&&generation===0)cached=this.drafts.get(batch.id,draftKey,Boolean(selected));} ))throw new ExecutionFailure('waiting','interrupted');
-          const nativeContext:MemoryEngineDraftContext={phase:'extract',opId:batch.id+':draft:'+generation,evidenceIds:phaseInput.evidenceIds,checkpointId:batch.id,assertAuthority:validateArtifacts};
-          const cachedNative=Boolean(cached&&batch.nativeDraft?.key===draftKey&&cached.runId===batch.nativeDraft.context.opId);
-          const native=cachedNative?cached:cached?undefined:await this.nativeStages.prepare(phaseInput,nativeContext);
-          if(native&&!cachedNative){const pin=memoryEngineDraftPin(nativeContext);if(!observeCurrent(()=>{batch.nativeDraft={key:draftKey,context:pin};batch.engineDrafts=[...(batch.engineDrafts??[]).filter(item=>item.opId!==pin.opId),pin];this.saveBatch(batch);} ))throw new ExecutionFailure('waiting','interrupted');}
-          let result=native??cached??(generation===0&&workMembers&&contract?this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,()=>this.options.phases.query(phaseInput));
+          let result=cached??(generation===0&&workMembers&&contract?this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,()=>this.options.phases.query(phaseInput));
           attempted=result;
           await yieldTurn();
           stageSignal.throwIfAborted();
           validateArtifacts();
           if(this.options.phases.review){
-              const canonical=!native||selected?.review===null;
-              if(workMembers&&canonical)readMemoryWorkCoverage(result,workMembers);
-              if(canonical)this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,requireAdmission:true,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
-              if(readRanges&&canonical)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
-              if(workMembers&&canonical){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
+              if(workMembers)readMemoryWorkCoverage(result,workMembers);
+              this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,requireAdmission:true,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
+              if(readRanges)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
+              if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
               // Let requests through between output validation and the durable draft write.
               await yieldTurn();
               stageSignal.throwIfAborted();
-              if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);this.drafts.put(batch.id,draftKey,result,Boolean(selected)&&!native);} ))throw new ExecutionFailure('waiting','interrupted');
+              if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);this.drafts.put(batch.id,draftKey,result,Boolean(selected));} ))throw new ExecutionFailure('waiting','interrupted');
 
               }else{
                 const issue=await validateOutput({...result,trace:[]});if(issue)throw new MemoryOutputValidationError(issue.code as import('./memory-validation.js').MemoryOutputValidationCode,'Memory extraction failed host validation',{workContract:contract});
               }
               let reviewReceipt:MemoryReviewReceipt|undefined;
               if(this.options.phases.review&&selected?.review===null){
-                result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,native?'native-engine':'mote',selected.binding));
+                result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,'mote',selected.binding));
                 reviewReceipt=memoryReviewReceipt(result);
                 if(reviewReceipt?.decision!=='not_required')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
               }
               attempted=result;
               // A direct recipe's decision is part of its durable extraction
               // output, so a rolled-back publication reuses the exact receipt.
-              return {result:{...result,trace:[],...retainedMemoryReadReceipt(result)},reviewReceipt,draftOrigin:native?'native-engine':'mote',repair:feedback?.repairInstruction,nativeDraft:batch.nativeDraft,engineDrafts:batch.engineDrafts};
+              return {result:{...result,trace:[],...retainedMemoryReadReceipt(result)},reviewReceipt,draftOrigin:'mote',repair:feedback?.repairInstruction};
             }catch(error){
               if(error instanceof MemoryOutputValidationError){observeCurrent(()=>this.drafts.clear(batch.id));if(attempted)recordFailure(error,attempted,true);if(generation===0){feedback=error;continue;}}
               throw normalizeFailure(error);
@@ -1401,12 +1384,10 @@ export class MemoryPipeline {
           }
           throw new ExecutionFailure('permanent','invalid_model_output');
         }});
-        if(!extracted||typeof extracted.result?.answer!=='string'||!['mote','native-engine'].includes(extracted.draftOrigin))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+        if(!extracted||typeof extracted.result?.answer!=='string'||extracted.draftOrigin!=='mote')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         if(priorModel)this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
-        if(!observeCurrent(()=>{batch.nativeDraft=extracted.nativeDraft;batch.engineDrafts=extracted.engineDrafts;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
         input.question=reviewQuestion+(extracted.repair?'\n\nHost validation rejected the previous output. '+extracted.repair+' Generate a fresh response from the same supplied evidence. No invalid memories have been saved.':'')+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
-        const native=extracted.draftOrigin==='native-engine';
         if(this.options.phases.review&&selected?.review===null){
           reviewReceipt=memoryReviewReceiptSchema.parse(extracted.reviewReceipt);
           if(reviewReceipt.decision!=='not_required'||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
@@ -1419,7 +1400,7 @@ export class MemoryPipeline {
               for(let reviewAttempt=0;reviewAttempt<2;reviewAttempt++){
                 reviewAttemptNumber=reviewAttempt+1;
                 try{
-                  result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!({...input,modelSessionId,signal:stageSignal,traceContext:{...input.traceContext,attempt:batch.attempts},...(resumeReviewFromExtraction?{resumeReviewFromExtraction:true as const}:{})},validDraft,selected?.review,native?'native-engine':'mote',selected?.binding));
+                  result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!({...input,modelSessionId,signal:stageSignal,traceContext:{...input.traceContext,attempt:batch.attempts},...(resumeReviewFromExtraction?{resumeReviewFromExtraction:true as const}:{})},validDraft,selected?.review,'mote',selected?.binding));
                   const failure=await validateOutput({...result,trace:[]});if(failure)throw new MemoryOutputValidationError(failure.code as import('./memory-validation.js').MemoryOutputValidationCode,'Memory review failed host validation',{workContract:contract});
                   // An incomplete text verdict may confuse a referenced original
                   // with this exact target. Let the model reconsider once within
@@ -1459,7 +1440,7 @@ export class MemoryPipeline {
             if(contract&&accounting)observeCurrent(()=>{if(accounting.notAssessed.length)batch.reviewReceipt=reviewReceipt;batch.evaluation={workContract:contract,selectedCandidates:JSON.parse(result.answer).memories.length,assessedTargets:accounting.coverage.filter(row=>row.state==='checked'||row.state==='no_candidates').length,incompleteTargets:accounting.notAssessed.length,reviewRunId:reviewReceipt?.reviewRunId,resultHash:sha256(result.answer),checkedAt:new Date().toISOString()};this.saveBatch(batch);});
             if(accounting?.incomplete)observeCurrent(()=>{batch.coverage=workMembers!.map(member=>{const row=accounting.coverage.find(row=>row.key===member.key);return {...member,state:row?.state==='needs_context'?'needs_context':row?.state==='incomplete'?'incomplete':'pending',reason:row?.reason,contextRefs:row?.contextRefs};});this.saveBatch(batch);});
             if(contract&&accounting?.notAssessed.length)throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
-            if(accounting&&!accounting.missing.length&&(accounting.needsOwnerInput.length||this.ownerQuestions&&accounting.coverage.some(row=>row.state==='needs_context')))return {workContract:this.workContract(job,batch),engineDrafts:batch.engineDrafts,coverage:accounting.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
+            if(accounting&&!accounting.missing.length&&(accounting.needsOwnerInput.length||this.ownerQuestions&&accounting.coverage.some(row=>row.state==='needs_context')))return {workContract:this.workContract(job,batch),coverage:accounting.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
             if(accounting?.coverage.some(row=>row.state==='needs_context')){
               if(!this.feedbackPlanner||(batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
               const request=this.feedbackRequest(job,batch,workMembers!,accounting.coverage);
@@ -1468,12 +1449,11 @@ export class MemoryPipeline {
               if(!observeCurrent(()=>{batch.feedbackWorkId=feedbackPlan.workId;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
               if(!feedbackPlan.groups.length)throw new ExecutionFailure('blocked','memory_context_required');
               if(!validMemoryFeedbackPlan(request,feedbackPlan.groups))throw new ExecutionFailure('blocked','memory_context_required');
-              return {workContract:this.workContract(job,batch),engineDrafts:batch.engineDrafts,feedbackPlan,coverage:accounting.coverage,result,model,profile:profile.id,skillVersion:batch.skillVersion??job.skillVersion,ranges,chunks};
+              return {workContract:this.workContract(job,batch),feedbackPlan,coverage:accounting.coverage,result,model,profile:profile.id,skillVersion:batch.skillVersion??job.skillVersion,ranges,chunks};
             }
             if(accounting?.incomplete)throw new ExecutionFailure('permanent','memory_evaluation_incomplete');
-            return {workContract:this.workContract(job,batch),engineDrafts:batch.engineDrafts,coverage:accounting?.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
+            return {workContract:this.workContract(job,batch),coverage:accounting?.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
     }catch(error){
-      if(error instanceof MemoryProviderError)throw error;
       if(error instanceof AgentResponseError&&['output_limit','response_too_large'].includes(error.reason))throw new ExecutionFailure('permanent','model_output_capacity');
       // Only typed transport facts use the shared bounded recovery. The generic
       // provider_failed fallback does not establish that replay is safe/useful.
@@ -1485,13 +1465,11 @@ export class MemoryPipeline {
   }
   close(){return this.closing??=this.dispose();}
   private async dispose(){
-    this.closed=true;this.quiescing=true;this.nativeRuntime.stop();
-    try{
-      if(this.owned)await this.engine.close();else if(!this.engine.closed){for(const id of this.active.keys())for(const step of this.steps(id))this.engine.cancel(step);}
-      this.settle();await Promise.allSettled([...this.active.values()]);
-      const stopped=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));
-      const errors=stopped.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
-      if(errors.length)throw new AggregateError(errors,'Memory handler disposal failed');
-    }finally{await this.nativeRuntime.close();}
+    this.closed=true;this.quiescing=true;
+    if(this.owned)await this.engine.close();else if(!this.engine.closed){for(const id of this.active.keys())for(const step of this.steps(id))this.engine.cancel(step);}
+    this.settle();await Promise.allSettled([...this.active.values()]);
+    const stopped=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));
+    const errors=stopped.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
+    if(errors.length)throw new AggregateError(errors,'Memory handler disposal failed');
   }
 }

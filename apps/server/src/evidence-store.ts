@@ -15,6 +15,7 @@ import {textSearch} from './text-search.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSchema,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
+import {retireLegacyExternalMemoryStorage} from './plugins/memory-private-storage.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
@@ -109,6 +110,7 @@ export class EvidenceStore {
     this.archive=new EvidenceArchive(this);
     this.ledger=new StorageLedger(this.db,['blobs','file_blobs','file_objects'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
+    if(priorTable)retireLegacyExternalMemoryStorage(this.db);
     installTaskRecords(this);
     installAssistantCards(this);
     installAssistantCommitments(this);

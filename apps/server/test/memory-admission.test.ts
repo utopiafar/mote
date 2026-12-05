@@ -79,14 +79,11 @@ test('bounded automatic source rounds keep draining with current extraction sett
  now+=6*3600000;await l.tick();await l.tick();assert.equal(l.view().extensions[0].cursor,7);
 });
 
-test('owner HTTP mutations consume their own publication port while stage consumers retain only reviewed publication methods',async t=>{
+test('owner HTTP mutations consume the local owner publication port with auth and version checks',async t=>{
  const {buildApp}=await import('../src/app.js');
  const directory=mkdtempSync(join(tmpdir(),'mote-owner-publication-port-')),token='generated-owner-publication-port';
  const node=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}},{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No model belongs in this generated owner command');},close:async()=>{}}});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
- const publication=node.memoryPublication;
- const stage:import('../src/plugins/memory-publication-contract.js').MemoryStagePublication={retainedOutput:publication.retainedOutput.bind(publication),retainOutput:publication.retainOutput.bind(publication),stageExtract:publication.stageExtract.bind(publication),assert:publication.assert.bind(publication),committed:publication.committed.bind(publication)};
- Object.defineProperty(node.memoryPipeline,'publication',{get:()=>stage});
  const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Afternoon meetings only'});
  const proposed=node.memories.extract(fixtureMemoryResult(node.memories,result(id)),'generated').items[0];
  const headers={authorization:'Bearer '+token};
@@ -98,6 +95,6 @@ test('owner HTTP mutations consume their own publication port while stage consum
  assert.equal(corrected.statusCode,200,corrected.body);assert.equal(corrected.json().model,'owner');assert.equal(node.memories.get(proposed.id).supersededBy,corrected.json().id);
  const stale=await node.app.inject({method:'POST',url:'/api/memories/'+proposed.id+'/correct',headers,payload:{version:proposed.version,title:'Generated stale change',statement:'Stale reply',uncertainty:'Generated fixture'}});assert.equal(stale.statusCode,409);
  const deleted=await node.app.inject({method:'DELETE',url:'/api/memories/'+corrected.json().id,headers});
- assert.equal(deleted.statusCode,200,deleted.body);assert.deepEqual(deleted.json(),{deleted:1,externalErase:'acknowledged',physicalEraseVerified:false});
- const repeated=await node.app.inject({method:'DELETE',url:'/api/memories/'+corrected.json().id,headers});assert.equal(repeated.statusCode,200,repeated.body);assert.deepEqual(repeated.json(),{deleted:0,externalErase:'acknowledged',physicalEraseVerified:false});
+ assert.equal(deleted.statusCode,200,deleted.body);assert.deepEqual(deleted.json(),{deleted:1});
+ const repeated=await node.app.inject({method:'DELETE',url:'/api/memories/'+corrected.json().id,headers});assert.equal(repeated.statusCode,200,repeated.body);assert.deepEqual(repeated.json(),{deleted:0});
 });

@@ -3,8 +3,7 @@ import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/c
 import type {HostPluginContext} from '@mote/plugin-host';
 import {MemoryStore} from '../memory.js';
 import {memoryStorageSchema} from '../memory-storage-schema.js';
-import {memorySchema} from '../memory-schema.js';
-import {memoryBodyDigest,memoryProviderKey} from '../memory-provider-contract.js';
+import {memoryBodyDigest,memorySchema} from '../memory-schema.js';
 import {StoreError} from '../evidence-store.js';
 import {centralServices} from './central-contracts.js';
 import type {MemoryRecordHostState,MemoryRecordRead,MemoryRecordSnapshot,MemoryRecordSnapshots} from '../evidence-read-ports.js';
@@ -89,7 +88,6 @@ export function createMemoryRecordRepository(store:MemoryStore['store']){
       retainedAt:new Date().toISOString(),
       ids:Object.freeze(records.map(record=>record.id)),
       records:Object.freeze(Object.fromEntries(records.map(record=>[record.id,record]))),
-      keys:Object.freeze(Object.fromEntries(records.map(record=>[record.id,memoryProviderKey(record)]))),
       digests:Object.freeze(Object.fromEntries(records.map(record=>[record.id,memoryBodyDigest(record)]))),
       hostStates:Object.freeze(Object.fromEntries(records.map(record=>[record.id,{status:record.status,...(record.staleReason===undefined?{}:{staleReason:record.staleReason}),...(record.updatedAt===undefined?{}:{updatedAt:record.updatedAt})} satisfies MemoryRecordHostState]))),
       release(){if(released)return;released=true;retained.delete(value);},

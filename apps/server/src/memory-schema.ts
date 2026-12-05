@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {fileIndexSchema,fileEvidenceSchema,memoryScopeRefSchema,attributionContextSchema,imageViewSchema} from '@mote/shared';
 import {memoryRecipeBindingSchema,memoryStrategyPinSchema,memoryIntegrationBindingSchema} from './memory-strategy-contract.js';
@@ -56,3 +57,5 @@ export const memorySchema=z.object({
 export type Memory=z.infer<typeof memorySchema>;
 export type MemoryEvidence=z.infer<typeof memoryEvidenceSchema>;
 export type EvidenceRange={id:string;offset:number;length:number};
+/** Host validity and its update time can change without advancing a body revision. */
+export function memoryBodyDigest(memory:Memory):string{const {status:_,staleReason:__,updatedAt:___,...body}=memorySchema.parse(memory);return createHash('sha256').update(JSON.stringify(body)).digest('hex');}

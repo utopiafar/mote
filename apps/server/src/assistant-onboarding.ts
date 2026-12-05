@@ -219,7 +219,6 @@ export class AssistantOnboarding {
    const ids=pin.kind==='source-item'?[pin.captureId]:pin.kind==='archive-group'?[]:view.disclosureDependencies.ids;
    return [{material,selection:{pin} satisfies Selection,ids}];
   });
-  if(selections.length)this.memory.assertNewManualWork();
   const plan:Plan={input,scope,sourcePins,skippedSources,identities:selections.map(({material})=>sha256(material.ref)),connections:this.connections()};
   const task=this.transaction(()=>{
    const task=this.tasks.create({operationId:requestId,requestId,kind:'assistant.onboarding',input:{},

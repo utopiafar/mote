@@ -11,7 +11,7 @@ import {ConnectorError,type ConnectorConfig,type ConnectorContext} from './types
 
 export interface McpReadContext {
  sources:Pick<SourceStore,'getSource'|'getItem'|'listSources'>;
- reader:Pick<EvidenceReader,'queryPage'|'fileCatalog'|'memorySnapshot'|'retainMemorySnapshot'|'releaseMemorySnapshot'>;
+ reader:Pick<EvidenceReader,'queryPage'|'fileCatalog'>;
  queryReader(currentGrantContext:()=>object|undefined):ContextReader;
  context:Pick<ContextQuery,'readAsync'|'status'>;
  materials?:Pick<MaterialStore,'get'>;
@@ -40,7 +40,7 @@ export function mcpContext(context:ConnectorContext):McpContext {
  const query=context.contextQuery??createContextQuery(store,sources,reader);
  const diagnostics=new ServerDiagnostics({directory:config.dataDir,enabled:false});
  const read:McpReadContext={sources:{getSource:sources.getSource.bind(sources),getItem:sources.getItem.bind(sources),listSources:sources.listSources.bind(sources)},
-  reader:{queryPage:reader.queryPage.bind(reader),fileCatalog:reader.fileCatalog.bind(reader),memorySnapshot:reader.memorySnapshot.bind(reader),retainMemorySnapshot:reader.retainMemorySnapshot.bind(reader),releaseMemorySnapshot:reader.releaseMemorySnapshot.bind(reader)},
+  reader:{queryPage:reader.queryPage.bind(reader),fileCatalog:reader.fileCatalog.bind(reader)},
   queryReader:currentGrantContext=>reader.agent({diagnostics,currentGrantContext}),context:{readAsync:query.readAsync.bind(query),status:query.status.bind(query)},
   ...(materials?{materials:{get:materials.get.bind(materials)}}:{}),activity:{activity:store.activity.bind(store),mediaActivity:store.mediaActivity.bind(store)},
   assertFileCatalogSource:sourceId=>{

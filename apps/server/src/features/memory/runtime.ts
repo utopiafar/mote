@@ -84,7 +84,6 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
     child.get('/api/memory-jobs/:id',async req=>dependencies.pipeline().get(jobId(req.params)));
     child.post('/api/memory-jobs',async(req,reply)=>{
       const pipeline=dependencies.pipeline();
-      pipeline.assertNewManualWork();
       const scope=z.object({...scopeFields,sourceId:sourceIdSchema.optional(),contextTime:z.string().datetime({offset:true}).optional(),recipes:z.array(memoryStrategyRefSchema).min(1).max(10).optional(),modelProfileId:modelProfileIdSchema.optional(),evidenceIds:z.array(z.string().uuid()).min(1).max(20000).optional()}).strict().refine(validRange,{message:'Invalid time range'}).parse(req.body??{});
       const profile=dependencies.modelSettings.select('memory',scope.modelProfileId);
       const policy=new EvidenceExposurePolicy();

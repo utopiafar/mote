@@ -3,52 +3,6 @@ import type {EvidenceStore as Store} from '../evidence-store.js';
 import {LEGACY_ENCRYPTION_ERROR} from '../private-storage.js';
 import type {MemoryJob,MemoryBatch} from '../memory-pipeline.js';
 
-import type {MemoryPublicationDependencies} from './memory-publication-contract.js';
-/** Dependency routing is explicit host metadata, never an interpretation of
- * model prose. Persisted triggers also run in maintenance-only Store processes. */
-export function installMemoryPublicationRetirement(store:Store){
- const db=store.db;
- db.exec(`CREATE TABLE IF NOT EXISTS memory_publication_dependencies(operation_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('evidence','memory')),dependency_id TEXT NOT NULL,PRIMARY KEY(operation_id,kind,dependency_id));
- CREATE INDEX IF NOT EXISTS memory_publication_original_dependencies ON memory_publication_dependencies(kind,dependency_id,operation_id);
- CREATE TABLE IF NOT EXISTS memory_publication_retirements(operation_id TEXT PRIMARY KEY);
- DROP TRIGGER IF EXISTS memory_publication_original_retired_insert;
- CREATE TRIGGER memory_publication_original_retired_insert AFTER INSERT ON memory_provider_evidence_revocations BEGIN
-  INSERT INTO memory_publication_retirements SELECT operation_id FROM memory_publication_dependencies d WHERE kind='evidence' AND dependency_id=json_extract(new.json,'$.evidenceId') AND NOT EXISTS(SELECT 1 FROM memory_publication_retirements r WHERE r.operation_id=d.operation_id);
- END;
- DROP TRIGGER IF EXISTS memory_publication_original_retired_update;
- CREATE TRIGGER memory_publication_original_retired_update AFTER UPDATE OF generation,json ON memory_provider_evidence_revocations WHEN new.generation!=old.generation OR new.json!=old.json BEGIN
-  INSERT INTO memory_publication_retirements SELECT operation_id FROM memory_publication_dependencies d WHERE kind='evidence' AND dependency_id=json_extract(new.json,'$.evidenceId') AND NOT EXISTS(SELECT 1 FROM memory_publication_retirements r WHERE r.operation_id=d.operation_id);
- END;
- DROP TRIGGER IF EXISTS memory_publication_memory_retired;
- CREATE TRIGGER memory_publication_memory_retired BEFORE DELETE ON memories BEGIN
-  INSERT INTO memory_publication_retirements SELECT operation_id FROM memory_publication_dependencies d WHERE kind='memory' AND dependency_id=old.id AND NOT EXISTS(SELECT 1 FROM memory_publication_retirements r WHERE r.operation_id=d.operation_id);
- END;
- DROP TRIGGER IF EXISTS memory_publication_operation_retired;
- CREATE TRIGGER memory_publication_operation_retired AFTER INSERT ON memory_publication_retirements BEGIN
-  UPDATE memory_provider_writes SET json=json_set(json_remove(json,'$.memory'),'$.privateRetired',json('true'),'$.hostPublished',json(CASE WHEN coalesce(json_extract(json,'$.hostPublished'),0)=1 OR EXISTS(SELECT 1 FROM memory_publications p WHERE p.id=new.operation_id AND p.state='committed') OR EXISTS(SELECT 1 FROM memory_owner_mutations m WHERE m.id=new.operation_id AND m.state='committed') OR (EXISTS(SELECT 1 FROM memory_plan_binding b WHERE json_extract(b.json,'$.namespace')=json_extract(memory_provider_writes.json,'$.namespace')) AND EXISTS(SELECT 1 FROM memories m WHERE m.id=json_extract(memory_provider_writes.json,'$.key.memoryId') AND json_extract(m.json,'$.version')=json_extract(memory_provider_writes.json,'$.key.version') AND json_extract(m.json,'$.fingerprint')=json_extract(memory_provider_writes.json,'$.key.fingerprint'))) THEN 'true' ELSE 'false' END)) WHERE parent_id=new.operation_id;
-  UPDATE memory_publications SET json=json_set(json_remove(json,'$.prepared'),'$.privateRetired',json('true')),state='retired' WHERE id=new.operation_id;
-  UPDATE memory_publication_outputs SET json='{"privateRetired":true}' WHERE id=new.operation_id;
-  UPDATE memory_owner_mutations SET json=json_set(json_remove(json,'$.before','$.result','$.changed'),'$.privateRetired',json('true')),state='retired' WHERE id=new.operation_id;
- END;`);
- // A held worker/transport can finish after the retirement transaction. Never
- // let a later INSERT or saved in-memory JSON restore those exact operations.
- for(const [table,id,body,state] of [
-  ['memory_provider_writes','new.parent_id',"json_set(json_remove(new.json,'$.memory'),'$.privateRetired',json('true'))",''],
-  ['memory_publications','new.id',"json_set(json_remove(new.json,'$.prepared'),'$.privateRetired',json('true'))",",state='retired'"],
-  ['memory_publication_outputs','new.id',"'{\"privateRetired\":true}'",''],
-  ['memory_owner_mutations','new.id',"json_set(json_remove(new.json,'$.before','$.result','$.changed'),'$.privateRetired',json('true'))",",state='retired'"],
- ] as const)for(const event of ['INSERT','UPDATE OF json'] as const)db.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_private_retired_${event==='INSERT'?'insert':'update'} AFTER ${event} ON ${table}
-  WHEN coalesce(json_extract(new.json,'$.privateRetired'),0)!=1 AND EXISTS(SELECT 1 FROM memory_publication_retirements WHERE operation_id=${id}) BEGIN
-   UPDATE ${table} SET json=${body}${state} WHERE id=new.id;
-  END;`);
-}
-export function registerMemoryPublicationDependencies(store:Store,operationId:string,dependencies:MemoryPublicationDependencies){
- const insert=store.db.prepare('INSERT OR IGNORE INTO memory_publication_dependencies VALUES(?,?,?)');
- const exists=store.db.prepare('SELECT 1 FROM memory_publication_dependencies WHERE operation_id=? AND kind=? AND dependency_id=?');
- for(const [kind,ids] of [['evidence',dependencies.evidenceIds],['memory',dependencies.memoryIds]] as const)for(const id of new Set(ids??[])){if(exists.get(operationId,kind,id))continue;insert.run(operationId,kind,id);}
-}
-export function memoryPublicationRetired(store:Store,operationId:string){return Boolean(store.db.prepare('SELECT 1 FROM memory_publication_retirements WHERE operation_id=?').get(operationId));}
-
 export function encodeMemoryPrivate(_store:Store,value:unknown):string {return JSON.stringify(value);}
 export function decodeMemoryPrivate<T>(_store:Store,value:string):T {
  if(value.startsWith('aes:'))throw new Error(LEGACY_ENCRYPTION_ERROR);
@@ -80,10 +34,82 @@ export function encodeMemoryBatch(_store:Store,batch:MemoryBatch,retired=false):
  if(retired){value.coverage?.forEach(stripCoverageProse);delete value.workerGoal;delete value.workerInstruction;value.privateRetired=true;}
  return JSON.stringify(value);
 }
+const RETIRED_EXTERNAL_MEMORY_TRIGGERS=[
+ 'memory_publication_original_retired_insert',
+ 'memory_publication_original_retired_update',
+ 'memory_publication_memory_retired',
+ 'memory_publication_operation_retired',
+ 'memory_provider_writes_private_retired_insert',
+ 'memory_provider_writes_private_retired_update',
+ 'memory_publications_private_retired_insert',
+ 'memory_publications_private_retired_update',
+ 'memory_publication_outputs_private_retired_insert',
+ 'memory_publication_outputs_private_retired_update',
+ 'memory_owner_mutations_private_retired_insert',
+ 'memory_owner_mutations_private_retired_update',
+] as const;
+
+const RETIRED_EXTERNAL_MEMORY_INDEXES=[
+ 'memory_engine_stage_checkpoint',
+ 'memory_publication_original_dependencies',
+] as const;
+
+// Drop child tables before parent tables (never touch memory_provider_evidence_revocations,
+// which is actively used for local original-release tracking).
+const RETIRED_EXTERNAL_MEMORY_TABLES=[
+ 'memory_publication_dependencies',
+ 'memory_publication_outputs',
+ 'memory_publication_retirements',
+ 'memory_provider_writes',
+ 'memory_provider_erases',
+ 'memory_provider_receipts',
+ 'memory_provider_configurations',
+ 'memory_owner_mutations',
+ 'memory_publications',
+ 'memory_binding_commands',
+ 'memory_preparation',
+ 'memory_plan_binding',
+ 'memory_engine_stage_cleanups',
+ 'memory_engine_stage_drafts',
+ 'memory_engine_stage_checkpoint',
+] as const;
+
+/** Idempotently drops retired external-memory-provider triggers, indexes, tables,
+ * and storage meters on upgraded epoch-7 vaults, zeroing freed SQLite pages so
+ * retired private payloads cannot linger after deletion or leak into backups. */
+export function retireLegacyExternalMemoryStorage(db:Pick<Store['db'],'exec'|'prepare'|'isTransaction'>){
+ const tablePlaceholders=RETIRED_EXTERNAL_MEMORY_TABLES.map(()=>'?').join(',');
+ const triggerPlaceholders=RETIRED_EXTERNAL_MEMORY_TRIGGERS.map(()=>'?').join(',');
+ const hasLegacy=db.prepare(
+  `SELECT 1 FROM sqlite_master WHERE (type='table' AND name IN (${tablePlaceholders})) OR (type='trigger' AND name IN (${triggerPlaceholders})) LIMIT 1`,
+ ).get(...RETIRED_EXTERNAL_MEMORY_TABLES,...RETIRED_EXTERNAL_MEMORY_TRIGGERS);
+ if(!hasLegacy)return false;
+ const previousSecureDelete=Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0);
+ const own=!db.isTransaction;
+ try{
+  db.exec('PRAGMA secure_delete=ON');
+  if(own)db.exec('BEGIN IMMEDIATE');
+  for(const trigger of RETIRED_EXTERNAL_MEMORY_TRIGGERS)db.exec(`DROP TRIGGER IF EXISTS "${trigger}"`);
+  for(const index of RETIRED_EXTERNAL_MEMORY_INDEXES)db.exec(`DROP INDEX IF EXISTS "${index}"`);
+  for(const table of RETIRED_EXTERNAL_MEMORY_TABLES)db.exec(`DROP TABLE IF EXISTS "${table}"`);
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get()){
+   db.prepare(`DELETE FROM storage_ledger_meters WHERE name IN (${tablePlaceholders})`).run(...RETIRED_EXTERNAL_MEMORY_TABLES);
+  }
+  if(own)db.exec('COMMIT');
+  return true;
+ }catch(error){
+  if(own&&db.isTransaction)db.exec('ROLLBACK');
+  throw error;
+ }finally{
+  if(!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+ }
+}
+
 /** Purge private prose in the same transaction as evidence invalidation.
  * Retired markers prevent a late in-memory save from restoring removed prose. */
 export function installMemoryPrivateRetirement(store:Store){
  const db=store.db;
+ retireLegacyExternalMemoryStorage(db);
  db.exec(`DROP TRIGGER IF EXISTS memory_private_batch_retired;
  CREATE TRIGGER memory_private_batch_retired AFTER UPDATE OF json ON memory_batches
  WHEN json_extract(new.json,'$.status')='invalidated' AND coalesce(json_extract(new.json,'$.privateRetired'),0)!=1 BEGIN

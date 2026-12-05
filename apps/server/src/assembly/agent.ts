@@ -56,8 +56,6 @@ export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDepe
   /** Late-bound: perception is assembled after the runtime host and its gate is
    * only read inside admitted agent work. */
   readonly allowQueryImages:()=>boolean;
-  readonly observeMemory:<T>(input:QueryInput|undefined,name:ObservationName,work:()=>T)=>T;
-  readonly evidenceReader:Pick<EvidenceReader,'retainMemorySnapshot'|'releaseMemorySnapshot'>;
   /** Test injection wraps a supplied agent with the deployment profile identity. */
   readonly agent?:QueryAgent;
 }
@@ -75,8 +73,7 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
       createModelAgent:dependencies.createModelAgent,authorization:dependencies.authorization,admission:dependencies.admission,
       runModelFor:dependencies.runModelFor,authorizeModelRequest:dependencies.authorizeModelRequest,assertPurpose:dependencies.assertPurpose,assertEvidence:dependencies.assertEvidence,assertEvidenceAsync:dependencies.assertEvidenceAsync,pinEvidence:dependencies.pinEvidence,
       modelContext:dependencies.modelContext,modelOperation:dependencies.modelOperation,archiveImagesEnabled:dependencies.allowQueryImages,
-      retainSnapshot:input=>dependencies.observeMemory(input,'catalog_snapshot',()=>dependencies.evidenceReader.retainMemorySnapshot(input)),
-      releaseSnapshot:input=>dependencies.evidenceReader.releaseMemorySnapshot(input),agentStarted:()=>dependencies.queryAccounting.getStore()?.agentStarted(),
+      agentStarted:()=>dependencies.queryAccounting.getStore()?.agentStarted(),
       toolStatistics:dependencies.toolStatistics,
       recordTiming:(input,timing)=>diagnostics.record('agent.fragment_timing',{jobId:input.traceContext?.jobId,batchId:input.traceContext?.batchId,unit:'agent_fragment',...timing},'info'),
     },

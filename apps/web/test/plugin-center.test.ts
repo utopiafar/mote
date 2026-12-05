@@ -18,14 +18,13 @@ const {PluginCenter}=await import('../src/plugins/plugin-center/index.js');
 const tick=()=>new Promise(resolve=>setTimeout(resolve,15));
 const bindingPath='/api/memory-spaces/default/binding';
 const source={repository:'https://github.com/generated-fixture/mote-compatible',tag:'generated-test-release',commit:'generated-test-commit',digest:'generated-test-digest'};
-const packageFixture:PluginPackageView={id:'generated-package',name:'Generated test adapter',version:'fixture-1',source,runtime:'worker',state:'installed',desired:false,observed:'disabled',issues:[],instanceIds:[],allowedActions:['configure','uninstall']};
-const instanceFixture:PluginInstanceView={id:'generated-instance',packageId:packageFixture.id,name:'Generated test instance',revision:1,scope:'default',configurationSchema:[{id:'serviceReference',label:'Generated service reference',type:'text',required:true},{id:'secretReference',label:'Generated credential reference',type:'secret-reference'}],configuration:{},secretStatus:{},capabilities:[{id:'memory.repository',state:'unknown',reason:'Generated verification pending'}],desired:false,observed:'unconfigured',issues:[],allowedActions:['configure','check']};
-const builtin:MemoryPlanView={id:'builtin',name:'Built-in fixture plan',mode:'modules',modules:[],capabilities:[{id:'memory.repository',state:'verified'}],available:true,allowedActions:['prepare']};
-const candidate:MemoryPlanView={id:'generated-plan',name:'Generated candidate plan',mode:'modules',instanceId:instanceFixture.id,modules:[],capabilities:[{id:'memory.repository',state:'verified'},{id:'memory.retrieval',state:'verified'}],available:true,allowedActions:['prepare']};
-const preview:PluginReleasePreview={id:'private-preview',name:packageFixture.name,version:packageFixture.version,source,runtime:'worker',restartRequired:false,capabilities:[{id:'memory.repository',state:'unknown'}],dependencies:[],access:['Generated authorized scope only'],issues:[],installable:true};
+const packageFixture:PluginPackageView={id:'generated-package',name:'Generated test adapter',version:'fixture-1',source,runtime:'service',state:'installed',desired:false,observed:'disabled',issues:[],instanceIds:[],allowedActions:['configure','uninstall']};
+const instanceFixture:PluginInstanceView={id:'generated-instance',packageId:packageFixture.id,name:'Generated test instance',revision:1,scope:'default',configurationSchema:[{id:'serviceReference',label:'Generated service reference',type:'text',required:true},{id:'secretReference',label:'Generated credential reference',type:'secret-reference'}],configuration:{},secretStatus:{},capabilities:[{id:'source.connector',state:'unknown',reason:'Generated verification pending'}],desired:false,observed:'unconfigured',issues:[],allowedActions:['configure','check']};
+const builtin:MemoryPlanView={id:'builtin',name:'Built-in fixture plan',mode:'modules',modules:[],capabilities:[],available:true,allowedActions:[]};
+const preview:PluginReleasePreview={id:'private-preview',name:packageFixture.name,version:packageFixture.version,source,runtime:'service',restartRequired:false,capabilities:[{id:'source.connector',state:'unknown'}],dependencies:[],access:['Generated authorized scope only'],issues:[],installable:true};
 function fixtures(){
- const plugins:PluginCenterView={revision:1,installation:{supported:true,runtime:'worker',restartRequired:false},packages:[],instances:[],catalog:[{repository:source.repository,tag:source.tag,name:'Generated repository fixture',description:'Test fixture only',group:'memory',runtime:'worker'}],sourceContributions:[]};
- const binding:MemoryBindingView={revision:1,generation:4,mode:'modules',modules:[],activePlan:structuredClone(builtin),plans:[structuredClone(builtin),structuredClone(candidate),{...structuredClone(candidate),id:'unverified-engine',name:'Generated unverified engine',mode:'engine',available:false,reason:'Generated isolation contract is not proven',capabilities:[{id:'memory.engine',state:'unknown'}],allowedActions:[]}],admission:{desired:true,state:'enabled',generation:4,queued:2,running:1,checkpointed:0,resultUnknown:0},allowedActions:['pause','stop','prepare']};
+ const plugins:PluginCenterView={revision:1,installation:{supported:true,runtime:'service',restartRequired:false},packages:[],instances:[],catalog:[{repository:source.repository,tag:source.tag,name:'Generated repository fixture',description:'Test fixture only',group:'connectors',runtime:'service'}],sourceContributions:[]};
+ const binding:MemoryBindingView={revision:1,generation:4,mode:'modules',modules:[],activePlan:structuredClone(builtin),plans:[structuredClone(builtin)],admission:{desired:true,state:'enabled',generation:4,queued:2,running:1,checkpointed:0,resultUnknown:0},allowedActions:['pause','stop']};
  return {plugins,binding};
 }
 function button(host:Element,name:string){const found=[...host.querySelectorAll<HTMLButtonElement>('button')].find(element=>element.textContent===name||element.getAttribute('aria-label')===name);assert.ok(found,`button ${name}`);return found;}
@@ -81,22 +80,6 @@ test('ordinary pause shows authorized task drainage, immediate stop is separate,
  assert.equal(calls.at(-1)!.path,bindingPath+'/stop');assert.match(element.textContent??'',/外部结果仍待确认/);assert.equal(binding.admission.resultUnknown,1);
  await act(async()=>{element.querySelector<HTMLButtonElement>('[role=switch]')!.click();await tick();});
  assert.equal(calls.at(-1)!.path,bindingPath+'/resume');assert.equal('scope' in calls.at(-1)!.body,false,'resume never submits historical scope');assert.ok(element.textContent?.includes('当前准入代次 5'));
-});
-
-test('replacement separates scope and fee acknowledgement, preparation, verification, retry and activation; unknown engines remain blocked',async t=>{
- const {plugins,binding}=fixtures(),calls:{path:string;body:Record<string,unknown>}[]=[];
- const api={request:async(path:string,init?:RequestInit)=>{if(!init?.method)return readFixture(path,plugins,binding);const body=JSON.parse(String(init.body));calls.push({path,body});assert.equal(body.expectedRevision,binding.revision);binding.revision++;
-  if(path.endsWith('/prepare'))binding.preparation={operationId:'generated-preparation',targetPlanId:candidate.id,scope:body.scope,state:'failed',phase:'copy',kind:'content-migration',checks:[{id:'content-and-tombstones',state:'unknown'}],oldAdmissionFrozen:false,tail:3,usageUnknown:true,error:'memory_preparation_requires_attention',allowedActions:['retry','cancel']};
-  if(path.endsWith('/retry')){assert.equal(body.preparationId,'generated-preparation');binding.preparation!.state='verified';binding.preparation!.phase='generated-tail-verified';binding.preparation!.oldAdmissionFrozen=true;binding.preparation!.tail=0;binding.preparation!.checks=[{id:'old-authorized-tail-drained',state:'verified'},{id:'content-and-tombstones',state:'verified'}];binding.preparation!.allowedActions=['activate','cancel'];binding.allowedActions=['pause','stop','activate'];}
-  if(path.endsWith('/activate')){assert.equal(body.preparationId,'generated-preparation');binding.activePlan=structuredClone(candidate);binding.generation++;binding.preparation!.state='applied';binding.preparation!.allowedActions=[];binding.allowedActions=['pause','stop','prepare'];}
-  return structuredClone(binding);
- }} as unknown as Api;
- const {element}=await mount(t,api,'#/system/models?category=memory','memory');
- const unknown=[...element.querySelectorAll('.plugin-plan')].find(plan=>plan.textContent?.includes('Generated unverified engine'))!;assert.equal(unknown.querySelector<HTMLButtonElement>('button')!.disabled,true);assert.ok(unknown.textContent?.includes('not proven'));
- await click(element,'预览更换');const prepare=element.querySelector('[role=dialog]')!;assert.equal(button(prepare,'开始准备').disabled,true);await act(async()=>prepare.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());await click(prepare,'开始准备');
- assert.equal(calls[0].body.feeAcknowledged,true);assert.equal(calls[0].body.scope,'default');assert.equal(binding.activePlan.id,builtin.id);assert.ok(element.textContent?.includes('准备失败'));assert.ok(element.querySelector('.plugin-preparation [role=alert]')?.textContent?.includes('准备未完成'));assert.doesNotMatch(element.querySelector('.plugin-preparation')!.textContent!,/memory_preparation_requires_attention|当前阶段：copy/);assert.equal(element.textContent?.includes('设为当前方案'),false);
- await click(element,'重试准备');assert.ok(element.textContent?.includes('核验通过 · 尚未生效'));assert.ok(element.textContent?.includes('旧方案已冻结新增写入'));assert.ok(element.textContent?.includes('待核对尾部任务：0'));assert.equal(binding.activePlan.id,builtin.id);assert.equal(element.querySelector('.plugin-preparation [role=alert]'),null,'a verified retry does not display the previous failed attempt as a current error');
- await click(element,'设为当前方案');assert.equal(binding.activePlan.id,candidate.id);assert.equal(binding.generation,5);
 });
 
 test('owner revision conflicts reload actual state and never silently retry; dialogs restore the triggering control',async t=>{
@@ -173,7 +156,7 @@ test('official catalog is the discover surface and has no free-form GitHub insta
  assert.equal(element.querySelector('.plugin-quick-add'),null,'discover has no fixed recipe quick-add area');
  assert.equal(element.querySelector('.plugin-discovery'),null,'GitHub form is not on the official catalog surface');
  assert.doesNotMatch(element.textContent!,/常用插件快捷添加/);
- assert.match(element.textContent!,/Memory 方案/);
+ assert.match(element.textContent!,/连接器/);
  assert.match(element.textContent!,/Generated repository fixture/);
  assert.equal(button(element,'预览并安装').disabled,false);
  assert.ok(element.querySelector('a[href="#/system/diagnostics"]'),'points owners to Runtime and diagnostics for GitHub install');

@@ -67,9 +67,7 @@ test('Web Memory settings, recipes, integrations and job pages keep their real H
   }
 });
 
-/** [M] Publication is one owner. Disabling its activation fences the owner
- * writes while the separate Memory read owners keep serving the same mounted routes. */
-test('disabling the publication plugin returns 503 for write routes while Memory reads remain available',async t=>{
+test('owner publish, correct, and delete routes write directly to local Memory storage while reads remain available',async t=>{
   const {node,request}=await open(t);
   const at='2026-10-12T00:00:00Z',evidenceId=randomUUID();
   await node.store.ingest({id:evidenceId,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:at,durationMs:0,appId:'generated',appName:'Generated',ocrText:'Generated Memory route evidence.',privacy:{excluded:false,redacted:false,mode:'none'}});
@@ -77,24 +75,21 @@ test('disabling the publication plugin returns 503 for write routes while Memory
   node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,at,JSON.stringify(memory));
   node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memory.id,evidenceId);
 
-  node.memoryPublicationService.quiesce('disabled');
-  for(const [method,url,payload] of [
-    ['POST','/api/memories/'+memory.id+'/publish',{}],
-    ['POST','/api/memories/'+memory.id+'/correct',{version:1,title:'Generated corrected route',statement:'Generated corrected body.'}],
-    ['DELETE','/api/memories/'+memory.id,undefined],
-    ['POST','/api/memories/extract',{}],
-  ] as const){
-    const response=await request(method,url,payload);
-    assert.equal(response.statusCode,503,`${method} ${url}: ${response.body}`);
-  }
-  for(const url of ['/api/memory-settings','/api/memory-recipes','/api/memory-integration-settings','/api/memory-jobs']){
-    const response=await request('GET',url);
-    assert.equal(response.statusCode,200,`${url}: ${response.body}`);
-  }
-
-  node.memoryPublicationService.start();
   const published=await request('POST','/api/memories/'+memory.id+'/publish',{});
   assert.equal(published.statusCode,200,published.body);
   assert.equal(published.json().id,memory.id);
   assert.equal(published.json().status,'published');
+
+  const corrected=await request('POST','/api/memories/'+memory.id+'/correct',{version:published.json().version,title:'Generated corrected route',statement:'Generated corrected body.'});
+  assert.equal(corrected.statusCode,200,corrected.body);
+  assert.equal(corrected.json().title,'Generated corrected route');
+
+  const removed=await request('DELETE','/api/memories/'+corrected.json().id);
+  assert.equal(removed.statusCode,200,removed.body);
+  assert.deepEqual(removed.json(),{deleted:1});
+
+  for(const url of ['/api/memory-settings','/api/memory-recipes','/api/memory-integration-settings','/api/memory-jobs']){
+    const response=await request('GET',url);
+    assert.equal(response.statusCode,200,`${url}: ${response.body}`);
+  }
 });

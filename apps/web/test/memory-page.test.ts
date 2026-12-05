@@ -85,7 +85,7 @@ test('ME1-02 searching a term that exists only in chat returns a chat group besi
 test('ME1-03 pending 不对 rejects through the existing deletion operation and removes the row',async t=>{
  const{root,d}=await fixture(t);let list=[...base],method='';
  const owner=api((path,init)=>{
-  if(init?.method==='DELETE'&&path===`/api/memories/${ids.pending}`){method='DELETE';list=base.filter(item=>item.id!==ids.pending);return{deleted:1,externalErase:'acknowledged',physicalEraseVerified:false};}
+  if(init?.method==='DELETE'&&path===`/api/memories/${ids.pending}`){method='DELETE';list=base.filter(item=>item.id!==ids.pending);return{deleted:1};}
   return undefined;
  },()=>list) as Api;
  await render(root,owner);
@@ -180,7 +180,7 @@ test('ME1-08: deletion confirmation keeps the D28 promise and uses the existing 
  const{root,d}=await fixture(t);let deleted=false;
  const owner=api((path,init)=>{
   if(path.startsWith('/api/memories/'+ids.standing+'?'))return standing;
-  if(init?.method==='DELETE'&&path===`/api/memories/${ids.standing}`){deleted=true;return{deleted:1,externalErase:'acknowledged',physicalEraseVerified:false};}
+  if(init?.method==='DELETE'&&path===`/api/memories/${ids.standing}`){deleted=true;return{deleted:1};}
   return undefined;
  },()=>base) as Api;
  await render(root,owner);

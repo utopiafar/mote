@@ -2,7 +2,7 @@ import {navigationScope,navigationRef,parseNavigationRef,intersectNavigationScop
 import {createHash} from 'node:crypto';
 import {sourceContentTime,formatEvidenceRef,parseArtifactRef,parseEvidenceRef,fileViewSchema,type FileView,type CaptureRecord,type SourceConnection} from '@mote/shared';
 import type {Memory} from './memory-schema.js';
-import type {CaptureContextRead,MemoryRead,MemoryReadSnapshot} from './evidence-read-ports.js';
+import type {CaptureContextRead,MemoryRead} from './evidence-read-ports.js';
 import type {SourceStore} from './sources.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError,type Range} from './evidence-store.js';
@@ -208,7 +208,6 @@ export class ContextQuery {
     private readonly captures:CaptureContextRead,
     private readonly memory:ContextMemoryRead,
     private readonly metadata:ContextQueryMetadata,
-    private readonly retainMemorySnapshot:()=>MemoryReadSnapshot|undefined,
   ){}
 
   private records(args:ContextQueryInput,queryRequired=false,innerCursor?:string|null,scanLimit=MAX_SCAN){
@@ -270,15 +269,11 @@ export class ContextQuery {
     return this.readResolved(refs,offset,length,scope);
   }
 
-  /** One request pins the same provider and immutable catalog for every ref. */
-  async readAsync(refs:string[],offset=0,length=4000,scope:Range={},snapshot?:MemoryReadSnapshot,reportWithdrawn=false):Promise<ContextReadPage>{
-    const owned=snapshot?undefined:this.retainMemorySnapshot(),pin=snapshot??owned;
-    try{
-      const bodies=new Map<string,Memory|undefined>();
-      const exposure=reportWithdrawn?{policy:defaultEvidenceExposurePolicy,operation:'expand' as const,reportWithdrawn}:undefined;
-      for(const ref of refs.slice(0,5))if(parseEvidenceRef(ref)?.kind==='memory')bodies.set(ref,await this.memory.memoryAsync(ref,scope,false,pin,exposure));
-      return this.readResolved(refs,offset,length,scope,bodies);
-    }finally{owned?.release();}
+  async readAsync(refs:string[],offset=0,length=4000,scope:Range={},reportWithdrawn=false):Promise<ContextReadPage>{
+    const bodies=new Map<string,Memory|undefined>();
+    const exposure=reportWithdrawn?{policy:defaultEvidenceExposurePolicy,operation:'expand' as const,reportWithdrawn}:undefined;
+    for(const ref of refs.slice(0,5))if(parseEvidenceRef(ref)?.kind==='memory')bodies.set(ref,await this.memory.memoryAsync(ref,scope,false,exposure));
+    return this.readResolved(refs,offset,length,scope,bodies);
   }
 
   private readResolved(refs:string[],offset:number,length:number,scope:Range,memories?:Map<string,Memory|undefined>):ContextReadPage {
@@ -351,12 +346,10 @@ export class ContextQuery {
 
 
   async contextAsync(raw:ContextQueryInput):Promise<ContextBundle> {
-    const snapshot=this.retainMemorySnapshot();try{
     const {cursor:_,limit:_limit,maxCharacters:_max,...scope}=raw,hash=hashQuery(scope),max=Math.max(1000,Math.min(raw.maxCharacters??MAX_RESPONSE_CHARACTERS,MAX_RESPONSE_CHARACTERS));
-    const binding=snapshot?hashQuery({binding:snapshot.binding,catalog:snapshot.catalog,recordDigests:snapshot.recordDigests}):undefined;
-    type Position={kind:'context';hash:string;binding?:string;records?:string|null;memories?:string|null};
-    let position:Position={kind:'context',hash,...(binding?{binding}:{})};
-    if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();if(position.binding!==binding)throw new StoreError('Memory binding or catalog changed; restart this context bundle',409);}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('Invalid context cursor');}}
+    type Position={kind:'context';hash:string;records?:string|null;memories?:string|null};
+    let position:Position={kind:'context',hash};
+    if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('Invalid context cursor');}}
     const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],this.metadata.archive.stats() as {lastCaptureAt?:string|null},null,false),nextCursor:null,truncated:false};
     const next:Position={...position};let total=0,budgetStopped=false;
     // Each item advances only its own channel. No hidden item can be skipped by a presentation trim.
@@ -367,7 +360,7 @@ export class ContextQuery {
         if(channel==='records'){
           const page=this.search({...raw,cursor:next.records??undefined,limit:1,maxCharacters:max});item=page.items[0];cursor=page.nextCursor;base.coverage.recordsScanned+=page.coverage.recordsScanned;
         }else{
-          const page=await this.memory.memoryPageAsync({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1},false,snapshot);item=page.items[0]?cardFromMemory(page.items[0]):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
+          const page=await this.memory.memoryPageAsync({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1},false);item=page.items[0]?cardFromMemory(page.items[0]):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
         }
         if(!item){next[channel]=cursor;if(!cursor)break;continue;}
         const items=channel==='records'?base.recentRecords:base.stableMemories;items.push(item);
@@ -381,7 +374,6 @@ export class ContextQuery {
     if(raw.includeRecentSessions!==false)for(const session of this.sessionCards(base.recentRecords,raw)){base.recentSessions.push(session);if(JSON.stringify(base).length>max){base.recentSessions.pop();break;}}
     if(!total&&budgetStopped)throw new StoreError('Context response budget too small for one item',413);
     return base;
-    }finally{snapshot?.release();}
   }
 
   private sessionCards(records:ContextCard[],scope:ContextQueryInput):ContextCard[] {

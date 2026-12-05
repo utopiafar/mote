@@ -9,7 +9,7 @@ import {readCurrentMemoryPage} from './current-memory.js';
 import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import type {Memory} from './memory-schema.js';
-import type {MemoryOwnerPublication} from './plugins/memory-publication-contract.js';
+import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 const LIMIT=20;

@@ -33,8 +33,6 @@ export interface AgentRuntimeRegistryDependencies {
   readonly modelContext:Pick<AsyncLocalStorage<QueryInput>,'run'>;
   readonly modelOperation:Pick<AsyncLocalStorage<string>,'run'>;
   readonly archiveImagesEnabled:()=>boolean;
-  readonly retainSnapshot:(input:QueryInput)=>void;
-  readonly releaseSnapshot:(input:QueryInput)=>void;
   readonly agentStarted:()=>void;
   readonly toolStatistics?:Pick<UsageStatistics,'observeTool'|'observeRun'>;
   readonly recordTiming:(input:QueryInput,timing:{lane:'interactive'|'background';queueWaitMs:number;durationMs:number;status:'completed'|'failed'|'yielded'})=>void;
@@ -257,11 +255,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
           input.archiveImagesEnabled=d.archiveImagesEnabled();
           const operationId=input.traceContext?.operationId??(input.traceContext?.jobId?'job:'+input.traceContext.jobId:'query:'+randomUUID());
           const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
-          // The default tools for scoped background Memory read only the granted originals.
-          const originalOnlyMemory=lane==='background'&&input.responseMode==='memory-extraction'&&
-            input.evidenceIds!==undefined&&input.hostToolSelection===undefined&&input.hostControlChannel===undefined;
           try{
-            if(!originalOnlyMemory)d.retainSnapshot(input);
             const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
               assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
               return d.modelContext.run(input,()=>inner.query(input,lease));
@@ -269,7 +263,6 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
             assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
           }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
           finally{
-            if(!originalOnlyMemory)d.releaseSnapshot(input);
             d.recordTiming(input,{lane,queueWaitMs,durationMs:performance.now()-admittedAt,status});
           }
         },input.signal?AbortSignal.any([input.signal,stop.signal]):stop.signal,input.traceContext?.operationId);

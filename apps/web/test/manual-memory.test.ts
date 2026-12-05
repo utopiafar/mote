@@ -96,12 +96,12 @@ test('a legacy attribution task without published Material retains reviewed resu
  assert.doesNotMatch(failureMessage({code:'memory_owner_material_required',safeMessage:'PRIVATE EXTERNAL DETAIL'}),/PRIVATE EXTERNAL DETAIL/);
 });
 
-test('Memory deletion retains accurate external clearing status after the card disappears and clears it on node change',async t=>{
+test('Memory deletion shows local disable notice after the card disappears and clears it on node change',async t=>{
  const {root,d}=await fixture(t);
  const memory={id:'generated-deletion',title:'Generated retained body',statement:'Generated fixture statement',uncertainty:'Fixture only',status:'published',createdAt:'2026-10-12T00:00:00Z',evidenceIds:[],evidence:[]};
- let deleted=false,receipt={deleted:1,externalErase:'pending',physicalEraseVerified:false};
+ let deleted=false;
  const api={request:async(path:string,init?:RequestInit)=>{
-  if(init?.method==='DELETE'){assert.equal(path,'/api/memories/'+memory.id);deleted=true;return receipt;}
+  if(init?.method==='DELETE'){assert.equal(path,'/api/memories/'+memory.id);deleted=true;return {deleted:1};}
   if(path==='/api/model-settings')return modelView();
   if(path==='/api/memory-recipes')return {items:[]};
   if(path.startsWith('/api/memories?'))return {items:deleted?[]:[memory],nextCursor:null};
@@ -115,13 +115,10 @@ test('Memory deletion retains accurate external clearing status after the card d
  const render=(owner=api)=>act(async()=>root.render(React.createElement(Memories,{api:owner,range:{},onOpen:()=>{}})));
  const click=(text:string)=>act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent===text||button.querySelector('strong')?.textContent===text)!.click());
  await render();await click(memory.title);await click('更多');await click('删除记忆');await click('确认删除');
- assert.match(d.querySelector('.notice[role=status]')!.textContent!,/外部清除仍待确认/);
+ assert.match(d.querySelector('.notice[role=status]')!.textContent!,/记忆已禁止使用/);
  assert.equal(d.querySelectorAll('.workspace-select').length,0);
- assert.doesNotMatch(d.querySelector('.notice[role=status]')!.textContent!,/已物理擦除/);
  const other={...api,request:api.request.bind(api)} as Api;await render(other);
  assert.equal(d.querySelector('.notice[role=status]'),null,'a previous node receipt does not appear under a new connection');
- deleted=false;receipt={deleted:1,externalErase:'acknowledged',physicalEraseVerified:false};await render(api);await click(memory.title);await click('更多');await click('删除记忆');await click('确认删除');
- assert.match(d.querySelector('.notice[role=status]')!.textContent!,/外部确认移除.*物理擦除待核验/);
 });
 
 test('search remains available with filters collapsed and returning from a memory preserves the exact list and opener',async t=>{
@@ -169,7 +166,7 @@ for(const outcome of ['success','failure'] as const)test('a late deletion '+outc
  const api={request:async(path:string,init?:RequestInit)=>{if(init?.method==='DELETE')return pending;if(path==='/api/model-settings')return modelView();if(path.startsWith('/api/memories?'))return {items:[first,second],nextCursor:null};if(path.startsWith('/api/memories/'))return path.includes(second.id)?second:first;if(path==='/api/memory-settings')return {settings:{consolidation:{maxItems:30}},extensions:[]};if(path==='/api/execution-settings')return {queues:{agents:{active:0,waiting:0,limit:1},llm:{active:0,waiting:0,limit:1}}};if(path.startsWith('/api/operations/changes'))return {ids:[],cursor:0,hasMore:false,reset:false};return {items:[]};},setAgentTimeout:()=>{}} as Api;
  const click=(text:string)=>act(async()=>Array.from(d.querySelectorAll('button')).find(button=>button.textContent===text||button.querySelector('strong')?.textContent===text)!.click());await act(async()=>root.render(React.createElement(Memories,{api,range:{},onOpen:()=>{}})));await click(first.title);await click('更多');await click('删除记忆');await click('确认删除');
  await act(async()=>{window.location.hash='#/library?view=memories&memory='+second.id;window.dispatchEvent(new window.HashChangeEvent('hashchange'));});assert.match(d.querySelector('.memory-detail')!.textContent!,/Generated original B/);assert.equal(d.querySelector('[role=alertdialog]'),null,'route selection closes the previous record confirmation');
- await act(async()=>{if(outcome==='success')resolve({deleted:1,externalErase:'unknown',physicalEraseVerified:false});else reject(Error('Generated old deletion failure'));});assert.match(d.querySelector('.memory-detail')!.textContent!,/Generated original B/);assert.doesNotMatch(d.body.textContent!,/Generated old deletion failure|外部清除仍待确认/);assert.equal(d.querySelector('[role=alertdialog]'),null);
+ await act(async()=>{if(outcome==='success')resolve({deleted:1});else reject(Error('Generated old deletion failure'));});assert.match(d.querySelector('.memory-detail')!.textContent!,/Generated original B/);assert.doesNotMatch(d.body.textContent!,/Generated old deletion failure|记忆已禁止使用/);assert.equal(d.querySelector('[role=alertdialog]'),null);
 });
 
 

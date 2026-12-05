@@ -37,9 +37,7 @@ const readPageShape={items:z.array(z.record(z.unknown())),missingRefs:z.array(z.
 
 export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Promise<T>,authorize?:()=>void) {
   const memoryContexts=new AsyncLocalStorage<object>();
-  const memoryRead=async(operation:()=>unknown)=>{
-    const context={};return memoryContexts.run(context,async()=>{ctx.reader.retainMemorySnapshot(context);try{return await operation();}finally{ctx.reader.releaseMemorySnapshot(context);}});
-  };
+  const memoryRead=async(operation:()=>unknown)=>memoryContexts.run({},operation);
   const safe=(operation:()=>unknown)=>{const work=safeResult(()=>{authorize?.();return operation();});return track?track(work):work;};
   const structuredSafe=(operation:()=>unknown)=>{const work=structuredResult(()=>{authorize?.();return memoryRead(operation);});return track?track(work):work;};
   const server=new McpServer({name:'mote',version:serverVersion});
@@ -82,7 +80,7 @@ export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Pr
   server.registerTool('mote_retrieve',{description:'Page query-visible evidence with a stable lexical cursor. Formal materials replace assembled ordinary source records.',inputSchema:contextFilter,annotations:readonly},async args=>structuredSafe(()=>queryPage(args,'retrieve')));
   server.registerTool('mote_read',{description:'Read bounded query-visible capture, Memory or derived artifact text. Known screenshot and Coding raw UUIDs are not disclosure grants.',inputSchema:{...contextScope,refs:z.array(z.string().min(1).max(MAX_CONTEXT_REF_LENGTH)).min(1).max(50),offset:z.number().int().min(0).max(100000).default(0),length:z.number().int().min(1).max(12000).default(4000)},outputSchema:readPageShape,annotations:readonly},async args=>structuredSafe(async()=>{
     const {refs,offset,length,query:_,limit:__,...scope}=args;
-    const page=await context.readAsync(refs,offset,length,scope,reader.memorySnapshot(memoryContexts.getStore())),items:typeof page.items=[],missingRefs=[...page.missingRefs];
+    const page=await context.readAsync(refs,offset,length,scope),items:typeof page.items=[],missingRefs=[...page.missingRefs];
     for(const item of page.items){
       let allowed=false;
       if(item.expansion)allowed=(await query.evidence({ids:item.expansion.refs.map(ref=>evidenceRefId(ref,'capture')).filter((id):id is string=>Boolean(id)),...scope})).length>0;

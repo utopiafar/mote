@@ -7,30 +7,8 @@ import {moteText} from './i18n.js';
 export type OfficialPluginCatalogEntry=PluginCatalogEntry&{readonly localDirectory?:string;readonly hidden?:boolean};
 
 /** Fixed artifacts for the official plugin catalog.
- * Free-form GitHub install stays under Settings → 运行与诊断.
- * Mem0 / Hindsight remain Memory recipes via the generic worker ABI; their
- * upstream releases must ship a Mote-compatible mote-plugin.json asset. */
+ * Free-form GitHub install stays under Settings → 运行与诊断. */
 export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginCatalogEntry[] = Object.freeze([
-  {
-    repository: 'mem0ai/mem0',
-    tag: 'ts-v3.3.1',
-    name: 'Mem0',
-    description: moteText('外部正文与检索模块（官方 Memory 配方）'),
-    group: 'memory',
-    runtime: 'worker',
-    packageId: 'mote.mem0',
-    hidden: true,
-  },
-  {
-    repository: 'vectorize-io/hindsight',
-    tag: 'v0.10.2',
-    name: 'Hindsight',
-    description: moteText('外部完整引擎（官方 Memory 配方）'),
-    group: 'memory',
-    runtime: 'worker',
-    packageId: 'mote.hindsight',
-    hidden: true,
-  },
   {
     repository: 'mote/official-notion-connector',
     tag: 'v0.1.0',

@@ -6,7 +6,6 @@ import {z} from 'zod';
 import type {PluginBuildView,PluginCenterView,PluginInstanceView,PluginPackageView,PluginCapability} from '@mote/shared';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {GitHubPluginReleases,type PluginManifest,type ResolvedPluginRelease} from './plugin-release.js';
-import {HostedPluginRuntime,WorkerPluginRuntime,type PluginRuntime} from './plugin-runtime.js';
 import {memoryControlCommandSchema} from './memory-automation.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
@@ -76,15 +75,12 @@ export class PluginCenter {
   private readonly applying=new Map<string,Promise<void>>();
   private restored=false;
   private closing?:Promise<void>;
-  private runtimes=new Map<string,PluginRuntime>();
   private disposeHandlers:(()=>Promise<void>)[]=[];
   references:(instanceId:string)=>string[]=()=>[];
   admissionChanged?:(instanceId:string,enabled:boolean)=>void;
   retired?:(instanceId:string)=>void;
-  runtimeFactory?:(pkg:StoredPackage,instance:PluginInstanceView)=>PluginRuntime;
   configurationAllowed?:(field:PluginManifest['configuration'][number],value:string|number|boolean)=>boolean;
   resolveSecretReference?:(reference:string)=>string|undefined;
-  probe?:(instanceId:string,signal:AbortSignal)=>Promise<{capabilities:PluginCapability[];issues:string[]}>;
   /** Bound after connector assembly starts; Memory-only fixtures may omit it. */
   connectorHost?:PluginConnectorHost;
   /** Bound after the Central outbound runtime is assembled. Only installed,
@@ -116,7 +112,9 @@ export class PluginCenter {
         const actions=(pkg.manifest.actionCapabilities??[]).map(value=>{const capability=actionPluginCapabilitySchema.parse(value);return {id:capability.id,state:'verified' as const,reason:capability.executionLocation==='central-connector'?'Host connector contract verified; owner execution grant is still required':'Host contract verified; device permission and owner execution grant are still required'};});
         const health=pkg.manifest.runtime==='service'
           ?await this.probeServicePackage(pkg,id,signal)
-          :pkg.manifest.capabilities.every(value=>value==='calendar.manage')?{capabilities:[],issues:[]}:healthSchema.parse(this.probe?await this.probe(id,signal):await this.runtime(id).call('health',{namespace:{ownerId:'mote-owner',instanceId:id,bindingRevision:1}},signal));
+          :pkg.manifest.capabilities.length>0&&pkg.manifest.capabilities.every(value=>value==='calendar.manage')
+            ?{capabilities:[],issues:[]}
+            :{capabilities:pkg.manifest.capabilities.map(cap=>({id:cap,state:'unsupported' as const,reason:'The Memory worker runtime is no longer supported by this host'})),issues:['unsupported_runtime']};
         signal.throwIfAborted();const actionIds=new Set<string>(actions.map(value=>value.id));return {...health,capabilities:[...health.capabilities.filter(value=>!actionIds.has(value.id)),...actions]};
       },
       commit:(step,result)=>{const instance=this.instance(String(step.input.instanceId)),health=healthSchema.parse(result),pkg=this.package(instance.view.packageId);
@@ -163,10 +161,9 @@ export class PluginCenter {
   view():PluginCenterView{
     const records=this.buildRecords(),instances=records.filter(record=>record.kind==='instance'&&!record.retired).map(record=>this.instanceView(record.instance!.view.id)),
       packages=records.filter(record=>record.kind==='package'&&!record.retired).map(record=>record.package!);
-    return {revision:this.revision(),installation:{supported:true,runtime:'worker',restartRequired:false},packages:packages.map(pkg=>({...pkg.view,configurationSchema:pkg.manifest.configuration,instanceIds:instances.filter(instance=>instance.packageId===pkg.view.id).map(instance=>instance.id),allowedActions:pkg.view.state==='installed'?['configure',...(!instances.some(instance=>instance.packageId===pkg.view.id&&(instance.desired||this.references(instance.id).length))?['uninstall' as const]:[])]:pkg.view.state==='failed'?['uninstall']:[]})),instances,builds:this.buildViews(),catalog:officialPluginCatalog(),sourceContributions:this.sourceContributions(packages,instances)};
+    return {revision:this.revision(),installation:{supported:true,runtime:'service',restartRequired:false},packages:packages.map(pkg=>({...pkg.view,configurationSchema:pkg.manifest.configuration,instanceIds:instances.filter(instance=>instance.packageId===pkg.view.id).map(instance=>instance.id),allowedActions:pkg.view.state==='installed'?['configure',...(!instances.some(instance=>instance.packageId===pkg.view.id&&(instance.desired||this.references(instance.id).length))?['uninstall' as const]:[])]:pkg.view.state==='failed'?['uninstall']:[]})),instances,builds:this.buildViews(),catalog:officialPluginCatalog(),sourceContributions:this.sourceContributions(packages,instances)};
   }
   hostCapabilities(){return {
-    memoryWorker:{runtime:'worker',factoryExports:['createMemoryProvider'],methods:['health','put','read','remove','search','export'],lifecycle:['close'],supportedCapabilities:['repository','retrieval']},
     connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
     processingService:{runtime:'service',factoryExports:['backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
   };}
@@ -188,7 +185,21 @@ export class PluginCenter {
     return result;
   }
   private instanceChecked(instance:StoredInstance){return instance.view.capabilities.every(value=>value.state!=='unknown')&&instance.view.capabilities.some(value=>value.state==='verified');}
-  private blockUnsupportedServiceInstance(instance:StoredInstance,manifest:PluginManifest):boolean {
+  private blockUnsupportedInstance(instance:StoredInstance,manifest:PluginManifest):boolean {
+    if(manifest.runtime==='worker'){
+      if(manifest.capabilities.length>0&&manifest.capabilities.every(value=>value==='calendar.manage'))return false;
+      const issues=['unsupported_runtime'];
+      const nextCapabilities=instance.view.capabilities.map(value=>({...value,state:'unsupported' as const,reason:'The Memory worker runtime is no longer supported by this host'}));
+      const alreadyBlocked=!instance.view.desired&&instance.view.observed==='blocked'&&JSON.stringify(instance.view.issues)===JSON.stringify(issues)&&JSON.stringify(instance.view.capabilities)===JSON.stringify(nextCapabilities);
+      if(alreadyBlocked)return true;
+      instance.view.desired=false;
+      instance.view.observed='blocked';
+      instance.view.issues=issues;
+      instance.view.capabilities=nextCapabilities;
+      instance.view.revision++;
+      this.saveInstance(instance);
+      return true;
+    }
     if(manifest.runtime!=='service')return false;
     const surfaces=servicePackageSurfaces(manifest),unsupported=unsupportedServiceContributions(manifest);
     if((surfaces.ingress||surfaces.processing)&&!unsupported.length)return false;
@@ -241,7 +252,6 @@ export class PluginCenter {
   /** Host-issued data namespace, distinct from the default domain and each activation. */
   instanceIdentity(id:string){const pkg=this.packageForInstance(id);if(!pkg.installationId)throw new StoreError('Plugin installation identity is unavailable',409);return Object.freeze({packageId:pkg.manifest.id,installationId:pkg.installationId,instanceId:id});}
   configurationIdentity(id:string){return this.instance(id).configurationId??sha256(JSON.stringify(this.instance(id).view.configuration));}
-  async resetRuntime(id:string){if(this.references(id).length||this.instance(id).view.desired)throw new StoreError('A retained or enabled runtime cannot be restarted for a probe',409);const runtime=this.runtimes.get(id);this.runtimes.delete(id);await runtime?.close();}
   packageForInstance(id:string){const value=this.package(this.instance(id).view.packageId);return {...value,directory:join(this.releases.directory,value.view.source.digest)};}
   async resolve(raw:unknown){this.assertCurrent();const input=z.object({repository:z.string().min(1).max(2000),tag:z.string().min(1).max(200).optional()}).strict().parse(raw),value=await this.releases.resolve(input);this.assertCurrent();const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO plugin_release_previews VALUES(?,?)').run(value.preview.id,json);return value.preview;}
   install(raw:unknown){const input=memoryControlCommandSchema.extend({previewId:z.string().uuid()}).strict().parse(raw);
@@ -289,7 +299,7 @@ export class PluginCenter {
       const configuration=Object.fromEntries(Object.entries(input.configuration).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type!=='secret-reference'));
       // Only opaque references are persisted, never plaintext credentials.
       this.saveInstance({configurationId:input.operationId,view:{id:resultId!,packageId:pkg.view.id,name:input.name,scope:input.scope,revision:(existing?.view.revision??0)+1,configurationSchema:pkg.manifest.configuration,configuration:{...configuration,...Object.fromEntries(Object.entries(input.configuration).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type==='secret-reference'))},secretStatus:Object.fromEntries(pkg.manifest.configuration.filter(field=>field.type==='secret-reference').map(field=>[field.id,Boolean(input.configuration[field.id])])),capabilities,desired:false,observed:'configured',issues:[],allowedActions:[]}});
-    });if(applied&&id){const old=this.runtimes.get(id);this.runtimes.delete(id);void old?.close().catch(()=>{});}return this.instanceView(resultId??input.operationId);
+    });return this.instanceView(resultId??input.operationId);
   }
   action(id:string,kind:'check'|'enable'|'disable',raw:unknown){const input=memoryControlCommandSchema.parse(raw);
     this.command(kind+':'+id,input,()=>this.instance(id).view.revision,()=>{const instance=this.instance(id),view=this.instanceView(id);if(!view.allowedActions.includes(kind))throw new StoreError('This plugin action is unavailable in its current state',409);
@@ -306,6 +316,7 @@ export class PluginCenter {
           this.admissionChanged?.(id,false);
           void this.deactivateServiceInstance(id).catch(()=>{});
         }else{
+          if(kind==='enable'&&this.blockUnsupportedInstance(instance,pkg.manifest))return;
           instance.view.desired=kind==='enable';instance.view.observed=kind==='enable'?'ready':this.references(id).length?'draining':'disabled';instance.view.revision++;this.saveInstance(instance);this.admissionChanged?.(id,kind==='enable');
         }
       }
@@ -355,8 +366,7 @@ export class PluginCenter {
     for(const record of records)if(!record.retired&&(record.id===packageRecord.id||record.kind==='instance'&&record.packageId===id))this.saveBuild({...record,retired:true,activeSelection:null});
     retired=instances.map(instance=>instance.id);
     // Immutable code remains cached; uninstall never destroys retained Memory or archived source history.
-  });if(applied)for(const retiredId of retired){const runtime=this.runtimes.get(retiredId);this.runtimes.delete(retiredId);void runtime?.close().catch(()=>{});void this.deactivateServiceInstance(retiredId).catch(()=>{});this.retired?.(retiredId);}return this.view();}
-  runtime(id:string){this.assertCurrent();const existing=this.runtimes.get(id);if(existing)return existing;const runtime=this.runtimeFor(this.packageForInstance(id),this.instance(id).view);this.runtimes.set(id,runtime);return runtime;}
+  });if(applied)for(const retiredId of retired){void this.deactivateServiceInstance(retiredId).catch(()=>{});this.retired?.(retiredId);}return this.view();}
   private async probeServicePackage(pkg:StoredPackage,instanceId:string,signal:AbortSignal){
     assertServicePackageSupported(pkg.manifest);
     const directory=pkg.directory!;this.releases.verifyInstalled(directory,pkg.view.source.digest,pkg.manifest);
@@ -443,7 +453,7 @@ export class PluginCenter {
   }
   private async startServiceInstance(instanceId:string,epoch:number){
     const pkg=this.packageForInstance(instanceId),surfaces=servicePackageSurfaces(pkg.manifest);
-    if(this.blockUnsupportedServiceInstance(this.instance(instanceId),pkg.manifest)){this.bump();return;}
+    if(this.blockUnsupportedInstance(this.instance(instanceId),pkg.manifest)){this.bump();return;}
     let connectorId:string|undefined;
     try{
       assertServicePackageSupported(pkg.manifest);
@@ -491,25 +501,6 @@ export class PluginCenter {
     const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close('disabled'));
     const results=await Promise.allSettled(tasks),errors=results.flatMap(value=>value.status==='rejected'?[value.reason]:[]);
     if(errors.length){const instance=this.instance(instanceId);instance.view.observed='blocked';instance.view.issues=['service_stop_failed'];this.saveInstance(instance);throw new AggregateError(errors,'Service instance disposal failed');}
-  }
-  /** A retained namespace can recreate its exact historical configuration
-   * without changing the current build selection. The executable process is
-   * still constructed only here, never by an adapter or an HTTP handler. */
-  runtimeFor(pkg:StoredPackage,instance:PluginInstanceView){this.assertCurrent();if(!pkg.directory||pkg.view.state!=='installed')throw new StoreError('The plugin artifact is unavailable',409);
-    if(pkg.manifest.runtime==='service')throw new StoreError('Service packages do not use the Memory worker runtime',409);
-    const directory=pkg.directory;this.releases.verifyInstalled(directory,pkg.view.source.digest,pkg.manifest);
-    const create=()=>{
-      const actual=this.runtimeFactory?.(pkg,instance)??new WorkerPluginRuntime(join(directory,pkg.manifest.entry),instance.configuration,directory);
-      const observed:PluginRuntime={ready:actual.ready?.bind(actual),close:actual.close.bind(actual),call:async(...args)=>{
-        try{return await actual.call(...args);}catch(error){
-          if(error instanceof StoreError&&error.statusCode===503&&!this.closed&&this.instanceBuild(instance.id)&&!this.instanceBuild(instance.id)!.retired){
-            const failed=this.instance(instance.id);failed.view.observed='blocked';failed.view.issues=['plugin_worker_unavailable_reconciliation_required'];failed.view.capabilities=failed.view.capabilities.map(value=>({...value,state:'unknown'}));failed.view.revision++;this.saveInstance(failed);this.bump();
-          }
-          throw error;
-        }
-      }};return observed;
-    };
-    return this.hostOwner?new HostedPluginRuntime(this.hostOwner.host,{...this.instanceIdentity(instance.id),host:this.hostOwner.host.identity,activationId:randomUUID()},this.hostOwner.binding(),create):create();
   }
   /** Fixed build registry only: never accept executable definitions from HTTP,
    * an installed archive or a normal plugin. No synthetic package/digest record. */
@@ -593,9 +584,11 @@ export class PluginCenter {
         const current=this.control.build(id) as StoredBuild;if(!current?.instance)throw new StoreError('Build instance not found',404);if(current.retired)throw new StoreError('Build instance is retired',409);
         const value=current.instance,references=this.references(id);
         if(selection&&references.length)throw new StoreError('Release retained references before replacement',409);
+        const pkg=this.package(value.view.packageId);
+        if(selection&&this.blockUnsupportedInstance(value,pkg.manifest))return;
         const ready=this.instanceChecked(value);
         value.view.desired=Boolean(selection);value.view.revision++;value.stepId=undefined;
-        const service=this.package(value.view.packageId).manifest.runtime==='service';
+        const service=pkg.manifest.runtime==='service';
         value.view.observed=!selection?(references.length?'draining':'disabled'):ready?(service?'checking':'ready'):'blocked';
         value.view.issues=selection&&!ready?['capability_unverified']:[];
         if(selection)this.validateConfiguration(this.package(value.view.packageId).manifest,value.view.configuration,true);
@@ -646,7 +639,7 @@ export class PluginCenter {
       if(record.kind==='instance'){
         const pkg=record.instance?this.package(record.instance.view.packageId):undefined;
         const service=pkg?.manifest.runtime==='service';
-        if(record.instance&&service&&this.blockUnsupportedServiceInstance(record.instance,pkg!.manifest))continue;
+        if(record.instance&&pkg&&this.blockUnsupportedInstance(record.instance,pkg.manifest))continue;
         if(!record.desired){if(record.observed==='restart_required'){record.observed='stopped';record.blockers=[];this.control.saveBuild(record);}continue;}
         // Worker package instances resume their persisted desired selection
         // without a second lazy installation path. Service connectors reattach
@@ -746,12 +739,12 @@ export class PluginCenter {
   close(){if(this.closing)return this.closing;this.closed=true;this.quiesce();
     // Removing handlers aborts local calls before resources are released. Never
     // interpret this as rollback of an already submitted provider mutation.
-    const tasks=[...this.disposeHandlers.map(dispose=>dispose()),...[...this.runtimes.values()].map(runtime=>runtime.close())];
+    const tasks=[...this.disposeHandlers.map(dispose=>dispose())];
     if(this.outboundHost)tasks.push(this.outboundHost.close());
     for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)tasks.push(owned.handle.close('shutdown'));}
     for(const owned of this.buildHandles.values())tasks.push(owned.handle.close('shutdown'));
     return this.closing=Promise.allSettled([...tasks,...this.applying.values()]).then(results=>{
-      this.runtimes.clear();this.buildHandles.clear();this.processingInstances.clear();const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
+      this.buildHandles.clear();this.processingInstances.clear();const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
       if(errors.length)throw new AggregateError(errors,'Plugin control disposal failed');
     });
   }

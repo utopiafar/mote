@@ -6,9 +6,6 @@ import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {StoreDatabase} from '../src/sqlite-database.js';
-import {MemoryStore} from '../src/memory.js';
-import type {MemoryBindings} from '../src/memory-bindings.js';
-import {createMemoryPublication,createMemoryPublicationFactory,memoryPublicationDeclaration} from '../src/plugins/memory-publication.js';
 import {materialId,type MaterialDraft} from '../src/materials.js';
 import {FileStore} from '../src/files.js';
 import {AssetStore} from '../src/assets.js';
@@ -266,35 +263,51 @@ test('H04 mounts the real restart factory and publishes a read-only content port
 test('storage accounting keeps a stopped domain plugin\'s retained rows and plugin attribution on the same profile',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-vault-meters-')),host=new PluginHost({kind:'central',id:'generated-host'}),vault=createVaultPlatformAssembly({dataDir:directory});
   t.after(async()=>{await host.close();await vault.close();rmSync(directory,{recursive:true,force:true});});
-  await vault.prepare();const store=vault.store,memories=new MemoryStore(store);
-  const bindings={binding:()=>({planId:'instance:generated',generation:1,namespace:{ownerId:'generated-owner',instanceId:'generated',bindingRevision:1}}),plugins:{references:()=>[]},assertNewManualWork:()=>{}} as unknown as MemoryBindings;
+  await vault.prepare();const store=vault.store;
   let activation=0;
   const enable=async()=>{
-    const platform=createMemoryPublication({store,memories,bindings});
-    const handle=await host.install({identity:{host:host.identity,packageId:'mote.memory-publication',installationId:'build:memory-publication@1.0.0',instanceId:'memory-publication',activationId:'generated-activation-'+(++activation)},contributions:[memoryPublicationDeclaration],factory:createMemoryPublicationFactory(platform)});
-    return {platform,handle};
+    let active=true;
+    const write=(id:string,body:string)=>{
+      if(!active)throw Object.assign(Error('Domain plugin is quiescing'),{statusCode:503});
+      store.db.prepare('INSERT INTO generated_domain_outputs(id,body) VALUES(?,?)').run(id,body);
+    };
+    const handle=await host.install({
+      identity:{host:host.identity,packageId:'mote.generated-domain',installationId:'build:generated-domain@1.0.0',instanceId:'generated-domain',activationId:'generated-activation-'+(++activation)},
+      contributions:[{id:'generated-domain',apiVersion:'1'}],
+      factory:()=>({
+        prepare(){
+          store.db.exec('CREATE TABLE IF NOT EXISTS generated_domain_outputs(id TEXT PRIMARY KEY,body TEXT NOT NULL)');
+          store.registerStorage('generated-domain',{generated_domain_outputs:'length(CAST(id AS BLOB))+length(CAST(body AS BLOB))+64'});
+        },
+        start(){active=true;},
+        quiesce(){active=false;},
+        stop(){active=false;},
+        dispose(){active=false;},
+      }),
+    });
+    return {write,quiesce:()=>handle.quiesce('disabled'),handle};
   };
-  const retained=()=>store.storageBreakdown().plugins.find(group=>group.plugin==='memory-publication');
+  const retained=()=>store.storageBreakdown().plugins.find(group=>group.plugin==='generated-domain');
   let current=await enable();
-  current.platform.stage.retainOutput('generated-retained',{privateDraft:'Generated retained projection body'},{evidenceIds:['generated-evidence']});
-  const output=retained()?.tables.find(table=>table.name==='memory_publication_outputs');
+  current.write('generated-retained','Generated retained projection body');
+  const output=retained()?.tables.find(table=>table.name==='generated_domain_outputs');
   assert.ok(output&&output.bytes>0,'the plugin\'s real write is metered under its plugin identity');
-  current.platform.quiesce('disabled');
-  assert.throws(()=>current.platform.stage.retainOutput('generated-refused',{privateDraft:'Generated refused body'}),{statusCode:503});
+  await current.quiesce();
+  assert.throws(()=>current.write('generated-refused','Generated refused body'),{statusCode:503});
   await current.handle.close('disabled');
-  assert.deepEqual(retained()?.tables.find(table=>table.name==='memory_publication_outputs'),output,'stopping the plugin does not hide or reattribute retained rows');
+  assert.deepEqual(retained()?.tables.find(table=>table.name==='generated_domain_outputs'),output,'stopping the plugin does not hide or reattribute retained rows');
   current=await enable();
-  current.platform.stage.retainOutput('generated-reenabled',{privateDraft:'Generated re-enabled projection body'});
-  assert.ok(retained()!.tables.find(table=>table.name==='memory_publication_outputs')!.bytes>output.bytes,'re-enable resumes writes without a second registration');
+  current.write('generated-reenabled','Generated re-enabled projection body');
+  assert.ok(retained()!.tables.find(table=>table.name==='generated_domain_outputs')!.bytes>output.bytes,'re-enable resumes writes without a second registration');
   await current.handle.close('disabled');
   const expected=store.storageBreakdown();
-  assert.ok(expected.plugins.some(group=>group.plugin==='memory-publication'&&group.bytes>0));
+  assert.ok(expected.plugins.some(group=>group.plugin==='generated-domain'&&group.bytes>0));
   await vault.close();
   const reopened=new Store(directory);
   try{
     const resumed=reopened.storageBreakdown();
     assert.deepEqual(resumed,expected,'restart preserves exact per-plugin accounting without the plugin registering again');
-    assert.ok(resumed.plugins.find(group=>group.plugin==='memory-publication')!.tables.some(table=>table.name==='memory_publication_outputs'&&table.bytes>0));
+    assert.ok(resumed.plugins.find(group=>group.plugin==='generated-domain')!.tables.some(table=>table.name==='generated_domain_outputs'&&table.bytes>0));
   }finally{reopened.close();}
 });
 
