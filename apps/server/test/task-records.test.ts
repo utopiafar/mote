@@ -48,8 +48,8 @@ test('lost task responses replay one immutable request after restart and conflic
   assert.throws(()=>tasks.setState(initial.id,completed.revision,'running'),conflict);
 });
 
-test('a competing process cannot invalidate an encrypted task write, and private reads leave other writers available',t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-task-contention-')),store=new Store(directory,{dataKey:'43'.repeat(32),contentEncryptionEnabled:true}),tasks=new TaskRecords(store);
+test('a competing process cannot invalidate a task write, and private reads leave other writers available',t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-task-contention-')),store=new Store(directory),tasks=new TaskRecords(store);
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const input=request();let contender:'committed'|'busy'|undefined;
   const task=tasks.create(input,ids=>{ownerInputOnly(ids);contender=competingSqliteWrite(directory,'during-task');});
@@ -196,14 +196,14 @@ test('domain cleanup participates in evidence deletion and a failed cleanup roll
   assert.equal(store.db.prepare('SELECT count(*) n FROM generated_task_cards').get()!.n,0);assert.equal(tasks.get(task.id).state,'stale');
 });
 
-test('private task bodies obey vault encryption, survive complete backup and never appear in ordinary metadata or error messages',async t=>{
-  const directory=realpathSync(mkdtempSync(join(tmpdir(),'mote-task-backup-'))),source=join(directory,'source'),snapshot=join(directory,'snapshot'),target=join(directory,'restored'),key='43'.repeat(32);
-  let store=new Store(source,{dataKey:key,contentEncryptionEnabled:true});let tasks=new TaskRecords(store);
+test('private task bodies survive complete backup and never appear in ordinary metadata or error messages',async t=>{
+  const directory=realpathSync(mkdtempSync(join(tmpdir(),'mote-task-backup-'))),source=join(directory,'source'),snapshot=join(directory,'snapshot'),target=join(directory,'restored');
+  let store=new Store(source);let tasks=new TaskRecords(store);
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const input={...request(),input:{body:'Generated private input marker',model:{id:'generated'}}},task=tasks.create(input,ownerInputOnly);
   const finished=tasks.saveResult(task.id,task.revision,{answer:'Generated private result marker'},dependencies(),ownerInputOnly);
   assert.equal(statSync(source).mode&0o777,0o700);assert.equal(statSync(join(source,'mote.sqlite')).mode&0o777,0o600);
-  const raw=String(store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json);assert.ok(raw.startsWith('aes:'));assert.ok(!raw.includes('Generated private'));
+  const raw=String(store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json);
   const publicValue=JSON.stringify({task:tasks.get(task.id),page:tasks.page(),dependencies:tasks.byEvidence('absent')});assert.ok(!publicValue.includes('Generated private'));
   let circular:any={body:'Generated private input marker'};circular.circular=circular;
   assert.throws(()=>tasks.create({...request(),input:circular},ownerInputOnly),error=>error instanceof StoreError&&!String(error).includes('Generated private'));
@@ -214,7 +214,7 @@ test('private task bodies obey vault encryption, survive complete backup and nev
   await verifiedBackup(snapshot);
   assert.ok(!readFileSync(join(snapshot,'backup-manifest.json'),'utf8').includes('Generated private'));
   await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(directory,'absent-process')},snapshot);
-  store=new Store(target,{dataKey:key});tasks=new TaskRecords(store);
+  store=new Store(target);tasks=new TaskRecords(store);
   assert.deepEqual(tasks.get(task.id),finished);assert.deepEqual(tasks.input(task.id,finished.revision,ownerInputOnly),input.input);assert.deepEqual(tasks.result(task.id,finished.revision,ownerInputOnly),{answer:'Generated private result marker'});
   assert.equal(store.storageBreakdown().plugins.find(plugin=>plugin.plugin==='task-records')!.bytes,bytes);
 });

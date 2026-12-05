@@ -11,7 +11,7 @@ import {registerMemoryFeedbackStatus} from '../src/memory-feedback-status.js';
 import type {MemoryPipeline,MemoryBatch} from '../src/memory-pipeline.js';
 
 test('each feedback group publishes its own completed subtree before another group finishes',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-feedback-group-status-')),store=new Store(directory,{contentEncryptionEnabled:true,dataKey:'ab'.repeat(32)}),engine=new ExecutionEngine(store),runtime=new DelegationRuntime(store,engine,{autoPump:false}),batches:MemoryBatch[]=[];
+ const directory=mkdtempSync(join(tmpdir(),'mote-feedback-group-status-')),store=new Store(directory,{}),engine=new ExecutionEngine(store),runtime=new DelegationRuntime(store,engine,{autoPump:false}),batches:MemoryBatch[]=[];
  const pipeline={feedbackAllowed:()=>true,get:()=>({id:'generated-job',status:'running',batches})} as unknown as MemoryPipeline,unregister=registerMemoryFeedbackStatus({runtime,pipeline});
  t.after(async()=>{await unregister();await runtime.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
  runtime.register({id:'memory.feedback-group',version:'1',proposal:true,description:'Generated group',execute:async()=>({value:null})});runtime.registerCoordinator({id:'coordinator',awaitExternal:true,execute:async({controls})=>{await controls.execute('delegation_submit',{units:['first','second'].map(id=>({id,capabilityId:'memory.feedback-group',title:'Generated group',goal:'Inspect this generated target',input:{}}))});return 'Validated plan';}});

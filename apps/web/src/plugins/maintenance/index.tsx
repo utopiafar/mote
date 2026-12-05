@@ -3,7 +3,6 @@ import {useEffect,useMemo,type ReactNode} from 'react';
 import type {Api} from '../../api';
 import type {PageProps} from '../../features/types';
 import {MaintenanceFrame} from '../../MaintenanceFrame';
-import {ContentStorage} from './ContentStorage';
 import {MaintenanceContext} from './context';
 import {MaintenanceController,createMaintenanceController} from './controller';
 import {StorageStatistics} from './StorageStatistics';
@@ -11,9 +10,8 @@ import {Usage} from './Usage';
 import {UsageStatistics} from './UsageStatistics';
 import {Vault} from './Vault';
 
-export {ContentStorage} from './ContentStorage';
 export {MaintenanceController,createMaintenanceController} from './controller';
-export type {ContentStorageState,MaintenanceControllerOptions,MaintenanceReadName,MaintenanceSnapshot} from './controller';
+export type {MaintenanceControllerOptions,MaintenanceReadName,MaintenanceSnapshot} from './controller';
 export {MaintenanceContext,type MaintenancePluginContextValue} from './context';
 export {useMaintenanceController,useMaintenanceSnapshot,useMaintenanceWatch} from './hooks';
 export {provideMaintenanceDownload,maintenanceFailure,maintenanceTechnicalFailure,useMaintenanceTransfer} from './maintenance-transfer';
@@ -77,7 +75,7 @@ const statisticsStyle=new URL('../../usage-statistics.css?no-inline',import.meta
 function MaintenanceStyles(){return <>{maintenanceStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
 export function VaultView({api,status,refresh,disconnect}:PageProps){
-  return status?<><MaintenanceStyles/><MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}><ContentStorage api={api} onChange={refresh}/></Vault></MaintenanceFrame></MaintenancePage></>:null;
+  return status?<><MaintenanceStyles/><MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}/></MaintenanceFrame></MaintenancePage></>:null;
 }
 export function StatisticsView({api,onPage}:PageProps){
   return <><MaintenanceStyles/><MaintenancePage api={api}><StorageStatistics api={api} onUsage={()=>onPage("usage")}/></MaintenancePage></>;

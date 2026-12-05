@@ -12,10 +12,11 @@ import {FileStore} from '../src/files.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {ImportUploads} from '../src/import-uploads.js';
 import {legacyAsset} from './fixtures/legacy-asset.js';
-function fixture(t:any,encrypted=true){const dir=mkdtempSync(join(tmpdir(),'mote-assets-')),store=new Store(dir,{dataKey:'fc'.repeat(32),contentEncryptionEnabled:encrypted});t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});return store;}
+import {writeContentFile} from '../src/private-storage.js';
+function fixture(t:any){const dir=mkdtempSync(join(tmpdir(),'mote-assets-')),store=new Store(dir);t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});return store;}
 
-for(const encrypted of [false,true])test(`asset checksums preserve empty, single-part and multi-part originals (${encrypted?'encrypted':'plain'})`,t=>{
- const store=fixture(t,encrypted),archived=new ArchivedFileStore(store);
+test('asset checksums preserve empty, single-part and multi-part originals',t=>{
+ const store=fixture(t),archived=new ArchivedFileStore(store);
  for(const size of [0,1,FILE_PART_BYTES,FILE_PART_BYTES+1]){
   const bytes=Buffer.alloc(size,37),hash=sha256(bytes),asset=store.assets.putParts([bytes.subarray(0,13),bytes.subarray(13)],size,hash);
   const checksums=store.db.prepare('SELECT part,checksum FROM asset_parts WHERE hash=? ORDER BY part').all(hash);
@@ -24,7 +25,7 @@ for(const encrypted of [false,true])test(`asset checksums preserve empty, single
   assert.deepEqual(store.assets.read(hash),bytes);
   const duplicate=store.assets.put(bytes);assert.equal(duplicate.hash,hash);assert.equal(duplicate.parts,asset.parts);duplicate.release();
   const file=archived.put({name:`generated-${size}.bin`,bytes});assert.deepEqual(archived.read(file.id),bytes);asset.release();
-  if(size){store.contentEncryption.write(join(store.assets.directory,hash,'0'),Buffer.alloc(Math.min(size,FILE_PART_BYTES),38));assert.throws(()=>archived.read(file.id),/checksum mismatch/);}
+  if(size){writeContentFile(join(store.assets.directory,hash,'0'),Buffer.alloc(Math.min(size,FILE_PART_BYTES),38));assert.throws(()=>archived.read(file.id),/checksum mismatch/);}
  }
  assert.throws(()=>store.assets.putParts([Buffer.from('Generated mismatch')],18,'0'.repeat(64)),/checksum mismatch/);
  assert.throws(()=>store.assets.putParts([Buffer.from('Generated mismatch')],19),/checksum mismatch/);
@@ -57,13 +58,13 @@ test('64 MiB import commit and streaming read are bounded by parts, resume and v
  assert.ok(largest<=FILE_PART_BYTES+128,`whole-file allocation: ${largest}`);assert.equal(file!.hash,expected.digest('hex'));assert.equal((await uploads.commit(id)).id,file!.id);
  const actual=createHash('sha256');let total=0;for(const part of archived.bytes(file!.id)){assert.ok(part.length<=FILE_PART_BYTES);actual.update(part);total+=part.length;}
  assert.equal(total,manifest.sizeBytes);assert.equal(actual.digest('hex'),file!.hash);
- store.contentEncryption.write(join(store.assets.directory,file!.hash,'15'),Buffer.alloc(FILE_PART_BYTES,66));
+ writeContentFile(join(store.assets.directory,file!.hash,'15'),Buffer.alloc(FILE_PART_BYTES,66));
  assert.throws(()=>[...store.assets.bytes(file!.hash,15*FILE_PART_BYTES)],/checksum mismatch/);
 });
 
 test('durable pins protect uncommitted and streaming assets from another store sweep; released assets can be collected',t=>{
  const store=fixture(t),asset=store.assets.put(Buffer.from('Generated in-flight asset'));
- const peer=new Store(store.directory,{dataKey:'fc'.repeat(32)});t.after(()=>peer.close());
+ const peer=new Store(store.directory);t.after(()=>peer.close());
  peer.assets.sweep();assert.deepEqual(peer.assets.read(asset.hash),Buffer.from('Generated in-flight asset'));
  const reader=store.assets.bytes(asset.hash);assert.equal(reader.next().done,false);asset.release();peer.assets.sweep();assert.equal(peer.assets.get(asset.hash).hash,asset.hash);
  reader.return(undefined);peer.assets.sweep();assert.throws(()=>store.assets.get(asset.hash),{statusCode:404});
@@ -72,7 +73,7 @@ test('durable pins protect uncommitted and streaming assets from another store s
 test('unsupported asset formats are refused while current chunks reopen with stable references',t=>{
  const store=fixture(t),archived=new ArchivedFileStore(store),file=archived.put({name:'generated.txt',bytes:Buffer.from('Generated current original')});
  const before=archived.get(file.id);assert.equal(store.assets.get(file.hash).format,'chunks');
- const reopened=new Store(store.directory,{dataKey:'fc'.repeat(32)});t.after(()=>reopened.close());assert.deepEqual(new ArchivedFileStore(reopened).get(file.id),before);assert.equal(new ArchivedFileStore(reopened).read(file.id).toString(),'Generated current original');
+ const reopened=new Store(store.directory);t.after(()=>reopened.close());assert.deepEqual(new ArchivedFileStore(reopened).get(file.id),before);assert.equal(new ArchivedFileStore(reopened).read(file.id).toString(),'Generated current original');
  assert.equal(reopened.db.prepare('SELECT count(*) n FROM asset_references WHERE hash=?').get(file.hash)!.n,1);
  legacyAsset(store,file.hash,'archive-legacy');assert.throws(()=>store.assets.get(file.hash),/Invalid asset metadata/);
 });

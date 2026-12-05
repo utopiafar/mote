@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,readFile,writeFile,readdir,rm,rename,cp,symlink,chmod} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,writeFile,readdir,rm,rename,cp,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
-import {initializeFixture,cli,request,note,capture,updateEnvironment} from './profile-fixtures.mjs';
+import {initializeFixture,cli,request,note,capture} from './profile-fixtures.mjs';
 import {repository,profilePaths,loadProfile,atomicJson,nativeIdentity,prepareBackupRestore} from './profile-lib.mjs';
 import {configureBackupSchedule,runDueBackup} from './backup-schedule.mjs';
 
@@ -35,14 +35,14 @@ test('SCHEDULE: actual CLI is disabled until explicit configure; running intent,
  assert.equal((await request(p,'/api/notes/'+saved.id)).ocrText,saved.text);
  const manifest=JSON.parse(await readFile(join(result.backup,'backup-manifest.json'),'utf8'));
  const restore=json(await schedule(p,'restore-check'));assert.equal(restore.processesStarted,0);assert.equal(restore.temporaryRemoved,true);assert.equal(restore.database,'ok');assert.equal(restore.checksumsSha256,sha(JSON.stringify(Object.entries(manifest.checksums).sort())));
- const target=await initializeFixture(join(p.home,'restored-profiles'),'restored',{dataKey:p.env.MOTE_DATA_KEY});
+ const target=await initializeFixture(join(p.home,'restored-profiles'),'restored');
  await cli(target.home,target.profile,'restore',['--from',result.backup]);assert.notEqual(target.env.MOTE_TOKEN,p.env.MOTE_TOKEN);await assertStopped(target);
  const restored=new DatabaseSync(join(target.dataDir,'mote.sqlite'),{readOnly:true});try{assert.equal(restored.prepare('SELECT json_extract(json,\'$.ocrText\') body FROM captures WHERE id=?').get(saved.id).body,saved.text);}finally{restored.close();}
- const {stage}=await prepareBackupRestore(result.backup,join(p.directory,'generated'),{dataKey:p.env.MOTE_DATA_KEY});
+ const {stage}=await prepareBackupRestore(result.backup,join(p.directory,'generated'));
  try{const db=new DatabaseSync(join(stage,'mote.sqlite'),{readOnly:true});try{assert.equal(db.prepare('SELECT json_extract(json,\'$.ocrText\') body FROM captures WHERE id=?').get(saved.id).body,saved.text);}finally{db.close();}}finally{await rm(stage,{recursive:true,force:true});}
  assert.equal(json(await schedule(p,'run-due')).due,false);assert.equal((await state(p)).backupSchedule.completed.length,1);
  assert.equal((await readdir(p.directory)).some(n=>n.startsWith('.restore-check-')),false);
- const raw=await readFile(p.metaFile,'utf8');assert.equal(raw.includes(p.env.MOTE_TOKEN),false);assert.equal(raw.includes(p.env.MOTE_DATA_KEY),false);
+ const raw=await readFile(p.metaFile,'utf8');assert.equal(raw.includes(p.env.MOTE_TOKEN),false);
 });
 
 test('SCHEDULE: failure before copying preserves inputs and running intent; next actual CLI run retries the saved slot', {timeout:120000},async t=>{
@@ -109,15 +109,11 @@ test('SCHEDULE: restore-check rejects corrupt input and FK-invalid copied data w
  assert.match((await schedule(p,'restore-check',['--from',broken],{fail:true})).stderr,/integrity or foreign-key/);await assertStopped(p);assert.equal((await readdir(p.directory)).some(n=>n.startsWith('.restore-check-')),false);
 });
 
-test('SCHEDULE: explicit disabled foreground watch exits safely; unsafe directories and original key permissions fail closed', {timeout:120000},async t=>{
+test('SCHEDULE: explicit disabled foreground watch exits safely and unsafe directories fail closed', {timeout:120000},async t=>{
  let {p,root}=await fixture(t);await schedule(p,'configure',['--interval-hours','12']);assert.equal(json(await schedule(p,'status')).policy.enabled,false);
  const watch=spawn(process.execPath,[join(repository,'scripts/mote.mjs'),'backup-schedule','watch','--home',p.home,'--profile',p.profile,'--poll-seconds','1'],{stdio:['ignore','pipe','pipe']});t.after(()=>watch.kill('SIGKILL'));
  await awaitLine(watch,'disabled');const exit=new Promise(done=>watch.once('exit',done));watch.kill('SIGINT');assert.equal(await exit,0);await assertStopped(p);
  const outside=join(root,'generated-outside');await mkdir(outside);const scheduled=join(p.directory,'backups/scheduled');await symlink(outside,scheduled);const before=await readFile(p.metaFile,'utf8');
  assert.match((await schedule(p,'configure',['--enable'],{fail:true})).stderr,/links or aliases/);assert.equal(await readFile(p.metaFile,'utf8'),before);assert.deepEqual(await readdir(outside),[]);await rm(scheduled);
- const originalKey=p.env.MOTE_DATA_KEY;await writeFile(join(p.dataDir,'content-key'),originalKey,{mode:0o644});p=await updateEnvironment(p,{MOTE_DATA_KEY:''});await schedule(p,'configure',['--enable']);
- await chmod(join(p.dataDir,'content-key'),0o644);
- assert.match((await schedule(p,'run-due',[],{fail:true})).stderr,/private owned regular file/);await assertStopped(p);assert.ok((await state(p)).backupSchedule.pending);
- await chmod(join(p.dataDir,'content-key'),0o600);const recovered=json(await schedule(p,'run-due'));assert.equal(recovered.originalRunning,false);await assertStopped(p);
  assert.match((await schedule(p,'watch',['--poll-seconds','9007199254740991'],{fail:true})).stderr,/timer range/);
 });

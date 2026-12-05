@@ -321,7 +321,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     currentContextTime:()=>modelContext.getStore()?.contextTime,
     currentOwnerChat:()=>modelEvidenceAuthority.ownerChatMemoryScope(modelContext.getStore())!==undefined,
     currentGrantContext:()=>modelContext.getStore(),currentProcessingEvidence:()=>modelContext.getStore()?.processingEvidence,currentMaterialInputs:()=>modelContext.getStore()?.processingMaterialInputs});
-  const historyRead=conversationHistoryReader({store,conversations,current:()=>modelContext.getStore(),assert:assertModelEvidence,cursorSecret:facts.owner.token,historyBeforeSeq:workId=>late.historyBeforeSeq?.(workId)});
+  const historyRead=conversationHistoryReader({store,conversations,current:()=>modelContext.getStore(),assert:assertModelEvidence,historyBeforeSeq:workId=>late.historyBeforeSeq?.(workId)});
   const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
   const archiveReader=agentFeatures.reader;
   const directImage=(id:string)=>modelContext.getStore()?.directImages?.find(image=>image.id===id);
@@ -650,7 +650,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
 
   function diagnosticProjection() {
     const counts=store.indexCounts(),devices=store.devices(),storage=store.stats();
-    return {execution:{failureReceipts:executor.failureDiagnostics(),agents:agentGate.snapshot(),llm:llmGate.snapshot(),interactive:interactiveGate.snapshot(),interactiveHarness:interactiveModelGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes,imagesEncrypted:storage.imagesEncrypted}};
+    return {execution:{failureReceipts:executor.failureDiagnostics(),agents:agentGate.snapshot(),llm:llmGate.snapshot(),interactive:interactiveGate.snapshot(),interactiveHarness:interactiveModelGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
   function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);

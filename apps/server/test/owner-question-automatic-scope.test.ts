@@ -38,7 +38,7 @@ test('withdrawn assistant question evidence cannot be restored by a fresh owner 
 
 async function fixture(t:import('node:test').TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-auto-owner-scope-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-auto-question-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,dataKey:'ab'.repeat(32),contentEncryptionEnabled:true,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:1},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-auto-question-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:1},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
  const control:{beforeDeclared?:(input:QueryInput)=>Promise<void>}={};
  const generate=async(input:QueryInput):Promise<QueryResult>=>{
   const topic=fixtureTopicResult(input);if(topic)return topic;
@@ -69,7 +69,6 @@ async function fixture(t:import('node:test').TestContext){
 for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'] as const)test(`automatic pooled owner questions retain independent scope after another reply: ${mutation}`,{timeout:30000},async t=>{
  const f=await fixture(t),first=f.pending[0],second=f.pending[1];
  const answered=await f.reply(first);assert.equal(answered.statusCode,200,answered.body);const continuation=await f.node.memoryPipeline.run(answered.json().continuationId.slice('memory:'.length));assert.equal(continuation.status,'completed',JSON.stringify(continuation.batches));
- for(const row of f.node.store.db.prepare('SELECT json FROM memory_batches').all())assert.doesNotMatch(String(row.json),/Which generated speaker|I felt uncertain\.|The first speaker corresponds to me\./,'question text, quote, choice and owner declaration stay private');
  const retired=f.node.store.db.prepare("SELECT json FROM memory_batches WHERE job_id=? AND json_extract(json,'$.privateRetired')=1").all(f.job.id);assert.ok(retired.length);for(const row of retired)assert.doesNotMatch(String(row.json),/aes:|ownerStatements|\"question\":/,'updating replacement metadata cannot restore retired private prose');
  // Drain the durable revocation caused by the first material's declaration.
  await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,false);

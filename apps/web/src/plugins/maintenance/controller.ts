@@ -1,23 +1,13 @@
 import {ViewLifetime} from '@mote/shared/plugin-view-lifetime';
 import type {StorageStatistics} from '@mote/shared/storage-statistics';
-import {ApiError,errorMessage,type Api} from '../../api';
-import {invalidateConfiguration} from '../../configuration-cache';
+import type {Api} from '../../api';
 import {resources,type Resource,type ResourceSnapshot} from '../../resource-cache';
 
-export interface ContentStorageState {
-  readonly enabled:boolean;
-  readonly revision:number;
-  readonly job:{readonly state:'idle'|'running'|'completed'|'cancelled';readonly total:number;readonly processed:number;readonly converted:number;readonly skipped:number;readonly failed:number};
-}
-
-export type MaintenanceReadName='statistics'|'content';
+export type MaintenanceReadName='statistics';
 
 export interface MaintenanceSnapshot {
   readonly api:Api;
   readonly statistics:ResourceSnapshot<StorageStatistics>;
-  readonly content:ResourceSnapshot<ContentStorageState>;
-  readonly contentBusy:boolean;
-  readonly contentError:string;
   readonly transferBusy:string;
   readonly transferKind:string;
   readonly transferMessage:string;
@@ -30,10 +20,9 @@ export interface MaintenanceControllerOptions {
 }
 
 const idle:ResourceSnapshot<never>={loading:false};
-const paths:Record<MaintenanceReadName,string>={statistics:'/api/storage-statistics',content:'/api/content-storage'};
-const unavailable=new Set([401,403,404,410]);
+const paths:Record<MaintenanceReadName,string>={statistics:'/api/storage-statistics'};
 
-interface Slot {name:MaintenanceReadName;resource:Resource<unknown>;unsubscribe:()=>void;pollOff?:()=>void}
+interface Slot {name:MaintenanceReadName;resource:Resource<unknown>;unsubscribe:()=>void}
 
 /** Owns the low-frequency maintenance reads and the durable export/import
  * handoff. Hiding the page detaches reads and polling; an already authorized
@@ -49,9 +38,6 @@ export class MaintenanceController {
   #foreground=true;
   #disposed=false;
   #snapshot:MaintenanceSnapshot;
-  #contentData?:ContentStorageState;
-  #contentBusy=false;
-  #contentError='';
   #transferBusy='';
   #transferKind='';
   #transferMessage='';
@@ -139,49 +125,11 @@ export class MaintenanceController {
     finally{if(!this.#disposed&&this.api===owner){this.#transferBusy='';this.#emit();}}
   }
 
-  reloadContent():void{
-    this.#contentError='';
-    this.refresh('content');
-  }
-
-  async setContentEnabled(enabled:boolean,onChange?:()=>void):Promise<void>{
-    const current=this.#contentData;
-    if(!current||this.#contentBusy)return;
-    await this.#contentCommand('/api/content-storage','PUT',{enabled,revision:current.revision},onChange);
-  }
-
-  async decrypt(onChange?:()=>void):Promise<void>{
-    if(this.#contentBusy)return;
-    await this.#contentCommand('/api/content-storage/decrypt','POST',{},onChange);
-  }
-
-  async cancelDecrypt(onChange?:()=>void):Promise<void>{
-    if(this.#contentBusy)return;
-    await this.#contentCommand('/api/content-storage/decrypt/cancel','POST',{},onChange);
-  }
-
-  async #contentCommand(path:string,method:string,body:object,onChange?:()=>void):Promise<void>{
-    const owner=this.api;
-    this.#contentBusy=true;this.#contentError='';
-    this.#emit();
-    try{
-      const next=await this.api.request<ContentStorageState>(path,{method,body:JSON.stringify(body)});
-      if(this.#disposed||this.api!==owner||this.#views<=0)return;
-      this.#applyContent(next);
-      invalidateConfiguration(this.api);
-      onChange?.();
-    }catch(error){if(!this.#disposed&&this.api===owner)this.#contentError=errorMessage(error);}
-    finally{if(!this.#disposed&&this.api===owner){this.#contentBusy=false;this.#emit();}}
-  }
-
   #buildSnapshot():MaintenanceSnapshot{
     const statistics=this.#slots.get('statistics')?.resource.getSnapshot() as ResourceSnapshot<StorageStatistics>|undefined;
-    const content=this.#slots.get('content')?.resource.getSnapshot() as ResourceSnapshot<ContentStorageState>|undefined;
     return {
       api:this.api,
       statistics:statistics??idle,
-      content:{...(content?.loading&&!this.#contentData?{loading:true}:{loading:false}),...(this.#contentData?{data:this.#contentData}:{}),...(content?.error!==undefined?{error:content.error}:{})},
-      contentBusy:this.#contentBusy,contentError:this.#contentError,
       transferBusy:this.#transferBusy,transferKind:this.#transferKind,transferMessage:this.#transferMessage,transferError:this.#transferError,
     };
   }
@@ -199,39 +147,21 @@ export class MaintenanceController {
     const resource=resources(this.api).get<unknown>(paths[name]);
     const slot:Slot={name,resource,unsubscribe:resource.subscribe(this.#changed)};
     this.#slots.set(name,slot);
-    this.#syncContentPoll();
     this.#emit();
   }
 
   #detach(name:MaintenanceReadName):void{
     const slot=this.#slots.get(name);
     if(!slot)return;
-    slot.unsubscribe();slot.pollOff?.();this.#slots.delete(name);
+    slot.unsubscribe();this.#slots.delete(name);
     this.#emit();
   }
 
   #detachAll():void{for(const name of [...this.#slots.keys()])this.#detach(name);}
 
   #changed=():void=>{
-    const content=this.#slots.get('content')?.resource.getSnapshot() as ResourceSnapshot<ContentStorageState>|undefined;
-    if(content?.data)this.#applyContent(content.data);
-    if(content?.error instanceof ApiError&&unavailable.has(content.error.status))this.#contentData=undefined;
-    this.#syncContentPoll();
     this.#emit();
   };
-
-  #applyContent(value:ContentStorageState):void{
-    if(this.#contentData&&this.#contentData.revision>value.revision)return;
-    this.#contentData=value;
-  }
-
-  #syncContentPoll():void{
-    const slot=this.#slots.get('content');
-    if(!slot)return;
-    const running=this.#contentData?.job.state==='running';
-    if(running&&!slot.pollOff&&this.#foreground&&this.#started)slot.pollOff=slot.resource.poll(500);
-    if(!running&&slot.pollOff){slot.pollOff();slot.pollOff=undefined;}
-  }
 
   /** A JSDOM document without a visual session reports hidden=true/prerender;
    * that is not a browser page hidden by its user. */

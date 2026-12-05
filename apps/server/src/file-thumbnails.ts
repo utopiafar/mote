@@ -3,7 +3,6 @@ import {chmodSync,existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,rename
 import {join} from 'node:path';
 import type {Readable} from 'node:stream';
 import sharp from 'sharp';
-import type {ContentEncryption} from './content-encryption.js';
 import {sha256,StoreError} from './evidence-store.js';
 import {isManagedThumbnailFilename,parseThumbnailKey,registerThumbnailPurgeHook,type ThumbnailNamespace} from './thumbnail-cache-purge.js';
 
@@ -19,7 +18,6 @@ export type ThumbnailFormat='jpeg'|'webp';
 
 export interface ThumbnailDiskCacheOptions {
   directory:string;
-  encryption:Pick<ContentEncryption,'enabled'|'seal'|'open'>;
   maxFiles?:number;
   maxBytes?:number;
 }
@@ -135,14 +133,13 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
     }
   };
 
-  const safeReadFile=(name:string,encrypted:boolean):Buffer|undefined=>{
+  const safeReadFile=(name:string):Buffer|undefined=>{
     const filePath=join(options.directory,name);
     if(!existsSync(filePath))return;
     try{
       const info=lstatSync(filePath);
       if(info.isSymbolicLink()||!info.isFile())return;
-      const raw=readFileSync(filePath);
-      const bytes=encrypted?options.encryption.open(raw):raw;
+      const bytes=readFileSync(filePath);
       const now=Date.now();
       try{utimesSync(filePath,now/1000,now/1000);}catch{/* Best-effort mtime touch. */}
       const prior=index.get(name);
@@ -159,30 +156,23 @@ function createDiskCache(options:ThumbnailDiskCacheOptions){
   return {
     read(key:string):Buffer|undefined{
       if(!ensureDir())return;
-      const base=diskBase(key),plain=`${base}.plain`,sealed=`${base}.aes`;
-      if(options.encryption.enabled){
-        if(existsSync(join(options.directory,plain)))removeFile(plain);
-        return safeReadFile(sealed,true);
-      }
-      return safeReadFile(plain,false)??safeReadFile(sealed,true);
+      const base=diskBase(key);
+      return safeReadFile(`${base}.plain`);
     },
     write(key:string,bytes:Buffer):void{
       if(!ensureDir()||bytes.length>maxBytes)return;
-      const base=diskBase(key),encrypted=options.encryption.enabled;
-      const targetName=encrypted?`${base}.aes`:`${base}.plain`;
-      const staleName=encrypted?`${base}.plain`:`${base}.aes`;
+      const base=diskBase(key),targetName=`${base}.plain`;
       const targetPath=join(options.directory,targetName);
       const tempPath=join(options.directory,`${base}.${randomUUID()}.tmp`);
       try{
-        const payload=encrypted?options.encryption.seal(bytes):bytes;
-        writeFileSync(tempPath,payload,{mode:0o600,flag:'wx'});
+        writeFileSync(tempPath,bytes,{mode:0o600,flag:'wx'});
         renameSync(tempPath,targetPath);
         const info=statSync(targetPath);
         const prior=index.get(targetName);
         if(prior)totalBytes=Math.max(0,totalBytes-prior.size);
         index.set(targetName,{size:info.size,mtimeMs:info.mtimeMs});
         totalBytes+=info.size;
-        if(existsSync(join(options.directory,staleName)))removeFile(staleName);
+        if(existsSync(join(options.directory,`${base}.aes`)))removeFile(`${base}.aes`);
         evictIfNeeded();
       }catch{
         // Disposable thumbnail cache: ignore disk errors and continue from memory.

@@ -13,7 +13,7 @@ import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
 import {EvidenceStore as Store,StoreError,sha256,type Range} from './evidence-store.js';
 import {SourceStore} from './sources.js';
-import {privateDirectory} from './private-storage.js';
+import {privateDirectory,writeContentFile} from './private-storage.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
@@ -236,7 +236,7 @@ export class FileStore {
     const hash=sha256(bytes),prior=this.store.db.prepare('SELECT hash FROM file_parts WHERE upload_id=? AND part=?').get(id,part) as {hash:string}|undefined;
     if(prior){if(prior.hash!==hash)throw new StoreError('Part content conflicts',409);return {part,hash,bytes:bytes.length};}
     const path=join(this.uploads,id,String(part));
-    this.store.contentEncryption.write(path,bytes);this.store.db.prepare('INSERT INTO file_parts VALUES(?,?,?,?)').run(id,part,hash,bytes.length);
+    writeContentFile(path,bytes);this.store.db.prepare('INSERT INTO file_parts VALUES(?,?,?,?)').run(id,part,hash,bytes.length);
     return {part,hash,bytes:bytes.length};
   }
   async close(){this.closed=true;this.admitting=false;this.closing.abort();await Promise.allSettled([...this.pending.values()]);}

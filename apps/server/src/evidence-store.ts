@@ -34,10 +34,10 @@ import { join } from 'node:path';
 import sharp, { type Metadata } from 'sharp';
 import {z} from 'zod';
 import { sourceConnectionSchema, sourceItemSchema, captureSchema, captureOcrState, type CapturePreview, type OcrState, type CaptureInput, type CaptureRecord, type Heartbeat, type DeviceRecord, type Activity } from '@mote/shared';
-import {privateDirectory,privateSqliteFile} from './private-storage.js';
+import {LEGACY_ENCRYPTION_ERROR,privateDirectory,privateSqliteFile} from './private-storage.js';
+import {hasLegacyEncryptedSqliteState} from './legacy-encryption-check.mjs';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
 import {ArchivedFileStore} from './archived-files.js';
-import {ContentEncryption,replaceContentFile} from './content-encryption.js';
 import {installTaskRecords} from './task-records.js';
 import {invalidateTaskEvidence} from './task-evidence.js';
 import {installAssistantCards,invalidateAssistantCardEvidence} from './assistant-card-storage.js';
@@ -64,9 +64,7 @@ export class EvidenceStore {
   readonly archive:EvidenceArchive;
   readonly assets:AssetStore;
   private ledger!:StorageLedger;
-  readonly contentEncryption:ContentEncryption;
-  get key(){return this.contentEncryption.key;}
-  constructor(public directory:string, private options:{dataKey?:string;contentEncryptionEnabled?:boolean;embeddingEnabled?:boolean;maintenance?:boolean}={}) {
+  constructor(public directory:string, private options:{embeddingEnabled?:boolean;maintenance?:boolean}={}) {
     privateDirectory(directory);
     privateSqliteFile(join(directory,'mote.sqlite'),true);
     for(const suffix of ['-wal','-shm','-journal'])privateSqliteFile(join(directory,`mote.sqlite${suffix}`));
@@ -91,6 +89,9 @@ export class EvidenceStore {
       if(epoch!=='7'){
         throw new StoreError('Unsupported Mote vault epoch. Backend epoch 7 requires a new empty data directory; existing data is retained.',409);
       }
+      if(hasLegacyEncryptedSqliteState(this.db)){
+        throw new StoreError(LEGACY_ENCRYPTION_ERROR,409);
+      }
     }
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON');
     // A failed first installation must not leave a populated, epoch-less vault.
@@ -104,7 +105,6 @@ export class EvidenceStore {
     installVaultSchema(this.db);
     this.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('backend_epoch','7')").run();
     this.db.exec('PRAGMA user_version=7');
-    this.contentEncryption=new ContentEncryption(directory,this.db,options);
     this.assets=new AssetStore(this);
     this.archive=new EvidenceArchive(this);
     this.ledger=new StorageLedger(this.db,['blobs','file_blobs','file_objects'],vaultStorageLedgerInstallations);
@@ -735,7 +735,7 @@ export class EvidenceStore {
     const snapshot=physical?JSON.parse(String(physical.value)):{bytes:0,asOf:null};
     const logicalBytes=this.logicalBytes();
     const fileBytes=this.ledger.tableBytes('file_blobs'),assetBytes=this.ledger.tableBytes('assets');
-    return {...counts,...times,...blob,fileBytes,assetBytes,bytes:snapshot.bytes,asOf:snapshot.asOf,physicalPending:!snapshot.asOf,logicalBytes,indexing,imagesEncrypted:this.contentEncryption.enabled};
+    return {...counts,...times,...blob,fileBytes,assetBytes,bytes:snapshot.bytes,asOf:snapshot.asOf,physicalPending:!snapshot.asOf,logicalBytes,indexing};
   }
   /** Measure physical disk usage synchronously (tests/CLI). */
   measurePhysicalStorage(){

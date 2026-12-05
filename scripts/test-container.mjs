@@ -27,7 +27,7 @@ const fixtureOnly = process.argv.includes('--fixture-only');
 const requireNonDefaultUid = process.argv.includes('--require-non-default-uid');
 let containerUser = `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
 const fixtureToken = `synthetic-container-token-only-${runId}`;
-const dockerEnv = { ...process.env, MOTE_TOKEN: fixtureToken, MOTE_DATA_KEY: randomBytes(32).toString('hex') };
+const dockerEnv = { ...process.env, MOTE_TOKEN: fixtureToken };
 const abort = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => abort.abort(new Error(`Interrupted by ${signal}`)));
 let daemonAvailable = false;
@@ -79,7 +79,7 @@ function volumeMounts() {
 function startArguments() {
   return ['run', '--detach', '--name', container, '--label', `dev.mote.fixture=${runId}`, '--user', containerUser,
     '--publish', '127.0.0.1::47832', ...volumeMounts(),
-    '--mount', `type=bind,source=${configurationDirectory},target=/config`, '--env', 'MOTE_CONFIG_FILE=/config/mote.yaml', '--env', 'MOTE_TOKEN', '--env', 'MOTE_DATA_KEY',
+    '--mount', `type=bind,source=${configurationDirectory},target=/config`, '--env', 'MOTE_CONFIG_FILE=/config/mote.yaml', '--env', 'MOTE_TOKEN',
     '--health-interval', '2s', '--health-start-period', '1s', '--health-timeout', '5s', '--health-retries', '30', image];
 }
 async function startContainer() {
@@ -183,14 +183,14 @@ async function assertPortableBackupExcludesVendorHome() {
 async function prepareConfiguration() {
   const document = { version: 1, revision: 0,
     server: { profile: 'test', runtime: 'docker', host: '0.0.0.0', port: 47832, token: '${MOTE_TOKEN}' },
-    storage: { dataDir: '/data', kind: 'docker-volume', source: volume, mount: '/data', dataKey: '${MOTE_DATA_KEY}', contentEncryptionEnabled: true },
+    storage: { dataDir: '/data', kind: 'docker-volume', source: volume, mount: '/data' },
     models: { deployment: { model: '' } }, diagnostics: { directory: '/data/logs', level: 'silent', traceEnabled: false },
     media: { modelDirectory: '/models', workerToken: '' },
   };
   await writeFile(configFile, serializeConfigDocument(document), { flag: 'wx', mode: 0o600 });
   assert.equal((await stat(configFile)).mode & 0o777, 0o600); assert.equal((await stat(configurationDirectory)).mode & 0o777, 0o700);
   const loaded = readConfigDocument(configFile, dockerEnv);
-  assert.equal(loaded.document.server.token, fixtureToken); assert.equal(loaded.document.storage.dataKey, dockerEnv.MOTE_DATA_KEY);
+  assert.equal(loaded.document.server.token, fixtureToken);
   assert.deepEqual(loaded.savedDocument, document); assert.equal(loaded.document.models.deployment.model, '');
   const argv = startArguments();
   assert.deepEqual(argv.flatMap((value, index) => value === '--mount' && argv[index + 1].startsWith('type=volume,') ? [argv[index + 1]] : []), [
@@ -198,7 +198,7 @@ async function prepareConfiguration() {
     `type=volume,source=${modelsVolume},target=/models,volume-nocopy`,
   ]);
   assert.ok(argv.includes(`type=bind,source=${configurationDirectory},target=/config`)); assert.ok(!argv.some(value => value.startsWith('MOTE_ENV_FILE=')));
-  assert.deepEqual(argv.flatMap((value, index) => value === '--env' ? [argv[index + 1]] : []), ['MOTE_CONFIG_FILE=/config/mote.yaml', 'MOTE_TOKEN', 'MOTE_DATA_KEY']);
+  assert.deepEqual(argv.flatMap((value, index) => value === '--env' ? [argv[index + 1]] : []), ['MOTE_CONFIG_FILE=/config/mote.yaml', 'MOTE_TOKEN']);
   assert.ok(argv.includes(containerUser)); assert.ok(!argv.join(' ').includes(fixtureToken));
 }
 try {

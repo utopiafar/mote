@@ -43,7 +43,7 @@ function checkCurrent(assertCurrent:AssertTaskCurrent,ids:readonly string[]){
 
 /** Called by EvidenceStore after its private storage and accounting ledger exist.
  * All bodies live in the vault database, so stopped full backups include them
- * and retain the existing separate content-key recovery requirement. */
+ * Durable task records persist directly in SQLite without app-layer encryption. */
 export function installTaskRecords(store:Store){
   installSchemaPlan(store.db,taskRecordsSchemaInstallations);
   store.registerStorage('task-records',{

@@ -130,12 +130,11 @@ test('SQLite FULL after staged batch members returns no false acknowledgements a
   store.db.exec('PRAGMA max_page_count=4294967294');const accepted=await store.ingestSettled(pending);assert.equal(accepted.length,25);assert.ok(accepted.every(item=>item.result?.duplicate===false));assert.equal(store.evidence(pending.map(value=>value.id)).length,25);
   assert.ok((await store.ingestSettled(pending)).every(item=>item.result?.duplicate===true));
 });
-test('encrypted image blobs round trip; export contains plaintext evidence but never secrets',async t=>{
-  const key='a3'.repeat(32);const store=vault(t,{dataKey:key,contentEncryptionEnabled:true});const f=await fixture();const saved=await store.ingest(f);
-  const physical=readFileSync(join(store.assets.directory,saved.blobHash!,'0.aes'));assert.notDeepEqual(physical,Buffer.from(f.imageBase64!,'base64'));
+test('image blobs round trip; export contains plaintext evidence',async t=>{
+  const store=vault(t);const f=await fixture();const saved=await store.ingest(f);
+  const physical=readFileSync(join(store.assets.directory,saved.blobHash!,'0.plain'));assert.deepEqual(physical,Buffer.from(f.imageBase64!,'base64'));
   assert.equal(store.image(f.id).bytes.toString('base64'),f.imageBase64);
-  const archive=store.exportArchive(1000000);assert.equal(archive.captures[0].imageBase64,f.imageBase64);assert.ok(!JSON.stringify(archive).includes(key));
-  assert.throws(()=>new Store(store.directory,{dataKey:'b4'.repeat(32)}),/key mismatch/);
+  const archive=store.exportArchive(1000000);assert.equal(archive.captures[0].imageBase64,f.imageBase64);
 });
 test('archive import validates checksums and rolls back all entries on a late conflict',async t=>{
   const source=vault(t);const target=vault(t);const f=await fixture();await source.ingest(f);
@@ -176,4 +175,14 @@ test('incremental arrival cursor includes late data and deletion tombstones',asy
   await store.ingest(newer);const initial=store.updates(0);await store.ingest(older);
   const late=store.updates(initial.nextCursor);assert.equal(late.items[0].id,older.id);assert.equal(late.items[0].record?.capturedAt,older.capturedAt);
   store.delete(newer.id);assert.equal(store.updates(late.nextCursor).items[0].operation,'delete');
+});
+test('opening a legacy encrypted vault or reading an .aes object fails closed with migration guidance',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-legacy-encrypted-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
+  const store=new Store(directory),f=await fixture(),saved=await store.ingest(f);
+  const objectDir=join(store.assets.directory,saved.blobHash!);
+  rmSync(join(objectDir,'0.plain'));writeFileSync(join(objectDir,'0.aes'),Buffer.from('legacy-ciphertext'));
+  assert.throws(()=>store.image(f.id),/decrypt-legacy-vault\.mjs/);
+  store.db.prepare("INSERT INTO settings(key,value) VALUES('content-key-id',?)").run('ab'.repeat(32));
+  store.close();
+  assert.throws(()=>new Store(directory),/decrypt-legacy-vault\.mjs/);
 });

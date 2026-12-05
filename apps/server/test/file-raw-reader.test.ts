@@ -12,7 +12,7 @@ import {FileRawReader,archivedFileCollectionRef,archivedOriginalRawRef,fileOrigi
 import {MAX_RAW_PAGE_ITEMS,MAX_RAW_READ_BYTES} from '../src/raw-reader.js';
 
 function fixture(t:import('node:test').TestContext){
-  const directory=mkdtempSync(join(tmpdir(),'mote-file-raw-reader-')),store=new Store(directory,{dataKey:'ba'.repeat(32),contentEncryptionEnabled:true});
+  const directory=mkdtempSync(join(tmpdir(),'mote-file-raw-reader-')),store=new Store(directory,{});
   const sources=new SourceStore(store),files=new FileStore(store,sources),archived=new ArchivedFileStore(store);
   sources.register({id:'generated-files',name:'Generated file source',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'archive'});
   let sourceAllowed=true,archiveAllowed=true;

@@ -6,7 +6,6 @@ import {JSDOM} from 'jsdom';
 import {storageStatistics} from '@mote/shared/storage-statistics';
 import {configureLocale} from '@mote/shared/i18n';
 import {Vault} from '../src/plugins/maintenance/Vault';
-import {ContentStorage} from '../src/plugins/maintenance/ContentStorage';
 import {Diagnostics} from '../src/features/DiagnosticsView';
 import {ApiError,type Api,type Status} from '../src/api';
 configureLocale(()=> 'zh-CN');
@@ -39,19 +38,4 @@ test('a hidden maintenance page keeps an authorized export running and restores 
  await visibility(f.d,false);
  assert.equal(refreshes,1,'restoring the page runs the deferred refresh once');
  assert.match(f.d.body.textContent!,/下载列表/,'the restored page shows the real transfer receipt');
-});
-
-test('hidden ContentStorage suspends polling and resumes at the server real decryption progress',async t=>{
- const f=await fixture(t);let reads=0,job={state:'running' as const,total:10,processed:2,converted:0,skipped:0,failed:0};
- const value={request:async(path:string)=>{assert.equal(path,'/api/content-storage');reads++;return {enabled:false,revision:1,job:{...job}};}} as unknown as Api;
- await act(async()=>f.root.render(React.createElement(ContentStorage,{api:value})));
- await until(()=>f.d.body.textContent!.includes('2/10'),'initial decryption progress');
- await visibility(f.d,true);
- const hiddenReads=reads;
- job={...job,processed:7};
- await act(async()=>{await delay(650);});
- assert.equal(reads,hiddenReads,'hidden ContentStorage stops polling');
- await visibility(f.d,false);
- await until(()=>f.d.body.textContent!.includes('7/10'),'resumed server progress');
- assert.ok(reads>hiddenReads,'restoring the page reads the real progress again');
 });

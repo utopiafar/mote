@@ -185,16 +185,6 @@ export class MaterialStore {
     this.recordContexts=new RecordContextStore(store);
     installSchemaPlan(store.db,[materialSchemaInstallation]);
     installEvidenceDependencies(store);
-    if(store.contentEncryption.enabled){
-      const db=store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-      try{
-        for(const row of db.prepare("SELECT material_id,id,version,json FROM material_owner_declarations WHERE json_extract(json,'$.private') LIKE 'json:%'").all()){
-          const value=JSON.parse(String(row.json));value.private=encodeMemoryPrivate(store,decodeMemoryPrivate(store,value.private));const json=JSON.stringify(value);
-          db.prepare('UPDATE material_owner_declarations SET json=? WHERE material_id=? AND id=? AND version=?').run(json,row.material_id,row.id,row.version);
-        }
-        if(own)db.exec('COMMIT');
-      }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
-    }
   }
 
   /** Host-only binding. The ordinary publication service accepts only the

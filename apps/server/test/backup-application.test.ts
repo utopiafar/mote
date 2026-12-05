@@ -14,9 +14,9 @@ import {applicationFixture,waitFor} from './fixtures/backup-application.js';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.js';
 import {pluginMemoryBackup} from '../../../scripts/plugin-memory-backup.mjs';
 
-async function restoredFixture(f:Awaited<ReturnType<typeof applicationFixture>>,backup:string,{assembly=false,key}:{assembly?:boolean;key?:string}={}){
+async function restoredFixture(f:Awaited<ReturnType<typeof applicationFixture>>,backup:string,{assembly=false}:{assembly?:boolean}={}){
  const source=await loadProfile(f.paths),paths=profilePaths('test',join(f.root,'restore-'+randomUUID()));await initialize(paths,{runtime:'native',port:String(await freePort())});
- const document=readConfigDocument(paths.configFile).savedDocument;document.storage.dataKey=key??source.env.MOTE_DATA_KEY;document.diagnostics.level='silent';
+ const document=readConfigDocument(paths.configFile).savedDocument;document.diagnostics.level='silent';
  if(assembly){document.models=source.document.models;document.dsh=source.document.dsh;}
  await writeFile(paths.configFile,serializeConfigDocument(document));const p=await loadProfile(paths);await withProfileLock(paths,()=>restoreProfile(p,backup));
  const node=await buildApp(configurationFromFile(paths.configFile),{backgroundWorker:false});f.addCleanup(()=>node.app.close());return {node,paths,p};
@@ -32,9 +32,9 @@ test('profile backup restores sealed original APP history, accepted state, origi
  // Installed original artifacts are a generic plugin backup input even when
  // no Memory plan has ever created its optional binding table.
  const generic=new DatabaseSync(':memory:');try{generic.exec('CREATE TABLE plugin_build_instances(json TEXT NOT NULL)');for(const row of builds)generic.prepare('INSERT INTO plugin_build_instances(json) VALUES(?)').run(row.json);const copied=await pluginMemoryBackup(await realpath(p.dataDir),generic);assert.ok(copied.paths.some(path=>path.endsWith('/factory.mjs')));}finally{generic.close();}
- const checked=await verifiedBackup(backup,{dataKey:p.env.MOTE_DATA_KEY});assert.ok(checked.names.some(name=>name.startsWith('native-applications/')&&name.endsWith('manifest.aes')));assert.equal(checked.names.some(name=>name.endsWith('content-key')),false);
+ const checked=await verifiedBackup(backup);assert.ok(checked.names.some(name=>name.startsWith('native-applications/')&&name.endsWith('manifest.plain')));assert.equal(checked.names.some(name=>name.endsWith('content-key')),false);
  const targetPaths=profilePaths('test',join(f.root,'restored-profiles'));await initialize(targetPaths,{runtime:'native',port:String(await freePort())});
- const document=readConfigDocument(targetPaths.configFile).savedDocument;document.storage.dataKey=p.env.MOTE_DATA_KEY;await writeFile(targetPaths.configFile,serializeConfigDocument(document));let target=await loadProfile(targetPaths);
+ const target=await loadProfile(targetPaths);
  await withProfileLock(targetPaths,()=>restoreProfile(target,backup));
  let restored=await buildApp(configurationFromFile(targetPaths.configFile),{backgroundWorker:false});f.addCleanup(async()=>{await restored.app.close();});
  assert.equal(f.requests.length,1,'restoration and startup do not run old APP input');
@@ -83,7 +83,7 @@ test('cancelled and disabled APP pending bytes survive backup while restore neve
  assert.equal((await f.action('disable')).statusCode,200);
  const source=await loadProfile(f.paths);await waitFor(async()=>{try{return !(await readdir(join(source.dataDir,'native-applications',JSON.parse(String(f.controlRows()[0].json)).identity))).includes('working');}catch{return false;}},'sealed cancelled input');
  const control=JSON.parse(String(f.controlRows()[0].json));assert.ok(control.pending);assert.equal(control.accepted,undefined);await f.node.app.close();
- const backup=join(f.root,'pending-archive');await cli(source.home,source.profile,'backup',['--out',backup]);const checked=await verifiedBackup(backup,{dataKey:source.env.MOTE_DATA_KEY});assert.ok(checked.names.some(path=>path.includes('/'+control.pending+'/manifest.aes')));
+ const backup=join(f.root,'pending-archive');await cli(source.home,source.profile,'backup',['--out',backup]);const checked=await verifiedBackup(backup);assert.ok(checked.names.some(path=>path.includes('/'+control.pending+'/manifest.plain')));
  const restored=await restoredFixture(f,backup,{assembly:true});assert.equal(f.requests.length,1,'restoration/start does not reexecute a cancelled APP');assert.equal(restored.node.pluginCenter.instanceView(f.instanceId).desired,false);
  const response=await restored.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:{authorization:'Bearer '+restored.p.env.MOTE_TOKEN},payload:{conversationId:f.conversationId,clientRequestId:randomUUID(),question:'GENERATED-RESTORE-DOES-NOT-ADD-GRANT',modelProfileId:f.modelProfileId,scope:{kind:'all'}}});assert.equal(response.statusCode,202,response.body);
  let result:any;await waitFor(async()=>{result=(await restored.node.app.inject({url:'/api/conversations/'+f.conversationId+'/messages/'+response.json().id,headers:{authorization:'Bearer '+restored.p.env.MOTE_TOKEN}})).json();return ['completed','failed','cancelled'].includes(result.status);},'disabled restored APP');assert.equal(result.status,'failed',JSON.stringify(result));assert.equal(f.requests.length,1);assert.equal(restored.node.sources.listSources().filter(source=>source.id.startsWith('dsh-app:')).length,0);
@@ -100,7 +100,7 @@ test('APP backup refuses unsealed, unknown, linked or damaged input and a profil
  await assert.rejects(()=>backupProfile(p,join(f.root,'no-lock')),/exited 1/);assert.deepEqual(await readFile(dbPath),sourceBytes);assert.equal((await readdir(f.root)).includes('no-lock'),false);
  const working=join(base,'working');await mkdir(working,{mode:0o700});await writeFile(join(working,'unsealed'),'GENERATED-UNSEALED-INPUT',{mode:0o600});
  const unsealed=await cli(p.home,p.profile,'backup',['--out',join(f.root,'unsealed-archive')],{fail:true});assert.match(unsealed.stderr,/Native application/);assert.equal(await readFile(join(working,'unsealed'),'utf8'),'GENERATED-UNSEALED-INPUT');await rm(working,{recursive:true});
- const payload=join(generation,'0.aes'),alias=join(f.root,'payload-hardlink');await link(payload,alias);
+ const payload=join(generation,'0.plain'),alias=join(f.root,'payload-hardlink');await link(payload,alias);
  const linked=await cli(p.home,p.profile,'backup',['--out',join(f.root,'linked-archive')],{fail:true});assert.match(linked.stderr,/Native application/);await rm(alias);
  const raw=await readFile(payload);await writeFile(payload,Buffer.from(raw.map((value,index)=>index===raw.length-1?value^1:value)));
  await cli(p.home,p.profile,'backup',['--out',join(f.root,'damaged-archive')],{fail:true});assert.deepEqual(await readFile(payload),Buffer.from(raw.map((value,index)=>index===raw.length-1?value^1:value)),'failed backup never repairs or discards source input');await writeFile(payload,raw);
@@ -110,18 +110,16 @@ test('APP backup refuses unsealed, unknown, linked or damaged input and a profil
  for(const name of ['unsealed-archive','linked-archive','damaged-archive','unknown-archive','locked-backup'])assert.equal((await readdir(f.root)).includes(name),false,name+' incomplete output is cleaned only inside its exclusively created root');
 });
 
-test('APP archive restore checks original key, immutable paths, completeness and target contract before touching its destination',{timeout:120000},async t=>{
+test('APP archive restore checks immutable paths, completeness and target contract before touching its destination',{timeout:120000},async t=>{
  const f=await applicationFixture(t);assert.equal((await f.interact('GENERATED-APP-RESTORE-REFUSALS')).status,'completed');await f.node.app.close();const source=await loadProfile(f.paths),backup=join(f.root,'restore-source');await cli(source.home,source.profile,'backup',['--out',backup]);
- await assert.rejects(()=>verifiedBackup(backup),/Native application/);await assert.rejects(()=>verifiedBackup(backup,{dataKey:'61'.repeat(32)}),/Native application/);
- const checked=await verifiedBackup(backup,{dataKey:source.env.MOTE_DATA_KEY}),manifestPath=join(backup,'backup-manifest.json'),manifestBytes=await readFile(manifestPath),privatePath=checked.names.find(name=>/^native-applications\/.+\/0\.aes$/.test(name))!,privateBytes=await readFile(join(backup,privatePath));
+ const checked=await verifiedBackup(backup),manifestPath=join(backup,'backup-manifest.json'),manifestBytes=await readFile(manifestPath),privatePath=checked.names.find(name=>/^native-applications\/.+\/0\.plain$/.test(name))!,privateBytes=await readFile(join(backup,privatePath));
  assert.ok(privatePath);const manifest=JSON.parse(manifestBytes.toString());delete manifest.checksums[privatePath];await rm(join(backup,privatePath));await writeFile(manifestPath,JSON.stringify(manifest));
- await assert.rejects(()=>verifiedBackup(backup,{dataKey:source.env.MOTE_DATA_KEY}),/Native application/,'omitting both ciphertext and checksum cannot hide a required generation file');await writeFile(join(backup,privatePath),privateBytes,{mode:0o600});await writeFile(manifestPath,manifestBytes);
- const external=join(f.root,'external-manifest');await writeFile(external,manifestBytes);await rm(manifestPath);await symlink(external,manifestPath);await assert.rejects(()=>verifiedBackup(backup,{dataKey:source.env.MOTE_DATA_KEY}),/manifest links/);assert.deepEqual(await readFile(external),manifestBytes);await rm(manifestPath);await writeFile(manifestPath,manifestBytes,{mode:0o600});
- const targetPaths=profilePaths('test',join(f.root,'refused-target'));await initialize(targetPaths,{runtime:'native',port:String(await freePort())});let target=await loadProfile(targetPaths),config=readConfigDocument(target.configFile).savedDocument;config.storage.dataKey='61'.repeat(32);await writeFile(target.configFile,serializeConfigDocument(config));target=await loadProfile(targetPaths);
- await assert.rejects(()=>withProfileLock(targetPaths,()=>restoreProfile(target,backup)),/Native application/);assert.deepEqual(await readdir(target.dataDir),[]);
+ await assert.rejects(()=>verifiedBackup(backup),/Native application/,'omitting both payload and checksum cannot hide a required generation file');await writeFile(join(backup,privatePath),privateBytes,{mode:0o600});await writeFile(manifestPath,manifestBytes);
+ const external=join(f.root,'external-manifest');await writeFile(external,manifestBytes);await rm(manifestPath);await symlink(external,manifestPath);await assert.rejects(()=>verifiedBackup(backup),/manifest links/);assert.deepEqual(await readFile(external),manifestBytes);await rm(manifestPath);await writeFile(manifestPath,manifestBytes,{mode:0o600});
+ const targetPaths=profilePaths('test',join(f.root,'refused-target'));await initialize(targetPaths,{runtime:'native',port:String(await freePort())});const target=await loadProfile(targetPaths);
  const release=join(f.root,'incompatible-release');await mkdir(join(release,'apps/server/dist'),{recursive:true});await writeFile(join(release,'apps/server/dist/deployment-contract.json'),JSON.stringify({kind:'mote.deployment',version:2,serverVersion:'generated'}));
  await assert.rejects(()=>withProfileLock(targetPaths,()=>restoreProfile({...target,meta:{...target.meta,release}},backup)),/expected mote.deployment version 1, received 2/);assert.deepEqual(await readdir(target.dataDir),[]);assert.equal((await readdir(target.directory)).some(name=>name.startsWith('.mote-restore-')),false);
- assert.doesNotMatch(manifestBytes.toString(),new RegExp(source.env.MOTE_DATA_KEY));assert.doesNotMatch(manifestBytes.toString(),new RegExp(source.env.MOTE_TOKEN));assert.equal(f.requests.length,1);
+ assert.doesNotMatch(manifestBytes.toString(),new RegExp(source.env.MOTE_TOKEN));assert.equal(f.requests.length,1);
 });
 
 

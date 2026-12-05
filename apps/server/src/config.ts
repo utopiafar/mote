@@ -59,7 +59,6 @@ export const serverConfigSchema = z.object({
 export const storageConfigSchema = z.object({
   dataDir: line(4096, 1).default('./data'),
   maxExportBytes: z.number().min(1).max(256 * 1024 * 1024).default(64 * 1024 * 1024),
-  dataKey: line().refine(value => !value || /^[0-9a-f]{64}$/i.test(value)).default(''), contentEncryptionEnabled: z.boolean().default(false),
   kind: z.enum(['local-directory', 'docker-volume', 'bind-mount', 'unknown']).default('unknown'), source: line().default(''), mount: line().default(''),
 }).strict();
 export const connectorsConfigSchema = z.object({
@@ -163,7 +162,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
   };
   return [
     definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }, { path: 'legacySynchronousQuery', effect: 'restart' }]),
-    definition(storageConfigDomain.id, storageConfigDomain.schema, true, [{ path: 'dataKey', sensitive: true, effect: 'migration' }, { path: 'dataDir', effect: 'migration' }, { path: 'contentEncryptionEnabled', effect: 'immediate' }]),
+    definition(storageConfigDomain.id, storageConfigDomain.schema, true, [{ path: 'dataDir', effect: 'migration' }]),
     definition(executionConfigDomain.id, executionConfigDomain.schema, false, [
       { path: 'interactiveConcurrency', effect: 'next-admission' }, { path: 'agentConcurrency', effect: 'next-admission' }, { path: 'llmConcurrency', effect: 'next-admission' }, { path: 'memoryConcurrency', effect: 'next-admission' }, { path: 'insightIntervalHours', effect: 'restart' },
     ]),
@@ -232,6 +231,16 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (Object.keys(saved).some(key => !['version', 'revision'].includes(key) && !domains.some(domain => domain.id === key))) throw new ConfigError('configuration');
   const diagnostics = resolved.diagnostics;
   if (!diagnostics || typeof diagnostics === 'object' && !Array.isArray(diagnostics)) resolved = { ...resolved, diagnostics: { debug:false, traceEnabled: false, maxBytes: defaultLogMaxBytes((resolved.server as { profile?: string } | undefined)?.profile), ...(diagnostics as object | undefined) } };
+  if (resolved.storage && typeof resolved.storage === 'object' && !Array.isArray(resolved.storage)) {
+    const rawStorage = resolved.storage as Record<string, unknown>;
+    if (rawStorage.contentEncryptionEnabled === true) {
+      throw new ConfigError('storage.contentEncryptionEnabled', 'Application-layer content encryption has been removed. Run node scripts/decrypt-legacy-vault.mjs --data <dataDir>, then remove contentEncryptionEnabled and dataKey from mote.yaml');
+    }
+    if ('contentEncryptionEnabled' in rawStorage || 'dataKey' in rawStorage) {
+      const { contentEncryptionEnabled: _enc, dataKey: _key, ...cleanStorage } = rawStorage;
+      resolved = { ...resolved, storage: cleanStorage };
+    }
+  }
   for (const domain of domains) {
     try { result[domain.id] = domain.schema.parse(domain.id === 'processing' ? processingWithDefaults(resolved.processing, mediaConfigSchema.parse(resolved.media ?? {})) : resolved[domain.id] ?? {}); }
     catch (error) { throw new ConfigError([domain.id, ...(error instanceof z.ZodError ? error.issues[0]?.path ?? [] : [])].join('.'), 'Configuration validation failed; values are suppressed'); }

@@ -323,9 +323,9 @@ test('file thumbnail discards disconnected queued HTTP work and retains coalesce
   }
 });
 
-test('file thumbnails negotiate WebP, support ETag 304 with live access checks, and persist encrypted on disk across restart',async t=>{
+test('file thumbnails negotiate WebP, support ETag 304 with live access checks, and persist on disk across restart',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-thumbs-persist-')),configFile=join(dir,'mote.yaml'),token='generated-thumbs-persist-token-12345';
-  writeFileSync(configFile,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token},storage:{dataDir:dir,contentEncryptionEnabled:true},models:{deployment:{model:''}},diagnostics:{level:'silent'}}),{mode:0o600});
+  writeFileSync(configFile,serializeConfigDocument({version:1,revision:0,server:{profile:'test',token},storage:{dataDir:dir},models:{deployment:{model:''}},diagnostics:{level:'silent'}}),{mode:0o600});
   t.after(()=>{rmSync(dir,{recursive:true,force:true});});
   const headers={authorization:`Bearer ${token}`};
   const open=async()=>{
@@ -362,16 +362,10 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
     assert.equal(notModified.statusCode,304);
     assert.equal(notModified.rawPayload.length,0);
 
-    // Disk cache entries must be sealed (.aes) when content encryption is enabled.
     const cacheDir=join(dir,'cache','thumbnails');
     const files=readdirSync(cacheDir);
     assert.ok(files.length>=2,'expected cached webp and jpeg files on disk');
-    assert.ok(files.every(name=>/^a-[a-f0-9]{64}-png-(?:webp|jpeg)\.aes$/.test(name)),'encrypted vault must only store self-describing .aes thumbnails');
-    for(const name of files){
-      const raw=readFileSync(join(cacheDir,name));
-      assert.notEqual(raw.subarray(0,4).toString('ascii'),'RIFF','cached webp must be encrypted on disk');
-      assert.notEqual(raw[0]===0xff&&raw[1]===0xd8,true,'cached jpeg must be encrypted on disk');
-    }
+    assert.ok(files.every(name=>/^a-[a-f0-9]{64}-png-(?:webp|jpeg)\.plain$/.test(name)),'vault stores .plain thumbnails');
   }finally{
     await firstRun.app.close();
   }
@@ -395,7 +389,7 @@ test('file thumbnails negotiate WebP, support ETag 304 with live access checks, 
     const capThumb=await secondRun.app.inject({url:`/api/capture-browser/${capId}/image?thumbnail=1`,headers:{...headers,accept:'image/webp'}});
     assert.equal(capThumb.statusCode,200);
     const cacheDir=join(dir,'cache','thumbnails');
-    assert.ok(readdirSync(cacheDir).some(name=>/^b-[a-f0-9]{64}-webp\.aes$/.test(name)),'capture thumbnail persisted on disk');
+    assert.ok(readdirSync(cacheDir).some(name=>/^b-[a-f0-9]{64}-webp\.plain$/.test(name)),'capture thumbnail persisted on disk');
 
     // Deleting the file immediately purges its persisted thumbnails from disk and revokes 304.
     assert.equal((await secondRun.app.inject({method:'DELETE',url:`/api/files/${ackId}`,headers})).statusCode,200);

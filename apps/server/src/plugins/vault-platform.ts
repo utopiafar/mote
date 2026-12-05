@@ -2,13 +2,11 @@ import type {PluginLifecycle,PluginScope} from '@mote/plugin-api/contracts';
 import type {ManifestContribution} from '@mote/plugin-api';
 import type {HostPluginContext,HostScope} from '@mote/plugin-host';
 import {stateLimits,type StateLimits} from '@mote/plugin-api';
-import {join} from 'node:path';
 import {EvidenceStore as Store,StoreError} from '../evidence-store.js';
 import {SourceStore} from '../sources.js';
 import {FileStore} from '../files.js';
 import {MaterialStore} from '../materials.js';
 import {ArchivedFileStore} from '../archived-files.js';
-import {ContentStorageService} from '../content-storage.js';
 import {BackgroundModelAuthorization,type ModelConnection} from '../background-model-authorization.js';
 import {ModelAuthorizationHost} from '../model-authorization-host.js';
 import {Connections} from '../connections.js';
@@ -28,8 +26,6 @@ import {centralServices,type CommitAuthority,type CommitAuthorization,type Vault
 /** Private host configuration, never a Manifest configuration value or a wire DTO. */
 export interface VaultPlatformOptions {
   readonly dataDir:string;
-  readonly dataKey?:string;
-  readonly contentEncryptionEnabled?:boolean;
   readonly embeddingEnabled?:boolean;
   readonly maintenance?:boolean;
 }
@@ -46,7 +42,6 @@ export interface VaultRepositoryAccess {
   readonly files:VaultFileRepository;
   readonly materials:MaterialRepositoryRead & MaterialPublication;
   readonly originals:ArchivedContentRead & {put(input:Parameters<ArchivedFileStore['put']>[0],authority:CommitAuthority):ReturnType<ArchivedFileStore['put']>};
-  readonly content:{snapshot():ReturnType<ContentStorageService['snapshot']>};
   stats():ReturnType<Store['stats']>;
   /** Existing bounded portable export; not an atomic database/blob/provider backup. */
   exportPortable(maxBytes:number):ReturnType<Store['exportArchive']>;
@@ -75,18 +70,16 @@ export interface VaultExecutionFactories {
 export interface VaultPlatform extends PluginLifecycle {
   /** Trusted domain-factory wiring only. Caller-supplied scopes are not a public capability. */
   repositoriesForAssembly(scope:PluginScope):VaultRepositoryAccess;
-  /** Vault-owned content-encryption/decryption control; never a second instance. */
-  readonly contentStorage:ContentStorageService;
   close():Promise<void>;
 }
 
 /** Trusted bootstrap bridge only. Not a published service, SDK, ordinary plugin
  * capability or replacement for domain authorization. It preserves the current legacy
  * composition until domain factories replace it. Caller-supplied Store is borrowed. */
-export function createVaultPlatformAssembly(options:VaultPlatformOptions,dependencies:{store?:Store;configService?:ConfigService;onContentEncryptionApplied?:(enabled:boolean)=>void}={}){
+export function createVaultPlatformAssembly(options:VaultPlatformOptions,dependencies:{store?:Store;configService?:ConfigService}={}){
   const config={...options},borrowed=dependencies.store;
   if(!config.dataDir)throw new StoreError('Invalid vault configuration');
-  let store:Store|undefined,archivedFiles:ArchivedFileStore|undefined,content:ContentStorageService|undefined,maintenance:MaintenanceWorker|undefined;
+  let store:Store|undefined,archivedFiles:ArchivedFileStore|undefined,maintenance:MaintenanceWorker|undefined;
   let usage:UsageLedger|undefined,usageOwner:HostScope|undefined;
   let phase:'created'|'prepared'|'closing'|'closed'='created',closing:Promise<void>|undefined,accessorsClosing:Promise<void>|undefined;
   const assertPrepared=()=>{if(phase!=='prepared')throw new StoreError('Vault assembly is unavailable',503);};
@@ -102,7 +95,6 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
   const stopAccessors=()=>accessorsClosing??=(async()=>{
     const errors:unknown[]=[];
     try{await maintenance?.close();}catch(error){errors.push(error);}
-    try{await content?.close();}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors,'Vault accessors failed to stop');
   })();
   const close=()=>closing??=(async()=>{
@@ -115,17 +107,13 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
     async prepare(){
       if(phase!=='created')throw new StoreError('Vault assembly is unavailable',503);
       try{
-        store=borrowed??new Store(config.dataDir,{dataKey:config.dataKey,contentEncryptionEnabled:config.contentEncryptionEnabled,embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
+        store=borrowed??new Store(config.dataDir,{embeddingEnabled:config.embeddingEnabled,maintenance:config.maintenance});
         archivedFiles=new ArchivedFileStore(store);
-        // Content conversion walks only the two fixed managed object roots; the
-        // vault owns the service, so no feature adapter constructs it later.
-        content=new ContentStorageService(store,{objects:join(store.directory,'files','objects'),uploads:join(store.directory,'files','uploads')},archivedFiles,dependencies.configService,enabled=>{config.contentEncryptionEnabled=enabled;maintenance?.configureContentEncryption(enabled);dependencies.onContentEncryptionApplied?.(enabled);});
         phase='prepared';
       }catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Vault assembly preparation and cleanup failed',{cause:error});}throw error;}
     },
     get store(){assertPrepared();return store!;},
     get archivedFiles(){assertPrepared();return archivedFiles!;},
-    get contentStorage(){assertPrepared();return content!;},
     /** Trusted Host factory only: the real scope fixes the namespace and the
      * verified connector manifest fixes source kinds. No factory is published. */
     instanceStateForAssembly(owner:HostScope,consumer:HostScope,limits:StateLimits=stateLimits,sourceKinds:readonly string[]=[]){
@@ -197,7 +185,7 @@ export function createVaultPlatform(options:VaultPlatformOptions,authorization:C
   const verify=authorization.assertCurrent.bind(authorization);
   let phase:'created'|'prepared'|'active'|'quiescing'|'draining'|'stopped'|'disposed'='created';
   let store:Store|undefined,sources:SourceStore|undefined,files:FileStore|undefined,materials:MaterialStore|undefined;
-  let originals:ArchivedFileStore|undefined,content:ContentStorageService|undefined;
+  let originals:ArchivedFileStore|undefined;
   const assembly=createVaultPlatformAssembly(config);
   let closing:Promise<void>|undefined,transactionId=0;
   const pending=new Set<Promise<unknown>>();
@@ -269,7 +257,6 @@ export function createVaultPlatform(options:VaultPlatformOptions,authorization:C
         listForCapture:(id:string)=>read(()=>originals!.listForCapture(id)),
         put:(input:Parameters<ArchivedFileStore['put']>[0],authority:CommitAuthority)=>transaction(authority,()=>originals!.put(input)),
       }),
-      content:Object.freeze({snapshot:()=>read(()=>content!.snapshot())}),
       stats:()=>read(()=>store!.stats()),exportPortable:(maxBytes:number)=>read(()=>store!.exportArchive(maxBytes)),release,
     });
   }
@@ -294,7 +281,7 @@ export function createVaultPlatform(options:VaultPlatformOptions,authorization:C
       try{
         await assembly.prepare();
         if(phase!=='created')throw unavailable();
-        store=assembly.store;originals=assembly.archivedFiles;content=assembly.contentStorage;
+        store=assembly.store;originals=assembly.archivedFiles;
         sources=new SourceStore(store);files=new FileStore(store,sources);
         materials=new MaterialStore(store);
         phase='prepared';
@@ -310,7 +297,6 @@ export function createVaultPlatform(options:VaultPlatformOptions,authorization:C
     },
     quiesce(){if(phase==='active')phase='quiescing';},
     async stop(){if(phase!=='disposed')phase='stopped';await dispose();},dispose,close:dispose,repositoriesForAssembly:acquire,
-    get contentStorage(){if(phase==='created'||phase==='disposed')throw unavailable();return assembly.contentStorage;},
   });
 }
 

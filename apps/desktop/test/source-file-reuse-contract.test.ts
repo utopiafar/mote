@@ -16,7 +16,7 @@ it('sends actual Mac manifests to Central and reuses an authorized archive witho
   const bytes = Buffer.from('Generated identical archive bytes');
   await writeFile(join(selected, 'a.txt'), bytes); await writeFile(join(selected, 'b.txt'), bytes);
   const token = 'generated-mac-reuse-owner';
-  const node = await buildFixtureCentral(join(root, 'central'), token, { dataKey: '53'.repeat(32) });
+  const node = await buildFixtureCentral(join(root, 'central'), token);
   try {
     await node.app.ready();
     const source: SourceDefinition = {id:'generated-mac',name:'Generated Mac',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'archive',enabled:true};
@@ -47,7 +47,7 @@ it('retries an attempted reference manifest before publishing a newer revision',
   root=await realpath(await mkdtemp(join(tmpdir(),'mote-reference-retry-')));
   const selected=join(root,'selected'),file=join(selected,'a.txt');await mkdir(selected);await writeFile(file,'first');
   const token='generated-reference-retry-owner';
-  const node=await buildFixtureCentral(join(root, 'central'), token, { dataKey: '53'.repeat(32) });
+  const node=await buildFixtureCentral(join(root, 'central'), token);
   try{
     await node.app.ready();
     const source:SourceDefinition={id:'reference-mac',name:'Generated',kind:'local-files',deviceId:'generated-device',platform:'macos',retention:'reference',enabled:true};

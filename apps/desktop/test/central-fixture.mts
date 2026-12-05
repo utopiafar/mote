@@ -14,20 +14,19 @@ interface CentralFixtureOptions {
   agent?: QueryAgent;
   allowedOrigins?: string[];
   maxExportBytes?: number;
-  dataKey?: string;
   deployment?: { model: string; baseUrl: string; apiKey: string };
 }
 
 /** Start the real Central Host with a private, generated YAML profile. */
 export async function buildFixtureCentral(directory: string, token: string, options: CentralFixtureOptions = {}) {
-  const { agent = inactiveAgent, allowedOrigins = [], maxExportBytes = 1_000_000, dataKey, deployment } = options;
+  const { agent = inactiveAgent, allowedOrigins = [], maxExportBytes = 1_000_000, deployment } = options;
   const path = join(directory, 'mote.yaml');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(path, serializeConfigDocument({
     version: 1,
     revision: 0,
     server: { profile: 'test', runtime: 'native', host: '127.0.0.1', port: 0, token, allowedOrigins },
-    storage: { dataDir: '.', maxExportBytes, ...(dataKey ? { contentEncryptionEnabled: true, dataKey } : {}) },
+    storage: { dataDir: '.', maxExportBytes },
     execution: { insightIntervalHours: 0 },
     diagnostics: { level: 'silent', traceEnabled: false },
     ...(deployment ? { models: { deployment } } : {}),

@@ -1,5 +1,6 @@
 import {moteText} from '../i18n.js';
 import type {EvidenceStore as Store} from '../evidence-store.js';
+import {LEGACY_ENCRYPTION_ERROR} from '../private-storage.js';
 import type {MemoryJob,MemoryBatch} from '../memory-pipeline.js';
 
 import type {MemoryPublicationDependencies} from './memory-publication-contract.js';
@@ -48,22 +49,22 @@ export function registerMemoryPublicationDependencies(store:Store,operationId:st
 }
 export function memoryPublicationRetired(store:Store,operationId:string){return Boolean(store.db.prepare('SELECT 1 FROM memory_publication_retirements WHERE operation_id=?').get(operationId));}
 
-export function encodeMemoryPrivate(store:Store,value:unknown):string {const body=JSON.stringify(value);return store.contentEncryption.enabled?'aes:'+store.contentEncryption.seal(Buffer.from(body)).toString('base64'):'json:'+body;}
-export function decodeMemoryPrivate<T>(store:Store,value:string):T {
- if(value.startsWith('aes:'))return JSON.parse(store.contentEncryption.open(Buffer.from(value.slice(4),'base64')).toString('utf8')) as T;
+export function encodeMemoryPrivate(_store:Store,value:unknown):string {return JSON.stringify(value);}
+export function decodeMemoryPrivate<T>(_store:Store,value:string):T {
+ if(value.startsWith('aes:'))throw new Error(LEGACY_ENCRYPTION_ERROR);
  if(value.startsWith('json:'))return JSON.parse(value.slice(5)) as T;
- throw new Error('Unsupported Memory private payload format');
+ return JSON.parse(value) as T;
 }
-/** Keep identity/ranges queryable; only owner-authorized reads open model prose. */
+/** Keep identity/ranges queryable; retired records scrub prose permanently. */
 export function decodeMemoryJob<T extends MemoryJob=MemoryJob>(store:Store,json:string):T {
  const {private:body,privateRetired:retired,...value}=JSON.parse(json);
  if(body&&!retired){const payload=decodeMemoryPrivate<{workPackage?:{goal:string;instruction:string}}>(store,body);if(value.workPackage&&payload.workPackage)Object.assign(value.workPackage,payload.workPackage);}
  if(retired&&value.workPackage){value.workPackage.goal=moteText('整理所选资料的记忆');value.workPackage.instruction='Previously authorized input was retired; require current authorization before processing.';}
  return value as T;
 }
-export function encodeMemoryJob(store:Store,job:Pick<MemoryJob,'workPackage'>,retired=false):string {
+export function encodeMemoryJob(_store:Store,job:Pick<MemoryJob,'workPackage'>,retired=false):string {
  const value:any=structuredClone(job);delete value.private;delete value.privateRetired;
- if(value.workPackage){const {goal,instruction,...metadata}=value.workPackage;if(retired){value.workPackage=metadata;value.privateRetired=true;}else if(store.contentEncryption.enabled){value.workPackage=metadata;value.private=encodeMemoryPrivate(store,{workPackage:{goal,instruction}});}}
+ if(value.workPackage&&retired){const {goal:_g,instruction:_i,...metadata}=value.workPackage;value.workPackage=metadata;value.privateRetired=true;}
  return JSON.stringify(value);
 }
 export function decodeMemoryBatch<T extends MemoryBatch=MemoryBatch>(store:Store,json:string):T {
@@ -74,9 +75,9 @@ export function decodeMemoryBatch<T extends MemoryBatch=MemoryBatch>(store:Store
 }
 type PrivateCoverage=Pick<NonNullable<MemoryBatch['coverage']>[number],'key'|'reason'|'contextRefs'|'question'|'attributionContext'>;
 const stripCoverageProse=(row:PrivateCoverage)=>{delete row.reason;delete row.contextRefs;delete row.question;delete row.attributionContext;};
-export function encodeMemoryBatch(store:Store,batch:MemoryBatch,retired=false):string {
+export function encodeMemoryBatch(_store:Store,batch:MemoryBatch,retired=false):string {
  const value:any=structuredClone(batch);delete value.private;delete value.privateRetired;
- if(retired||store.contentEncryption.enabled){const prose=(value.coverage??[]).filter((row:PrivateCoverage)=>row.reason!==undefined||row.contextRefs!==undefined||row.question!==undefined||row.attributionContext!==undefined).map(({key,reason,contextRefs,question,attributionContext}:PrivateCoverage)=>({key,reason,contextRefs,question,attributionContext}));value.coverage?.forEach(stripCoverageProse);const workerGoal=value.workerGoal,workerInstruction=value.workerInstruction;delete value.workerGoal;delete value.workerInstruction;if(retired)value.privateRetired=true;else if(prose.length||workerGoal!==undefined||workerInstruction!==undefined)value.private=encodeMemoryPrivate(store,{coverage:prose,workerGoal,workerInstruction});}
+ if(retired){value.coverage?.forEach(stripCoverageProse);delete value.workerGoal;delete value.workerInstruction;value.privateRetired=true;}
  return JSON.stringify(value);
 }
 /** Purge private prose in the same transaction as evidence invalidation.
@@ -97,8 +98,4 @@ export function installMemoryPrivateRetirement(store:Store){
  `);
  if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get())db.exec("CREATE TRIGGER IF NOT EXISTS memory_private_material_retired AFTER UPDATE OF invalidated ON material_evidence WHEN new.invalidated=1 BEGIN UPDATE memory_jobs SET json=json_set(json_remove(json,'$.private','$.workPackage.goal','$.workPackage.instruction'),'$.privateRetired',json('true')) WHERE id IN (SELECT job_id FROM memory_job_dependencies WHERE evidence_id=new.id); END;");
  for(const row of db.prepare("SELECT id,json FROM memory_batches WHERE json_extract(json,'$.privateRetired')=1").all()){const json=encodeMemoryBatch(store,decodeMemoryBatch(store,String(row.json)),true);if(json!==row.json)db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(json,row.id);}
- if(store.contentEncryption.enabled){
-  for(const row of db.prepare("SELECT id,json FROM memory_jobs WHERE json_type(json,'$.workPackage.goal')='text'").all()){const json=encodeMemoryJob(store,decodeMemoryJob(store,String(row.json)));db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(json,row.id);}
-  for(const row of db.prepare("SELECT b.id,b.json FROM memory_batches b WHERE coalesce(json_extract(b.json,'$.privateRetired'),0)!=1 AND (json_type(b.json,'$.workerGoal')='text' OR json_type(b.json,'$.workerInstruction')='text' OR EXISTS(SELECT 1 FROM json_each(b.json,'$.coverage') c WHERE json_type(c.value,'$.reason')='text' OR json_type(c.value,'$.contextRefs')='array' OR json_type(c.value,'$.question')='object' OR json_type(c.value,'$.attributionContext')='object'))").all()){const json=encodeMemoryBatch(store,decodeMemoryBatch(store,String(row.json)));db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(json,row.id);}
- }
 }

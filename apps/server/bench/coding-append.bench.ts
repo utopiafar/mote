@@ -77,15 +77,12 @@ try{
   const originalPage=SourceArchiveRawReader.prototype.page,originalRead=SourceArchiveRawReader.prototype.read;
   const originalSnapshot=SourceRecipeExecutor.prototype.snapshot,originalOrganize=SourceRecipeExecutor.prototype.organize;
   const originalPublish=MaterialStore.prototype.publish,originalSearchable=MaterialStore.prototype.setSearchable;
-  const originalReadFile=store.contentEncryption.read.bind(store.contentEncryption),originalWrite=store.contentEncryption.write.bind(store.contentEncryption);
   SourceArchiveRawReader.prototype.page=async function(request){const start=performance.now();try{return await originalPage.call(this,request);}finally{profile.pageCalls++;profile.rawPageMs+=performance.now()-start;}};
   SourceArchiveRawReader.prototype.read=async function(ref,request){const start=performance.now();try{const result=await originalRead.call(this,ref,request);if(result.status==='available')profile.rawBytes+=result.bytes.length;return result;}finally{profile.readCalls++;profile.rawReadMs+=performance.now()-start;}};
   SourceRecipeExecutor.prototype.snapshot=async function(...args){const start=performance.now();try{return await originalSnapshot.apply(this,args);}finally{profile.snapshotMs+=performance.now()-start;}};
   SourceRecipeExecutor.prototype.organize=function(...args){const start=performance.now();try{return originalOrganize.apply(this,args);}finally{profile.organizeMs+=performance.now()-start;}};
   MaterialStore.prototype.publish=function(...args){const start=performance.now();try{return originalPublish.apply(this,args);}finally{profile.publishMs+=performance.now()-start;}};
   MaterialStore.prototype.setSearchable=function(...args){const start=performance.now();try{return originalSearchable.apply(this,args);}finally{profile.ftsCalls++;profile.ftsMs+=performance.now()-start;}};
-  store.contentEncryption.read=path=>{const bytes=originalReadFile(path);if(path.startsWith(archiveDir)){profile.archiveReadCalls++;profile.archiveReadBytes+=bytes.length;}return bytes;};
-  store.contentEncryption.write=(path,bytes)=>{if(path.startsWith(archiveDir)){profile.archiveWriteCalls++;profile.archiveWriteBytes+=bytes.length;}originalWrite(path,bytes);};
   let appendReceiveMs=0,appendTickMs=0,memoryAfterReceive:ReturnType<typeof memory>,memoryAfterTick:ReturnType<typeof memory>;
   try{
     const appendStart=performance.now();
@@ -96,7 +93,6 @@ try{
     SourceArchiveRawReader.prototype.page=originalPage;SourceArchiveRawReader.prototype.read=originalRead;
     SourceRecipeExecutor.prototype.snapshot=originalSnapshot;SourceRecipeExecutor.prototype.organize=originalOrganize;
     MaterialStore.prototype.publish=originalPublish;MaterialStore.prototype.setSearchable=originalSearchable;
-    store.contentEncryption.read=originalReadFile;store.contentEncryption.write=originalWrite;
   }
   const latest=materials.list().items[0];assert.ok(latest);assert.notEqual(latest.revision,old.revision);
   assert.equal(materials.list({query:`event ${seedCount+appendCount-1}`}).items.length,1);
@@ -112,7 +108,7 @@ try{
   const newFtsInput=Number((store.db.prepare(`SELECT coalesce(sum(length(p.text)),0) n FROM material_block_versions b
     JOIN material_block_payloads p ON p.hash=b.payload_hash WHERE b.material_id=? AND b.from_revision=?`).get(latest.id,latest.revision) as {n:number}).n);
   const delta=Object.fromEntries((['revisions','blocks','payloads','payloadBytes','members','evidence','ftsRows','ftsDataBytes'] as const).map(key=>[key,after[key]-before[key]]));
-  assert.equal(changedOldRaw.length,0);assert.equal(profile.archiveWriteCalls,1);assert.equal(rawAdded.length,1);
+  assert.equal(changedOldRaw.length,0);assert.equal(rawAdded.length,1);
   assert.equal(profile.pageCalls,Math.ceil(appendCount/100));assert.equal(profile.readCalls,appendCount);
   assert.ok(delta.blocks>0&&delta.blocks<latest.blockCount);assert.equal(delta.members,latest.memberCount);assert.equal(delta.evidence,delta.blocks);
   assert.equal(after.ftsRows,before.ftsRows+delta.blocks);

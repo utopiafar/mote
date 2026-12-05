@@ -16,10 +16,14 @@ Mac现有事件／图片存储同时保留正式采集内容及每条真实ACK�
 
 ## 中央
 
-中央内容加密策略由主 `mote.yaml` 的 `storage.contentEncryptionEnabled` 控制，默认 `false`。所有者开发者页面与手改文件通过 ConfigService 保存同一字段和全局 revision，提交成功后立即影响后续写入。旧 SQLite 当前设置和普通环境变量不再覆盖 YAML。单独设置 `storage.dataKey` 不会启用加密；显式启用时使用该 64 位十六进制密钥，未配置则生成权限受限的 `content-key` 文件。历史密文与密钥身份仍保留，转换配置格式不会转换或删除内容。
+中央资料库按明文 `.plain` 分块保存文件、截图、来源归档批次及私有工作载荷；应用层 AES-256-GCM 内容加密、`storage.contentEncryptionEnabled`、`storage.dataKey`、`content-key` 及运行时批量解密服务已移除。静态数据加密统一依赖宿主操作系统的磁盘加密（FileVault / LUKS / BitLocker / 容器加密卷）与目录权限（`0700` / `0600`）；HTTPS、访问授权、原件哈希校验和用户配置的隐私过滤继续生效。
 
-当前对象必须有 `.plain` 或 `.aes` 格式后缀。后续写入按策略选择格式；切换设置不会重写已有对象。当前 `.aes` 对象缺少正确密钥时拒绝读取并保留文件。所有者页面仍可在关闭后续加密后，对当前格式对象执行受控的批量解密；这是当前存储策略操作，支持进度、取消和再次运行。每个对象先读取校验，再原子替换，失败不会删除原件，全部成功前仍需保留密钥。
+如升级前曾启用过旧版应用层加密（资料库存在 `settings.content-key-id`、`.aes` 文件或 `aes:` 行，或 `mote.yaml` 配置了 `storage.contentEncryptionEnabled: true`），中央服务与备份脚本会显式拒绝启动并保留原始数据。请先停止旧进程，使用独立离线脚本一次性解密转换：
 
-加密范围是截图和文件内容，SQLite 中的事件文本、索引及解析工作产物仍需依赖宿主目录权限与磁盘保护。HTTPS、访问授权、原件哈希校验和用户配置的隐私过滤继续生效。
+```sh
+node scripts/decrypt-legacy-vault.mjs --data <dataDir> [--dry-run] [--key <64-hex>]
+```
+
+转换完成后移除 `mote.yaml` 中的 `storage.contentEncryptionEnabled` 与 `storage.dataKey` 即可正常启动。
 
 原件以固定4 MiB分块保存，大小和偏移使用精确安全整数，不以512 MiB限制归档。上传确认状态分页读取，资产校验和工作元数据逐行消费；临时元数据在发布前删除，不改变当前持久分块格式。下载与范围读取流式消费，整Buffer读取及便携JSON仍有各自内存/格式预算，见[文件](files.md)。离线备份按块复制并流式计算校验和，恢复同时检查数据库引用、规范分块路径和完整清单；既有16 MiB备份清单读取预算仍适用，不是单原件容量配额。

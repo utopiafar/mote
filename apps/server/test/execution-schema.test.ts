@@ -85,8 +85,8 @@ test('an Engine and RunExecution handle use the real installers again after thei
 });
 
 test('the real Engine commits a private TaskRecord, reopens its terminal step without replay and retains deletion protection',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-execution-schema-chain-')),options={contentEncryptionEnabled:true,dataKey:'53'.repeat(32)};
- let store=new Store(directory,options),engine=new ExecutionEngine(store),tasks=new TaskRecords(store),calls=0;
+ const directory=mkdtempSync(join(tmpdir(),'mote-execution-schema-chain-'));
+ let store=new Store(directory),engine=new ExecutionEngine(store),tasks=new TaskRecords(store),calls=0;
  t.after(async()=>{await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
  const original=randomUUID();await store.ingest({id:original,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-11-17T00:00:00.000Z',durationMs:0,ocrText:'Generated task schema original'});
  const dependencies={version:1 as const,complete:true as const,ids:[original]},input={instruction:'Generated private schema request'},result={answer:'Generated private schema result'};
@@ -99,8 +99,8 @@ test('the real Engine commits a private TaskRecord, reopens its terminal step wi
  const finished=tasks.get(task.id);assert.equal(finished.state,'succeeded');assert.equal(engine.get(id)?.state,'succeeded');assert.equal(new Operations(store).detail(task.operationId).operation.state,'succeeded');
  assert.deepEqual(tasks.result(task.id,finished.revision,authorize),result);assert.deepEqual(engine.get(id)?.input,{taskId:task.id});
  const row=store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(task.id)!;
- assert.ok(String(row.input_json).startsWith('aes:'));assert.ok(String(row.result_json).startsWith('aes:'));
- await engine.close();store.close();store=new Store(directory,options);engine=new ExecutionEngine(store);tasks=new TaskRecords(store);
+ assert.ok(String(row.input_json).length>0);assert.ok(String(row.result_json).length>0);
+ await engine.close();store.close();store=new Store(directory);engine=new ExecutionEngine(store);tasks=new TaskRecords(store);
  engine.register(handler);assert.equal(engine.enqueue(task.operationId,handler.kind,{taskId:task.id}),id);await engine.drain([id]);
  assert.equal(calls,1);assert.deepEqual(tasks.get(task.id),finished);assert.deepEqual(tasks.result(task.id,finished.revision,authorize),result);
  assert.equal(engine.get(id)?.state,'succeeded');assert.equal(new Operations(store).detail(task.operationId).operation.state,'succeeded');

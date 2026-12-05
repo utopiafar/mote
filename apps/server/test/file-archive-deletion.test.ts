@@ -8,6 +8,7 @@ import {serializeConfigDocument} from '@mote/shared/config-file';
 import {buildApp} from '../src/app.js';
 import {configurationFromFile} from '../src/config.js';
 import {sha256} from '../src/evidence-store.js';
+import {readContentFile} from '../src/private-storage.js';
 import {SourceSync} from '../../desktop/src/source-sync.js';
 import {sourceState} from '../../desktop/src/source-state-store.js';
 import type {ScannedItem,SourceDefinition,SourceRequest} from '../../desktop/src/source-types.js';
@@ -113,7 +114,7 @@ test('source scope generations fence partial uploads across restart and an ABA p
  await f.restart();assert.equal((await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders)).statusCode,409);
  const restored=await f.request('PATCH','/api/sources/visible',{initialSync:'all'});assert.equal(restored.statusCode,200,restored.body);assert.equal(restored.json().syncScopeVersion,2);
  assert.equal((await f.request('POST','/api/file-sync/v1/uploads/'+old+'/commit',{},f.collectorHeaders)).statusCode,409,'returning to the old policy does not revive the old grant');
- assert.deepEqual(f.node.store.contentEncryption.read(join(f.node.files.uploads,old,'0')),bytes,'revoked but unrecoverable input is retained');
+ assert.deepEqual(readContentFile(join(f.node.files.uploads,old,'0')),bytes,'revoked but unrecoverable input is retained');
  const fresh=await f.begin(input);assert.equal(fresh.statusCode,200,fresh.body);assert.notEqual(fresh.json().uploadId,old);assert.deepEqual(fresh.json().parts,[],'current authorization creates a fresh admission identity');
  await f.upload(input,bytes);assert.equal((await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders)).statusCode,409);
 });
@@ -122,7 +123,7 @@ test('an upload without an authority pin is never promoted to current and new ad
  const f=await fixture(t),bytes=Buffer.from('Generated legacy unpinned pending input'),input=manifest(bytes),begun=await f.begin(input);assert.equal(begun.statusCode,200,begun.body);const old=begun.json().uploadId,db=f.node.store.db;
  assert.equal((await f.request('PUT','/api/file-sync/v1/uploads/'+old+'/parts/0',bytes,f.collectorHeaders)).statusCode,200);
  db.prepare('DELETE FROM file_upload_scopes WHERE upload_id=?').run(old);db.prepare('UPDATE file_uploads SET fingerprint=? WHERE id=?').run(sha256(String(db.prepare('SELECT manifest FROM file_uploads WHERE id=?').get(old)!.manifest)),old);
- await f.restart();const denied=await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders);assert.equal(denied.statusCode,409,denied.body);assert.equal(denied.json().error,'conflict');assert.throws(()=>f.node.files.session(old,()=>{}),/authorization is unavailable/);assert.deepEqual(f.node.store.contentEncryption.read(join(f.node.files.uploads,old,'0')),bytes);
+ await f.restart();const denied=await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders);assert.equal(denied.statusCode,409,denied.body);assert.equal(denied.json().error,'conflict');assert.throws(()=>f.node.files.session(old,()=>{}),/authorization is unavailable/);assert.deepEqual(readContentFile(join(f.node.files.uploads,old,'0')),bytes);
  const fresh=await f.begin(input);assert.equal(fresh.statusCode,200,fresh.body);assert.notEqual(fresh.json().uploadId,old);assert.deepEqual(fresh.json().parts,[]);assert.equal((await f.request('GET','/api/file-sync/v1/uploads/'+old,undefined,f.collectorHeaders)).statusCode,409);
  const current=f.node.store.db,count=current.prepare('SELECT count(*) n FROM file_uploads').get()!.n;
  current.exec("CREATE TRIGGER generated_pin_failure BEFORE INSERT ON file_upload_scopes BEGIN SELECT RAISE(ABORT,'generated pin failure'); END");
@@ -138,7 +139,7 @@ test('a scope reset while original publication awaits blocks the old admission b
  const cleanup=()=>{f.node.store.assets.putUpload=put;release();};f.cleanup.add(cleanup);
  const committing=f.request('POST','/api/file-sync/v1/uploads/'+id+'/commit',{},f.collectorHeaders);await Promise.race([ready,committing.then(response=>{throw Error('Commit did not reach its scope gate: '+response.body);})]);
  f.node.sources.resetCoverage('visible');cleanup();f.cleanup.delete(cleanup);const response=await committing;assert.equal(response.statusCode,409,response.body);
- assert.equal(f.node.sources.getItem('visible','generated-report'),undefined);assert.deepEqual(f.node.store.contentEncryption.read(join(f.node.files.uploads,id,'0')),bytes);
+ assert.equal(f.node.sources.getItem('visible','generated-report'),undefined);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
  const fresh=await f.begin(input);assert.equal(fresh.statusCode,200,fresh.body);assert.notEqual(fresh.json().uploadId,id);await f.upload(input,bytes);
 });
 
@@ -188,7 +189,7 @@ test('a failed owner deletion rolls back pending revision withdrawal and keeps i
  assert.equal((await f.request('PUT','/api/file-sync/v1/uploads/'+id+'/parts/0',bytes,f.collectorHeaders)).statusCode,200);
  const db=f.node.store.db,snapshot=()=>Object.fromEntries(['captures','source_versions','file_uploads','file_upload_scopes','file_parts','changes'].map(table=>[table,db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()])),before=snapshot();
  db.exec(`CREATE TEMP TRIGGER generated_archive_failure BEFORE DELETE ON captures WHEN OLD.id='${first.id}' BEGIN SELECT RAISE(ABORT,'generated archive failure'); END`);
- const failed=await f.request('DELETE','/api/files/'+first.id);assert.equal(failed.statusCode,500,failed.body);assert.deepEqual(snapshot(),before);assert.deepEqual(f.node.store.contentEncryption.read(join(f.node.files.uploads,id,'0')),bytes);
+ const failed=await f.request('DELETE','/api/files/'+first.id);assert.equal(failed.statusCode,500,failed.body);assert.deepEqual(snapshot(),before);assert.deepEqual(readContentFile(join(f.node.files.uploads,id,'0')),bytes);
  db.exec('DROP TRIGGER generated_archive_failure');const committed=await f.request('POST','/api/file-sync/v1/uploads/'+id+'/commit',{},f.collectorHeaders);assert.equal(committed.statusCode,200,committed.body);assert.equal(committed.json().revision,'v2');
  const deleted=await f.request('DELETE','/api/files/'+committed.json().id);assert.equal(deleted.statusCode,200,deleted.body);assert.deepEqual(deleted.json(),{deleted:2});assert.equal((await f.begin(input)).statusCode,410);
 });

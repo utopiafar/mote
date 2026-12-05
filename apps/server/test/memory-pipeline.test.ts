@@ -47,7 +47,7 @@ const result=(id:string,quote?:{offset:number;quote:string})=>({answer:JSON.stri
 const empty=()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:'generated-empty'});
 test('unchanged authorization-wait wakes do not rewrite jobs or reorder Activity',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-unchanged-wake-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-memory-wake-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000,contentEncryptionEnabled:true,dataKey:randomBytes(32).toString('hex')},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-memory-wake-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
  let calls=0;
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async()=>({configured:true,close:async()=>{},query:async()=>{calls++;throw Error('Unauthorized originals must not reach the model');}})});
  t.after(async()=>{try{await node.app.close();}finally{rmSync(directory,{recursive:true,force:true});}});
@@ -66,7 +66,7 @@ test('unchanged authorization-wait wakes do not rewrite jobs or reorder Activity
  const flush=async()=>{await nextTurn();await node.executor.tick();await nextTurn();};
  await flush();
  const snapshot=()=>node.store.db.prepare('SELECT j.id,j.json,a.updated_at FROM memory_jobs j JOIN activity_memory_jobs a ON a.id=j.id ORDER BY j.id').all().map(row=>({...row}));
- const before=snapshot();assert.equal(before.length,20);assert.ok(before.every(row=>typeof JSON.parse(String(row.json)).private==='string'),'exercise encrypted work packages as well as logical job state');
+ const before=snapshot();assert.equal(before.length,20);
  const updated:string[]=[],prepare=node.store.db.prepare.bind(node.store.db);let fullReads=0;
  const spy=t.mock.method(node.store.db,'prepare',(sql:string)=>{
   const statement=prepare(sql);

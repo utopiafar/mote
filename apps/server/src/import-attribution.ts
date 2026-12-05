@@ -21,16 +21,6 @@ export class ImportAttributionStore {
   private identitiesStatement?:StatementSync;
   constructor(private readonly store:Store){
     installSchemaPlan(store.db,[importAttributionSchemaInstallation]);
-    if(store.contentEncryption.enabled){
-      const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');
-      try{
-        for(const row of store.db.prepare("SELECT id,version,json FROM import_owner_declarations WHERE json LIKE 'json:%'").all()){
-          const json=encodeMemoryPrivate(store,decodeMemoryPrivate(store,String(row.json)));
-          store.db.prepare('UPDATE import_owner_declarations SET json=? WHERE id=? AND version=?').run(json,row.id,row.version);
-        }
-        if(own)store.db.exec('COMMIT');
-      }catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
-    }
   }
   /** Called after validating the frozen manifest and before the first receipt. */
   freeze(input:Declaration):Omit<ImportDeclaration,'captureIds'>|undefined {

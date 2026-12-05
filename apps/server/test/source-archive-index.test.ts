@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {sourceItemSchema,type SourceItem} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceArchive,archiveHash} from '../src/source-archive.js';
+import {writeContentFile} from '../src/private-storage.js';
 
 const sourceId='generated-source',group='generated-session';
 const item=(n:number,revision='1',session=group)=>sourceItemSchema.parse({externalId:'event-'+n,revision,
@@ -61,8 +62,8 @@ test('legacy file manifest imports once with stable checkpoint and recovery grou
   const {observedAt:_,...body}=first,contentHash=archiveHash(body);
   const manifest={versions:{[key]:{hash:contentHash,batch,index:0,observedAt:first.observedAt,group}},heads:{[external]:key},pendingGroups:['generated-empty']};
   const parent=join(directory,'source-archive',archiveHash(sourceId));mkdirSync(parent,{recursive:true,mode:0o700});
-  store.contentEncryption.write(join(parent,batch),Buffer.from(JSON.stringify([first])));
-  store.contentEncryption.write(join(parent,'manifest'),Buffer.from(JSON.stringify(manifest)));
+  writeContentFile(join(parent,batch),Buffer.from(JSON.stringify([first])));
+  writeContentFile(join(parent,'manifest'),Buffer.from(JSON.stringify(manifest)));
   const manifestPath=join(parent,'manifest.plain'),manifestMtime=statSync(manifestPath,{bigint:true}).mtimeNs;
   const physical=readdirSync(parent).reduce((n,name)=>n+statSync(join(parent,name)).size,0);
   store.db.prepare('INSERT INTO source_archive_sizes VALUES(?,?)').run(sourceId,physical);

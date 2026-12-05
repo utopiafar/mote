@@ -1,4 +1,4 @@
-import {createCipheriv,createDecipheriv,createHash,randomBytes} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import type {ContextRange,QueryInput} from '@mote/agent';
 import type {Conversations,ConversationTurn} from './conversations.js';
 import {combineDependencies} from './conversation-lineage.js';
@@ -15,20 +15,8 @@ const excerpt=(value:string,length:number)=>{let end=Math.min(value.length,lengt
 /** The existing catalog read transports dialogue navigation; it does not grant
  * access to originals. Only the active conversation and its established scope
  * can be read, and every disclosed turn is added to the existing history pin. */
-export function conversationHistoryReader(deps:{store:Store;conversations:Pick<Conversations,'get'|'historyContext'|'assertHistoryContext'|'referenceAvailability'>;current:()=>QueryInput|undefined;assert:(input:QueryInput)=>void;cursorSecret:string;historyBeforeSeq:(workId:string)=>number|undefined}){
+export function conversationHistoryReader(deps:{store:Store;conversations:Pick<Conversations,'get'|'historyContext'|'assertHistoryContext'|'referenceAvailability'>;current:()=>QueryInput|undefined;assert:(input:QueryInput)=>void;historyBeforeSeq:(workId:string)=>number|undefined}){
   const {store,conversations,current,assert}=deps;
-  // A model cursor must not reveal gaps belonging to filtered-out turns.
-  const cursorKey=deps.cursorSecret?createHash('sha256').update('mote.conversation-history.cursor\0').update(deps.cursorSecret).digest():randomBytes(32);
-  const seal=(before:number,binding:string)=>{
-    const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',cursorKey,iv);
-    const ciphertext=Buffer.concat([cipher.update(JSON.stringify({before,binding}),'utf8'),cipher.final()]);
-    return Buffer.concat([iv,cipher.getAuthTag(),ciphertext]).toString('base64url');
-  };
-  const open=(cursor:string)=>{
-    const bytes=Buffer.from(cursor,'base64url');if(bytes.length<29)throw Error();
-    const decipher=createDecipheriv('aes-256-gcm',cursorKey,bytes.subarray(0,12));decipher.setAuthTag(bytes.subarray(12,28));
-    return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString('utf8')) as {before?:unknown;binding?:unknown};
-  };
   return (args:Args)=>{
     if(!args.path?.startsWith(prefix))return undefined;
     const input=current(),conversation=input?.conversation,initial=conversation?.historyContext;
@@ -55,9 +43,10 @@ export function conversationHistoryReader(deps:{store:Store;conversations:Pick<C
     const binding=digest([initial.conversationId,mode,args.query??null,scope,anchor??null,offset]);
     let before=Number.MAX_SAFE_INTEGER;
     if(args.cursor){
-      try{const cursor=open(args.cursor);
-        if(cursor.binding!==binding||!Number.isSafeInteger(cursor.before)||Number(cursor.before)<0)throw Error();before=Number(cursor.before);
-      }catch{throw new StoreError('Invalid conversation history cursor',400);}
+      const parts=args.cursor.split('.');
+      const anchorTurn=parts.length===2&&parts[1]===binding.slice(0,16)?older.find(turn=>turn.id===parts[0]):undefined;
+      if(!anchorTurn)throw new StoreError('Invalid conversation history cursor',400);
+      before=anchorTurn.seq;
     }
     const authorized=(turn:ConversationTurn)=>{
       if(turn.evidenceDeleted)return true;
@@ -120,7 +109,7 @@ export function conversationHistoryReader(deps:{store:Store;conversations:Pick<C
         ...(turn.evidenceStale?{evidenceStale:true}:{}),...(turn.evidenceUnavailable?{evidenceUnavailable:true}:{}),
         ...(attachments.has(turn.id)?{attachments:attachments.get(turn.id)}:{}),references};
     });
-    return {items,nextCursor:hasMore?seal(page.at(-1)!.seq,binding):null,
+    return {items,nextCursor:hasMore?`${page.at(-1)!.id}.${binding.slice(0,16)}`:null,
       disclosureDependencies:combineDependencies([...shown.map(turn=>turn.result!.evidenceDependencies),{version:1,complete:true,ids:attachmentIds}])!,
       sourceContextDependencies:pins};
   };

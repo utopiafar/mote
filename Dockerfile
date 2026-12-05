@@ -41,6 +41,7 @@ COPY \
   scripts/backup-schedule.mjs \
   scripts/central-runner.mjs \
   scripts/connector-runtime.mjs \
+  scripts/decrypt-legacy-vault.mjs \
   scripts/deployment-contract.mjs \
   scripts/docker-cli-entry.mjs \
   scripts/docker-media.mjs \
@@ -100,6 +101,7 @@ RUN test -x /bin/bash && node --input-type=module -e "import {accessSync} from '
 COPY deploy/empty.env ./deploy/empty.env
 COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts
 COPY apps/server/src/log-retention-config.mjs ./apps/server/src/log-retention-config.mjs
+COPY apps/server/src/legacy-encryption-check.mjs ./apps/server/src/legacy-encryption-check.mjs
 RUN mkdir -p /data /models && chown node:node /data /models
 # Plugin Center resolves pinned releases from these files relative to /app.
 # Copy only the public catalog manifests and declared entrypoints.
@@ -135,6 +137,7 @@ COPY --from=production-deps /app/node_modules/yaml ./node_modules/yaml
 COPY \
   scripts/backup.ts \
   scripts/backup-schedule.mjs \
+  scripts/decrypt-legacy-vault.mjs \
   scripts/deployment-contract.mjs \
   scripts/docker-cli-entry.mjs \
   scripts/docker-media.mjs \
@@ -156,6 +159,7 @@ COPY deploy/empty.env ./deploy/empty.env
 COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts
 COPY apps/server/package.json ./apps/server/package.json
 COPY apps/server/src/log-retention-config.mjs ./apps/server/src/log-retention-config.mjs
+COPY apps/server/src/legacy-encryption-check.mjs ./apps/server/src/legacy-encryption-check.mjs
 RUN node scripts/deployment-contract.mjs write deploy/deployment-contract.json && docker --version && docker compose version
 ENTRYPOINT ["node", "scripts/docker-cli-entry.mjs"]
 

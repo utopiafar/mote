@@ -16,13 +16,13 @@ import {installSchemaPlan} from '../src/schema-installation.js';
 
 test('native stage installation rolls back a real late index failure and retries on the same borrowed store and engine',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-memory-installation-'));
-  const store=new Store(directory,{dataKey:'13'.repeat(32),contentEncryptionEnabled:true}),engine=new ExecutionEngine(store);
+  const store=new Store(directory,{}),engine=new ExecutionEngine(store);
   let native:MemoryNativeStages|undefined;
   t.after(async()=>{await native?.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
   store.db.prepare('INSERT INTO settings VALUES(?,?)').run('generated-history','retained');
   store.db.exec('CREATE TABLE memory_engine_stage_checkpoint(generated TEXT)');
   const schema=()=>store.db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-  const before=schema(),key=Buffer.from(store.key);
+  const before=schema();
   assert.throws(()=>new MemoryNativeStages(store,engine,{settle:async()=>{}}),/already a table named memory_engine_stage_checkpoint/);
   assert.deepEqual(schema(),before,'a failed native installation must not retain its earlier tables');
   assert.equal(store.db.isTransaction,false);
@@ -30,7 +30,6 @@ test('native stage installation rolls back a real late index failure and retries
   native=new MemoryNativeStages(store,engine,{settle:async()=>{}});
   assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('memory_engine_stage_cleanups','memory_engine_stage_drafts','memory_engine_stage_checkpoint')").get()?.n,3);
   assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-history')?.value,'retained');
-  assert.deepEqual(store.key,key);
   await native.close();
   assert.equal(engine.closed,false,'native stage cleanup must not close its borrowed engine');
   assert.equal(store.db.prepare('SELECT 1 alive').get()?.alive,1);
@@ -38,14 +37,13 @@ test('native stage installation rolls back a real late index failure and retries
 
 function fixture(t:test.TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-memory-installation-'));
-  const store=new Store(directory,{dataKey:'17'.repeat(32),contentEncryptionEnabled:true});
+  const store=new Store(directory,{});
   const memories=new MemoryStore(store);new Conversations(store);
   store.db.prepare('INSERT INTO settings VALUES(?,?)').run('generated-history','retained');
-  const key=Buffer.from(store.key);
   const closers:(()=>Promise<void>)[]=[];
   t.after(async()=>{try{for(const close of closers)await close();}finally{store.db.setAuthorizer(null);if(store.db.isTransaction)store.db.exec('ROLLBACK');store.close();rmSync(directory,{recursive:true,force:true});}});
   const schema=()=>sha256(JSON.stringify(store.db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all()));
-  const history=()=>{assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-history')?.value,'retained');assert.deepEqual(store.key,key);};
+  const history=()=>{assert.equal(store.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-history')?.value,'retained');};
   return {store,memories,schema,history,beforeClose:(close:()=>Promise<void>)=>closers.push(close)};
 }
 

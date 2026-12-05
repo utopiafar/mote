@@ -58,7 +58,7 @@ const overlappingRaw:Transcript={durationMs:3000,segments:[
 ]};
 const overlappingDiarization={...diary,segments:[{startMs:0,endMs:1700,speaker:'SPEAKER_0'},{startMs:1900,endMs:3000,speaker:'SPEAKER_1'}]};
 async function fixture(t:any,options:any={}){
- const dir=mkdtempSync(join(tmpdir(),'mote-processing-')),store=new Store(dir,{dataKey:'41'.repeat(32),contentEncryptionEnabled:true}),sources=new SourceStore(store),files=new FileStore(store,sources);
+ const dir=mkdtempSync(join(tmpdir(),'mote-processing-')),store=new Store(dir),sources=new SourceStore(store),files=new FileStore(store,sources);
  sources.register({id:'phone',name:'Synthetic phone',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});
  const bytes=options.file?.bytes??wave,filename=options.file?.name??'fixture.wav';
  const manifest={sourceId:'phone',item:{externalId:filename,revision:'1',observedAt:new Date().toISOString(),title:options.file?.name??'Synthetic interview.wav',kind:'file',layer:'original',text:'',mimeType:options.file?.mimeType??'audio/wav',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)};
@@ -83,7 +83,7 @@ test('summary page checkpoints count toward logical quota and retire transaction
  const {store,id}=await fixture(t),fingerprint=sha256('generated summary page'),json=JSON.stringify({answer:'Generated private summary '.repeat(100),citationIds:['generated-fragment']}),baseline=store.logicalBytes();
  const bytes=Buffer.byteLength(json)+Buffer.byteLength(id)+Buffer.byteLength(fingerprint)+128;
  store.db.prepare('INSERT INTO file_summary_pages VALUES(?,?,?)').run(id,fingerprint,json);assert.equal(store.logicalBytes()-baseline,bytes);
- const reopened=new Store(store.directory,{dataKey:'41'.repeat(32),contentEncryptionEnabled:true});assert.equal(reopened.logicalBytes(),store.logicalBytes());reopened.close();
+ const reopened=new Store(store.directory);assert.equal(reopened.logicalBytes(),store.logicalBytes());reopened.close();
  store.db.exec('BEGIN IMMEDIATE');store.db.prepare('DELETE FROM file_summary_pages WHERE capture_id=?').run(id);assert.equal(store.logicalBytes(),baseline);store.db.exec('ROLLBACK');assert.equal(store.logicalBytes(),baseline+bytes);
  store.delete(id);assert.equal(store.db.prepare('SELECT count(*) n FROM file_summary_pages WHERE capture_id=?').get(id)!.n,0);assert.equal(store.tableBytes('file_summary_pages'),0);
 });
@@ -226,7 +226,7 @@ test('export contains raw and speaker transcripts, valid tar headers, encrypted 
  for(const name of ['原始转写_未校正.md','带说话人_未校正完整记录.csv','diarization.rttm','diarization.json','diarization.csv','speaker_samples/SPEAKER_0.wav'])assert.ok(entries.some(e=>e.name===name),name);
  const parts:Buffer[]=[];for await(const part of exportTar(entries))parts.push(part);const tar=gunzipSync(Buffer.concat(parts));let offset=0;
  for(const entry of entries){const header=tar.subarray(offset,offset+512);assert.equal(header.subarray(0,100).toString().replace(/\0.*$/s,''),entry.name);const length=parseInt(header.subarray(124,136).toString(),8);assert.equal(length,entry.bytes.length);assert.deepEqual(tar.subarray(offset+512,offset+512+length),entry.bytes);offset+=512+Math.ceil(length/512)*512;}
- const hash=String(f.store.db.prepare('SELECT object_hash FROM file_assets').get()!.object_hash);assert.notDeepEqual(readFileSync(join(f.files.objects,hash,'0.aes')),wave);
+ const hash=String(f.store.db.prepare('SELECT object_hash FROM file_assets').get()!.object_hash);assert.deepEqual(readFileSync(join(f.files.objects,hash,'0.plain')),wave);
  assert.throws(()=>f.files.asset(f.id,f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='diarization')!.id,'../original'),{statusCode:404});
  f.files.forget(f.id);for(const table of ['file_steps','file_assets','file_reviews','file_chunks'])assert.equal(f.store.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get()!.n,0);
 });

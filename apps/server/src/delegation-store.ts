@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {delegationJournalSchemaInstallation} from './delegation-schema.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError} from './evidence-store.js';
+import {LEGACY_ENCRYPTION_ERROR} from './private-storage.js';
 
 /** Run inside the original's deletion transaction. A prepared query pins
  * Memory cards independently of the originals that supported those cards. */
@@ -35,8 +36,11 @@ export class DelegationStore {
   hasExternalUnits():boolean {
     return Boolean(this.store.db.prepare("SELECT 1 FROM delegation_units WHERE json_extract(json,'$.external')=1 LIMIT 1").get());
   }
-  encodePrivate(value:unknown){const bytes=Buffer.from(JSON.stringify(value));return this.store.contentEncryption.enabled?'aes:'+this.store.contentEncryption.seal(bytes).toString('base64'):'json:'+bytes.toString('utf8');}
-  decodePrivate<T>(value:string):T {return JSON.parse(value.startsWith('aes:')?this.store.contentEncryption.open(Buffer.from(value.slice(4),'base64')).toString('utf8'):value.slice(5)) as T;}
+  encodePrivate(value:unknown){return JSON.stringify(value);}
+  decodePrivate<T>(value:string):T {
+    if(value.startsWith('aes:'))throw new Error(LEGACY_ENCRYPTION_ERROR);
+    return JSON.parse(value.startsWith('json:')?value.slice(5):value) as T;
+  }
   payload<T>(id:string):T {const row=this.store.db.prepare('SELECT json FROM delegation_payloads WHERE work_id=?').get(id);if(!row)throw new StoreError('Delegation input is no longer available',409);return this.decodePrivate<T>(String(row.json));}
   savePayload(id:string,value:unknown){const json=this.encodePrivate(value);if(Buffer.byteLength(json)>2_000_000)throw new StoreError('Delegation input is too large',413);this.store.db.prepare('INSERT OR REPLACE INTO delegation_payloads VALUES(?,?)').run(id,json);}
   result<T>(id:string):T|undefined {const row=this.store.db.prepare('SELECT json FROM delegation_results WHERE work_id=?').get(id);return row?this.decodePrivate<T>(String(row.json)):undefined;}

@@ -33,8 +33,8 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   const timeline=new CaptureTimeline(store);
   registerDeviceLibrary(app,context);
   const thumbnails=createFileThumbnails({
-    diskCache:store.directory&&store.contentEncryption
-      ?{directory:join(store.directory,'cache','thumbnails'),encryption:store.contentEncryption}
+    diskCache:store.directory
+      ?{directory:join(store.directory,'cache','thumbnails')}
       :undefined,
   });
   const ownRecord=(req:FastifyRequest)=>{

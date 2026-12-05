@@ -29,7 +29,7 @@ function snapshot(node:Awaited<ReturnType<typeof buildApp>>,id:string){
 async function researchFixture(t:TestContext,mode:'parallel'|'restart'|'cancel'|'revoke'){
  const directory=mkdtempSync(join(tmpdir(),'mote-research-consumer-')),sourceId='generated-research-source',concurrency=mode==='restart'?1:2,clientRequestId=randomUUID();
  const base=config(directory);
- const cfg:ConfigurationPlatformOptions={...base,dataKey:'65'.repeat(32),contentEncryptionEnabled:true,initialDocument:{...base.initialDocument!,diagnostics:{enabled:false},execution:{...base.initialDocument!.execution,interactiveConcurrency:concurrency,agentConcurrency:concurrency,llmConcurrency:concurrency}}};
+ const cfg:ConfigurationPlatformOptions={...base,initialDocument:{...base.initialDocument!,diagnostics:{enabled:false},execution:{...base.initialDocument!.execution,interactiveConcurrency:concurrency,agentConcurrency:concurrency,llmConcurrency:concurrency}}};
  const questions=['Inspect the generated decision','Inspect the generated constraint','Inspect the generated outcome'],texts=['Generated decision: keep the prototype archive local.','Generated constraint: retain the agreed project boundary.','Generated outcome: the prototype passed its scoped review.'];
  const originals:{id:string;text:string}[]=[],gates=questions.map(()=>{let release!:()=>void;const promise=new Promise<void>(resolve=>release=resolve);return {promise,release};});
  let node:Awaited<ReturnType<typeof buildApp>>,id='',conversationId='',generation=0,fragments=0,active=0,maxActive=0;

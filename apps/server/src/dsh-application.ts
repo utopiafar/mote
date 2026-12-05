@@ -5,11 +5,10 @@ import type {StateRecord,StateStore,StateValue} from '@mote/plugin-api';
 import type {NativeApplicationContext,NativeApplicationExposure,NativeDshApplication} from '@mote/agent/runtime/dsh';
 import type {DshConfiguration} from './dsh-configuration.js';
 import {dshInstanceKey,NATIVE_OUTPUT_CAPABILITY} from './dsh-configuration.js';
-import {privateDirectory} from './private-storage.js';
+import {privateDirectory,readContentFile,replaceContentFile,writeContentFile} from './private-storage.js';
 import {MAX_FILE_BYTES,archiveRelativePath} from './archived-files.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {bindInstanceStateCommit} from './plugin-instance-state-storage.js';
-import {replaceContentFile} from './content-encryption.js';
 
 type Profile=DshConfiguration['profiles'][number];
 export type NativeOutput={path:string;mimeType:string;bytes:Buffer};
@@ -67,8 +66,8 @@ function readStoredFile(root:string,path:string,limit:number,retainHardlink:bool
   }finally{closeSync(fd);}
 }
 
-/** Host-only persistence over the existing instance StateStore and private
- * ContentEncryption. The original SDK owns its JSONL session/workspace format. */
+/** Host-only persistence over the existing instance StateStore and plain
+ * private files. The original SDK owns its JSONL session/workspace format. */
 export function openNativeApplication(input:{store:Store;state:StateStore;profile:Profile;context:NativeApplicationContext;assertCurrent():void;publish:PublishNativeOutputs}):NativeDshApplication {
   const {store,state,profile,context}=input,selection=profile.application;
   if(!selection||!profile.grants.some(grant=>dshInstanceKey(grant.instance)===dshInstanceKey(selection.instance)&&grant.capabilities.includes(NATIVE_OUTPUT_CAPABILITY)))throw new StoreError('Native application outputs require an explicit installed capability and owner grant',403);
@@ -113,9 +112,9 @@ export function openNativeApplication(input:{store:Store;state:StateStore;profil
     for(const [index,file] of files.entries()){
       // A hardlink's bytes are retained privately, but the manifest is marked
       // unsupported and cannot resume/publish. Symlink targets are never read.
-      const bytes=readStoredFile(working,file.path,Number.MAX_SAFE_INTEGER,true);if(!bytes)throw conflict();file.hash=bytesHash(bytes);store.contentEncryption.write(join(destination,String(index)),bytes);
+      const bytes=readStoredFile(working,file.path,Number.MAX_SAFE_INTEGER,true);if(!bytes)throw conflict();file.hash=bytesHash(bytes);writeContentFile(join(destination,String(index)),bytes);
     }
-    store.contentEncryption.write(join(destination,'manifest'),Buffer.from(JSON.stringify({version:1,identity,token,receiptHashes:receiptHashes(),files,unsupported} satisfies ProtectedManifest)));
+    writeContentFile(join(destination,'manifest'),Buffer.from(JSON.stringify({version:1,identity,token,receiptHashes:receiptHashes(),files,unsupported} satisfies ProtectedManifest)));
     // This removes only the exact quiesced working copy after a durable private
     // replacement exists. It grants no accepted checkpoint or output authority.
     rmSync(working,{recursive:true});
@@ -132,13 +131,13 @@ export function openNativeApplication(input:{store:Store;state:StateStore;profil
     try{
     if(selected){
       const directory=join(generations,selected);privateDirectory(directory);
-      const manifest=JSON.parse(store.contentEncryption.read(join(directory,'manifest')).toString()) as ProtectedManifest;
+      const manifest=JSON.parse(readContentFile(join(directory,'manifest')).toString()) as ProtectedManifest;
       assertReceipts(manifest);
       if(manifest.version!==1||manifest.identity!==identity||manifest.token!==selected||!Array.isArray(manifest.files)||!Array.isArray(manifest.unsupported)||manifest.unsupported.length)throw conflict();
       const seen=new Set<string>();
       for(const [index,file] of manifest.files.entries()){
         archiveRelativePath(file.path);if(seen.has(file.path)||!['home','workspace','interaction'].includes(file.path.split('/')[0]!))throw conflict();seen.add(file.path);
-        const bytes=store.contentEncryption.read(join(directory,String(index)));if(bytesHash(bytes)!==file.hash)throw conflict();
+        const bytes=readContentFile(join(directory,String(index)));if(bytesHash(bytes)!==file.hash)throw conflict();
         const target=join(staging,file.path);privateDirectory(dirname(target));writeFileSync(target,bytes,{mode:0o600,flag:'wx'});
       }
     }

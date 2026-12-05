@@ -18,7 +18,7 @@ test('PF1 Web entry reads NV2 once, renders before configuration, and invalidate
  Object.defineProperties(d,{visibilityState:{get:()=>visible?'visible':'hidden'},hidden:{get:()=>!visible}});
  const reads:Read[]=[],count=(path:string)=>reads.filter(read=>read.path===path).length,countPrefix=(path:string)=>reads.filter(read=>read.path===path||read.path.startsWith(path+'?')||read.path.startsWith(path+'/')).length;
  const capabilities=['/api/library/browse','/api/capture-browser/timeline','/api/capture-browser/timeline/members'].map(path=>({id:'http:GET:'+path,version:'1',state:'active',surface:'data',featureId:'mote.capture'}));
- const status={profile:'generated-pf1',agent:{configured:true,model:'generated-model',provider:'generated'},storage:{captures:0,blobs:0,bytes:0,imageBytes:0,logicalBytes:0,imagesEncrypted:false,indexing:[]},index:{mode:'text',model:null},insightIntervalHours:0,serverTime:'2026-11-21T00:00:00Z'};
+ const status={profile:'generated-pf1',agent:{configured:true,model:'generated-model',provider:'generated'},storage:{captures:0,blobs:0,bytes:0,imageBytes:0,logicalBytes:0,indexing:[]},index:{mode:'text',model:null},insightIntervalHours:0,serverTime:'2026-11-21T00:00:00Z'};
  const navBody=JSON.stringify({revisions:{library:'library-1',cards:'cards-1',commitments:'commitments-1',matters:'matters-1',memory:'memory-1',sources:'sources-1',plugins:'plugins-1'},badges:{ideas:3,connections:false}});
  const priorFetch=globalThis.fetch;
  globalThis.fetch=async(input,init)=>{

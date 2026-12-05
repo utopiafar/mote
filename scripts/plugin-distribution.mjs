@@ -577,6 +577,8 @@ async function buildCentral(output, contract, protocol) {
     ['apps/server/src/log-retention-config.d.mts', 'apps/server/src/log-retention-config.d.mts'],
     ['apps/server/src/diagnostic-log-store.mjs','apps/server/src/diagnostic-log-store.mjs'],
     ['apps/server/src/diagnostic-log-store.d.mts','apps/server/src/diagnostic-log-store.d.mts'],
+    ['apps/server/src/legacy-encryption-check.mjs','apps/server/src/legacy-encryption-check.mjs'],
+    ['apps/server/src/legacy-encryption-check.d.mts','apps/server/src/legacy-encryption-check.d.mts'],
     ['apps/server/src/connectors/cli-runtime.mjs', 'apps/server/src/connectors/cli-runtime.mjs'],
   ]) {
     const destination = join(directory, target);

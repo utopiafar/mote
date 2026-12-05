@@ -1,7 +1,7 @@
 import {fork} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {StoreError} from './evidence-store.js';
-export type AssetPreparation={directory:string;staging:string;destinationRoot:string;hash?:string;bytes:number;partBytes:number;encryption:{enabled:boolean;key?:string}};
+export type AssetPreparation={directory:string;staging:string;destinationRoot:string;hash?:string;bytes:number;partBytes:number};
 export type PreparedAsset={hash:string;parts:number;metadataHash:string;destination?:{dev:number;ino:number;mtimeMs:number}};
 // Hashing, encryption and durable writes cover an entire supported original.
 const ASSET_EXECUTION_TIMEOUT_MS=15*60*1000;

@@ -225,18 +225,14 @@ test('typed commands reject model-injected state and keyword completion',async t
   assert.equal(matters.get(created.id).revision,1,'refused commands write nothing');
 });
 
-test('matter goals and corrections obey vault encryption and survive restart',async t=>{
-  const directory=realpathSync(mkdtempSync(join(tmpdir(),'mote-matters-private-'))),key='43'.repeat(32);
-  let store=new Store(directory,{dataKey:key,contentEncryptionEnabled:true}),matters=new AssistantMatters(store);
+test('matter goals and corrections survive restart',async t=>{
+  const directory=realpathSync(mkdtempSync(join(tmpdir(),'mote-matters-private-')));
+  let store=new Store(directory),matters=new AssistantMatters(store);
   t.after(()=>{try{store.close();}catch{}rmSync(directory,{recursive:true,force:true});});
   const a=await capture(store,'Generated private title','Generated private body'),authority=authorityFor(store,new Set([a]));
   const created=matters.command({type:'create',requestId:randomUUID(),goal:'Generated private matter goal',scope:{kind:'all'},
     evidenceIds:[a],correction:'Generated private correction'},authority);
-  const raw=String(store.db.prepare('SELECT json FROM assistant_matters WHERE id=?').get(created.id)!.json);
-  const history=String(store.db.prepare('SELECT json FROM assistant_matter_revisions WHERE matter_id=?').get(created.id)!.json);
-  assert.ok(raw.startsWith('aes:'));assert.ok(history.startsWith('aes:'));
-  assert.ok(!raw.includes('Generated private matter goal'));assert.ok(!history.includes('Generated private correction'));
-  store.close();store=new Store(directory,{dataKey:key});matters=new AssistantMatters(store);
+  store.close();store=new Store(directory);matters=new AssistantMatters(store);
   assert.deepEqual(matters.get(created.id),created);
   assert.equal(matters.history(created.id)[0].correction,'Generated private correction');
 });

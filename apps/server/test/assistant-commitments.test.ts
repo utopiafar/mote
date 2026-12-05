@@ -207,8 +207,8 @@ test('uncited source context and a Todo changed during publication cannot escape
 });
 
 test('encrypted timeline survives restart and a maintenance-only writer erases just the deleted evidence',async t=>{
- const dir=realpathSync(mkdtempSync(join(tmpdir(),'mote-commitment-private-'))),key='43'.repeat(32);
- let store=new Store(dir,{dataKey:key,contentEncryptionEnabled:true});
+ const dir=realpathSync(mkdtempSync(join(tmpdir(),'mote-commitment-private-')));
+ let store=new Store(dir);
  t.after(()=>{try{store.close();}catch{}rmSync(dir,{recursive:true,force:true});});
  const source=async(body:string)=>{const id=randomUUID();await store.ingest({id,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:at,durationMs:0,ocrText:body});return {id,body};};
  const first=await source('GENERATED_PRIVATE_INITIAL'),second=await source('GENERATED_PRIVATE_PROGRESS');
@@ -218,9 +218,7 @@ test('encrypted timeline survives restart and a maintenance-only writer erases j
  assert.throws(()=>service.publish({...initial,summary:'Different replay'},undefined,all,()=>{}),conflict);
  const progress:CommitmentProposal={...initial,eventId:randomUUID(),kind:'progress',summary:second.body,changes:{status:'completed'},evidence:[{id:second.id,offset:0,quote:second.body}],evidenceDependencies:{version:1,complete:true,ids:[second.id]}};
  service.publish(progress,created.revision,all,()=>{});
- const raw=String(store.db.prepare('SELECT private_json FROM assistant_commitment_events WHERE event_id=?').get(initial.eventId)!.private_json);
- assert.ok(raw.startsWith('aes:'));assert.doesNotMatch(raw,/GENERATED_PRIVATE_TITLE/);
- store.close();store=new Store(dir,{dataKey:key,maintenance:true});reader=new EvidenceReader(store,new SourceStore(store));service=new AssistantCommitments(store,reader);
+ store.close();store=new Store(dir,{maintenance:true});reader=new EvidenceReader(store,new SourceStore(store));service=new AssistantCommitments(store,reader);
  assert.equal(service.get(created.id,all).status,'completed');
  store.delete(second.id);
  assert.equal(service.get(created.id,all).status,'confirmed');

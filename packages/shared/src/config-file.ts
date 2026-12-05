@@ -8,7 +8,7 @@ export const MAX_CONFIG_FILE_BYTES = 1024 * 1024;
 /** Secret references are resolved only in declared credential fields. Ordinary settings remain literal. */
 export function isConfigSecretPath(path: readonly (string | number)[]): boolean {
   const key = path.join('.');
-  return ['server.token', 'storage.dataKey', 'models.deployment.apiKey', 'models.embedding.apiKey',
+  return ['server.token', 'models.deployment.apiKey', 'models.embedding.apiKey',
     'connectors.mcpReadToken', 'connectors.mcpWriteToken', 'connectors.googleClientId', 'connectors.googleClientSecret', 'media.workerToken', 'processing.settings.apiKey', 'processing.settings.localWorkerApiKey'].includes(key)
     || /^processing\.policy\.services\.\d+\.apiKey$/.test(key)
     || /^models\.profiles\.\d+\.settings\.apiKey$/.test(key)
@@ -51,7 +51,7 @@ export function serializeConfigDocument(document: ConfigDocument): string {
 export function redactConfigDocument(document: ConfigDocument): ConfigDocument {
   function redact(value: unknown, path: (string | number)[]): unknown {
     const key = path.join('.');
-    if (key === 'plugins.configuration' || isConfigSecretPath(path) || /^models\.(deployment|profiles\.\d+\.settings)\.(headers|extraBody)$/.test(key)) return value ? '[redacted]' : value;
+    if (key === 'plugins.configuration' || key === 'storage.dataKey' || isConfigSecretPath(path) || /^models\.(deployment|profiles\.\d+\.settings)\.(headers|extraBody)$/.test(key)) return value ? '[redacted]' : value;
     if (typeof value === 'string' && /(?:baseUrl|Endpoint|publicUrl|googleRedirectUri)$/.test(String(path.at(-1)))) {
       try { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return '[invalid endpoint hidden]'; } catch { if (value) return '[invalid endpoint hidden]'; }
     }

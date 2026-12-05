@@ -63,7 +63,7 @@ async function run(){
     if(path==='/api/plugins/presentation'){json(res,{instances:[]});return;}
     if(path==='/api/connectors/status'){json(res,{items:[]});return;}
     if(path==='/api/configuration'){json(res,{profile:'generated-fixture',groups:[]});return;}
-    if(path==='/api/status'){json(res,{profile:'generated-fixture',agent:{configured:true,model:'generated-model',provider:'custom',agentTimeoutMs:120000},storage:{captures:0,blobs:0,bytes:0,imageBytes:0,logicalBytes:0,imagesEncrypted:false,indexing:[]},index:{mode:'none',model:null},insightIntervalHours:0,serverTime:when});return;}
+    if(path==='/api/status'){json(res,{profile:'generated-fixture',agent:{configured:true,model:'generated-model',provider:'custom',agentTimeoutMs:120000},storage:{captures:0,blobs:0,bytes:0,imageBytes:0,logicalBytes:0,indexing:[]},index:{mode:'none',model:null},insightIntervalHours:0,serverTime:when});return;}
     if(path==='/api/devices'){json(res,{items:[]});return;}
     if(path==='/api/devices/first-data'){json(res,{state:'waiting',originalAvailable:false,checkedDevices:0,checkedRecords:0,windowLimited:false});return;}
     if(path==='/api/features'){json(res,{schemaVersion:1,revision:1,features:[],capabilities:['/api/library/browse','/api/capture-browser/timeline','/api/capture-browser/timeline/members','/api/media-activity','/api/activity'].map(path=>({id:'http:GET:'+path,version:'1',surface:'data',featureId:'generated-fixture',state:'active'}))});return;}

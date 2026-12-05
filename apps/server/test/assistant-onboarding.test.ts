@@ -71,7 +71,7 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
    cards:[card],activities:options.feed?[{...card,title:'Generated source update'}]:[]}));
  };
  const start=async()=>{
-  store=new Store(directory,{dataKey:'43'.repeat(32),contentEncryptionEnabled:true});sources=new SourceStore(store);materials=new MaterialStore(store);
+  store=new Store(directory,{});sources=new SourceStore(store);materials=new MaterialStore(store);
   reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);cards=new AssistantCards(store,reader);
   control=new BackgroundModelAuthorization(store,()=>[connection]);engine=new ExecutionEngine(store);engine.bindModelAuthority(control);
   const assertCurrent=(ids:readonly string[])=>{if(!reader.contextDependenciesAllowed(ids))throw new StoreError('Generated evidence changed',409);};

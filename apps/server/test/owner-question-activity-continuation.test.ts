@@ -56,8 +56,6 @@ test('a stored assistant reply resumes its original task after restart without a
  const body={requestId:randomUUID(),expectedRevision:question.revision,action:'answer',answer:'  '+ownerAnswer+'\n'};
  const path='/api/owner-questions/'+question.id+'/reply',response=await f.api('POST',path,body);assert.equal(response.statusCode,200,response.body);
  await until(()=>f.continued===1);
- const saved=String(f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);
- assert.match(saved,/aes:/);assert.doesNotMatch(saved,/exact owner answer|Which generated option/);
  await f.restart();
  await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(taskId)?.state==='succeeded');
  const result=await f.read(taskId);assert.equal(result.task.id,taskId);assert.equal(result.result.answer,'Generated continued task result');

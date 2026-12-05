@@ -239,11 +239,11 @@ node scripts/mote.mjs stop --profile prod --home /srv/mote/profiles
 node scripts/mote.mjs backup --profile prod --home /srv/mote/profiles --out /srv/mote-backups/mote-2026-09-13
 ```
 
-CLI 复用 `scripts/backup.ts`：SQLite backup API 生成一致数据库，只对 epoch 7 的完整当前库按资产目录复制截图与文件原件（`files/objects/` 分片，仅 `.plain` / `.aes` 后缀），包含当前 `source-archive/` 批次、索引与校验；不读取旧 `blobs/`、`files/<hash>` 或旧内容包装，写 SHA-256 manifest。不复制导入脚本和临时工作目录；未完成的导入在备份中标记为需要重新分析，保留已经入库的证据 ID。恢复到新目录后按新仓库位置重建输入路径，重新生成预览并确认；已保存的记录去重，Memory 仍按实际新增证据处理。原生 `server.pid` 活跃时拒绝备份；Docker 必须已停止，先复制该环境卷到私有临时目录再备份，因此需预留约两份仓库的临时/备份磁盘空间。临时复制会在结束后清理。
+CLI 复用 `scripts/backup.ts`：SQLite backup API 生成一致数据库，只对 epoch 7 的完整当前库按资产目录复制截图与文件原件（`files/objects/` 分片，仅 `.plain` 后缀），包含当前 `source-archive/` 批次、索引与校验；不读取旧 `blobs/`、`files/<hash>`、未解密的 `.aes` 对象或旧内容包装，写 SHA-256 manifest。不复制导入脚本和临时工作目录；未完成的导入在备份中标记为需要重新分析，保留已经入库的证据 ID。恢复到新目录后按新仓库位置重建输入路径，重新生成预览并确认；已保存的记录去重，Memory 仍按实际新增证据处理。原生 `server.pid` 活跃时拒绝备份；Docker 必须已停止，先复制该环境卷到私有临时目录再备份，因此需预留约两份仓库的临时/备份磁盘空间。临时复制会在结束后清理。
 
 已安装原始 SDK APP 的密封 generation 也随离线备份保存：私有 SDK history、workspace 和 interaction 标记与同一 SQLite 快照中的 accepted/pending control、披露回执、权限及已发布 Material/Source 版本保持一致。备份只在持有该 profile 生命周期锁并确认 Central 停写后进行；仅复制出的数据库去掉已经失效的 APP 进程 writer 租约，原库不改写，accepted/pending 和权限不变。存在未密封 working、未知结构、缺失 generation、损坏密文或文件链接时拒绝备份，保留源资料；不从整个 HOME 或第三方 CLI 凭据库推断输入。含 APP 时请使用 profile 的正式 `backup` 入口，直接调用底层 `backup.ts` 不会绕过锁检查。
 
-加密 APP 的备份与恢复会用原密钥验证内部 manifest 和所有密封文件。备份不携带该密钥；恢复前在目标私有 YAML 的 `storage.dataKey` 配置原值或声明的密钥引用。原环境自动生成的 `content-key` 也须另存，其内容可作为该原值，不能改用新随机密钥。恢复仍要求空资料目录／卷。
+APP 的备份与恢复会验证内部 manifest 和所有密封文件；恢复仍要求空资料目录／卷。
 
 此备份是明确的时间点快照。快照中已经撤回的披露仍不可读；恢复后的新交互继续核验当前配置、来源和权限，不推断快照之后未随备份提供的事件。恢复和普通启动不会自行发起旧 APP 交互或添加 native grant；在新节点显式选择模型、APP 组合与授权后，所有者可发起新的 SDK 续聊。既有执行恢复、自动 Memory 授权及外部效果的幂等边界保持不变。普通 `backup` 仍要求显式停库；可选调度入口负责下面的停库、验证和原状态恢复。
 
@@ -274,14 +274,14 @@ node scripts/mote.mjs backup-schedule configure --disable --profile prod --home 
 
 ```sh
 node scripts/mote.mjs init --profile prod --home /srv/mote-new/profiles --runtime docker
-# 如备份含加密APP，先在新私有YAML设置原 storage.dataKey；原key另存，不在备份中
+# 恢复要求目标空资料目录／卷
 node scripts/mote.mjs restore --profile prod --home /srv/mote-new/profiles --from /srv/mote-backups/mote-2026-09-13
 node scripts/mote.mjs start --profile prod --home /srv/mote-new/profiles
 ```
 
 恢复先核验当前目标部署合同，再验证备份 manifest、文件类型、所有 SHA-256、APP 密封结构与原密钥，并二次校验复制结果。启动仍要求数据库 epoch 7，不能通过恢复旧快照绕过格式边界。活动服务、非空数据目录/卷都会拒绝。Docker 恢复需已准备好 profile 选择的本地镜像。恢复不复制 `server.pid`、令牌、模型 API key 或数据加密 key；新节点使用自己的访问令牌。验证记录数量、原文、图片和时间线，再修改客户端 URL/令牌。保留旧节点备份直到迁移验收完成。
 
-内容加密默认关闭，`storage.dataKey` 本身不启用加密；主 YAML 的 `storage.contentEncryptionEnabled` 与开发者页面共用同一设置，校验提交成功后立即影响后续写入，无需重启，也不重写已有对象。`storage.dataKey` 是可选的 64 位十六进制 AES-256-GCM 图片及文件原件密钥；显式开启且未配置时会生成资料库私有的 `content-key` 文件。存在密文时必须单独备份原环境密钥或该文件，离线内容备份不携带密钥。解析文本、元数据与导入工作产物保持明文。尚有密文时不要更换原密钥；丢失密钥不能通过重新下载模型或更换访问令牌恢复内容。已有内容可在开发者页面一次性批量解密，详见[内容存储设置](content-storage.md)。
+静态数据保护依赖宿主操作系统的磁盘加密（FileVault / LUKS / BitLocker / 加密卷）与目录权限。若需从早期启用过应用层加密的资料库升级，请先离线运行 `node scripts/decrypt-legacy-vault.mjs --data <dataDir>`，详见[内容存储](content-storage.md)。
 
 ### 进阶：JSON 便携归档
 

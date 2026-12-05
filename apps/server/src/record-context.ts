@@ -24,16 +24,6 @@ export function withoutOwnerDescription(input:CaptureInput):CaptureInput {
 export class RecordContextStore {
   constructor(private readonly store:Store){
     installSchemaPlan(store.db,[recordContextSchemaInstallation]);
-    if(store.contentEncryption.enabled){
-      const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');
-      try{
-        for(const row of store.db.prepare("SELECT capture_id,json FROM record_context_declarations WHERE json LIKE 'json:%'").all()){
-          const json=encodeMemoryPrivate(store,decodeMemoryPrivate(store,String(row.json)));
-          store.db.prepare('UPDATE record_context_declarations SET json=? WHERE capture_id=?').run(json,row.capture_id);
-        }
-        if(own)store.db.exec('COMMIT');
-      }catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
-    }
   }
   /** Called in the receive transaction, including every duplicate receipt.
    * Absent and empty are equivalent; nonempty prose is preserved byte-for-byte. */

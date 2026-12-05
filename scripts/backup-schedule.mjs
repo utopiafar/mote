@@ -4,7 +4,7 @@ import {join,resolve,isAbsolute} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {loadProfile,withProfileLock,atomicJson,assertDeploymentCompatible,nativeIdentity,execute,dockerContainer,backupProfile,verifiedBackup,prepareBackupRestore,profileContentKey,health} from './profile-lib.mjs';
+import {loadProfile,withProfileLock,atomicJson,assertDeploymentCompatible,nativeIdentity,execute,dockerContainer,backupProfile,verifiedBackup,prepareBackupRestore,health} from './profile-lib.mjs';
 import {startProfile,stopProfile} from './update-deploy.mjs';
 
 const hour=3600000,day=24*hour,uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,hash=/^[a-f0-9]{64}$/;
@@ -122,19 +122,19 @@ async function newAttempt(p,policy,run,root){
  const id=randomUUID(),directory=join(root,nameFor(id));await mkdir(directory,{mode:0o700});await atomicJson(join(directory,'owner.json'),owner(p,run,id));
  run.attempt=id;await persist(p,policy);return directory;
 }
-async function completedArtifact(p,root,record,dataKey){
+async function completedArtifact(p,root,record){
  validateRecord(record);await ordinaryDirectory(root);const directory=join(root,record.name),identity=await ordinaryDirectory(directory);
  for(const name of ['owner.json','receipt.json'])await ordinaryFile(join(directory,name));
  const receipt=await readJsonFile(join(directory,'receipt.json')),owned=await readJsonFile(join(directory,'owner.json'));
  if(await sum(join(directory,'receipt.json'))!==record.receiptSha256||!same(receipt.owner,owned)||owned.kind!=='mote.scheduled-backup'||owned.version!==1||!uuid.test(owned.job)||owned.project!==p.project||owned.id!==record.id||owned.generation!==record.generation||owned.slot!==record.slot||owned.dueAt!==record.dueAt||receipt.completedAt!==record.completedAt||!hash.test(receipt.manifestSha256))throw Error('Scheduled backup receipt identity changed');
  const snapshot=join(directory,'snapshot');await ordinaryDirectory(snapshot);await ordinaryFile(join(snapshot,'backup-manifest.json'));
  if(await sum(join(snapshot,'backup-manifest.json'))!==receipt.manifestSha256)throw Error('Scheduled backup manifest identity changed');
- const checked=await verifiedBackup(snapshot,{dataKey});databaseIntegrity(snapshot);await artifactTree(directory,checked);return {directory,snapshot,identity,record};
+ const checked=await verifiedBackup(snapshot);databaseIntegrity(snapshot);await artifactTree(directory,checked);return {directory,snapshot,identity,record};
 }
-async function registerCompletion(p,policy,run,directory,dataKey,clock){
+async function registerCompletion(p,policy,run,directory,clock){
  const existing=policy.completed.find(v=>v.slot===run.slot);
- if(existing)return completedArtifact(p,join(directory,'..'),existing,dataKey);
- const snapshot=join(directory,'snapshot');await ordinaryDirectory(snapshot);const checked=await verifiedBackup(snapshot,{dataKey});databaseIntegrity(snapshot);
+ if(existing)return completedArtifact(p,join(directory,'..'),existing);
+ const snapshot=join(directory,'snapshot');await ordinaryDirectory(snapshot);const checked=await verifiedBackup(snapshot);databaseIntegrity(snapshot);
  let hasReceipt=false;try{await lstat(join(directory,'receipt.json'));hasReceipt=true;}catch(error){if(error.code!=='ENOENT')throw error;}
  await artifactTree(directory,checked,{receipt:hasReceipt});
  const receipt={owner:owner(p,run,run.attempt),completedAt:now(clock).toISOString(),manifestSha256:await sum(join(snapshot,'backup-manifest.json'))};
@@ -142,17 +142,17 @@ async function registerCompletion(p,policy,run,directory,dataKey,clock){
  try{await ordinaryFile(path);const saved=await readJsonFile(path);if(!same(saved.owner,receipt.owner)||saved.manifestSha256!==receipt.manifestSha256)throw Error('Completed backup receipt changed');receipt.completedAt=saved.completedAt;stamp(receipt.completedAt);}
  catch(error){if(error.code!=='ENOENT')throw error;await atomicJson(path,receipt);}
  const record={id:run.attempt,name:nameFor(run.attempt),generation:run.generation,slot:run.slot,dueAt:run.dueAt,completedAt:receipt.completedAt,receiptSha256:await sum(path)};
- policy.completed.push(record);await persist(p,policy);return completedArtifact(p,join(directory,'..'),record,dataKey);
+ policy.completed.push(record);await persist(p,policy);return completedArtifact(p,join(directory,'..'),record);
 }
-async function retention(p,policy,root,dataKey,clock){
+async function retention(p,policy,root,clock){
  const valid=[],skipped=[],removed=[];
- for(const record of policy.completed)try{valid.push(await completedArtifact(p,root,record,dataKey));}catch{skipped.push(record.name);}
+ for(const record of policy.completed)try{valid.push(await completedArtifact(p,root,record));}catch{skipped.push(record.name);}
  valid.sort((a,b)=>stamp(b.record.completedAt)-stamp(a.record.completedAt)||b.record.name.localeCompare(a.record.name));
  const latest=valid[0],threshold=now(clock).getTime()-policy.keepDays*day;
  for(const candidate of valid.slice(policy.keepCount)){
   if(stamp(candidate.record.completedAt)>=threshold)continue;
   // Revalidate both the survivor and exact candidate immediately before unlink.
-  await completedArtifact(p,root,candidate.record,dataKey);const survivor=await completedArtifact(p,root,latest.record,dataKey);await ordinaryDirectory(root);
+  await completedArtifact(p,root,candidate.record);const survivor=await completedArtifact(p,root,latest.record);await ordinaryDirectory(root);
   const present=await ordinaryDirectory(candidate.directory);if(present.dev!==candidate.identity.dev||present.ino!==candidate.identity.ino)throw Error('Retention candidate changed; no deletion was attempted');
   const retained=await ordinaryDirectory(survivor.directory);if(retained.dev!==survivor.identity.dev||retained.ino!==survivor.identity.ino)throw Error('The retained backup changed; no deletion was attempted');
   await rm(candidate.directory,{recursive:true});policy.completed=policy.completed.filter(r=>r.id!==candidate.record.id);await persist(p,policy);removed.push(candidate.record.name);
@@ -173,12 +173,12 @@ export async function runDueBackup(paths,{clock=()=>new Date(),signal,onStage=()
   await assertNoOrphanCopy(p,run);await currentIntent(p,run);await assertDeploymentCompatible(deployment(p,run.intent));
   const {scheduled:root}=await roots(p,{create:true});let artifact,error,reused=false;
   try{
-   const dataKey=await profileContentKey(p),completed=policy.completed.find(v=>v.slot===run.slot);
-   if(completed){artifact=await completedArtifact(p,root,completed,dataKey);reused=true;}
+   const completed=policy.completed.find(v=>v.slot===run.slot);
+   if(completed){artifact=await completedArtifact(p,root,completed);reused=true;}
    else{
     let directory=await attemptRoot(p,run,root),valid=false;
     if(directory)try{
-     const checked=await verifiedBackup(join(directory,'snapshot'),{dataKey});databaseIntegrity(join(directory,'snapshot'));
+     const checked=await verifiedBackup(join(directory,'snapshot'));databaseIntegrity(join(directory,'snapshot'));
      let receipt=false;try{await lstat(join(directory,'receipt.json'));receipt=true;}catch(error){if(error.code!=='ENOENT')throw error;}
      await artifactTree(directory,checked,{receipt});
      if(receipt){const saved=await readJsonFile(join(directory,'receipt.json'));stamp(saved.completedAt);if(!same(saved.owner,owner(p,run,run.attempt))||saved.manifestSha256!==await sum(join(directory,'snapshot','backup-manifest.json')))throw Error('Pending backup receipt changed');}
@@ -191,13 +191,13 @@ export async function runDueBackup(paths,{clock=()=>new Date(),signal,onStage=()
      directory=await newAttempt(p,policy,run,root);await onStage({phase:'copying',job:run.id});
      await backupProfile(deployment(p,run.intent),join(directory,'snapshot'),{instance:run.id});
     }else reused=true;
-    artifact=await registerCompletion(p,policy,run,directory,dataKey,clock);
+    artifact=await registerCompletion(p,policy,run,directory,clock);
    }
    await onStage({phase:'verified',job:run.id});
   }catch(failure){error=failure;}
   finally{try{await onStage({phase:'restoring',job:run.id});await restoreIntent(p,run);}catch(failure){error=error?new AggregateError([error,failure],'Backup failed and the original deployment could not be restored; run-due will retry its saved intent'):failure;}}
   if(error)throw error;
-  const kept=await retention(p,policy,root,await profileContentKey(p),clock);
+  const kept=await retention(p,policy,root,clock);
   const completedAt=now(clock).getTime();policy.nextAt=new Date(completedAt+policy.intervalHours*hour).toISOString();delete policy.pending;
   await persist(p,policy);
   return {due:true,backup:artifact.snapshot,reused,nextAt:policy.nextAt,originalRunning:run.intent.running,retention:kept};
@@ -205,7 +205,7 @@ export async function runDueBackup(paths,{clock=()=>new Date(),signal,onStage=()
 }
 export async function checkBackupRestore(paths,{from}={}){
  return withProfileLock(paths,async()=>{
-  const p=await loadProfile(paths),policy=backupSchedulePolicy(p),dataKey=await profileContentKey(p);
+  const p=await loadProfile(paths),policy=backupSchedulePolicy(p);
   // A deleted/still-uncreated Docker service is not needed for an offline
   // restore rehearsal. Existing services still pin their actual image.
   const containers=p.meta.runtime==='docker'?(await execute('docker',['ps','--all','--quiet','--no-trunc','--filter','label=com.docker.compose.project='+p.project,'--filter','label=com.docker.compose.service=mote'],{capture:true})).split(/\s+/).filter(Boolean):undefined;
@@ -214,17 +214,17 @@ export async function checkBackupRestore(paths,{from}={}){
   let source=from;
   if(!source){
    const {scheduled}=await roots(p);const valid=[];
-   if(scheduled)for(const record of policy.completed)try{valid.push(await completedArtifact(p,scheduled,record,dataKey));}catch{}
+   if(scheduled)for(const record of policy.completed)try{valid.push(await completedArtifact(p,scheduled,record));}catch{}
    valid.sort((a,b)=>stamp(b.record.completedAt)-stamp(a.record.completedAt));source=valid[0]?.snapshot;
    if(!source)throw Error('No verified completed scheduled backup is available');
   }
   const {profile}=await roots(p),temporary=await mkdtemp(join(profile,'.restore-check-'));
   try{
-   const {stage,checked}=await prepareBackupRestore(source,temporary,{dataKey});
+   const {stage,checked}=await prepareBackupRestore(source,temporary);
    // The shared copy already verifies every selected byte. Reuse the formal
    // verifier on that copied producer output, including sealed APP integrity.
    await atomicJson(join(stage,'backup-manifest.json'),await readJsonFile(join(checked.directory,'backup-manifest.json')));
-   await verifiedBackup(stage,{dataKey});
+   await verifiedBackup(stage);
    databaseIntegrity(stage);
    return {verified:true,backup:checked.directory,files:checked.names.length,checksumsSha256:digest(JSON.stringify(Object.entries(checked.checksums).sort())),database:'ok',temporaryRemoved:true,processesStarted:0};
   }finally{await rm(temporary,{recursive:true,force:true});}

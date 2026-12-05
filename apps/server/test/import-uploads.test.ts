@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
+import {contentFileExists,readContentFile} from '../src/private-storage.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {ImportUploads} from '../src/import-uploads.js';
 import {ImportStore} from '../src/imports.js';
@@ -61,14 +62,14 @@ test('owner HTTP manual import preserves aged acknowledged parts through restart
  const started=await begin();assert.equal(started.statusCode,200,started.body);assert.equal(started.json().partBytes,4*1024*1024);
  const bytes=Buffer.alloc(started.json().partBytes,37),put=await node.app.inject({method:'PUT',url:`/api/import-uploads/${id}/parts/0`,headers:{...headers,'content-type':'application/octet-stream'},payload:bytes});assert.equal(put.statusCode,200,put.body);assert.deepEqual(put.json(),{part:0,bytes:bytes.length,hash:sha256(bytes)});
  node.store.db.prepare('UPDATE import_uploads SET expires=1 WHERE id=?').run(id);await node.app.close();node=await boot();
- const originalPart=join(directory,'import-uploads',id,'0');assert.deepEqual(node.store.contentEncryption.read(originalPart),bytes);
+ const originalPart=join(directory,'import-uploads',id,'0');assert.deepEqual(readContentFile(originalPart),bytes);
  const next=await node.app.inject({method:'POST',url:'/api/import-uploads',headers,payload:{name:'generated-other.bin',sizeBytes:1}});assert.equal(next.statusCode,200,next.body);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,1);assert.deepEqual(node.store.contentEncryption.read(originalPart),bytes);assert.deepEqual((await begin()).json().parts,[{part:0,bytes:bytes.length,hash:sha256(bytes)}]);
+ assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,1);assert.deepEqual(readContentFile(originalPart),bytes);assert.deepEqual((await begin()).json().parts,[{part:0,bytes:bytes.length,hash:sha256(bytes)}]);
  const incomplete=await node.app.inject({method:'POST',url:`/api/import-uploads/${id}/commit`,headers});assert.equal(incomplete.statusCode,409,incomplete.body);
  const replay=await node.app.inject({method:'PUT',url:`/api/import-uploads/${id}/parts/0`,headers:{...headers,'content-type':'application/octet-stream'},payload:bytes});assert.equal(replay.statusCode,200,replay.body);
  const tail=Buffer.alloc(23,85),last=await node.app.inject({method:'PUT',url:`/api/import-uploads/${id}/parts/1`,headers:{...headers,'content-type':'application/octet-stream'},payload:tail});assert.equal(last.statusCode,200,last.body);
  const committed=await node.app.inject({method:'POST',url:`/api/import-uploads/${id}/commit`,headers});assert.equal(committed.statusCode,200,committed.body);const archived=committed.json();assert.equal(archived.sizeBytes,manifest.sizeBytes);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,0);assert.equal(node.store.contentEncryption.exists(originalPart),false);assert.equal(JSON.parse(String(node.store.db.prepare('SELECT json FROM import_uploads WHERE id=?').get(id)!.json)).fileId,archived.id);
+ assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,0);assert.equal(contentFileExists(originalPart),false);assert.equal(JSON.parse(String(node.store.db.prepare('SELECT json FROM import_uploads WHERE id=?').get(id)!.json)).fileId,archived.id);
  node.store.db.prepare('UPDATE import_uploads SET expires=1 WHERE id=?').run(id);await node.app.close();node=await boot();
  assert.equal((await begin()).json().fileId,archived.id);assert.equal((await node.app.inject({method:'POST',url:`/api/import-uploads/${id}/commit`,headers})).json().id,archived.id);
  const content=await node.app.inject({url:`/api/archived-files/${archived.id}/content`,headers});assert.equal(content.statusCode,200,content.body);assert.deepEqual(content.rawPayload,Buffer.concat([bytes,tail]));
@@ -76,13 +77,13 @@ test('owner HTTP manual import preserves aged acknowledged parts through restart
 });
 
 test('a failed upload checkpoint retains acknowledged bytes and replays the same durable archive after restart',async t=>{
- const directory=await mkdtemp(join(tmpdir(),'mote-import-upload-checkpoint-')),options={dataKey:'43'.repeat(32),contentEncryptionEnabled:true};let store=new Store(directory,options),files=new ArchivedFileStore(store),uploads=new ImportUploads(store,files);
+ const directory=await mkdtemp(join(tmpdir(),'mote-import-upload-checkpoint-'));let store=new Store(directory),files=new ArchivedFileStore(store),uploads=new ImportUploads(store,files);
  t.after(async()=>{await uploads.close();store.close();await rm(directory,{recursive:true,force:true});});
  const bytes=Buffer.from('Generated acknowledged input before checkpoint failure'),manifest={id:randomUUID(),name:'generated-checkpoint.txt',sizeBytes:bytes.length},started=uploads.begin(manifest);uploads.part(started.id,0,bytes);
  const recover=rejectSqliteWrites(store,'import_uploads','UPDATE');await assert.rejects(uploads.commit(started.id),/Generated SQLite write failure/);
- const archived=String(store.db.prepare('SELECT id FROM archived_files').get()!.id);assert.deepEqual(files.read(archived),bytes);assert.equal(uploads.begin(manifest).fileId,undefined);assert.equal(uploads.begin(manifest).parts.length,1);assert.deepEqual(store.contentEncryption.read(join(directory,'import-uploads',started.id,'0')),bytes);
- recover();store.db.prepare('UPDATE import_uploads SET expires=1 WHERE id=?').run(started.id);await uploads.close();store.close();store=new Store(directory,options);files=new ArchivedFileStore(store);uploads=new ImportUploads(store,files);
- uploads.begin({name:'generated-next.txt',sizeBytes:0});assert.equal(uploads.begin(manifest).parts.length,1);const saved=await uploads.commit(started.id);assert.equal(saved.id,archived);assert.deepEqual(files.read(saved.id),bytes);assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1);assert.equal(store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(started.id)!.n,0);assert.equal(store.contentEncryption.exists(join(directory,'import-uploads',started.id,'0')),false);assert.equal((await uploads.commit(started.id)).id,saved.id);
+ const archived=String(store.db.prepare('SELECT id FROM archived_files').get()!.id);assert.deepEqual(files.read(archived),bytes);assert.equal(uploads.begin(manifest).fileId,undefined);assert.equal(uploads.begin(manifest).parts.length,1);assert.deepEqual(readContentFile(join(directory,'import-uploads',started.id,'0')),bytes);
+ recover();store.db.prepare('UPDATE import_uploads SET expires=1 WHERE id=?').run(started.id);await uploads.close();store.close();store=new Store(directory);files=new ArchivedFileStore(store);uploads=new ImportUploads(store,files);
+ uploads.begin({name:'generated-next.txt',sizeBytes:0});assert.equal(uploads.begin(manifest).parts.length,1);const saved=await uploads.commit(started.id);assert.equal(saved.id,archived);assert.deepEqual(files.read(saved.id),bytes);assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1);assert.equal(store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(started.id)!.n,0);assert.equal(contentFileExists(join(directory,'import-uploads',started.id,'0')),false);assert.equal((await uploads.commit(started.id)).id,saved.id);
 });
 
 for(const failure of ['sql','filesystem'] as const)test(`owner HTTP retries ${failure} part cleanup through the real Web receipt consumer without another original upload`,async t=>{
@@ -95,7 +96,7 @@ for(const failure of ['sql','filesystem'] as const)test(`owner HTTP retries ${fa
  const put=await node.app.inject({method:'PUT',url:`/api/import-uploads/${id}/parts/0`,headers:{...headers,'content-type':'application/octet-stream'},payload:bytes});assert.equal(put.statusCode,200,put.body);
  if(failure==='sql')node.store.db.exec("CREATE TRIGGER generated_cleanup_failure BEFORE DELETE ON import_upload_parts BEGIN SELECT RAISE(ABORT,'Generated SQLite cleanup failure'); END");else await chmod(partDirectory,0o500);
  const failed=await node.app.inject({method:'POST',url:`/api/import-uploads/${id}/commit`,headers});assert.equal(failed.statusCode,500,failed.body);
- const receipt=JSON.parse(String(node.store.db.prepare('SELECT json FROM import_uploads WHERE id=?').get(id)!.json));assert.ok(receipt.fileId);assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,failure==='sql'?1:0);assert.equal(node.store.contentEncryption.exists(join(partDirectory,'0')),true);
+ const receipt=JSON.parse(String(node.store.db.prepare('SELECT json FROM import_uploads WHERE id=?').get(id)!.json));assert.ok(receipt.fileId);assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,failure==='sql'?1:0);assert.equal(contentFileExists(join(partDirectory,'0')),true);
  const archived=await node.app.inject({url:`/api/archived-files/${receipt.fileId}/content`,headers});assert.equal(archived.statusCode,200,archived.body);assert.deepEqual(archived.rawPayload,bytes);
  if(failure==='sql')node.store.db.exec('DROP TRIGGER generated_cleanup_failure');else await chmod(partDirectory,0o700);
  await node.app.close();node=await boot();
@@ -103,7 +104,7 @@ for(const failure of ['sql','filesystem'] as const)test(`owner HTTP retries ${fa
  t.mock.method(original,'slice',()=>assert.fail('a durable archive receipt must not reread or resend the original'));
  const api={request:async(path:string,init:RequestInit)=>{requests.push(path);assert.equal(init.method,'POST');const response=await node.app.inject({method:'POST',url:path,headers,...(init.body===undefined?{}:{payload:JSON.parse(String(init.body))})});assert.equal(response.statusCode,200,response.body);return response.json();}} as unknown as import('../../web/src/api.js').Api;
  assert.deepEqual(await uploadImportFiles(api,[original],identities,()=>{},undefined,completed),[receipt.fileId]);assert.equal(completed.get(original),receipt.fileId);assert.deepEqual(requests,['/api/import-uploads',`/api/import-uploads/${id}/commit`]);
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,0);assert.equal(node.store.contentEncryption.exists(join(partDirectory,'0')),false);assert.equal(node.store.contentEncryption.exists(partDirectory),false);assert.equal(node.store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1);
+ assert.equal(node.store.db.prepare('SELECT count(*) n FROM import_upload_parts WHERE upload_id=?').get(id)!.n,0);assert.equal(contentFileExists(join(partDirectory,'0')),false);assert.equal(contentFileExists(partDirectory),false);assert.equal(node.store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1);
  const replay=await node.app.inject({method:'POST',url:`/api/import-uploads/${id}/commit`,headers});assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().id,receipt.fileId);assert.deepEqual((await node.app.inject({url:`/api/archived-files/${receipt.fileId}/content`,headers})).rawPayload,bytes);
  assert.deepEqual(await uploadImportFiles(api,[original],identities,()=>{},undefined,completed),[receipt.fileId]);assert.equal(requests.length,2,'only a successfully completed commit enters the local completed cache');
 });

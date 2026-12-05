@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, copyFile, cp, symlink, link, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, copyFile, cp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
@@ -25,11 +25,11 @@ async function fixture(operation) {
 const build = async path => { await mkdir(join(path, 'apps/server/dist'), { recursive: true }); await mkdir(join(path, 'apps/web/dist'), { recursive: true }); await writeFile(join(path, 'apps/server/dist/index.js'), '// synthetic build artifact'); await writeFile(join(path, 'apps/web/dist/index.html'), '<!doctype html>synthetic'); };
 test('ordinary Docker profile commands need only the locked YAML runtime without compiled shared or server code', async () => fixture(async directory => {
   await mkdir(join(directory, 'scripts'));
-  for (const name of ['mote.mjs', 'mote-options.mjs', 'deployment-contract.mjs', 'docker-media.mjs', 'profile-lib.mjs', 'media-workers.mjs', 'tunnel-lib.mjs', 'update-deploy.mjs', 'update-private.mjs', 'plugin-memory-backup.mjs']) await copyFile(join(repository, 'scripts', name), join(directory, 'scripts', name));
+  for (const name of ['mote.mjs', 'mote-options.mjs', 'deployment-contract.mjs', 'docker-media.mjs', 'profile-lib.mjs', 'media-workers.mjs', 'tunnel-lib.mjs', 'update-deploy.mjs', 'update-private.mjs', 'plugin-memory-backup.mjs', 'native-application-backup.mjs']) await copyFile(join(repository, 'scripts', name), join(directory, 'scripts', name));
   await copyFile(join(repository, 'package.json'), join(directory, 'package.json'));
   await mkdir(join(directory,'apps/server'),{recursive:true}); await copyFile(join(repository,'apps/server/package.json'),join(directory,'apps/server/package.json'));
   await mkdir(join(directory, 'apps/server/src'), { recursive: true });
-  for(const name of ['log-retention-config.mjs','diagnostic-log-store.mjs'])await copyFile(join(repository,'apps/server/src',name),join(directory,'apps/server/src',name));
+  for(const name of ['log-retention-config.mjs','diagnostic-log-store.mjs','legacy-encryption-check.mjs'])await copyFile(join(repository,'apps/server/src',name),join(directory,'apps/server/src',name));
   await mkdir(join(directory, 'packages/shared/src'), { recursive: true });
   await copyFile(join(repository, 'packages/shared/package.json'), join(directory, 'packages/shared/package.json'));
   for(const name of ['config-file.ts','failure-diagnostics.ts'])await copyFile(join(repository,'packages/shared/src',name),join(directory,'packages/shared/src',name));
@@ -122,36 +122,10 @@ test('rollback privately retains connector credentials and selection, clears for
   const restoredDb = new DatabaseSync(join(restored, 'mote.sqlite')); restoredDb.close();
   const credential = { version: 1, tokens: { refresh_token: 'synthetic-private-refresh-token' }, calendars: [{ id: source.id }], checkpoints: { synthetic: { syncToken: 'synthetic-forward-checkpoint' } } };
   await writeFile(join(oldData, 'connectors/google-calendar.json'), JSON.stringify(credential), { mode: 0o600 });
-  const contentKey = 'ab'.repeat(32) + '\n';
-  await writeFile(join(oldData, 'content-key'), contentKey, { mode: 0o600 });
   const p = { directory, dataDir: oldData, meta: { runtime: 'native' } }, handoff = await preserveConnectorState(p);
   await restoreConnectorState({ ...p, dataDir: restored }, handoff);
   const file = join(restored, 'connectors/google-calendar.json'), saved = JSON.parse(await readFile(file, 'utf8'));
   assert.deepEqual(saved.tokens, credential.tokens); assert.deepEqual(saved.calendars, credential.calendars); assert.deepEqual(saved.checkpoints, {}); assert.equal((await lstat(file)).mode & 0o777, 0o600);
   const restoredRead = new DatabaseSync(join(restored, 'mote.sqlite')); assert.deepEqual(JSON.parse(restoredRead.prepare('SELECT json FROM source_connections').get().json), source); restoredRead.close();
   assert.deepEqual(JSON.parse(await readFile(join(oldData, 'connectors/google-calendar.json'), 'utf8')), credential);
-  assert.equal(await readFile(join(restored, 'content-key'), 'utf8'), contentKey);
-  assert.equal((await lstat(join(restored, 'content-key'))).mode & 0o777, 0o600);
-  assert.equal(await readFile(join(oldData, 'content-key'), 'utf8'), contentKey);
-}));
-
-test('private content-key rollback rejects links, malformed keys and overwriting an existing destination', async () => fixture(async directory => {
-  const dataDir = join(directory, 'data'); await mkdir(dataDir); await mkdir(join(directory, 'backups'));
-  const db = new DatabaseSync(join(dataDir, 'mote.sqlite')); db.close();
-  const p = { directory, dataDir, meta: { runtime: 'native' } }, key = join(dataDir, 'content-key'), outside = join(directory, 'key');
-  await writeFile(outside, 'cd'.repeat(32) + '\n');
-  for (const kind of ['symlink', 'hardlink', 'directory', 'invalid']) {
-    if (kind === 'symlink') await symlink(outside, key);
-    else if (kind === 'hardlink') await link(outside, key);
-    else if (kind === 'directory') await mkdir(key);
-    else await writeFile(key, 'not a generated key');
-    await assert.rejects(preserveConnectorState(p), /[Cc]ontent key/);
-    assert.deepEqual(await readdir(join(directory, 'backups')), [], 'Failed private handoffs are removed');
-    await rm(key, { recursive: true, force: true });
-  }
-  await copyFile(outside, key);
-  const handoff = await preserveConnectorState(p), restored = join(directory, 'restored'); await mkdir(restored);
-  await writeFile(join(restored, 'content-key'), 'Existing destination must remain untouched');
-  await assert.rejects(restoreConnectorState({ ...p, dataDir: restored }, handoff), { code: 'EEXIST' });
-  assert.equal(await readFile(join(restored, 'content-key'), 'utf8'), 'Existing destination must remain untouched');
 }));

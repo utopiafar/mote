@@ -222,7 +222,7 @@ test('HTTP source upload, material search and actual agent bridge cite assembled
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
   const {parseAnswer}=await import('@mote/agent');
   const directory=mkdtempSync(join(tmpdir(),'mote-source-http-'));
-  const config={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,dataKey:undefined,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:47832,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+  const config={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:47832,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
   const node=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No online model');},close:async()=>{}}});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   const headers={authorization:'Bearer '+config.privateCredential!.token};
@@ -242,7 +242,7 @@ test('HTTP source upload, material search and actual agent bridge cite assembled
 test('source batch accepts more than 500 items and long bodies/titles under the 32 MiB HTTP limit',async t=>{
   const {buildApp}=await import('../src/app.js');
   const directory=mkdtempSync(join(tmpdir(),'mote-source-batch-limit-'));
-  const config={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-batch-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,dataKey:undefined,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+  const config={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-batch-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
   const node=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No model expected');},close:async()=>{}}});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   const headers={authorization:'Bearer '+config.privateCredential!.token};
@@ -284,22 +284,17 @@ test('file journal preserves both groups when a move is interrupted before SQL c
   assert.equal(materials.list({query:'Replacement body'}).items.length,1);
 });
 
-test('encrypted raw archive survives bulk decrypt and a keyless restart',async t=>{
-  const {FileStore}=await import('../src/files.js');const {ArchivedFileStore}=await import('../src/archived-files.js');const {ContentStorageService}=await import('../src/content-storage.js');
-  const {setImmediate}=await import('node:timers/promises');const {readdirSync,readFileSync}=await import('node:fs');
-  const directory=mkdtempSync(join(tmpdir(),'mote-encrypted-source-'));
-  let store=new Store(directory,{dataKey:'ab'.repeat(32),contentEncryptionEnabled:true});let runtime=new SourcePipelineRuntime(store,new MaterialStore(store),[codingSourcePlugin],testScope(t));await runtime.ready;
+test('raw archive stores .plain batches and survives restart',async t=>{
+  const {readdirSync}=await import('node:fs');
+  const directory=mkdtempSync(join(tmpdir(),'mote-plain-source-'));
+  let store=new Store(directory);let runtime=new SourcePipelineRuntime(store,new MaterialStore(store),[codingSourcePlugin],testScope(t));await runtime.ready;
   t.after(async()=>{await runtime.close();store.close();rmSync(directory,{recursive:true,force:true});});
   const sources=new SourceStore(store,runtime);sources.register({id:'coding',name:'Generated',kind:'coding-agent',deviceId:'device',platform:'macos'});
-  await sources.upsert('coding',item(1,'session','Encrypted generated conversation'));
+  await sources.upsert('coding',item(1,'session','Plain generated conversation'));
   const parent=join(directory,'source-archive',readdirSync(join(directory,'source-archive'))[0]);
-  assert.ok(readdirSync(parent).every(name=>name.endsWith('.aes')));
-  assert.ok(readdirSync(parent).every(name=>!readFileSync(join(parent,name)).includes(Buffer.from('Encrypted generated conversation'))));
-  store.contentEncryption.setEnabled(false);const service=new ContentStorageService(store,new FileStore(store,sources),new ArchivedFileStore(store));service.start();
-  for(let i=0;i<1000&&service.snapshot().job.state==='running';i++)await setImmediate();
-  assert.equal(service.snapshot().job.state,'completed');assert.equal(service.snapshot().job.failed,0);
+  assert.ok(readdirSync(parent).every(name=>name.endsWith('.plain')));
   await runtime.close();store.close();store=new Store(directory);const materials=new MaterialStore(store);runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));await runtime.ready;await runtime.tick();
-  assert.equal(materials.list({query:'Encrypted generated conversation'}).items.length,1);
+  assert.equal(materials.list({query:'Plain generated conversation'}).items.length,1);
 });
 
 test('a missing pipeline can be replaced from its persisted storage contract',async t=>{

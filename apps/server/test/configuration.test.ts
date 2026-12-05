@@ -20,7 +20,7 @@ function fixture(directory:string) {
     path:join(directory,'mote.yaml'),privateCredential:{token:'synthetic-configuration-access-token',tokenPath:join(directory,'private-token')},
     initialDocument:{version:1,revision:0,
       server:{host:'0.0.0.0',port:47832,profile:'test',allowedOrigins:['https://app.example.invalid'],runtime:'docker',hostConfigFile:join(directory,'mote.env'),publicUrl:'https://mote.example.invalid',tunnelEnabled:true,tunnelProvider:'cloudflare',tunnelProtocol:'http2'},
-      storage:{dataDir:join(directory,'archive'),dataKey:randomBytes(32).toString('hex'),maxExportBytes:4*1024*1024,kind:'docker-volume',source:'synthetic-private-volume-name',mount:'/data'},
+      storage:{dataDir:join(directory,'archive'),maxExportBytes:4*1024*1024,kind:'docker-volume',source:'synthetic-private-volume-name',mount:'/data'},
       execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-model-name',baseUrl:'https://model.example.invalid/v1',apiKey:'synthetic-agent-private-key',reasoningEffort:'high',maxTokens:4096,modelRequestTimeoutMs:300000,agentTimeoutMs:300000,allowUnauthenticatedLocal:false,protocol:'deepseek'},embedding:{model:'synthetic-embedding-name',baseUrl:'https://embedding.example.invalid/v1',apiKey:'synthetic-embedding-private-key'}},
       diagnostics:{enabled:true,debug:true,directory:join(directory,'private-logs'),level:'info',maxBytes:1024*1024,maxTotalBytes:512*1024*1024,maxEntries:100},
     },
@@ -43,8 +43,8 @@ test('configuration projection is serializable, preserves effective domains and 
   assert.equal(value(view,'storage','maxStorageBytes'),undefined);assert.equal(value(view,'storage','retentionDays'),undefined);assert.equal(value(view,'storage','maxExportBytes'),4*1024*1024);
   assert.equal(value(view,'models','deployment.modelRequestTimeoutMs'),300000);assert.equal(value(view,'models','deployment.agentTimeoutMs'),300000);assert.equal(value(view,'models','deployment.maxTokens'),4096);assert.equal(value(view,'diagnostics','traceEnabled'),false);
   assert.equal(view.ownerCredential.configured,true);assert.equal(view.ownerCredential.source,'programmatic');
-  for(const [id,path] of [['models','deployment.apiKey'],['models','embedding.apiKey'],['storage','dataKey']])assert.equal(value(view,id,path),true);
-  for(const secret of [config.privateCredential.token,config.initialDocument.models.deployment.apiKey,config.initialDocument.models.embedding.apiKey,config.initialDocument.storage.dataKey])assert.ok(!JSON.stringify(view).includes(secret));
+  for(const [id,path] of [['models','deployment.apiKey'],['models','embedding.apiKey']])assert.equal(value(view,id,path),true);
+  for(const secret of [config.privateCredential.token,config.initialDocument.models.deployment.apiKey,config.initialDocument.models.embedding.apiKey])assert.ok(!JSON.stringify(view).includes(secret));
   assert.equal(value(view,'server','tunnelEnabled'),true);
   const keys=view.domains.flatMap(domain=>domain.fields.map(field=>domain.id+'.'+field.path));assert.ok(keys.length>40);assert.equal(new Set(keys).size,keys.length,'Canonical field paths must remain unique for stable UI rendering');
 });
@@ -84,7 +84,7 @@ test('owner configuration ignores obsolete env files and support remains path/se
   assert.equal(value((await app.inject({ url: '/api/configuration', headers })).json(),'models','deployment.model'), config.initialDocument.models.deployment.model);
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) assert.equal((await app.inject({ method, url: '/api/configuration', headers, payload: { MOTE_DATA_DIR: '/synthetic-unapproved-path', MOTE_DATA_KEY: 'replacement' } })).statusCode, 404);
   assert.equal(await readFile(file, 'utf8'), 'MOTE_MODEL=synthetic-new-value-for-next-restart\n');
-  const privateValues = [directory, config.privateCredential.token, config.initialDocument.storage.dataKey!, config.initialDocument.models.deployment.apiKey, config.initialDocument.models.embedding.apiKey, config.initialDocument.storage.source, config.initialDocument.models.deployment.baseUrl];
+  const privateValues = [directory, config.privateCredential.token, config.initialDocument.models.deployment.apiKey, config.initialDocument.models.embedding.apiKey, config.initialDocument.storage.source, config.initialDocument.models.deployment.baseUrl];
   for (const route of ['/api/support-bundle', '/api/diagnostics']) {
     const result = await app.inject({ url: route, headers }); assert.equal(result.statusCode, 200);
     for (const value of privateValues) assert.ok(!result.body.includes(value), `${route} must exclude owner configuration`);
@@ -105,7 +105,7 @@ test('owner configuration uses the shared YAML for API edits, restart state, fil
   const initial=(await view()).json<ServerConfiguration>();
   assert.equal(initial.readOnly,false);assert.equal(initial.configFile,configService.path);assert.equal(initial.lastError,null);
   assert.ok(initial.domains!.some(domain=>domain.id==='models'));
-  for(const secret of [config.privateCredential.token,config.initialDocument.models.deployment.apiKey,config.initialDocument.models.embedding.apiKey,config.initialDocument.storage.dataKey!])assert.ok(!JSON.stringify(initial).includes(secret));
+  for(const secret of [config.privateCredential.token,config.initialDocument.models.deployment.apiKey,config.initialDocument.models.embedding.apiKey])assert.ok(!JSON.stringify(initial).includes(secret));
   assert.equal((await app.inject({method:'PUT',url:'/api/configuration/server',payload:{revision:initial.revision,value:{port:47833}}})).statusCode,401);
   assert.equal((await app.inject({method:'PUT',url:'/api/configuration/server',headers,payload:{value:{port:47833}}})).statusCode,400);
   const saved=await update('server',{port:47833},initial.revision!);assert.equal(saved.statusCode,200,saved.body);

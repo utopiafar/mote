@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {existsSync,lstatSync,readdirSync,rmSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
-import {privateDirectory} from './private-storage.js';
+import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
 import type {SourceItem} from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
@@ -17,7 +17,7 @@ type Manifest={versions:Record<string,Entry>;heads:Record<string,string>;pending
 type VersionRow={version_key:string;content_hash:string;batch_hash:string;batch_index:number;observed_at:string;group_hash:string};
 export type ArchiveHead={versionKey:string;observedAt:string};
 const hashSchema=z.string().regex(/^[a-f0-9]{64}$/);
-const batchFile=/^([a-f0-9]{64})(?:\.plain|\.aes)$/;
+const batchFile=/^([a-f0-9]{64})\.plain$/;
 
 /** Immutable raw batches stay in private files. Their lookup index is transactional
  * SQLite metadata: an interrupted receive leaves only an unreferenced batch file.
@@ -41,9 +41,9 @@ export class SourceArchive {
     return {bytes,batches};
   }
   private batchBytes(directory:string,batch:string){
-    let bytes=0;for(const suffix of ['.plain','.aes']){
-      const path=join(directory,batch+suffix);if(existsSync(path)){const info=lstatSync(path);if(info.isFile())bytes+=info.size;}
-    }return bytes;
+    const path=join(directory,batch+'.plain');
+    if(existsSync(path)){const info=lstatSync(path);if(info.isFile())return info.size;}
+    return 0;
   }
   private ensureIndexed(sourceId:string,create=false){
     if(!create||this.store.db.prepare('SELECT 1 FROM source_archive_indexed_sources WHERE source_id=?').get(sourceId))return;
@@ -67,7 +67,7 @@ export class SourceArchive {
   }
   private item(sourceId:string,row:VersionRow,cache?:Map<string,SourceItem[]>):SourceItem {
     let items=cache?.get(row.batch_hash);
-    if(!items)items=JSON.parse(this.store.contentEncryption.read(join(this.directory(sourceId),row.batch_hash)).toString()) as SourceItem[];
+    if(!items)items=JSON.parse(readContentFile(join(this.directory(sourceId),row.batch_hash)).toString()) as SourceItem[];
     if(cache){cache.delete(row.batch_hash);cache.set(row.batch_hash,items);
       if(cache.size>8)cache.delete(cache.keys().next().value!);}
     const item=items[row.batch_index];
@@ -144,7 +144,7 @@ export class SourceArchive {
     const bytes=Buffer.from(JSON.stringify(items)),hasNew=versions.some(version=>!version.duplicate);
     const directory=this.directory(sourceId),batch=archiveHash(items);
     if(hasNew){
-      this.store.contentEncryption.write(join(directory,batch),bytes);
+      writeContentFile(join(directory,batch),bytes);
       const size=this.batchBytes(directory,batch);
       const previous=db.prepare('SELECT bytes FROM source_archive_batches WHERE source_id=? AND batch_hash=?').get(sourceId,batch) as {bytes:number}|undefined;
       db.prepare('INSERT INTO source_archive_batches VALUES(?,?,?) ON CONFLICT(source_id,batch_hash) DO UPDATE SET bytes=excluded.bytes').run(sourceId,batch,size);

@@ -15,16 +15,6 @@ const fingerprint=(value:{sourceId:string;version:number;description:string})=>c
 export class SourceContextStore {
   constructor(private readonly store:Store){
     installSchemaPlan(store.db,[sourceContextSchemaInstallation]);
-    if(store.contentEncryption.enabled){
-      const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');
-      try{
-        for(const row of store.db.prepare("SELECT source_id,version,json FROM source_context_declarations WHERE json LIKE 'json:%'").all()){
-          const json=encodeMemoryPrivate(store,decodeMemoryPrivate(store,String(row.json)));
-          store.db.prepare('UPDATE source_context_declarations SET json=? WHERE source_id=? AND version=?').run(json,row.source_id,row.version);
-        }
-        if(own)store.db.exec('COMMIT');
-      }catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
-    }
   }
   private source(sourceId:string):Record<string,unknown>{
     sourceContextDeclarationSchema.shape.sourceId.parse(sourceId);

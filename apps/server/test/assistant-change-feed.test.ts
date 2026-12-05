@@ -22,7 +22,7 @@ import {competingSqliteWrite} from './fixtures/sqlite-writer.js';
 
 async function fixture(t:TestContext,fault?:(store:Store)=>void){
  const directory=mkdtempSync(join(tmpdir(),'mote-assistant-changes-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-change-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,dataKey:'42'.repeat(32),contentEncryptionEnabled:true,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-change-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  let fixtureStore:Store|undefined;
  const build=()=>{fixtureStore=fault?new Store(directory):undefined;if(fixtureStore)fault?.(fixtureStore);return buildApp(config,{store:fixtureStore,backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model request');},close:async()=>{}}});};
  let node=await build(),now=1000;
@@ -89,7 +89,7 @@ test('a competing process cannot invalidate the encrypted change input snapshot 
 test('actual SQLite FULL preserves pending input through restart and resumes after recovery',async t=>{
  let pageLimit:number|undefined;const f=await fixture(t,store=>{if(pageLimit!==undefined)store.db.exec('PRAGMA max_page_count='+pageLimit);});
  await f.createSource();f.command('on');const id=await f.upsert('quota','1',false,{originalMetadata:{generated:'x'.repeat(16000)}});
- const cursor=Number(f.feed.coverage().cursor),bytes=f.node.store.logicalBytes();pageLimit=Number(f.node.store.db.prepare('PRAGMA page_count').get()!.page_count);f.node.store.db.exec('PRAGMA max_page_count='+pageLimit);
+ const cursor=Number(f.feed.coverage().cursor),bytes=f.node.store.logicalBytes();f.node.store.db.exec('VACUUM');pageLimit=Number(f.node.store.db.prepare('PRAGMA page_count').get()!.page_count);f.node.store.db.exec('PRAGMA max_page_count='+pageLimit);
  assert.equal(f.feed.tick(),0);assert.equal(Number(f.feed.coverage().cursor),cursor);
  assert.equal(f.node.store.logicalBytes(),bytes,'a failed task and cursor update leave no charged bytes');
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.change'").get()!.n,0);

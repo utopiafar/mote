@@ -22,7 +22,7 @@ async function until(check:()=>boolean,tick?:()=>Promise<unknown>){const end=Dat
 // receipt claims, queue, shared Engine, private stages and publication are real.
 async function fixture(t:TestContext){
  const directory=await mkdtemp(join(tmpdir(),'mote-memory-task-consumer-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-memory-consumer-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,dataKey:'64'.repeat(32),contentEncryptionEnabled:true,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',baseUrl:'https://generated.invalid',apiKey:'generated-unused',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-memory-consumer-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',baseUrl:'https://generated.invalid',apiKey:'generated-unused',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  const headers={authorization:'Bearer '+config.privateCredential!.token},calls:QueryInput[]=[],releases:Array<()=>void>=[],control:{hold?:(input:QueryInput)=>Promise<void>;failReview?:boolean}={};
  let node:Awaited<ReturnType<typeof buildApp>>;
  const build=()=>buildApp(config,{backgroundWorker:false,agent:{configured:true,async close(){},async query(input:QueryInput):Promise<QueryResult>{
@@ -80,7 +80,6 @@ test('owner operation progress recovers real Memory children, preserves recipe d
  const progress=await f.detail(owner.operationId);assert.equal(progress.operation.state,'failed');assert.equal(progress.steps.filter(step=>step.kind==='memory.batch').length,2);
  assert.ok(f.node.store.db.prepare("SELECT state,attempts FROM execution_steps WHERE kind='memory.package-status' AND operation_id=?").all('memory:'+failed.id).every(step=>step.state==='blocked'&&step.attempts===0),'observing a failed product consumes no control invocation');
  const saved={batch:f.node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(done.batches[0].id)!.json,phases:f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(done.batches[0].id),membership:f.membership(owner.operationId)};
- assert.match(String(saved.batch),/"private":"aes:/,'the completed product body stays in its encrypted domain storage');
  const publication=f.node.memories.get(done.memoryIds[0]);assert.equal(publication.contextPriority,'standing');assert.equal(publication.uncertainty,'Generated claim remains limited to this source and time.');
  await f.restart();await f.tick();assert.deepEqual(f.membership(owner.operationId),saved.membership);assert.equal((await f.detail(owner.operationId)).operation.total,progress.operation.total);
  f.control.failReview=false;await f.post('/api/memory-jobs/'+failed.id+'/retry',{},202);

@@ -29,7 +29,7 @@ const configuration=(notifications:{enabled:boolean;timeZone:string;quietHours:{
  profile:'fixture',runtime:'native',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},baseDir:'/generated',readOnly:false,restartRequired:false,description:'shared-configuration',
  storage:{dataDir:'/generated/data',sqlitePath:'/generated/data/mote.sqlite',assetDir:'/generated/assets',logDir:'/generated/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'},
 });
-const status={profile:'fixture',agent:{configured:true,model:'generated-model',provider:'generated'},storage:{captures:3,blobs:0,bytes:41200000000,imageBytes:0,logicalBytes:0,imagesEncrypted:false,indexing:[{status:'text_ready',count:3}]},index:{mode:'text',model:null},insightIntervalHours:0,serverTime:'2026-11-21T09:00:00+08:00'} as Status;
+const status={profile:'fixture',agent:{configured:true,model:'generated-model',provider:'generated'},storage:{captures:3,blobs:0,bytes:41200000000,imageBytes:0,logicalBytes:0,indexing:[{status:'text_ready',count:3}]},index:{mode:'text',model:null},insightIntervalHours:0,serverTime:'2026-11-21T09:00:00+08:00'} as Status;
 
 test('ST1-01 the settings landing groups destinations without sending a model probe',async t=>{
  const {root,d,w}=await fixture(t),reads:string[]=[],destinations:string[]=[];

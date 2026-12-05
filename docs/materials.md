@@ -51,7 +51,7 @@ Concrete schemas and routes live in [materials.ts](../apps/server/src/materials.
 
 ## Storage, deletion and backup
 
-Central's database is `MOTE_DATA_DIR/mote.sqlite`. AssetStore retains content-addressed originals under `files/objects/`; source archives and import workspaces are distinct. Hash deduplication preserves each source's references and provenance. Physical object removal waits until no retained reference needs it. Encryption is described in [content storage](content-storage.md).
+Central's database is `MOTE_DATA_DIR/mote.sqlite`. AssetStore retains content-addressed originals under `files/objects/`; source archives and import workspaces are distinct. Hash deduplication preserves each source's references and provenance. Physical object removal waits until no retained reference needs it. Storage format and legacy decryption migration are described in [content storage](content-storage.md).
 
 Deleting a Memory removes a derived result; deleting an original retires its dependent evidence and derived products. Deleting an entire import also removes its workspace and unshared assets. A backup/export is a separate copy with its own lifecycle. The direction is long-term retention without artificial storage quotas; current quota and acknowledgement cleanup differences are listed in the [architecture map](architecture.md#product-direction-and-implementation-gaps).
 

@@ -83,17 +83,6 @@
 .owner-row p { margin:4px 0 0; color:var(--mote-muted); font-size:12px; line-height:22.8px; }
 .owner-row-actions { display:flex; align-items:center; gap:10px; flex-shrink:0; }
 .owner-maintenance-page .owner-storage-metrics { margin-top:0; }
-.owner-maintenance-page .content-storage { margin-top:28px; }
-.owner-maintenance-page .content-storage .check-field { display:flex; align-items:center; justify-content:space-between; flex-direction:row-reverse; padding:18px 0; border-bottom:1px solid var(--mote-hair); gap:20px; font-size:14px; }
-.owner-maintenance-page .content-storage .check-field input { margin:0; flex-shrink:0; }
-.content-storage input[role=switch] { appearance:none; width:34px; height:21px; border:1px solid var(--mote-control-border); border-radius:var(--mote-radius-indicator); background:#e8e4dd; padding:0; cursor:pointer; }
-[data-color-scheme=dark] .content-storage input[role=switch]:not(:checked) { background:var(--mote-surface-hover); }
-.content-storage input[role=switch]::after { content:''; display:block; width:13px; height:13px; margin:3px; border-radius:50%; background:var(--mote-muted); }
-.content-storage input[role=switch]:checked { background:var(--mote-accent); border-color:var(--mote-accent); }
-.content-storage input[role=switch]:checked::after { transform:translateX(13px); background:var(--mote-surface); }
-.content-storage input[role=switch]:disabled { opacity:.5; cursor:default; }
-.owner-maintenance-page .content-storage .check-field strong { font-size:14px; font-weight:600; }
-.owner-maintenance-page .content-storage .check-field small { display:block; font-size:12px; color:var(--mote-muted); margin-top:4px; }
 .owner-maintenance-page .diagnostics-metrics { margin:0 0 20px; }
 .owner-maintenance-page .diagnostics-events { margin:0; }
 .owner-maintenance-page .storage-panel { margin-top:23px; }
