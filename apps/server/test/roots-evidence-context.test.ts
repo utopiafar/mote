@@ -20,13 +20,10 @@ test('roots serves context reads from one evidence factory, MCP consumes it, and
   const node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No model in roots evidence fixture');},close:async()=>{}}});
   t.after(async()=>{try{await node.app.close();}catch{}rmSync(dataDir,{recursive:true,force:true});});
   const reader=node.featureServices.evidenceReader;
+  assert.equal(reader,node.evidenceReader,'host and feature services share the single EvidenceReader');
   assert.equal(typeof reader.evidence,'function','features must read through the factory reader');
   assert.equal(typeof node.featureServices.contextTrees.catalog,'function','one trusted context registry remains available to trusted consumers');
-  const exposedTrees=node.evidenceContext.assembly.contextTrees;
-  assert.equal(typeof exposedTrees.catalog,'function');
-  assert.notEqual(exposedTrees,node.featureServices.contextTrees,'the plugin gets the fixed capability, not the registry');
-  assert.equal(Reflect.get(exposedTrees,'store'),undefined,'the plugin contextTrees capability must not expose the trusted Store');
-  assert.equal(node.evidenceContext.disposed,false);
+  assert.equal(node.evidenceReader.disposed,false);
   const headers={authorization:`Bearer ${config.privateCredential!.token}`};
   assert.equal((await node.app.inject({method:'POST',url:'/api/notes',headers,payload:note()})).statusCode,201);
   const index=await node.app.inject({url:'/api/context-index',headers});
@@ -38,11 +35,11 @@ test('roots serves context reads from one evidence factory, MCP consumes it, and
   const sentinel=new Proxy({},{get:()=>()=>({sentinel:true})}) as unknown as EvidenceReader;
   const connectorContext={store:node.store,sources:node.sources,evidenceReader:sentinel,config:{dataDir,token:config.privateCredential!.token,allowedOrigins:[]}} as ConnectorContext;
   assert.deepEqual((mcpContext(connectorContext).read.reader.queryPage as (input?:unknown)=>{sentinel:boolean})(),{sentinel:true});
-  const view=node.evidenceContext.agent({diagnostics:node.diagnostics});
-  const catalog=node.evidenceContext.ports.contextTreesRead.catalog;
+  const view=node.evidenceReader.agent({diagnostics:node.diagnostics});
+  const memoryRead=node.evidenceReader.memoryRead;
   await node.app.close();
-  assert.equal(node.evidenceContext.disposed,true,'close must dispose the evidence factory');
-  assert.throws(()=>catalog(),(error:any)=>error?.statusCode===503,'a saved port must reject after disposal');
+  assert.equal(node.evidenceReader.disposed,true,'close must dispose the evidence reader');
+  assert.throws(()=>memoryRead.memory('memory:'+randomUUID()),(error:any)=>error?.statusCode===503,'a saved memory reader port must reject after disposal');
   assert.throws(()=>view.evidence([] as never,undefined),(error:any)=>error?.statusCode===503,'a saved agent view must reject after disposal');
 });
 
@@ -55,7 +52,7 @@ test('an accepted read finishes before close disposes the evidence factory',asyn
   node.app.get('/api/roots-slow-read',async()=>{
     entered();
     await new Promise(resolve=>setTimeout(resolve,150));
-    return {disposedDuringRead:node.evidenceContext.disposed,catalog:node.evidenceContext.ports.contextTreesRead.catalog()};
+    return {disposedDuringRead:node.evidenceReader.disposed,catalog:node.contextTrees.catalog()};
   });
   await node.app.listen({host:'127.0.0.1',port:0});
   const {port}=node.app.server.address() as AddressInfo;
@@ -71,5 +68,5 @@ test('an accepted read finishes before close disposes the evidence factory',asyn
   assert.equal(response.status,200,'the accepted read must not be cut by shutdown');
   assert.equal(response.body.disposedDuringRead,false,'disposal must wait for accepted reads');
   await closing;
-  assert.equal(node.evidenceContext.disposed,true);
+  assert.equal(node.evidenceReader.disposed,true);
 });

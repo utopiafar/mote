@@ -27,10 +27,9 @@ import {modelConfiguration} from '../model-configuration.js';
 import {requestLocale} from '../i18n.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
 import type {ModelProcessingAuthority} from '../model-processing-authority.js';
-import type {MediaAssets} from '../media-assets.js';
+import {MediaAssets} from '../media-assets.js';
+import {MediaPreparation} from '../media-preparation.js';
 import type {ServerFoundation,ServerRouteRegistry} from '../foundation.js';
-import {createMediaAssetsService} from '../plugins/media-assets-service.js';
-import {createOcrAsrReadiness,ocrAsrReadinessForAssembly,registerOcrAsrReadinessForAssembly,type MediaReadinessPort,type OcrAsrReadinessDependencies} from '../plugins/ocr-asr-readiness.js';
 import {vaultStorageRoutes} from '../plugins/vault-storage-routes.js';
 import {createProcessingServices} from '../plugins/processing-services.js';
 import {createImageProcessingRoutes,createImageProcessingService,imageProcessingServiceForAssembly,registerImageProcessingServiceForAssembly} from '../plugins/image-processing-service.js';
@@ -53,49 +52,52 @@ export interface MediaAssemblyDependencies {
   readonly configService:ConfigService;
   readonly resources:ServerResources;
   readonly backgroundWorker?:boolean;
-  readonly prepareMediaRuntime?:OcrAsrReadinessDependencies['prepare'];
+  readonly prepareMediaRuntime?:ConstructorParameters<typeof MediaPreparation>[0]['prepare'];
 }
 
-/** Construct MediaAssets and OcrAsrReadiness directly. */
+/** Construct MediaAssets and MediaPreparation directly. */
 export async function assembleMedia(dependencies:MediaAssemblyDependencies){
   const {bootstrap,store,configService,resources}=dependencies;
   const selected=configService.current(mediaConfigDomain),media={...selected,modelDirectory:selected.modelDirectory?resolve(bootstrap.baseDir,selected.modelDirectory):join(store.directory,'media-models')};
-  const mediaAssetsService=createMediaAssetsService({root:media.modelDirectory});
-  resources.beforeClose(()=>mediaAssetsService.quiesce('shutdown'));
-  resources.defer(()=>mediaAssetsService.close());
-  mediaAssetsService.prepare();
-  mediaAssetsService.start();
-  const mediaAssets=mediaAssetsService.assetsForAssembly;
+  const mediaAssets=new MediaAssets(media.modelDirectory);
+  let mediaAssetsActive=true;
+  const assertAssetsActive=()=>{if(!mediaAssetsActive)throw new StoreError('Media assets service is unavailable',503);};
+  const install=mediaAssets.install.bind(mediaAssets),installAsync=mediaAssets.installAsync.bind(mediaAssets),importBundle=mediaAssets.importBundle.bind(mediaAssets);
+  mediaAssets.install=(...args:Parameters<MediaAssets['install']>)=>{assertAssetsActive();return install(...args);};
+  mediaAssets.installAsync=(...args:Parameters<MediaAssets['installAsync']>)=>{assertAssetsActive();return installAsync(...args);};
+  mediaAssets.importBundle=(...args:Parameters<MediaAssets['importBundle']>)=>{assertAssetsActive();return importBundle(...args);};
+  resources.beforeClose(()=>{mediaAssetsActive=false;});
+  resources.defer(()=>mediaAssets.close());
   const runtimeRoot=join(dirname(configService.path),'media-runtime');
-  const readinessService=createOcrAsrReadiness({
-    runtime:configService.current(serverConfigDomain).runtime,media,assets:mediaAssets,runtimeRoot,configService,
-    backgroundWorker:dependencies.backgroundWorker,prepare:dependencies.prepareMediaRuntime,
+  const mediaPreparation=new MediaPreparation({
+    runtime:configService.current(serverConfigDomain).runtime,media,assets:mediaAssets,runtimeRoot,
+    ...(dependencies.prepareMediaRuntime?{prepare:dependencies.prepareMediaRuntime}:{}),
   });
-  resources.beforeClose(()=>readinessService.quiesce('shutdown'));
-  resources.defer(()=>readinessService.close());
-  await readinessService.prepare();
-  readinessService.start();
-  registerOcrAsrReadinessForAssembly(readinessService,mediaAssets);
-  return Object.freeze({mediaAssets,mediaPreparation:readinessService.port,media});
+  const identity=()=>{const document=configService.document();return JSON.stringify([document.media,(document.server as {runtime?:string})?.runtime]);};
+  const initial=identity();
+  const unsubscribeConfig=configService.onChange(()=>{try{if(identity()!==initial)mediaPreparation.invalidate();}catch{mediaPreparation.invalidate();}});
+  resources.beforeClose(()=>mediaPreparation.invalidate());
+  resources.defer(async()=>{unsubscribeConfig();await mediaPreparation.close();});
+  if(dependencies.backgroundWorker)mediaPreparation.resume();
+  return Object.freeze({mediaAssets,mediaPreparation,media});
 }
 
 /** Bind the optional local-image intake plugin to the control and media owners. */
-export function assembleLocalImages({plugins,mediaAssets,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
-  const readiness=ocrAsrReadinessForAssembly(mediaAssets).port;
+export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,processing,media,usage}:{plugins:PluginCenter;mediaAssets:MediaAssets;mediaPreparation:MediaPreparation;processing:FileProcessing;media:MediaConfiguration;usage:UsageLedger}){
   const local=createLocalImageProcessing({
     desired:()=>plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
-    modelStatus:async()=>{const value=await readiness.status('local-image');return {...mediaAssets.status('local-image'),runtimeReady:value.runtimeReady};},
+    modelStatus:async()=>{const value=await mediaPreparation.status('local-image');return {...mediaAssets.status('local-image'),runtimeReady:value.runtimeReady};},
     createWorker:signal=>({
       prepare(){},
       async start(){
-        let value=await readiness.start('local-image',false);
+        let value=await mediaPreparation.start('local-image',false);
         while(!value.runtimeReady){
           signal.throwIfAborted();
           if(['failed','cancelled','unsupported'].includes(value.state))throw new StoreError('Local image worker is unavailable',503);
-          await delay(100,undefined,{signal});value=await readiness.status('local-image');
+          await delay(100,undefined,{signal});value=await mediaPreparation.status('local-image');
         }
       },
-      quiesce(){},async stop(){await readiness.stop('local-image');},dispose(){},
+      quiesce(){},async stop(){await mediaPreparation.stop('local-image');},dispose(){},
     }),
   });
   plugins.registerBuild(local.build);
@@ -120,7 +122,7 @@ export interface ProcessingAssemblyDependencies {
   readonly files:FileStore;
   readonly sourceContexts:SourceContextStore;
   readonly mediaAssets:MediaAssets;
-  readonly mediaPreparation:MediaReadinessPort;
+  readonly mediaPreparation:MediaPreparation;
   readonly archivedFiles:import('../archived-files.js').ArchivedFileStore;
   readonly indexer?:import('../plugins/central-contracts.js').RetrievalIndex;
   readonly withMediaOwnerBatch:<T>(ids:readonly string[],task:()=>T)=>Promise<T>;

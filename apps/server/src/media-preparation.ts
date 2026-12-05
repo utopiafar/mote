@@ -203,6 +203,7 @@ export class MediaPreparation {
     // VLM enablement belongs to IMG-02; merely restarting Central never enables it.
     for(const role of ['ocr','dialogue'] as const)if(!this.unsupported(role)&&existsSync(join(this.directory,role,'current.json'))&&this.options.assets.ready(role))void this.start(role,false);
   }
+  get disposed(){return this.closing;}
   invalidate(){this.changed=true;this.abort.abort();for(const job of this.jobs.values())job.controller.abort();for(const role of this.workers.keys())void this.stop(role).catch(()=>{});}
   async close(){
     this.closing=true;this.abort.abort();for(const job of this.jobs.values())job.controller.abort();

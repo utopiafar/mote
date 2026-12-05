@@ -1,6 +1,9 @@
 import {randomUUID} from 'node:crypto';
+import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {ownerQuestionProviderRefSchema,ownerQuestionReplySchema,ownerQuestionSchema,ownerQuestionStateSchema,type OwnerQuestion,type OwnerQuestionPage,type OwnerQuestionProviderRef,type OwnerQuestionReply} from '@mote/shared';
+import type {ModelConnection} from './background-model-authorization.js';
+import type {ModelAuthorizationHost} from './model-authorization-host.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {ownerQuestionsSchemaInstallation} from './owner-questions-schema.js';
@@ -209,3 +212,25 @@ export class OwnerQuestions {
  }
 }
 declare module '@deepseek-ai/cordis' {interface Context {moteOwnerQuestions:OwnerQuestions;}}
+
+export interface OwnerQuestionRouteDependencies {
+  readonly credential:(request:FastifyRequest)=>unknown;
+  readonly modelAuthorization:Pick<ModelAuthorizationHost,'manual'>;
+  readonly availableModelConnections:()=>ModelConnection[];
+  readonly runWrite?:<T>(task:()=>Promise<T>)=>Promise<T>;
+}
+
+/** The owner-only list, detail and reply transport. Collector credentials and
+ * ordinary device connections cannot read or answer. */
+export function registerOwnerQuestionRoutes(app:FastifyInstance,questions:OwnerQuestions,dependencies:OwnerQuestionRouteDependencies){
+  const owner=(request:FastifyRequest)=>{if(dependencies.credential(request))throw new StoreError('Owner access required',403);};
+  const id=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
+  app.get('/api/owner-questions',async request=>{owner(request);return questions.page(z.object({state:z.string().transform(value=>value.split(',')).pipe(z.array(ownerQuestionStateSchema).min(1).max(5)).optional(),operationId:z.string().max(512).optional(),operationIds:z.string().transform((value,ctx)=>{try{return JSON.parse(value);}catch{ctx.addIssue({code:z.ZodIssueCode.custom,message:'Invalid operation IDs'});return z.NEVER;}}).pipe(z.array(z.string().min(1).max(512)).min(1).max(100)).optional(),workId:z.string().max(512).optional(),materialId:z.string().max(256).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),cursor:z.string().max(1000).optional()}).strict().parse(request.query));});
+  app.get('/api/owner-questions/:id',async request=>{owner(request);return questions.get(id(request.params));});
+  app.post('/api/owner-questions/:id/reply',{bodyLimit:16384},async request=>{
+    owner(request);
+    const questionId=id(request.params),reply=ownerQuestionReplySchema.parse(request.body);
+    const answer=async()=>reply.action==='defer'||reply.action==='unknown'?questions.reply(questionId,reply):dependencies.modelAuthorization.manual('owner-reply:'+questionId+':'+reply.requestId,dependencies.availableModelConnections(),()=>questions.reply(questionId,reply));
+    return dependencies.runWrite?dependencies.runWrite(answer):answer();
+  });
+}

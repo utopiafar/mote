@@ -8,7 +8,7 @@ import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTim
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
-import {openEvidenceMemoryRecords} from './plugins/memory-record-repository.js';
+import {openEvidenceMemoryRecords} from './memory.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
 import type {Indexer} from './indexer.js';
@@ -1253,6 +1253,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return {items,nextCursor:cursor??null};
   }
   agent(options:EvidenceReaderAgentOptions):ContextReader {
+    const assertOpen=()=>{if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);};
+    const fenced=<T>(read:()=>T):T=>{
+      assertOpen();
+      const value=read();
+      if(value&&typeof (value as {then?:unknown}).then==='function')return Promise.resolve(value).then(result=>{assertOpen();return result;}) as T;
+      return value;
+    };
+    assertOpen();
     const {store,sources}=this,{diagnostics}=options;
     const policy=options.exposurePolicy??defaultEvidenceExposurePolicy;
     const operation=(normal:'discover'|'expand'):EvidenceOperation=>options.currentOperation?.()==='memory'?'memory':normal;
@@ -1305,7 +1313,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }
       return this.captureExposure(record,operation('expand'),policy,'capture',hasScreenGrant(record.id),false,batch?.materialAccess);
     };
-    return {
+    const view:ContextReader={
       catalog:async args=>{
         const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,{policy,operation:operation('discover')})},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover'))),ids=new Set<string>();let complete=true;
         for(const value of page.entries){const entry=value as {layer?:string;id?:string;revision?:string};
@@ -1453,6 +1461,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         options.assertSources?.(items.map(item=>'device:'+item.deviceId));
         return {items,observedAt:new Date().toISOString(),disclosureDependencies:{version:1 as const,complete:true,ids:[]}};
       },page=>({count:page.items.length}))};
+    const guarded={} as ContextReader;
+    for(const key of Object.keys(view) as (keyof ContextReader)[]){
+      const value=view[key];
+      if(typeof value!=='function')continue;
+      Object.defineProperty(guarded,key,{enumerable:true,value:(...args:unknown[])=>fenced(()=>(value as (...values:unknown[])=>unknown).apply(view,args))});
+    }
+    return guarded;
   }
 }
 
@@ -1472,33 +1487,6 @@ export interface EvidenceReaderAssemblyDependencies {
   readonly memoryRecords?:MemoryStore;
 }
 
-/** Fixed read facade for the Evidence/context plugin. Every function closes over
- * the one trusted reader; no Store, repository, class instance or mutable bag is
- * reachable from this object. */
-export interface EvidenceReaderFacade {
-  evidence(...args:Parameters<EvidenceReader['evidence']>):ReturnType<EvidenceReader['evidence']>;
-  archivedEvidence(...args:Parameters<EvidenceReader['archivedEvidence']>):ReturnType<EvidenceReader['archivedEvidence']>;
-  imageReference(...args:Parameters<EvidenceReader['imageReference']>):ReturnType<EvidenceReader['imageReference']>;
-  context(...args:Parameters<EvidenceReader['context']>):ReturnType<EvidenceReader['context']>;
-  records(...args:Parameters<EvidenceReader['records']>):ReturnType<EvidenceReader['records']>;
-  search(...args:Parameters<EvidenceReader['search']>):ReturnType<EvidenceReader['search']>;
-  artifact(...args:Parameters<EvidenceReader['artifact']>):ReturnType<EvidenceReader['artifact']>;
-  segments(...args:Parameters<EvidenceReader['segments']>):ReturnType<EvidenceReader['segments']>;
-  catalogAsync(...args:Parameters<EvidenceReader['catalogAsync']>):ReturnType<EvidenceReader['catalogAsync']>;
-  materialCatalog(...args:Parameters<EvidenceReader['materialCatalog']>):ReturnType<EvidenceReader['materialCatalog']>;
-  materialRead(...args:Parameters<EvidenceReader['materialRead']>):ReturnType<EvidenceReader['materialRead']>;
-  memory(...args:Parameters<EvidenceReader['memory']>):ReturnType<EvidenceReader['memory']>;
-  memoryPage(...args:Parameters<EvidenceReader['memoryPage']>):ReturnType<EvidenceReader['memoryPage']>;
-  memoryAsync(...args:Parameters<EvidenceReader['memoryAsync']>):ReturnType<EvidenceReader['memoryAsync']>;
-  memoryPageAsync(...args:Parameters<EvidenceReader['memoryPageAsync']>):ReturnType<EvidenceReader['memoryPageAsync']>;
-  assertMemoryReadable(...args:Parameters<EvidenceReader['assertMemoryReadable']>):ReturnType<EvidenceReader['assertMemoryReadable']>;
-  memoryPlanSelection(...args:Parameters<EvidenceReader['memoryPlanSelection']>):ReturnType<EvidenceReader['memoryPlanSelection']>;
-  memorySelection(...args:Parameters<EvidenceReader['memorySelection']>):ReturnType<EvidenceReader['memorySelection']>;
-  agent(...args:Parameters<EvidenceReader['agent']>):ReturnType<EvidenceReader['agent']>;
-  dispose():void;
-  readonly disposed:boolean;
-}
-
 const evidenceReaderUnavailable=()=>new StoreError('Evidence context reader dependencies are unavailable',503);
 
 /** Validate the borrowed roots and construct the one reader at the original
@@ -1510,31 +1498,4 @@ export function createEvidenceReaderForAssembly(deps:EvidenceReaderAssemblyDepen
   const reader=new EvidenceReader(store,sources,deps.files,deps.indexer,deps.fileEvidence,deps.materials,deps.sourcePipelines,deps.sourceItemRecipes,deps.materialMemoryReady,sourceContexts,{records:deps.memoryRecords});
   reader.bindDerivedMaterials();
   return reader;
-}
-
-export function createEvidenceReaderFacade(reader:EvidenceReader):EvidenceReaderFacade {
-  const facade:EvidenceReaderFacade={
-    evidence:(...args)=>reader.evidence(...args),
-    archivedEvidence:(...args)=>reader.archivedEvidence(...args),
-    imageReference:(...args)=>reader.imageReference(...args),
-    context:(...args)=>reader.context(...args),
-    records:(...args)=>reader.records(...args),
-    search:(...args)=>reader.search(...args),
-    artifact:(...args)=>reader.artifact(...args),
-    segments:(...args)=>reader.segments(...args),
-    catalogAsync:(...args)=>reader.catalogAsync(...args),
-    materialCatalog:(...args)=>reader.materialCatalog(...args),
-    materialRead:(...args)=>reader.materialRead(...args),
-    memory:(...args)=>reader.memoryRead.memory(...args),
-    memoryPage:(...args)=>reader.memoryRead.memoryPage(...args),
-    memoryAsync:(...args)=>reader.memoryRead.memoryAsync(...args),
-    memoryPageAsync:(...args)=>reader.memoryRead.memoryPageAsync(...args),
-    assertMemoryReadable:(...args)=>reader.memoryRead.assertMemoryReadable(...args),
-    memoryPlanSelection:(...args)=>reader.memoryInputs.memoryPlanSelection(...args),
-    memorySelection:(...args)=>reader.memoryInputs.memorySelection(...args),
-    agent:(...args)=>reader.agent(...args),
-    dispose:()=>reader.dispose(),
-    get disposed(){return reader.disposed;},
-  };
-  return Object.freeze(facade);
 }

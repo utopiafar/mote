@@ -8,10 +8,9 @@ import Fastify from 'fastify';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId} from '../src/materials.js';
-import {OwnerQuestions} from '../src/owner-questions.js';
+import {OwnerQuestions,registerOwnerQuestionRoutes} from '../src/owner-questions.js';
 import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
 import {ModelAuthorizationHost} from '../src/model-authorization-host.js';
-import {registerOwnerQuestionRoutes} from '../src/plugins/owner-question-services.js';
 import type {OwnerQuestionCreate,OwnerQuestionProvider,OwnerQuestionReply} from '../src/owner-question-contract.js';
 
 async function fixture(t:import('node:test').TestContext){

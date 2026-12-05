@@ -10,20 +10,18 @@ import type {ExecutionPlatform} from '../plugins/execution-platform.js';
 import {fileAttachmentAvailable} from '../file-attachments.js';
 import {closeSourcePlatforms} from '../platform-close-order.js';
 import {registerFileRoutes} from '../file-routes.js';
-import {createSourceRuntime} from '../plugins/source-runtime.js';
 import {bindSourceFilesForControl,createC10AuthorizationPort,createSourceRuntimeOwner} from '../source-runtime-storage.js';
 import {createCaptureOwner} from '../capture-storage.js';
 import {createCodingSource,createCodingSourceRoutes} from '../coding-source-plugin.js';
 import {createFilesSource} from '../plugins/files-source.js';
 import {createCaptureIntake} from '../plugins/capture-intake.js';
-import {createNotesSource} from '../plugins/notes-source.js';
 import {createDevicesSource} from '../plugins/devices-source.js';
 import {firstDeviceData} from '../first-device-data.js';
-import {notesFeature,type NotesCapture,type NotesFeatureDependencies} from '../features/notes.js';
+import {createNotesSourceAssembly,notesFeature,type NotesCapture,type NotesFeatureDependencies} from '../features/notes.js';
 import {filesFeature,type FilesFeatureDependencies} from '../features/files.js';
 import {captureFeature,type CaptureFeatureDependencies} from '../features/capture.js';
 import {sourcesFeature,type SourcesFeatureDependencies} from '../features/sources.js';
-import {openMaterialNoteDeletion} from '../plugins/material-repository.js';
+import {MaterialNoteDeletion} from '../material-note-deletion.js';
 
 export interface SourcesAssemblyDependencies {
   readonly foundation:ServerFoundation;
@@ -42,9 +40,9 @@ export interface SourcesAssemblyDependencies {
 export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   const {foundation,routes,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources}=dependencies;
   const sourceRuntimeStorage=createSourceRuntimeOwner({store,materials,memoryWork:materialMemoryWork,execution:executionPlatform});
-  const sourceRuntime=createSourceRuntime({},{port:sourceRuntimeStorage.port});
+  const sourceRuntime=sourceRuntimeStorage.port;
   resources.defer(()=>sourceRuntime.close());
-  await sourceRuntime.prepare(foundation.hostScope);
+  await sourceRuntime.open(foundation.hostScope);
   sourceRuntime.start();
   const sourcePipelines=sourceRuntimeStorage.ownerRuntime();
   const sources=sourceRuntimeStorage.sourceStoreForAssembly();
@@ -78,10 +76,11 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   const c10Authorization=createC10AuthorizationPort(authorizationPlatform,store);
   const ingress=captureOwner.ingress,modelAuthorizationHost=authorizationPlatform.trusted().modelAuthorizationHost!;
   resources.beforeClose(()=>closeSourcePlatforms({authorization:authorizationPlatform,capture:captureIntake,files:filesPlatform,source:sourceRuntime,execution:executionPlatform}));
-  const notesSource=createNotesSource({page:args=>store.list({...args,source:'note'}),attribution:record=>materials.contextForEvidence(record),evidence:ids=>store.evidence(ids),deleteNote:id=>store.delete(id),noteDeletion:openMaterialNoteDeletion(store,materials)});
-  await notesSource.prepare();notesSource.start();resources.defer(()=>notesSource.close());
+  let notesWritable=true;
+  resources.beforeClose(()=>{notesWritable=false;});
+  const notesSource=createNotesSourceAssembly(store,materials,{noteDeletion:new MaterialNoteDeletion(store,materials),canWrite:()=>notesWritable});
   materialMemoryWork.inputs.onOriginalInput=(input,automatic)=>modelAuthorizationHost.source(input,automatic);
-  return Object.freeze({sourceRuntime,sourceRuntimeStorage,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,captureOwner,capturePort:captureOwner.port,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback:filesAssembly.playback});
+  return Object.freeze({sourceRuntimeStorage,sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,captureOwner,capturePort:captureOwner.port,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback:filesAssembly.playback});
 }
 
 export interface SourceFeatureRouteDependencies {
