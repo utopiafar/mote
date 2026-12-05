@@ -8,6 +8,7 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantTasks} from './assistant-tasks.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';
+import {readOperationProgress} from './operation-projection.js';
 import {moteText} from './i18n.js';
 import {registerNavBadge} from './nav-state.js';
 import {sendConditionalJson} from './http-etag.js';
@@ -104,7 +105,7 @@ export class AssistantIdeas{
    if(record.state==='stale')return;
    const title=displayText('goal' in task?task.goal:card.title,80)||displayText(card.body,80);
    if(!title)return;
-   const steps=this.store.db.prepare('SELECT succeeded,total,updated_at FROM operation_progress WHERE id=? AND total>0').get(record.operationId);
+   const steps=readOperationProgress(this.store,record.operationId);
    const progress=steps?moteText('已完成 {0}/{1}',steps.succeeded,steps.total):taskStatus[record.state]();
    const updatedAt=steps&&Number(steps.updated_at)>Date.parse(record.updatedAt)
     ?new Date(Number(steps.updated_at)).toISOString():record.updatedAt;

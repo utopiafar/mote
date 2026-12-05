@@ -4,7 +4,8 @@ import type {FastifyInstance} from 'fastify';
 import {collectorIngressWrite} from '../ingress.js';
 import {PluginResourceScope} from '@mote/plugin-host';
 import type {HostContributionDescriptor} from '../feature-inventory.js';
-import {navStateFromContext,registerNavStateRoutes} from '../nav-state.js';
+import {createNavState,navStateFromContext,registerNavStateRoutes} from '../nav-state.js';
+import type {EvidenceStore as Store} from '../evidence-store.js';
 
 /** One selected feature's HTTP contribution. The route table is mounted once
  * before listen and dispatches against its domain activation on every request. */
@@ -27,10 +28,10 @@ export class FeatureRoutes {
   private disposals=new Map<string,Promise<void>>();
   private scopes=new Set<FeatureScope>();
   private closing?:Promise<void>;
-  constructor(private root:Context,private app:FastifyInstance,private onError:(error:unknown)=>void=()=>{}){
+  constructor(private root:Context,private app:FastifyInstance,private onError:(error:unknown)=>void=()=>{},store?:Pick<Store,'db'>){
     // The navigation poll is a core owner surface: mount it beside the feature
     // table so a disabled feature cannot take the whole shell down.
-    const navState=navStateFromContext(root,onError);
+    const navState=store?createNavState({store,onError}):navStateFromContext(root,onError);
     if(navState)registerNavStateRoutes(app,navState);
   }
   contributions():HostContributionDescriptor[]{

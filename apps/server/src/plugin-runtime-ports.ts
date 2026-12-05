@@ -58,7 +58,7 @@ export interface HandoffsPort {
   approve:Handoffs['approve']; reject:Handoffs['reject']; poll:Handoffs['poll']; close:Handoffs['close'];
 }
 export interface ExecutionPort {
-  closed():boolean; bindObserver:Engine['bindObserver']; configurePool:Engine['configurePool']; poolSnapshot:Engine['poolSnapshot'];
+  closed():boolean; configurePool:Engine['configurePool']; poolSnapshot:Engine['poolSnapshot'];
   register:Engine['register']; enqueue:Engine['enqueue']; recordCancellation:Engine['recordCancellation']; get:Engine['get'];
   failure:Engine['failure']; failureDiagnostics:Engine['failureDiagnostics']; list:Engine['list']; project:Engine['project'];
   deferLocalEffects:Engine['deferLocalEffects']; localEffect:Engine['localEffect']; cancel:Engine['cancel'];
@@ -91,7 +91,7 @@ const connectionsMethods=['invite','cancelInvitation','redeem','authenticate','a
 const connectionsInternalMethods=[...connectionsMethods,'init','onChange','bindRoutes','close'] as const;
 const ingressMethods=['capture','captureSettled','sourceItem','sourceBatch'] as const;
 const handoffMethods=['ticket','exchange','create','detail','approve','reject','poll','close'] as const;
-const executionMethods=['bindObserver','configurePool','poolSnapshot','register','enqueue','recordCancellation','get','failure','failureDiagnostics','list','project','deferLocalEffects','localEffect','cancel','bindCancellationAlias','cancellationAliasRevoked','fail','cancelKind','retry','recoverAttemptCount','abortLocal','isCurrentGrant','isCurrentInputGrant','isCurrentInputAuthority','isActiveStep','drain','tick','runStep','close'] as const;
+const executionMethods=['configurePool','poolSnapshot','register','enqueue','recordCancellation','get','failure','failureDiagnostics','list','project','deferLocalEffects','localEffect','cancel','bindCancellationAlias','cancellationAliasRevoked','fail','cancelKind','retry','recoverAttemptCount','abortLocal','isCurrentGrant','isCurrentInputGrant','isCurrentInputAuthority','isActiveStep','drain','tick','runStep','close'] as const;
 const admissionMethods=['check','run','snapshot'] as const;
 const operationsMethods=['page','detail','changes'] as const;
 

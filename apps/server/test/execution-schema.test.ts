@@ -10,7 +10,7 @@ import {installSchemaPlan,type SchemaInstallation} from '../src/schema-installat
 import {executionSchemaInstallations,installExecutionSchema} from '../src/execution-schema.js';
 import {ExecutionEngine,type ExecutionHandler} from '../src/execution-engine.js';
 import {TaskRecords,taskRecordsSchemaInstallations,type AssertTaskCurrent} from '../src/task-records.js';
-import {RunExecution,runExecutionSchemaInstallation} from '../src/run-execution.js';
+import {RunExecution} from '../src/run-execution.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {Operations} from '../src/operations.js';
 
@@ -25,15 +25,14 @@ test('the original Engine and TaskRecords groups reject reversed owners and abse
   for(const [plan,error] of [
    [[...executionSchemaInstallations].reverse(),/operation-projection schema requires execution first/],
    [[...taskRecordsSchemaInstallations].reverse(),/task-evidence schema requires task-records first/],
-   [executionSchemaInstallations,/operation-projection schema requires memory object/],
    [taskRecordsSchemaInstallations,/task-evidence schema requires capture object/],
   ] as const){
    assert.throws(()=>installSchemaPlan(db,[probe,...plan]),error);assert.equal(invoked,false);assert.deepEqual(schema(db),[]);
   }
-  db.exec('CREATE TABLE memories(id TEXT PRIMARY KEY)');installExecutionSchema(db);
-  for(const name of ['task_records','run_execution_owners','material_heads'])assert.equal(exists(db,name),false);
-  assert.ok(exists(db,'operation_parents'));assert.ok(exists(db,'operation_memory_changed'));
-  db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE file_chunks(id TEXT PRIMARY KEY)');
+  installExecutionSchema(db);
+  for(const name of ['task_records','run_execution_owners','material_heads','operation_progress','operation_generations','operation_changes','execution_sequence','execution_fairness'])assert.equal(exists(db,name),false);
+  assert.ok(exists(db,'operation_parents'));assert.equal(exists(db,'operation_memory_changed'),false);
+  db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE file_chunks(id TEXT PRIMARY KEY); CREATE TABLE memories(id TEXT PRIMARY KEY)');
   const before=schema(db);
   assert.throws(()=>installSchemaPlan(db,taskRecordsSchemaInstallations),/task-evidence schema requires evidence-archive object/);
   assert.deepEqual(schema(db),before);db.exec('CREATE TABLE context_artifacts(id TEXT PRIMARY KEY)');
@@ -53,7 +52,7 @@ for(const nested of [false,true])test(`actual Engine hierarchy SQL failure rolls
  assert.equal(store.db.prepare('SELECT marker FROM operation_parent_children').get()?.marker,'retained');
  if(nested){store.db.exec("INSERT INTO generated_outer VALUES('after'); RELEASE generated_caller; COMMIT");assert.equal(store.db.prepare('SELECT count(*) n FROM generated_outer').get()?.n,2);}
  store.db.exec('DROP TABLE operation_parent_children');engine=new ExecutionEngine(store);
- assert.ok(exists(store.db,'operation_child_removed'));assert.ok(exists(store.db,'execution_recovery_deadline'));
+ assert.ok(exists(store.db,'operation_parent_children'));assert.ok(exists(store.db,'execution_recovery_deadline'));
  const installed=schema(store.db);installExecutionSchema(store.db);assert.deepEqual(schema(store.db),installed);
 });
 
@@ -79,7 +78,6 @@ test('an Engine and RunExecution handle use the real installers again after thei
  const withEngine=schema(store.db),outputs:unknown[]=[];
  store.db.exec('BEGIN');runs=new RunExecution(store,'insight',{project:()=>{},commit:(_id,result)=>outputs.push(result),failure:(_id,error)=>assert.fail(String(error))},{executor:engine});
  store.db.exec('ROLLBACK');assert.deepEqual(schema(store.db),withEngine);
- installSchemaPlan(store.db,[runExecutionSchemaInstallation]);
  runs.start('generated-same-handle',async()=>({answer:'Generated result after schema retry'}));await runs.wait('generated-same-handle');
  assert.equal(runs.step('generated-same-handle')?.state,'succeeded');assert.deepEqual(outputs,[{answer:'Generated result after schema retry'}]);
 });

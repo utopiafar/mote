@@ -49,11 +49,8 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     execution_failures:'length(CAST(json AS BLOB))+length(CAST(step_id AS BLOB))+128',
     execution_resources:'length(CAST(resource_key AS BLOB))+64',
     execution_steps:'length(CAST(input AS BLOB))+512',
-    operation_changes:'length(CAST(operation_id AS BLOB))+32',
     operation_parents:'length(CAST(parent_id AS BLOB))+length(CAST(child_id AS BLOB))+256',
-    operation_progress:'length(CAST(id AS BLOB))+256',
     provider_cooldowns:'length(CAST(code AS BLOB))+128',
-    run_execution_owners:'128',
   }),
   'files-source':Object.freeze({
     archived_files:'length(CAST(json AS BLOB))',

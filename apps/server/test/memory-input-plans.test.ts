@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {ProviderFailure} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {Operations} from '../src/operations.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 import {MemoryStore} from '../src/memory.js';
@@ -37,9 +38,9 @@ test('ready plans retain same-recipe batching and waiting plans persist without 
  const f=await fixture(t),a=await f.add('a'),b=await f.add('b'),ma=f.publish('a',a,'pending'),mb=f.publish('b',b,'pending');
  const job=f.pipeline.create({evidenceIds:[],recipes,manualPlans:[f.plan(ma.id,0),f.plan(mb.id,0),f.plan(ma.id,1)]}),done=await f.pipeline.run(job.id);
  assert.equal(done.status,'waiting_for_input');assert.equal(done.completedBatches,1);assert.equal(f.calls.length,2);assert.equal(f.calls[0].evidenceIds.length,2);assert.equal(done.inputPlans?.completed,2);assert.equal(done.inputPlans?.waiting,1);
- assert.equal(f.store.db.prepare("SELECT state FROM operation_progress WHERE id=?").get('memory:'+job.id)!.state,'waiting');assert.equal(f.store.db.prepare("SELECT attempts FROM execution_steps WHERE kind='memory.input' AND state='waiting'").get()!.attempts,0);
+ assert.equal(new Operations(f.store).detail('memory:'+job.id).operation.state,'waiting');assert.equal(f.store.db.prepare("SELECT attempts FROM execution_steps WHERE kind='memory.input' AND state='waiting'").get()!.attempts,0);
  const completed=done.batches[0];await f.restart();f.publish('a',a,'ready');f.pipeline.wakeInputs([ma.id]);const resumed=await f.pipeline.run(job.id);
- assert.equal(resumed.status,'completed');assert.equal(resumed.batches.length,2);assert.equal(f.calls.length,4);assert.deepEqual(resumed.batches.find(batch=>batch.id===completed.id),completed);await f.pipeline.tickInputs();assert.equal(f.calls.length,4);assert.equal(f.store.db.prepare("SELECT state FROM operation_progress WHERE id=?").get('memory:'+job.id)!.state,'succeeded');
+ assert.equal(resumed.status,'completed');assert.equal(resumed.batches.length,2);assert.equal(f.calls.length,4);assert.deepEqual(resumed.batches.find(batch=>batch.id===completed.id),completed);await f.pipeline.tickInputs();assert.equal(f.calls.length,4);assert.equal(new Operations(f.store).detail('memory:'+job.id).operation.state,'succeeded');
 });
 
 test('waiting-only jobs pause and cancel without launching late ready inputs',async t=>{
@@ -84,7 +85,7 @@ test('source replacement stales waiting plans and source deletion clears private
 test('a plan write failure rolls back the job, plans, batches and execution membership together',async t=>{
  const f=await fixture(t),raw=await f.add('quota'),material=f.publish('quota',raw,'pending');const recover=rejectSqliteWrites(f.store,'memory_input_plans');
  assert.throws(()=>f.pipeline.create({evidenceIds:[],recipes,manualPlans:[f.plan(material.id,0),f.plan(material.id,1)]}),/Generated SQLite write failure/);recover();
- for(const table of ['memory_jobs','memory_input_plans','memory_batches','execution_steps','operation_progress'])assert.equal(f.store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0);
+ for(const table of ['memory_jobs','memory_input_plans','memory_batches','execution_steps','execution_operation_steps'])assert.equal(f.store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0);
 });
 
 

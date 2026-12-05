@@ -1333,6 +1333,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const canonical=canonicalRecord??this.memories.readEvidence([id])[0];
       return Boolean(canonical&&memoryEvidenceFingerprint(canonical)===pins[id]);
     };
+    const screenOriginalAllowed=(record:CaptureRecord,canonicalRecord?:CaptureRecord)=>{
+      if(record.source!=='screen')return true;
+      const pins=options.currentProcessingEvidence?.();
+      if(pins&&Object.hasOwn(pins,record.id))return processingPinAllowed(record.id,canonicalRecord);
+      if(this.materials&&this.store.db.prepare("SELECT 1 FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE m.kind='capture' AND m.ref=? AND h.retired=0 LIMIT 1").get('capture:'+record.id))return true;
+      return Boolean(this.store.db.prepare('SELECT 1 FROM artifact_inputs i JOIN context_artifacts a ON a.id=i.artifact_id WHERE i.observation_id=? LIMIT 1').get(record.id));
+    };
     const boundedEvidenceAllowed=(record:CaptureRecord,batch?:{canonical:Map<string,CaptureRecord>;selections:Map<MaterialInputPin,boolean>;materialAccess:Map<string,boolean>;inputs?:readonly MaterialInputPin[]})=>{
       const inputs=batch?batch.inputs:options.currentMaterialInputs?.();
       const imageGrant=(options.currentGrantContext?.() as {processingImages?:readonly MemoryImageGrant[]}|undefined)?.processingImages?.find(grant=>grant.id===record.id);
@@ -1348,7 +1355,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           batch?.selections.set(pin,allowed);return allowed;
         });
       }
-      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id)))return false;
+      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id))||!screenOriginalAllowed(record,batch?.canonical.get(record.id)))return false;
       return this.captureExposure(record,operation('expand'),policy,'capture',false,batch?.materialAccess);
     };
     const view:ContextReader={
@@ -1422,7 +1429,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const selected=parent();if(!selected)throw new StoreError('Image not found in authorized evidence',404);
         return readEvidenceImage(store,this.files,this.archivedFiles,{...input,id:selected.id,attachmentId},()=>{
           const record=parent();return Boolean(options.allowQueryImages?.()&&record&&record.id===selected.id&&
-            processingPinAllowed(record.id)&&this.captureExposure(record,operation('expand'),policy,'image'));
+            processingPinAllowed(record.id)&&screenOriginalAllowed(record)&&this.captureExposure(record,operation('expand'),policy,'image'));
         });
       },
       readFileEvidence:async args=>{const requested=z.string().uuid().parse(args.id),id=this.files?.readableFile(requested);if(!id)return {status:'unavailable'};const original=this.evidenceById([id],args)[0];if(!original||!this.captureExposure(original,operation('expand'),policy))return {status:'unavailable'};const result=await this.readFileEvidence({...args,id:formatEvidenceRef('capture',id)});return this.files?.readableFile(requested)===id?result:{status:'unavailable'};},

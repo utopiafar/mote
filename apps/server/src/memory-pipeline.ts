@@ -9,6 +9,7 @@ import {MemoryInputPlans,manualMemoryInputPlanSchema,type ManualMemoryInputPlanR
 import {MemoryInputAdmission,type MemoryInputAdmissionOptions,type MemoryInputAdmissionPort,type MemoryReadyInputScope as ReadyInputScope} from './memory-input-admission.js';
 import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-input-authorization.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
+import {publishStepOperationChanges} from './operation-projection.js';
 import {failureContext,isProviderQuotaWait,recoverableProviderFailure,retainFailureContext} from './execution-failures.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {requestLocale} from './i18n.js';
@@ -743,7 +744,7 @@ export class MemoryPipeline {
   cancelFeedbackUnit(groupId:string){
     const root=memoryFeedbackBatchId(groupId),row=this.store.db.prepare('SELECT job_id FROM memory_batches WHERE id=?').get(root);if(!row)return;
     const pending=[root],seen=new Set<string>();while(pending.length){const id=pending.pop()!;if(seen.has(id))continue;seen.add(id);const batch=this.batch(id);if(batch.supersededBy?.length){pending.push(...batch.supersededBy);continue;}if(batch.status==='completed'||batch.status==='invalidated')continue;
-      this.engine.cancel(id);this.store.db.prepare("UPDATE execution_steps SET state='blocked',error='memory_context_required',fence=NULL WHERE id=? AND state!='succeeded'").run(id);this.engine.project(id);
+      this.engine.cancel(id);if(this.store.db.prepare("UPDATE execution_steps SET state='blocked',error='memory_context_required',fence=NULL WHERE id=? AND state!='succeeded'").run(id).changes)publishStepOperationChanges(this.store.db,id);this.engine.project(id);
       const current=this.batch(id);if(current.coverage){current.coverage=current.coverage.map(member=>({...member,state:'needs_context',reason:'memory_branch_cancelled'}));this.saveBatch(current);}
     }this.refreshJob(String(row.job_id));this.wake();
   }
@@ -821,7 +822,7 @@ export class MemoryPipeline {
     for(const row of this.store.db.prepare("SELECT e.id,e.input FROM execution_steps e WHERE e.kind='memory.input' AND e.state IN ('waiting','blocked')").all()){
       const plan=this.inputPlans.get(String(row.id)),jobId=String((JSON.parse(String(row.input)) as {jobId:string}).jobId),job=this.schedulingJob(jobId);
       if(['paused','pausing','cancelled'].includes(job.status))continue;
-      if(!plan||!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId)){this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='evidence_changed',updated_at=? WHERE id=? AND state IN ('waiting','blocked')").run(Date.now(),row.id);this.engine.project(String(row.id));}
+      if(!plan||!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId)){if(this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='evidence_changed',updated_at=? WHERE id=? AND state IN ('waiting','blocked')").run(Date.now(),row.id).changes)publishStepOperationChanges(this.store.db,String(row.id));this.engine.project(String(row.id));}
     }
     await this.engine.tick();this.settle();
   }

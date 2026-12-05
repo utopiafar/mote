@@ -5,7 +5,6 @@ import type {ServerResources} from '../server-resources.js';
 import type {ConfigurationPlatform} from '../plugins/configuration-platform.js';
 import type {ExecutionPlatform} from '../plugins/execution-platform.js';
 import type {SourcePipelineRuntime} from '../source-pipelines.js';
-import type {ExecutionEngine} from '../execution-engine.js';
 import type {DelegatedQueryRuns} from '../delegated-query-runs.js';
 import type {MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
 import type {MemoryLifecycleServicePlatform} from '../plugins/memory-lifecycle-service.js';
@@ -28,7 +27,6 @@ export interface ServerLifecycleHookDependencies {
   readonly configurationPlatform:ConfigurationPlatform;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly executionPlatform:ExecutionPlatform;
-  readonly executor:ExecutionEngine;
   readonly eventLoop:IntervalHistogram;
   readonly queryRuns:DelegatedQueryRuns;
   readonly memoryLifecycleService:Pick<MemoryLifecycleServicePlatform,'quiesce'>;
@@ -41,7 +39,7 @@ export interface ServerLifecycleHookDependencies {
  * quiesce platforms, interrupt polling and transports while handlers and
  * stores are still live, then release every registered resource. */
 export function installServerLifecycleHooks(app:FastifyInstance,dependencies:ServerLifecycleHookDependencies){
-  const {lifecycle,configurationPlatform,sourcePipelines,executionPlatform,executor,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics}=dependencies;
+  const {lifecycle,configurationPlatform,sourcePipelines,executionPlatform,eventLoop,queryRuns,memoryLifecycleService,memoryPhasePipeline,resources,diagnostics}=dependencies;
   app.addHook('preClose',async()=>{
     lifecycle.markClosing();
     // Preserve the active window before shutting down the pipeline it can still call.
@@ -59,7 +57,7 @@ export function installServerLifecycleHooks(app:FastifyInstance,dependencies:Ser
     // the runtime closes only after accepted engine work is interrupted/drained.
     sourcePipelines.quiesce();
     executionPlatform.quiesce('shutdown');
-    executor.bindObserver(undefined);eventLoop.disable();queryRuns.interrupt();
+    eventLoop.disable();queryRuns.interrupt();
     // Interrupt transports while handlers, checkpoints and storage remain live.
     await resources.stop();
     }finally{if(configDrainFailure)try{diagnostics.record('config.shutdown_drain_failed',{category:'internal'},'error');}catch{/* cleanup continues */}}

@@ -4,6 +4,98 @@ import {StoreError} from './evidence-store.js';
 const MAX_CACHED_STATEMENTS=512;
 const MAX_CACHED_SQL_LENGTH=8192;
 const SCHEMA_DDL_PATTERN=/\b(?:CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM)\b/i;
+const TX_CONTROL_PATTERN=/\b(?:COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+
+export interface DatabaseTransactionObserver {
+ onSavepoint?(name:string):void;
+ onRollbackTo?(name:string):void;
+ onRelease?(name:string):void;
+ onCommit?():void;
+ onRollback?():void;
+}
+const txObservers=new WeakMap<DatabaseSync,Set<DatabaseTransactionObserver>>();
+const txSavepoints=new WeakMap<DatabaseSync,string[]>();
+export function databaseSavepoints(db:DatabaseSync):readonly string[]{return txSavepoints.get(db)??[];}
+export function observeDatabaseTransactions(db:DatabaseSync,observer:DatabaseTransactionObserver){
+ let set=txObservers.get(db);
+ if(!set){set=new Set();txObservers.set(db,set);}
+ set.add(observer);
+ return ()=>{set.delete(observer);};
+}
+function trackTxSavepoint(db:DatabaseSync,event:keyof DatabaseTransactionObserver,arg?:string){
+ let stack=txSavepoints.get(db);
+ if(event==='onSavepoint'&&arg){
+  if(!stack){stack=[];txSavepoints.set(db,stack);}
+  stack.push(arg);
+ }else if(event==='onRollbackTo'&&arg&&stack){
+  for(let i=stack.length-1;i>=0;i--){if(stack[i]===arg){stack.length=i+1;break;}}
+ }else if(event==='onRelease'&&arg&&stack){
+  for(let i=stack.length-1;i>=0;i--){if(stack[i]===arg){stack.length=i;break;}}
+ }else if(event==='onCommit'||event==='onRollback'){
+  if(stack)stack.length=0;
+ }
+}
+function notifyTx(db:DatabaseSync,event:keyof DatabaseTransactionObserver,arg?:string){
+ trackTxSavepoint(db,event,arg);
+ const set=txObservers.get(db);if(!set||!set.size)return;
+ for(const observer of set){
+  const fn=observer[event] as ((name?:string)=>void)|undefined;
+  fn?.(arg);
+ }
+}
+/** Strip string literals/comments and split top-level SQL statements so compound
+ * `exec()` strings like `ROLLBACK TO sp; RELEASE sp; COMMIT` notify in order
+ * without mistaking `CREATE TRIGGER ... BEGIN ...; END;` bodies for `END TRANSACTION`. */
+function splitSqlStatements(sql:string):string[]{
+ const out:string[]=[];let current='',segment='',quote='',inTrigger=false,i=0;
+ while(i<sql.length){
+  const ch=sql[i]!,next=sql[i+1];
+  if(quote){
+   if(ch===quote){if(next===quote){if(quote!=="'"){current+=ch;segment+=ch;}i+=2;continue;}if(quote!=="'"){current+=ch;segment+=ch;}quote='';}
+   else if(quote!=="'"){current+=ch;segment+=ch;}
+   i++;continue;
+  }
+  if(ch==="'"){quote=ch;current+=' ';segment+=' ';i++;continue;}
+  if(ch==='"'||ch==='`'){quote=ch;current+=ch;segment+=ch;i++;continue;}
+  if(ch==='-'&&next==='-'){while(i<sql.length&&sql[i]!=='\n')i++;continue;}
+  if(ch==='/'&&next==='*'){i+=2;while(i+1<sql.length&&!(sql[i]==='*'&&sql[i+1]==='/'))i++;i+=2;continue;}
+  if(ch===';'){
+   if(inTrigger){
+    current+=';';
+    if(/^END$/i.test(segment.trim())){out.push(current.trim());current='';inTrigger=false;}
+    segment='';
+   }else{
+    const trimmed=current.trim();
+    if(/^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(trimmed)){
+     inTrigger=true;current+=';';segment='';
+    }else{
+     if(trimmed)out.push(trimmed);
+     current='';segment='';
+    }
+   }
+   i++;continue;
+  }
+  current+=ch;segment+=ch;i++;
+ }
+ if(current.trim())out.push(current.trim());
+ return out;
+}
+function unquoteSavepoint(raw:string){return raw.replace(/^["'`\[]|["'`\]]$/g,'').toLowerCase();}
+function dispatchTxSql(db:DatabaseSync,sql:string,wasInTx:boolean){
+ if(TX_CONTROL_PATTERN.test(sql)){
+  for(const stmt of splitSqlStatements(sql)){
+   let match=/^SAVEPOINT\s+(["'`\[]?[a-zA-Z0-9_]+["'`\]]?)\s*$/i.exec(stmt);
+   if(match){notifyTx(db,'onSavepoint',unquoteSavepoint(match[1]!));continue;}
+   match=/^ROLLBACK(?:\s+TRANSACTION)?\s+TO(?:\s+SAVEPOINT)?\s+(["'`\[]?[a-zA-Z0-9_]+["'`\]]?)\s*$/i.exec(stmt);
+   if(match){notifyTx(db,'onRollbackTo',unquoteSavepoint(match[1]!));continue;}
+   match=/^RELEASE(?:\s+SAVEPOINT)?\s+(["'`\[]?[a-zA-Z0-9_]+["'`\]]?)\s*$/i.exec(stmt);
+   if(match){notifyTx(db,'onRelease',unquoteSavepoint(match[1]!));continue;}
+   if(/^(?:COMMIT|END)(?:\s+TRANSACTION)?\s*$/i.test(stmt)){notifyTx(db,'onCommit');continue;}
+   if(/^ROLLBACK(?:\s+TRANSACTION)?\s*$/i.test(stmt)){notifyTx(db,'onRollback');continue;}
+  }
+ }
+ if(wasInTx&&!db.isTransaction)notifyTx(db,'onCommit');
+}
 
 const writeError=(error:unknown)=>{
  const code=error&&typeof error==='object'?(error as {errcode?:unknown}).errcode:undefined;
@@ -27,13 +119,16 @@ const cacheFor=(db:StoreDatabase):Map<string,CachedStatement>=>{
  * not re-parse and re-bind wrappers on every invocation. */
 export class StoreDatabase extends DatabaseSync {
  override close():void{
+  notifyTx(this,'onRollback');
   statementCaches.get(this)?.clear();
   super.close();
  }
 
  override exec(sql:string):void{
   if(SCHEMA_DDL_PATTERN.test(sql))statementCaches.get(this)?.clear();
-  try{super.exec(sql);}catch(error){throw writeError(error);}
+  const wasInTx=this.isTransaction;
+  try{super.exec(sql);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}
+  dispatchTxSql(this,sql,wasInTx);
  }
 
  override prepare(sql:string):StatementSync {
@@ -86,16 +181,15 @@ export class StoreDatabase extends DatabaseSync {
    setAllowUnknownNamedParameters:(enabled:boolean)=>{ensureDedicated();(target.statement as {setAllowUnknownNamedParameters?:(v:boolean)=>void}).setAllowUnknownNamedParameters?.(enabled);},
    setReturnArrays:(enabled:boolean)=>{ensureDedicated();target.statement.setReturnArrays(enabled);},
    run:((...args:Parameters<StatementSync['run']>)=>{
-    const st=target.statement;
+    const st=target.statement,wasInTx=this.isTransaction;
     st.setReadBigInts(true);
     try{
      const result=st.run(...args);
      return readBigInts?result:{changes:safeInteger(result.changes),lastInsertRowid:safeInteger(result.lastInsertRowid)};
-    }catch(error){throw writeError(error);}finally{st.setReadBigInts(readBigInts);}
+    }catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}finally{st.setReadBigInts(readBigInts);}
    }) as StatementSync['run'],
-   // Scheduling persists its sequence with INSERT ... RETURNING through get().
-   get:((...args:Parameters<StatementSync['get']>)=>{try{return target.statement.get(...args);}catch(error){throw writeError(error);}}) as StatementSync['get'],
-   all:((...args:Parameters<StatementSync['all']>)=>{try{return target.statement.all(...args);}catch(error){throw writeError(error);}}) as StatementSync['all'],
+   get:((...args:Parameters<StatementSync['get']>)=>{const wasInTx=this.isTransaction;try{return target.statement.get(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['get'],
+   all:((...args:Parameters<StatementSync['all']>)=>{const wasInTx=this.isTransaction;try{return target.statement.all(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['all'],
    iterate:((...args:Parameters<StatementSync['iterate']>)=>{
     if(target.activeIterators>0)return this.prepare(sql).iterate(...args);
     const active=target;

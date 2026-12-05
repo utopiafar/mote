@@ -74,7 +74,7 @@ it('projects each real Central operation as its own job, operation identity and 
     const completedTimes = {created: Date.parse('2026-10-01T10:00:00.000Z'), updated: Date.parse('2026-10-01T10:05:00.000Z')};
     const failedTimes = {created: Date.parse('2026-10-02T11:00:00.000Z'), updated: Date.parse('2026-10-02T11:07:00.000Z')};
     for (const [id, times] of [[completed, completedTimes], [failed, failedTimes]] as const)
-      node.store.db.prepare('UPDATE operation_progress SET created_at=?,updated_at=? WHERE id=?').run(times.created, times.updated, id);
+      node.store.db.prepare('UPDATE execution_steps SET created_at=?,updated_at=? WHERE operation_id=?').run(times.created, times.updated, id);
 
     const completedPage = await okValue(fake.invoke(workHistoryWorkspaceChannels.workActivity, view(7, 'main'), [{state: 'completed'}])) as WorkActivityPage;
     const completedWork = completedPage.items.find(item => item.id === completed);

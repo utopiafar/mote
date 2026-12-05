@@ -76,7 +76,7 @@ test('constructors install only their own table and a failed install publishes n
  assert.throws(()=>new InsightRuns(store),/there is already an index named insight_runs/);
  assert.equal(exists(store.db,'insight_runs'),false);assert.equal(exists(store.db,'run_execution_owners'),false);
  store.db.exec('DROP INDEX insight_runs');
- const executor=new ExecutionEngine(store),runs=new InsightRuns(store,{executor});assert.ok(exists(store.db,'insight_runs'));assert.ok(exists(store.db,'run_execution_owners'));assert.equal(exists(store.db,'record_context_declarations'),false);
+ const executor=new ExecutionEngine(store),runs=new InsightRuns(store,{executor});assert.ok(exists(store.db,'insight_runs'));assert.equal(exists(store.db,'run_execution_owners'),false);assert.equal(exists(store.db,'record_context_declarations'),false);
  await runs.close();await executor.close();
  store.db.exec('CREATE INDEX record_context_declarations ON generated_collision(value)');
  assert.throws(()=>new RecordContextStore(store),/there is already an index named record_context_declarations/);
