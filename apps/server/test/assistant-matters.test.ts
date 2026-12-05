@@ -42,7 +42,7 @@ function authorityFor(store:Store,allowed:Set<string>,tasks?:TaskRecords):Matter
   };
 }
 
-test('matter create, edit, pause, resume and archive round trip with archived history',async t=>{
+test('matter create, edit, pause, resume and archive round trip survives restart',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-matters-roundtrip-'));let store=new Store(directory);
   t.after(()=>{try{store.close();}catch{}rmSync(directory,{recursive:true,force:true});});
   let matters=new AssistantMatters(store),tasks=new TaskRecords(store);
@@ -73,17 +73,11 @@ test('matter create, edit, pause, resume and archive round trip with archived hi
   assert.throws(()=>matters.command({type:'edit',matterId:archived.id,expectedRevision:5,goal:'Generated late edit'},authority),conflict);
   assert.throws(()=>matters.command({type:'pause',matterId:archived.id,expectedRevision:5},authority),conflict);
 
-  const history=matters.history(created.id);
-  assert.deepEqual(history.map(item=>item.command),['create','edit','pause','resume','archive']);
-  assert.deepEqual(history.map(item=>item.revision),[1,2,3,4,5]);
-  assert.equal(history[0].goal,'Generated matter goal');
-  assert.equal(history[1].goal,'Generated corrected goal');
-  assert.equal(history[1].correction,'Generated explicit owner correction');
-  assert.equal(history.at(-1)?.state,'archived');
-
   store.close();store=new Store(directory);matters=new AssistantMatters(store);tasks=new TaskRecords(store);
   assert.deepEqual(matters.get(created.id),archived,'the archived matter survives restart');
-  assert.deepEqual(matters.history(created.id).map(item=>item.command),['create','edit','pause','resume','archive']);
+  assert.equal(matters.get(created.id).goal,'Generated corrected goal');
+  assert.equal(matters.get(created.id).correction,'Generated explicit owner correction');
+  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_matter_revisions'").get(),undefined);
 });
 
 test('GO3-01 a model-supplied travel template is kept while an omitted template defaults to project',async t=>{
@@ -112,7 +106,7 @@ test('GO3-02 a model template outside the list is stored as project instead of f
   assert.equal(reloaded.get(arbitrary.id).template,'project','the fallback value is what is stored');
 });
 
-test('GO3-03 editing a matter template advances the revision and stays in history',async t=>{
+test('GO3-03 editing a matter template advances the revision and persists across reload',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-matters-template-edit-')),store=new Store(directory),matters=new AssistantMatters(store);
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const a=await capture(store,'Generated reading title','Generated reading body'),authority=authorityFor(store,new Set([a]));
@@ -121,9 +115,9 @@ test('GO3-03 editing a matter template advances the revision and stays in histor
   assert.equal(edited.revision,created.revision+1);
   assert.equal(edited.template,'reading');
   assert.equal(edited.goal,created.goal,'the template edit leaves the owner goal unchanged');
-  const history=matters.history(created.id);
-  assert.deepEqual(history.map(item=>item.revision),[1,2]);
-  assert.deepEqual(history.map(item=>item.template),['project','reading']);
+  const reloaded=new AssistantMatters(store).get(created.id);
+  assert.equal(reloaded.revision,2);
+  assert.equal(reloaded.template,'reading');
   assert.throws(()=>matters.command({type:'edit',matterId:edited.id,expectedRevision:edited.revision,template:'reading'},authority),
     error=>error instanceof StoreError&&error.statusCode===400,'repeating the same template is not a change');
   assert.equal(matters.get(edited.id).revision,2,'a refused no-op template edit writes nothing');
@@ -234,5 +228,20 @@ test('matter goals and corrections survive restart',async t=>{
     evidenceIds:[a],correction:'Generated private correction'},authority);
   store.close();store=new Store(directory);matters=new AssistantMatters(store);
   assert.deepEqual(matters.get(created.id),created);
-  assert.equal(matters.history(created.id)[0].correction,'Generated private correction');
+  assert.equal(matters.get(created.id).correction,'Generated private correction');
+});
+
+test('upgrading a legacy vault drops assistant_matter_revisions idempotently without losing live matters',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-matters-upgrade-')),store=new Store(directory);
+  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  const matters=new AssistantMatters(store);
+  const a=await capture(store,'Generated upgrade title','Generated upgrade body'),authority=authorityFor(store,new Set([a]));
+  const created=matters.command({type:'create',requestId:randomUUID(),goal:'Generated upgrade matter',scope:{kind:'all'},evidenceIds:[a]},authority);
+  store.db.exec(`CREATE TABLE assistant_matter_revisions(matter_id TEXT NOT NULL REFERENCES assistant_matters(id),revision INTEGER NOT NULL,command TEXT NOT NULL,recorded_at TEXT NOT NULL,json TEXT NOT NULL,PRIMARY KEY(matter_id,revision))`);
+  store.db.prepare('INSERT INTO assistant_matter_revisions VALUES(?,1,?,?,?)').run(created.id,'create',created.createdAt,JSON.stringify({goal:'Generated legacy revision'}));
+  const reopened=new AssistantMatters(store);
+  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_matter_revisions'").get(),undefined);
+  assert.deepEqual(reopened.get(created.id),created);
+  // Idempotent on second reopen.
+  assert.deepEqual(new AssistantMatters(store).get(created.id),created);
 });

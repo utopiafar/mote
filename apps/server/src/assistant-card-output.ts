@@ -64,3 +64,25 @@ export function assistantCardQuoteIssue(cards:readonly ProposedCard[],originals:
    return `Card ${index+1} contains a quote outside its supplied original. Copy its id, offset and quote exactly or omit the unsupported card.`;
  }
 }
+
+/** Shared owner-request verification for Coding next-step ideas across follow-up and onboarding. */
+export function isVerifiedCodingNextStepRequest(
+ request:CaptureRecord|undefined,
+ coding:NonNullable<ProposedCard['codingNextStep']>,
+ action:ProposedCard['action'],
+):boolean {
+ return Boolean(
+  request&&
+  (coding.kind==='decision')===(action==='confirm')&&
+  codingMessageProof(request,coding.request)?.speaker==='user'&&
+  !['third_party','mixed'].includes(request.attributionContext?.ownerRelation??'unknown'),
+ );
+}
+
+export function withCodingRequestEvidence(evidence:readonly Original[],coding:ProposedCard['codingNextStep']){
+ if(!coding)return {evidence:[...evidence],codingNextStep:undefined};
+ const {request,...step}=coding;
+ const nextEvidence=evidence.some(proof=>proof.id===request.id&&proof.offset===request.offset&&proof.quote===request.quote)
+  ?[...evidence]:[...evidence,request];
+ return {evidence:nextEvidence,codingNextStep:codingNextStepSchema.parse(step)};
+}

@@ -1,16 +1,14 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
-import {codingNextStepSchema,formatEvidenceRef,onboardingStartInputSchema,parseArtifactRef,parseEvidenceId,queryScopeSchema,
+import {formatEvidenceRef,onboardingStartInputSchema,parseArtifactRef,parseEvidenceId,queryScopeSchema,
  type FileCoverage,type OnboardingCounts,type OnboardingStartInput,type OnboardingStartResult,type OnboardingState,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import type {AssistantCards} from './assistant-cards.js';
 import {activityUpdate,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,indexedAssistantWorkEvidence,
- readAssistantCardOutput,selectAssistantWorkEvidence,withAssistantCardOutput} from './assistant-card-output.js';
-import type {AssistantFollowup} from './assistant-followup.js';
+ isVerifiedCodingNextStepRequest,readAssistantCardOutput,selectAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
 import {AssistantUnderstandingReader,workEvidenceForProducts} from './assistant-understanding.js';
 import {BackgroundModelAuthorization,type ModelConnection} from './background-model-authorization.js';
 import type {BatchProcessing} from './batch-processing.js';
-import {codingMessageProof} from './coding-session-context.js';
 import {readCurrentMemoryPage} from './current-memory.js';
 import {EvidenceReader} from './evidence-reader.js';
 import {materialSourcePin,type MaterialSourcePin} from './material-source-pin.js';
@@ -75,7 +73,7 @@ export class AssistantOnboarding {
  private ticking?:Promise<void>;
  private closed=false;
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
-  private readonly control:BackgroundModelAuthorization,private readonly memory:MemoryPipeline,_followup:AssistantFollowup,
+  private readonly control:BackgroundModelAuthorization,private readonly memory:MemoryPipeline,
   private readonly connections:()=>ModelConnection[],private readonly assertCurrent:AssertTaskCurrent,
   private readonly requirements:(ref:string)=>readonly string[]|undefined=()=>undefined,private readonly archive?:SourceArchive,
   private readonly questions?:Pick<OwnerQuestionsPort,'page'>,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>){
@@ -478,18 +476,13 @@ export class AssistantOnboarding {
      const coding=proposal.codingNextStep;
      if(destination==='idea'&&proposal.action!=='resolve'&&proposal.evidence.some(proof=>records.get(proof.id)?.provenance?.document?.coding)){
       const request=coding&&records.get(coding.request.id),material=this.materials.get(ref);
-      if(!coding||!request||!material||codingMessageProof(request,coding.request)?.speaker!=='user'||
-        ['third_party','mixed'].includes(request.attributionContext?.ownerRelation??'unknown')||
-        (coding.kind==='decision')!==(proposal.action==='confirm'))continue;
+      if(!coding||!material||!isVerifiedCodingNextStepRequest(request,coding,proposal.action))continue;
       const parent=this.materials.codingContext(material);
-      if(parent?!parent.requests.some(value=>value.id===coding.request.id&&value.offset<=coding.request.offset&&
-        value.quote.slice(coding.request.offset-value.offset,coding.request.offset-value.offset+coding.request.quote.length)===coding.request.quote):
-        this.materials.isCodingChild(material)||request.provenance?.externalId!==material.origin.externalId)continue;
+      if(parent?!containsAssistantQuote(parent.requests,coding.request):
+        this.materials.isCodingChild(material)||request!.provenance?.externalId!==material.origin.externalId)continue;
      }
      const id=existing?.id??randomUUID(),existingCard=existing&&outputs.cards.get(existing.id,input.scope);
-     const evidence=[...proposal.evidence];
-     if(coding&&!evidence.some(value=>value.id===coding.request.id&&value.offset===coding.request.offset&&value.quote===coding.request.quote))evidence.push(coding.request);
-     const codingNextStep=coding&&codingNextStepSchema.parse({kind:coding.kind,goal:coding.goal,whyNow:coding.whyNow});
+     const {evidence,codingNextStep}=withCodingRequestEvidence(proposal.evidence,coding);
      outputs.cards.publish({id,kind,matterId:existingCard?.matterId??null,version:`onboarding:${taskId}:${destination}:${index}`,
       state:proposal.action==='resolve'?'resolved':'open',title:proposal.title,body:proposal.body+'\n\n'+proposal.reason,evidence,
       ...(destination==='feed'?{activity:activityUpdate(records.get(evidence[0]!.id)!,evidence[0]!,proposal.update??'milestone')}:{}),

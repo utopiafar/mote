@@ -29,13 +29,6 @@ export const matterSchema=z.object({
 });
 export type Matter=z.infer<typeof matterSchema>;
 
-export const matterRevisionSchema=z.object({
-  matterId:uuid,revision,command:z.enum(['create','edit','pause','resume','archive']),
-  recordedAt:timestamp,state:matterStateSchema,goal:ownerText,template:matterTemplateSchema.default('project'),scope:queryScopeSchema,
-  taskIds:linkIds,evidenceIds:linkIds,correction:correctionText.nullable(),
-}).strict();
-export type MatterRevision=z.infer<typeof matterRevisionSchema>;
-
 /** Existing stored JSON bodies predate the template field; the default reads
  * them as `project` without a migration. Edited and new bodies always write it. */
 const matterPayloadSchema=z.object({
@@ -86,7 +79,6 @@ export type MatterDetail={
 };
 
 type MatterRow={id:string;created_at:string;updated_at:string;archived_at:string|null;state:MatterState;revision:number;request_id:string;request_hash:string;json:string};
-type RevisionRow={matter_id:string;revision:number;recorded_at:string;command:MatterRevision['command'];state:MatterState;json:string};
 
 /** Deterministic saved-scope filter. Scope is a selection the owner saved for
  * future work, not a permission grant; currentEvidence() has already applied
@@ -109,15 +101,42 @@ export function installAssistantMatters(store:Store){
     state TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS assistant_matters_page ON assistant_matters(created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS assistant_matters_state ON assistant_matters(state,created_at DESC,id DESC);
-    CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);
-    CREATE TABLE IF NOT EXISTS assistant_matter_revisions(
-      matter_id TEXT NOT NULL REFERENCES assistant_matters(id) ON DELETE CASCADE,
-      revision INTEGER NOT NULL,recorded_at TEXT NOT NULL,command TEXT NOT NULL,state TEXT NOT NULL,json TEXT NOT NULL,
-      PRIMARY KEY(matter_id,revision));`);
+    CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);`);
   store.registerStorage('assistant-matters',{
     assistant_matters:'length(CAST(id AS BLOB))+length(CAST(request_id AS BLOB))+length(CAST(request_hash AS BLOB))+coalesce(length(CAST(json AS BLOB)),0)+256',
-    assistant_matter_revisions:'length(CAST(matter_id AS BLOB))+coalesce(length(CAST(json AS BLOB)),0)+128',
   });
+  retireLegacyMatterRevisions(store);
+}
+
+/** Idempotently wipe and drop the retired matter revision history table on upgrade. */
+export function retireLegacyMatterRevisions(store:Store){
+  const db=store.db;
+  const inspect=()=>({
+    hasTable:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_matter_revisions'").get()),
+    hasMeter:Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+      &&Boolean(db.prepare("SELECT 1 FROM storage_ledger_meters WHERE name='assistant_matter_revisions' LIMIT 1").get()),
+  });
+  const initial=inspect();
+  if(!initial.hasTable&&!initial.hasMeter)return;
+  const own=!db.isTransaction,needSecureDelete=initial.hasTable&&own;
+  const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+  try{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+    if(own)db.exec('BEGIN IMMEDIATE');
+    // Re-check under the writer lock so concurrent vault opens remain idempotent.
+    const live=inspect();
+    if(live.hasTable){
+      db.exec('DELETE FROM assistant_matter_revisions');
+      db.exec('DROP TABLE IF EXISTS assistant_matter_revisions');
+    }
+    if(live.hasMeter)db.prepare("DELETE FROM storage_ledger_meters WHERE name='assistant_matter_revisions'").run();
+    if(own)db.exec('COMMIT');
+  }catch(error){
+    if(own&&db.isTransaction)db.exec('ROLLBACK');
+    throw error;
+  }finally{
+    if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+  }
 }
 
 /** Durable matters with revision-checked typed commands. Read projections take
@@ -156,20 +175,6 @@ export class AssistantMatters {
     if(!parsed.success)throw new StoreError('Stored matter is unavailable',409);
     return parsed.data;
   }
-  private revision(row:RevisionRow):MatterRevision{
-    let decoded:unknown;
-    try{decoded=decodeMemoryPrivate(this.store,row.json);}catch{throw new StoreError('Stored matter history is unavailable',409);}
-    const payload=matterPayloadSchema.safeParse(decoded);
-    if(!payload.success)throw new StoreError('Stored matter history is unavailable',409);
-    const parsed=matterRevisionSchema.safeParse({...payload.data,matterId:row.matter_id,revision:row.revision,
-      command:row.command,recordedAt:row.recorded_at,state:row.state});
-    if(!parsed.success)throw new StoreError('Stored matter history is unavailable',409);
-    return parsed.data;
-  }
-  private insertRevision(id:string,revision:number,command:MatterRevision['command'],state:MatterState,payload:MatterPayload,at:string){
-    this.store.db.prepare('INSERT INTO assistant_matter_revisions VALUES(?,?,?,?,?,?)')
-      .run(id,revision,at,command,state,this.encode(payload));
-  }
   private checkLinks(payload:MatterPayload,authority:MatterAuthority){
     const evidence=new Map(authority.currentEvidence(payload.evidenceIds).map(item=>[item.id,item]));
     for(const id of payload.evidenceIds){
@@ -201,13 +206,6 @@ export class AssistantMatters {
     const rows=this.store.db.prepare(`SELECT * FROM assistant_matters ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY created_at DESC,id DESC LIMIT ?`)
       .all(...values,selected.limit+1) as MatterRow[],items=rows.slice(0,selected.limit).map(row=>this.matter(row)),last=items.at(-1);
     return {items,nextCursor:rows.length>selected.limit&&last?Buffer.from(JSON.stringify({at:last.createdAt,id:last.id})).toString('base64url'):null};
-  }
-
-  /** Archived matters keep their legal history; the history is not a second
-   * source of evidence and contains only owner-authored fields and link IDs. */
-  history(id:string):MatterRevision[]{
-    this.row(id);
-    return (this.store.db.prepare('SELECT * FROM assistant_matter_revisions WHERE matter_id=? ORDER BY revision').all(id) as RevisionRow[]).map(row=>this.revision(row));
   }
 
   /** Resolve links through current authority and the saved selection. Deleted
@@ -260,7 +258,6 @@ export class AssistantMatters {
       const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,revision=?,updated_at=? WHERE id=? AND revision=?')
         .run(this.encode(payload),nextRevision,at,id,row.revision);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      this.insertRevision(id,nextRevision,'edit',row.state,payload,at);
       return this.get(id);
     });
   }
@@ -276,7 +273,6 @@ export class AssistantMatters {
       const id=randomUUID(),at=this.now();
       this.store.db.prepare('INSERT INTO assistant_matters VALUES(?,?,?,NULL,?,?,?,?,?)')
         .run(id,at,at,'active',1,command.requestId,hash,this.encode(payload));
-      this.insertRevision(id,1,'create','active',payload,at);
       return this.get(id);
     });
   }
@@ -301,7 +297,6 @@ export class AssistantMatters {
       const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,revision=?,updated_at=? WHERE id=? AND revision=?')
         .run(this.encode(payload),nextRevision,at,command.matterId,row.revision);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      this.insertRevision(command.matterId,nextRevision,'edit',row.state,payload,at);
       return this.get(command.matterId);
     });
   }
@@ -319,7 +314,6 @@ export class AssistantMatters {
       const changed=this.store.db.prepare('UPDATE assistant_matters SET json=?,state=?,revision=?,updated_at=?,archived_at=? WHERE id=? AND revision=?')
         .run(this.encode(payload),state,nextRevision,at,state==='archived'?at:row.archived_at,command.matterId,row.revision);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      this.insertRevision(command.matterId,nextRevision,command.type,state,payload,at);
       return this.get(command.matterId);
     });
   }

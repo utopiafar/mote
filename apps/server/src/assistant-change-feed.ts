@@ -1,6 +1,5 @@
-import type {QueryScope,SourceDocument} from '@mote/shared';
+import type {SourceDocument} from '@mote/shared';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
-import {decodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import {sourceModelIdentity} from './model-authorization-host.js';
 import {materialId,type MaterialRecord,type MaterialStore} from './materials.js';
 import {BackgroundModelAuthorization} from './background-model-authorization.js';
@@ -17,7 +16,86 @@ const readyOrder="t.state='blocked',CASE WHEN t.state='blocked' THEN t.updated_a
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
   material?:MaterialState;readiness:'pending'|'ready'|'partial';evidenceIds:string[]};
-export type AssistantFeedbackInput={cardId:string;feedbackSeq:number;cardRevision:number;scope:QueryScope};
+
+const LEGACY_CHANGE_TRIGGERS=['assistant_change_feedback','assistant_change_feedback_forget','assistant_change_card_review','assistant_change_memory_review'] as const;
+const LEGACY_CHANGE_TABLES=['assistant_change_feedback_tasks','assistant_change_deferred'] as const;
+const DEFERRED_SETTINGS_KEY='assistant-change-deferred';
+
+function readDeferred(db:Store['db']):Map<number,number>{
+ const raw=db.prepare('SELECT value FROM settings WHERE key=?').get(DEFERRED_SETTINGS_KEY)?.value;
+ if(typeof raw!=='string')return new Map();
+ try{
+  const parsed=JSON.parse(raw);
+  if(!Array.isArray(parsed))return new Map();
+  const deferred=new Map<number,number>();
+  for(const entry of parsed){
+   if(Array.isArray(entry)&&Number.isSafeInteger(entry[0])&&Number.isSafeInteger(entry[1])&&entry[1]>=0)deferred.set(entry[0],entry[1]);
+  }
+  return deferred;
+ }catch{return new Map();}
+}
+
+function writeDeferred(db:Store['db'],deferred:ReadonlyMap<number,number>){
+ if(!deferred.size)db.prepare('DELETE FROM settings WHERE key=?').run(DEFERRED_SETTINGS_KEY);
+ else db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(DEFERRED_SETTINGS_KEY,JSON.stringify([...deferred.entries()]));
+}
+
+/** Idempotently retire dead feedback-task, review-flag, and deferred-queue state on upgrade. */
+export function retireLegacyAssistantChangeState(store:Store){
+ const db=store.db;
+ const triggerNames=JSON.stringify(LEGACY_CHANGE_TRIGGERS),tableNames=JSON.stringify(LEGACY_CHANGE_TABLES);
+ const inspect=()=>{
+  const triggers=db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN (SELECT value FROM json_each(?))").all(triggerNames).map(row=>String(row.name));
+  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN (SELECT value FROM json_each(?))").all(tableNames).map(row=>String(row.name)));
+  const hasMeters=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
+   &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
+  const hasFeedbackLog=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_change_log'").get())
+   &&Boolean(db.prepare("SELECT 1 FROM assistant_change_log WHERE kind='feedback' LIMIT 1").get());
+  const hasStuckReview=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_change_work'").get())
+   &&Boolean(db.prepare('SELECT 1 FROM assistant_change_work WHERE needs_review!=0 LIMIT 1').get());
+  const hasFeedbackTasks=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_records'").get())
+   &&Boolean(db.prepare("SELECT 1 FROM task_records WHERE kind='assistant.feedback' AND (state!='stale' OR input_json IS NOT NULL OR result_json IS NOT NULL) LIMIT 1").get());
+  return {triggers,tables,hasMeters,hasFeedbackLog,hasStuckReview,hasFeedbackTasks};
+ };
+ const initial=inspect();
+ if(!initial.triggers.length&&!initial.tables.size&&!initial.hasMeters&&!initial.hasFeedbackLog&&!initial.hasStuckReview&&!initial.hasFeedbackTasks)return;
+ const own=!db.isTransaction,needSecureDelete=(initial.tables.size>0||initial.hasFeedbackTasks)&&own;
+ const previousSecureDelete=needSecureDelete?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+ try{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+  if(own)db.exec('BEGIN IMMEDIATE');
+  // Re-check under the writer lock so concurrent vault opens remain idempotent.
+  const live=inspect();
+  for(const name of live.triggers)db.exec(`DROP TRIGGER IF EXISTS main.${name}`);
+  if(live.tables.has('assistant_change_deferred')&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+   const deferred=readDeferred(db);
+   let merged=false;
+   for(const row of db.prepare('SELECT seq,attempts FROM assistant_change_deferred').all()){
+    const seq=Number(row.seq),attempts=Number(row.attempts);
+    if(Number.isSafeInteger(seq)&&!deferred.has(seq)){deferred.set(seq,Number.isSafeInteger(attempts)&&attempts>=0?attempts:0);merged=true;}
+   }
+   if(merged)writeDeferred(db,deferred);
+  }
+  for(const table of LEGACY_CHANGE_TABLES){
+   if(!live.tables.has(table))continue;
+   db.exec(`DELETE FROM ${table}`);
+   db.exec(`DROP TABLE IF EXISTS ${table}`);
+  }
+  if(live.hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(tableNames);
+  if(live.hasFeedbackLog)db.exec("DELETE FROM assistant_change_log WHERE kind='feedback'");
+  if(live.hasStuckReview)db.exec('UPDATE assistant_change_work SET needs_review=0 WHERE needs_review!=0');
+  if(live.hasFeedbackTasks){
+   db.exec(retireTaskRecordsSql("SELECT id FROM task_records WHERE kind='assistant.feedback'"));
+   db.exec("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE kind='assistant.feedback' AND (input_json IS NOT NULL OR result_json IS NOT NULL)");
+  }
+  if(own)db.exec('COMMIT');
+ }catch(error){
+  if(own&&db.isTransaction)db.exec('ROLLBACK');
+  throw error;
+ }finally{
+  if(needSecureDelete&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+ }
+}
 
 /** Durable input catalog. It contains no source body and cannot itself
  * authorize or send a model request. Task records own private frozen inputs;
@@ -42,10 +120,6 @@ export class AssistantChangeFeed {
    CREATE INDEX IF NOT EXISTS assistant_change_work_material ON assistant_change_work(material_id);
    CREATE INDEX IF NOT EXISTS assistant_change_work_capture ON assistant_change_work(capture_id);
    CREATE INDEX IF NOT EXISTS assistant_change_work_task ON assistant_change_work(task_id);
-   CREATE TABLE IF NOT EXISTS assistant_change_feedback_tasks(
-    feedback_seq INTEGER PRIMARY KEY REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,task_id TEXT NOT NULL REFERENCES task_records(id));
-   CREATE TABLE IF NOT EXISTS assistant_change_deferred(
-    seq INTEGER PRIMARY KEY REFERENCES assistant_change_log(seq) ON DELETE CASCADE,attempts INTEGER NOT NULL DEFAULT 0);
    DROP TRIGGER IF EXISTS assistant_change_original;
    DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
    CREATE TRIGGER IF NOT EXISTS assistant_change_material AFTER UPDATE OF revision,retired,min_visible_sequence ON material_heads
@@ -83,24 +157,8 @@ export class AssistantChangeFeed {
    CREATE TRIGGER IF NOT EXISTS assistant_change_source_deleted AFTER UPDATE OF deleted ON source_heads WHEN new.deleted=1 BEGIN
     ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE capture_id=old.capture_id OR capture_id=new.capture_id')}
     DELETE FROM assistant_change_work WHERE capture_id=old.capture_id OR capture_id=new.capture_id;
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_feedback AFTER INSERT ON assistant_card_feedback BEGIN
-    INSERT INTO assistant_change_log(kind,identity,source_id,object_id,at)
-     VALUES('feedback',CAST(new.seq AS TEXT),NULL,new.card_id,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER));
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_feedback_forget BEFORE DELETE ON assistant_card_feedback BEGIN
-    ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_feedback_tasks WHERE feedback_seq=old.seq')}
-    DELETE FROM assistant_change_log WHERE kind='feedback' AND identity=CAST(old.seq AS TEXT);
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_card_review AFTER UPDATE OF revision ON assistant_cards
-    WHEN new.revision!=old.revision BEGIN
-     UPDATE assistant_change_work SET needs_review=1 WHERE task_id IN
-      (SELECT t.task_id FROM task_evidence t JOIN assistant_card_evidence c ON c.evidence_id=t.evidence_id WHERE c.card_id=new.id);
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_memory_review AFTER UPDATE OF json ON memories
-    WHEN new.json IS NOT old.json BEGIN
-     UPDATE assistant_change_work SET needs_review=1 WHERE task_id IN (SELECT task_id FROM task_evidence WHERE evidence_id=new.id);
    END;`);
+  retireLegacyAssistantChangeState(store);
   // Existing data is coverage, not evidence of a newly arrived original.
   db.prepare(`INSERT OR IGNORE INTO assistant_change_state
    SELECT 1,0,(SELECT count(*) FROM captures),count(*),
@@ -139,8 +197,6 @@ export class AssistantChangeFeed {
    assistant_change_log:'length(CAST(identity AS BLOB))+coalesce(length(CAST(source_id AS BLOB)),0)+coalesce(length(CAST(object_id AS BLOB)),0)+coalesce(length(CAST(previous_revision AS BLOB)),0)+96',
    assistant_change_state:'128',
    assistant_change_work:'length(CAST(key AS BLOB))+length(CAST(root AS BLOB))+length(CAST(source_id AS BLOB))+coalesce(length(CAST(capture_id AS BLOB)),0)+coalesce(length(CAST(material_id AS BLOB)),0)+coalesce(length(CAST(previous_revision AS BLOB)),0)+length(CAST(task_id AS BLOB))+coalesce(length(CAST(started_batch AS BLOB)),0)+192',
-   assistant_change_feedback_tasks:'length(CAST(task_id AS BLOB))+64',
-   assistant_change_deferred:'64',
   });
  }
  // Reserve the writer before reading an input snapshot. A top-level savepoint
@@ -204,7 +260,7 @@ export class AssistantChangeFeed {
   const captures=this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision).map(value=>String(value.ref).replace(/^capture:/,''));
   const work=this.store.db.prepare(`SELECT * FROM assistant_change_work WHERE material_id=? OR (material_id IS NULL AND capture_id IN (SELECT value FROM json_each(?)))`).all(material.id,JSON.stringify(captures)) as WorkRow[];
   for(const item of work){
-   if(item.started_batch){this.store.db.prepare('UPDATE assistant_change_work SET needs_review=1 WHERE key=?').run(item.key);continue;}
+   if(item.started_batch)continue;
    const input=this.snapshot(item.root,item.source_id,item.capture_id,material.id,item.previous_revision);if(!input)continue;
    const old=this.tasks.get(item.task_id);let prior:AssistantChangeInput|undefined;
    try{prior=this.tasks.input<AssistantChangeInput>(old.id,old.revision,this.assertCurrent);}catch{}
@@ -223,40 +279,43 @@ export class AssistantChangeFeed {
    }
   }
  }
- private saveFeedback(row:ChangeRow){
-  const saved=this.store.db.prepare(`SELECT f.card_id,f.stale,c.revision,s.private_json FROM assistant_card_feedback f
-   JOIN assistant_cards c ON c.id=f.card_id JOIN assistant_card_feedback_scopes s ON s.feedback_seq=f.seq WHERE f.seq=?`).get(Number(row.identity));
-  if(!saved)return;
-  const {scope,cardRevision}=decodeMemoryPrivate<{scope:QueryScope;cardRevision:number}>(this.store,String(saved.private_json));
-  // Historical card dependencies may already be stale. The feedback task
-  // stores only a reference and its original scope; the card reader determines
-  // which feedback is readable. Deletion of that reference retires it.
-  const ids=saved.stale?[]:this.store.db.prepare('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=? ORDER BY evidence_id').all(Number(row.identity)).map(value=>String(value.evidence_id));
-  const input:AssistantFeedbackInput={cardId:String(saved.card_id),feedbackSeq:Number(row.identity),cardRevision,scope};
-  const task=this.tasks.create({operationId:'assistant-feedback:'+input.cardId,kind:'assistant.feedback',requestId:'assistant-feedback:'+input.feedbackSeq,input,
-   evidenceDependencies:{version:1,complete:true,ids}},this.assertCurrent);
-  this.store.db.prepare('INSERT OR IGNORE INTO assistant_change_feedback_tasks VALUES(?,?)').run(input.feedbackSeq,task.id);
-  this.store.db.prepare(`UPDATE assistant_change_work SET needs_review=1 WHERE task_id IN
-   (SELECT task_id FROM task_evidence WHERE evidence_id IN (SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=?))`).run(input.feedbackSeq);
- }
  /** Process each event in its own transaction. Cursor and task input move
   * together, so a failed item cannot acknowledge a half-created task. Full
   * storage leaves the event pending for a later poll, including at startup. */
  tick(limit=100){
   if(!Number.isSafeInteger(limit)||limit<1||limit>1000)throw Error('Invalid assistant change page');
   const process=(row:ChangeRow)=>{
-   if(row.kind==='original')this.saveOriginal(row);else if(row.kind==='material')this.refreshMaterial(row);else this.saveFeedback(row);
+   if(row.kind==='original')this.saveOriginal(row);else if(row.kind==='material')this.refreshMaterial(row);
   };
   // An unavailable input is not allowed to stall unrelated sources. Its
-  // original log row stays durable and is retried on later existing polls.
-  const deferred=this.store.db.prepare('SELECT l.* FROM assistant_change_deferred d JOIN assistant_change_log l ON l.seq=d.seq ORDER BY d.attempts,d.seq LIMIT ?').all(limit) as ChangeRow[];
-  for(const {seq} of deferred)try{this.transaction(()=>{
-   // A different Central may have retried or deleted this event while we waited.
-   const row=this.store.db.prepare('SELECT l.* FROM assistant_change_deferred d JOIN assistant_change_log l ON l.seq=d.seq WHERE d.seq=?').get(seq) as ChangeRow|undefined;
-   if(!row)return;
-   process(row);this.store.db.prepare('DELETE FROM assistant_change_deferred WHERE seq=?').run(seq);
-  });}
-   catch(error){if(error instanceof StoreError&&error.statusCode===507)return 0;if(!(error instanceof StoreError&&error.statusCode===409))throw error;this.store.db.prepare('UPDATE assistant_change_deferred SET attempts=attempts+1 WHERE seq=?').run(seq);}
+  // original log row stays durable and is retried on later existing polls,
+  // including across restarts via the durable deferred list in settings.
+  const deferred=[...readDeferred(this.store.db).entries()].sort((a,b)=>a[1]-b[1]||a[0]-b[0]).slice(0,limit);
+  for(const [seq] of deferred)try{
+   this.transaction(()=>{
+    const live=readDeferred(this.store.db);
+    if(!live.has(seq))return;
+    const row=this.store.db.prepare('SELECT * FROM assistant_change_log WHERE seq=?').get(seq) as ChangeRow|undefined;
+    if(row)process(row);
+    live.delete(seq);
+    writeDeferred(this.store.db,live);
+   });
+  }catch(error){
+   if(error instanceof StoreError&&error.statusCode===507)return 0;
+   if(!(error instanceof StoreError&&error.statusCode===409))throw error;
+   try{
+    this.transaction(()=>{
+     const live=readDeferred(this.store.db);
+     const current=live.get(seq);
+     if(current===undefined)return;
+     live.set(seq,current+1);
+     writeDeferred(this.store.db,live);
+    });
+   }catch(writeError){
+    if(writeError instanceof StoreError&&writeError.statusCode===507)return 0;
+    throw writeError;
+   }
+  }
   const nextChange=this.store.db.prepare('SELECT * FROM assistant_change_log WHERE seq>(SELECT cursor FROM assistant_change_state WHERE id=1) ORDER BY seq LIMIT 1');
   if(!nextChange.get())return 0;
   let count=0;
@@ -275,8 +334,9 @@ export class AssistantChangeFeed {
     const seq=row!.seq;
     try{this.transaction(()=>{
      if(!this.store.db.prepare('SELECT 1 FROM assistant_change_log WHERE seq=? AND seq>(SELECT cursor FROM assistant_change_state WHERE id=1)').get(seq))return;
-     this.store.db.prepare('INSERT OR IGNORE INTO assistant_change_deferred(seq) VALUES(?)').run(seq);
      this.store.db.prepare('UPDATE assistant_change_state SET cursor=? WHERE id=1').run(seq);
+     const live=readDeferred(this.store.db);
+     if(!live.has(seq)){live.set(seq,0);writeDeferred(this.store.db,live);}
     });}
     catch(error){if(error instanceof StoreError&&error.statusCode===507)return count;throw error;}
    }
@@ -284,13 +344,6 @@ export class AssistantChangeFeed {
   return count;
  }
  coverage(){return this.store.db.prepare('SELECT cursor,initial_captures,initial_materials,initial_complete,initial_partial,initial_pending,initial_at FROM assistant_change_state WHERE id=1').get()!;}
- feedback(){return this.store.db.prepare('SELECT task_id FROM assistant_change_feedback_tasks ORDER BY feedback_seq').all().flatMap(row=>{
-  try{const task=this.tasks.get(String(row.task_id));return [{task,input:this.tasks.input<AssistantFeedbackInput>(task.id,task.revision,this.assertCurrent)}];}catch{return [];}
- });}
- reviews(){return (this.store.db.prepare('SELECT * FROM assistant_change_work WHERE needs_review=1 ORDER BY first_at,key').all() as WorkRow[]).flatMap(row=>{
-  try{const task=this.tasks.get(row.task_id),input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
-   return [{task,input,...(row.started_batch?{batchId:row.started_batch}:{})}];}catch{return [];}
- });}
  /** No handler means no model request. A later consumer can use this list after it has
   * built its actual scoped request; unready roots remain here across restart. */
  ready(taskIds?:readonly string[]):ReadyChange[]{

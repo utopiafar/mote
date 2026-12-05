@@ -12,6 +12,7 @@ import {buildApp} from '../src/app.js';
 import type {AssistantCardPublication} from '../src/assistant-cards.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {OwnerQuestionProvider} from '../src/owner-question-contract.js';
+import {OwnerQuestions} from '../src/owner-questions.js';
 import {TaskRecords} from '../src/task-records.js';
 
 const token='generated-ideas-owner',headers={authorization:'Bearer '+token};
@@ -399,4 +400,25 @@ test('bulk ignore rolls back prior card feedback when a later write fails',async
  assert.equal(retried.statusCode,200,retried.body);
  assert.equal(retried.json().ignored,2);
  assert.equal((await f.nav()).count,0);
+});
+
+test('upgrading a legacy vault drops owner_question surface-cache tables and normal GET /api/assistant/ideas makes zero SQLite writes',async t=>{
+ const f=await fixture(t),pending=f.question();
+ const db=f.store.db;
+ db.exec(`
+  CREATE TABLE owner_question_surfaces(watermark INTEGER PRIMARY KEY,questions TEXT NOT NULL);
+  CREATE TABLE owner_question_surface_views(view_revision TEXT PRIMARY KEY,watermark INTEGER NOT NULL,questions TEXT NOT NULL);
+ `);
+ db.prepare('INSERT INTO owner_question_surfaces VALUES(?,?)').run(1000,'[]');
+ db.prepare('INSERT INTO owner_question_surface_views VALUES(?,?,?)').run('v1',1000,'[]');
+ new OwnerQuestions(f.store);
+ assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_question_surfaces','owner_question_surface_views')").all(),[]);
+ // Normal Ideas reads perform zero SQLite writes and do not recreate the retired cache tables.
+ const changesBefore=Number(db.prepare('SELECT total_changes() n').get()!.n);
+ const view=await f.read();
+ assert.deepEqual(view.yours.map(item=>item.id),[pending.id]);
+ assert.equal(Number(db.prepare('SELECT total_changes() n').get()!.n),changesBefore,'normal GET /api/assistant/ideas writes no SQLite rows');
+ assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_question_surfaces','owner_question_surface_views')").all(),[]);
+ // Idempotent on second construction.
+ new OwnerQuestions(f.store);
 });
