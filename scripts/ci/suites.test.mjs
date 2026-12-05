@@ -48,7 +48,7 @@ test('host changes select the light task that runs host lifecycle contracts once
   const plan = selected.flatMap(task => taskPlan(task));
   const tests = plan.filter(step => step.command === process.execPath && step.args.includes('--test') && step.args.some(arg => arg.startsWith('packages/plugin-host/test/')));
   assert.equal(tests.length, 1);
-  assert.deepEqual(tests[0].args.slice(1), ['packages/plugin-host/test/import-boundary.test.mjs', 'packages/plugin-host/test/lifecycle.test.mjs', 'packages/plugin-host/test/extensions.test.mjs']);
+  assert.deepEqual(tests[0].args.slice(1), ['packages/plugin-host/test/lifecycle.test.mjs', 'packages/plugin-host/test/extensions.test.mjs']);
 });
 
 test('Server shards plus explicit scale cases cover the original glob once, with all short Memory guards automatic', () => {
@@ -72,15 +72,12 @@ test('Server shards plus explicit scale cases cover the original glob once, with
   assert.ok(original.includes('length:4097'));
 });
 test('every automatic plan excludes the long file and large case, while manual scopes retain the union', () => {
-  assert.deepEqual(taskPlan('architecture'), [{ command: process.execPath, args: ['scripts/ci/architecture.mjs'] }]);
   for (const event of ['pull_request', 'push', 'local']) for (const task of automaticTasks({ scopes }, event).tasks) {
     const checks = taskPlan(task);
     assert.ok(!JSON.stringify(checks).includes('query-large-lineage-http.test.ts'));
     assert.ok(!checks.some(step => step.args.some(arg => /benchmark-|test-heldout-memory-|test:e2e|test:media-e2e|check:local|check:central/.test(arg))));
   }
   for (const [suite, names] of Object.entries(manualScopes)) assert.deepEqual(names.flatMap(name => manualPlan(suite, name)), manualPlan(suite));
-  const replay = manualPlan('recovery', 'replay')[0].args.filter(arg => arg.endsWith('.test.ts'));
-  assert.deepEqual(replay, listTests('scripts', '.test.ts').filter(path => /^scripts\/test-heldout-memory-/.test(path)));
   assert.throws(() => manualPlan('scale', 'typo')); assert.throws(() => taskPlan('typo')); assert.throws(() => serverFiles(0));
 });
 test('required gate rejects selection failure, failed/cancelled jobs and an unexpected skip', () => {

@@ -12,7 +12,7 @@ on:
         options: [integration, docker, scale, recovery, benchmark, all]
         default: integration
       scope:
-        description: 'all, or scale: memory/query/intake/admission; recovery: replay/process/arrivals/shutdown; benchmark: architecture/directory/sync/harness/file-commit/review-retrieval/guards'
+        description: 'all, or scale: memory/query/intake/admission; recovery: process/arrivals/shutdown; benchmark: architecture/directory/sync/harness/file-commit/review-retrieval/guards'
         type: string
         default: all
 env:

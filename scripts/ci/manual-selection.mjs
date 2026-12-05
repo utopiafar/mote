@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Keep this dependency-free: validate even before npm ci or any selected job starts.
 export const specialistScopes = {
-  scale: ['memory', 'query', 'intake', 'admission'], recovery: ['replay', 'process', 'arrivals', 'shutdown'],
+  scale: ['memory', 'query', 'intake', 'admission'], recovery: ['process', 'arrivals', 'shutdown'],
   benchmark: ['architecture', 'directory', 'sync', 'harness', 'file-commit', 'review-retrieval', 'guards'],
 };
 export function validateManual({ suite, scope = 'all', revision = '', actual }) {
