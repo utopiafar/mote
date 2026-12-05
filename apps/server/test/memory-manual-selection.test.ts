@@ -125,7 +125,7 @@ test('the owner can extract a missed date range from one source without restarti
   const submit=(payload:object)=>node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload});
   const denied=await submit({...scope,evidenceIds:[otherAnchor]});
   assert.equal(denied.statusCode,409,denied.body);
-  const selectedInputs=node.featureServices.evidenceReader.memoryInputs.memorySelection(scope);
+  const selectedInputs=node.featureServices.evidenceReader.memorySelection(scope);
   assert.deepEqual(selectedInputs,{evidenceIds:anchors,waiting:[],unavailable:[]});
   const manual=await submit(scope);
   assert.equal(manual.statusCode,202,manual.body);assert.ok(anchors.length);assert.deepEqual(manual.json().evidenceIds,anchors);assert.equal((await state()).desired,false);

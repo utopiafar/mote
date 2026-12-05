@@ -112,3 +112,14 @@ test('a source-list model grant rejects another source and rechecks withdrawal b
  assert.deepEqual(authority.selectedQuerySources(['generated-selected','generated-missing']),[]);
  assert.throws(()=>authority.assert(input),{code:'context_evidence_restricted'});await assert.rejects(authority.assertAsync(input),{code:'context_evidence_restricted'});
 });
+
+test('unpinned background memory-extraction passes async preflight before pinProcessingEvidence and is fenced after deletion',async t=>{
+ const {node,authority,add}=await fixture(t),id=await add();
+ const unpinned:QueryInput={question:'Extract generated memory',responseMode:'memory-extraction',executionLane:'background',evidenceIds:[id],evidenceRanges:[{id,offset:0,length:20}]};
+ await authority.assertAsync(unpinned);
+ const pinned=authority.pinProcessingEvidence(unpinned);
+ assert.ok(pinned.processingEvidence?.[id],'pinProcessingEvidence populates fingerprints after async preflight');
+ authority.assert(pinned);
+ node.store.delete(id);
+ assert.throws(()=>authority.assert(pinned),{code:'context_evidence_restricted'});
+});

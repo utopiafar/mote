@@ -119,14 +119,14 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
     app.register(async child=>{
       child.addHook('onRequest',async(_request,reply)=>{if(evidenceReader.disposed)return reply.code(503).send({error:'feature_unavailable'});});
       registerEvidenceRoutes(child,evidenceReader);
-      registerContextTreeRoutes(child,evidenceReader.memoryRead,contextTrees);
+      registerContextTreeRoutes(child,evidenceReader,contextTrees);
       child.get('/api/context/segments',async request=>evidenceReader.segments(z.object({...navigationScopeSchema.shape,id:z.string().max(1600).optional(),query:z.string().max(500).optional(),cursor:z.string().max(4096).optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(request.query)));
       child.get('/api/context-index',async request=>evidenceReader.catalogAsync(z.object({path:z.string().max(100).optional(),query:z.string().max(500).optional(),limit:z.coerce.number().int().min(1).max(12).optional(),...navigationScopeSchema.shape}).strict().parse(request.query)));
       registerContextRoutes(child,createContextQuery(store,sources,evidenceReader));
       child.get('/api/skills',async()=>({items:skillCatalog()}));
     });
   });
-  materialMemoryWork.bindSelection(evidenceReader.memoryInputs);
+  materialMemoryWork.bindSelection(evidenceReader);
 
   let materialsQuiescing=false,materialsClosed=false;
   resources.beforeClose(()=>{materialsQuiescing=true;});
