@@ -13,7 +13,6 @@ import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
 import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
-import {MemoryReviewCache} from '../src/memory-review-cache.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {codingSourcePlugin} from '../src/coding-source-plugin.js';
@@ -219,11 +218,11 @@ test('changing a source revision with only unrelated appended text does not make
  const denied=await reviewed(f,draft);assert.equal(denied.comparisons,0);assert.equal(JSON.parse(denied.result.answer).memories.length,0);
 });
 
-test('deletion invalidates a bounded review cache and a simultaneous second deletion fences the review',async t=>{
+test('deletion removes matching candidates during review and a simultaneous second deletion fences the review',async t=>{
  const f=await fixture(t),id=await f.add('Generated interest'),draft=output(f,[id]),[old]=await save(f,draft);
- const cache=new MemoryReviewCache(),input:QueryInput={question:'Generated extraction',contextTime:'2026-01-01T00:00:00Z',skill:'memory-extraction',evidenceIds:[id],evidenceRanges:[{id,offset:0,length:18}],validateOutput:()=>undefined};let reviews=0,comparisons=0;
+ const input:QueryInput={question:'Generated extraction',contextTime:'2026-01-01T00:00:00Z',skill:'memory-extraction',evidenceIds:[id],evidenceRanges:[{id,offset:0,length:18}],validateOutput:()=>undefined};let reviews=0,comparisons=0;
  const query=async(request:QueryInput)=>{if(request.question.startsWith('Host Memory deletion review.'))comparisons++;reviews++;return {...draft};};
- const options={cache,snapshot:()=> 'fixed-original',deletions:f.memories.deletions};await reviewMemory(input,draft,query,options);await reviewMemory(input,draft,query,options);assert.equal(reviews,1);
+ const options={snapshot:()=> 'fixed-original',deletions:f.memories.deletions};await reviewMemory(input,draft,query,options);assert.equal(reviews,1);
  f.memories.delete(old.id);const checked=await reviewMemory(input,draft,query,options);assert.equal(reviews,2);assert.equal(comparisons,0);assert.equal(JSON.parse(checked.answer).memories.length,0);
  const unrelated=await f.add('A genuinely independent new record.','2026-03-01T00:00:00Z'),[second]=await save(f,output(f,[unrelated]));
  await assert.rejects(reviewed(f,draft,{onQuery:()=>{f.memories.delete(second.id);}}),{statusCode:409});

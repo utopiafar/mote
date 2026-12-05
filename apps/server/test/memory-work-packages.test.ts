@@ -211,7 +211,7 @@ test('missing coverage remains unfinished without creating recursive packages',a
 
 test('review timeout preserves the private package draft and retries only fresh independent review',async t=>{
  const f=await fixture(t);f.setReview(async()=>{throw new ProviderFailure({category:'permanent',code:'provider_timeout',retryAfterMs:0});});const job=f.create(),failed=await f.pipeline.run(job.id);
- assert.equal(failed.status,'failed');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,1);
+ assert.equal(failed.status,'failed');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,1);
  f.setReview(async(_input,draft)=>({...draft,runId:'new-review'}));const done=await f.pipeline.retry(job.id);assert.equal(done.status,'completed');assert.equal(f.seen.length,1);assert.equal(f.reviews.length,2);
 });
 

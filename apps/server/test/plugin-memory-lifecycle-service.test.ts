@@ -5,7 +5,6 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setImmediate as flushImmediate} from 'node:timers/promises';
-import {PluginHost} from '@mote/plugin-host';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {Conversations} from '../src/conversations.js';
@@ -13,11 +12,7 @@ import {MemoryStore} from '../src/memory.js';
 import type {MemoryPipeline} from '../src/memory-pipeline.js';
 import type {MemoryIntegrationSettings} from '../src/memory-integration-settings.js';
 import type {FileStore} from '../src/files.js';
-import {centralServices,checkCentralServiceDeclarations} from '../src/plugins/central-contracts.js';
-import {
-  createMemoryLifecycleService,createMemoryLifecycleServiceFactory,memoryLifecycleServiceContribution,
-  memoryLifecycleServiceDeclaration,type MemoryLifecycleServiceBindings,
-} from '../src/plugins/memory-lifecycle-service.js';
+import {createMemoryLifecycleService} from '../src/plugins/memory-lifecycle-service.js';
 
 const flush=()=>flushImmediate();
 
@@ -130,23 +125,4 @@ test('mid-prepare failure releases the partial lifecycle and a retry installs on
   f.platform.prepare();
   assert.equal(f.platform.lifecycle.view().extensions.length,4);
   assert.doesNotThrow(()=>f.platform.start());
-});
-
-test('the host factory provides the lifecycle port and withdraws it on close',async t=>{
-  const f=await fixture(t);
-  const issues=checkCentralServiceDeclarations(
-    [{service:{id:memoryLifecycleServiceContribution.provides[0].id,apiVersion:memoryLifecycleServiceContribution.provides[0].apiVersion},provider:{scope:{host:{kind:'central',id:'generated'},packageId:'mote.memory-lifecycle-service',installationId:'generated',instanceId:'memory-lifecycle-service',activationId:'generated'},contributionId:memoryLifecycleServiceContribution.id}}],
-    [{consumer:'mote.memory',service:{id:centralServices.memoryLifecycle.id,apiVersion:centralServices.memoryLifecycle.apiVersion}}]);
-  assert.deepEqual(issues,[]);
-  const host=new PluginHost({kind:'central',id:'generated-memory-lifecycle-host'});
-  t.after(()=>host.close());
-  let bindings:MemoryLifecycleServiceBindings|undefined;
-  const handle=await host.install({identity:{host:host.identity,packageId:'mote.memory-lifecycle-service',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},contributions:[memoryLifecycleServiceDeclaration],factory:createMemoryLifecycleServiceFactory(f.platform,value=>{bindings=value;})});
-  const lease=await host.acquire(centralServices.memoryLifecycle,bindings!.memoryLifecycle);
-  assert.equal(lease.value.lifecycle.view().extensions.length,4);
-  await handle.quiesce('upgrade');
-  assert.throws(()=>lease.value.lifecycle.request('insights',[randomUUID()],'generated-checkpoint'),{statusCode:503});
-  await handle.close('disabled');
-  assert.throws(()=>lease.value.lifecycle,{code:'dependency_unavailable'});
-  await lease.release();
 });

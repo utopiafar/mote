@@ -45,7 +45,7 @@ import {fileAttachmentAvailable} from './file-attachments.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import cors from '@fastify/cors';
 import staticFiles from '@fastify/static';
-import { originalEvidenceReceipt,type ContextReader,type QueryInput } from '@mote/agent';
+import { type ContextReader,type QueryInput } from '@mote/agent';
 import { ProviderFailure,type CaptureRecord,type QueryResult } from '@mote/shared';
 import { negotiateLocale } from '@mote/shared/i18n';
 import Fastify,{ type FastifyInstance,type FastifyReply,type FastifyRequest } from 'fastify';
@@ -631,11 +631,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     conversationAction:()=>workDomains.actionsServices.conversationAction,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
   late.historyBeforeSeq=workId=>queryRunServices.delegation.journal.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq;
-  memoryPhasePipeline.attachDelegation({runtime:delegation,work:materialMemoryWork,sourcePipelines,configuration:()=>memoryConfiguration(),allowCandidate:(candidate,input)=>evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required),query:input=>queryAgent(input,'query','memories'),sample:async(candidate,offset,length)=>{
-    const input=materialMemoryWork.planningInput(candidate);
-    if(!input?.ready||input.fingerprint!==candidate.fingerprint||!materialMemoryWork.inputs.available(candidate.sourceId,candidate.inputKey,undefined,candidate.scope)||!sourcePipelines.memoryAllowed(candidate.sourceId))throw new StoreError('Memory sample authorization changed',409);
-    const records=await archiveReader.evidence({ids:input.evidenceIds.slice(0,8)});return records.flatMap(record=>offset<record.ocrText.length?[originalEvidenceReceipt(record,offset,Math.min(length,record.ocrText.length-offset))]:[]);
-  }});
+  sourcePipelines.setMemoryCandidateAllowed(candidate=>{
+    try{const input=materialMemoryWork.planningInput(candidate);return evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
+    catch{return false;}
+  });
+  resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
   function diagnosticProjection() {
     const counts=store.indexCounts(),devices=store.devices(),storage=store.stats();

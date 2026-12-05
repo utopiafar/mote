@@ -4,7 +4,6 @@ import {MemoryOutputValidationError,MEMORY_ADMISSION_PROMPT} from './memory.js';
 import {StoreError,sha256} from './evidence-store.js';
 import type {MemoryReviewReceipt} from './memory-schema.js';
 import type {MemoryDeletions} from './plugins/memory-deletions.js';
-import type {MemoryReviewCache} from './memory-review-cache.js';
 import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryRecipeBindingSchema,memoryReviewStrategySchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryRecipeBinding,type MemoryWorkContract,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {validationFeedback,type MemoryOutputValidationCode} from './memory-validation.js';
@@ -20,7 +19,7 @@ export type PrepareMemoryReviewRequest=(input:QueryInput,context:{
   resumedFromExtraction:boolean;
   withExtractionContext?:QueryInput;
 })=>QueryInput;
-type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;cache?:MemoryReviewCache;snapshot?:()=>string;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
+type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;snapshot?:()=>string;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
 
 export const memoryReviewSupportsEdits=(input:QueryInput)=>
   (input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract==='range-evaluation@1'&&!input.processingImages?.length;
@@ -76,7 +75,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   const receipt=(result:QueryResult,decision:MemoryReviewReceipt['decision'],inputHash?:string,model=result.usage?.model)=>{
     receipts.set(result,{deletionSnapshot,resultHash:sha256(result.answer),strategy:memoryStrategyPin(strategy??defaultMemoryReviewStrategy),policy:'bounded-exact-review@1',decision,draftRunId:draft.runId,reviewRunId:decision==='empty'?undefined:result.runId,checkedAt:new Date().toISOString(),contextTime:input.contextTime,inputHash,model});return result;
   };
-  const workPackage=Boolean(input.taskContext?.memoryWork),contract=(input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract;
+  const contract=(input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract;
   if(options?.strategy===null){
     const recipe=memoryRecipeBindingSchema.parse(options.recipe);
     if(recipe.review!==null||!input.validateOutput)throw new StoreError('Direct Memory publication requires an explicit recipe decision and host validation',409);
@@ -98,12 +97,9 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     return result;
   }
   const native=options?.draftOrigin==='native-engine';
-  // Only fixed, bounded extraction tools may reuse a verdict. Consolidation and
-  // open retrieval can see changing context outside the supplied originals.
-  const bounded=options?.cache&&options.snapshot&&input.validateOutput&&input.contextTime&&input.evidenceIds?.length&&input.evidenceRanges?.length&&['memory-extraction','coding-memory','memory-strategy'].includes(input.skill??'');
-  const snapshot=bounded?options!.snapshot!():undefined;
-  const {signal,validateOutput,onProgress,onTrace,onUsage,traceContext,modelSessionId,...semanticInput}=input;
-  const key=bounded?sha256(JSON.stringify(['bounded-exact-review@1',native?'native-engine':'mote',strategy??defaultMemoryReviewStrategy,options?.taskInstructions,semanticInput,value,draft.citations,snapshot,deletionSnapshot,...(contextPagesRequired?['review-context-pages-required@1']:[])])):undefined;
+  const snapshot=options?.snapshot?.();
+  const {signal,validateOutput,onProgress:_onProgress,onTrace:_onTrace,onUsage:_onUsage,traceContext,modelSessionId,...semanticInput}=input;
+  const key=snapshot!==undefined&&input.validateOutput&&input.contextTime&&input.evidenceIds?.length&&input.evidenceRanges?.length&&['memory-extraction','coding-memory','memory-strategy'].includes(input.skill??'')?sha256(JSON.stringify(['bounded-exact-review@1',native?'native-engine':'mote',strategy??defaultMemoryReviewStrategy,options?.taskInstructions,semanticInput,value,draft.citations,snapshot,deletionSnapshot,...(contextPagesRequired?['review-context-pages-required@1']:[])])):undefined;
   const validate=async(result:QueryResult)=>{
     signal?.throwIfAborted();
     if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
@@ -112,14 +108,9 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     signal?.throwIfAborted();
     if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
   };
-  {
-    // Native facts are unreviewed proposals with an upstream schema. The
-    // independent model must inspect originals and produce Mote's contract;
-    // every reviewed output (including reuse) receives full host validation.
-    if(!native)await validate(draft);
-    const cached=key?options!.cache!.get(key):undefined;
-    if(cached){await validate(cached.result);return receipt(await finish(cached.result),'reused',key,cached.model);}
-  }
+  // Native facts are unreviewed proposals with an upstream schema. The
+  // independent model must inspect originals and produce Mote's contract.
+  if(!native)await validate(draft);
   // Keep one authoritative policy and the complete task without duplicating it.
   const question=memoryReviewQuestion(input,strategy,options?.taskInstructions);
   const contextReading=contextPagesRequired&&!readContextOnDemand?'\nThe extractor\'s additional original page ranges do not form a valid initial evidence scope for this review. This review starts with the original target seeds and retains the same context read grant. Use context_evidence to read the necessary original pages before retaining claims that rely on them. Quoted text in the untrusted draft and the extractor\'s reading do not establish that this reviewer read those originals. Only originals actually delivered in this review support its citations; additional context does not add targets or complete other coverage. If necessary context cannot be inspected, preserve the specific uncertainty or omit unsupported claims without inventing absence.':'';
@@ -140,10 +131,5 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   for(const span of (reviewedBody.memories??[]).flatMap(candidate=>candidate.evidence??[]))if(span.image){
     if(!hasMemoryImageProof(reviewedImages,span))throw new MemoryOutputValidationError('image_evidence','Independent review did not receive the original-image pixels it cites');
   }
-  // An explicit incomplete assessment is a recoverable failure, not a reusable
-  // verdict. A later owner retry still needs a fresh independent review.
-  const coverage=workPackage?(JSON.parse(reviewed.answer) as {coverage?:{state:string}[]}).coverage:undefined;
-  const incomplete=Array.isArray(coverage)&&coverage.some(row=>row.state==='incomplete');
-  if(key&&!incomplete)options!.cache!.put(key,reviewed);
   return receipt(await finish(reviewed),'independent',key);
 }

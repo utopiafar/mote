@@ -13,7 +13,7 @@ import {buildApp} from '../../server/src/app.js';
 import {materialId} from '../../server/src/materials.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 import {authorizeFixtureModels,fixtureTopicResult} from '../../server/test/fixtures/model-authorization.js';
-import {fixtureMemoryPlan,fixtureMemoryWorkResult} from '../../server/test/fixtures/memory-planning.js';
+import {fixtureMemoryWorkResult} from '../../server/test/fixtures/memory-planning.js';
 import {Activity} from '../src/plugins/work/Activity.js';
 import {RuntimeSettings,ExecutionQueueOverview} from '../src/RuntimeSettings.js';
 import {resources} from '../src/resource-cache.js';
@@ -26,14 +26,14 @@ async function until(read:()=>boolean,describe?:()=>unknown,advance?:()=>Promise
 async function fixture(t:TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-progress-host-')),token='generated-progress-owner',headers={authorization:'Bearer '+token};
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,interactiveConcurrency:1,agentConcurrency:2,llmConcurrency:2},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
- const research=gate(),review=gate(),control={failReview:true,holdResearch:true,holdReview:true},calls:{phase?:string;question:string}[]=[];let node:Awaited<ReturnType<typeof buildApp>>,queryId='',slowUnit='';
+ const research=gate(),review=gate(),control={failReview:true,holdResearch:true,holdReview:true},calls:{phase?:string;question:string}[]=[];let node:Awaited<ReturnType<typeof buildApp>>,queryId='';
  const answer=(text='Generated response')=>({answer:text,citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1 as const,complete:true,ids:[]}});
  const boot=()=>buildApp(config,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
-  const topic=fixtureTopicResult(input);if(topic)return topic;calls.push({phase:input.traceContext?.phase,question:input.question});const plan=await fixtureMemoryPlan(input);if(plan)return plan;
+  const topic=fixtureTopicResult(input);if(topic)return topic;calls.push({phase:input.traceContext?.phase,question:input.question});
   if(input.question==='Generated direct progress')return answer();
   if(['extract','review'].includes(input.traceContext?.phase??'')){
    const record=node.memories.readEvidence(input.evidenceIds!)[0];assert.ok(record);
-   if(input.traceContext?.phase==='review'&&node.memoryPipeline.get(input.traceContext.jobId!).workPackage?.id===slowUnit){if(control.holdReview)await review.promise;if(control.failReview)throw new ProviderFailure({category:'permanent',code:'generated_review_failure'});}
+   if(input.traceContext?.phase==='review'&&record.ocrText.includes('preference 1')){if(control.holdReview)await review.promise;if(control.failReview)throw new ProviderFailure({category:'permanent',code:'generated_review_failure'});}
    return fixtureMemoryWorkResult(input,{...answer(),answer:JSON.stringify({memories:[{title:'Generated durable preference',statement:'The generated owner keeps scoped written decisions ['+record.id+']',uncertainty:'Generated example only',admission:{layer:'memory',reason:'Generated explicit preference',scope:'This generated project',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText.trim()}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}]});
   }
   if(!input.hostControlChannel){if(input.question==='Generated slow research'&&control.holdResearch)await new Promise<void>((resolve,reject)=>{const abort=()=>reject(input.signal!.reason);input.signal!.addEventListener('abort',abort,{once:true});research.promise.then(()=>{input.signal!.removeEventListener('abort',abort);resolve();});});return answer('Generated private research product');}
@@ -56,11 +56,12 @@ async function fixture(t:TestContext){
   async memoryStart(){
    const sourceId='generated-progress-memory';assert.equal((await node.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:sourceId,name:'Generated Memory input',kind:'custom',deviceId:'generated-device',platform:'import'}})).statusCode,200);node.sourcePipelines.configure(sourceId,{settleSeconds:0});
    const selected=await node.app.inject({method:'PUT',url:'/api/memory-recipe-settings',headers,payload:{sourceId,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(selected.statusCode,200,selected.body);
-   for(const index of [0,1]){const received=await node.app.inject({method:'PUT',url:'/api/sources/'+sourceId+'/items',headers,payload:{externalId:'point-'+index,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated preference '+index+' for scoped decisions.',document:{contentRole:'authored'}}});assert.equal(received.statusCode,200,received.body);}
-   await node.materialOrganizer.tick(10);await node.sourcePipelines.tick(10);const catalog=node.materialMemoryWork.catalog();assert.equal(catalog.length,2);
-   const id='memory-plan:'+randomUUID(),configuration=node.memoryPipeline.modelSnapshot().configuration,evidenceIds=node.memoryPipeline.evidenceDependencies(catalog.flatMap(candidate=>node.materialMemoryWork.planningEvidence(candidate.materialId,candidate.scope)));
-   slowUnit=id+':unit:generated-1';node.delegation.start({id,operationId:id,profileId:'memory.plan',goal:'Process the two authorized generated inputs',input:{catalog,configuration,evidenceIds},scope:{contextTime:catalog.map(candidate=>candidate.contextTime).sort().at(-1)},allowedCapabilities:['memory.package']});await node.delegation.waitForPlan(id);await node.sourcePipelines.drainMemory(node.memoryPipeline,true);
-   await until(()=>node.memoryPipeline.list().some(job=>job.status==='completed')&&calls.filter(call=>call.phase==='review').length===2);return {id:'memory-source:'+sourceId,parentId:id};
+   for(const index of [0,1]){
+    const received=await node.app.inject({method:'PUT',url:'/api/sources/'+sourceId+'/items',headers,payload:{externalId:'point-'+index,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated preference '+index+' for scoped decisions.',document:{contentRole:'authored'}}});assert.equal(received.statusCode,200,received.body);
+    await node.materialOrganizer.tick(10);await node.sourcePipelines.tick(10);await node.sourcePipelines.drainMemory(node.memoryPipeline,true);
+    if(index===0)await until(()=>node.memoryPipeline.list().some(job=>job.status==='completed'));
+   }
+   await until(()=>node.memoryPipeline.list().some(job=>job.status==='completed')&&calls.filter(call=>call.phase==='review').length===2);return {id:'memory-source:'+sourceId};
   },
  };
 }
@@ -96,9 +97,11 @@ test('real Memory activity retains record progress and successful checkpoints th
  f.control.holdReview=false;f.review.release();await until(()=>f.node.memoryPipeline.list().some(job=>job.status==='failed'));await f.node.delegation.tick();await ui.refresh(f.api,ids.id);assert.equal((await f.activity(ids.id)).state,'failed');assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);
  const completed=f.node.memoryPipeline.get(f.node.memoryPipeline.list().find(job=>job.status==='completed')!.id),failed=f.node.memoryPipeline.list().find(job=>job.status==='failed')!,checkpoint=f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(completed.batches[0].id);assert.ok(checkpoint.length);
  await f.restart();assert.equal((await f.activity(ids.id)).progress.mode==='determinate'&&(await f.activity(ids.id)).progress.completed,1);f.control.failReview=false;await f.api.request('/api/memory-jobs/'+failed.id+'/retry',{method:'POST',body:'{}'});
- await until(()=>f.node.memoryPipeline.list().every(job=>job.status==='completed'));await until(()=>f.node.delegation.get(ids.parentId).status==='succeeded',()=>f.node.delegation.get(ids.parentId),async()=>{await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true);await f.node.delegation.tick();});await ui.refresh(f.api,ids.id);assert.match(ui.d.body.textContent!,/已处理 2 \/ 2 条资料/);assert.equal(ui.d.querySelector('progress')!.value,2);
+ await until(()=>f.node.memoryPipeline.list().every(job=>job.status==='completed'));await ui.refresh(f.api,ids.id);assert.match(ui.d.body.textContent!,/已处理 2 \/ 2 条资料/);assert.equal(ui.d.querySelector('progress')!.value,2);
  assert.deepEqual(f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(completed.batches[0].id),checkpoint);assert.equal(f.calls.filter(call=>call.phase==='extract').length,2);assert.equal(f.calls.filter(call=>call.phase==='review').length,3);
- const operation=await f.api.request<{operation:{state:string}}>('/api/operations/'+encodeURIComponent(ids.parentId));assert.equal(operation.operation.state,'succeeded');const current=await f.activity(ids.id);for(let replay=0;replay<3;replay++)await f.node.delegation.tick();assert.deepEqual((await f.activity(ids.id)).progress,current.progress);
+ let operation=await f.api.request<{operation:{state:string}}>('/api/operations/'+encodeURIComponent('memory:'+failed.id));
+ await until(()=>operation.operation.state==='succeeded',()=>operation,async()=>{operation=await f.api.request<{operation:{state:string}}>('/api/operations/'+encodeURIComponent('memory:'+failed.id));});
+ assert.equal(operation.operation.state,'succeeded');const current=await f.activity(ids.id);assert.deepEqual((await f.activity(ids.id)).progress,current.progress);
 });
 
 test('partially stopped Memory remains stopped in the real list and detail without counting the cancelled input as completed',async t=>{

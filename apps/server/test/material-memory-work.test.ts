@@ -57,11 +57,10 @@ for(const planned of [false,true])test(`an oversized ${planned?'planned':'legacy
   assert.equal(attempts,2);
 });
 
-for(const planned of [false,true])test(`a changed model configuration parks ${planned?'planned':'legacy'} Memory work until an explicit retry`,async t=>{
+for(const bounded of [false,true])test(`a changed model configuration parks ${bounded?'bounded':'legacy'} Memory work until an explicit retry`,async t=>{
   const {store,materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner(),material=materials.publish(draft());receive('raw');work.observe(material.id,['source-body'],{inputKey:'raw',change:'source'});
-  const planner=async(catalog:import('../src/material-memory-work.js').MemoryWorkCandidate[])=>[{members:catalog.map(item=>item.key),goal:'Inspect generated original',instruction:'Preserve identity'}];
   let fullReads=0,unavailable=false;const runner={...fake.runner,state:(id:string)=>{fullReads++;return fake.runner.state(id);},configurationStillChanged:(id:string)=>{if(unavailable)throw Error('Generated unavailable configuration');return fake.jobs.get(id)?.status==='waiting_for_model'&&fake.jobs.get(id)?.errorCode==='configuration_changed';}};
-  const drain=(queue:MaterialMemoryWork)=>planned?queue.drainPlanned(runner,true,planner):queue.drain(runner,true);
+  const drain=(queue:MaterialMemoryWork)=>bounded?queue.drainBounded(runner,true):queue.drain(runner,true);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));const job=fake.jobs.get('memory-1')!;job.status='waiting_for_model';job.errorCode='configuration_changed';fake.ran.length=0;advance(6000);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[],'a configuration mismatch must not restart automatically');
   const row=store.db.prepare('SELECT ready_at,error,job_id FROM material_memory_requests').get()!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
@@ -69,18 +68,16 @@ for(const planned of [false,true])test(`a changed model configuration parks ${pl
   job.status='queued';delete job.errorCode;await drain(recovered);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,['memory-1']);assert.equal(fake.created.length,1);assert.equal(store.db.prepare('SELECT job_id FROM memory_input_authorizations').get()!.job_id,'memory-1');
 });
 
-for(const planned of [false,true])test(`restoring the original model configuration wakes parked ${planned?'planned':'legacy'} Memory work`,async t=>{
+for(const bounded of [false,true])test(`restoring the original model configuration wakes parked ${bounded?'bounded':'legacy'} Memory work`,async t=>{
   const {materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner(),material=materials.publish(draft());receive('raw');work.observe(material.id,['source-body'],{inputKey:'raw',change:'source'});
-  const planner=async(catalog:import('../src/material-memory-work.js').MemoryWorkCandidate[])=>[{members:catalog.map(item=>item.key),goal:'Inspect generated original',instruction:'Preserve identity'}];
-  let changed=true;const runner={...fake.runner,configurationStillChanged:()=>changed},drain=()=>planned?work.drainPlanned(runner,true,planner):work.drain(runner,true);
+  let changed=true;const runner={...fake.runner,configurationStillChanged:()=>changed},drain=()=>bounded?work.drainBounded(runner,true):work.drain(runner,true);
   await drain();await new Promise(resolve=>setImmediate(resolve));const job=fake.jobs.get('memory-1')!;job.status='waiting_for_model';job.errorCode='configuration_changed';fake.ran.length=0;advance(6000);await drain();await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[]);
   changed=false;await drain();await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,['memory-1']);assert.equal(fake.created.length,1);
 });
 
-for(const planned of [false,true])for(const prior of ['paused','failed'])test(`explicitly resumed ${prior} product rejoins the ${planned?'planned':'legacy'} queue after restart without renewing a grant`,async t=>{
+for(const bounded of [false,true])for(const prior of ['paused','failed'])test(`explicitly resumed ${prior} product rejoins the ${bounded?'bounded':'legacy'} queue after restart without renewing a grant`,async t=>{
   const {store,materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner(),material=materials.publish(draft());receive('raw');work.observe(material.id,['source-body'],{inputKey:'raw',change:'source'});
-  const planner=async(catalog:import('../src/material-memory-work.js').MemoryWorkCandidate[])=>[{members:catalog.map(item=>item.key),goal:'Inspect generated original',instruction:'Preserve identity'}];
-  const drain=(queue:MaterialMemoryWork,enabled=true)=>planned?queue.drainPlanned(fake.runner,enabled,planner):queue.drain(fake.runner,enabled);
+  const drain=(queue:MaterialMemoryWork,enabled=true)=>bounded?queue.drainBounded(fake.runner,enabled):queue.drain(fake.runner,enabled);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));fake.jobs.get('memory-1')!.status=prior;advance(6000);await drain(work);
   assert.equal(store.db.prepare('SELECT ready_at FROM material_memory_requests').get()!.ready_at,Number.MAX_SAFE_INTEGER);
   fake.ran.length=0;
@@ -106,13 +103,13 @@ test('dormant queue rotation skips a full page of paused products and preserves 
   assert.equal(fake.created.length,12);
 });
 
-test('model-selected packages atomically consume independent receipts and preserve cross-source identities',async t=>{
+test('bounded packages atomically consume independent receipts and preserve cross-source identities',async t=>{
   const {store,materials,work,draft,receive}=fixture(t),fake=fakeRunner();
   const one=materials.publish(draft('Generated first diary'));receive('first-raw');work.observe(one.id,['source-body'],{inputKey:'first-raw',change:'source'});
   new SourceStore(store).register({id:'generated-other',name:'Other generated source',kind:'custom',deviceId:'other-fixture',platform:'import'});
   const two=materials.publish({...draft('Generated second diary'),id:materialId('generated-other','second'),origin:{sourceId:'generated-other',externalId:'second'}});store.db.exec('BEGIN IMMEDIATE');work.inputs.receive({sourceId:'generated-other',inputKey:'second-raw'});store.db.exec('COMMIT');work.observe(two.id,['source-body'],{inputKey:'second-raw',change:'source'});
   let created:Parameters<MaterialMemoryRunner['create']>[0]|undefined;const runner={...fake.runner,create:(input:Parameters<MaterialMemoryRunner['create']>[0])=>{created=input;return fake.runner.create(input);}};
-  assert.equal(await work.drainPlanned(runner,true,async catalog=>[{members:catalog.map(item=>item.key),goal:'Inspect both original diaries',instruction:'Keep each original identity'}]),1);
+  assert.equal(await work.drainBounded(runner,true),1);
   assert.equal(created?.automaticGrants?.length,2);assert.equal(created?.workPackage?.inputs?.length,2);assert.deepEqual(created?.workPackage?.inputs?.map(input=>input.inputKey).sort(),['first-raw','second-raw']);
   assert.equal(store.db.prepare('SELECT count(DISTINCT job_id) n FROM memory_input_authorizations WHERE job_id IS NOT NULL').get()!.n,1);
   assert.equal(work.authorized({id:'memory-1',automaticGrants:created!.automaticGrants}),true);
@@ -121,10 +118,11 @@ test('model-selected packages atomically consume independent receipts and preser
   work.drain(fake.runner,false);assert.deepEqual(fake.cancelled,['memory-1']);
 });
 
-test('a planning race leaves every receipt unconsumed and planning metadata never grants unseen content',async t=>{
+test('a revoked candidate leaves its receipt unconsumed and catalog metadata never exposes unseen content',async t=>{
   const {store,materials,work,draft,receive}=fixture(t),fake=fakeRunner();
   const material=materials.publish(draft());receive('fresh');work.observe(material.id,['source-body'],{inputKey:'fresh',change:'source'});
-  assert.equal(await work.drainPlanned(fake.runner,true,async catalog=>{assert.ok(!JSON.stringify(catalog).includes('Generated material body'));work.observe(material.id,['source-body'],{inputKey:'fresh',change:'rebuild',automatic:false});return [{members:[catalog[0].key],goal:'Inspect',instruction:'Original only'}];}),0);
+  assert.ok(!JSON.stringify(work.catalog()).includes('Generated material body'));
+  assert.equal(await work.drainBounded(fake.runner,true,64,()=>true,()=>{work.observe(material.id,['source-body'],{inputKey:'fresh',change:'rebuild',automatic:false});return true;}),0);
   assert.equal(store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE job_id IS NOT NULL').get()!.n,0);assert.equal(fake.created.length,0);
 });
 

@@ -1,7 +1,7 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MEMORY_VISUAL_EVIDENCE_CONTRACT} from './memory-image-proof.js';
 import {memoryImageGrants,memoryImageLocators,type MemoryImageLocator,type MemoryImageGrant} from './memory-image-grants.js';
-import {memoryFeedbackBatchId,validMemoryFeedbackPlan,hasUsefulMemoryFeedbackScope,type MemoryFeedbackPlanner,type MemoryFeedbackRequest,type MemoryFeedbackPlan,type MemoryFeedbackGroup} from './memory-feedback.js';
+import {memoryFeedbackBatchId,resolveMemoryFeedbackPlan,validMemoryFeedbackPlan,type MemoryFeedbackRequest,type MemoryFeedbackPlan} from './memory-feedback.js';
 import {decodeMemoryJob,encodeMemoryJob,decodeMemoryBatch,encodeMemoryBatch,installMemoryPrivateRetirement} from './plugins/memory-private-storage.js';
 import {memoryWorkPackageSchema,memoryWorkInstruction,readMemoryWorkCoverage,type MemoryWorkPackage,type MemoryWorkMember,type MemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkInspection} from './memory-work-contract.js';
 import type {MaterialInputPin} from './material-readiness.js';
@@ -37,7 +37,6 @@ import {memoryRequestSizer,type MemoryRequestCapacity} from './memory-request-bu
 import type {Memory} from './memory-schema.js';
 import {memoryReviewReceiptSchema,type MemoryReviewReceipt} from './memory-schema.js';
 import {MemoryPhaseOutputs} from './memory-phase-outputs.js';
-import {MemoryExtractionDrafts} from './memory-extraction-drafts.js';
 import {memoryReadRanges,assertMemoryTargetSupport,mergeMemoryReadRanges,retainedMemoryReadReceipt} from './memory-read-context.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import type {MemoryOwnerContinuationView,MemoryOwnerQuestionHandler} from './memory-owner-continuation.js';
@@ -147,14 +146,9 @@ export class MemoryPipeline {
     const child=this.storedJob(continuation.id);if(child.continuationOf&&child.continuationOf!==jobId)throw new StoreError('Memory continuation parent changed',409);child.continuationOf=jobId;this.saveJob(child);
     queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(continuation.id)){this.refreshJob(jobId);void this.run(continuation.id).catch(()=>{});this.wake();}});
   }
-  private feedbackPlanner?:MemoryFeedbackPlanner;
-  private feedbackApplied?:(plan:MemoryFeedbackPlan,jobId:string)=>void;
-  private feedbackCancel?:(jobId:string)=>void;
-  setFeedbackPlanner(planner?:MemoryFeedbackPlanner,onApplied?:(plan:MemoryFeedbackPlan,jobId:string)=>void,onCancel?:(jobId:string)=>void){this.feedbackPlanner=planner;this.feedbackApplied=onApplied;this.feedbackCancel=onCancel;}
   readonly strategies:MemoryStrategies;
   readonly inputs:MemoryInputAdmissionPort;
   private inputAdmission:MemoryInputAdmission;
-  private drafts:MemoryExtractionDrafts;
   private inputPlans:MemoryInputPlans;
   private active=new Map<string,Promise<MemoryJobDetail>>();
   private batchTransitions=new Map<string,Map<string,Set<string>>>();
@@ -191,7 +185,7 @@ export class MemoryPipeline {
           // Original grant withdrawal never revokes a later explicit owner reply.
           if(cause==='owner')for(const child of db.prepare("SELECT id FROM memory_jobs WHERE json_extract(json,'$.continuationOf')=?").all(current))pending.push(String(child.id));
         }
-        for(const current of stopped){for(const step of this.steps(current))this.engine.cancel(step,true,options?.cause==='authority'?'authority_changed':'cancelled');this.feedbackCancel?.(current);}this.wake();
+        for(const current of stopped){for(const step of this.steps(current))this.engine.cancel(step,true,options?.cause==='authority'?'authority_changed':'cancelled');}this.wake();
       });
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
@@ -223,7 +217,7 @@ export class MemoryPipeline {
     installSchemaPlan(this.store.db,[{owner:'memory',requires:[],install:installMemoryPipelineIndexes}]);
     this.initializeCounts();
     this.initializePrivateStorage();
-    this.drafts=new MemoryExtractionDrafts(this.store);
+    this.retireLegacyPipelineState();
     this.inputPlans=new MemoryInputPlans(this.store);
     this.engine=options.executor??new ExecutionEngine(this.store);this.owned=!options.executor;
     this.phaseOutputs=new MemoryPhaseOutputs(this.store,this.engine);
@@ -278,6 +272,68 @@ export class MemoryPipeline {
       installMemoryPrivateRetirement(this.store);
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  }
+  /** Idempotently drop retired staging tables/triggers (with secure_delete so
+   * private draft prose cannot linger in free SQLite pages) and retire any
+   * active/blocked legacy memory delegation works without breaking surviving
+   * real Memory jobs or their operation progress. */
+  private retireLegacyPipelineState(){
+    const db=this.store.db,own=!db.isTransaction;
+    const hasLegacyTables=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('memory_extraction_drafts','memory_feedback_plans','memory_drafts_shared','memory_feedback_jobs','memory_draft_batch_terminal','memory_draft_dependency_removed','memory_draft_job_cancelled') LIMIT 1").get());
+    const previousSecureDelete=hasLegacyTables?Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}|undefined)?.secure_delete??0):1;
+    try{
+      if(hasLegacyTables&&!previousSecureDelete)db.exec('PRAGMA secure_delete=ON');
+      if(own)db.exec('BEGIN IMMEDIATE');
+      if(hasLegacyTables){
+        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_extraction_drafts'").get()){
+          db.exec('DELETE FROM memory_extraction_drafts');
+        }
+        db.exec(`DROP TRIGGER IF EXISTS memory_draft_batch_terminal;
+          DROP TRIGGER IF EXISTS memory_draft_dependency_removed;
+          DROP TRIGGER IF EXISTS memory_draft_job_cancelled;
+          DROP INDEX IF EXISTS memory_drafts_shared;
+          DROP TABLE IF EXISTS memory_extraction_drafts;
+          DROP INDEX IF EXISTS memory_feedback_jobs;
+          DROP TABLE IF EXISTS memory_feedback_plans;`);
+      }
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get()){
+        db.prepare("DELETE FROM storage_ledger_meters WHERE name IN ('memory_extraction_drafts','memory_feedback_plans')").run();
+      }
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_works'").get()){
+        const now=new Date().toISOString();
+        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_units'").get()){
+          db.prepare(`UPDATE delegation_works
+            SET json=json_set(json,'$.status','failed','$.error',coalesce(json_extract(json,'$.error'),'delegated_product_failed'),'$.updatedAt',?)
+            WHERE json_extract(json,'$.profileId')='memory.feedback'
+              AND json_extract(json,'$.status') IN ('waiting','running','blocked')
+              AND EXISTS(SELECT 1 FROM delegation_units u WHERE u.work_id=delegation_works.id AND json_extract(u.json,'$.capabilityId')='memory.feedback-stop' AND json_extract(u.json,'$.status')='blocked')`).run(now);
+        }
+        db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','cancelled','$.error','retired_memory_delegation','$.updatedAt',?) WHERE json_extract(json,'$.profileId') IN ('memory.plan','memory.feedback') AND json_extract(json,'$.status') IN ('waiting','running','blocked')").run(now);
+      }
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_units'").get()){
+        db.prepare("UPDATE delegation_units SET json=json_set(json,'$.status','cancelled','$.error','retired_memory_delegation') WHERE (json_extract(json,'$.capabilityId') IN ('memory.package','memory.inspect','memory.feedback-group') AND json_extract(json,'$.status') IN ('waiting','running','blocked')) OR (json_extract(json,'$.capabilityId')='memory.feedback-stop' AND json_extract(json,'$.status') IN ('waiting','running'))").run();
+      }
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_steps'").get()){
+        const retired=db.prepare("SELECT id,kind FROM execution_steps WHERE (kind IN ('memory.package-status','memory.feedback-status','delegation.coordinator.memory.plan','delegation.coordinator.memory.feedback','delegation.unit.memory.package','delegation.unit.memory.inspect','delegation.unit.memory.feedback-group') AND state IN ('waiting','running','blocked')) OR (kind='delegation.unit.memory.feedback-stop' AND state IN ('waiting','running'))").all() as {id:string;kind:string}[];
+        const hasOpSteps=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_operation_steps'").get());
+        if(retired.length){
+          const now=Date.now();
+          for(const row of retired){
+            db.prepare("UPDATE execution_steps SET state='cancelled',error='retired_memory_delegation',fence=NULL,updated_at=? WHERE id=?").run(now,row.id);
+            publishStepOperationChanges(db,row.id);
+            if(hasOpSteps&&(row.kind==='memory.package-status'||row.kind==='memory.feedback-status')){
+              db.prepare("UPDATE execution_operation_steps SET active=0 WHERE step_id=? AND operation_id LIKE 'memory:%' AND active=1").run(row.id);
+            }
+          }
+        }
+      }
+      if(own)db.exec('COMMIT');
+    }catch(error){
+      if(own&&db.isTransaction)db.exec('ROLLBACK');
+      throw error;
+    }finally{
+      if(hasLegacyTables&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
+    }
   }
   private counts(id:string){return this.store.db.prepare('SELECT * FROM memory_job_counts WHERE job_id=?').get(id)??{total:0,completed:0,failed:0,invalidated:0,running:0,pending:0,attempts:0};}
   private initializeCounts(){
@@ -384,14 +440,6 @@ export class MemoryPipeline {
       failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
   private lastFailureReceipt(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare("SELECT f.json FROM execution_failures f JOIN execution_steps e ON e.id=f.step_id WHERE e.operation_id=? ORDER BY json_extract(f.json,'$.at') DESC LIMIT 1").get('memory:'+id);return row?JSON.parse(String(row.json)):undefined;}
-  /** Repair only a proven terminal planner failure, never restart or rebind work. */
-  retireFailedFeedbackWait(jobId:string,batchId:string,workId:string,causeStepId:string):boolean {
-    const db=this.store.db,job=this.storedJob(jobId),batch=this.batch(batchId),step=this.engine.get(batchId),cause=this.engine.get(causeStepId);
-    if(job.status!=='waiting_for_input'||job.errorCode!=='memory_context_required'||batch.status!=='failed'||batch.errorCode!=='memory_context_required'||batch.supersededBy?.length||step?.state!=='blocked'||step.error!=='memory_context_required'||cause?.state!=='failed'||cause.kind!=='delegation.coordinator.memory.feedback'||cause.operationId!==workId)return false;
-    if(this.ownerQuestions?.pending(jobId)||db.prepare("SELECT 1 FROM sqlite_master WHERE name='owner_questions'").get()&&db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') LIMIT 1").get('memory:'+jobId))return false;
-    const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-    try{batch.feedbackWorkId=workId;this.saveBatch(batch);this.engine.fail(batchId,'memory_feedback_planning_failed',{workId,jobId,batchId,phase:'feedback-planning',causeStepId,causeCode:cause.error,causeState:'failed'});if(own)db.exec('COMMIT');return true;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
-  }
   /** Keep the preceding validation diagnosis beside the execution failure;
    * a later provider error must not erase an actionable input/output problem. */
   private priorValidationFailure(jobId:string):MemoryJob['priorValidationFailure']{
@@ -726,7 +774,11 @@ export class MemoryPipeline {
   private feedbackRequest(job:MemoryJob,batch:StoredBatch,targets:MemoryWorkMember[],coverage:MemoryWorkCoverage):MemoryFeedbackRequest {
     const compatible=(chunk:Chunk)=>JSON.stringify([chunk.strategy??null,chunk.profile,chunk.profileVersion,chunk.reviewFingerprint])===JSON.stringify([batch.chunks[0]?.strategy??null,batch.chunks[0]?.profile,batch.chunks[0]?.profileVersion,batch.chunks[0]?.reviewFingerprint]),all=this.workMembers(job,{...batch,materialRefs:job.materialRefs},job.authorizedChunks.filter(compatible)),wanted=new Set(coverage.flatMap(row=>row.contextRefs??[]));
     const targetKeys=new Set(targets.map(member=>member.key)),preferred=all.filter(member=>!targetKeys.has(member.key)&&(wanted.has(member.key)||wanted.has(member.id)||Boolean(member.materialRef&&wanted.has(member.materialRef)))),remaining=all.filter(member=>!targetKeys.has(member.key)&&!preferred.some(value=>value.key===member.key));
-    return {jobId:job.id,batchId:batch.id,round:batch.feedbackRound??(batch.replanRound??0)+1,contextTime:job.contextTime,configuration:job.configuration,targets,authorized:[...targets,...preferred,...remaining],coverage,history:this.inspectionHistory(job,batch),requireNewContext:Boolean(this.ownerQuestions)};
+    const history=this.inspectionHistory(job,batch);
+    if(!batch.feedbackOnly&&!history.some(inspection=>inspection.batchId===batch.id)){
+      history.push({batchId:batch.id,targets,contextMembers:this.workMembers(job,batch,batch.contextChunks??[])});
+    }
+    return {jobId:job.id,batchId:batch.id,round:batch.feedbackRound??(batch.replanRound??0)+1,contextTime:job.contextTime,configuration:job.configuration,targets,authorized:[...targets,...preferred,...remaining],coverage,history,requireNewContext:Boolean(this.ownerQuestions)};
   }
   /** Read-only validation for durable feedback coordinators and linked products. */
   feedbackAllowed(request:MemoryFeedbackRequest):boolean {
@@ -741,13 +793,6 @@ export class MemoryPipeline {
       return request.authorized.every(member=>{const record=records.get(member.id);return Boolean(record&&memoryEvidenceFingerprint(record)===member.fingerprint);});
     }catch{return false;}
   }
-  cancelFeedbackUnit(groupId:string){
-    const root=memoryFeedbackBatchId(groupId),row=this.store.db.prepare('SELECT job_id FROM memory_batches WHERE id=?').get(root);if(!row)return;
-    const pending=[root],seen=new Set<string>();while(pending.length){const id=pending.pop()!;if(seen.has(id))continue;seen.add(id);const batch=this.batch(id);if(batch.supersededBy?.length){pending.push(...batch.supersededBy);continue;}if(batch.status==='completed'||batch.status==='invalidated')continue;
-      this.engine.cancel(id);if(this.store.db.prepare("UPDATE execution_steps SET state='blocked',error='memory_context_required',fence=NULL WHERE id=? AND state!='succeeded'").run(id).changes)publishStepOperationChanges(this.store.db,id);this.engine.project(id);
-      const current=this.batch(id);if(current.coverage){current.coverage=current.coverage.map(member=>({...member,state:'needs_context',reason:'memory_branch_cancelled'}));this.saveBatch(current);}
-    }this.refreshJob(String(row.job_id));this.wake();
-  }
   private applyFeedback(job:MemoryJob,batch:StoredBatch,plan:MemoryFeedbackPlan,targetChunks:Chunk[],coverage:MemoryWorkCoverage){
     if(batch.supersededBy?.length)return;
     const request=this.feedbackRequest(job,batch,this.workMembers(job,batch,targetChunks),coverage);
@@ -761,9 +806,8 @@ export class MemoryPipeline {
       child.coverage=this.workMembers(job,child,chunks);return child;
     });
     for(const child of children)this.insertBatch(job.id,child);
-    batch.supersededBy=children.map(child=>child.id);batch.feedbackWorkId=plan.workId;this.saveBatch(batch);this.drafts.clear(batch.id);
+    batch.supersededBy=children.map(child=>child.id);batch.feedbackWorkId=plan.workId;this.saveBatch(batch);
     for(const child of children)this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:child.id,evidenceIds:[...new Set([...child.chunks,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id:child.id});
-    this.feedbackApplied?.(plan,job.id);
   }
   private admitBatch(job:MemoryJob,batch:StoredBatch){
     for(const id of batch.planIds??[]){const plan=this.inputPlans.get(id);if(!plan||!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId))throw new StoreError('Memory original selection changed',409);}
@@ -1131,14 +1175,12 @@ export class MemoryPipeline {
     this.insertBatch(job.id,child);batch.contextFeedbackChildId=id;this.saveBatch(batch);
     this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:id,evidenceIds:[...new Set([...targets,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id});
   }
-  private async planReviewedContext(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],coverage:MemoryWorkCoverage,signal:AbortSignal,observeCurrent:(update:()=>void)=>boolean,validate:()=>void):Promise<BatchOutput>{
-    if(!this.feedbackPlanner||(batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
+  private planReviewedContext(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],coverage:MemoryWorkCoverage,_signal:AbortSignal,observeCurrent:(update:()=>void)=>boolean,validate:()=>void):BatchOutput{
+    if((batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
     const request=this.feedbackRequest(job,batch,this.workMembers(job,batch,chunks),coverage);
-    if(!hasUsefulMemoryFeedbackScope(request))throw new ExecutionFailure('blocked','memory_context_required');
-    if(!observeCurrent(()=>{batch.feedbackRound=request.round;batch.stage='planning';this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
-    const plan=await withExecutionCancellation(signal,()=>this.feedbackPlanner!(request,signal));validate();
-    if(!observeCurrent(()=>{batch.feedbackWorkId=plan.workId;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
-    if(!plan.groups.length||!validMemoryFeedbackPlan(request,plan.groups))throw new ExecutionFailure('blocked','memory_context_required');
+    const plan=resolveMemoryFeedbackPlan(request);validate();
+    if(!plan||!plan.groups.length||!validMemoryFeedbackPlan(request,plan.groups))throw new ExecutionFailure('blocked','memory_context_required');
+    if(!observeCurrent(()=>{batch.feedbackRound=request.round;batch.feedbackWorkId=plan.workId;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
     return {workContract:this.workContract(job,batch),feedbackPlan:plan,coverage,result:{answer:'{"memories":[]}',runId:batch.reviewReceipt?.reviewRunId??batch.id,citations:[],trace:[]},model:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),profile:chunks[0]?.profile??'personal',skillVersion:batch.skillVersion??job.skillVersion,ranges:[...chunks,...(batch.contextChunks??[])].map(({id,offset,length})=>({id,offset,length})),chunks};
   }
   private commitBatch(step:ExecutionStep,output:BatchOutput|undefined){
@@ -1151,7 +1193,7 @@ export class MemoryPipeline {
       let index=Number(this.store.db.prepare('SELECT coalesce(max(idx),-1)+1 n FROM memory_batches WHERE job_id=?').get(job.id)!.n);
       for(const child of output.transportBatches){child.index=index++;child.coverage=this.workMembers(job,child,child.chunks);this.insertBatch(job.id,child);this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:child.id,evidenceIds:[...new Set([...child.chunks,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id:child.id});}
       for(const plan of this.inputPlans.list(job.id))if(plan.batchIds?.includes(batch.id)){plan.batchIds=plan.batchIds.flatMap(id=>id===batch.id?output.transportBatches.map(child=>child.id):[id]);this.inputPlans.put(plan);}
-      batch.supersededBy=output.transportBatches.map(child=>child.id);delete batch.splitForCapacityRetry;this.saveBatch(batch);this.drafts.clear(batch.id);return;
+      batch.supersededBy=output.transportBatches.map(child=>child.id);delete batch.splitForCapacityRetry;this.saveBatch(batch);return;
     }
     const batch=this.batch(String(step.input.batchId)),{result,model,profile,skillVersion,ranges,chunks}=output,processingChunks=[...chunks,...(batch.contextChunks??[]),...(output.contextReadChunks??[])];
     if(output.feedbackPlan){this.applyFeedback(job,batch,output.feedbackPlan,chunks,output.coverage??[]);return;}
@@ -1332,7 +1374,7 @@ export class MemoryPipeline {
           // deletion policy must recheck the raw draft, not replay its verdict.
           const extractionPhaseKey=selected?.review===null?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,this.options.memories.deletions.snapshot()])):savedDraftKey;
 
-        type Extracted={result:QueryResult;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
+        type Extracted={result:QueryResult;rawDraft?:QueryResult;draftKey?:string;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
         await yieldTurn();assertGrant();
         // The engine already runs this batch's current input validator.
         const phaseValid=()=>this.engine.isCurrentInputAuthority(batch.id);
@@ -1348,7 +1390,7 @@ export class MemoryPipeline {
             let attempted:QueryResult|undefined;
             try{
           let cached:QueryResult|undefined;
-          if(!observeCurrent(()=>{batch.phase='extract';this.saveBatch(batch);if(this.options.phases.review&&generation===0)cached=this.drafts.get(batch.id,draftKey,Boolean(selected));} ))throw new ExecutionFailure('waiting','interrupted');
+          if(!observeCurrent(()=>{batch.phase='extract';this.saveBatch(batch);if(this.options.phases.review&&generation===0){cached=selected?.review===null?this.phaseOutputs.findBatchExtractionByDraftKey<Extracted>(batch.id,draftKey)?.rawDraft:selected?this.phaseOutputs.findSharedExtraction<Extracted>(draftKey)?.result:undefined;}} ))throw new ExecutionFailure('waiting','interrupted');
           let result=cached??(generation===0&&workMembers&&contract?this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,()=>this.options.phases.query(phaseInput));
           attempted=result;
           await yieldTurn();
@@ -1359,14 +1401,15 @@ export class MemoryPipeline {
               this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,requireAdmission:true,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
               if(readRanges)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
               if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
-              // Let requests through between output validation and the durable draft write.
+              // Let requests through between output validation and the durable phase write.
               await yieldTurn();
               stageSignal.throwIfAborted();
-              if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);this.drafts.put(batch.id,draftKey,result,Boolean(selected));} ))throw new ExecutionFailure('waiting','interrupted');
+              if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');
 
               }else{
                 const issue=await validateOutput({...result,trace:[]});if(issue)throw new MemoryOutputValidationError(issue.code as import('./memory-validation.js').MemoryOutputValidationCode,'Memory extraction failed host validation',{workContract:contract});
               }
+              const rawDraft=selected?.review===null?{...result,trace:[],...retainedMemoryReadReceipt(result)}:undefined;
               let reviewReceipt:MemoryReviewReceipt|undefined;
               if(this.options.phases.review&&selected?.review===null){
                 result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,'mote',selected.binding));
@@ -1376,9 +1419,9 @@ export class MemoryPipeline {
               attempted=result;
               // A direct recipe's decision is part of its durable extraction
               // output, so a rolled-back publication reuses the exact receipt.
-              return {result:{...result,trace:[],...retainedMemoryReadReceipt(result)},reviewReceipt,draftOrigin:'mote',repair:feedback?.repairInstruction};
+              return {result:{...result,trace:[],...retainedMemoryReadReceipt(result)},...(rawDraft?{draftKey,rawDraft}:{}),reviewReceipt,draftOrigin:'mote',repair:feedback?.repairInstruction};
             }catch(error){
-              if(error instanceof MemoryOutputValidationError){observeCurrent(()=>this.drafts.clear(batch.id));if(attempted)recordFailure(error,attempted,true);if(generation===0){feedback=error;continue;}}
+              if(error instanceof MemoryOutputValidationError){if(attempted)recordFailure(error,attempted,true);if(generation===0){feedback=error;continue;}}
               throw normalizeFailure(error);
             }
           }
@@ -1441,13 +1484,11 @@ export class MemoryPipeline {
             if(contract&&accounting?.notAssessed.length)throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
             if(accounting&&!accounting.missing.length&&(accounting.needsOwnerInput.length||this.ownerQuestions&&accounting.coverage.some(row=>row.state==='needs_context')))return {workContract:this.workContract(job,batch),coverage:accounting.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
             if(accounting?.coverage.some(row=>row.state==='needs_context')){
-              if(!this.feedbackPlanner||(batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
+              if((batch.replanRound??0)>=2)throw new ExecutionFailure('blocked','memory_context_required');
               const request=this.feedbackRequest(job,batch,workMembers!,accounting.coverage);
-              if(!observeCurrent(()=>{batch.feedbackRound=request.round;batch.stage='planning';this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
-              const feedbackPlan=await withExecutionCancellation(signal,()=>this.feedbackPlanner!(request,signal));validateArtifacts();
-              if(!observeCurrent(()=>{batch.feedbackWorkId=feedbackPlan.workId;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
-              if(!feedbackPlan.groups.length)throw new ExecutionFailure('blocked','memory_context_required');
-              if(!validMemoryFeedbackPlan(request,feedbackPlan.groups))throw new ExecutionFailure('blocked','memory_context_required');
+              const feedbackPlan=resolveMemoryFeedbackPlan(request);validateArtifacts();
+              if(!feedbackPlan||!feedbackPlan.groups.length||!validMemoryFeedbackPlan(request,feedbackPlan.groups))throw new ExecutionFailure('blocked','memory_context_required');
+              if(!observeCurrent(()=>{batch.feedbackRound=request.round;batch.feedbackWorkId=feedbackPlan.workId;this.saveBatch(batch);}))throw new ExecutionFailure('waiting','interrupted');
               return {workContract:this.workContract(job,batch),feedbackPlan,coverage:accounting.coverage,result,model,profile:profile.id,skillVersion:batch.skillVersion??job.skillVersion,ranges,chunks};
             }
             if(accounting?.incomplete)throw new ExecutionFailure('permanent','memory_evaluation_incomplete');

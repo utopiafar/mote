@@ -117,7 +117,7 @@ test('one failed reviewer leaves the other product intact and retries only its n
   const rawMemory=resumed.memoryIds.map(id=>f.node.memories.get(id));assert.equal(rawMemory.length,2);
   await f.add('diary',false,'2');
   assert.ok(rawMemory.every(m=>f.node.memories.get(m.id).status==='stale'));
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts WHERE shared=1').get()!.n,0,'changed evidence invalidates its shared intermediate');
+  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,0,'changed evidence invalidates its shared intermediate');
 });
 
 test('revising one source invalidates and recomputes only its product while another source stays byte-identical',async t=>{
@@ -203,28 +203,28 @@ test('a recipe pin cannot be replaced by different code under the same version a
   assert.equal(f.calls.length,0,'changed installed content cannot run an old pinned job');
 });
 
-for(const mutation of ['cancel','delete'] as const)test(`${mutation} during composed review fences late output and preserves only still-valid shared stages`,async t=>{
+for(const mutation of ['cancel','delete'] as const)test(`${mutation} during composed review fences late output and purges private phase checkpoints`,async t=>{
   const f=await fixture(t),source=await f.add('diary');
   const job=await withFixtureOwnerModelWork(f.node,async()=>f.node.memoryPipeline.create({contextTime,evidenceIds:source.evidenceIds,recipes:[ref('personal'),ref('coding')]}));
   f.control.duringReview=()=>{f.control.duringReview=undefined;if(mutation==='cancel')f.node.memoryPipeline.cancel(job.id);else f.node.store.delete(source.id);};
   const result=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.run(job.id));
   assert.equal(result.status,mutation==='cancel'?'cancelled':'failed');assert.equal(result.memoryIds.length,0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts WHERE shared=1').get()!.n,mutation==='cancel'?1:0);
+  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
   if(mutation==='cancel'){
-    assert.equal((await f.run(source.evidenceIds,['coding'])).status,'completed','a separate owner request may consume a validated stage');
-    assert.equal(f.count('extract'),1);assert.equal(f.count('review'),2);
-    assert.equal(f.node.memoryPipeline.get(job.id).status,'cancelled','reuse cannot revive the cancelled consumer');
-    f.node.store.delete(source.id);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);
+    assert.equal((await f.run(source.evidenceIds,['coding'])).status,'completed','a separate owner request still completes independently');
+    assert.equal(f.count('extract'),2);assert.equal(f.count('review'),2);
+    assert.equal(f.node.memoryPipeline.get(job.id).status,'cancelled','later owner work cannot revive the cancelled job');
+    f.node.store.delete(source.id);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
   }
 });
 
-test('cancellation before extraction validation cannot populate shared drafts with late output',async t=>{
+test('cancellation before extraction validation cannot populate phase outputs with late output',async t=>{
   const f=await fixture(t),source=await f.add('diary'),job=await withFixtureOwnerModelWork(f.node,async()=>f.node.memoryPipeline.create({contextTime,evidenceIds:source.evidenceIds,recipes:[ref('personal')]}));
   f.control.duringExtract=()=>f.node.memoryPipeline.cancel(job.id);
   assert.equal((await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.run(job.id))).status,'cancelled');
   assert.equal(f.count('extract'),1);assert.equal(f.count('review'),0);assert.equal(f.node.memories.list().length,0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);
+  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 

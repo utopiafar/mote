@@ -39,6 +39,28 @@ export class MemoryPhaseOutputs {
  }
  id(batchId:string,phase:'extract'|'review',inputHash:string){return 'memory-phase:'+sha256([batchId,phase,inputHash].join(':'));}
  hasExtraction(batchId:string,inputHash?:string){return Boolean(this.store.db.prepare("SELECT 1 FROM memory_phase_outputs WHERE batch_id=? AND phase='extract' AND (? IS NULL OR input_hash=?) LIMIT 1").get(batchId,inputHash??null,inputHash??null));}
+ findSharedExtraction<T>(inputHash:string):T|undefined{
+  for(const row of this.store.db.prepare(`SELECT p.output_hash,p.json FROM memory_phase_outputs p
+   JOIN memory_batches b ON b.id=p.batch_id JOIN memory_jobs j ON j.id=b.job_id
+   WHERE p.phase='extract' AND p.input_hash=?
+    AND json_extract(b.json,'$.status')!='invalidated'
+    AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
+    AND json_extract(j.json,'$.status')!='cancelled'
+   ORDER BY p.rowid DESC LIMIT 8`).all(inputHash) as {output_hash:string;json:string}[]){
+   try{
+    const payload=decodeMemoryPrivate<T>(this.store,JSON.parse(row.json).private);
+    if(sha256(JSON.stringify(payload))===row.output_hash)return payload;
+   }catch{/* skip corrupt candidate */}
+  }
+ }
+ findBatchExtractionByDraftKey<T extends {draftKey?:string}>(batchId:string,draftKey:string):T|undefined{
+  for(const row of this.store.db.prepare("SELECT output_hash,json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract' ORDER BY rowid DESC").all(batchId) as {output_hash:string;json:string}[]){
+   try{
+    const payload=decodeMemoryPrivate<T>(this.store,JSON.parse(row.json).private);
+    if(sha256(JSON.stringify(payload))===row.output_hash&&payload.draftKey===draftKey)return payload;
+   }catch{/* skip corrupt candidate */}
+  }
+ }
  read<T>(stepId:string,inputHash:string):T|undefined{
   const row=this.store.db.prepare('SELECT input_hash,output_hash,json FROM memory_phase_outputs WHERE step_id=?').get(stepId);if(!row)return;
   try{if(row.input_hash!==inputHash)throw Error();const payload=decodeMemoryPrivate<T>(this.store,JSON.parse(String(row.json)).private);if(sha256(JSON.stringify(payload))!==row.output_hash)throw Error();return payload;}

@@ -106,7 +106,6 @@ test('body feedback retains its recipe pin when the same originals also belong t
   const initial={...draft,blocks,coverage:{state:'complete' as const},artifacts:[{key:'body',state:'ready' as const,blockIds:blocks.map(block=>block.id)},{key:'summary',state:'ready' as const,blockIds:[]}]};
   const first=materials.publish(initial),body=materials.input(first.ref,['body'])!,[targetId,backgroundId]=body.evidenceIds;
   const memories=new MemoryStore(store,ids=>materials.evidence(ids),id=>materials.isCurrentEvidence(id)),calls:QueryInput[]=[];
-  let feedbackCalls=0;
   const output=(input:QueryInput,runId:string):QueryResult=>{
     calls.push(input);
     assert.deepEqual(input.processingMaterialInputs?.map(pin=>pin.required),[['body']],'an unavailable whole-material requirement cannot attach to body extraction or review');
@@ -119,14 +118,6 @@ test('body feedback retains its recipe pin when the same originals also belong t
   const pipeline=fixtureMemoryPipeline({store,memories,strategies,batchCharacters:256,admission:{
     materialInput:(ref,required)=>materials.input(ref,required),materialAllowedForMemory:(ref,_profile,required)=>Boolean(materials.input(ref,required??['material'])?.ready)},models:{configured:()=>true,model:()=> 'fixture'},phases:{
     query:async input=>output(input,'generated-body-extract-'+calls.length),review:(input,result,strategy)=>reviewMemory(input,result,async next=>output(next,'generated-body-review-'+calls.length),{strategy})}});
-  pipeline.setFeedbackPlanner(async request=>{
-    feedbackCalls++;
-    assert.equal(request.round,1);assert.equal(request.targets.length,1);assert.equal(request.targets[0].id,targetId);
-    assert.equal(request.authorized.length,2,'the shared original identities do not duplicate the compatible body scope');
-    assert.equal(pipeline.feedbackAllowed(request),true,'the independent body input remains authorized after summary failure');
-    const context=request.authorized.find(member=>member.id===backgroundId)!;assert.ok(context);
-    return {workId:'generated-body-feedback',groups:[{id:'generated-body-context-child',goal:'Inspect the unfinished generated target with its earlier body entry',memberKeys:request.targets.map(member=>member.key),contextKeys:[context.key],instruction:'Use only the selected body originals to resolve the generated reference.'}]};
-  });
   try{
     const job=pipeline.create({evidenceIds:body.evidenceIds,recipes:[{id:recipe.id,version:recipe.version},{id:'mote.personal-memory',version:'5'}],workPackage:{id:'generated-body-package',goal:'Inspect both generated body originals',instruction:'Preserve each selected recipe and the independent range coverage.'}});
     assert.deepEqual(job.materialInputs!.map(pin=>pin.required),[['body'],['material']]);
@@ -137,7 +128,6 @@ test('body feedback retains its recipe pin when the same originals also belong t
     assert.equal(materials.input(revised.ref,['body'])!.fingerprint,body.fingerprint);
     const done=await pipeline.run(job.id);
     assert.equal(done.status,'failed','the unavailable whole-material recipe remains visible as a failed composition');
-    assert.equal(feedbackCalls,1);
     assert.equal(store.db.prepare("SELECT json_extract(json,'$.privateRetired') retired FROM memory_jobs WHERE id=?").get(job.id)!.retired,1,'invalidating the whole-material sibling retires shared package prose');
     assert.ok(done.batches.filter(batch=>batch.strategy?.recipe.id==='mote.personal-memory').every(batch=>batch.status==='invalidated'));
     const parent=done.batches.find(batch=>batch.strategy?.recipe.id===recipe.id&&batch.supersededBy)!;assert.ok(parent);

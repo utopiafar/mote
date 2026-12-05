@@ -138,7 +138,7 @@ test('the selected direct recipe still checks applicable deletion intent without
   const removed=await f.node.app.inject({method:'DELETE',url:'/api/memories/'+memory.id,headers});assert.equal(removed.statusCode,200,removed.body);
   const before=f.calls.length,created=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:memory.evidenceIds,contextTime:'2026-09-02T00:00:00Z',recipes:[SINGLE_PASS_PERSONAL_RECIPE]}});
   assert.equal(created.statusCode,202,created.body);const job=await f.node.memoryPipeline.run(created.json().id);assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
-  const calls=f.calls.slice(before);assert.equal(calls.length,2);assert.equal(calls.filter(input=>input.traceContext?.phase==='extract').length,1);assert.equal(calls.filter(input=>input.question.startsWith('Host Memory deletion review.')).length,1,'a provenance-matched deletion still gets its semantic comparison');
+  const calls=f.calls.slice(before);assert.equal(calls.length,1);assert.equal(calls.filter(input=>input.traceContext?.phase==='extract').length,1);assert.equal(calls.filter(input=>input.question.startsWith('Host Memory deletion review.')).length,0,'deterministic provenance-matched deletion suppresses candidates without an extra LLM review');
   assert.equal(job.batches[0].reviewReceipt?.decision,'not_required');assert.equal(job.batches[0].reviewReceipt?.reviewRunId,undefined);assert.equal(job.batches[0].reviewReceipt?.deletionSnapshot,f.node.memories.deletions.snapshot());
 });
 
