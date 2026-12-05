@@ -9,7 +9,6 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore,MemoryOutputValidationError} from '../src/memory.js';
 import {reviewMemory,memoryReviewReceipt} from '../src/memory-review.js';
-import {MemoryReviewCache} from '../src/memory-review-cache.js';
 import {memoryReadRanges} from '../src/memory-read-context.js';
 
 test('all valid extraction receipts become reviewer seeds while unread quote authority remains independent',{timeout:15000},async t=>{
@@ -39,7 +38,7 @@ test('all valid extraction receipts become reviewer seeds while unread quote aut
   draft={...parseAnswer(JSON.stringify({answer,citationIds:[id]}),extractor.records),trace:extractor.trace,runId:'generated-extraction',evidenceReadRanges:extractor.deliveredRanges};
   assert.equal(draft.evidenceReadRanges!.reduce((sum,range)=>sum+range.length,0),108031,'successful requested pages retain every authorized original range');
  }finally{await extractor.close();}
- const cache=new MemoryReviewCache(),options={cache,snapshot:()=> 'generated-frozen-original'},calls:{reads:{id:string;offset:number;length:number}[]}[]=[];
+ const options={snapshot:()=> 'generated-frozen-original'},calls:{reads:{id:string;offset:number;length:number}[]}[]=[];
  const query=async(request:QueryInput):Promise<QueryResult>=>{
   assert.deepEqual(request.evidenceIds,[id,other.id]);assert.deepEqual(request.evidenceRanges,memoryReadRanges(draft,seeds,grant),'every valid delivered extraction range is offered as a reviewer seed');assert.deepEqual(request.evidenceReadRanges,grant,'the existing read grant is unchanged');
   const reviewer=await startBridge(reader,request,24);
@@ -55,7 +54,6 @@ test('all valid extraction receipts become reviewer seeds while unread quote aut
  const reviewed=await reviewMemory(input,draft!,query,options);assert.equal(memoryReviewReceipt(reviewed)?.decision,'independent');assert.equal(calls.length,1);
  assert.deepEqual(reviewed.evidenceReadRanges,memoryReadRanges(draft!,seeds,grant),'the reviewer independently rediscloses every valid extraction receipt');
  assert.deepEqual(reviewed.evidenceReadRanges,draft!.evidenceReadRanges);assert.equal(memories.list().length,0,'both extraction and review fixtures are read-only');
- const reused=await reviewMemory(input,draft!,async()=>{throw Error('An identical exact reviewed verdict should be reusable');},options);assert.equal(memoryReviewReceipt(reused)?.decision,'reused');assert.deepEqual(reused.evidenceReadRanges,reviewed.evidenceReadRanges);
  assert.equal(memories.readEvidence([id])[0].ocrText,text,'budget handling never rewrites generated originals');
 });
 

@@ -8,12 +8,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
 import {MemoryInputAuthorization} from '../src/memory-input-authorization.js';
-import {centralServices} from '../src/plugins/central-contracts.js';
-import {
-  createMemoryBindingControl,createMemoryBindingControlFactory,memoryBindingControlContribution,
-  memoryBindingControlDeclaration,type MemoryBindingControlBindings,
-} from '../src/plugins/memory-binding-control.js';
-import {PluginHost} from '@mote/plugin-host';
+import {createMemoryBindingControl} from '../src/plugins/memory-binding-control.js';
 
 function directory(t:test.TestContext){
   const path=mkdtempSync(join(tmpdir(),'mote-memory-binding-control-'));
@@ -97,35 +92,6 @@ test('built-in memory binding control wires pause/resume/stop hooks, survives st
   assert.equal(current.port.view().activePlan.id,'mote.builtin');
   assert.equal(current.port.view().admission.state,'enabled');
   await current.close();
-});
-
-test('the host factory provides the built-in binding control port and fences access after close',async t=>{
-  const path=directory(t),store=new Store(path),executor=new ExecutionEngine(store),automation=new MemoryAutomation(store);
-  new MemoryInputAuthorization(store,()=>true);
-  const {lifecycle}=stubLifecycle();
-  const platform=createMemoryBindingControl({store,automation});
-  platform.attach({executor,pipeline:stubPipeline,lifecycle:()=>lifecycle});
-  const host=new PluginHost({kind:'central',id:'generated-memory-binding-host'});
-  t.after(async()=>{await host.close();await executor.close();store.close();});
-
-  let bindings:MemoryBindingControlBindings|undefined;
-  const handle=await host.install({
-    identity:{host:host.identity,packageId:'generated.memory-binding-control',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},
-    contributions:[memoryBindingControlDeclaration],
-    factory:createMemoryBindingControlFactory(platform,value=>{bindings=value;}),
-  });
-  const lease=await host.acquire(centralServices.memoryBindingControl,bindings!.bindings);
-  assert.equal(lease.value.view().activePlan.id,'mote.builtin');
-  assert.equal(lease.value.accepting(),true);
-  assert.equal(memoryBindingControlContribution.provides.map(service=>service.id)[0],centralServices.memoryBindingControl.id);
-
-  await handle.quiesce('upgrade');
-  assert.equal(lease.value.accepting(),false);
-  assert.equal(lease.value.view().activePlan.id,'mote.builtin','reads remain available during quiesce');
-
-  await handle.close('disabled');
-  assert.throws(()=>lease.value.view(),{code:'dependency_unavailable'});
-  await lease.release();
 });
 
 test('prepare idempotently retires a persisted legacy plan-switch barrier on upgraded vaults',async t=>{

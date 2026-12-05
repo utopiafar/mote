@@ -120,8 +120,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     memory_batches:'length(CAST(json AS BLOB))',
     memory_deletion_dependencies:'length(CAST(deletion_id AS BLOB))+length(CAST(evidence_id AS BLOB))+length(CAST(origin_keys AS BLOB))+length(CAST(lineage_keys AS BLOB))+128',
     memory_deletions:'length(CAST(json AS BLOB))',
-    memory_extraction_drafts:'length(CAST(json AS BLOB))',
-    memory_feedback_plans:'length(CAST(work_id AS BLOB))+length(CAST(job_id AS BLOB))+length(CAST(batch_id AS BLOB))+96',
     memory_input_authorizations:'length(CAST(source_id AS BLOB))+length(CAST(input_key AS BLOB))+length(CAST(scope AS BLOB))+COALESCE(length(CAST(binding_json AS BLOB)),0)+256',
     memory_input_plans:'length(CAST(json AS BLOB))',
     memory_integration_deliveries:'length(CAST(json AS BLOB))+length(CAST(operation_id AS BLOB))+length(CAST(inputs_hash AS BLOB))+coalesce(length(CAST(step_id AS BLOB)),0)+128',

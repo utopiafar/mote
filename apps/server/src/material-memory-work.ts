@@ -19,8 +19,6 @@ export type MaterialMemoryRunner={
 const isConfigurationWait=(job:{status:string;errorCode?:string})=>job.status==='waiting_for_model'&&job.errorCode==='configuration_changed';
 const configurationStillChanged=(runner:MaterialMemoryRunner,id:string)=>{try{return runner.configurationStillChanged?.(id)??true;}catch{return true;}};
 export type MemoryWorkCandidate={key:string;materialId:string;ref:string;title:string;sourceId:string;inputKey:string;scope:string;contextTime:string;fingerprint:string;characters:number;evidenceCount:number;evidenceIds:string[];recipe?:MemoryStrategyRef};
-export type MemoryWorkProposal={id?:string;members:string[];goal:string;instruction:string};
-export type MaterialMemoryPlanner=(catalog:MemoryWorkCandidate[])=>Promise<MemoryWorkProposal[]>;
 export type MaterialMemoryObservation={inputKey:string;change:'source'|'rebuild';automatic?:boolean;recipeIds?:readonly string[];excludeRecipeIds?:readonly string[]};
 
 /** One common durable queue, independently scoped by selected product recipe.
@@ -207,14 +205,13 @@ export class MaterialMemoryWork {
     }
     return catalog;
   }
-  /** Model-defined bounded packages; receipt claims and queue insertion are atomic. */
-  async drainPlanned(runner:MaterialMemoryRunner,enabled:boolean,planner:MaterialMemoryPlanner,limit=64,allowed:(materialId:string)=>boolean=()=>true,onCreated?:(proposal:MemoryWorkProposal,job:{id:string})=>void,onSkipped?:(proposal:MemoryWorkProposal)=>void,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):Promise<number>{
+  /** Ready receipt inputs are independent tasks. Packing is transport capacity,
+   * never a claim that their topics or evaluation times are interchangeable. */
+  async drainBounded(runner:MaterialMemoryRunner,enabled:boolean,limit=64,allowed:(materialId:string)=>boolean=()=>true,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):Promise<number>{
     if(this.disposed||!this.cancelRevocations(runner,limit)||!enabled||this.planning)return 0;
     this.planning=true;
     try{
       this.rejoinResumed(runner,limit);
-      // Resuming an accepted package can prepare many batches synchronously.
-      // Leave a turn for requests and lease renewals between packages.
       for(const row of this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at<=? ORDER BY ready_at LIMIT ?').all(this.now(),limit) as WorkRow[]){
         if(this.disposed)return 0;
         let job:{status:string;errorCode?:string};try{job=runner.state(row.job_id!);}catch{this.update(row,"ready_at=?,error='memory_job_unavailable'",[TERMINAL_AT]);continue;}
@@ -228,41 +225,16 @@ export class MaterialMemoryWork {
       }
       if(this.disposed)return 0;
       const catalog=this.catalog(limit,allowed,allowCandidate);if(!catalog.length)return 0;
-      const proposals=await planner(catalog);
-      return this.disposed?0:this.acceptPackages(runner,catalog,proposals,allowed,onCreated,onSkipped,allowCandidate);
-    }finally{this.planning=false;}
-  }
-  /** Ready receipt inputs are independent tasks. Packing is transport capacity,
-   * never a claim that their topics or evaluation times are interchangeable. */
-  drainBounded(runner:MaterialMemoryRunner,enabled:boolean,limit=64,allowed:(materialId:string)=>boolean=()=>true,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):Promise<number>{
-    return this.drainPlanned(runner,enabled,async catalog=>{
       const groups:MemoryWorkCandidate[][]=[];
       for(const member of catalog){
         const group=groups.find(group=>group.length<8&&JSON.stringify(group[0].recipe)===JSON.stringify(member.recipe)&&group.reduce((sum,item)=>sum+item.characters,0)+member.characters<=12000);
         if(group)group.push(member);else groups.push([member]);
       }
-      return groups.map(group=>({members:group.map(member=>member.key),goal:'Independently inspect each authorized original range',instruction:'These members share a transport batch only. Interpret each member using its own contextTime and attributionContext. Preserve every source and its supported time. Do not infer shared authorship, chronology, topic or evaluation time from this batch.'}));
-    },limit,allowed,undefined,undefined,allowCandidate);
-  }
-  /** Resume durable model proposals without another planning call. Fresh
-   * receipt claims and each product queue insertion still share one transaction. */
-  acceptPackages(runner:MaterialMemoryRunner,catalog:MemoryWorkCandidate[],rawProposals:MemoryWorkProposal[],allowed:(materialId:string)=>boolean=()=>true,onCreated?:(proposal:MemoryWorkProposal,job:{id:string})=>void,onSkipped?:(proposal:MemoryWorkProposal)=>void,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):number{
       let started=0;
-      const proposals=z.array(z.object({id:z.string().min(1).max(200).optional(),members:z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(8),goal:z.string().min(1).max(2000),instruction:z.string().min(1).max(4000)}).strict()).max(64).parse(rawProposals);
-      const seen=new Set<string>();
-      for(const proposal of proposals){
-        const members=proposal.members.map(key=>catalog.find(member=>member.key===key));
-        if(members.some(member=>!member)||proposal.members.some(key=>seen.has(key))||new Set(proposal.members).size!==proposal.members.length)throw new StoreError('Memory planner selected unknown or duplicate inputs',409);
-        const selected=members as MemoryWorkCandidate[];
-        if(new Set(selected.map(member=>JSON.stringify(member.recipe))).size!==1||selected.length>1&&selected.reduce((sum,member)=>sum+member.characters,0)>12000)throw new StoreError('Memory package exceeds policy or context compatibility',409);
-        for(const key of proposal.members)seen.add(key);
-      }
-      for(const proposal of proposals){
-        const members=proposal.members.map(key=>catalog.find(member=>member.key===key)!);
-        // Recovery and a concurrently finishing planner can hand off the same
-        // persisted proposal. Reuse its queue row, never revoke that product.
-        const prior=proposal.id&&this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_jobs'").get()?this.store.db.prepare("SELECT id,json FROM memory_jobs WHERE json_extract(json,'$.workPackage.id')=?").get(proposal.id):undefined;
-        if(prior){const job=JSON.parse(String(prior.json));if(job.originKey!=='memory-package:'+sha256(JSON.stringify(proposal.members)))throw new StoreError('Memory package belongs to another input grant',409);onCreated?.(proposal,{id:String(prior.id)});const row=this.rows(members[0].materialId).find(row=>row.scope===members[0].scope&&row.job_id===prior.id);if(row)this.launch(runner,row,allowed);continue;}
+      const goal='Independently inspect each authorized original range';
+      const instruction='These members share a transport batch only. Interpret each member using its own contextTime and attributionContext. Preserve every source and its supported time. Do not infer shared authorship, chronology, topic or evaluation time from this batch.';
+      for(const members of groups){
+        const keys=members.map(member=>member.key);
         let created:{id:string}|undefined,rows:WorkRow[]=[];
         try{this.transaction(()=>{
           rows=members.map(member=>this.rows(member.materialId).find(row=>row.scope===member.scope)!);
@@ -270,20 +242,18 @@ export class MaterialMemoryWork {
           const grants=members.map(member=>({sourceId:member.sourceId,inputKey:member.inputKey,scope:member.scope})),evidenceIds=[...new Set(rows.flatMap(row=>this.selection(row)!.evidenceIds))];
           if(!evidenceIds.length)return;
           const binding=rows[0].binding_json?memoryRecipeBindingSchema.parse(JSON.parse(rows[0].binding_json)):undefined;
-          const packageId=proposal.id??sha256(JSON.stringify(proposal.members));
-          created=runner.create({evidenceIds,originKey:'memory-package:'+sha256(JSON.stringify(proposal.members)),contextTime:members[0].contextTime,recipes:binding?[{id:binding.recipe.id,version:binding.recipe.version}]:undefined,automaticGrants:grants,workPackage:memoryWorkPackageSchema.parse({id:packageId,goal:proposal.goal,instruction:proposal.instruction,inputs:members.map(({materialId,ref,sourceId,inputKey,scope,contextTime,fingerprint})=>({materialId,ref,sourceId,inputKey,scope,contextTime,fingerprint}))})});
+          const packageId=sha256(JSON.stringify(keys));
+          created=runner.create({evidenceIds,originKey:'memory-package:'+packageId,contextTime:members[0].contextTime,recipes:binding?[{id:binding.recipe.id,version:binding.recipe.version}]:undefined,automaticGrants:grants,workPackage:memoryWorkPackageSchema.parse({id:packageId,goal,instruction,inputs:members.map(({materialId,ref,sourceId,inputKey,scope,contextTime,fingerprint})=>({materialId,ref,sourceId,inputKey,scope,contextTime,fingerprint}))})});
           if(!this.inputs.claimMany(grants,created.id))throw new StoreError('Memory package authorization changed',409);
           for(const row of rows)if(!this.update(row,'job_id=?,error=NULL',[created.id]).changes)throw new StoreError('Memory package input changed',409);
         });}catch(error){
-          // Only a singleton failure establishes that this original is too
-          // large on its own. A rebuild can still change its selected ranges.
           for(const row of rows)if(row)this.failedEnqueue(row,rows.length===1?error:undefined);
-          onSkipped?.(proposal);continue;
+          continue;
         }
-        if(!created)onSkipped?.(proposal);
-        if(created){onCreated?.(proposal,created);this.launch(runner,{...rows[0],job_id:created.id},allowed);started++;}
+        if(created){this.launch(runner,{...rows[0],job_id:created.id},allowed);started++;}
       }
       return started;
+    }finally{this.planning=false;}
   }
   drain(runner:MaterialMemoryRunner,enabled:boolean,limit=10,allowed:(materialId:string)=>boolean=()=>true):number{
     if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid material Memory drain limit');

@@ -15,20 +15,14 @@ import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-progress-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
 
-for(const mode of ['failed','waiting','planner-failed','image-disclosure-disabled'] as const)test(`import receipt progress preserves committed configured batches when another member is ${mode}`,async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-import-memory-progress-'));let badId='',contextId='',planningCalls=0;
+for(const mode of ['failed','waiting','image-disclosure-disabled'] as const)test(`import receipt progress preserves committed configured batches when another member is ${mode}`,async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-import-memory-progress-'));let badId='';
   const waiting=mode==='waiting'||mode==='image-disclosure-disabled';
   const node=await buildApp(config(directory),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async(input:QueryInput)=>{
-    if((input.taskContext?.memoryWork as {feedback?:unknown})?.feedback){
-      if(mode==='planner-failed'){planningCalls++;input.onTrace?.({type:'run.started',runId:'generated-feedback-'+planningCalls});throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0});}
-      await input.hostControlChannel!.execute('delegation_submit',{units:[{id:'generated-stop',capabilityId:'memory.feedback-stop',title:'Generated missing context',goal:'Wait for authorized context',input:{reason:'Generated missing context is outside the grant'}}]});
-      return {runId:'generated-stop',trace:[],citations:[],answer:'Generated context stop submitted'};
-    }
     const members=(input.taskContext?.memoryWork as {members:MemoryWorkMember[]}).members;
-    if(members[0].inputKey!==badId)contextId=members[0].id;
     if(members.length===1&&members[0].inputKey===badId&&mode==='failed')throw Error('Generated terminal model failure');
     if(members.length===1&&members[0].inputKey===badId&&mode==='image-disclosure-disabled')throw new AgentResponseError('Generated image disclosure denial','image_disclosure_disabled');
-    return {runId:'generated-'+(input.taskContext?.untrustedMemoryDraft?'review':'draft'),trace:[],citations:[],answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:members.length===1&&member.inputKey===badId&&mode!=='failed'?'needs_context':'no_candidates',candidateIndexes:[],...(members.length===1&&member.inputKey===badId&&mode!=='failed'?{reason:'Generated missing context',...(mode==='planner-failed'?{contextRefs:[contextId]}:{})}:{})}))})};
+    return {runId:'generated-'+(input.taskContext?.untrustedMemoryDraft?'review':'draft'),trace:[],citations:[],answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:members.length===1&&member.inputKey===badId&&mode!=='failed'?'needs_context':'no_candidates',candidateIndexes:[],...(members.length===1&&member.inputKey===badId&&mode!=='failed'?{reason:'Generated missing context'}:{})}))})};
   }}});
   await node.app.ready();await authorizeFixtureModels(node);t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   await node.lifecycle.save({revision:node.configService.revision,settings:{...node.lifecycle.settings(),batchCharacters:256}});
@@ -40,7 +34,6 @@ for(const mode of ['failed','waiting','planner-failed','image-disclosure-disable
   const jobId=String(node.store.db.prepare('SELECT job_id FROM memory_input_authorizations WHERE capture_id=?').get(ids[0])!.job_id),job=await node.memoryPipeline.run(jobId);
   assert.equal(job.status,waiting?'waiting_for_input':'failed');
   if(mode==='image-disclosure-disabled')assert.equal(job.errorCode,'image_disclosure_disabled');
-  if(mode==='planner-failed'){assert.ok(planningCalls>0&&planningCalls<=3);assert.equal(node.delegation.list().find(work=>work.profileId==='memory.feedback')?.failureReceipt?.attempt,3);assert.equal(job.errorCode,'memory_feedback_planning_failed');assert.equal(node.featureServices.ownerQuestions.page({operationId:'memory:'+jobId}).items.length,0);assert.equal(node.activity.detail('memory:'+jobId).state,'failed');}
   assert.ok(job.batches.some(batch=>batch.status==='completed'));assert.ok(job.batches.every(batch=>!batch.supersededBy));
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
   assert.equal(importMemoryProgress(node.store,[ids[0]])!.completed,1);

@@ -311,7 +311,7 @@ test('speaker correction during Memory extraction fences the late response and c
  t.after(()=>pipeline.close());const job=pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
  reviews.nameSpeakers(f.id,{artifactId:record.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Carol'}});finish();
  const done=await running;assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');assert.equal(memories.list({includeStale:true}).length,0);
- assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_extraction_drafts').get()!.n,0);
+ assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);
  assert.equal(pipeline.create({evidenceIds:[record.id]}).totalBatches,1,'corrected attribution remains eligible for fresh extraction');
 });
 
@@ -387,7 +387,7 @@ for(const correction of ['speaker','text'] as const)test(`formal ${correction} c
   const done=await running;assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');
   assert.equal(memories.list({includeStale:true}).length,0);
   assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
-  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_extraction_drafts').get()!.n,0);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);
   assert.throws(()=>pipeline.create({evidenceIds:[record.id]}));
  }finally{finish();await pipeline.close();await organizers.close();}
 });

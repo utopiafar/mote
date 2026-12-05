@@ -1,45 +1,25 @@
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {FastifyInstance} from 'fastify';
 import type {QueryInput} from '@mote/agent';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {QueryResult} from '@mote/shared';
 import {MemoryPipeline,type MemoryPhasePorts,type MemoryPipelineOptions} from '../memory-pipeline.js';
 import {reviewMemory,type MemoryDraftOrigin,type MemoryReviewInput,type PrepareMemoryReviewRequest} from '../memory-review.js';
-import {MemoryReviewCache} from '../memory-review-cache.js';
 import type {MemoryDeletions} from './memory-deletions.js';
 import type {MemoryRecipeBinding,MemoryReviewStrategy} from '../memory-strategy-contract.js';
 import type {MaterialStore} from '../materials.js';
 import {installMemoryOwnerQuestions} from '../memory-owner-questions.js';
-import {registerMemoryDelegation,type MemoryDelegationOptions} from '../memory-delegation.js';
 import type {MemoryOwnerContinuationPort,MemoryOwnerWorkView} from '../memory-owner-continuation.js';
 import {registerMemoryRuntimeRoutes,type MemoryRuntimeRouteDependencies} from '../features/memory/runtime.js';
 import {StoreError} from '../evidence-store.js';
-import {centralServices,type OwnerQuestionsPort} from './central-contracts.js';
-
-/** Owns durable extraction and selected review phases plus the bounded review
- * cache. Both recipe decisions reach publication with current host validation,
- * exact ranges, required pins and configuration. */
-export const memoryPhasePipelineContribution={
-  id:'memory-phase-pipeline',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'service',id:centralServices.memoryStrategies.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryBindingControl.id,version:'1.0.0'},
-  ],
-  provides:[{kind:'service' as const,id:centralServices.memoryPhase.id,apiVersion:centralServices.memoryPhase.apiVersion,cardinality:'single' as const}],
-} as const satisfies ManifestContribution;
-export const memoryPhasePipelineDeclaration={id:memoryPhasePipelineContribution.id,apiVersion:'1'} as const;
-/** Jobs, phase checkpoints, native cleanup intents and publication outcomes stay
- * durable in the vault, so a fresh activation resumes accepted work. */
-export const memoryPhasePipelineReplacement='hot' as const;
+import type {OwnerQuestionsPort} from './central-contracts.js';
 
 export type MemoryPhasePipelineOptions=Omit<MemoryPipelineOptions,'phases'>&{readonly phases:Omit<MemoryPhasePorts,'review'>};
 export interface MemoryPhaseReviewDependencies {
   readonly query:(input:QueryInput)=>Promise<QueryResult>;
   readonly prepareReviewRequest?:PrepareMemoryReviewRequest;
   readonly deletions?:MemoryDeletions;
-  /** Exact current original/model snapshot for bounded verdict reuse. */
+  /** Exact current original/model snapshot for review freshness checks. */
   readonly snapshot?:(input:QueryInput,result:QueryResult)=>string;
   readonly taskInstructions?:string;
 }
@@ -50,13 +30,11 @@ export interface MemoryPhasePipelineDependencies {
    * Declarations remain a Material concern. */
   readonly ownerQuestions?:OwnerQuestionsPort;
   readonly materials?:MaterialStore;
-  /** Accepted source-input work enters the same pipeline; the plugin owns the
+  /** Accepted source-input work enters the same pipeline; the owner runs the
    * admission poll and stops it on quiesce. */
   readonly scheduling?:{readonly automatic:boolean;readonly drain:()=>Promise<void>;readonly intervalMs?:number};
 }
 export type MemoryPhaseReview=(input:MemoryReviewInput,result:QueryResult,strategy?:MemoryReviewStrategy|null,draftOrigin?:MemoryDraftOrigin,recipe?:MemoryRecipeBinding)=>Promise<QueryResult>;
-export type MemoryPhaseDelegationDependencies=Omit<MemoryDelegationOptions,'pipeline'>;
-export interface MemoryPhasePipelineBindings { readonly phase:ServiceBinding }
 export interface MemoryPhasePipelinePort {
   readonly pipeline:MemoryPipeline;
   /** New independent reviews are admitted only while active. An accepted run
@@ -66,12 +44,8 @@ export interface MemoryPhasePipelinePort {
 export interface MemoryPhasePipelinePlatform extends PluginLifecycle {
   readonly port:MemoryPhasePipelinePort;
   readonly pipeline:MemoryPipeline;
-  readonly reviews:MemoryReviewCache;
   readonly ownerContinuations:MemoryOwnerContinuationPort;
   review:MemoryPhaseReview;
-  /** Delegation is registered by this scope once its coordinator runtime
-   * exists; product jobs stay owned by the same phase pipeline. */
-  attachDelegation(dependencies:MemoryPhaseDelegationDependencies):void;
   /** Mount the Memory job/settings routes once; each request resolves this
    * activation instead of capturing a pipeline generation. */
   routes(app:FastifyInstance,dependencies:Omit<MemoryRuntimeRouteDependencies,'pipeline'|'readable'|'writable'>):void;
@@ -104,16 +78,15 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
   return Object.freeze(continuations);
 }
 
-/** Prepare constructs the phase pipeline, its process-local review cache and
- * the owner-continuation port. Start admits jobs, new reviews and the shared
- * owner-question provider; quiesce withdraws that provider before refusing new
- * work while accepted runs drain; stop closes the attached delegation scope,
- * drains/cancels the owned pipeline and leaves durable native cleanup and phase
+/** Prepare constructs the phase pipeline and the owner-continuation port.
+ * Start admits jobs, new reviews and the shared owner-question provider;
+ * quiesce withdraws that provider before refusing new work while accepted runs
+ * drain; stop drains/cancels the owned pipeline and leaves durable phase
  * checkpoints recoverable. */
 export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDependencies):MemoryPhasePipelinePlatform {
   let phase:'created'|'preparing'|'prepared'|'active'|'quiescing'|'stopped'='created';
-  let pipeline:MemoryPipeline|undefined,reviews:MemoryReviewCache|undefined,continuations:MemoryOwnerContinuationPort|undefined,closing:Promise<void>|undefined;
-  let disposeQuestions:(()=>void)|undefined,delegation:ReturnType<typeof registerMemoryDelegation>|undefined,delegationDependencies:MemoryPhaseDelegationDependencies|undefined;
+  let pipeline:MemoryPipeline|undefined,continuations:MemoryOwnerContinuationPort|undefined,closing:Promise<void>|undefined;
+  let disposeQuestions:(()=>void)|undefined;
   let stopTimer:(()=>void)|undefined,draining=false;
   const mounted=new WeakSet<FastifyInstance>();
   const clearPoll=()=>{stopTimer?.();stopTimer=undefined;};
@@ -127,19 +100,19 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
     });
   };
   const readable=()=>{
-    if(!pipeline||!reviews||!continuations||phase==='created'||phase==='stopped')throw unavailable();
-    return {pipeline,reviews,continuations};
+    if(!pipeline||!continuations||phase==='created'||phase==='stopped')throw unavailable();
+    return {pipeline,continuations};
   };
   const active=()=>{
     if(phase!=='active')throw unavailable();
     return readable();
   };
   const runReview:MemoryPhaseReview=(input,result,strategy,draftOrigin,recipe)=>{
-    const {reviews:pipelineReviews}=readable();
+    readable();
     return reviewMemory(input,result,dependencies.review.query,{
       draftOrigin,strategy,recipe,deletions:dependencies.review.deletions,
       prepareReviewRequest:dependencies.review.prepareReviewRequest,
-      cache:pipelineReviews,snapshot:dependencies.review.snapshot?()=>dependencies.review.snapshot!(input,result):undefined,
+      snapshot:dependencies.review.snapshot?()=>dependencies.review.snapshot!(input,result):undefined,
       taskInstructions:dependencies.review.taskInstructions,
     });
   };
@@ -147,18 +120,12 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
     active();
     return runReview(input,result,strategy,draftOrigin,recipe);
   };
-  const registerDelegation=()=>{
-    if(delegation||!delegationDependencies||phase!=='active'||!pipeline)return;
-    delegation=registerMemoryDelegation({...delegationDependencies,pipeline});
-  };
   const close=()=>closing??=(async()=>{
-    const owned=pipeline,stoppingDelegation=delegation,withdrawQuestions=disposeQuestions;
+    const owned=pipeline,withdrawQuestions=disposeQuestions;
     const errors:unknown[]=[];
     phase='stopped';clearPoll();
-    pipeline=undefined;continuations=undefined;disposeQuestions=undefined;delegation=undefined;delegationDependencies=undefined;
-    reviews?.clear();reviews=undefined;
+    pipeline=undefined;continuations=undefined;disposeQuestions=undefined;
     try{withdrawQuestions?.();}catch(error){errors.push(error);}
-    if(stoppingDelegation)try{await stoppingDelegation.close();}catch(error){errors.push(error);}
     if(owned)try{await owned.close();}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors,'Memory phase pipeline disposal failed');
   })().finally(()=>{closing=undefined;});
@@ -166,14 +133,8 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
   const platform:MemoryPhasePipelinePlatform=Object.freeze({
     port,
     get pipeline(){return readable().pipeline;},
-    get reviews(){return readable().reviews;},
     get ownerContinuations(){return readable().continuations;},
     review,
-    attachDelegation(value:MemoryPhaseDelegationDependencies){
-      if(delegationDependencies||delegation)throw unavailable();
-      delegationDependencies=value;
-      try{registerDelegation();}catch(error){delegationDependencies=undefined;throw error;}
-    },
     routes(app:FastifyInstance,routes:Omit<MemoryRuntimeRouteDependencies,'pipeline'|'readable'|'writable'>){
       if(mounted.has(app))throw new StoreError('Memory runtime routes are already installed',409);
       if(phase==='created'||phase==='stopped')throw unavailable();
@@ -188,12 +149,11 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
       if(phase!=='created'&&phase!=='stopped')throw unavailable();
       phase='preparing';
       try{
-        const cache=new MemoryReviewCache();
         const owned=new MemoryPipeline({...dependencies.pipeline,phases:{...dependencies.pipeline.phases,review:runReview}});
-        reviews=cache;pipeline=owned;continuations=createMemoryOwnerContinuations(owned);
+        pipeline=owned;continuations=createMemoryOwnerContinuations(owned);
         phase='prepared';
       }catch(error){
-        reviews?.clear();reviews=undefined;pipeline=undefined;continuations=undefined;phase='stopped';
+        pipeline=undefined;continuations=undefined;phase='stopped';
         throw error;
       }
     },
@@ -207,7 +167,6 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
           materials:dependencies.materials,store:dependencies.pipeline.store,query:dependencies.review.query,
         });
         phase='active';
-        registerDelegation();
         startPoll();
       }catch(error){
         phase='quiescing';
@@ -230,18 +189,3 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
   return platform;
 }
 export type MemoryPhasePipeline=ReturnType<typeof createMemoryPhasePipeline>;
-
-export function createMemoryPhasePipelineFactory(platform:MemoryPhasePipelinePlatform,onStarted?:(bindings:MemoryPhasePipelineBindings)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:()=>platform.prepare(),
-      start(){
-        platform.start();
-        const bindings={phase:context.provide(memoryPhasePipelineContribution.id,centralServices.memoryPhase,platform.port)};
-        onStarted?.(bindings);
-      },
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),stop:(reason:StopReason)=>platform.stop(reason),dispose:platform.dispose,
-    };
-  };
-}

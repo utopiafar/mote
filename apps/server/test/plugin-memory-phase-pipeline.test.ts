@@ -4,20 +4,14 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {PluginHost} from '@mote/plugin-host';
 import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
-import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
-import {centralServices,checkCentralServiceDeclarations} from '../src/plugins/central-contracts.js';
-import {
-  createMemoryPhasePipeline,createMemoryPhasePipelineFactory,memoryPhasePipelineContribution,
-  memoryPhasePipelineDeclaration,type MemoryPhasePipelineBindings,type MemoryPhasePipelineOptions,
-} from '../src/plugins/memory-phase-pipeline.js';
+import {createMemoryPhasePipeline,type MemoryPhasePipelineOptions} from '../src/plugins/memory-phase-pipeline.js';
 
 const config={owner:'models' as const,fingerprint:'generated-fixed-pin',revision:1,profileId:'generated-profile',provider:'generated',model:'generated-model'};
 
@@ -60,7 +54,6 @@ test('local publication consumes the exact range, required admission, fixed pin 
   assert.equal(memory.reviewReceipt?.decision,'independent');
   assert.equal(memory.reviewReceipt?.draftRunId,'generated-extract');
   assert.equal(memory.reviewReceipt?.reviewRunId,'generated-independent-review');
-  assert.equal(platform.reviews.get('generated-missing'),undefined);
 });
 
 test('quiesce refuses new reviews, stop fences a held review, re-enable resumes the fixed pin and restart keeps the accepted result',async t=>{
@@ -108,25 +101,4 @@ test('quiesce refuses new reviews, stop fences a held review, re-enable resumes 
   assert.equal(saved.reviewReceipt?.decision,'independent');
   assert.equal(saved.reviewReceipt?.reviewRunId,'generated-review');
   assert.equal((await platform.pipeline.get(late.id)).batches[0]!.configuration?.fingerprint,config.fingerprint);
-});
-
-test('the host factory provides the phase port and releases it on quiesce/stop',async t=>{
-  const {store,record}=await source(t),memories=new MemoryStore(store),engine=new ExecutionEngine(store);
-  t.after(()=>engine.close());
-  const platform=createMemoryPhasePipeline({pipeline:phaseOptions(store,memories,engine,async()=>resultFor(record,'generated-extract')),review:{query:reviewed(memories,record,'generated-review'),deletions:memories.deletions}});
-  const issues=checkCentralServiceDeclarations(
-    [{service:{id:memoryPhasePipelineContribution.provides[0].id,apiVersion:memoryPhasePipelineContribution.provides[0].apiVersion},provider:{scope:{host:{kind:'central',id:'generated'},packageId:'mote.memory-phase-pipeline',installationId:'generated',instanceId:'memory-phase-pipeline',activationId:'generated'},contributionId:memoryPhasePipelineContribution.id}}],
-    [{consumer:'mote.memory',service:{id:centralServices.memoryPhase.id,apiVersion:centralServices.memoryPhase.apiVersion}}]);
-  assert.deepEqual(issues,[]);
-  const host=new PluginHost({kind:'central',id:'generated-memory-phase-host'});
-  t.after(()=>host.close());
-  let bindings:MemoryPhasePipelineBindings|undefined;
-  const handle=await host.install({identity:{host:host.identity,packageId:'mote.memory-phase-pipeline',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},contributions:[memoryPhasePipelineDeclaration],factory:createMemoryPhasePipelineFactory(platform,value=>{bindings=value;})});
-  const lease=await host.acquire(centralServices.memoryPhase,bindings!.phase);
-  assert.ok(lease.value.pipeline instanceof MemoryPipeline);
-  await handle.quiesce('upgrade');
-  assert.throws(()=>lease.value.pipeline.create({evidenceIds:[record.id]}),{statusCode:503});
-  await handle.close('disabled');
-  assert.throws(()=>lease.value.pipeline,{code:'dependency_unavailable'});
-  await lease.release();
 });

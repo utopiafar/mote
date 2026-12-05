@@ -67,8 +67,8 @@ if(mode==='seed'){
  const prototype=MaterialMemoryWork.prototype as unknown as {rejoinResumed:(...args:unknown[])=>void};
  const rejoin=prototype.rejoinResumed;
  prototype.rejoinResumed=function(...args){rejoins++;return rejoin.apply(this,args);};
- const drain=MaterialMemoryWork.prototype.drainPlanned;
- MaterialMemoryWork.prototype.drainPlanned=async function(...args){
+ const drain=MaterialMemoryWork.prototype.drainBounded;
+ MaterialMemoryWork.prototype.drainBounded=async function(...args){
   const began=performance.now(),cpu=process.cpuUsage();insideDrain++;
   try{return await drain.apply(this,args);}finally{
    insideDrain--;drains++;

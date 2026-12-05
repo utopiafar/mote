@@ -10,7 +10,6 @@ import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline,type MemoryPipelineOptions} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
-import {MemoryExtractionDrafts} from '../src/memory-extraction-drafts.js';
 
 async function fixture(t:TestContext){
  const directory=mkdtempSync(join(tmpdir(),'mote-draft-recovery-'));let store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
@@ -34,7 +33,7 @@ test('review timeout resumes a validated draft across a vault restart without sp
  await f.restart();f.succeed();const done=await f.pipeline.retry(job.id);
  assert.equal(done.status,'completed');assert.equal(done.totalBatches,1);assert.deepEqual(f.counts(),{extracts:1,reviews:2});
  const memory=f.memories.get(done.memoryIds[0]);assert.equal(memory.status,'published');assert.equal(memory.reviewReceipt?.draftRunId,'extraction-1');assert.equal(memory.reviewReceipt?.decision,'independent');
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,1);
 });
 
 test('changed model configuration discards the saved draft before explicit retry',async t=>{
@@ -52,23 +51,14 @@ test('shutdown during review resumes only review; a late old response cannot wri
  await held.entered;assert.equal(f.memories.list().length,0);f.succeed();await f.restart();await running;
  const done=await f.pipeline.run(job.id);assert.equal(done.status,'completed');assert.deepEqual(f.counts(),{extracts:1,reviews:2});
  held.release();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.memories.list().length,1);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,1);
 });
 
-test('draft storage is bounded, included in vault accounting, and never duplicates usage receipts',async t=>{
- const f=await fixture(t),drafts=new MemoryExtractionDrafts(f.store,8192,2),ids=[0,1,2].map(()=>f.pipeline.create({evidenceIds:f.ids}).batches[0].id);
- const before=f.store.logicalBytes(),json=JSON.stringify({answer:f.draft.answer,citations:f.draft.citations,runId:f.draft.runId,trace:[]});
- drafts.put(ids[0],'a',f.draft);assert.equal(f.store.logicalBytes()-before,Buffer.byteLength(json));
- drafts.put(ids[1],'b',f.draft);drafts.put(ids[2],'c',f.draft);assert.equal(drafts.get(ids[0],'a'),undefined);assert.ok(drafts.get(ids[2],'c'));
- assert.equal(drafts.get(ids[1],'changed-policy'),undefined);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,1);
- drafts.put(ids[2],'c',{...f.draft,answer:'x'.repeat(8193)});assert.equal(drafts.get(ids[2],'c'),undefined);assert.equal(f.store.logicalBytes(),before);
-});
-
-for(const mutation of ['delete','revise','cancel'] as const)test(`${mutation} purges private draft text and cannot publish it`,async t=>{
+for(const mutation of ['delete','revise','cancel'] as const)test(`${mutation} purges private phase output text and cannot publish it`,async t=>{
  const f=await fixture(t),job=f.pipeline.create({evidenceIds:f.ids});await f.pipeline.run(job.id);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,1);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,1);
  if(mutation==='delete')f.store.delete(f.ids[1]);
  else if(mutation==='revise')await f.sources.upsert('generated',{externalId:'two',revision:'2',text:'A corrected generated record.',observedAt:'2026-09-02T00:00:00Z',kind:'file',layer:'original'});
  else f.pipeline.cancel(job.id);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);assert.equal(f.memories.list().length,0);
+ assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);assert.equal(f.memories.list().length,0);
 });

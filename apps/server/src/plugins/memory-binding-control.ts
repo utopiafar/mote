@@ -1,6 +1,4 @@
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {MemoryBindingView,MemoryModuleBinding,MemoryPlanView} from '@mote/shared';
 import {createMemoryControl,type MemoryControl} from '../memory-control.js';
 import type {MemoryAutomation} from '../memory-automation.js';
@@ -8,7 +6,7 @@ import type {MemoryLifecycle} from '../memory-lifecycle.js';
 import type {MemoryPipeline} from '../memory-pipeline.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
-import {centralServices,type MemoryBindingControl} from './central-contracts.js';
+import type {MemoryBindingControl} from './central-contracts.js';
 
 const builtinModules:MemoryModuleBinding[]=[['extract','Mote extraction'],['review','Mote independent review'],['integrate','Mote integration'],['repository','Mote repository'],['retrieval','Mote retrieval']].map(([stage,name])=>({stage:stage as MemoryModuleBinding['stage'],id:'mote.'+stage,name:name!,state:'verified'}));
 const builtinPlan:MemoryPlanView={id:'mote.builtin',name:'Mote',mode:'modules',modules:builtinModules,capabilities:[],available:true,allowedActions:[]};
@@ -27,20 +25,6 @@ export function builtinMemoryBindingView(automation:Pick<MemoryAutomation,'view'
   };
 }
 
-/** Owns the built-in Memory binding view and the local control projections that
- * pause/resume/stop consume on MemoryAutomation. */
-export const memoryBindingControlContribution={
-  id:'memory-binding-control',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryRecords.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryAdmission.id,version:'1.0.0'},
-  ],
-  provides:[{kind:'service',id:centralServices.memoryBindingControl.id,apiVersion:centralServices.memoryBindingControl.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const memoryBindingControlDeclaration={id:memoryBindingControlContribution.id,apiVersion:'1'} as const;
-export const memoryBindingControlReplacement='hot' as const;
-
 export interface MemoryBindingControlDependencies {
   readonly store:Pick<Store,'db'>;
   readonly automation:MemoryAutomation;
@@ -51,10 +35,6 @@ export interface MemoryBindingControlRuntime {
   readonly executor:Pick<ExecutionEngine,'isActiveStep'|'deferLocalEffects'>;
   readonly pipeline:()=>Pick<MemoryPipeline,'cancel'>;
   readonly lifecycle:()=>Pick<MemoryLifecycle,'view'|'cancel'|'resumeAutomaticBacklog'|'revokeAutomaticRounds'|'automaticAdmission'>;
-}
-
-export interface MemoryBindingControlBindings {
-  readonly bindings:ServiceBinding;
 }
 
 export interface MemoryBindingControlPlatform extends PluginLifecycle {
@@ -129,18 +109,3 @@ export function createMemoryBindingControl(dependencies:MemoryBindingControlDepe
   return platform;
 }
 export type MemoryBindingControlService=ReturnType<typeof createMemoryBindingControl>;
-
-export function createMemoryBindingControlFactory(platform:MemoryBindingControlPlatform,onStarted?:(bindings:MemoryBindingControlBindings)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:platform.prepare,
-      start(){
-        platform.start();
-        const bindings=context.provide(memoryBindingControlContribution.id,centralServices.memoryBindingControl,platform.port);
-        onStarted?.({bindings});
-      },
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),stop:(reason:StopReason)=>platform.stop(reason),dispose:platform.dispose,
-    };
-  };
-}

@@ -2,42 +2,35 @@ import {testScope} from './fixtures/plugin-scope.js';
 import {fixtureMemoryCapacity} from './fixtures/memory-planning.js';
 import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AgentProviderError,ContextToolError,type QueryInput} from '@mote/agent';
-import {ProviderFailure,type QueryResult} from '@mote/shared';
-import {retainFailureContext} from '../src/execution-failures.js';
-import {ActivityProjection} from '../src/activity.js';
+import type {QueryInput} from '@mote/agent';
+import type {QueryResult} from '@mote/shared';
 import {Operations} from '../src/operations.js';
-import {OwnerQuestions} from '../src/owner-questions.js';
-import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
+import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 import {MemoryStore} from '../src/memory.js';
-import {MaterialMemoryWork,type MemoryWorkCandidate} from '../src/material-memory-work.js';
+import {MaterialMemoryWork} from '../src/material-memory-work.js';
 import {MemoryPipeline,type MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {DelegationRuntime} from '../src/delegation-runtime.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {registerMemoryDelegation} from '../src/memory-delegation.js';
 import {reviewMemory} from '../src/memory-review.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
-import type {MemoryFeedbackRequest} from '../src/memory-feedback.js';
 import {MemoryPhaseOutputs} from '../src/memory-phase-outputs.js';
 
 type ModelWork={members:MemoryWorkMember[];contextMembers?:MemoryWorkMember[]};
 const modelWork=(input:Pick<QueryInput,'taskContext'>)=>input.taskContext!.memoryWork as ModelWork;
-type FixtureMode='resolved'|'unresolved'|'outside'|'context-candidate'|'planner-transient'|'planner-unknown'|'planner-crash';
+type FixtureMode='resolved'|'unresolved'|'outside'|'context-candidate';
 const observedAt='2026-09-01T00:00:00Z';
 
-/** Generated models use the production authority channel, planner and product
- * executor. Only the responses are fixtures; no private archive is opened. */
 async function fixture(t:TestContext,mode:FixtureMode='resolved',targets=1){
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-feedback-'));
- const extraction:MemoryPipelineQuery[]=[],reviews:QueryInput[]=[],feedback:MemoryFeedbackRequest[]=[];
- let planning=0,activeModels=0,maxActiveModels=0,backgroundId='',outsideId='',failNextApply=false;
- let store!:Store,sources!:SourceStore,materials!:MaterialStore,memories!:MemoryStore,engine!:ExecutionEngine,work!:MaterialMemoryWork,runtime!:DelegationRuntime,sourcePipelines!:SourcePipelineRuntime,pipeline!:MemoryPipeline,adapter!:ReturnType<typeof registerMemoryDelegation>;
+ const extraction:MemoryPipelineQuery[]=[],reviews:QueryInput[]=[];
+ let activeModels=0,maxActiveModels=0,backgroundId='',outsideId='',failNextApply=false;
+ let store!:Store,sources!:SourceStore,materials!:MaterialStore,memories!:MemoryStore,engine!:ExecutionEngine,work!:MaterialMemoryWork,sourcePipelines!:SourcePipelineRuntime,pipeline!:MemoryPipeline;
  const runModel=async<T>(action:()=>Promise<T>|T)=>{activeModels++;maxActiveModels=Math.max(maxActiveModels,activeModels);try{return await action();}finally{activeModels--;}};
  const output=(input:Pick<QueryInput,'taskContext'>,runId:string):QueryResult=>{
   const current=modelWork(input),hasContext=Boolean(current.contextMembers?.length),needs=current.members.some(member=>member.id!==backgroundId)&&(mode==='unresolved'||mode==='outside'||!hasContext);
@@ -49,39 +42,15 @@ async function fixture(t:TestContext,mode:FixtureMode='resolved',targets=1){
   store=new Store(directory);sources=new SourceStore(store);materials=new MaterialStore(store);
   memories=new MemoryStore(store,ids=>[...store.evidence(ids),...materials.evidence(ids)],id=>store.isCurrentEvidence(id)||materials.isCurrentEvidence(id));
   engine=new ExecutionEngine(store);work=new MaterialMemoryWork(store,materials);
-  runtime=new DelegationRuntime(store,engine,{autoPump:false,concurrency:()=>1});sourcePipelines=new SourcePipelineRuntime(store,materials,[],testScope(t),engine,work);await sourcePipelines.ready;
+  sourcePipelines=new SourcePipelineRuntime(store,materials,[],testScope(t),engine,work);await sourcePipelines.ready;
   pipeline=new MemoryPipeline({store,memories,executor:engine,concurrency:()=>1,batchCharacters:256,requireAdmission:true,admission:{automaticAllowed:job=>work.authorized(job),materialInput:(ref,required)=>materials.input(ref,required),materialRequirements:()=>['material'],materialAllowedForMemory:()=>true},models:{configured:()=>true,model:()=> 'generated'},phases:{query:input=>runModel(()=>{extraction.push(input);return output(input,'generated-extraction-'+extraction.length);}),review:(input,draft)=>reviewMemory(input,draft,next=>runModel(()=>{reviews.push(next);return output(next,'generated-review-'+reviews.length);}))}});
   const enqueue=engine.enqueue.bind(engine);
   engine.enqueue=(operationId,kind,input,options)=>{
    if(failNextApply&&kind==='memory.batch'&&Number(store.db.prepare("SELECT json_extract(json,'$.replanRound') round FROM memory_batches WHERE id=?").get(String(input.batchId))?.round)>0){failNextApply=false;throw new Error('Generated interruption before feedback children are committed');}
    return enqueue(operationId,kind,input,options);
   };
-  adapter=registerMemoryDelegation({runtime,pipeline,work,sourcePipelines,query:input=>runModel(async()=>{
-   assert.ok(input.hostControlChannel,'the model receives the production host authority channel');
-   assert.equal(input.hostRetrieval,'none','planning cannot silently read the archive');
-   const capabilities=await input.hostControlChannel.execute('delegation_capabilities',{});
-   if(input.traceContext?.phase==='feedback-planning'){
-    const request=(input.taskContext!.memoryWork as {feedback:MemoryFeedbackRequest}).feedback;
-    feedback.push(structuredClone(request));assert.match(JSON.stringify(capabilities.data),/memory\.feedback-group/);assert.match(JSON.stringify(capabilities.data),/memory\.feedback-stop/);
-    if(mode==='planner-transient'||mode==='planner-unknown'||mode==='planner-crash')throw retainFailureContext(mode==='planner-transient'?new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:0}):mode==='planner-unknown'?new AgentProviderError():new Error('Generated private original and credential must never enter the failure receipt'),{runId:'generated-feedback-failed-'+feedback.length,phase:'feedback-planning'});
-    const background=request.authorized.find(member=>member.id===backgroundId);assert.ok(background);
-    assert.ok(request.authorized.every(member=>member.id!==outsideId));
-    if(mode==='outside'){
-     await assert.rejects(input.hostControlChannel.execute('delegation_submit',{units:[{id:'outside',capabilityId:'memory.feedback-group',title:'Invalid outside context',goal:'Try an unauthorized original',input:{memberKeys:request.targets.map(member=>member.key),contextKeys:[sha256('generated-outside-range')],instruction:'Read the ungranted original'}}]}),error=>error instanceof ContextToolError&&error.code==='invalid_delegation_arguments'&&error.message==='Unit input contract rejected');
-     await input.hostControlChannel.execute('delegation_submit',{units:[{id:'stop',capabilityId:'memory.feedback-stop',title:'Context needs owner input',goal:'Keep missing background explicit',input:{reason:'The requested generated original is outside this job authorization.'}}]});
-    }else{
-     await input.hostControlChannel.execute('delegation_submit',{units:request.targets.map((member,index)=>({id:'target-'+index,capabilityId:'memory.feedback-group',title:'Inspect generated target '+index,goal:'Resolve only this unfinished target',input:{memberKeys:[member.key],contextKeys:[background.key],instruction:'Use the authorized background to inspect the target, retaining its independent provenance.'}}))});
-    }
-   }else{
-    planning++;assert.match(JSON.stringify(capabilities.data),/memory\.package/);
-    const catalog=(input.taskContext!.memoryWork as {catalog:MemoryWorkCandidate[]}).catalog;
-    const ordered=[...catalog].sort((a,b)=>a.title.localeCompare(b.title));
-    await input.hostControlChannel.execute('delegation_submit',{units:[{id:'package',capabilityId:'memory.package',title:'Generated complete package',goal:'Inspect every generated original',input:{members:ordered.map(member=>member.key),instruction:'Preserve all independently authorized sources.'}}]});
-   }
-   return {runId:'generated-planner-'+(planning+feedback.length),answer:'The bounded plan was submitted.',citations:[],trace:[]};
-  })});
  };
- const detach=async()=>{await engine.close();await adapter.close();await runtime.close();await pipeline.close();await sourcePipelines.close();store.close();};
+ const detach=async()=>{await engine.close();await pipeline.close();await sourcePipelines.close();store.close();};
  await attach();
  sources.register({id:'generated',name:'Generated fixture originals',kind:'custom',deviceId:'generated',platform:'import'});
  for(let index=0;index<=targets+1;index++){
@@ -93,81 +62,44 @@ async function fixture(t:TestContext,mode:FixtureMode='resolved',targets=1){
   store.db.exec('BEGIN IMMEDIATE');work.inputs.receive({sourceId:'generated',inputKey:'raw-'+index});store.db.exec('COMMIT');work.observe(material.id,['material'],{inputKey:'raw-'+index,change:'source'});
  }
  t.after(async()=>{await detach();rmSync(directory,{recursive:true,force:true});});
- return {get store(){return store;},get engine(){return engine;},get pipeline(){return pipeline;},get runtime(){return runtime;},get memories(){return memories;},extraction,reviews,feedback,get backgroundId(){return backgroundId;},get outsideId(){return outsideId;},counts:()=>({planning,feedback:feedback.length,extraction:extraction.length,reviews:reviews.length,maxActiveModels}),
+ return {get store(){return store;},get engine(){return engine;},get pipeline(){return pipeline;},get memories(){return memories;},extraction,reviews,get backgroundId(){return backgroundId;},get outsideId(){return outsideId;},counts:()=>({extraction:extraction.length,reviews:reviews.length,maxActiveModels}),
   async start(){assert.equal(await sourcePipelines.drainMemory(pipeline,true),1);const job=pipeline.list()[0];assert.ok(job);return pipeline.run(job.id);},
   interruptNextApply(){failNextApply=true;},
   async restart(){await detach();await attach();},
   phaseCheckpoints(batchId:string){const outputs=new MemoryPhaseOutputs(store,engine);return store.db.prepare('SELECT step_id,phase,input_hash,output_hash FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(batchId).map(row=>({...row,state:engine.get(String(row.step_id))!.state,output:outputs.read<any>(String(row.step_id),String(row.input_hash))}));},
   checkpoints(){return store.db.prepare('SELECT key,evidence_id FROM memory_checkpoints ORDER BY key').all();},
-  async settle(){for(let count=0;count<40;count++){await runtime.tick();if(runtime.list().every(owner=>['succeeded','failed','blocked','stale','cancelled'].includes(owner.status)))return;await new Promise(resolve=>setTimeout(resolve,50));}throw Error('Generated delegated feedback did not settle');},
  };
 }
 
-test('production feedback adapter regroups unfinished targets and reads authorized completed background without repeating coverage',{timeout:20000},async t=>{
- const f=await fixture(t,'resolved',2),done=await f.start();await f.settle();
- assert.equal(done.status,'completed');assert.deepEqual(f.counts(),{planning:0,feedback:1,extraction:4,reviews:4,maxActiveModels:1});
- assert.equal(f.feedback[0].targets.length,2);assert.equal(f.feedback[0].round,1);assert.equal(f.feedback[0].authorized.length,3);
+test('deterministic feedback regroups unfinished targets and reads authorized completed background without extra planning models',{timeout:20000},async t=>{
+ const f=await fixture(t,'resolved',2),done=await f.start();
+ assert.equal(done.status,'completed');assert.deepEqual(f.counts(),{extraction:3,reviews:3,maxActiveModels:1});
  const background=done.batches.find(batch=>!batch.supersededBy&&batch.coverage?.some(member=>member.id===f.backgroundId));assert.equal(background?.attempts,1);
- const parent=done.batches.find(batch=>batch.supersededBy);assert.equal(parent?.supersededBy?.length,2);
- const children=done.batches.filter(batch=>batch.replanRound===1);assert.equal(children.length,2);
- for(const batch of children){assert.equal(batch.coverage?.length,1);assert.ok(batch.coverage!.every(member=>member.id!==f.backgroundId));assert.equal(batch.contextRanges?.length,1);assert.equal(batch.contextRanges![0].id,f.backgroundId);assert.ok(batch.reviewReceipt?.reviewRunId);}
- const withBackground=f.extraction.filter(input=>Boolean(modelWork(input).contextMembers?.length));assert.equal(withBackground.length,2);
- for(const input of withBackground){assert.equal(input.evidenceRanges.length,2);assert.equal(modelWork(input).members.length,1);assert.equal(modelWork(input).contextMembers?.length,1);const reviewed=f.reviews.find(review=>review.traceContext?.batchId===input.traceContext?.batchId);assert.deepEqual(reviewed?.evidenceRanges,input.evidenceRanges);}
+ const parent=done.batches.find(batch=>batch.supersededBy);assert.equal(parent?.supersededBy?.length,1);
+ const children=done.batches.filter(batch=>batch.replanRound===1);assert.equal(children.length,1);
+ assert.equal(children[0].coverage?.length,2);assert.ok(children[0].coverage!.every(member=>member.id!==f.backgroundId));assert.equal(children[0].contextRanges?.length,1);assert.equal(children[0].contextRanges![0].id,f.backgroundId);assert.ok(children[0].reviewReceipt?.reviewRunId);
+ const withBackground=f.extraction.filter(input=>Boolean(modelWork(input).contextMembers?.length));assert.equal(withBackground.length,1);
+ assert.equal(withBackground[0].evidenceRanges.length,3);assert.equal(modelWork(withBackground[0]).members.length,2);assert.equal(modelWork(withBackground[0]).contextMembers?.length,1);
+ const reviewed=f.reviews.find(review=>review.traceContext?.batchId===withBackground[0].traceContext?.batchId);assert.deepEqual(reviewed?.evidenceRanges,withBackground[0].evidenceRanges);
  assert.equal(f.checkpoints().length,3);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE job_id=?').get(done.id)!.n,3);
  const checkpointSnapshot=f.checkpoints(),counts=f.counts();await f.pipeline.run(done.id);assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpointSnapshot);
- assert.ok(f.runtime.list().find(owner=>owner.profileId==='memory.feedback')?.units.every(unit=>Boolean(unit.artifactId)));
 });
 
-test('two unresolved feedback rounds wait for input and cannot repeat completed siblings or reset the bound',{timeout:20000},async t=>{
- const f=await fixture(t,'unresolved'),done=await f.start();await f.settle();
- assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'memory_context_required');assert.deepEqual(f.feedback.map(request=>request.round),[1,2]);
- const target=done.batches.find(batch=>!batch.supersededBy&&batch.replanRound===2);assert.equal(target?.coverage?.[0].state,'needs_context');assert.equal(target?.errorCode,'memory_context_required');
+test('unresolved feedback stops once no new authorized context exists without repeating identical pairs',{timeout:20000},async t=>{
+ const f=await fixture(t,'unresolved'),done=await f.start();
+ assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'memory_context_required');
+ const target=done.batches.find(batch=>!batch.supersededBy&&batch.replanRound===1);assert.equal(target?.coverage?.[0].state,'needs_context');assert.equal(target?.errorCode,'memory_context_required');
  assert.equal(f.checkpoints().length,1);assert.equal(f.checkpoints()[0].evidence_id,f.backgroundId);assert.equal(f.extraction.filter(input=>modelWork(input).members.some(member=>member.id===f.backgroundId)).length,1);
  const counts=f.counts(),checkpoints=f.checkpoints();await f.pipeline.run(done.id);await f.pipeline.retry(done.id);assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpoints);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_feedback_plans WHERE job_id=?').get(done.id)!.n,2);
 });
 
-for(const [mode,calls,code] of [['planner-transient',3,'provider_network'],['planner-unknown',1,'provider_failed'],['planner-crash',1,'memory_feedback_planner_failed']] as const)test(`${mode} preserves completed siblings and reports internal failure through progress and restart`,{timeout:20000},async t=>{
- const f=await fixture(t,mode),done=await f.start();await f.settle();
- assert.equal(done.status,'failed');assert.equal(done.errorCode,'memory_feedback_planning_failed');assert.equal(f.feedback.length,calls);assert.equal(done.completedBatches,1);assert.equal(done.failedBatches,1);assert.equal(done.pendingBatches,0);assert.equal(f.checkpoints().length,1);
- const planner=f.runtime.list().find(work=>work.profileId==='memory.feedback')!;assert.equal(planner.status,'failed');assert.equal(planner.units.length,0);assert.equal(planner.planningComplete,undefined);assert.equal(planner.failureReceipt?.code,code);assert.equal(planner.failureReceipt?.attempt,calls);assert.equal(planner.failureReceipt?.jobId,done.id);assert.equal(planner.failureReceipt?.phase,'feedback-planning');assert.equal(planner.failureReceipt?.runId,'generated-feedback-failed-'+calls);
- const receipt=done.failureReceipt!;assert.equal(receipt.causeCode,code);assert.equal(receipt.causeState,'failed');assert.equal(receipt.workId,planner.id);assert.equal(receipt.runId,planner.failureReceipt?.runId);assert.ok(receipt.causeStepId);assert.doesNotMatch(JSON.stringify(receipt),/private original|credential|Generated target|model request failed/);
- const activity=new ActivityProjection(f.store,new Operations(f.store)),card=activity.detail('memory:'+done.id);assert.equal(card.state,'failed');assert.ok(card.branches.every(branch=>branch.state!=='needs_input'));if(card.progress.mode==='determinate')assert.equal(card.progress.needsInput,0);
- const checkpoint=f.checkpoints(),counts=f.counts();await f.pipeline.run(done.id);assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpoint);
- await f.restart();const reopened=f.pipeline.get(done.id);assert.equal(reopened.status,'failed');assert.deepEqual(reopened.failureReceipt,receipt);assert.deepEqual(f.checkpoints(),checkpoint);assert.deepEqual(f.counts(),counts);
-});
-
-test('startup terminalizes only a proven legacy planner failure without replaying its pinned work',{timeout:20000},async t=>{
- const f=await fixture(t,'planner-transient'),done=await f.start();await f.settle();const leaf=done.batches.find(batch=>batch.status==='failed')!,pins=done.configuration,checkpoints=f.checkpoints(),counts=f.counts();
- // Recreate exactly the old projection after the native coordinator exhausted
- // three attempts, with zero proposals and no actual owner question.
- f.store.db.prepare("UPDATE execution_steps SET state='blocked',error='memory_context_required' WHERE id=?").run(leaf.id);
- f.store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','failed','$.errorCode','memory_context_required') WHERE id=?").run(leaf.id);
- f.store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','waiting_for_input','$.errorCode','memory_context_required') WHERE id=?").run(done.id);
- await f.restart();const migrated=f.pipeline.get(done.id);assert.equal(migrated.status,'failed');assert.equal(migrated.errorCode,'memory_feedback_planning_failed');assert.equal(migrated.batches.find(batch=>batch.id===leaf.id)?.attempts,leaf.attempts);assert.deepEqual(migrated.configuration,pins);assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpoints);
- await f.restart();assert.equal(f.pipeline.get(done.id).status,'failed');assert.deepEqual(f.counts(),counts);
-});
-
-test('startup keeps an accepted semantic context stop and never invents a failed planner',{timeout:20000},async t=>{
- const f=await fixture(t,'outside'),done=await f.start();await f.settle();const counts=f.counts(),checkpoints=f.checkpoints();await f.restart();assert.equal(f.pipeline.get(done.id).status,'waiting_for_input');assert.equal(f.pipeline.get(done.id).errorCode,'memory_context_required');assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpoints);
-});
-
-test('a durable open owner question prevents legacy failure migration',{timeout:20000},async t=>{
- const f=await fixture(t,'planner-unknown'),done=await f.start();await f.settle();const leaf=done.batches.find(batch=>batch.status==='failed')!,counts=f.counts();new OwnerQuestions(f.store);
- f.store.db.prepare("INSERT INTO owner_questions VALUES(?,?,?,?,?)").run('generated-question','generated-identity',observedAt,observedAt,JSON.stringify({operationId:'memory:'+done.id,state:'open'}));
- f.store.db.prepare("UPDATE execution_steps SET state='blocked',error='memory_context_required' WHERE id=?").run(leaf.id);
- f.store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','failed','$.errorCode','memory_context_required') WHERE id=?").run(leaf.id);
- f.store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','waiting_for_input','$.errorCode','memory_context_required') WHERE id=?").run(done.id);
- await f.restart();assert.equal(f.pipeline.get(done.id).status,'waiting_for_input');assert.equal(f.engine.get(leaf.id)?.state,'blocked');assert.deepEqual(f.counts(),counts);
-});
-
-test('the real control channel rejects outside background and a stop proposal preserves the missing input',{timeout:20000},async t=>{
- const f=await fixture(t,'outside'),done=await f.start();await f.settle();
- assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'memory_context_required');assert.equal(f.feedback.length,1);assert.equal(done.batches.filter(batch=>batch.replanRound).length,0);
- const owner=f.runtime.list().find(owner=>owner.profileId==='memory.feedback');assert.deepEqual(owner?.units.map(unit=>unit.capabilityId),['memory.feedback-stop']);
+test('outside background references wait for input without granting or reading another original',{timeout:20000},async t=>{
+ const f=await fixture(t,'outside'),done=await f.start();
+ assert.equal(done.status,'waiting_for_input');assert.equal(done.errorCode,'memory_context_required');assert.equal(done.batches.filter(batch=>batch.replanRound).length,0);
  const unresolved=done.batches.find(batch=>batch.coverage?.some(member=>member.state==='needs_context'));assert.deepEqual(unresolved?.coverage?.[0].contextRefs,['capture:'+f.outsideId]);
  assert.ok([...f.extraction,...f.reviews].every(input=>!input.evidenceIds?.includes(f.outsideId)));assert.equal(f.checkpoints().length,1);assert.equal(f.memories.list().length,0);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations').get()!.n,2,'feedback cannot mint an authorization for the third original');
+ const counts=f.counts(),checkpoints=f.checkpoints();await f.restart();assert.equal(f.pipeline.get(done.id).status,'waiting_for_input');assert.equal(f.pipeline.get(done.id).errorCode,'memory_context_required');assert.deepEqual(f.counts(),counts);assert.deepEqual(f.checkpoints(),checkpoints);
 });
 
 test('background-only candidates cannot be committed as new target memories',{timeout:20000},async t=>{
@@ -175,22 +107,77 @@ test('background-only candidates cannot be committed as new target memories',{ti
  assert.equal(done.status,'failed');assert.ok(f.extraction.some(input=>Boolean(modelWork(input).contextMembers?.length)));assert.equal(f.memories.list().length,0);assert.equal(f.checkpoints().length,1);assert.equal(f.checkpoints()[0].evidence_id,f.backgroundId);
 });
 
-test('a restart reuses the durable feedback proposal after an atomic product handoff interruption',{timeout:20000},async t=>{
+test('a restart preserves extraction and review phase checkpoints across an atomic feedback handoff interruption',{timeout:20000},async t=>{
  const f=await fixture(t);f.interruptNextApply();const interrupted=await f.start();
- assert.equal(interrupted.status,'failed');assert.equal(f.feedback.length,1);assert.equal(f.checkpoints().length,1);assert.equal(interrupted.batches.filter(batch=>batch.replanRound).length,0,'partial child inserts must roll back');
- assert.deepEqual(f.counts(),{planning:0,feedback:1,extraction:2,reviews:2,maxActiveModels:1});
- // An uncommitted review cannot become this batch's own prior inspection and
- // change its generation fingerprint before the saved feedback handoff resumes.
+ assert.equal(interrupted.status,'failed');assert.equal(f.checkpoints().length,1);assert.equal(interrupted.batches.filter(batch=>batch.replanRound).length,0,'partial child inserts must roll back');
+ assert.deepEqual(f.counts(),{extraction:2,reviews:2,maxActiveModels:1});
  const failedParent=interrupted.batches.find(batch=>batch.status==='failed')!;assert.equal(failedParent.reviewReceipt,undefined);assert.equal(failedParent.evaluation?.workContract,'range-evaluation@1');
- const owner=f.runtime.list().find(owner=>owner.profileId==='memory.feedback');assert.ok(owner?.planningComplete);const unitId=owner.units[0].id;
  const phases=f.phaseCheckpoints(failedParent.id);assert.deepEqual(phases.map(row=>[row.phase,row.state]),[['extract','succeeded'],['review','succeeded']]);
  assert.equal(phases[0].output.draftOrigin,'mote');
  assert.equal(phases[1].output.reviewReceipt.decision,'independent');assert.equal(phases[1].output.reviewReceipt.reviewRunId,phases[1].output.result.runId);
- const checkpoints=f.checkpoints();await f.restart();assert.deepEqual(f.phaseCheckpoints(failedParent.id),phases,'restart retains exact extraction, independent verdict and private checkpoint hashes');const done=await f.pipeline.retry(interrupted.id);await f.settle();
- assert.equal(done.status,'completed');assert.equal(f.feedback.length,1,'the saved feedback plan is reused without another planning model');assert.equal(f.counts().planning,0);
- assert.equal(f.checkpoints().length,2);assert.deepEqual(f.checkpoints().filter(row=>row.evidence_id===f.backgroundId),checkpoints);assert.equal(f.runtime.get(owner.id).units[0].id,unitId);
- assert.equal(done.batches.filter(batch=>batch.replanRound===1).length,1);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_feedback_plans WHERE job_id=?').get(done.id)!.n,1);
+ const checkpoints=f.checkpoints();await f.restart();assert.deepEqual(f.phaseCheckpoints(failedParent.id),phases,'restart retains exact extraction, independent verdict and private checkpoint hashes');
+ const done=await f.pipeline.retry(interrupted.id);
+ assert.equal(done.status,'completed');assert.equal(f.checkpoints().length,2);assert.deepEqual(f.checkpoints().filter(row=>row.evidence_id===f.backgroundId),checkpoints);
+ assert.equal(done.batches.filter(batch=>batch.replanRound===1).length,1);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE job_id=?').get(done.id)!.n,2);
  assert.deepEqual(f.phaseCheckpoints(failedParent.id),phases,'feedback handoff does not replace successful phase checkpoints');
- assert.deepEqual(f.counts(),{planning:0,feedback:1,extraction:3,reviews:3,maxActiveModels:1},'the committed extraction and independent review are reused; only the new feedback child calls models');
+ assert.deepEqual(f.counts(),{extraction:3,reviews:3,maxActiveModels:1},'the committed extraction and independent review are reused; only the new feedback child calls models');
+});
+
+test('opening an upgraded vault idempotently retires legacy drafts, feedback plans, and memory delegation rows without losing memory jobs',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-upgrade-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const sentinel='GENERATED_PRIVATE_LEGACY_DRAFT_SENTINEL_98765';
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store),engine=new ExecutionEngine(store),delegation=new DelegationRuntime(store,engine,{autoPump:false});
+ sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
+ const record=await sources.upsert('generated',{externalId:'one',revision:'1',observedAt,title:'Generated',kind:'file',layer:'original',text:'Generated upgrade original.'});
+ const initial=new MemoryPipeline({store,memories,executor:engine,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:'r1'})}});
+ const job=initial.create({evidenceIds:[record.id]});
+ await initial.close();
+ // Seed legacy epoch-7 staging tables, triggers, blocked coordinators, semantic stop, and observer membership.
+ store.db.exec(`
+  CREATE TABLE memory_extraction_drafts(batch_id TEXT PRIMARY KEY REFERENCES memory_batches(id) ON DELETE CASCADE,input_hash TEXT NOT NULL,json TEXT NOT NULL,created_at INTEGER NOT NULL,shared INTEGER NOT NULL DEFAULT 0);
+  CREATE INDEX memory_drafts_shared ON memory_extraction_drafts(input_hash) WHERE shared=1;
+  CREATE TRIGGER memory_draft_batch_terminal AFTER UPDATE OF json ON memory_batches BEGIN DELETE FROM memory_extraction_drafts WHERE batch_id=new.id; END;
+  CREATE TABLE memory_feedback_plans(work_id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,batch_id TEXT NOT NULL,round INTEGER NOT NULL);
+  CREATE INDEX memory_feedback_jobs ON memory_feedback_plans(job_id,work_id);
+  INSERT INTO memory_extraction_drafts VALUES('${job.batches[0].id}','h','{"answer":"${sentinel}"}',1,0);
+  INSERT INTO memory_feedback_plans VALUES('legacy-fb','${job.id}','${job.batches[0].id}',1);
+ `);
+ store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+ assert.ok(readFileSync(join(directory,'mote.sqlite')).includes(sentinel),'legacy draft sentinel is present in SQLite pages before retirement');
+ store.db.prepare('INSERT INTO delegation_works VALUES(?,?)').run('legacy-plan',JSON.stringify({id:'legacy-plan',operationId:'legacy-plan',profileId:'memory.plan',goal:'legacy',status:'blocked',createdAt:observedAt,updatedAt:observedAt,revision:1,requestHash:'h',scope:{},allowedCapabilities:['memory.package'],evidenceRevision:0,units:[],events:[]}));
+ store.db.prepare('INSERT INTO delegation_units VALUES(?,?,?)').run('legacy-plan:unit:0','legacy-plan',JSON.stringify({id:'legacy-plan:unit:0',workId:'legacy-plan',stepId:'memory-package-status:'+job.id,capabilityId:'memory.package',capabilityVersion:'1',title:'legacy',goal:'legacy',input:{},status:'blocked',external:true}));
+ store.db.prepare('INSERT INTO delegation_works VALUES(?,?)').run('legacy-fb',JSON.stringify({id:'legacy-fb',operationId:'legacy-fb',profileId:'memory.feedback',goal:'legacy stop',status:'blocked',createdAt:observedAt,updatedAt:observedAt,revision:1,requestHash:'h2',scope:{},allowedCapabilities:['memory.feedback-stop'],evidenceRevision:0,units:[],events:[]}));
+ store.db.prepare('INSERT INTO delegation_units VALUES(?,?,?)').run('legacy-fb:unit:stop','legacy-fb',JSON.stringify({id:'legacy-fb:unit:stop',workId:'legacy-fb',stepId:'legacy-fb:unit:stop',capabilityId:'memory.feedback-stop',capabilityVersion:'1',title:'stop',goal:'stop',input:{reason:'outside'},status:'blocked',external:true}));
+ const now=Date.now(),observerId='memory-package-status:'+job.id,coordId='legacy-plan:coordinator:1',stopStepId='legacy-fb:unit:stop';
+ store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'memory.package-status','waiting',?,0,0,?,?)").run(observerId,'memory:'+job.id,'memory.package-status',JSON.stringify({jobId:job.id,workId:'legacy-plan',unitId:'legacy-plan:unit:0'}),now,now);
+ store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'delegation.coordinator','blocked',?,1,0,?,?)").run(coordId,'legacy-plan','delegation.coordinator.memory.plan',JSON.stringify({workId:'legacy-plan',revision:1}),now,now);
+ store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'delegation.unit','blocked',?,0,0,?,?)").run(stopStepId,'legacy-fb','delegation.unit.memory.feedback-stop',JSON.stringify({unitId:stopStepId}),now,now);
+ // Attach the observer step to both the real Memory job operation and the legacy parent operation.
+ store.db.prepare("INSERT OR REPLACE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,NULL,NULL,1,0)").run('memory:'+job.id,observerId);
+ store.db.prepare("INSERT OR REPLACE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,NULL,NULL,1,0)").run('legacy-plan',observerId);
+ const upgraded=new MemoryPipeline({store,memories,executor:engine,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:'r2'})}});
+ t.after(async()=>{await upgraded.close();await delegation.close();await engine.close();store.close();});
+ assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('memory_extraction_drafts','memory_feedback_plans','memory_drafts_shared','memory_feedback_jobs','memory_draft_batch_terminal')").get(),undefined);
+ assert.equal(Number((store.db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}).secure_delete),0,'secure_delete is restored after retirement');
+ store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+ assert.equal(readFileSync(join(directory,'mote.sqlite')).includes(sentinel),false,'secure_delete zeroes retired private draft pages on disk');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-plan')!.json)).status,'cancelled');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-plan:unit:0')!.json)).status,'cancelled');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-fb')!.json)).status,'failed','semantic feedback stops retain a terminal non-cancelled parent so delegation.tick preserves the stop step');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-fb:unit:stop')!.json)).status,'blocked','intentional semantic feedback stops keep their blocked record');
+ assert.equal(engine.get(observerId)?.state,'cancelled');
+ assert.equal(engine.get(coordId)?.state,'cancelled');
+ assert.equal(engine.get(stopStepId)?.state,'blocked');
+ await delegation.tick();
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-fb')!.json)).status,'failed');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-fb:unit:stop')!.json)).status,'blocked');
+ assert.equal(engine.get(stopStepId)?.state,'blocked','subsequent delegation.tick preserves the blocked semantic stop step');
+ assert.equal(store.db.prepare('SELECT active FROM execution_operation_steps WHERE operation_id=? AND step_id=?').get('memory:'+job.id,observerId)?.active,0,'observer membership is deactivated on the surviving real Memory job operation');
+ assert.equal(store.db.prepare('SELECT active FROM execution_operation_steps WHERE operation_id=? AND step_id=?').get('legacy-plan',observerId)?.active,1,'legacy parent history membership is preserved');
+ assert.equal(upgraded.get(job.id).status,'queued','retiring legacy delegation state never cancels or deletes real memory jobs');
+ const completed=await upgraded.run(job.id);
+ assert.equal(completed.status,'completed');
+ assert.equal(new Operations(store).detail('memory:'+job.id).operation.state,'succeeded','retired observer steps never mark a completed Memory job operation as cancelled');
 });

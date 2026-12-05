@@ -553,18 +553,8 @@
     },
     {
       "type": "index",
-      "name": "memory_drafts_shared",
-      "fingerprint": "1cfda68f6e5fa6b565f5a204863c583d75edd7766b91c6d53daa2b316c5d3d07"
-    },
-    {
-      "type": "index",
       "name": "memory_events_stream",
       "fingerprint": "2b0c44e716c49bf8959fc8d63c117b9f699c35cb6886a911293956c8d7e6b60f"
-    },
-    {
-      "type": "index",
-      "name": "memory_feedback_jobs",
-      "fingerprint": "79c137585cbbdc93d2683ea4faefa54495009e1fb038a5718c875ff8038535a1"
     },
     {
       "type": "index",
@@ -1833,16 +1823,6 @@
     },
     {
       "type": "table",
-      "name": "memory_extraction_drafts",
-      "fingerprint": "010a0c01ba0b7513f751454a25b68bab0ff2cd9ffc884dd011a5f083e2658144"
-    },
-    {
-      "type": "table",
-      "name": "memory_feedback_plans",
-      "fingerprint": "e07fbb416b869442ce44c4e7ef41a0e1c35c9c6748432a3769ec9372637d3805"
-    },
-    {
-      "type": "table",
       "name": "memory_input_authorizations",
       "fingerprint": "2f066a19c35108f75a74e0ad7f2eebc00b0286849d7379a4fcd9f73b95405d0e"
     },
@@ -2815,21 +2795,6 @@
       "type": "trigger",
       "name": "memory_deletion_original_removed",
       "fingerprint": "e89a55a24bcd79cb31e8db7f1fa5a278518d90a4ad632ccb7373a1088fba5238"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_draft_batch_terminal",
-      "fingerprint": "b7aa140be7fa31dc42e8878c5deace481182d02b82b5261c74f714bdbe137c68"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_draft_dependency_removed",
-      "fingerprint": "46f161c5f42731ace8ce95818165129d8d3423832b17c0be796bbb7a0c6a3fb3"
-    },
-    {
-      "type": "trigger",
-      "name": "memory_draft_job_cancelled",
-      "fingerprint": "6308263ad8505437d2ef58dc6ca110804b65dc093ee5c55cd5277f15568a8a0e"
     },
     {
       "type": "trigger",

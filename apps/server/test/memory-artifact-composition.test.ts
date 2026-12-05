@@ -137,7 +137,7 @@ test('ready record index survives failed media, restart and recovery; two waitin
   await f.organize();await f.run();assert.equal(f.node.memoryPipeline.list().map(j=>f.node.memoryPipeline.get(j.id)).length,3,'explicit ASR retry does not authorize historical Memory replay');
   assert.deepEqual(f.node.memories.get(saved),product);assert.equal(f.count('extract'),2);
   for(const job of f.node.memoryPipeline.list().map(j=>f.node.memoryPipeline.get(j.id)).filter(j=>j.id!==bodyJob.id))for(const id of job.memoryIds)assert.equal(f.node.memories.get(id).status,'stale');
-  forgetFixtureOriginal(f.node.store,file.id);assert.equal(f.node.memories.list({includeStale:true}).length,0);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_extraction_drafts').get()!.n,0);
+  forgetFixtureOriginal(f.node.store,file.id);assert.equal(f.node.memories.list({includeStale:true}).length,0);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
 });
 
 test('the same named-output recipes reuse a different source and deterministic text processor',async t=>{

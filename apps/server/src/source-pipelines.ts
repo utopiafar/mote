@@ -3,7 +3,7 @@ import {sourcePipelineSchemaInstallation} from './source-state-schema.js';
 import {forgetRetiredConversationRoots} from './conversation-retention.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {z} from 'zod';
-import {MaterialMemoryWork,type MaterialMemoryRunner,type MaterialMemoryPlanner,type MemoryWorkProposal,type MemoryWorkCandidate} from './material-memory-work.js';
+import {MaterialMemoryWork,type MaterialMemoryRunner,type MemoryWorkCandidate} from './material-memory-work.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import {PluginResourceScope,PluginEpochs,type HostScope} from '@mote/plugin-host';
 import type {SourceConnection,SourceItem} from '@mote/shared';
@@ -390,15 +390,10 @@ export class SourcePipelineRuntime {
       return Boolean(row&&this.selected(JSON.parse(String(row.json)) as SourceConnection)?.storage==='archive');
     }catch{return false;}
   }
-  private memoryPlanner?:MaterialMemoryPlanner;
-  private memoryPackageCreated?:((proposal:MemoryWorkProposal,job:{id:string})=>void);
-  private memoryPlannerReconcile?:()=>void;
-  private memoryPackageSkipped?:((proposal:MemoryWorkProposal)=>void);
   private memoryCandidateAllowed?:((candidate:MemoryWorkCandidate)=>boolean);
-  setMemoryPlanner(planner:MaterialMemoryPlanner|undefined,onCreated?:(proposal:MemoryWorkProposal,job:{id:string})=>void,onSkipped?:(proposal:MemoryWorkProposal)=>void,onReconcile?:()=>void,allowCandidate?:(candidate:MemoryWorkCandidate)=>boolean){this.memoryPlanner=planner;this.memoryPackageCreated=onCreated;this.memoryPackageSkipped=onSkipped;this.memoryPlannerReconcile=onReconcile;this.memoryCandidateAllowed=allowCandidate;}
-  drainMemory(pipeline:MaterialMemoryRunner,enabled:boolean,limit=1){
+  setMemoryCandidateAllowed(allowCandidate?:(candidate:MemoryWorkCandidate)=>boolean){this.memoryCandidateAllowed=allowCandidate;}
+  drainMemory(pipeline:MaterialMemoryRunner,enabled:boolean,_limit=64){
     if(!this.accepting||this.stopped||this.initializing)return Promise.resolve(0);
-    this.memoryPlannerReconcile?.();
     return this.memoryWork.drainBounded(pipeline,enabled,64,materialId=>{
       const material=this.materials.get(materialId);return Boolean(this.accepting&&!this.stopped&&!this.initializing&&material&&this.memoryAllowed(material.origin.sourceId));
     },this.memoryCandidateAllowed);

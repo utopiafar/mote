@@ -1,7 +1,5 @@
-import type {ManifestContribution} from '@mote/plugin-api';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
-import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {QueryInput} from '@mote/agent';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {QueryResult} from '@mote/shared';
@@ -16,26 +14,8 @@ import {StoreError} from '../evidence-store.js';
 import {recoverableMemoryJobs,registerMemoryExtensions} from '../lifecycle-extensions.js';
 import {MemoryLifecycle,type LifecycleExtension} from '../memory-lifecycle.js';
 import {WorkingMemory} from '../working-memory.js';
-import {centralServices} from './central-contracts.js';
 
 type Store=ConstructorParameters<typeof MemoryLifecycle>[0];
-
-/** C22B owns the durable Memory lifecycle, its default extension registrations
- * and the working-memory compactor. The idle poll and explicit job recovery
- * belong to the same activation so disabling Memory stops them together. */
-export const memoryLifecycleServiceContribution={
-  id:'memory-lifecycle-service',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryPhase.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.memoryRecords.id,version:'1.0.0'},
-  ],
-  provides:[{kind:'service',id:centralServices.memoryLifecycle.id,apiVersion:centralServices.memoryLifecycle.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const memoryLifecycleServiceDeclaration={id:memoryLifecycleServiceContribution.id,apiVersion:'1'} as const;
-/** Windows, cursors, extension receipts and working summaries are durable in
- * the vault; a fresh activation resumes them without a process restart. */
-export const memoryLifecycleServiceReplacement='hot' as const;
 
 export interface MemoryLifecycleServiceDependencies {
   readonly store:Store;
@@ -69,10 +49,6 @@ export interface MemoryLifecycleServiceDependencies {
 export interface MemoryLifecycleServicePort {
   readonly lifecycle:MemoryLifecycle;
   readonly working:WorkingMemory;
-}
-
-export interface MemoryLifecycleServiceBindings {
-  readonly memoryLifecycle:ServiceBinding;
 }
 
 export interface MemoryLifecycleServicePlatform extends PluginLifecycle {
@@ -210,18 +186,3 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
   });
 }
 export type MemoryLifecycleService=ReturnType<typeof createMemoryLifecycleService>;
-
-export function createMemoryLifecycleServiceFactory(platform:MemoryLifecycleServicePlatform,onStarted?:(bindings:MemoryLifecycleServiceBindings)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:platform.prepare,
-      start(){
-        platform.start();
-        const bindings=context.provide(memoryLifecycleServiceContribution.id,centralServices.memoryLifecycle,platform.port);
-        onStarted?.({memoryLifecycle:bindings});
-      },
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),stop:(reason:StopReason)=>platform.stop(reason),dispose:platform.dispose,
-    };
-  };
-}
