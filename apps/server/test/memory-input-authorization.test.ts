@@ -30,10 +30,10 @@ test('receipt grants are immutable, scoped, transactional and recover only their
   assert.equal(recovered.available('source','new-raw','coding-job','personal'),false);
   store.db.exec('BEGIN IMMEDIATE');grants.receive({sourceId:'source',inputKey:'rolled-back'});store.db.exec('ROLLBACK');
   assert.equal(grants.available('source','rolled-back'),false);
-  store.logicalBytes();assert.ok(Number(store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_input_authorizations'").get()!.bytes)>0);
+  store.logicalBytes();assert.ok(store.tableBytes('memory_input_authorizations')>0);
   store.db.prepare('DELETE FROM source_connections WHERE id=?').run('source');
   assert.equal(store.db.prepare('SELECT count(*) n FROM memory_input_authorizations').get()!.n,0,'source erasure propagates to grants');
-  assert.equal(store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_input_authorizations'").get()!.bytes,0);
+  assert.equal(store.tableBytes('memory_input_authorizations'),0);
 });
 
 test('capture erasure removes the receipt grant and rollback cannot leave a paid authorization',async t=>{

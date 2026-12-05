@@ -32,19 +32,19 @@ test('a single-attempt coordinator can complete a three-attempt child and retain
  const child=f.outputs.id(f.batchId,'extract','generated-large');assert.equal(f.engine.get(child)!.state,'succeeded');assert.equal(f.engine.get(child)!.attempts,3);
  f.engine.retry(id,true);await f.engine.drain([id]);assert.equal(calls,3);assert.deepEqual(received,expected);
  f.store.logicalBytes();const saved=String(f.store.db.prepare('SELECT json FROM memory_phase_outputs WHERE step_id=?').get(child)!.json);
- assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_phase_outputs'").get()!.bytes,Buffer.byteLength(saved)+256,'the complete committed output is included in logical storage bytes');
+ assert.equal(f.store.tableBytes('memory_phase_outputs'),Buffer.byteLength(saved)+256,'the complete committed output is included in logical storage bytes');
 });
 
 test('real SQLite-full phase rejection preserves the earlier checkpoint and cancellation releases its accounted bytes',async t=>{
  const f=await fixture(t),payload={answer:'Generated private phase quota payload '.repeat(20000)};
  const run=(phase:'extract'|'review')=>f.outputs.run({batchId:f.batchId,jobId:f.jobId,phase,inputHash:'generated-quota-'+phase,generation:'frozen',signal:new AbortController().signal,validate:()=>true,assertCommit:()=>{},execute:async()=>payload});
  await run('extract');const extractId=f.outputs.id(f.batchId,'extract','generated-quota-extract');
- f.store.logicalBytes();const accounted=Number(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_phase_outputs'").get()!.bytes);assert.ok(accounted>512*1024);
+ f.store.logicalBytes();const accounted=f.store.tableBytes('memory_phase_outputs');assert.ok(accounted>512*1024);
  const pages=Number(f.store.db.prepare('PRAGMA page_count').get()!.page_count);f.store.db.exec(`PRAGMA max_page_count=${pages+8}`);await assert.rejects(run('review'),error=>error instanceof ExecutionFailure&&error.code==='storage_full');
  const reviewId=f.outputs.id(f.batchId,'review','generated-quota-review');assert.equal(f.engine.get(reviewId)!.state,'blocked');assert.equal(f.outputs.read(reviewId,'generated-quota-review'),undefined);
- assert.deepEqual(f.outputs.read(extractId,'generated-quota-extract'),payload);assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_phase_outputs'").get()!.bytes,accounted);
+ assert.deepEqual(f.outputs.read(extractId,'generated-quota-extract'),payload);assert.equal(f.store.tableBytes('memory_phase_outputs'),accounted);
  f.store.db.exec('PRAGMA max_page_count=4294967294');f.pipeline.cancel(f.jobId);assert.equal(f.outputs.read(extractId,'generated-quota-extract'),undefined);
- assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_phase_outputs'").get()!.bytes,0,'real cancellation deletes the checkpoint and its transactional ledger charge');
+ assert.equal(f.store.tableBytes('memory_phase_outputs'),0,'real cancellation deletes the checkpoint and its transactional ledger charge');
 });
 
 for(const corruption of ['missing','corrupt'] as const)test(`a succeeded phase with ${corruption} output fails closed instead of calling its model again`,async t=>{

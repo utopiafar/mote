@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
-import {mkdtemp,mkdir,writeFile,readFile,readdir,rename,rm,lstat} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,readdir,rm,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {serializeConfigDocument} from '@mote/shared/config-file';
 
-test('the real supervisor refuses an unknown empty lock, then starts and restarts Central after offline recovery', {timeout:90000},async t=>{
+test('the real supervisor cleans legacy lock files and starts/restarts Central with daily NDJSON logs', {timeout:90000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'mote-retention-startup-')),logs=join(root,'logs'),config=join(root,'mote.yaml');
   const repository=fileURLToPath(new URL('../../../',import.meta.url));
   const children:ReturnType<typeof launch>[]=[];
@@ -43,14 +43,9 @@ test('the real supervisor refuses an unknown empty lock, then starts and restart
       assert.ok(Date.now()<deadline,'Central must become ready through the real supervisor: '+run.output);await new Promise(resolve=>setTimeout(resolve,20));
     }
   }
-  const oldLock=join(logs,'retention.lock');await writeFile(oldLock,'',{mode:0o600});
+  // Legacy empty retention.lock / retention-mutex.sqlite left by older versions no longer block startup.
+  await writeFile(join(logs,'retention.lock'),'',{mode:0o600});
   const evidence='Generated historical diagnostic evidence\n';await writeFile(join(logs,'original.log'),evidence,{mode:0o600});
-  const blocked=launch();assert.equal((await blocked.closed).code,1);assert.match(blocked.output,/offline recovery/);
-  await assert.rejects(fetch(url+'/api/health',{signal:AbortSignal.timeout(500)}));
-  assert.equal((await lstat(oldLock)).size,0);assert.equal(await readFile(join(logs,'original.log'),'utf8'),evidence);
-  // Offline: the only generated supervisor has exited, its Central child was
-  // never launched, and no writer can restart. Preserve the ambiguous inode.
-  await rename(oldLock,join(logs,'retention.lock.offline-backup'));
   for(let index=0;index<2;index++){
     const run=launch();await ready(run);
     assert.equal((await fetch(url+'/api/status')).status,401);
@@ -59,7 +54,6 @@ test('the real supervisor refuses an unknown empty lock, then starts and restart
   }
   const names=await readdir(logs);assert.ok(names.some(name=>name.startsWith('central.')));assert.ok(names.some(name=>name.startsWith('supervisor.')));
   assert.equal((await rows()).filter(row=>row.event==='server.listening').length,2);
-  assert.equal((await lstat(join(logs,'retention.lock.offline-backup'))).size,0);
-  assert.equal((await lstat(join(logs,'retention-mutex.sqlite'))).size,0);
-  assert.equal((await lstat(join(logs,'retention-mutex.sqlite'))).mode&0o777,0o600);
+  await assert.rejects(lstat(join(logs,'retention.lock')),{code:'ENOENT'});
+  await assert.rejects(lstat(join(logs,'retention-mutex.sqlite')),{code:'ENOENT'});
 });

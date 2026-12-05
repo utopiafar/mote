@@ -29,6 +29,6 @@ test('private plugin operation payloads and identity routing are metered without
  // SQLite can inherit an outer UPSERT conflict policy inside a trigger. A
  // repeated revocation must avoid inserting a duplicate retirement identity.
  store.invalidateSemanticEvidence(evidenceId);assert.equal(store.db.prepare('SELECT generation FROM memory_provider_evidence_revocations WHERE id=?').get(evidenceId)!.generation,2);assert.equal(store.db.prepare('SELECT count(*) n FROM memory_publication_retirements').get()!.n,1);
- const rows=store.db.prepare("SELECT name,bytes FROM storage_ledger WHERE name IN ('plugin_center','memory_publication_outputs','memory_publication_dependencies','memory_publication_retirements','memory_provider_evidence_revocations') ORDER BY name").all();assert.equal(rows.length,5);assert.ok(rows.every(row=>Number(row.bytes)>0));
+ const names=['plugin_center','memory_publication_outputs','memory_publication_dependencies','memory_publication_retirements','memory_provider_evidence_revocations'];assert.ok(names.every(name=>store.tableBytes(name)>0));
  const next=new Store(directory,options);try{assert.equal(next.logicalBytes(),store.logicalBytes(),'maintenance reopen preserves exact retired accounting');}finally{next.close();}
 });

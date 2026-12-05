@@ -179,7 +179,7 @@ export function createVaultPlatformAssembly(options:VaultPlatformOptions,depende
     },
     startMaintenance(){
       assertPrepared();if(accessorsClosing)throw new StoreError('Vault assembly is stopping',503);
-      if(config.maintenance&&!maintenance)maintenance=new MaintenanceWorker({...config});return maintenance;
+      if(config.maintenance&&!maintenance)maintenance=new MaintenanceWorker(store!);return maintenance;
     },
     stopAccessors,close,
   });

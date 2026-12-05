@@ -94,18 +94,26 @@ test('PF0-04 outputs only route templates, durations, and approved job labels', 
   ]);
 });
 
-test('reads request and block events across Central segments in a log directory', async t => {
+test('reads request and block events across Central daily and legacy segments in a log directory', async t => {
   const directory = await fixture(t);
-  const segment = (family, level) => join(directory, `${family}.${level}.${epoch}.${epoch + 180}.${randomUUID()}.ndjson`);
+  const daily = (family, level, seq = '001') => join(directory, `${family}.${level}.2026-01-01.${seq}.ndjson`);
+  const legacy = (family, level) => join(directory, `${family}.${level}.${epoch}.${epoch + 180}.${randomUUID()}.ndjson`);
   await Promise.all([
-    writeLog(segment('central', 'info'), [request(cards, 100, 180)]),
-    writeLog(segment('central', 'warn'), [block(70, 160, ['assistant-routines'])]),
-    writeLog(segment('central', 'trace'), [request(cards, 900, 180)]),
-    writeLog(segment('supervisor', 'info'), [request(cards, 850, 180)]),
+    writeLog(daily('central', 'info'), [request(cards, 100, 180)]),
+    writeLog(daily('central', 'warn'), [block(70, 160, ['assistant-routines'])]),
+    writeLog(daily('central', 'trace'), [request(cards, 900, 180)]),
+    writeLog(daily('supervisor', 'info'), [request(cards, 850, 180)]),
+    writeLog(legacy('central', 'info'), [request(status, 20, 500)]),
     writeFile(join(directory, 'unrelated.ndjson'), '{malformed\n'),
   ]);
-  assert.deepEqual(await readReport(directory), [{
-    routeTemplate: cards, p50Ms: 100, p95Ms: 100, maxMs: 100,
-    overlappingBlocks: [{ durationMs: 70, jobLabels: ['assistant-routines'] }],
-  }]);
+  assert.deepEqual(await readReport(directory), [
+    {
+      routeTemplate: cards, p50Ms: 100, p95Ms: 100, maxMs: 100,
+      overlappingBlocks: [{ durationMs: 70, jobLabels: ['assistant-routines'] }],
+    },
+    {
+      routeTemplate: status, p50Ms: 20, p95Ms: 20, maxMs: 20,
+      overlappingBlocks: [],
+    },
+  ]);
 });

@@ -42,7 +42,7 @@ export function Diagnostics({api,profile,advanced,deployment}:{api:Api;profile?:
   const statusResource=useResource<Snapshot>(api,'/api/diagnostics',autoRefresh?5000:undefined);
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
   const logDirectory=configuration.data?.storage.logDir;
-  const logs=useResource<LogPage>(api,`/api/diagnostics/log-pages?file=${logFile}&page=${logPage}&pageSize=${pageSize}&stage=${logStage}`,autoRefresh?5000:undefined);
+  const logs=useResource<LogPage>(api,`/api/diagnostics/log-pages?file=${encodeURIComponent(String(logFile))}&page=${logPage}&pageSize=${pageSize}&stage=${logStage}`,autoRefresh?5000:undefined);
   const snapshot=statusResource.data,logPageData=logs.data,rawLog=logs.data?.items.length?logs.data.items.join('\n')+'\n':'',busy=statusResource.loading||logs.loading;
   const logSelectionLoading=logs.loading&&logPageData===undefined;
   const refresh=()=>{statusResource.refresh();logs.refresh();};
@@ -74,8 +74,8 @@ export function Diagnostics({api,profile,advanced,deployment}:{api:Api;profile?:
     {snapshot&&<section className="diagnostics-events" aria-labelledby="raw-log-title">
         <div className="section-heading"><div><h3 id="raw-log-title">{moteText("日志中心")}</h3><p>{moteText("原始顺序 · 刷新时更新")}</p></div>
           <div className="diagnostics-actions">
-            <select aria-label={moteText("日志文件")} value={logFile} disabled={logSelectionLoading} onChange={e=>{setLogFile(e.target.value);}}>
-              {snapshot.retention.files.map(file=><option key={file.name} value={file.name.split('.')[4]}>{file.channel.toUpperCase()} · {dateTime(file.firstAt)}</option>)}{!snapshot.retention.files.length&&<option value={0}>{moteText('暂无日志。')}</option>}
+            <select aria-label={moteText("日志文件")} value={logFile===0&&snapshot.retention.files.length?snapshot.retention.files[0].name:logFile} disabled={logSelectionLoading} onChange={e=>{setLogFile(e.target.value);}}>
+              {snapshot.retention.files.map(file=><option key={file.name} value={file.name}>{file.channel.toUpperCase()} · {dateTime(file.firstAt)}</option>)}{!snapshot.retention.files.length&&<option value={0}>{moteText('暂无日志。')}</option>}
             </select>
             <button className="button subtle" disabled={!rawLog} onClick={()=>void copyLogs()}>{moteText("复制当前页")}</button>
             <button className="button subtle" disabled={!rawLog} onClick={()=>{logRef.current?.focus();logRef.current?.select();}}>{moteText("全选")}</button>

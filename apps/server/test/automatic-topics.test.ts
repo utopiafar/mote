@@ -207,7 +207,7 @@ test('topic payloads have exact byte accounting and a failed replacement preserv
  const input={operationId:'quota-original',classifierId:'fixture',memoryIds:[a.id]};await f.n.featureServices.contextTrees.automatic!.classify(input,authority());
  const original=await f.n.featureServices.contextTrees.automatic!.trees(),row=f.n.store.db.prepare('SELECT json FROM context_topic_batches').get()!;
  f.n.store.stats();
- assert.equal(f.n.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='context_topic_batches'").get()!.bytes,Buffer.byteLength(String(row.json))+Buffer.byteLength(input.operationId)+128);
+ assert.equal(f.n.store.tableBytes('context_topic_batches'),Buffer.byteLength(String(row.json))+Buffer.byteLength(input.operationId)+128);
  for(let index=0;index<12;index++){const response=await f.n.app.inject({method:'POST',url:'/api/notes',headers:f.headers,payload:{id:randomUUID(),deviceId:'fixture-padding',deviceName:'Generated quota filler',platform:'android',capturedAt:at,text:'Synthetic quota padding '.repeat(4000)}});assert.equal(response.statusCode,201,response.body);}
  await f.restart();const recover=rejectSqliteWrites(f.n.store,'context_topic_batches');f.n.featureServices.contextTrees.automatic!.register(classifier);
  await assert.rejects(f.n.featureServices.contextTrees.automatic!.classify({...input,operationId:'quota-replacement'},authority()),/Generated SQLite write failure/);recover();

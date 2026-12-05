@@ -341,16 +341,16 @@ test('deletion rules and provenance dependencies have exact byte accounting and 
  f.memories.delete(memory.id);
  const intent=f.memories.deletions.export()[0],jsonBytes=Buffer.byteLength(JSON.stringify(intent)),rows=f.store.db.prepare('SELECT * FROM memory_deletion_dependencies').all(),dependencyBytes=rows.reduce((total,row)=>total+['deletion_id','evidence_id','origin_keys','lineage_keys'].reduce((n,key)=>n+Buffer.byteLength(String(row[key])),0)+128,0),ruleBytes=jsonBytes+dependencyBytes;
  assert.equal(f.store.logicalBytes(),before-memoryBytes+ruleBytes);
- assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_deletions'").get()!.bytes,jsonBytes);
- assert.equal(f.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_deletion_dependencies'").get()!.bytes,dependencyBytes);
+ assert.equal(f.store.tableBytes('memory_deletions'),jsonBytes);
+ assert.equal(f.store.tableBytes('memory_deletion_dependencies'),dependencyBytes);
  const persisted=f.store.logicalBytes(),second={...intent,id:randomUUID()};f.restart({});
  assert.equal(f.store.stats().logicalBytes,persisted);const recover=rejectSqliteWrites(f.store,'memory_deletion_dependencies');f.store.db.exec('BEGIN IMMEDIATE');assert.throws(()=>f.memories.deletions.restore([second]),/Generated SQLite write failure/);assert.equal(f.memories.deletions.export().length,1);assert.equal(f.store.logicalBytes(),persisted);assert.equal(f.store.db.isTransaction,true);f.store.db.exec('COMMIT');recover();
  f.restart({});f.memories.deletions.restore([second]);assert.equal(f.store.logicalBytes(),persisted+ruleBytes);f.memories.deletions.restore([second]);assert.equal(f.store.logicalBytes(),persisted+ruleBytes,'Idempotent restore counts no extra bytes');
- eraseOriginal(f,id);assert.deepEqual(f.memories.deletions.export(),[]);assert.equal(f.store.db.prepare("SELECT sum(bytes) n FROM storage_ledger WHERE name IN ('memory_deletions','memory_deletion_dependencies')").get()!.n,0);
+ eraseOriginal(f,id);assert.deepEqual(f.memories.deletions.export(),[]);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('memory_deletion_dependencies'),0);
 });
 
 test('current deletion ledgers reopen with exact accounting and dependency identities',async t=>{
  const f=await fixture(t),id=await f.add('Generated accounting evidence'),[memory]=await save(f,output(f,[id]));f.memories.delete(memory.id);const expected=f.store.logicalBytes(),intent=f.memories.deletions.export()[0];
  f.restart();assert.equal(f.store.logicalBytes(),expected);assert.deepEqual(f.memories.deletions.export(),[intent]);assert.notEqual(f.store.db.prepare('SELECT origin_keys FROM memory_deletion_dependencies').get()!.origin_keys,'[]');
- eraseOriginal(f,id);assert.equal(f.store.db.prepare("SELECT sum(bytes) n FROM storage_ledger WHERE name IN ('memory_deletions','memory_deletion_dependencies')").get()!.n,0);
+ eraseOriginal(f,id);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('memory_deletion_dependencies'),0);
 });

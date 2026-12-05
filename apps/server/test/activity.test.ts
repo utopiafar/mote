@@ -155,7 +155,7 @@ test('Activity pagination hydrates only selected public goals in a thousand-job 
  payloadRows=0;const second=activity.page({state:'completed',cursor:first.nextCursor!,limit:5});assert.equal(second.items[0].id,'memory:history-0994');assert.equal(payloadRows,0);assert.equal(new Set([...first.items,...second.items].map(item=>item.id)).size,10);
  store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated') WHERE id='leaf-history-0999'").run();
  const attention=activity.page({state:'attention',limit:5});assert.equal(attention.items[0].id,'memory:history-0999');assert.equal(attention.items[0].state,'stale','incremental metadata responds to product invalidation');
- store.logicalBytes();assert.ok(Number(store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='activity_memory_jobs'").get()!.bytes)>0);
+ store.logicalBytes();assert.ok(store.tableBytes('activity_memory_jobs')>0);
 });
 
  test('a selected source with a thousand completed jobs reads no private job or batch payloads for its list card',t=>{

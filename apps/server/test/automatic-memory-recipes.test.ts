@@ -285,8 +285,8 @@ test('enablement and revocation commit atomically and query agent credentials ca
   const credential=await readAgentCredential(f.node.connections);
   for(const method of ['GET','PUT'] as const){const response=await f.node.app.inject({method,url:'/api/memory-recipe-settings',headers:{authorization:'Bearer '+credential.token},...(method==='PUT'?{payload:{recipes:[]}}:{})});assert.equal(response.statusCode,403);}
   f.node.store.logicalBytes();
-  assert.ok(Number(f.node.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='memory_recipe_settings'").get()!.bytes)>0);
-  await f.publish();assert.ok(Number(f.node.store.db.prepare("SELECT bytes FROM storage_ledger WHERE name='material_memory_requests'").get()!.bytes)>0);
+  assert.ok(f.node.store.tableBytes('memory_recipe_settings')>0);
+  await f.publish();assert.ok(f.node.store.tableBytes('material_memory_requests')>0);
 });
 
 test('current defaults and source inheritance preserve denied receipts across restart; empty persisted selections are rejected',async t=>{

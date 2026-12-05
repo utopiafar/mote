@@ -2,16 +2,25 @@ import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { filterBlockingJobLabels, isDiagnosticRouteTemplate } from '../apps/server/src/blocking-monitor.ts';
 
-const centralSegment = /^central\.(?:debug|info|warn|error)\.\d{13}\.\d{13}\.([a-f0-9-]{36})\.ndjson$/;
+const centralDailySegment = /^central\.(?:debug|info|warn|error)\.\d{4}-\d{2}-\d{2}\.\d{3,}\.ndjson$/;
+const centralLegacySegment = /^central\.(?:debug|info|warn|error)\.\d{13}\.\d{13}\.([a-f0-9-]{36})\.ndjson$/;
 
-async function openCentralSegment(directory, name, id) {
+async function openCentralSegment(directory, name, legacyId) {
+  if (!legacyId) {
+    try {
+      return await open(join(directory, name), 'r');
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await open(join(directory, name), 'r');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      // The writer can rename a segment on append. Its ID is stable.
-      name = (await readdir(directory)).find(entry => centralSegment.exec(entry)?.[1] === id);
+      // Legacy writer renamed a segment on append; its UUID is stable.
+      name = (await readdir(directory)).find(entry => centralLegacySegment.exec(entry)?.[1] === legacyId);
       if (!name) return;
     }
   }
@@ -27,9 +36,11 @@ async function* logSegments(path) {
   if (!info.isDirectory()) throw new Error('Expected a diagnostic log file or directory');
 
   for (const entry of await readdir(path, { withFileTypes: true })) {
-    const segment = entry.isFile() && centralSegment.exec(entry.name);
-    if (!segment) continue;
-    const file = await openCentralSegment(path, entry.name, segment[1]);
+    if (!entry.isFile()) continue;
+    const isDaily = centralDailySegment.test(entry.name);
+    const legacy = isDaily ? null : centralLegacySegment.exec(entry.name);
+    if (!isDaily && !legacy) continue;
+    const file = await openCentralSegment(path, entry.name, legacy?.[1]);
     if (file) yield file;
   }
 }

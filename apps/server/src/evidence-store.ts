@@ -29,6 +29,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {StoreDatabase} from './sqlite-database.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, unlinkSync, readdirSync, statSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import sharp, { type Metadata } from 'sharp';
 import {z} from 'zod';
@@ -720,6 +721,7 @@ export class EvidenceStore {
     return mediaActivity((function*(){for(const row of rows)yield record(row as unknown as Row);})(),range,onContributor);
   }
   logicalBytes() { return this.ledger.bytes(); }
+  tableBytes(name:string) { return this.ledger.tableBytes(name); }
   /** A domain plugin declares the durable tables it owns; registrations persist
    * outside the activating process so retained rows stay counted. */
   registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
@@ -732,16 +734,36 @@ export class EvidenceStore {
     const physical=this.db.prepare("SELECT value FROM settings WHERE key='physical-storage-snapshot'").get();
     const snapshot=physical?JSON.parse(String(physical.value)):{bytes:0,asOf:null};
     const logicalBytes=this.logicalBytes();
-    const fileBytes=Number(this.db.prepare("SELECT bytes FROM storage_ledger WHERE name='file_blobs'").get()?.bytes??0),assetBytes=Number(this.db.prepare("SELECT bytes FROM storage_ledger WHERE name='assets'").get()?.bytes??0);
+    const fileBytes=this.ledger.tableBytes('file_blobs'),assetBytes=this.ledger.tableBytes('assets');
     return {...counts,...times,...blob,fileBytes,assetBytes,bytes:snapshot.bytes,asOf:snapshot.asOf,physicalPending:!snapshot.asOf,logicalBytes,indexing,imagesEncrypted:this.contentEncryption.enabled};
   }
-  /** Run only in the maintenance worker, never from an HTTP request. */
+  /** Measure physical disk usage synchronously (tests/CLI). */
   measurePhysicalStorage(){
     let bytes=0;const visit=(path:string)=>{if(!existsSync(path))return;for(const entry of readdirSync(path,{withFileTypes:true})){const child=join(path,entry.name);if(entry.isDirectory())visit(child);else if(entry.isFile())try{bytes+=statSync(child).size;}catch{/* concurrent retention */}}};
     visit(join(this.directory,'files'));visit(join(this.directory,'source-archive'));visit(join(this.directory,'native-applications'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=statSync(join(this.directory,name)).size;}catch{}
     const snapshot={bytes,asOf:new Date().toISOString()};
     this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));return snapshot;
+  }
+  /** Non-blocking physical disk scan for the in-process maintenance loop. */
+  async measurePhysicalStorageAsync(){
+    let bytes=0;
+    const visit=async(path:string)=>{
+      let entries;
+      try{entries=await readdir(path,{withFileTypes:true});}catch{return;}
+      for(const entry of entries){
+        const child=join(path,entry.name);
+        if(entry.isDirectory())await visit(child);
+        else if(entry.isFile())try{bytes+=(await stat(child)).size;}catch{/* concurrent retention */}
+      }
+    };
+    await visit(join(this.directory,'files'));
+    await visit(join(this.directory,'source-archive'));
+    await visit(join(this.directory,'native-applications'));
+    for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=(await stat(join(this.directory,name))).size;}catch{}
+    const snapshot={bytes,asOf:new Date().toISOString()};
+    if(this.db.isOpen)this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));
+    return snapshot;
   }
   exportArchive(maxBytes:number) {
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_products'").get()&&this.db.prepare('SELECT 1 FROM image_products LIMIT 1').get())throw new StoreError(moteText('图片处理成果用 npm run backup 完整备份。JSON 导出不包含图片理解版本。'),409);
