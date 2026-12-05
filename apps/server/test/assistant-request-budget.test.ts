@@ -124,7 +124,6 @@ test('the owner HTTP retry after restart resumes a settled automatic follow-up w
  assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
  const after=await f.node.app.inject({method:'GET',url:path+'?'+query,headers});assert.equal(after.statusCode,200,after.body);assert.equal(after.json().task.state,'succeeded');assert.deepEqual(after.json().allowedActions,[]);
  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?').get(batch)!.state,'succeeded','the settled change record resumes and completes with its saved follow-up');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,1);
  assert.equal(f.requests.length,2,'retry uses one fresh bounded native turn with no replay of prior work');
  assert.equal(failed.items[0].attempts,1);assert.equal(f.node.batchProcessing.progress(batch).items[0].attempts,1,'the existing explicit owner retry resets its bounded attempt budget');
 });
@@ -151,8 +150,6 @@ test('full request packing splits automatic work below the transport ceiling and
  }
  assert.deepEqual(states(),notes.map(()=> 'succeeded'));
  assert.ok(f.requests.length>=4,'the whole group completes as multiple bounded analyses');
- for(const id of notes)assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant' AND original=?").get('capture:'+id)!.n,1);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,6,'the five new originals and the fixture original each consume their existing receipt once');
 });
 
 test('a single large automatic review reaches the native model with its complete saved context',async t=>{
@@ -179,7 +176,6 @@ test('a single large automatic review reaches the native model with its complete
  assert.equal(context.materials[0].ref,f.material.ref);
  assert.equal(context.materials[0].products[0].summary,summary);
  assert.deepEqual(context.materials[0].products[0].events,events);
- assert.equal(store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant' AND original=?").get('capture:'+id)!.n,1);
 });
 
 test('an indivisible full request stays blocked and unclaimed, then resumes after an explicit capacity correction',async t=>{
@@ -191,14 +187,13 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  await service.tick(f.node.assistantChanges);
  const state=()=>f.node.store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
  assert.equal(state().state,'blocked');assert.equal(state().started_batch,null);assert.equal(f.requests.length,0);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
  const settings=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
  const changed=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:272000,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);
  f.setExpectedWindow(272000);
  await service.tick(f.node.assistantChanges);
  const batch=String(state().started_batch);assert.notEqual(batch,'null');assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
- assert.equal(state().state,'succeeded');assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant' AND original=?").get('capture:'+id)!.n,1);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,2,'the blocked new original and the fixture original both resume without duplicate claims');
+ assert.equal(state().state,'succeeded');
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(f.originalId)!.state,'succeeded','the blocked new original and the fixture original both complete');
 });
 
 test('withdrawal after the native context read rejects the late answer and the owner retry command',async t=>{

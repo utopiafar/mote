@@ -149,7 +149,6 @@ test('two selected historical sources give a useful partial result, then resume 
  assert.ok(f.calls.slice(before).filter(call=>call.kind==='memory').every(call=>call.sourceIds.length===1&&call.sourceIds[0]==='life'),'completed work is not extracted again');
  assert.equal(f.cards.page({scope:all}).items.length,2);assert.equal(f.reader.memories.page().items.length,2);
  const notifications=new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({}));assert.deepEqual(notifications.snapshot(all).items,[]);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_receipts WHERE eligible=1').get()!.n,0,'historical permission creates no automatic receipts');
  assert.ok(f.contexts.every(context=>context.materials.every(material=>material.origin.sourceId==='work'||material.origin.sourceId==='life')));
  assert.ok(f.contexts.some(context=>context.memories.some(memory=>memory.statement.includes('Generated work requirement'))),
   'independently reviewed, published Memory is available to the analysis');
@@ -176,7 +175,6 @@ test('three old originals complete one bounded historical intake without replay 
  await f.onboarding.tick();await f.onboarding.tick();assert.equal(f.calls.length,calls,'polling and the repeated owner request reuse completed coverage');
  assert.equal(f.cards.page({scope:all}).items.length,3,'quiet historical intake still preserves useful cards');
  assert.deepEqual(new AssistantNotifications(f.cards,()=>notificationSettingsSchema.parse({})).snapshot(all).items,[]);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM background_model_receipts WHERE eligible=1').get()!.n,0);
 });
 
 test('CN2-01 selects only three requested sources in the 30-day window and caps admission at 100',async t=>{

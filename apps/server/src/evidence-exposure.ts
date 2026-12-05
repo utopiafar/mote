@@ -13,6 +13,7 @@ const defaults:readonly EvidenceExposureRule[]=[
   // screenshots are not a default query catalog. Published segments and
   // materials can still lead to selected original IDs for verification.
   {sourceKind:'screen',representation:'capture',operation:'discover',allow:false},
+  {sourceKind:'screen',operation:'memory',phase:'pending',allow:false},
   // Coding conversations are presented as one session material. Their raw
   // archive/event rows are never independently offered to a query agent.
   {sourceKind:'coding-agent',representation:'capture',allow:false},
@@ -40,15 +41,11 @@ export class EvidenceExposurePolicy {
     this.overrides=overrides.map(rule=>({...rule}));
     this.rules=[...this.overrides,...defaults];
   }
-  allows(context:EvidenceExposureContext,recipeRoutes?:readonly RecipeExposureRoute[],screenOriginalGrant=false){
+  allows(context:EvidenceExposureContext,recipeRoutes?:readonly RecipeExposureRoute[]){
     if(this.additionalRestriction&&!this.additionalRestriction(context))return false;
     // A coding archive can contain thousands of raw events. No recipe route or
     // host override may disclose those events through the full-record tools.
     if(context.sourceKind==='coding-agent'&&['capture','image'].includes(context.representation))return false;
-    // A screenshot UUID is not a capability. Only a current Material/segment
-    // expansion in this query may grant the underlying original.
-    if(context.sourceKind==='screen'&&context.operation!=='discover'&&
-      ['capture','image'].includes(context.representation)&&!screenOriginalGrant)return false;
     if(recipeRoutes){
       const audience=context.operation==='memory'?'memory':'query';
       const operation=context.operation==='memory'?'derive':'ask';

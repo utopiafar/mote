@@ -918,7 +918,6 @@ test('a current catalog original already reviewed with a due group is claimed on
  assert.ok(f.seen[0].originals.some(original=>original.quote.includes(context.text)),'the covered original was actually supplied in the existing review');
  now+=60001;await f.service.tick(f.node.assistantChanges);
  assert.equal(f.node.assistantChanges.ready().length,0);assert.equal(f.seen.length,1);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.followup'").get()!.n,1);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,2);
 });
 
 test('follow-up repairs conflicting same-issue identity before accepting a model answer',async t=>{
@@ -1083,7 +1082,6 @@ test('an oversized automatic group is split with headroom and every original rea
  }
  assert.ok(f.seen.length>=2,'the oversized group must be processed in smaller batches');
  assert.ok(f.seen.every(context=>Buffer.byteLength(JSON.stringify(context))<=38400),'automatic contexts retain twenty percent transport headroom');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,notes.length);
  assert.equal(f.node.featureServices.assistantCards.page({scope:all}).items.length,0,'a supported empty result is completed honestly');
 });
 
@@ -1106,7 +1104,6 @@ test('one oversized original stays visibly blocked and unclaimed while later wor
  const state=(id:string)=>f.node.store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
  assert.equal(state(oversized.id).state,'blocked');assert.equal(state(oversized.id).started_batch,null);
  assert.equal(state(later.id).state,'succeeded');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE original=? AND purpose='assistant'").get('capture:'+oversized.id)!.n,0);
  const failure=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.failed'&&call.arguments[1]?.category==='too_large');
  assert.ok(failure);assert.ok(failure.arguments[1]!.bytes!>48000);
  assert.doesNotMatch(JSON.stringify(failure.arguments),/Generated oversized|生成理解|丁/,'diagnostics contain fixed fields and sizes, never source/model prose');
@@ -1117,7 +1114,6 @@ test('one oversized original stays visibly blocked and unclaimed while later wor
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get();assert.ok(analysis);
  await f.wait(f.tasks.get(String(analysis.id)));await f.service.tick(f.node.assistantChanges);
  assert.equal(state(oversized.id).state,'succeeded');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE original=? AND purpose='assistant'").get('capture:'+oversized.id)!.n,1);
  assert.ok(f.seen.some(context=>context.originals.some(original=>original.quote.includes(oversized.text))));
 });
 

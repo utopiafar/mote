@@ -9,7 +9,7 @@ import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryRecipeBindingSchema,memoryReviewStrategySchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryRecipeBinding,type MemoryWorkContract,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {validationFeedback,type MemoryOutputValidationCode} from './memory-validation.js';
 import {memoryReadRanges} from './memory-read-context.js';
-import {MEMORY_VISUAL_EVIDENCE_CONTRACT,memoryImageReadReceipts,imageViewCovers} from './memory-image-proof.js';
+import {MEMORY_VISUAL_EVIDENCE_CONTRACT,hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.js';
 
 const receipts=new WeakMap<QueryResult,MemoryReviewReceipt>();
 export function memoryReviewReceipt(result:QueryResult){return receipts.get(result);}
@@ -20,7 +20,7 @@ export type PrepareMemoryReviewRequest=(input:QueryInput,context:{
   resumedFromExtraction:boolean;
   withExtractionContext?:QueryInput;
 })=>QueryInput;
-type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;authorizeDeletionEvidence?:(ids:string[])=>void;cache?:MemoryReviewCache;snapshot?:()=>string;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
+type ReviewOptions={draftOrigin?:MemoryDraftOrigin;deletions?:MemoryDeletions;cache?:MemoryReviewCache;snapshot?:()=>string;strategy?:MemoryReviewStrategy|null;recipe?:MemoryRecipeBinding;taskInstructions?:string;prepareReviewRequest?:PrepareMemoryReviewRequest};
 
 export const memoryReviewSupportsEdits=(input:QueryInput)=>
   (input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract==='range-evaluation@1'&&!input.processingImages?.length;
@@ -72,7 +72,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   let draftImages:ReturnType<typeof memoryImageReadReceipts>;
   try{draftImages=memoryImageReadReceipts(draft);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid extraction image delivery proof');}
   const deletionSnapshot=options?.deletions?.snapshot();
-  const finish=async(result:QueryResult)=>{const reviewed=options?.deletions?await options.deletions.review(input,result,query,options.authorizeDeletionEvidence):result;if(deletionSnapshot!==options?.deletions?.snapshot())throw new StoreError('Memory deletion policy changed during review',409);return reviewed;};
+  const finish=async(result:QueryResult)=>{const reviewed=options?.deletions?await options.deletions.review(input,result):result;if(deletionSnapshot!==options?.deletions?.snapshot())throw new StoreError('Memory deletion policy changed during review',409);return reviewed;};
   const receipt=(result:QueryResult,decision:MemoryReviewReceipt['decision'],inputHash?:string,model=result.usage?.model)=>{
     receipts.set(result,{deletionSnapshot,resultHash:sha256(result.answer),strategy:memoryStrategyPin(strategy??defaultMemoryReviewStrategy),policy:'bounded-exact-review@1',decision,draftRunId:draft.runId,reviewRunId:decision==='empty'?undefined:result.runId,checkedAt:new Date().toISOString(),contextTime:input.contextTime,inputHash,model});return result;
   };
@@ -109,29 +109,6 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
     const failure=await validateOutput?.({...result,trace:[]});
     if(failure)throw new MemoryOutputValidationError(Object.hasOwn(validationFeedback,failure.code)?failure.code as MemoryOutputValidationCode:'schema','Memory review failed host validation',{workContract:contract});
-    // Kept visual proof must be independently disclosed. A review may discard
-    // a proposal or replace it with separately supported text; metadata alone
-    // cannot certify pixels it still relies on.
-    if(draftImages.length||input.processingImages?.length||result.imageReadReceipts?.length){
-    let reviewedImages:ReturnType<typeof memoryImageReadReceipts>,reviewed:{memories:{evidence?:{id:string;image?:{originalSha256:string;viewId:string}}[]}[]};
-    try{reviewedImages=memoryImageReadReceipts(result);reviewed=JSON.parse(result.answer);if(!Array.isArray(reviewed.memories))throw Error();}catch{throw new MemoryOutputValidationError('image_evidence','Invalid review image delivery proof');}
-    const currentViews:typeof reviewedImages=[];
-    for(const candidate of reviewed.memories)for(const span of candidate.evidence??[])if(span.image){
-      const current=reviewedImages.find(receipt=>receipt.id===span.id&&receipt.imageView.original.sha256===span.image!.originalSha256&&receipt.imageView.viewId===span.image!.viewId);
-      if(!current)throw new MemoryOutputValidationError('image_evidence','Independent review did not receive the original-image pixels it cites');
-      currentViews.push(current);
-    }
-    // Wording, order and candidate splits/merges cannot establish proof identity.
-    // Match still-cited original groups; each cited draft view needs one covering
-    // current view, allowing separate crops without stitching partial coverage.
-    const prior=(value.memories as {evidence?:{id:string;image?:{originalSha256:string;viewId:string}}[]}[]).flatMap(proposal=>proposal.evidence??[]);
-    for(const proof of prior)if(proof.image){
-      const current=currentViews.filter(receipt=>receipt.id===proof.id&&receipt.imageView.original.sha256===proof.image!.originalSha256);
-      if(!current.length)continue;
-      const relied=draftImages.find(receipt=>receipt.id===proof.id&&receipt.imageView.original.sha256===proof.image!.originalSha256&&receipt.imageView.viewId===proof.image!.viewId);
-      if(relied&&!current.some(receipt=>imageViewCovers(receipt.imageView,relied.imageView)))throw new MemoryOutputValidationError('image_evidence','Independent review did not inspect the retained visual proof',{problem:'review_image_coverage'});
-    }
-    }
     signal?.throwIfAborted();
     if(snapshot!==undefined&&options!.snapshot!()!==snapshot)throw new StoreError('Memory review inputs changed',409);
   };
@@ -156,6 +133,13 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   const prepared=options?.prepareReviewRequest?.(request,{resumedFromExtraction:resumeReviewFromExtraction===true,withExtractionContext});
   const reviewed=await query(prepared??request);
   await validate(reviewed);
+  let reviewedImages:ReturnType<typeof memoryImageReadReceipts>;
+  try{reviewedImages=memoryImageReadReceipts(reviewed);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid independent review image delivery proof');}
+  let reviewedBody:{memories?:{evidence?:{id:string;image?:{originalSha256:string;viewId:string}}[]}[]};
+  try{reviewedBody=JSON.parse(reviewed.answer);}catch{throw new MemoryOutputValidationError('json','Invalid reviewed memory output');}
+  for(const span of (reviewedBody.memories??[]).flatMap(candidate=>candidate.evidence??[]))if(span.image){
+    if(!hasMemoryImageProof(reviewedImages,span))throw new MemoryOutputValidationError('image_evidence','Independent review did not receive the original-image pixels it cites');
+  }
   // An explicit incomplete assessment is a recoverable failure, not a reusable
   // verdict. A later owner retry still needs a fresh independent review.
   const coverage=workPackage?(JSON.parse(reviewed.answer) as {coverage?:{state:string}[]}).coverage:undefined;

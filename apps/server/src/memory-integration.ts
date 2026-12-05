@@ -99,7 +99,7 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
       persistDelivery();
       const draft=await query(input);assertInputs();pipeline.inputs.assert(draft.citations.map(c=>c.id));memories.extract(draft,generationModel,{...validation,validateOnly:true});
       assertDelivered(delivery);
-      const result=await reviewMemory(input,draft,query,{draftOrigin:'mote',strategy:selected.review,taskInstructions:contract,deletions:memories.deletions,authorizeDeletionEvidence:ids=>pipeline.inputs.assertDeletion(ids,state.model.configuration?.profileId)});
+      const result=await reviewMemory(input,draft,query,{draftOrigin:'mote',strategy:selected.review,taskInstructions:contract,deletions:memories.deletions});
       const receipt=memoryReviewReceipt(result);
       const completed=[...state.completed,profile];let refreshedInputs=state.inputs;
       const extractOptions={

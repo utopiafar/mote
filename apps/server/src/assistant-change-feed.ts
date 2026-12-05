@@ -46,27 +46,8 @@ export class AssistantChangeFeed {
     feedback_seq INTEGER PRIMARY KEY REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,task_id TEXT NOT NULL REFERENCES task_records(id));
    CREATE TABLE IF NOT EXISTS assistant_change_deferred(
     seq INTEGER PRIMARY KEY REFERENCES assistant_change_log(seq) ON DELETE CASCADE,attempts INTEGER NOT NULL DEFAULT 0);
-   CREATE TRIGGER IF NOT EXISTS assistant_change_original AFTER INSERT ON background_model_receipts
-    WHEN new.eligible=1 AND (new.identity LIKE 'capture:%' OR new.identity LIKE 'source:%') BEGIN
-     INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at)
-     VALUES('original',new.identity,new.source_id,
-      CASE WHEN new.identity LIKE 'source:%' THEN (SELECT group_hash FROM source_archive_groups WHERE source_id=new.source_id AND checkpoint=json_extract(substr(new.identity,8),'$[1]') LIMIT 1) ELSE NULL END,
-      CASE WHEN new.identity LIKE 'source:%' THEN (SELECT h.revision FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id WHERE g.source_id=new.source_id AND g.checkpoint=json_extract(substr(new.identity,8),'$[1]') LIMIT 1) ELSE NULL END,
-      CAST((julianday('now')-2440587.5)*86400000 AS INTEGER));
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_archive_supersede AFTER INSERT ON background_model_receipts
-    WHEN new.identity LIKE 'source:%' BEGIN
-     ${retireTaskRecordsSql(`SELECT task_id FROM assistant_change_work WHERE root!=new.identity AND material_id IN
-      (SELECT h.id FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id
-       WHERE g.source_id=new.source_id AND g.checkpoint=json_extract(substr(new.identity,8),'$[1]'))`)}
-     ${retireTaskRecordsSql(`SELECT started_batch FROM assistant_change_work WHERE root!=new.identity AND material_id IN
-      (SELECT h.id FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id
-       WHERE g.source_id=new.source_id AND g.checkpoint=json_extract(substr(new.identity,8),'$[1]')) AND started_batch IS NOT NULL`)}
-     ${retireTaskRecordsSql(`SELECT json_extract(e.input,'$.itemId') FROM execution_steps e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN
-      (SELECT started_batch FROM assistant_change_work WHERE root!=new.identity AND material_id IN
-       (SELECT h.id FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id
-        WHERE g.source_id=new.source_id AND g.checkpoint=json_extract(substr(new.identity,8),'$[1]')) AND started_batch IS NOT NULL)`)}
-   END;
+   DROP TRIGGER IF EXISTS assistant_change_original;
+   DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
    CREATE TRIGGER IF NOT EXISTS assistant_change_material AFTER UPDATE OF revision,retired,min_visible_sequence ON material_heads
     WHEN new.sequence>0 AND (new.revision IS NOT old.revision OR new.retired IS NOT old.retired OR new.min_visible_sequence IS NOT old.min_visible_sequence) BEGIN
      INSERT INTO assistant_change_log(kind,identity,source_id,object_id,at)
@@ -127,6 +108,33 @@ export class AssistantChangeFeed {
     count(*) FILTER (WHERE json_extract(r.manifest,'$.coverage.state')='partial'),
     count(*) FILTER (WHERE json_extract(r.manifest,'$.coverage.state')='pending'),?
    FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.retired=0`).run(new Date(now()).toISOString());
+  control.onReceive('assistant-change-feed',(identity,disclosure,eligible)=>{
+   const isSource=identity.startsWith('source:');
+   const checkpoint=isSource?(()=>{try{const parsed=JSON.parse(identity.slice(7));return Array.isArray(parsed)?String(parsed[1]??''):undefined;}catch{return undefined;}})():undefined;
+   if(eligible&&(identity.startsWith('capture:')||isSource)){
+    const objectId=isSource&&checkpoint?db.prepare('SELECT group_hash FROM source_archive_groups WHERE source_id=? AND checkpoint=? LIMIT 1').get(disclosure.sourceId,checkpoint)?.group_hash??null:null;
+    const previousRevision=isSource&&checkpoint?db.prepare('SELECT h.revision FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id WHERE g.source_id=? AND g.checkpoint=? LIMIT 1').get(disclosure.sourceId,checkpoint)?.revision??null:null;
+    db.prepare(`INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at)
+     SELECT 'original',?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM assistant_change_log WHERE kind='original' AND identity=?)`)
+     .run(identity,disclosure.sourceId,objectId,previousRevision,Date.now(),identity);
+   }
+   if(isSource&&checkpoint){
+    const materialIds=db.prepare('SELECT h.id FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id WHERE g.source_id=? AND g.checkpoint=?').all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
+    if(materialIds.length){
+     const idsJson=JSON.stringify(materialIds);
+     const taskRows=db.prepare('SELECT task_id,started_batch FROM assistant_change_work WHERE root!=? AND material_id IN (SELECT value FROM json_each(?))').all(identity,idsJson) as {task_id:string;started_batch:string|null}[];
+     const retire=new Set<string>();
+     for(const item of taskRows){
+      retire.add(item.task_id);
+      if(item.started_batch){
+       retire.add(item.started_batch);
+       for(const step of db.prepare("SELECT json_extract(input,'$.itemId') AS id FROM execution_steps WHERE kind='batch.item' AND json_extract(input,'$.batchId')=?").all(item.started_batch))if(step.id)retire.add(String(step.id));
+      }
+     }
+     if(retire.size)db.prepare(retireTaskRecordsSql('SELECT value FROM json_each(?)')).run(JSON.stringify([...retire]));
+    }
+   }
+  });
   store.registerStorage('assistant-change-feed',{
    assistant_change_log:'length(CAST(identity AS BLOB))+coalesce(length(CAST(source_id AS BLOB)),0)+coalesce(length(CAST(object_id AS BLOB)),0)+coalesce(length(CAST(previous_revision AS BLOB)),0)+96',
    assistant_change_state:'128',
@@ -300,7 +308,8 @@ export class AssistantChangeFeed {
    if(task.revision===cachedPending)return;
    this.pendingRevision.delete(row.task_id);
   }
-  if(!this.control.freshTriggers([row.root],'assistant').length)return;
+  const auth=this.control.view();
+  if(auth.state!=='on'||auth.excludedSourceIds.includes(row.source_id))return;
   try{
    task??=this.tasks.get(row.task_id);
    if(!['waiting','blocked'].includes(task.state))return;

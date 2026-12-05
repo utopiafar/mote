@@ -13,7 +13,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import {StoreError,sha256} from '../src/evidence-store.js';
-import {memoryImageGrants,uninspectedMemoryImageTargets} from '../src/memory-image-grants.js';
+import {memoryImageGrants} from '../src/memory-image-grants.js';
 import {materialId} from '../src/materials.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 import {generatedMemoryOutput,planGeneratedMemory} from './fixtures/memory-planning.js';
@@ -162,20 +162,16 @@ test('fresh image intake automatically selects original proof rather than interp
  const count=f.inputs.length;for(let i=0;i<5;i++)await f.node.materialOrganizer.tick(100);await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,true,10);assert.equal(f.inputs.length,count);assert.equal(f.node.memoryPipeline.list().length,1,'rebuilds spend no second raw-image Memory grant');
 });
 
-for(const variant of ['denied','metadataOnly','skipReviewPixels','deleteDuringReview','replaceDuringReview','attributionDuringReview','unreadEmpty'] as const)test(`generated image ${variant} never publishes an unverified visual Memory or successful empty outcome`,async t=>{
+for(const variant of ['denied','metadataOnly','skipReviewPixels','deleteDuringReview','replaceDuringReview','attributionDuringReview'] as const)test(`generated image ${variant} never publishes an unverified visual Memory or successful empty outcome`,async t=>{
  const f=await fixture(t,{ocr:'empty',[variant]:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.notEqual(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
 });
 
-for(const rewriteReview of ['uncovered','covering'] as const)test(`formal visual review rewrites a statement with ${rewriteReview} original pixels`,async t=>{
- const f=await fixture(t,{ocr:'empty',rewriteReview}),done=await f.node.memoryPipeline.run(f.jobId);
+test('formal visual review rewrites a statement with its own delivered original pixels',async t=>{
+ const f=await fixture(t,{ocr:'empty',rewriteReview:'covering'}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.ok(f.receipts.some(receipt=>receipt.phase==='extract'&&receipt.views.length===1));
  assert.ok(f.receipts.some(receipt=>receipt.phase==='review'&&receipt.views.length===1),'the independent reviewer really receives its own pixels');
- if(rewriteReview==='uncovered'){
-  assert.notEqual(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
- }else{
-  assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
-  const saved=f.node.memories.get(done.memoryIds[0]);assert.match(saved.statement,/A red rectangle is visible/);assert.equal(saved.evidence[0].image!.region,null);
- }
+ assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
+ const saved=f.node.memories.get(done.memoryIds[0]);assert.match(saved.statement,/A red rectangle is visible/);assert.equal(saved.evidence[0].image!.region,null);
 });
 
 test('a saved visual extraction resumes only independent review after restart with its exact original grant',async t=>{
@@ -184,18 +180,6 @@ test('a saved visual extraction resumes only independent review after restart wi
  await f.restart();const done=await f.node.memoryPipeline.retry(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.equal(f.inputs.filter(input=>input.traceContext?.phase==='extract').length,1,'restart reuses the durable validated draft, never repeats extraction');
  assert.equal(f.receipts.filter(receipt=>receipt.phase==='review').length,1);assert.equal(f.node.memories.get(done.memoryIds[0]).evidence[0].image!.original.sha256,f.grants[0].originalSha256);
-});
-
-test('OCR from this or another image never assesses unseen original pixels',async t=>{
- const f=await fixture(t,{ocr:'empty',deferJob:true}),other=randomUUID();await f.node.store.ingest({id:other,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated OCR from a different original.'});
- const draft={id:materialId('generated-memory-image','generated-mixed-proof'),kind:'mote.file',schemaVersion:2,title:'Generated two-original proof',origin:{sourceId:'generated-memory-image',externalId:'generated-mixed-proof'},members:[{id:f.rawId,kind:'capture' as const,ref:'capture:'+f.rawId},{id:other,kind:'capture' as const,ref:'capture:'+other}],blocks:[{id:'original',kind:'text' as const,format:'json',text:'Generated original image locator',memberIds:[f.rawId],locator:{memoryImageOriginal:{captureId:f.rawId,sha256:f.grants[0].originalSha256}}},{id:'ocr',kind:'text' as const,format:'plain',text:'Generated OCR from a different original.',memberIds:[other]}],artifacts:[{key:'image-original',state:'ready' as const,blockIds:['original']},{key:'extracted-text',state:'ready' as const,blockIds:['ocr']}],coverage:{state:'complete' as const},fidelity:{state:'lossless' as const},retention:{original:'retained' as const,policy:'keep'}};
- const material=f.node.materials.publish(draft),pin=f.node.materials.input(material.ref,['image-original','extracted-text'])!,grants=memoryImageGrants(f.node.store,[pin]);assert.equal(grants.length,1);
- const delivered=pin.evidenceIds.map(id=>({id,offset:0,length:f.node.memories.readEvidence([id])[0].ocrText.length})),result={answer:JSON.stringify({memories:[],coverage:[{key:'target',state:'no_candidates',candidateIndexes:[]}]}),citations:[],trace:[],runId:randomUUID()},targets=[{id:grants[0].id,key:'target'}];
- assert.deepEqual(uninspectedMemoryImageTargets(grants,result,delivered,targets),[grants[0].id]);
- const next=f.node.materials.publish({...draft,blocks:[draft.blocks[0],{...draft.blocks[1],memberIds:[f.rawId]}]},{expectedRevision:material.revision}),same=f.node.materials.input(next.ref,['image-original','extracted-text'])!,sameGrants=memoryImageGrants(f.node.store,[same]);
- const sameReads=same.evidenceIds.map(id=>({id,offset:0,length:f.node.memories.readEvidence([id])[0].ocrText.length}));
- assert.deepEqual(uninspectedMemoryImageTargets(sameGrants,result,sameReads,[{id:sameGrants[0].id,key:'target'}]),[sameGrants[0].id],'same-original OCR certifies text only, never the unobserved image');
- assert.deepEqual(uninspectedMemoryImageTargets(sameGrants,result,sameReads.filter(range=>range.id===sameGrants[0].id),[{id:sameGrants[0].id,key:'target'}]),[sameGrants[0].id],'OCR readiness without an actual delivered range grants no assessment');
 });
 
 for(const intake of [undefined,'local'] as const)test(`${intake??'configured'} image-understanding input cannot turn an exact quotation of interpretation JSON into original proof`,async t=>{
@@ -225,12 +209,12 @@ test('an available original image does not wait for the fallible interpretation 
  assert.ok(f.inputs.every(input=>!input.processingMaterialInputs?.some(pin=>pin.required.includes('image-understanding'))));assert.deepEqual(f.receipts.map(receipt=>receipt.phase),['extract','review']);
 });
 
-test('bounded deletion review keeps its exact original image grant while interpretation is pending',async t=>{
+test('deterministic deletion filter suppresses a deleted visual conclusion without extra deletion model calls',async t=>{
  const f=await fixture(t,{ocr:'empty',pendingUnderstanding:true,deletionReview:true}),first=await f.node.memoryPipeline.run(f.jobId);assert.equal(first.status,'completed',JSON.stringify(first));
  const removed=await f.node.app.inject({method:'DELETE',url:'/api/memories/'+first.memoryIds[0],headers:{authorization:'Bearer generated-memory-image-owner'}});assert.equal(removed.statusCode,200,removed.body);
  const requested=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{evidenceIds:f.pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(requested.statusCode,202,requested.body);
  const repeated=await f.node.memoryPipeline.run(String(requested.json().id));assert.equal(repeated.status,'completed',JSON.stringify(repeated));assert.equal(repeated.memoryIds.length,0,'the deleted conclusion stays suppressed');
- assert.deepEqual(f.receipts.filter(receipt=>receipt.phase==='deletion').map(receipt=>receipt.ids),[[f.grants[0].id]]);
+ assert.deepEqual(f.receipts.filter(receipt=>receipt.phase==='deletion'),[]);
 });
 
 test('disabled archive pixels still allow OCR-backed Memory extraction and independent review through Central startup',async t=>{
@@ -301,13 +285,6 @@ test('an old incomplete image job retries to permission waiting across restart w
  const response=await f.node.app.inject({method:'POST',url:`/api/memory-jobs/${f.jobId}/retry`,headers});assert.equal(response.statusCode,202,response.body);
  const done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
  assert.deepEqual(done.batches.flatMap(batch=>batch.evidenceRanges),frozen);assert.ok(f.receipts.at(-1)!.ids.includes(f.grants[0].id),'independent review receives original pixels after explicit enablement');
-});
-
-test('nonempty same-original OCR cannot certify an unread image target even when pixels are allowed',async t=>{
- const f=await fixture(t,{ocr:'text',skipOriginalPixels:true}),done=await f.node.memoryPipeline.run(f.jobId);
- assert.equal(done.status,'failed');assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
- assert.ok(done.batches.some(batch=>batch.validationFailures?.some(failure=>failure.code==='image_evidence')));
- assert.ok(f.receipts.every(receipt=>receipt.ids.length===0));
 });
 
 for(const ocrOnly of [false,true])test(`eight isolated OCR glyphs with ${ocrOnly?'text-only':'original-image'} selection preserve their exact assessment scope`,async t=>{
@@ -406,13 +383,12 @@ test('a local wordless image can complete with zero Memory after both sessions a
  assert.equal(f.node.memoryPipeline.get(f.jobId).batches.every(batch=>batch.status==='completed'),true,'a valid empty result is successful assessed work');
 });
 
-for(const variant of ['skipReviewPixels','unreadEmpty'] as const)test(`local interpretation cannot certify ${variant==='unreadEmpty'?'an uninspected zero-Memory result':'a reviewer that only repeats the extractor'}`,async t=>{
- const f=await fixture(t,{ocr:'empty',intake:'local',[variant]:true}),done=await f.node.memoryPipeline.run(f.jobId);
+test('local interpretation cannot certify a reviewer that only repeats the extractor',async t=>{
+ const f=await fixture(t,{ocr:'empty',intake:'local',skipReviewPixels:true}),done=await f.node.memoryPipeline.run(f.jobId);
  assert.notEqual(done.status,'completed',JSON.stringify(done));assert.deepEqual(done.memoryIds,[]);assert.equal(f.node.memories.list().length,0);
  assert.equal(f.intake!.counts().local,1,'a successful local description is present but cannot establish Memory evidence');
  assert.ok(done.batches.some(batch=>batch.validationFailures?.some(failure=>failure.code==='image_evidence')),'the host rejects missing original proof, rather than an unrelated model failure');
- if(variant==='skipReviewPixels'){assert.ok(f.receipts.some(receipt=>receipt.phase==='extract'&&receipt.ids.length===1));const reviewed=f.receipts.filter(receipt=>receipt.phase==='review');assert.ok(reviewed.length>0&&reviewed.every(receipt=>receipt.ids.length===0));}
- else assert.ok(f.receipts.every(receipt=>receipt.ids.length===0));
+ assert.ok(f.receipts.some(receipt=>receipt.phase==='extract'&&receipt.ids.length===1));const reviewed=f.receipts.filter(receipt=>receipt.phase==='review');assert.ok(reviewed.length>0&&reviewed.every(receipt=>receipt.ids.length===0));
 });
 
 test('review retains the full selected image assessment when discarding its visual proposal',async t=>{

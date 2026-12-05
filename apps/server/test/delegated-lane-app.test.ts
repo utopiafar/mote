@@ -15,7 +15,7 @@ async function until<T>(read:()=>T|undefined,describe?:()=>unknown):Promise<T>{f
 
 function snapshot(node:Awaited<ReturnType<typeof buildApp>>,id:string){
  const run=node.queryRuns.get(id),work=node.delegation.get('query:'+id);
- return {run:{status:run.status,error:run.error,execution:run.execution},work:{status:work.status,revision:work.revision,units:work.units.map(unit=>({status:unit.status,attempts:unit.attempts,error:unit.error}))},pool:node.executor.poolSnapshot('delegated-agents'),gate:node.featureServices.agentGate.snapshot(),steps:node.store.db.prepare('SELECT e.id,e.state,e.error,a.work_id FROM execution_steps e LEFT JOIN background_model_step_authority a ON a.step_id=e.id WHERE e.operation_id=?').all('query:'+id)};
+ return {run:{status:run.status,error:run.error,execution:run.execution},work:{status:work.status,revision:work.revision,units:work.units.map(unit=>({status:unit.status,attempts:unit.attempts,error:unit.error}))},pool:node.executor.poolSnapshot('delegated-agents'),gate:node.featureServices.agentGate.snapshot(),steps:node.store.db.prepare('SELECT id,state,error FROM execution_steps WHERE operation_id=?').all('query:'+id)};
 }
 
 

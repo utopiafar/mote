@@ -28,7 +28,7 @@ export class ModelAuthorizationHost {
     const result=new Set<string>();
     for(const id of ids){
       if(seen.has(id))continue;seen.add(id);
-      const capture=captureModelIdentity(id);if(this.control.roots(capture).length){result.add(capture);continue;}
+      const capture=captureModelIdentity(id);if(this.store.db.prepare('SELECT 1 FROM captures WHERE id=?').get(id)){result.add(capture);continue;}
       const chunk=this.store.db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id);if(chunk){for(const root of this.evidenceTriggers([String(chunk.capture_id)],seen))result.add(root);continue;}
       const anchor=this.store.db.prepare('SELECT material_id,revision FROM material_evidence WHERE id=?').get(id);
       const material=anchor?this.materials.get(formatMaterialRef(String(anchor.material_id),String(anchor.revision))):/^(?:mat_|material:)/.test(id)?this.materials.get(id):undefined;

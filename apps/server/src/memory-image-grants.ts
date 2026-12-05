@@ -2,7 +2,6 @@ import type {QueryInput} from '@mote/agent';
 import type {MaterialInputPin} from './material-readiness.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import type {QueryResult} from '@mote/shared';
 import type {MaterialStore} from './materials.js';
 import type {MemoryEvidence} from './memory-schema.js';
 
@@ -34,8 +33,6 @@ export function memoryImageLocators(store:Store,ids:readonly string[]):Map<strin
 export function memoryImageLocator(store:Store,id:string):MemoryImageLocator|undefined {
  return memoryImageLocators(store,[id]).get(id);
 }
-/** Only organizer-owned locators in the frozen selected output can mint an
- * image grant. Model text, a same-source UUID and interpretation regions cannot. */
 export function memoryImageGrants(store:Store,pins:readonly MaterialInputPin[]):MemoryImageGrant[]{
  if(!hasImageAnchors(store))return [];
  const result:MemoryImageGrant[]=[],locators=memoryImageLocators(store,pins.flatMap(pin=>pin.evidenceIds));
@@ -55,17 +52,9 @@ export function memoryImageOriginal(store:Store,grant:MemoryImageGrant):string|u
  const locator=row&&memoryImageLocator(store,grant.id);
  if(!locator||locator.sha256!==grant.originalSha256||typeof locator.captureId!=='string'||!store.isCurrentEvidence(locator.captureId)||!fileAttachmentAvailable(store,locator.captureId))return;
  const capture=store.db.prepare('SELECT blob_hash FROM captures WHERE id=?').get(locator.captureId),file=store.db.prepare('SELECT object_hash,manifest FROM file_versions WHERE capture_id=?').get(locator.captureId);
- // Snapshot expiry can release bytes while keeping current OCR and its original
- // identity. Reading pixels still requires actual bytes in readEvidenceImage;
- // an unused visual option must not block a sufficient retained OCR proof.
  const identity=file?.object_hash??(file?JSON.parse(String(file.manifest)).sha256:undefined)??capture?.blob_hash;
  if(identity!==grant.originalSha256)return;
  return locator.captureId;
-}
-export function assertMemoryImageGrants(store:Store,pins:readonly MaterialInputPin[],grants:readonly MemoryImageGrant[]){
- if(!grants.length)return;
- const current=memoryImageGrants(store,pins);
- if(grants.some(grant=>!current.some(value=>JSON.stringify(value)===JSON.stringify(grant))||!memoryImageOriginal(store,grant)))throw new StoreError('Memory original image changed or is unavailable',409);
 }
 
 /** Consolidation derives this optional read capability only from its exact
@@ -83,18 +72,4 @@ export function memoryIntegrationImageInputs(store:Store,materials:MaterialStore
  const inputs=[...new Map(pins.map(pin=>[JSON.stringify(pin),pin])).values()],images=memoryImageGrants(store,inputs);
  if(images.length!==new Set(visual.map(span=>span.id)).size)throw new StoreError('Selected Memory original-image grant is unavailable',409);
  return {processingMaterialInputs:inputs,processingImages:images,processingEvidence:fingerprints};
-}
-
-/** Selected original-image targets account for pixels, while OCR targets
- * account for their exact text. OCR from this or any other original cannot
- * certify unseen visual contents. Context-only image grants add no target. */
-export function uninspectedMemoryImageTargets(grants:readonly MemoryImageGrant[],result:QueryResult,delivered:readonly {id:string;offset:number;length:number}[],targets:readonly {id:string;key:string}[]=[]):string[]{
- let value:any;try{value=JSON.parse(result.answer);}catch{return [];}
- const coverage=Array.isArray(value.coverage)?value.coverage:[];
- return grants.filter(grant=>{
-  const keys=new Set(targets.filter(member=>member.id===grant.id).map(member=>member.key));
-  const assessed=coverage.length?coverage.some((row:any)=>keys.has(row.key)&&['checked','no_candidates'].includes(row.state)):delivered.some(range=>range.id===grant.id);
-  return assessed&&!result.imageReadReceipts?.some(receipt=>receipt.id===grant.id&&receipt.imageView.original.sha256===grant.originalSha256&&receipt.imageView.output&&receipt.imageView.transform!=='metadata@1'&&
-   (receipt.imageView.region===null||receipt.imageView.region.x===0&&receipt.imageView.region.y===0&&receipt.imageView.region.width===receipt.imageView.original.width&&receipt.imageView.region.height===receipt.imageView.original.height));
- }).map(grant=>grant.id);
 }

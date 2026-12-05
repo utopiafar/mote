@@ -39,7 +39,6 @@ export interface MemoryPhaseReviewDependencies {
   readonly query:(input:QueryInput)=>Promise<QueryResult>;
   readonly prepareReviewRequest?:PrepareMemoryReviewRequest;
   readonly deletions?:MemoryDeletions;
-  readonly authorizeDeletionEvidence?:(input:QueryInput,ids:string[])=>void;
   /** Exact current original/model snapshot for bounded verdict reuse. */
   readonly snapshot?:(input:QueryInput,result:QueryResult)=>string;
   readonly taskInstructions?:string;
@@ -140,7 +139,6 @@ export function createMemoryPhasePipeline(dependencies:MemoryPhasePipelineDepend
     return reviewMemory(input,result,dependencies.review.query,{
       draftOrigin,strategy,recipe,deletions:dependencies.review.deletions,
       prepareReviewRequest:dependencies.review.prepareReviewRequest,
-      authorizeDeletionEvidence:ids=>dependencies.review.authorizeDeletionEvidence?.(input,ids),
       cache:pipelineReviews,snapshot:dependencies.review.snapshot?()=>dependencies.review.snapshot!(input,result):undefined,
       taskInstructions:dependencies.review.taskInstructions,
     });

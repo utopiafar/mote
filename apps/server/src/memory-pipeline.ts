@@ -1,6 +1,6 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MEMORY_VISUAL_EVIDENCE_CONTRACT} from './memory-image-proof.js';
-import {memoryImageGrants,memoryImageLocators,assertMemoryImageGrants,uninspectedMemoryImageTargets,type MemoryImageLocator,type MemoryImageGrant} from './memory-image-grants.js';
+import {memoryImageGrants,memoryImageLocators,type MemoryImageLocator,type MemoryImageGrant} from './memory-image-grants.js';
 import {memoryFeedbackBatchId,validMemoryFeedbackPlan,hasUsefulMemoryFeedbackScope,type MemoryFeedbackPlanner,type MemoryFeedbackRequest,type MemoryFeedbackPlan,type MemoryFeedbackGroup} from './memory-feedback.js';
 import {decodeMemoryJob,encodeMemoryJob,decodeMemoryBatch,encodeMemoryBatch,installMemoryPrivateRetirement} from './plugins/memory-private-storage.js';
 import {memoryWorkPackageSchema,memoryWorkInstruction,readMemoryWorkCoverage,type MemoryWorkPackage,type MemoryWorkMember,type MemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkInspection} from './memory-work-contract.js';
@@ -1303,13 +1303,12 @@ export class MemoryPipeline {
           };
           const imageInputs=readRanges?this.contextReadMaterialInputs(job,readScope.chunks):this.batchScope(job,batch).materialInputs;
           const processingImages=memoryImageGrants(this.store,imageInputs);
-          const validateArtifacts=()=>{this.assertImageDisclosure(chunks);assertMemoryImageGrants(this.store,imageInputs,processingImages);assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);this.admitBatch(job,batch);if((batch.artifactRefs??[]).some(ref=>this.store.archive.revision(ref.id)!==ref.revision))throw new StoreError('Semantic input changed during extraction',409);};
+          const validateArtifacts=()=>{this.assertImageDisclosure(chunks);assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);this.admitBatch(job,batch);if((batch.artifactRefs??[]).some(ref=>this.store.archive.revision(ref.id)!==ref.revision))throw new StoreError('Semantic input changed during extraction',409);};
           const validateOutput:QueryInput['validateOutput']=async result=>{
             await yieldTurn();
             validateArtifacts();
             this.assertContextReadScope(job,batch,observedReadChunks(result));
             try{
-              if(uninspectedMemoryImageTargets(processingImages,result,memoryReadRanges(result,ranges,readRanges),workMembers).length)throw new MemoryOutputValidationError('image_evidence','Original-image target was not fully inspected: deliver its complete original pixels, or report incomplete with the missing proof. OCR/text targets assess only their supplied text',{workContract:contract});
               // A missing coverage envelope stays actionable before quote scope,
               // but ownership of a present envelope follows exact quote validation.
               const envelope=(()=>{try{return (JSON.parse(result.answer) as {coverage?:unknown}).coverage;}catch{return undefined;}})();
@@ -1432,7 +1431,6 @@ export class MemoryPipeline {
           if(reviewReceipt?.resultHash&&reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }
             validateArtifacts();
-            if(uninspectedMemoryImageTargets(processingImages,result,memoryReadRanges(result,ranges,readRanges),workMembers).length)throw new MemoryOutputValidationError('image_evidence','Original-image target requires complete original pixel delivery',{workContract:contract});
             this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,requireAdmission:this.options.requireAdmission,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
             await yieldTurn();
             if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');

@@ -155,7 +155,6 @@ test('enqueue and receipt claim roll back together, then survive restart without
  const ready=f.feed.ready()[0],request={operationId:'generated-atomic',requestId:'generated-atomic',items:[{question:'Inspect generated original',evidenceIds:[id]}]};
  f.node.store.db.exec("CREATE TEMP TRIGGER generated_batch_failure BEFORE UPDATE OF started_batch ON assistant_change_work BEGIN SELECT RAISE(ABORT,'generated batch failure'); END");
  assert.throws(()=>f.feed.submit(ready.task.id,request,f.node.batchProcessing),/generated batch failure/);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
  assert.equal(f.feed.ready()[0].task.id,ready.task.id);
  f.node.store.db.exec('DROP TRIGGER generated_batch_failure');
@@ -166,7 +165,6 @@ test('enqueue and receipt claim roll back together, then survive restart without
  assert.equal(f.feed.ready().length,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
  assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work').get()!.started_batch,batch.id);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,1);
 });
 
 test('coalesced ready originals claim one batch atomically and replay both work pointers without another receipt',async t=>{
@@ -178,7 +176,6 @@ test('coalesced ready originals claim one batch atomically and replay both work 
  f.node.store.db.exec(`CREATE TEMP TRIGGER generated_group_failure BEFORE UPDATE OF started_batch ON assistant_change_work
   WHEN old.capture_id='${second}' BEGIN SELECT RAISE(ABORT,'generated group failure'); END`);
  assert.throws(()=>f.feed.submit(ready[0].task.id,request,f.node.batchProcessing,context),/generated group failure/);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
  assert.equal(f.feed.ready().length,2);
  f.node.store.db.exec('DROP TRIGGER generated_group_failure');
@@ -186,7 +183,6 @@ test('coalesced ready originals claim one batch atomically and replay both work 
  assert.equal(f.feed.submit(ready[0].task.id,request,f.node.batchProcessing,context).id,batch.id);
  assert.equal(f.feed.submit(ready[1].task.id,request,f.node.batchProcessing,{evidenceIds:[],taskIds:[ready[0].task.id]}).id,batch.id);
  assert.deepEqual(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work ORDER BY capture_id').all().map(row=>row.started_batch),[batch.id,batch.id]);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,2);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
  await f.restart();f.feed.tick();assert.equal(f.feed.ready().length,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
@@ -202,7 +198,7 @@ test('submitting one prepared group revalidates only its selected original tasks
  spy.mock.restore();
  assert.deepEqual(new Set(read),new Set(selected.map(item=>item.task.id)),'unrelated frozen inputs must not be reopened under the submit writer lock');
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch=?').get(batch.id)!.n,2);
- assert.equal(f.feed.ready().length,4);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,2);
+ assert.equal(f.feed.ready().length,4);
 });
 
 test('background selection crosses metadata pages in retry order while leaving the writer available',async t=>{
@@ -217,7 +213,7 @@ test('background selection crosses metadata pages in retry order while leaving t
  const selected=await f.feed.selectReady(5,input=>allowed.has(input.captureId));await turn;
  assert.equal(yielded,true);assert.deepEqual(selected.map(item=>item.task.id),ordered.slice(-5).map(item=>item.task.id));
  assert.equal(f.feed.ready().length,37,'selection consumes no receipt or work pointer');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch IS NOT NULL').get()!.n,0);
 });
 
 test('withdrawal during background selection rejects submission without consuming its original',async t=>{
@@ -226,7 +222,6 @@ test('withdrawal during background selection rejects submission without consumin
  const turn=new Promise<void>(resolve=>setImmediate(()=>{f.node.store.delete(id);resolve();}));
  const selected=await f.feed.selectReady(1,()=>true);await turn;assert.equal(selected.length,1);
  assert.throws(()=>f.feed.submit(selected[0].task.id,{operationId:'generated-withdrawn-selection',requestId:'generated-withdrawn-selection',items:[{question:'Read withdrawn generated original',evidenceIds:[id]}]},f.node.batchProcessing),{statusCode:409});
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
 });
 
@@ -241,7 +236,6 @@ test('a real uploaded file waits for extraction and resumes the original receipt
  const pending=f.node.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE capture_id=?').get(received.id)!;
  const pendingTask=new TaskRecords(f.node.store).get(String(pending.task_id));
  assert.equal(new TaskRecords(f.node.store).input<{readiness:string}>(pendingTask.id,pendingTask.revision,()=>{}).readiness,'pending');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
  const settings={...f.node.processing.view().settings,enabled:true,summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
  await f.node.processing.tick();
@@ -252,7 +246,6 @@ test('a real uploaded file waits for extraction and resumes the original receipt
  assert.equal(ready[0].input.captureId,received.id);assert.equal(ready[0].input.readiness,'ready');
  assert.equal(ready[0].input.material?.ref,f.node.materials.get(materialId('generated-files','generated.txt'))?.ref);
  assert.match(f.node.materials.read(ready[0].input.material!.ref).text,/final section is present/);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_receipts WHERE identity=?").get('capture:'+received.id)!.n,1);
  await f.node.batchProcessing.close();let consumed='';
  const batch=new BatchProcessing(f.node.store,f.node.executor,f.node.modelAuthorization,async input=>{
   assert.deepEqual(input.evidenceIds,[received.id]);consumed=f.node.materials.read(ready[0].input.material!.ref).text;
@@ -274,15 +267,15 @@ test('derived publications do not mint new roots, and explicit feedback is scope
  assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,1);
  assert.equal(f.feed.reviews()[0].task.id,task.id);
  assert.equal(f.feed.ready().length,0);
- const receipts=Number(f.node.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n);
+ const originals=Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n);
  f.node.store.archive.save(randomUUID(),'generated-summary','generated-v1',{kind:'summary',text:'Generated derived summary',metadata:{}},[{id,fingerprint:f.node.store.archive.fingerprint(id)!}],'generated.processor','1','generated-config');
  f.feed.tick();const feedback=f.feed.feedback();assert.equal(feedback.length,1);assert.deepEqual(feedback[0].input.scope,scope);
  assert.equal(feedback[0].input.cardRevision,corrected.revision);
  assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,1);
- assert.equal(Number(f.node.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n),receipts);
+ assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n),originals);
  await f.node.materialOrganizer.tick(100);f.feed.tick();f.feed.tick();
  assert.equal(f.feed.feedback().length,1);
- assert.equal(Number(f.node.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n),receipts);
+ assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n),originals);
  f.node.store.delete(id);assert.equal(f.feed.feedback().length,0);
 });
 
@@ -370,7 +363,7 @@ test('an archive append with no new model-visible Material does not create fresh
  const first=f.feed.ready()[0];assert.ok(first);const priorRef=first.input.material!.ref;
  await f.node.sources.upsert('generated-coding-hidden',event('tool-only','tool_result'));await f.node.sourcePipelines.tick();f.feed.tick();f.advance(11);
  assert.equal(f.node.materials.get(priorRef.split('@')[0])!.ref,priorRef);
- assert.equal(f.feed.ready().length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
+ assert.equal(f.feed.ready().length,0);
 });
 
 test('a source item declared derived is not an automatic assistant input',async t=>{
@@ -409,7 +402,6 @@ test('initial retained history records coverage silently without manufacturing r
  authority.command({action:'on',revision:authority.view().revision,operationId:randomUUID()});feed.tick();
  assert.equal(feed.coverage().initial_captures,1);assert.equal(feed.coverage().initial_materials,2);
  assert.equal(feed.coverage().initial_complete,1);assert.equal(feed.coverage().initial_pending,1);assert.equal(feed.coverage().initial_partial,0);assert.equal(feed.ready().length,0);
- assert.equal(store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n,0);
  assert.equal(store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.change'").get()!.n,0);
 });
 
@@ -420,9 +412,9 @@ test('source exclusion withholds its original and re-inclusion makes it eligible
  assert.equal(response.statusCode,200,response.body);const allowed=response.json().id as string;
  const exclude=(excludedSourceIds:string[])=>f.node.modelAuthorization.command({action:'exclude',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID(),excludedSourceIds});
  exclude(['generated-source']);f.feed.tick();f.advance(11);assert.deepEqual(f.feed.ready().map(item=>item.input.captureId),[allowed]);
- const receipts=Number(f.node.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n);
+ const originals=Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n);
  exclude([]);assert.deepEqual(new Set(f.feed.ready().map(item=>item.input.captureId)),new Set([excluded,allowed]));
- assert.equal(Number(f.node.store.db.prepare('SELECT count(*) n FROM background_model_receipts').get()!.n),receipts);
+ assert.equal(Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n),originals);
 });
 
 test('a blocked unclaimed original refreshes after its Material arrives and remains recoverable across restart',async t=>{
@@ -434,7 +426,7 @@ test('a blocked unclaimed original refreshes after its Material arrives and rema
  assert.equal(refreshed.task.id,ready.task.id);assert.equal(refreshed.task.state,'waiting');
  await f.restart();f.feed.tick();f.advance(11);
  assert.equal(f.feed.ready().find(value=>value.input.captureId===id)?.task.id,ready.task.id);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch IS NOT NULL').get()!.n,0);
 });
 
 test('selectReady caches unchanged pending revisions and applies acceptRow before decoding private inputs',async t=>{

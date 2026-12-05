@@ -43,7 +43,6 @@ const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:
 
 export {parseEvidenceRef} from '@mote/shared';
 export {withinEvidenceScope} from './evidence-scope-record.js';
-type ScreenOriginalGrant={kind:'material'|'segment';ref:string;scope:Range};
 /** Trusted hosting callbacks for one agent view. The view still rechecks
  * exposure, currentness and source authority on every read. */
 export interface EvidenceReaderAgentOptions {
@@ -94,7 +93,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       sourceItemMaterial:(record,scope)=>this.sourceItemMaterial(record,scope),
       authoredMaterialOriginal:material=>this.authoredMaterialOriginal(material),
       registeredSource:id=>Boolean(this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(id)),
-      captureAllowed:(record,policy)=>this.captureExposure(record,'memory',policy,'capture',true),
+      captureAllowed:(record,policy)=>this.captureExposure(record,'memory',policy,'capture'),
       materialAllowed:(material,policy,required,planning,selectionReady)=>this.materialExposure(material,'memory',policy,required,planning,selectionReady),
       materialSourcePin:material=>materialSourcePin(store,this.materials!,material,this.sourcePipelines?.archive),
       materialSourceCurrent:(pin,id)=>Boolean(this.materials&&materialSourceCurrent(store,this.materials,pin,id,this.sourcePipelines?.archive)),
@@ -300,8 +299,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const allowPausedSource=exposure[ownerChatMemory]===true&&this.memorySourceRevokedIds([memoryId]).has(memoryId);
     const readableFile=(id:string)=>allowPausedSource?this.files?.retainedMemoryFile(id):this.files?.readableFile(id);
     const currentEvidence=(id:string)=>this.memories.isCurrentEvidence(id)||allowPausedSource&&Boolean(readableFile(id));
-    const captureAllowed=(record:CaptureRecord,operation=exposure.operation,screenOriginalGrant=false,metadataOnly=false)=>
-      this.captureExposure(record,operation,exposure.policy,'capture',screenOriginalGrant,metadataOnly,materialAccess,allowPausedSource);
+    const captureAllowed=(record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>
+      this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
     const anchors=allowPausedSource?this.memories.readEvidence(lineage.evidenceIds):this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
     if(!anchors||lineage.evidenceIds.some(id=>!anchors.some(anchor=>anchor.id===id)&&!retained(id))||anchors.some(anchor=>anchor.privacy.excluded))return false;
     if(lineage.evidence.some(proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&memoryEvidenceFingerprint(anchor)!==proof.contentHash:!retained(proof.id);}))return false;
@@ -322,8 +321,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(direct.has(id)||!materialAncestors.has(id)){
         if(!captureAllowed(record))return false;
       }else if(record.source==='screen'||record.source==='ui_page'){
-        // Preserve the existing screen-original policy, without granting a raw tool read.
-        if(!captureAllowed(record,exposure.operation==='discover'?'expand':exposure.operation,true,true))return false;
+        if(!captureAllowed(record,exposure.operation==='discover'?'expand':exposure.operation,true))return false;
       }else{
         // Source-wide policy still applies to every ancestor; raw-representation
         // denials do not revoke its separately permitted canonical Material.
@@ -646,8 +644,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return runtime?.registry.declared(sourceKind)?[]:undefined;
     }catch{return [];}
   }
-  private exposureAllows(context:EvidenceExposureContext,policy:EvidenceExposurePolicy,screenOriginalGrant=false){
-    return policy.allows(context,this.recipeRoutes(context.sourceKind,context.sourceId),screenOriginalGrant);
+  private exposureAllows(context:EvidenceExposureContext,policy:EvidenceExposurePolicy){
+    return policy.allows(context,this.recipeRoutes(context.sourceKind,context.sourceId));
   }
   /** Owner deletion rules carry derived text, not a grant to seed raw originals.
    * Check their retained lineage against current source revocation. */
@@ -658,7 +656,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const sourceId=release.record.provenance?.sourceId;let kind=release.sourceKind;
       if(release.sourceRegistered){let source;try{source=this.sources.getSource(sourceId!);}catch{return false;}if(source.kind!==kind)return false;kind=source.kind;}
       if(release.file){let source;try{source=this.sources.getSource(release.file.sourceId);}catch{return false;}if(!source.enabled||source.retention==='reference')return false;}
-      return this.exposureAllows({sourceKind:kind,sourceId,deviceId:release.record.deviceId,representation:release.representation,operation:'expand',phase:release.phase},policy,true);
+      return this.exposureAllows({sourceKind:kind,sourceId,deviceId:release.record.deviceId,representation:release.representation,operation:'expand',phase:release.phase},policy);
     }
     if(!fileAttachmentAvailable(this.store,id))return false;
     if(this.files?.fileForRead(id)&&!this.files.readableFile(id))return false;
@@ -667,7 +665,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const anchor=this.materials&&this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(id);
     const material=anchor?this.materials?.get(String(anchor.material_id)):p?.sourceId&&p.externalId&&this.materials?this.materials.get(materialId(p.sourceId,p.externalId)):undefined;
     if(material)return this.materialExposure(material,'expand',policy)&&policy.allows({sourceKind:this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation:'expand',phase:material.coverage.state});
-    return this.captureExposure(record,'expand',policy,'capture',true);
+    return this.captureExposure(record,'expand',policy,'capture');
   }
   /** Keep a retained card and its released ancestry together during paged
    * authorization. Original delivery receipts must be checked separately: this
@@ -728,9 +726,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(this.files?.fileForRead(attachmentId)&&!this.files.readableFile(attachmentId)){
         if(!historical||!this.fileHistoricalObservationAllowed(attachmentId,{kind:'all'},policy))return false;
       }
-      const p=record.provenance;if(p?.sourceId&&p.externalId&&tombstone(p.sourceId,p.externalId))return Boolean(this.files?.readableFile(record.id)&&this.captureExposure(record,'expand',policy,'capture',true,true));
+      const p=record.provenance;if(p?.sourceId&&p.externalId&&tombstone(p.sourceId,p.externalId))return Boolean(this.files?.readableFile(record.id)&&this.captureExposure(record,'expand',policy,'capture',true));
       const current=p?.sourceId&&p.externalId?material(materialId(p.sourceId,p.externalId)):undefined;
-      return current?allowMaterial(current):this.captureExposure(record,'expand',policy,'capture',true,true);
+      return current?allowMaterial(current):this.captureExposure(record,'expand',policy,'capture',true);
     };
     const retainedClaims=new Set<string>();
     const pausedClaims=new Set<string>();
@@ -756,7 +754,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(retired){
         const source=retired.scope.sourceId?db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(retired.scope.sourceId):undefined;
         if(retired.sourceRegistered&&(!source||source.kind!==retired.scope.sourceKind))return false;
-        if(!this.exposureAllows(retired.scope,policy,retired.scope.sourceKind==='screen'))return false;
+        if(!this.exposureAllows(retired.scope,policy))return false;
         continue;
       }
       const capture=captures.get(id);if(capture){if(!allowRecord(capture))return false;continue;}
@@ -842,7 +840,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const prior=material(ref),current=prior&&material(prior.id);if(!current)return false;
         if(inputs?.length){if(!granted.get(current.id)?.has(id))return false;}
         else{if(!materialPermissions.has(current.ref))materialPermissions.set(current.ref,this.materialExposure(current,'memory',policy));if(!materialPermissions.get(current.ref))return false;}
-      }else if(!this.captureExposure(record,'memory',policy,'capture',true))return false;
+      }else if(!this.captureExposure(record,'memory',policy,'capture'))return false;
     }
     return true;
   }
@@ -911,7 +909,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private captureExposure(record:CaptureRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,representation:EvidenceRepresentation='capture',screenOriginalGrant=false,metadataOnly=false,materialAccess?:Map<string,boolean>,allowPausedSource=false){
+  private captureExposure(record:CaptureRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,representation:EvidenceRepresentation='capture',metadataOnly=false,materialAccess?:Map<string,boolean>,allowPausedSource=false){
     if(!fileAttachmentAvailable(this.store,record.id,metadataOnly))return false;
     const fileId=this.files?.fileForRead(record.id);
     // An exact image id can name a retained immutable historical original.
@@ -943,7 +941,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     const sourceKind=record.source==='screen'||record.source==='ui_page'?'screen':provenance?.document?.coding?'coding-agent':this.sourceKind(provenance?.sourceId,record.source);
     const phase:EvidencePhase=record.ocr?.status==='pending'?'pending':record.ocr?.status==='failed'?'partial':'complete';
-    return this.exposureAllows({sourceKind,sourceId:provenance?.sourceId,deviceId:record.deviceId,representation,operation,phase},policy,screenOriginalGrant);
+    return this.exposureAllows({sourceKind,sourceId:provenance?.sourceId,deviceId:record.deviceId,representation,operation,phase},policy);
   }
   /** The built-in authored organizer binds a logical Material to one current
    * owner capture. A string prefix alone is never an authorization claim. */
@@ -976,7 +974,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(operation==='memory'&&this.sourceItemRecipes){
       const original=this.authoredMaterialOriginal(material,metadataOnly);
       if(original){
-        if(!this.captureExposure(original,'memory',policy,'capture',false,metadataOnly))return false;
+        if(!this.captureExposure(original,'memory',policy,'capture',metadataOnly))return false;
       }else{
         try{
           const source=this.sources.getSource(material.origin.sourceId),pipeline=this.sourcePipelines?.selectionForRead(source);
@@ -1264,37 +1262,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const {store,sources}=this,{diagnostics}=options;
     const policy=options.exposurePolicy??defaultEvidenceExposurePolicy;
     const operation=(normal:'discover'|'expand'):EvidenceOperation=>options.currentOperation?.()==='memory'?'memory':normal;
-    // The host supplies the current query's identity from AsyncLocalStorage.
-    // A missing identity cannot receive or reuse an original disclosure grant.
-    const grants=new WeakMap<object,Map<string,ScreenOriginalGrant[]>>();
-    const currentGrants=()=>{const context=options.currentGrantContext?.();return context&&typeof context==='object'?grants.get(context):undefined;};
-    const grant=(refs:readonly string[],source:ScreenOriginalGrant)=>{
-      const context=options.currentGrantContext?.();if(!context||typeof context!=='object'||operation('expand')!=='expand')return;
-      let byId=grants.get(context);if(!byId){byId=new Map();grants.set(context,byId);}
-      for(const ref of refs){
-        const id=evidenceRefId(ref,'capture');if(!id)continue;
-        const record=scopeRecord(store,id);if(!record||record.source!=='screen'&&record.source!=='ui_page')continue;
-        const selected=byId.get(id)??[];selected.push(source);byId.set(id,selected);
-      }
-    };
-    const grantIsCurrent=(id:string,source:ScreenOriginalGrant)=>{
-      try{
-        if(source.kind==='material'){
-          const material=this.materials?.get(source.ref);if(!material||this.materials?.get(material.id)?.ref!==source.ref||
-            !this.materialExposure(material,'expand',policy))return false;
-          const scoped=this.scopedMaterial(source.ref,source.scope);
-          return Boolean(scoped?.members.some(member=>member.kind==='capture'&&evidenceRefId(member.ref,'capture')===id));
-        }
-        const page=this.agentSegments({...source.scope,id:source.ref},policy,'expand');
-        return page.items.some(item=>item.ref===source.ref&&item.members.includes(id));
-      }catch{return false;}
-    };
-    const hasScreenGrant=(id:string)=>{
-      const pinned=options.currentProcessingEvidence?.()?.[id];
-      if(pinned){const record=this.store.evidence([id])[0],canonical=this.memories.readEvidence([id])[0];
-        if(record&&canonical&&this.store.isCurrentEvidence(id)&&record.ocr?.status!=='pending'&&record.ocr?.status!=='failed'&&memoryEvidenceFingerprint(canonical)===pinned)return true;
-      }
-      return operation('expand')==='expand'&&Boolean(currentGrants()?.get(id)?.some(source=>grantIsCurrent(id,source)));
+    const processingPinAllowed=(id:string,canonicalRecord?:CaptureRecord)=>{
+      const pins=options.currentProcessingEvidence?.();
+      if(!pins||!Object.hasOwn(pins,id))return true;
+      const canonical=canonicalRecord??this.memories.readEvidence([id])[0];
+      return Boolean(canonical&&memoryEvidenceFingerprint(canonical)===pins[id]);
     };
     const boundedEvidenceAllowed=(record:CaptureRecord,batch?:{canonical:Map<string,CaptureRecord>;selections:Map<MaterialInputPin,boolean>;materialAccess:Map<string,boolean>;inputs?:readonly MaterialInputPin[]})=>{
       const inputs=batch?batch.inputs:options.currentMaterialInputs?.();
@@ -1311,7 +1283,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           batch?.selections.set(pin,allowed);return allowed;
         });
       }
-      return this.captureExposure(record,operation('expand'),policy,'capture',hasScreenGrant(record.id),false,batch?.materialAccess);
+      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id)))return false;
+      return this.captureExposure(record,operation('expand'),policy,'capture',false,batch?.materialAccess);
     };
     const view:ContextReader={
       catalog:async args=>{
@@ -1329,7 +1302,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       materialCatalog:async args=>{const page=this.materialCatalog(args),items=page.items.filter(material=>this.materialExposure(material,operation('discover'),policy));return {...page,items,disclosureDependencies:this.materialDisclosureDependencies(items.map(item=>item.ref))};},
       materialRead:async args=>{
         const material=this.materials?.get(args.ref);if(!material||this.materials?.get(material.id)?.ref!==material.ref||!this.materialExposure(material,operation('expand'),policy))throw new StoreError('Material not found in selected scope',404);
-        const page=this.materialRead(args);grant(page.originalRefs,{kind:'material',ref:material.ref,scope:{...args}});
+        const page=this.materialRead(args);
         // Compressed screen blocks do not declare a capture OCR offset map.
         const mappedRefs=material.kind==='mote.screen-segment'?[]:page.spans.flatMap(span=>span.evidenceId?[formatEvidenceRef('capture',span.evidenceId)]:[]);
         const originalRefs=[...new Set([...mappedRefs,...page.originalRefs])].slice(0,30);
@@ -1384,7 +1357,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const selected=parent();if(!selected)throw new StoreError('Image not found in authorized evidence',404);
         return readEvidenceImage(store,this.files,this.archivedFiles,{...input,id:selected.id,attachmentId},()=>{
           const record=parent();return Boolean(options.allowQueryImages?.()&&record&&record.id===selected.id&&
-            this.captureExposure(record,operation('expand'),policy,'image',hasScreenGrant(record.id)));
+            processingPinAllowed(record.id)&&this.captureExposure(record,operation('expand'),policy,'image'));
         });
       },
       readFileEvidence:async args=>{const requested=z.string().uuid().parse(args.id),id=this.files?.readableFile(requested);if(!id)return {status:'unavailable'};const original=this.evidenceById([id],args)[0];if(!original||!this.captureExposure(original,operation('expand'),policy))return {status:'unavailable'};const result=await this.readFileEvidence({...args,id:formatEvidenceRef('capture',id)});return this.files?.readableFile(requested)===id?result:{status:'unavailable'};},
@@ -1409,11 +1382,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           return view&&this.captureExposure(view,operation('discover'),policy)?[view]:[];
         });
         return {...page,totalCount:undefined,items:this.context(visible)};},
-      segments:async args=>{const page=this.agentSegments(args,policy,operation('discover'));const ref=args?.id,parsed=ref?parseArtifactRef(ref):undefined;
-        if(ref&&parsed&&operation('expand')==='expand'&&this.agentSegments({...args,id:ref},policy,'expand').items.some(item=>item.ref===ref)){
-          const selected=page.items.find(item=>item.ref===ref);if(selected)grant(selected.members.map(id=>formatEvidenceRef('capture',id)),{kind:'segment',ref,scope:{...args}});
-        }
-        return page as any;},
+      segments:async args=>this.agentSegments(args,policy,operation('discover')) as any,
       memories:async args=>{
         const id=args.id===undefined?undefined:formatEvidenceRef('memory',z.string().uuid().parse(args.id));
         const exposure:MemoryExposure={policy,operation:operation('discover')};

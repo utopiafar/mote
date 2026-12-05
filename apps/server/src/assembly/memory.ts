@@ -211,7 +211,6 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       }
       return resumedFromExtraction&&modelBudget?{...input,modelBudget}:input;
     },
-    authorizeDeletionEvidence:(input,ids)=>memoryPhasePipeline.pipeline.inputs.assertDeletion(ids,input.modelProfileId),
     snapshot:(input,result)=>{
       const ids=input.evidenceReadRanges?[...new Set([...(input.evidenceIds??[]),...memoryReadRanges(result,input.evidenceRanges??[],input.evidenceReadRanges).map(range=>range.id)])]:input.evidenceIds??[];
       const records=memories.readEvidenceIfCurrent(ids);

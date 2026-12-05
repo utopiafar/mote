@@ -1083,31 +1083,6 @@
     },
     {
       "type": "table",
-      "name": "background_model_lineage",
-      "fingerprint": "c6f9f1c2457e3eb951ef5483450e758b45a72a97370f74b7a3e14509f8c16c7a"
-    },
-    {
-      "type": "table",
-      "name": "background_model_receipts",
-      "fingerprint": "63e4b320d32c97156044a55f58465d22e8de78ffde1306c64c211c7d55597e49"
-    },
-    {
-      "type": "table",
-      "name": "background_model_step_authority",
-      "fingerprint": "ffc76c21af1e8b0f988faadd73565d160a22cbbcaf328077931d2ee92859ddcd"
-    },
-    {
-      "type": "table",
-      "name": "background_model_trigger_claims",
-      "fingerprint": "9f44087fde82c3cee14875314a4b4e71e4aae6747317abdccb616cac90a39a8c"
-    },
-    {
-      "type": "table",
-      "name": "background_model_work",
-      "fingerprint": "19da70c64d5b83f90220828d579359aff4cffff6ed504e0c14924ba383374b25"
-    },
-    {
-      "type": "table",
       "name": "blob_counts",
       "fingerprint": "b2fbe71662bf93083b5de6b977ecd4e620e8211fb0d4fb17601e70c5ebe4eced"
     },
@@ -2493,11 +2468,6 @@
     },
     {
       "type": "trigger",
-      "name": "assistant_change_archive_supersede",
-      "fingerprint": "27eb9c10ab047fc5e5419aafc05c0706e908c48a64d17cac92f92da372261ab3"
-    },
-    {
-      "type": "trigger",
       "name": "assistant_change_capture_forget",
       "fingerprint": "c2196da17e1d1f83710a817fd76b00d5afc3be4b91c896c04ec4452ea92c648e"
     },
@@ -2530,11 +2500,6 @@
       "type": "trigger",
       "name": "assistant_change_memory_review",
       "fingerprint": "0aabbcd5c5d981d57d9cec947f2baa9575220f003f5836581f4bf50bcb0d46d2"
-    },
-    {
-      "type": "trigger",
-      "name": "assistant_change_original",
-      "fingerprint": "2b1c38eb165fcfd38592b2c2b0d736e2628cde757cee2d7c730efe7d493b09a2"
     },
     {
       "type": "trigger",

@@ -97,8 +97,7 @@ test('late recording backup preserves automatic integration for a retained trans
  assert.equal(f.view().error,undefined);assert.equal(f.view().active,undefined);assert.ok(f.view().cursor>f.before.cursor);
  assert.deepEqual(f.calls.filter(call=>call.skill==='memory-integration').map(call=>call.phase),['extract','review']);
  const delivered={items:1,evidence:1,sourceEvidence:1};assert.deepEqual(f.wire,[delivered,delivered]);
- const work=f.node.store.db.prepare('SELECT json FROM background_model_work WHERE id=?').get('automatic-integration:'+f.view().lastRun?.id);
- assert.deepEqual(JSON.parse(String(work?.json)).roots,['capture:'+f.rawId]);
+ assert.equal(f.receipts().length,1);assert.deepEqual(f.receipts()[0].memoryIds,f.cards.map(card=>card.id));
 });
 test('A1: automatic consolidation waits while the switch is off and completes once after reopening',async t=>{
  const f=await fixture(t,'feishu','deferred');

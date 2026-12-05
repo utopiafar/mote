@@ -40,7 +40,6 @@ import {modelConnection,type ModelConnection} from './background-model-authoriza
 import {agentModelConnection,captureModelIdentity} from './model-authorization-host.js';
 import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER,modelProvider} from '@mote/shared/models';
 import type {ObservationName} from './execution-observability.js';
-import {assertMemoryImageGrants} from './memory-image-grants.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
 import {imageOutput} from './evidence-image.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
@@ -299,7 +298,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   routes.add('mote.models',(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential}));
   const context=(records:CaptureRecord[])=>evidenceReader.context(records);
   const modelEvidenceAuthority=createModelEvidenceAuthority({resolveLineage:value=>resolveDependencies(store,value),
-    assertImageGrants:(materialInputs,images)=>assertMemoryImageGrants(store,materialInputs,images),reader:evidenceReader,conversations,sourceContexts,
+    reader:evidenceReader,conversations,sourceContexts,
     authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence:ids=>memories.readEvidence(ids)});
   const {pinProcessingEvidence}=modelEvidenceAuthority;
   const assertModelEvidence=(input:QueryInput|undefined)=>observeMemory(input,'query_assert',()=>modelEvidenceAuthority.assert(input));

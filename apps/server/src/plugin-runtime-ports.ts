@@ -24,7 +24,7 @@ export interface AuthorizationControlPort {
   allowsDisclosure:Control['allowsDisclosure']; capture:Control['capture']; manual:Control['manual'];
   manualCommand:Control['manualCommand']; run:Control['run']; workState:Control['workState'];
   currentId():string|undefined; ownerIntent:Control['ownerIntent']; assertOwnerIntent:Control['assertOwnerIntent'];
-  deniedOriginal:Control['deniedOriginal']; bindBatchStop:Control['bindBatchStop'];
+  deniedOriginal:Control['deniedOriginal']; bindBatchStop:Control['bindBatchStop']; onReceive:Control['onReceive'];
   automaticCommand:Control['automaticCommand']; commitStep:Control['commitStep']; inheritStep:Control['inheritStep'];
   bindCurrentStep:Control['bindCurrentStep']; stepAuthority:Control['stepAuthority']; freshTriggers:Control['freshTriggers'];
   receiveRoutineOccurrence:Control['receiveRoutineOccurrence'];
@@ -84,7 +84,7 @@ const bindFunctions=<T extends object>(target:T,names:readonly FunctionName<T>[]
   for(const name of names){const value=(target as unknown as Record<string,unknown>)[name];if(typeof value!=='function')throw Error('Capability method is unavailable');result[name]=(...args:unknown[])=>(value as (...input:unknown[])=>unknown).apply(target,args);}
   return Object.freeze(result);
 };
-const controlMethods=['view','assertCurrent','assertDisclosure','allowsDisclosure','capture','manual','manualCommand','run','workState','ownerIntent','assertOwnerIntent','deniedOriginal','bindBatchStop','automaticCommand','commitStep','inheritStep','bindCurrentStep','stepAuthority','freshTriggers','receiveRoutineOccurrence'] as const;
+const controlMethods=['view','assertCurrent','assertDisclosure','allowsDisclosure','capture','manual','manualCommand','run','workState','ownerIntent','assertOwnerIntent','deniedOriginal','bindBatchStop','onReceive','automaticCommand','commitStep','inheritStep','bindCurrentStep','stepAuthority','freshTriggers','receiveRoutineOccurrence'] as const;
 const controlInternalMethods=[...controlMethods,'command','revalidateActive','close'] as const;
 const hostMethods=['capture','source','conversation','evidenceTriggers','queryTriggers','disclosure','assertEvidence','automatic','manual'] as const;
 const connectionsMethods=['invite','cancelInvitation','redeem','authenticate','assertActive','publicCredential','inventory','revoke','mintMcp','mintDeveloper','mintMcpOAuth','rotateMcpOAuth','mcpAuthorization','isOwner','hasActiveDeveloper','session','assertCollectorRoute','assertOwnDevice','assertPlatform','assertOwnSource','assertCapture','routes'] as const;

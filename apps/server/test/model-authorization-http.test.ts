@@ -34,8 +34,8 @@ test('A1-01/A1-36: a new vault exposes only the switch and installs the receipt 
  const view=await f.get();assert.deepEqual(Object.keys(view.authorization).sort(),['excludedSourceIds','revision','state']);
  assert.equal(view.authorization.state,'on');assert.equal(view.authorization.revision,0);assert.deepEqual(view.authorization.excludedSourceIds,[]);assert.equal('connections' in view,false);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='background_model_connections_used'").get()!.n,0);
- const columns=(f.node.store.db.prepare('PRAGMA table_info(background_model_receipts)').all() as {name:string}[]).map(row=>row.name);
- assert.deepEqual(columns,['seq','identity','source_id','eligible']);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='background_model_authorization'").get()!.n,1);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('background_model_receipts','background_model_lineage','background_model_work','background_model_trigger_claims','background_model_step_authority')").get()!.n,0);
  assert.equal(f.node.memoryAutomation.view().desired,true);
  await f.command('off');
  await f.intake('Generated closed intake');await f.node.processing.tick();await f.node.executor.tick();await f.node.lifecycle.tick();
@@ -280,10 +280,10 @@ test('HTTP historical SQLite write failures leave no manual admission or bytes a
  // Finish the generated original's ordinary Material/change-feed preparation
  // before measuring bytes attributable to the confirmed historical command.
  await f.node.materialOrganizer.tick();f.node.assistantChanges.tick();
- const before=f.node.store.logicalBytes(),count=f.node.store.db.prepare('SELECT count(*) n FROM background_model_work').get()!.n;
+ const before=f.node.store.logicalBytes();
  const recover=rejectSqliteWrites(f.node.store,'image_backfill_items');
- for(let i=0;i<2;i++){const response=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(response.statusCode,500,response.body);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM background_model_work').get()!.n,count);assert.equal(f.node.store.logicalBytes(),before);}
- recover();await f.restart();assert.equal(f.node.store.logicalBytes(),before);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM background_model_work').get()!.n,count);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM image_backfill_items').get()!.n,0);
+ for(let i=0;i<2;i++){const response=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:preview.json().token}});assert.equal(response.statusCode,500,response.body);assert.equal(f.node.store.logicalBytes(),before);}
+ recover();await f.restart();assert.equal(f.node.store.logicalBytes(),before);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM image_backfill_items').get()!.n,0);
  const next=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-preview',headers:f.headers,payload:{sourceId:'generated-quota'}});const approved=await f.node.app.inject({method:'POST',url:'/api/perception/ocr/historical-process',headers:f.headers,payload:{token:next.json().token}});assert.equal(approved.statusCode,200,approved.body);
 });
 
@@ -296,15 +296,15 @@ test('lazy original admission resolves once and retains off, restart and stop fe
   runs++;
   await f.node.modelAuthorizationHost.automatic('generated-dependent','memory',forbidden,async()=>{runs++;});
  });
- assert.equal(resolutions,1);await f.command('off');await f.restart();
+ assert.equal(resolutions,1);await f.command('off');
  await assert.rejects(f.node.modelAuthorizationHost.automatic(work,'memory',forbidden,async()=>{runs++;}));
  await f.command('on');
  await f.node.modelAuthorizationHost.automatic(work,'memory',forbidden,async()=>{
   runs++;
   await f.node.modelAuthorizationHost.automatic('generated-dependent','memory',forbidden,async()=>{runs++;});
  });
- assert.equal(runs,4);await f.command('stop');
- await assert.rejects(f.node.modelAuthorizationHost.automatic(work,'memory',forbidden,async()=>{runs++;}));
+ assert.equal(runs,4);await f.command('stop');await f.restart();
+ await assert.rejects(f.node.modelAuthorizationHost.automatic(work,'memory',()=>f.node.modelAuthorizationHost.evidenceTriggers([id]),async()=>{runs++;}));
  assert.equal(runs,4);assert.equal(resolutions,1);
 });
 
