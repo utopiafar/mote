@@ -24,6 +24,9 @@ export type AssistantFeedbackInput={cardId:string;feedbackSeq:number;cardRevisio
  * the existing batch adapter remains the model execution path. */
 export class AssistantChangeFeed {
  private readonly tasks:TaskRecords;
+ // Cache task revisions whose frozen input is still pending so repeated polls
+ // avoid decrypting and snapshotting unchanged waiting rows until revision moves.
+ private readonly pendingRevision=new Map<string,number>();
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly control:BackgroundModelAuthorization,
   private readonly assertCurrent:AssertTaskCurrent,private readonly now=Date.now,private readonly settleMs=15000,private readonly maximumWaitMs=60000){
   if(!Number.isSafeInteger(settleMs)||settleMs<0||!Number.isSafeInteger(maximumWaitMs)||maximumWaitMs<settleMs)throw Error('Invalid assistant change settling interval');
@@ -289,17 +292,40 @@ export class AssistantChangeFeed {
    ORDER BY ${readyOrder}`).all(...(taskIds?[JSON.stringify(taskIds)]:[])) as WorkRow[]).flatMap(row=>{const ready=this.readyInput(row,at);return ready?[ready]:[];});
  }
  private readyInput(row:WorkRow,at:number):ReadyChange|undefined{
-  if(at<Math.min(row.last_at+this.settleMs,row.first_at+this.maximumWaitMs)||!this.control.freshTriggers([row.root],'assistant').length)return;
-  try{const task=this.tasks.get(row.task_id),input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent),current=this.snapshot(row.root,row.source_id,row.capture_id,row.material_id,row.previous_revision);
-   if(input.readiness!=='pending'&&input.evidenceIds.length&&current&&JSON.stringify(current)===JSON.stringify(input))return {task,input};}catch{}
+  if(at<Math.min(row.last_at+this.settleMs,row.first_at+this.maximumWaitMs))return;
+  const cachedPending=this.pendingRevision.get(row.task_id);
+  let task:TaskRecord|undefined;
+  if(cachedPending!==undefined){
+   try{task=this.tasks.get(row.task_id);}catch{this.pendingRevision.delete(row.task_id);return;}
+   if(task.revision===cachedPending)return;
+   this.pendingRevision.delete(row.task_id);
+  }
+  if(!this.control.freshTriggers([row.root],'assistant').length)return;
+  try{
+   task??=this.tasks.get(row.task_id);
+   if(!['waiting','blocked'].includes(task.state))return;
+   const input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
+   if(input.readiness==='pending'||!input.evidenceIds.length){
+    if(this.pendingRevision.size>=10000)this.pendingRevision.clear();
+    this.pendingRevision.set(task.id,task.revision);
+    return;
+   }
+   const current=this.snapshot(row.root,row.source_id,row.capture_id,row.material_id,row.previous_revision);
+   if(current&&JSON.stringify(current)===JSON.stringify(input))return {task,input};
+  }catch{}
  }
  /** The background consumer needs only its next group. Page metadata in the
   * same retry order, validate each complete input and yield outside any read
   * transaction. Rejected/unready rows stay durable for later polls; submission
   * revalidates the selected IDs under its existing writer transaction. */
- async selectReady(limit:number,accept:(input:AssistantChangeInput)=>boolean,assertActive:()=>void=()=>{}):Promise<ReadyChange[]>{
+ async selectReady(
+  limit:number,
+  accept:(input:AssistantChangeInput)=>boolean,
+  assertActive:()=>void=()=>{},
+  acceptRow?:(row:{taskId:string;sourceId:string;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number})=>boolean,
+ ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
-  const selected:ReadyChange[]=[];let cursor:ReadyRow|undefined;
+  const selected:ReadyChange[]=[];let cursor:ReadyRow|undefined,skipped=0;
   do{
    assertActive();
    const page=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,CASE WHEN t.state='blocked' THEN t.updated_at ELSE '' END retry_at
@@ -308,9 +334,19 @@ export class AssistantChangeFeed {
     .all(...(cursor?[cursor.blocked,cursor.retry_at,cursor.first_at,cursor.key]:[])) as ReadyRow[];
    if(!page.length)break;
    for(const row of page){
-    assertActive();const ready=this.readyInput(row,this.now());
+    assertActive();
+    if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at})){
+     if(++skipped%32===0){await yieldTurn();assertActive();}
+     continue;
+    }
+    const wasPending=this.pendingRevision.has(row.task_id);
+    const ready=this.readyInput(row,this.now());
     if(ready&&accept(ready.input))selected.push(ready);
-    await yieldTurn();assertActive();
+    if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
+     if(++skipped%32===0){await yieldTurn();assertActive();}
+    }else{
+     await yieldTurn();assertActive();
+    }
     if(selected.length===limit)return selected;
    }
    cursor=page.at(-1);

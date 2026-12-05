@@ -436,3 +436,35 @@ test('a blocked unclaimed original refreshes after its Material arrives and rema
  assert.equal(f.feed.ready().find(value=>value.input.captureId===id)?.task.id,ready.task.id);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM background_model_trigger_claims WHERE purpose='assistant'").get()!.n,0);
 });
+
+test('selectReady caches unchanged pending revisions and applies acceptRow before decoding private inputs',async t=>{
+ const f=await fixture(t);await f.createSource();f.command('on');
+ f.node.sources.register({id:'generated-pending-files',name:'Generated pending files',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
+ const bytes=Buffer.from('Generated pending file body awaits extraction.');
+ const upload=f.node.files.begin({sourceId:'generated-pending-files',item:{externalId:'pending-cache.txt',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated pending',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ f.node.files.part(upload.uploadId,0,bytes,()=>{});const pendingCapture=await f.node.files.commit(upload.uploadId,()=>{});
+ const readyId=await f.upsert('ready-skip-check','1');
+ f.feed.tick();await f.node.materialOrganizer.tick(100);f.feed.tick();f.advance(20);
+ const feedTasks=(f.feed as unknown as {tasks:TaskRecords}).tasks;
+ const inputSpy=t.mock.method(feedTasks,'input');
+ // First scan inspects the pending file once and caches its pending revision,
+ // while acceptRow rejects generated-source before decoding its task input.
+ const first=await f.feed.selectReady(5,()=>true,()=>{},row=>row.sourceId!=='generated-source');
+ assert.equal(first.length,0);
+ assert.equal(inputSpy.mock.callCount(),1,'only the uncached pending file task input is decoded on first pass');
+ // Second scan skips both the cached pending revision and acceptRow-rejected row with zero decodes.
+ inputSpy.mock.resetCalls();
+ const second=await f.feed.selectReady(5,()=>true,()=>{},row=>row.sourceId!=='generated-source');
+ assert.equal(second.length,0);
+ assert.equal(inputSpy.mock.callCount(),0,'cached pending revision and pre-filtered rows avoid re-decoding private inputs');
+ // Allowing generated-source immediately returns its ready item without re-decoding the pending file.
+ const third=await f.feed.selectReady(5,()=>true);
+ assert.deepEqual(third.map(item=>item.input.captureId),[readyId]);
+ assert.equal(inputSpy.mock.callCount(),1,'only the ready task input is decoded');
+ // Once extraction finishes and refreshMaterial bumps the pending task revision, selectReady sees it immediately.
+ const settings={...f.node.processing.view().settings,enabled:true,summarize:false};
+ await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
+ await f.node.processing.tick();await f.node.materialOrganizer.tick(100);f.feed.tick();
+ const fourth=await f.feed.selectReady(5,input=>input.captureId===pendingCapture.id);
+ assert.deepEqual(fourth.map(item=>item.input.captureId),[pendingCapture.id]);
+});

@@ -355,8 +355,7 @@ test('deletion during assistant preview preparation prevents model admission aft
  await withdrawal;assert.equal(deleted,true);assert.equal(f.seen.length,0,'withdrawn originals must not reach the interpreter');
 });
 
-function versionedMaterial(f:Awaited<ReturnType<typeof fixture>>){
- const sourceId='generated-revision-source',externalId='generated-document';
+function versionedMaterial(f:Awaited<ReturnType<typeof fixture>>,sourceId='generated-revision-source',externalId='generated-document'){
  f.node.sources.register({id:sourceId,name:'Generated',kind:'custom',deviceId:'generated-device',platform:'import'});
  return async(revision:string,text:string)=>{
   const capture=await f.node.sources.upsert(sourceId,{externalId,revision,observedAt:at,kind:'message',layer:'original',text});
@@ -1129,4 +1128,115 @@ test('model-supplied feed annotations are stored with the card and survive the p
  })]));
  const saved=f.node.featureServices.assistantCards.get(result.cardIds[0],all);
  assert.equal(saved.category,'工作');assert.equal(saved.subject,'Alex');assert.equal(saved.action,'提交');assert.equal(saved.gist,'Generated key point');
+});
+
+test('unsuppressed stale cards without a historical grant do not deadlock automatic follow-up while open cards and never-remind constraints remain active',async t=>{
+ const f=await fixture(t),cards=f.node.featureServices.assistantCards;
+ const putStale=versionedMaterial(f,'generated-stale-unsuppressed'),putSuppressed=versionedMaterial(f,'generated-stale-suppressed');
+ const openNote=await f.add('Generated current open context stays visible.');
+ const openMade=await f.run([openNote.material.ref],context=>answer([card(evidence(context,openNote.text),{title:'Generated active open suggestion'})]));
+ const openCardId=openMade.cardIds[0];
+ const staleFirst=await putStale('1','Generated versioned source that becomes stale without never-remind.');
+ const staleMade=await f.run([staleFirst.material.ref],context=>answer([card(evidence(context,'Generated versioned source'),{title:'Generated stale unsuppressed suggestion'})]));
+ const staleCardId=staleMade.cardIds[0];
+ const suppressedFirst=await putSuppressed('1','Generated suppressed source with never-remind.');
+ const suppressedMade=await f.run([suppressedFirst.material.ref],context=>answer([card(evidence(context,'Generated suppressed source'),{title:'Generated stale suppressed suggestion'})]),undefined,{kind:'selection',sourceIds:['generated-stale-suppressed']});
+ const suppressedCard=cards.get(suppressedMade.cardIds[0],all);
+ cards.feedback(suppressedCard.id,{expectedRevision:suppressedCard.revision,action:'never_remind'},all);
+ await putStale('2','Generated revised source supersedes the first version.');
+ assert.equal(cards.get(staleCardId,all).state,'stale');
+ await putSuppressed('2','Generated revised suppressed source.');
+ assert.equal(cards.get(suppressedCard.id,all).state,'stale');
+ let now=Date.now();(f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const fresh=await f.add('Generated unrelated automatic original must proceed cleanly.');
+ f.node.assistantChanges.tick(100);now+=60001;
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ f.programs.push(context=>{
+  const seenIds=new Set(context.cards.map(value=>value.id));
+  assert.ok(seenIds.has(openCardId),'open card remains visible in automatic review');
+  assert.ok(seenIds.has(suppressedCard.id),'never-remind stale card remains visible as a suppression constraint');
+  assert.equal(context.cards.find(value=>value.id===suppressedCard.id)?.suppressionOnly,true);
+  assert.ok(!seenIds.has(staleCardId),'unsuppressed stale card without a historical grant is omitted from automatic review');
+  return answer([],[],'Generated automatic review completed cleanly without 409 deadlock.');
+ });
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length,0,'automatic follow-up must not fail with 409');
+ const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(fresh.id) as {started_batch:string|null}|undefined;
+ assert.ok(work?.started_batch,'automatic batch was submitted');
+ const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
+ assert.ok(analysis);
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(fresh.id)!.state,'succeeded');
+});
+
+test('a never-remind stale card sharing invalidated evidence with an unsuppressed stale card does not deadlock unrelated automatic follow-up',async t=>{
+ const f=await fixture(t),cards=f.node.featureServices.assistantCards,put=versionedMaterial(f,'generated-shared-stale-pair');
+ const first=await put('1','Generated original has both owner and review date questions.');
+ const made=await f.run([first.material.ref],context=>answer([
+  card(evidence(context,'owner'),{title:'Generated suppressed owner question'}),
+  card(evidence(context,'review date'),{title:'Generated unsuppressed review question'}),
+ ]));
+ const suppressed=cards.get(made.cardIds[0],all),unsuppressed=cards.get(made.cardIds[1],all);
+ cards.feedback(suppressed.id,{expectedRevision:suppressed.revision,action:'never_remind'},all);
+ cards.feedback(unsuppressed.id,{expectedRevision:unsuppressed.revision,action:'ignore'},all);
+ const newer=await put('2','Generated replacement invalidates both earlier cards.');
+ assert.equal(cards.get(suppressed.id,all).state,'stale');assert.equal(cards.get(unsuppressed.id,all).state,'stale');
+ // Manual full-scope review still enforces the historical grant gate.
+ await assert.rejects(f.start([newer.material.ref]),{statusCode:409,message:'Historical assistant context requires a current-evidence review'});
+ let now=Date.now();(f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const unrelated=await f.add('Generated unrelated automatic note after shared stale pair.');
+ f.node.assistantChanges.tick(100);now+=60001;
+ f.programs.push(context=>{
+  assert.ok(!context.cards.some(value=>value.id===unsuppressed.id));
+  return answer([],[],'Generated unrelated automatic review succeeded.');
+ });
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(unrelated.id) as {started_batch:string|null}|undefined;
+ assert.ok(work?.started_batch);
+ const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(unrelated.id)!.state,'succeeded');
+});
+
+test('repeatedly failing automatic follow-up backs off exponentially and immediately retries when relevant state changes',async t=>{
+ const f=await fixture(t);
+ let changeNow=Date.now()+60001,serviceNow=Date.parse('2026-10-01T12:00:00.000Z');
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>changeNow;
+ (f.service as unknown as {now:()=>string}).now=()=>new Date(serviceNow).toISOString();
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const oversized=await f.add('Generated repeatedly oversized original.','generated-backoff');
+ const artifact=await f.produce(oversized,'生成理解。'+'乙'.repeat(5990),true);
+ f.node.assistantChanges.tick(100);changeNow+=60001;
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ const failures=()=>diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),1,'initial oversized attempt records one failure and enters backoff');
+ // Immediate repeated polls while nothing changed must not re-run the failing task.
+ await f.service.tick(f.node.assistantChanges);
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),1,'deferred task is skipped during initial 30s backoff window');
+ // After 30s, retry once and back off to 60s.
+ serviceNow+=30_001;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),2,'deferred task retries once after 30s backoff expires');
+ serviceNow+=30_001;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),2,'second failure backs off to 60s so +30s is still skipped');
+ // Deleting the oversized artifact changes the state stamp and retries immediately without waiting.
+ f.node.store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(artifact);
+ f.programs.push(()=>answer([],[],'Generated recovered review after artifact retirement.'));
+ await f.service.tick(f.node.assistantChanges);
+ const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+ assert.ok(analysis,'state-stamp change bypasses backoff immediately');
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
 });

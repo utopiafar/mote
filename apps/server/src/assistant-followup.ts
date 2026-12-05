@@ -30,6 +30,9 @@ import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
 // The transport ceiling is not a packing target. Leave room for small context
 // changes while the complete provider request keeps its own budget gate.
 const automaticContextBytes=Math.floor(BATCH_CONTEXT_MAX_BYTES*0.8);
+const deferredBackoffBaseMs=30_000;
+const deferredBackoffMaxMs=900_000;
+const catalogPaddingScanLimit=120;
 class AssistantContextLimit extends StoreError {
  constructor(readonly bytes:number){super('Assistant context exceeds the bounded review; narrow the scope',413);}
 }
@@ -148,6 +151,7 @@ export class AssistantFollowup {
  private readonly tasks:TaskRecords;
  private readonly understanding:AssistantUnderstandingReader;
  private readonly files:FileObservationReader;
+ private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
  private polling?:Promise<void>;
  private closed=false;
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
@@ -225,6 +229,7 @@ export class AssistantFollowup {
   const recordingCaptures=fileRecords.filter(record=>recordings.some(recording=>recording.changed&&recording.captureId===record.id));
   const topicMatters=matterPage.items.filter(matter=>recordingCaptures.some(recording=>recordingWithinMatter(matter.scope,recording))&&
    matter.evidenceIds.every(id=>readable.has(id)));
+  await yieldTurn();assertActive();
   const originals:{id:string;offset:number;quote:string}[]=[];
   const activityOriginals:ActivityOriginal[]=[];
   const codingRequests:NonNullable<Snapshot['codingRequests']>=[];
@@ -526,6 +531,33 @@ export class AssistantFollowup {
   if(!prepared)throw new AssistantContextLimit(Buffer.byteLength(JSON.stringify(input.taskContext)));
   return prepared;
  }
+ private clockMs(){
+  const parsed=Date.parse(this.now());
+  return Number.isFinite(parsed)?parsed:Date.now();
+ }
+ private backoffStamp(){
+  const capacity=this.requestCapacity?.();
+  return `${this.store.deletionRevision()}:${this.store.archive.stats().artifacts}:${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
+ }
+ private isDeferred(taskId:string,nowMs:number,stamp:string){
+  const entry=this.deferredBackoff.get(taskId);
+  if(!entry)return false;
+  if(entry.stamp!==stamp||nowMs>=entry.nextAt||entry.nextAt-nowMs>deferredBackoffMaxMs){
+   if(entry.stamp!==stamp||entry.nextAt-nowMs>deferredBackoffMaxMs)this.deferredBackoff.delete(taskId);
+   return false;
+  }
+  return true;
+ }
+ private recordDeferred(taskId:string,nowMs:number,stamp:string){
+  const previous=this.deferredBackoff.get(taskId);
+  const attempts=previous&&previous.stamp===stamp?previous.attempts+1:1;
+  const delay=Math.min(deferredBackoffMaxMs,deferredBackoffBaseMs*2**Math.min(attempts-1,5));
+  if(this.deferredBackoff.size>=10000&&!previous){
+   for(const [id,entry] of this.deferredBackoff){if(entry.stamp!==stamp||nowMs>=entry.nextAt)this.deferredBackoff.delete(id);}
+   if(this.deferredBackoff.size>=10000){const first=this.deferredBackoff.keys().next().value;if(first!==undefined)this.deferredBackoff.delete(first);}
+  }
+  this.deferredBackoff.set(taskId,{attempts,nextAt:nowMs+delay,stamp});
+ }
  /** Called by the existing Material poll and batch completion. ChangeFeed
   * and BatchProcessing handle the queue, original receipts and recovery. */
  tick(changes:AssistantChangeFeed):Promise<void>{
@@ -546,14 +578,14 @@ export class AssistantFollowup {
   for(const row of pending){
    const task=this.tasks.get(String(row.id)),batchId=String(row.batch_id);
    // An accepted owner retry returns a blocked analysis to waiting.
-   if(task.state==='blocked')continue;
-   if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);continue;}
+   if(task.state==='blocked'){await yieldTurn();active();continue;}
+   if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);await yieldTurn();active();continue;}
    const progress=this.batch.progress(batchId);
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
     const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='stale')?'stale':'blocked';
-    this.transaction(()=>{if(task.state!==state)this.tasks.setState(task.id,task.revision,state);changes.settle(batchId,state);});continue;
+    this.transaction(()=>{if(task.state!==state)this.tasks.setState(task.id,task.revision,state);changes.settle(batchId,state);});await yieldTurn();active();continue;
    }
-   if(progress.task.state!=='succeeded'){running=true;continue;}
+   if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
    try{
     const result=await this.finish(task.id,active);
     await yieldTurn();active();
@@ -562,20 +594,34 @@ export class AssistantFollowup {
    catch(error){active();this.reportFailure(task.id,error);
     this.transaction(()=>{const current=this.tasks.get(task.id);if(!['stale','cancelled','succeeded','blocked'].includes(current.state))this.tasks.setState(current.id,current.revision,'blocked');changes.settle(batchId,'blocked');});
    }
+   await yieldTurn();active();
   }
   if(running||!this.control||this.control.view().state!=='on')return;
   const excluded=new Set(this.control.view().excludedSourceIds),all:QueryScope={kind:'all'};
-  const ready=await changes.selectReady(5,input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),active);
+  const nowMs=this.clockMs();
+  let cachedStamp:string|undefined;
+  const currentStamp=()=>cachedStamp??=this.backoffStamp();
+  const ready=await changes.selectReady(5,
+   input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
+   active,
+   row=>{
+    if(excluded.has(row.sourceId))return false;
+    if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
+    if(!this.deferredBackoff.has(row.taskId))return true;
+    return !this.isDeferred(row.taskId,nowMs,currentStamp());
+   });
   if(!ready.length)return;
   let selected=ready,includeCatalog=true;
   while(selected.length){
    try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);return;}
    catch(error){active();
+    await yieldTurn();active();
     if(includeCatalog){includeCatalog=false;continue;}
     if(error instanceof StoreError&&error.statusCode===413){
      if(selected.length>1){selected=selected.slice(0,Math.ceil(selected.length/2));continue;}
     }else if(selected.length>1){selected=selected.slice(0,1);includeCatalog=false;continue;}
     this.reportFailure(selected[0].task.id,error);changes.defer(selected[0].task.id);
+    this.recordDeferred(selected[0].task.id,this.clockMs(),this.backoffStamp());
     selected=ready.slice(ready.indexOf(selected[0])+1);includeCatalog=false;
    }
   }
@@ -592,32 +638,83 @@ export class AssistantFollowup {
   const catalogEvidence=new Map<string,readonly string[]>();
   // Background context is a bounded page from the same authorized catalog.
   // Relevance and issue identity are left to the interpreter.
-  let cursor:string|undefined;
+  let cursor:string|undefined,scanned=0;
   if(includeCatalog)do{
+   active();
    const page=this.materials.list({limit:30,cursor});
    for(const material of page.items){
-    if(refs.length===5)break;
+    active();
+    if(refs.length===5||scanned>=catalogPaddingScanLimit)break;
+    scanned++;
     if(refs.includes(material.ref)||excluded.has(material.origin.sourceId))continue;
     try{const view=this.understanding.read({ref:material.ref,scope:all,limit:10});
      if(this.allowsAutomatic(view.disclosureDependencies.ids)){refs.push(material.ref);catalogEvidence.set(material.ref,view.disclosureDependencies.ids);}
     }catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
+    await yieldTurn();active();
    }
    cursor=page.nextCursor??undefined;
-  }while(cursor&&refs.length<5);
+   if(cursor&&refs.length<5&&scanned<catalogPaddingScanLimit){await yieldTurn();active();}
+  }while(cursor&&refs.length<5&&scanned<catalogPaddingScanLimit);
   const group=[...ready];
   for(const candidate of changes.covered(refs))if(!group.some(value=>value.task.id===candidate.task.id))group.push(candidate);
   // Native notes are authorized as device originals; their Material catalog
   // source is a projection. Select exact dependency IDs through the existing
   // disclosure resolver instead of guessing source identities from that label.
-  const selected=refs.flatMap(ref=>catalogEvidence.get(ref)??this.understanding.read({ref,scope:all,limit:10}).disclosureDependencies.ids);
-  if(includeCatalog)for(const ref of refs){
-   const material=this.materials.get(ref);if(!material)continue;
-   const requests=this.materials.codingContext(material)?.requests.slice(0,4)??[];
-   for(const request of requests)if(this.allowsAutomatic([request.id]))selected.push(request.id);
+  const selected:string[]=[];
+  for(const ref of refs){
+   active();
+   selected.push(...(catalogEvidence.get(ref)??this.understanding.read({ref,scope:all,limit:10}).disclosureDependencies.ids));
+   await yieldTurn();active();
   }
-  for(const record of this.store.evidenceMetadata(selected))if(record.source==='file'&&record.provenance)
-   selected.push(...this.files.read({captureId:record.id,scope:all}).disclosureDependencies.ids);
-  for(const card of this.cards.review(all,30).items)if(this.allowsAutomatic(card.evidenceDependencies.ids))selected.push(...card.evidenceDependencies.ids);
+  let hasOwnerStatements=false;
+  for(const ref of refs){
+   const material=this.materials.get(ref);if(!material)continue;
+   if(material.attributionContext?.ownerStatements?.length)hasOwnerStatements=true;
+   if(includeCatalog){
+    const requests=this.materials.codingContext(material)?.requests.slice(0,4)??[];
+    for(const request of requests)if(this.allowsAutomatic([request.id]))selected.push(request.id);
+   }
+  }
+  const observations:FileObservation[]=[];
+  for(const record of this.store.evidenceMetadata(selected))if(record.source==='file'&&record.provenance){
+   const observation=this.files.read({captureId:record.id,scope:all});
+   observations.push(observation);
+   selected.push(...observation.disclosureDependencies.ids);
+  }
+  await yieldTurn();active();
+  const hasHistoricalGrantCandidate=hasOwnerStatements||observations.some(observation=>Boolean(observation.previous&&'captureId' in observation.previous));
+  const reviewedCards=this.cards.review(all,30,{staleMode:'suppression_only'}).items;
+  await yieldTurn();active();
+  const seenCardIds=new Set(reviewedCards.map(card=>card.id));
+  const suppressionCards:Card[]=[];
+  for(const card of reviewedCards){
+   if(!this.allowsAutomatic(card.evidenceDependencies.ids))continue;
+   if(!historicalCard(card)){selected.push(...card.evidenceDependencies.ids);continue;}
+   if(suppressionOnly(card)){suppressionCards.push(card);continue;}
+   if(hasHistoricalGrantCandidate&&this.historicalDependencies(card.disclosureDependencies.ids,observations,all)?.length){
+    selected.push(...card.evidenceDependencies.ids);
+   }
+  }
+  if(hasHistoricalGrantCandidate){
+   const historicalCards=this.cards.review(all,30).items;
+   await yieldTurn();active();
+   for(const card of historicalCards){
+    if(seenCardIds.has(card.id)||!historicalCard(card)||suppressionOnly(card)||!this.allowsAutomatic(card.evidenceDependencies.ids))continue;
+    if(this.historicalDependencies(card.disclosureDependencies.ids,observations,all)?.length){
+     selected.push(...card.evidenceDependencies.ids);
+    }
+   }
+  }
+  for(const card of suppressionCards){
+   if(!card.evidenceDependencies.ids.length)continue;
+   const candidateIds=unique([...selected,...card.evidenceDependencies.ids].filter(id=>Boolean(parseEvidenceId(id))));
+   const shared=this.cards.review({kind:'selection',evidenceIds:candidateIds}).items;
+   const blockedByHistorical=shared.some(other=>
+    historicalCard(other)&&!suppressionOnly(other)&&
+    (!hasHistoricalGrantCandidate||!this.historicalDependencies(other.disclosureDependencies.ids,observations,all)?.length));
+   if(!blockedByHistorical)selected.push(...card.evidenceDependencies.ids);
+   await yieldTurn();active();
+  }
   const lineage=taskEvidenceIds(this.store,deps(selected));
   if(!this.allowsAutomatic(lineage))throw new StoreError('Assistant automatic context is no longer permitted',409);
   // Internal artifact dependencies participate in policy and invalidation.
@@ -628,6 +725,7 @@ export class AssistantFollowup {
    {kind:'automatic',purpose:'assistant',roots:group.map(candidate=>candidate.input.root)},active,()=>{},
    request=>changes.submit(group[0].task.id,request,this.batch,{evidenceIds:request.items.flatMap(item=>item.evidenceIds),taskIds:group.slice(1).map(candidate=>candidate.task.id)}),
    !includeCatalog,new Set(group.map(candidate=>candidate.input.material!.ref)));
+  for(const candidate of group)this.deferredBackoff.delete(candidate.task.id);
  }
  async close(){this.closed=true;await this.polling?.catch(()=>{});}
  private assertSnapshot(snapshot:Snapshot){
