@@ -9,9 +9,6 @@
       "path": "packages/plugin-host"
     },
     {
-      "path": "packages/plugin-sdk"
-    },
-    {
       "path": "packages/shared"
     },
     {

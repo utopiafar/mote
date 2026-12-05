@@ -44,12 +44,6 @@
         "serverTime": "2026-11-20T09:00:00+08:00"
       }
     },
-    "GET /api/plugins/presentation": {
-      "status": 200,
-      "body": {
-        "instances": []
-      }
-    },
     "GET /api/devices": {
       "status": 200,
       "body": {

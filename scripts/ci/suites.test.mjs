@@ -48,7 +48,7 @@ test('host changes select the light task that runs host lifecycle contracts once
   const plan = selected.flatMap(task => taskPlan(task));
   const tests = plan.filter(step => step.command === process.execPath && step.args.includes('--test') && step.args.some(arg => arg.startsWith('packages/plugin-host/test/')));
   assert.equal(tests.length, 1);
-  assert.deepEqual(tests[0].args.slice(1), ['packages/plugin-host/test/lifecycle.test.mjs', 'packages/plugin-host/test/extensions.test.mjs']);
+  assert.deepEqual(tests[0].args.slice(1), ['packages/plugin-host/test/lifecycle.test.mjs']);
 });
 
 test('Server shards plus explicit scale cases cover the original glob once, with all short Memory guards automatic', () => {
@@ -197,7 +197,6 @@ test('Web regression preparation builds the Agent runtime needed by real Server 
   assert.ok(build('@mote/agent') >= 0, 'Web fixtures import Server modules which load @mote/agent/dist');
   assert.ok(build('@mote/shared') < build('@mote/agent'));
   assert.ok(build('@mote/agent') < build('@mote/web'));
-  assert.ok(build('@mote/plugin-sdk') >= 0 && build('@mote/plugin-sdk') < webTests, 'Web documentation examples import the installed SDK build');
   assert.ok(build('@mote/web') < webTests);
   assert.ok(!plan.some(step => step.args.includes('test') && (step.args.includes('@mote/agent') || step.args.includes('@mote/server'))));
   assert.deepEqual(taskPlan('web-contract').filter(step => step.command === 'npm').map(step => step.args), [['run', 'build', '-w', '@mote/shared']]);
@@ -233,18 +232,9 @@ test('Server contracts build the runnable Central release before update and roll
 });
 
 
-test('SDK package validation has a dedicated light task with real build and external-package checks', () => {
-  assert.deepEqual(taskPlan('plugin-sdk'), [
-    {command:'npm',args:['run','build','-w','@mote/plugin-sdk']},
-    {command:process.execPath,args:['--test','packages/plugin-sdk/test/package-boundary.test.mjs']},
-  ]);
-  const sdk=JSON.parse(readFileSync('packages/plugin-sdk/package.json','utf8'));
+test('plugin-host build uses project references to plugin-api', () => {
   const host=JSON.parse(readFileSync('packages/plugin-host/package.json','utf8'));
-  assert.match(sdk.scripts.build,/tsc -b/);
   assert.match(host.scripts.build,/tsc -b/);
-  const sdkProject=JSON.parse(readFileSync('packages/plugin-sdk/tsconfig.json','utf8'));
   const hostProject=JSON.parse(readFileSync('packages/plugin-host/tsconfig.json','utf8'));
-  assert.deepEqual(sdkProject.references,[{path:'../plugin-api'},{path:'../plugin-host'}]);
   assert.deepEqual(hostProject.references,[{path:'../plugin-api'}]);
-  assert.ok(!taskPlan('tooling').some(step=>step.args.some(arg=>arg.includes('packages/plugin-sdk/')||arg==='@mote/plugin-sdk')));
 });

@@ -203,7 +203,7 @@ test('mixed image and text import uses separate native extraction and preserves 
 });
 
 test('a deployment plugin extends format, output schema and DAG without changing import or file hosts',async t=>{
-  const path=fileURLToPath(new URL('../../../examples/media-intake-plugin/plugin.mjs',import.meta.url)),f=await fixture(t,[path]);
+  const path=fileURLToPath(new URL('./fixtures/media-intake-plugin.mjs',import.meta.url)),f=await fixture(t,[path]);
   await f.node.processing.save({revision:f.node.processing.view().revision,settings:{...f.node.processing.view().settings,typeProfiles:{'application/vnd.mote.text':'community.text-extract'}},policy:fixtureFilePolicy({...f.node.processing.view().settings,typeProfiles:{'application/vnd.mote.text':'community.text-extract'}},f.node.processing.runtime.registry)});
   const job=await f.create([entry('unknown.custom','MOTE-TEXT\nGenerated first\r\nGenerated second')]);assert.equal(job.status,'completed',JSON.stringify(job));assert.equal(job.media![0].format.id,'community.text-format');
   await f.node.processing.tick();const id=job.media![0].captureId!;assert.equal(f.node.files.chunks(id)[0].ocrText,'Generated first\nGenerated second');assert.equal(f.calls.length,0);assert.equal(f.modelCalls.length,0);

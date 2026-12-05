@@ -5,7 +5,7 @@ import { serverGroups, serverFiles } from './server-tests.mjs';
 import { changedPaths } from '../release/affected-components.mjs';
 
 // Check scopes are independent of release/components.json and its central artifact.
-export const scopes = ['web', 'server', 'agent', 'shared', 'plugin-sdk', 'i18n', 'desktop', 'android', 'ios', 'tooling'];
+export const scopes = ['web', 'server', 'agent', 'shared', 'i18n', 'desktop', 'android', 'ios', 'tooling'];
 const documentation = path => path.startsWith('docs/') || path.startsWith('release/notes/')
   // Root Markdown is project documentation; workspace runtime prompts remain inputs.
   || /^[^/]+\.md$/.test(path) || /(?:^|\/)AGENTS\.md$/.test(path)
@@ -48,11 +48,8 @@ export function selectScopes(paths) {
     // Public plugin API/host changes follow their real workspace consumers:
     // Shared/Agent/Web/Desktop import or depend on the API; the host is consumed
     // by Central. Keep server shards and tooling without Android/heavy fallback.
-    if (path.startsWith('packages/plugin-api/')) { add('shared', 'agent', 'server', 'web', 'desktop', 'plugin-sdk', 'tooling'); broadServer = true; continue; }
-    if (path.startsWith('packages/plugin-host/')) { add('server', 'plugin-sdk', 'tooling'); broadServer = true; continue; }
-    // The SDK has its own light build/package-boundary task; it is not a current
-    // desktop/Android runtime consumer and must not fall back to tooling-only.
-    if (path.startsWith('packages/plugin-sdk/')) { add('plugin-sdk'); continue; }
+    if (path.startsWith('packages/plugin-api/')) { add('shared', 'agent', 'server', 'web', 'desktop', 'tooling'); broadServer = true; continue; }
+    if (path.startsWith('packages/plugin-host/')) { add('server', 'tooling'); broadServer = true; continue; }
     if (path.startsWith('packages/shared/') || path.startsWith('protocol/')) {
       add('shared', 'agent', 'server', 'web', 'desktop', 'android', 'ios', 'i18n'); broadServer = true; continue;
     }
@@ -69,7 +66,7 @@ export function selectScopes(paths) {
 export function automaticTasks(selection, event = 'pull_request') {
   if (!['pull_request', 'push', 'local'].includes(event)) throw Error(`Unsupported automatic event: ${event}`);
   const selected = new Set(selection.scopes), tasks = [];
-  for (const name of ['tooling', 'plugin-sdk', 'i18n', 'shared']) if (selected.has(name)) tasks.push(name);
+  for (const name of ['tooling', 'i18n', 'shared']) if (selected.has(name)) tasks.push(name);
   for (const name of ['web', 'agent', 'desktop']) if (selected.has(name)) tasks.push(event === 'push' ? `${name}-contract` : name);
   if (selected.has('server')) tasks.push(...(event === 'push' ? ['server-contract'] : ['server-build', ...[1, 2, 3, 4].filter(shard => serverFiles(shard, '.', selection.serverGroups).length).map(shard => `server-${shard}`)]));
   // Main retains focused Kotlin consumption when its actual wire inputs change;

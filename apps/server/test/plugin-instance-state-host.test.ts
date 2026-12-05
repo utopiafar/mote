@@ -8,8 +8,31 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ConnectorHost} from '../src/connectors/registry.js';
 
-const externalSource = fileURLToPath(new URL('../../../examples/external-plugin/source.mjs', import.meta.url));
-const externalManifest = (await import(pathToFileURL(externalSource).href)).default;
+const externalManifest = {
+  apiVersion: 1 as const,
+  id: 'example-external-source',
+  statusKey: 'example-external-source',
+  sourceKinds: [{
+    kind: 'example.external-source',
+    capabilities: { lifecycle: 'external-push' as const, discovery: 'explicit-selection' as const, listening: 'none' as const, readOriginal: 'none' as const, synchronization: 'push-only' as const, externalWrite: false },
+  }],
+  create(ctx: any) {
+    if (!ctx.state) throw Error('The Central host did not provide instance state');
+    let launches = 0;
+    return {
+      async init() {
+        const current = await ctx.state.get('launches');
+        launches = (typeof current?.value === 'number' ? current.value : 0) + 1;
+        if (current) await ctx.state.compareAndSet('launches', current.revision, launches);
+        else await ctx.state.compareAndSet('launches', null, launches);
+      },
+      status() { return { ready: true, source: 'example-external-source', launches }; },
+      configure(host: any) {
+        host.ownerRoute({ method: 'GET', path: '/api/connectors/example-external-source/status', handler: () => ({ ready: true, source: 'example-external-source', launches }) });
+      },
+    };
+  },
+};
 const token = 'generated-state-owner-token';
 const headers = {authorization: `Bearer ${token}`};
 

@@ -27,8 +27,6 @@ import {assembleMaterials,prepareMaterials} from './assembly/materials.js';
 import {assembleMedia,assemblePerception,assembleProcessing,assembleLocalImages,type MediaAssemblyDependencies} from './assembly/processing.js';
 import {memoryInputs,memoryRuntime} from './assembly/memory.js';
 import {assembleAgent} from './assembly/agent.js';
-import {nativeDshSource} from './dsh-native.js';
-import type {DshConfiguration} from './dsh-configuration.js';
 import {prepareConversations,prepareQueryRuntime,prepareQueryRuns} from './assembly/query.js';
 import {workInputs,prepareAssistantGoalAndIdeaRoutes,prepareWorkDomains} from './assembly/work.js';
 import {assembleImports} from './assembly/imports.js';
@@ -59,7 +57,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
-import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,dshConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
+import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
 import {contributeDomainRoutes,collectSelectedFeatureRoutes} from './plugins/domain-routes.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
@@ -362,7 +360,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const {agent,factory,codex}=await assembleAgent({
     bootstrap:facts,resources,diagnostics,backendContext,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
-    createModelAgent:dependencies?.createModelAgent,nativeDshForProfile:id=>nativeDshSource(configService.current(dshConfigDomain),id,configService.revision,reference=>pluginCenter.resolveNativeDshModule(reference),{store,sources,materials}),nativeDshModules:()=>pluginCenter.nativeDshModules(),validateNativeDshConfiguration:value=>pluginCenter.validateNativeDshConfiguration(value),authorization:modelAuthorization,admission:providerAdmission,
+    createModelAgent:dependencies?.createModelAgent,authorization:modelAuthorization,admission:providerAdmission,
     runModelFor,authorizeModelRequest,assertPurpose:assertModelPurpose,assertEvidence:assertModelEvidence,assertEvidenceAsync:assertModelEvidenceAsync,pinEvidence:pinProcessingEvidence,
     agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,providerAdmission,
     insightSettings:()=>lifecycle.settings().insights,maintenanceSnapshot:()=>maintenanceWorker?.snapshot()??null,delegatedSnapshot:()=>executor.poolSnapshot('delegated-agents'),wakeMemory:()=>memoryPipeline.wake(),

@@ -12,7 +12,7 @@ import {FileProcessorRuntime} from '../src/file-processors.js';
 
 test('a separately installed module shares the durable DAG, cache, lineage and unload boundary',async(t)=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-community-plugin-')),store=new Store(directory),workflows=new ProcessingRuntime(store,undefined,undefined,undefined,undefined,undefined,testScope(t));
- const textNormalization=(await import(pathToFileURL(fileURLToPath(new URL('../../../examples/text-normalization-plugin/plugin.mjs',import.meta.url))).href)).default;
+ const textNormalization={name:'example-text-normalization',inject:['moteContextProcessors'],apply(ctx:any){ctx.effect(()=>ctx.moteContextProcessors.register({id:'community.text-normalization',version:'1.0.0',lane:'extract',async process({observations,signal}:{observations:any[];signal:AbortSignal}){signal.throwIfAborted();return observations.map(row=>({kind:'normalized-text',text:row.ocrText.replace(/\r\n/g,'\n'),metadata:{sourceId:row.id,transformation:'CRLF to LF'}}));}}));}};
  const plugins=new FileProcessorRuntime(undefined,[textNormalization],[],workflows.registry,testScope(t));
  try{
   await plugins.ready;const id=randomUUID();await store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-08-01T00:00:00Z',durationMs:0,ocrText:'First\r\nSecond'});

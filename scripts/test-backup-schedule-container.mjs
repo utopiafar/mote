@@ -22,7 +22,7 @@ const before=await inventory(),evidence={before,core:selected.image,cli:selected
 const json=result=>JSON.parse(result.stdout.trim().split('\n').at(-1));
 let cleanupFailure,testFailure;
 try{
- const files=['scripts/backup-schedule.mjs','scripts/profile-lib.mjs','scripts/backup.ts','scripts/native-application-backup.mjs','scripts/plugin-memory-backup.mjs','scripts/update-deploy.mjs','scripts/mote.mjs','scripts/mote-options.mjs','scripts/docker-cli-entry.mjs'];
+ const files=['scripts/backup-schedule.mjs','scripts/profile-lib.mjs','scripts/backup.ts','scripts/plugin-memory-backup.mjs','scripts/update-deploy.mjs','scripts/mote.mjs','scripts/mote-options.mjs','scripts/docker-cli-entry.mjs'];
  const probe=`const fs=require('node:fs'),crypto=require('node:crypto');console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(files)}.map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync('/app/'+p)).digest('hex')]))));`;
  const actual=JSON.parse(await docker(['run','--rm','--network','none','--entrypoint','node',values.cli,'-e',probe]));
  for(const file of files){const expected=createHash('sha256').update(await readFile(join(repository,file))).digest('hex');assert.equal(actual[file],expected,file+' must be the current source inside the actual CLI image');evidence.scriptHashes[file]=expected;}

@@ -6,7 +6,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
-import {createMemoryProvider} from '../../../examples/worker-plugin/main.mjs';
+import {createMemoryProvider} from './fixtures/worker-memory-plugin.mjs';
 import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';

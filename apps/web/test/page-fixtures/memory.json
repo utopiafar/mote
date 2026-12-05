@@ -18,16 +18,28 @@
       "status": 200,
       "body": {
         "profile": "fixture",
-        "agent": { "configured": false, "model": null, "provider": "" },
+        "agent": {
+          "configured": false,
+          "model": null,
+          "provider": ""
+        },
         "storage": {
           "captures": 8,
           "blobs": 0,
           "bytes": 0,
           "imageBytes": 0,
           "logicalBytes": 0,
-          "indexing": [{ "status": "text_ready", "count": 8 }]
+          "indexing": [
+            {
+              "status": "text_ready",
+              "count": 8
+            }
+          ]
         },
-        "index": { "mode": "text", "model": null },
+        "index": {
+          "mode": "text",
+          "model": null
+        },
         "insightIntervalHours": 0,
         "serverTime": "2026-11-20T09:00:00+08:00"
       }
@@ -56,10 +68,6 @@
         }
       }
     },
-    "GET /api/plugins/presentation": {
-      "status": 200,
-      "body": { "instances": [] }
-    },
     "GET /api/features": {
       "status": 200,
       "body": {
@@ -67,15 +75,38 @@
         "revision": 1,
         "features": [],
         "capabilities": [
-          { "id": "http:GET:/api/memories", "featureId": "mote.memory", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/context-trees", "featureId": "mote.memory", "version": "1", "surface": "data", "state": "active" },
-          { "id": "http:GET:/api/assistant/commitments", "featureId": "mote.assistant", "version": "1", "surface": "data", "state": "active" }
+          {
+            "id": "http:GET:/api/memories",
+            "featureId": "mote.memory",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/context-trees",
+            "featureId": "mote.memory",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          },
+          {
+            "id": "http:GET:/api/assistant/commitments",
+            "featureId": "mote.assistant",
+            "version": "1",
+            "surface": "data",
+            "state": "active"
+          }
         ]
       }
     },
     "GET /api/operations/changes": {
       "status": 200,
-      "body": { "ids": [], "cursor": 0, "hasMore": false, "reset": false }
+      "body": {
+        "ids": [],
+        "cursor": 0,
+        "hasMore": false,
+        "reset": false
+      }
     },
     "GET /api/assistant/commitments": {
       "status": 200,
@@ -88,9 +119,18 @@
             "personMemoryId": "10000000-0000-4000-8000-000000000001",
             "matterId": null,
             "status": "confirmed",
-            "deadline": { "text": "周五 18:00", "at": null },
+            "deadline": {
+              "text": "周五 18:00",
+              "at": null
+            },
             "dueState": "upcoming",
-            "evidenceDependencies": { "version": 1, "complete": true, "ids": ["30000000-0000-4000-8000-000000000011"] },
+            "evidenceDependencies": {
+              "version": 1,
+              "complete": true,
+              "ids": [
+                "30000000-0000-4000-8000-000000000011"
+              ]
+            },
             "timeline": []
           },
           {
@@ -100,9 +140,18 @@
             "personMemoryId": null,
             "matterId": "40000000-0000-4000-8000-000000000001",
             "status": "confirmed",
-            "deadline": { "text": "周四 10:30", "at": null },
+            "deadline": {
+              "text": "周四 10:30",
+              "at": null
+            },
             "dueState": "upcoming",
-            "evidenceDependencies": { "version": 1, "complete": true, "ids": ["30000000-0000-4000-8000-000000000012"] },
+            "evidenceDependencies": {
+              "version": 1,
+              "complete": true,
+              "ids": [
+                "30000000-0000-4000-8000-000000000012"
+              ]
+            },
             "timeline": []
           },
           {
@@ -114,7 +163,13 @@
             "status": "pending_confirmation",
             "deadline": null,
             "dueState": "none",
-            "evidenceDependencies": { "version": 1, "complete": true, "ids": ["30000000-0000-4000-8000-000000000013"] },
+            "evidenceDependencies": {
+              "version": 1,
+              "complete": true,
+              "ids": [
+                "30000000-0000-4000-8000-000000000013"
+              ]
+            },
             "timeline": []
           },
           {
@@ -124,9 +179,18 @@
             "personMemoryId": null,
             "matterId": "40000000-0000-4000-8000-000000000002",
             "status": "confirmed",
-            "deadline": { "text": "12 月 6 日", "at": null },
+            "deadline": {
+              "text": "12 月 6 日",
+              "at": null
+            },
             "dueState": "upcoming",
-            "evidenceDependencies": { "version": 1, "complete": true, "ids": ["30000000-0000-4000-8000-000000000017"] },
+            "evidenceDependencies": {
+              "version": 1,
+              "complete": true,
+              "ids": [
+                "30000000-0000-4000-8000-000000000017"
+              ]
+            },
             "timeline": []
           },
           {
@@ -138,7 +202,11 @@
             "status": "pending_confirmation",
             "deadline": null,
             "dueState": "none",
-            "evidenceDependencies": { "version": 1, "complete": true, "ids": [] },
+            "evidenceDependencies": {
+              "version": 1,
+              "complete": true,
+              "ids": []
+            },
             "timeline": []
           }
         ],
@@ -161,9 +229,16 @@
             "status": "published",
             "createdAt": "2026-11-18T21:40:00+08:00",
             "updatedAt": "2026-11-18T21:40:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000011"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000011"
+            ],
             "evidenceCount": 2,
-            "admission": { "layer": "memory", "reason": "发布协作", "scope": "侧栏改版", "attribution": "observed" },
+            "admission": {
+              "layer": "memory",
+              "reason": "发布协作",
+              "scope": "侧栏改版",
+              "attribution": "observed"
+            },
             "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           {
@@ -178,9 +253,16 @@
             "status": "published",
             "createdAt": "2026-11-18T18:20:00+08:00",
             "updatedAt": "2026-11-18T18:20:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000012"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000012"
+            ],
             "evidenceCount": 3,
-            "admission": { "layer": "memory", "reason": "发布安排", "scope": "0.1 发布", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "发布安排",
+              "scope": "0.1 发布",
+              "attribution": "user"
+            },
             "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
           },
           {
@@ -196,9 +278,16 @@
             "contextPriority": "standing",
             "createdAt": "2026-11-17T10:10:00+08:00",
             "updatedAt": "2026-11-17T10:10:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000014"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000014"
+            ],
             "evidenceCount": 4,
-            "admission": { "layer": "memory", "reason": "长期沟通约束", "scope": "所有对话", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "长期沟通约束",
+              "scope": "所有对话",
+              "attribution": "user"
+            },
             "fingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           },
           {
@@ -213,9 +302,16 @@
             "status": "published",
             "createdAt": "2026-11-16T16:00:00+08:00",
             "updatedAt": "2026-11-16T16:00:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000013"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000013"
+            ],
             "evidenceCount": 2,
-            "admission": { "layer": "memory", "reason": "人物关系", "scope": "个人关系", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "人物关系",
+              "scope": "个人关系",
+              "attribution": "user"
+            },
             "fingerprint": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
           },
           {
@@ -230,9 +326,17 @@
             "status": "proposed",
             "createdAt": "2026-11-16T09:30:00+08:00",
             "updatedAt": "2026-11-16T09:30:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000015", "30000000-0000-4000-8000-000000000016"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000015",
+              "30000000-0000-4000-8000-000000000016"
+            ],
             "evidenceCount": 6,
-            "admission": { "layer": "memory", "reason": "待确认推断", "scope": "周末沟通", "attribution": "inferred" },
+            "admission": {
+              "layer": "memory",
+              "reason": "待确认推断",
+              "scope": "周末沟通",
+              "attribution": "inferred"
+            },
             "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
           },
           {
@@ -247,9 +351,16 @@
             "status": "published",
             "createdAt": "2026-11-15T20:10:00+08:00",
             "updatedAt": "2026-11-15T20:10:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000017"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000017"
+            ],
             "evidenceCount": 1,
-            "admission": { "layer": "memory", "reason": "出行安排", "scope": "个人行程", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "出行安排",
+              "scope": "个人行程",
+              "attribution": "user"
+            },
             "fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
           },
           {
@@ -265,9 +376,16 @@
             "contextPriority": "standing",
             "createdAt": "2026-11-14T08:10:00+08:00",
             "updatedAt": "2026-11-14T08:10:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000018"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000018"
+            ],
             "evidenceCount": 3,
-            "admission": { "layer": "memory", "reason": "长期日程约束", "scope": "工作日", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "长期日程约束",
+              "scope": "工作日",
+              "attribution": "user"
+            },
             "fingerprint": "1111111111111111111111111111111111111111111111111111111111111111"
           },
           {
@@ -282,9 +400,16 @@
             "status": "published",
             "createdAt": "2026-11-13T18:40:00+08:00",
             "updatedAt": "2026-11-13T18:40:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000019"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000019"
+            ],
             "evidenceCount": 2,
-            "admission": { "layer": "memory", "reason": "家庭关系", "scope": "个人关系", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "家庭关系",
+              "scope": "个人关系",
+              "attribution": "user"
+            },
             "fingerprint": "2222222222222222222222222222222222222222222222222222222222222222"
           },
           {
@@ -297,12 +422,24 @@
             "statement": "代码提交信息使用中文，保留英文标识符。",
             "uncertainty": "个人项目适用。",
             "status": "published",
-            "coding": { "kind": "preference", "scope": "shared", "applicability": "个人项目", "validation": "user_confirmed" },
+            "coding": {
+              "kind": "preference",
+              "scope": "shared",
+              "applicability": "个人项目",
+              "validation": "user_confirmed"
+            },
             "createdAt": "2026-11-12T11:00:00+08:00",
             "updatedAt": "2026-11-12T11:00:00+08:00",
-            "evidenceIds": ["30000000-0000-4000-8000-000000000020"],
+            "evidenceIds": [
+              "30000000-0000-4000-8000-000000000020"
+            ],
             "evidenceCount": 1,
-            "admission": { "layer": "memory", "reason": "编码偏好", "scope": "个人项目", "attribution": "user" },
+            "admission": {
+              "layer": "memory",
+              "reason": "编码偏好",
+              "scope": "个人项目",
+              "attribution": "user"
+            },
             "fingerprint": "3333333333333333333333333333333333333333333333333333333333333333"
           }
         ],

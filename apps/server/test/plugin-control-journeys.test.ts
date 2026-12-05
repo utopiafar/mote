@@ -522,9 +522,6 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
       memoryWorker:{runtime:'worker',factoryExports:['createMemoryProvider'],methods:['health','put','read','remove','search','export'],lifecycle:['close'],supportedCapabilities:['repository','retrieval']},
       connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
       processingService:{runtime:'service',factoryExports:['backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
-      domainService:{runtime:'service',factoryExports:['manifest','createPlugin'],surfaces:['data'],dependencies:'active-exact-typed-bindings'},
-      nativeDsh:{packageRuntime:'service',runtime:'native',surfaces:['agent'],exportName:'default',configuration:'restart-only-owner-selection-and-grants',lifecycle:'query-sdk-child',nativeDelegation:false},
-      webPresentation:{packageRuntime:'service',runtime:'host',apiVersion:'1',surfaces:['page','theme','layout'],pages:'self-contained-html-opaque-origin',bridge:'declared-same-instance-service-methods',themes:'role-values-json',layouts:'compiled-workspace-shell-json',navigation:['sidebar','adaptive','top'],detail:['split','stack']},
     });
     assert.ok(!discovery.body.includes(directory),'discovery never exposes private installation paths');
     assert.equal((await node.app.inject({url: '/api/memory-spaces/default/binding', headers: headers(token)})).statusCode, 200);
