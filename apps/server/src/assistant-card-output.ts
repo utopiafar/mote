@@ -1,5 +1,5 @@
 import {codingNextStepSchema,sourceContentTime,type CaptureRecord,type FeedItem} from '@mote/shared';
-import type {QueryInput} from '@mote/agent';
+import type {AgentAnswer,QueryInput} from '@mote/agent';
 import {z} from 'zod';
 import {StoreError} from './evidence-store.js';
 import {codingMessageProof} from './coding-session-context.js';
@@ -75,8 +75,13 @@ export function describeAssistantSchemaIssue(issue:z.ZodIssue):{path:(string|num
  return {path:issue.path,problem:validationProblem(issue),feedback:`Correct ${loc} (${describeLeafIssue(issue)}).`};
 }
 
+function parseStructuredJsonObject(answer:string):unknown {
+ const clean=answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'');
+ return JSON.parse(clean);
+}
+
 export function readAssistantCardOutput<T>(schema:z.ZodType<T,z.ZodTypeDef,unknown>,answer:string):T {
- try{return schema.parse(JSON.parse(answer));}
+ try{return schema.parse(parseStructuredJsonObject(answer));}
  catch{throw new StoreError('Assistant analysis output is invalid',409);}
 }
 
@@ -86,14 +91,14 @@ export function withAssistantCardOutput<T>(
  input:QueryInput,
  schema:z.ZodType<T,z.ZodTypeDef,unknown>,
  format:string,
- check?:(value:T)=>AssistantCheckIssue|undefined,
+ check?:(value:T,result:AgentAnswer)=>AssistantCheckIssue|undefined,
  onValidationFailure?:(failure:AssistantValidationFailure)=>void,
 ):QueryInput {
  const reject=(detail:string)=>({code:'assistant_output_schema',feedback:`Return the review as a JSON object with no surrounding Markdown or explanation. ${format} Empty arrays are valid. ${detail}`});
  return {...input,responseMode:'other',structuredAnswer:{instructions:format,allowBare:true},validateOutput:async result=>{
   const previous=await input.validateOutput?.(result);if(previous)return previous;
   let decoded:unknown;
-  try{decoded=JSON.parse(result.answer);}catch{
+  try{decoded=parseStructuredJsonObject(result.answer);}catch{
    onValidationFailure?.({runId:result.runId,code:'assistant_output_schema',problem:'invalid_json'});
    return reject('The answer did not contain a JSON object.');
   }
@@ -110,7 +115,7 @@ export function withAssistantCardOutput<T>(
    });
    return reject(described.map(item=>item.feedback).join(' '));
   }
-  const issue=check?.(parsed.data);
+  const issue=check?.(parsed.data,result);
   if(issue){
    if(typeof issue==='string'){
     onValidationFailure?.({runId:result.runId,code:'assistant_output_schema'});
@@ -150,16 +155,46 @@ export function indexedAssistantWorkEvidence(proofs:readonly Original[]){
  return proofs.map((proof,index)=>({...proof,index}));
 }
 
-export function containsAssistantQuote(originals:readonly Original[],quote:Original){
+export function containsExactAssistantQuote(originals:readonly Original[],quote:Original){
  return originals.some(original=>original.id===quote.id&&original.offset<=quote.offset&&
   original.quote.slice(quote.offset-original.offset,quote.offset-original.offset+quote.quote.length)===quote.quote);
+}
+
+/** Resolve an exact verbatim quote against supplied spans. Matches the supplied
+ * offset directly when valid; otherwise falls back only when the quote occurs
+ * uniquely across the supplied spans for that evidence ID (never rebinding an
+ * ambiguous repeated substring). */
+export function resolveAssistantOriginalQuote(originals:readonly Original[],quote:{id:string;quote:string;offset?:number}):Original|undefined {
+ if(quote.offset!==undefined&&containsExactAssistantQuote(originals,{id:quote.id,offset:quote.offset,quote:quote.quote})){
+  return {id:quote.id,offset:quote.offset,quote:quote.quote};
+ }
+ const offsets=new Set<number>();
+ for(const original of originals){
+  if(original.id!==quote.id)continue;
+  let from=0;
+  while(from<=original.quote.length-quote.quote.length){
+   const index=original.quote.indexOf(quote.quote,from);
+   if(index<0)break;
+   offsets.add(original.offset+index);
+   if(offsets.size>1)return undefined;
+   from=index+1;
+  }
+ }
+ if(offsets.size===1){
+  const [offset]=offsets;
+  return {id:quote.id,offset,quote:quote.quote};
+ }
+}
+
+export function containsAssistantQuote(originals:readonly Original[],quote:{id:string;quote:string;offset?:number}){
+ return Boolean(resolveAssistantOriginalQuote(originals,quote));
 }
 
 type ProposedCard=z.infer<typeof assistantCardProposal>;
 export function assistantCardQuoteIssue(cards:readonly ProposedCard[],originals:readonly Original[]){
  for(const [index,card] of cards.entries()){
-  const proofs=[...card.evidence,...(card.codingNextStep?[card.codingNextStep.request]:[])];
-  if(proofs.some(proof=>!containsAssistantQuote(originals,proof)))
+  if(card.evidence.some(proof=>!containsAssistantQuote(originals,proof))||
+   card.codingNextStep&&!containsExactAssistantQuote(originals,card.codingNextStep.request))
    return `Card ${index+1} contains a quote outside its supplied original. Copy its id, offset and quote exactly or omit the unsupported card.`;
  }
 }

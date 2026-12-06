@@ -2926,7 +2926,7 @@
   "Codex 配置": "Codex configuration",
   "此连接将停止创建新日程。已派发的请求以行动回执为准。": "Revocation stops new calendar writes. Check the Action receipt for any request already dispatched.",
   "日历授权、目标或当前上下文已变化。": "Calendar authorization, the destination, or the current context changed.",
-  "按组织": "By organization",
+  "按主题": "By topic",
   "常驻": "Standing",
   "记住一件事": "Remember something",
   "记住": "Remember",

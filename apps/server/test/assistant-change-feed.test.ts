@@ -536,3 +536,32 @@ test('ready and selectReady order newest content first while keeping deferred wo
  assert.deepEqual(f.feed.ready().map(item=>item.input.captureId),[middle,newest,oldest]);
  assert.deepEqual((await f.feed.selectReady(5,()=>true)).map(item=>item.input.captureId),[middle,newest,oldest]);
 });
+
+test('releaseForSplit releases multi-item blocked batches back to waiting while keeping single-item batches settled',async t=>{
+ const f=await fixture(t);await f.createSource();f.command('on');
+ const putAt=async(externalId:string,observedAt:string)=>{
+  const res=await f.node.app.inject({method:'PUT',url:'/api/sources/generated-source/items',headers:f.headers,
+   payload:{externalId,revision:'1',observedAt,kind:'message',layer:'original',text:'Generated '+externalId}});
+  assert.equal(res.statusCode,200,res.body);
+  return res.json().id as string;
+ };
+ await putAt('split-a','2026-10-01T10:00:00Z');
+ await putAt('split-b','2026-10-01T11:00:00Z');
+ f.feed.tick();f.advance(11);
+ const ready=f.feed.ready();assert.equal(ready.length,2);
+ const multiBatch=f.feed.submit(ready[0].task.id,{
+  operationId:'generated-split-multi',requestId:'generated-split-multi',
+  items:[{question:'Generated multi batch',evidenceIds:ready.map(r=>r.input.captureId!)}],
+ },f.node.batchProcessing,{evidenceIds:ready.map(r=>r.input.captureId!),taskIds:[ready[1].task.id]});
+ const released=f.feed.releaseForSplit(multiBatch.id);
+ assert.deepEqual(new Set(released),new Set(ready.map(r=>r.task.id)));
+ assert.equal(f.feed.ready().length,2,'both items return to waiting ready state after multi-item split');
+
+ // A single-item batch is never split-released so it settles normally.
+ const solo=f.feed.ready()[0];
+ const soloBatch=f.feed.submit(solo.task.id,{
+  operationId:'generated-split-solo',requestId:'generated-split-solo',
+  items:[{question:'Generated solo batch',evidenceIds:[solo.input.captureId!]}],
+ },f.node.batchProcessing,{evidenceIds:[solo.input.captureId!],taskIds:[]});
+ assert.deepEqual(f.feed.releaseForSplit(soloBatch.id),[]);
+});
