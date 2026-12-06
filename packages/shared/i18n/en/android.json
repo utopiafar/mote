@@ -1984,5 +1984,19 @@
   "允许无无障碍独立投屏（支持 Android 14+ 单应用共享）": "Allow standalone projection without Accessibility (supports Android 14+ single-app sharing)",
   "独立投屏边界说明": "Standalone projection boundaries",
   "未开无障碍时无法检测浮窗、通知栏或分屏副窗；已授予使用情况权限时会尽力按前台应用执行排除与白名单，Android 14+ 可在系统弹窗直接选择仅共享单个应用；锁屏、屏幕遮罩与上传审查始终生效。": "Without Accessibility, floating overlays, notification shades, and split-screen secondary windows cannot be detected. When Usage Access is granted, exclusions and allowlists are enforced best-effort for the foreground app; on Android 14+, you can choose to share a single app in the system prompt. Lock screen, screen masks, and upload review remain active.",
-  "继续投屏": "Resume projection"
+  "继续投屏": "Resume projection",
+  "选择有效的手机相册": "Choose a valid phone album",
+  "截屏（{0}）": "Screenshots ({0})",
+  "截屏与相册": "Screenshots & albums",
+  "当前仅授权访问部分照片，无法保证自动同步全部新增截屏或相册图片；改授全部照片权限以保持完整同步。": "Only selected photos are granted. Automatic sync of all new screenshots or album images is not guaranteed; grant full photo library access for complete sync.",
+  "授权全部照片访问": "Grant full photo access",
+  "选择截屏或相册": "Choose screenshots or album",
+  "相册同步只读取图片并复用文件同步队列，不删除手机原图；若已启用上传隐私审查，新增图片同步前同样会走审查。": "Album sync reads images via the file sync queue and never deletes originals on your phone. If upload privacy review is enabled, new images pass through review before upload.",
+  "自定义文件夹通过系统 SAF 文件选择器授权，受系统目录限制（部分受保护目录不可选）；普通截屏与相册推荐使用“截屏与相册”同步。": "Custom folders use the system SAF picker and follow Android directory restrictions (some protected folders cannot be selected). For regular screenshots and photos, use Screenshots & albums sync.",
+  "正在读取手机相册…": "Loading phone albums…",
+  "当前仅授权访问部分照片，仅显示已授权相册；可在系统权限中改为全部照片": "Only selected photos are accessible; only granted albums are shown. Change to full photo access in system permissions.",
+  "未发现可读相册。检查照片权限或先拍摄/截屏后重试。": "No readable albums found. Check photo permissions or take a photo/screenshot and try again.",
+  "截屏": "Screenshots",
+  "无法读取相册列表，检查照片访问权限": "Could not read albums. Check photo access permissions.",
+  "未授权，不读取相册；可在系统应用权限中重新允许": "Permission not granted; albums are not read. Allow photo access in system app permissions anytime."
 }

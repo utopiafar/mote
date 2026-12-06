@@ -8,11 +8,11 @@ import java.time.format.FormatStyle
 /** Presentation projection for the Android 采集与同步 page: added sources, sending and local storage. */
 internal object CaptureSyncPresentation {
     enum class SourceKind(val titleKey: String) {
-        SCREEN("屏幕与应用活动"), MEETING("本机会议录音"), OBSERVATIONS("通知与设备事件"), MEDIA("媒体"), FILES("同步文件夹"), CALENDAR("本机日历")
+        SCREEN("屏幕与应用活动"), MEETING("本机会议录音"), OBSERVATIONS("通知与设备事件"), MEDIA("媒体"), ALBUMS("截屏与相册"), FILES("同步文件夹"), CALENDAR("本机日历")
     }
 
     enum class AddKind(val titleKey: String, val opensCentral: Boolean = false) {
-        FILE("导入文件"), FOLDER("同步文件夹"), CALENDAR("连接本机日历"), SCREEN("屏幕与应用活动"), CLOUD("云端来源", true)
+        ALBUM("截屏与相册"), FILE("导入文件"), FOLDER("同步文件夹"), CALENDAR("连接本机日历"), SCREEN("屏幕与应用活动"), CLOUD("云端来源", true)
     }
     val addKinds = AddKind.entries.toList()
 
@@ -53,6 +53,7 @@ internal object CaptureSyncPresentation {
         screen: KindFacts, observations: KindFacts, media: KindFacts,
         files: List<SourceFacts>, calendars: List<SourceFacts>,
         now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(), meeting: KindFacts = KindFacts(false),
+        albums: List<SourceFacts> = emptyList(),
     ): List<SourceRow> = buildList {
         fun kindDetail(facts: KindFacts, now: Instant, zone: ZoneId) = when {
             facts.needsAction -> MoteI18n.text("等待采集权限")
@@ -67,6 +68,7 @@ internal object CaptureSyncPresentation {
             warn = observations.needsAction, actionLabel = if (observations.needsAction) MoteI18n.text("处理") else null, attentionSourceId = null))
         if (media.present) add(SourceRow(SourceKind.MEDIA, MoteI18n.text(SourceKind.MEDIA.titleKey), kindDetail(media, now, zone),
             warn = media.needsAction, actionLabel = if (media.needsAction) MoteI18n.text("处理") else null, attentionSourceId = null))
+        kindRow(SourceKind.ALBUMS, albums, MoteI18n.text("{0} 个", albums.size))?.let(::add)
         kindRow(SourceKind.FILES, files, MoteI18n.text("{0} 个", files.size))?.let(::add)
         kindRow(SourceKind.CALENDAR, calendars,
             calendars.filter { it.enabled }.mapNotNull { it.lastScan.takeIf(String::isNotBlank) }.maxOrNull()

@@ -354,3 +354,68 @@ test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organize
   const published=node.memories.list();
   assert.ok(published.some(m=>m.title==='Generated outline takeaway'),'Layer-2 semantic-tree outline should enter automatic Memory');
 });
+
+test('android.media-album reuses file-sync/v1 with content:// URI, originalMetadata, and enforces 410 forgotten tombstone',async t=>{
+  const {node}=await createNode(t);
+  const invite=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:ownerHeaders,payload:{serverUrl:'http://127.0.0.1:47842',label:'Generated Android Album'}});
+  assert.equal(invite.statusCode,200,invite.body);
+  const redeemed=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invite.json().invitation.code as string,deviceId:'android-album-1',deviceName:'Generated Android',platform:'android'}});
+  assert.equal(redeemed.statusCode,200,redeemed.body);
+  const collectorHeaders={authorization:`Bearer ${redeemed.json().token as string}`,'x-mote-ingress-version':'2'};
+
+  // Register android.media-album source via standard /api/sources (wire kind='local-files', matching LocalSource.registration)
+  const sourceId='android-album-1001';
+  const reg=await node.app.inject({
+    method:'POST',url:'/api/sources',headers:collectorHeaders,
+    payload:{id:sourceId,name:'Screenshots',kind:'local-files',deviceId:'android-album-1',platform:'android',initialSync:'new_only',retention:'archive',enabled:true},
+  });
+  assert.ok([200,201].includes(reg.statusCode),reg.body);
+
+  // Minimal 1x1 PNG bytes
+  const pngBytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=','base64');
+  const sha256=createHash('sha256').update(pngBytes).digest('hex');
+  const at='2026-10-12T13:00:00.000Z';
+  const externalId='media:external:42';
+  const revision='rev-album-42-1';
+  const manifest={
+    sourceId,previousRevision:null,relativePath:'Pictures/Screenshots/Screenshot_42.png',sizeBytes:pngBytes.length,sha256,
+    item:{
+      externalId,revision,observedAt:at,modifiedAt:at,
+      title:'Screenshot_42.png',text:'',uri:'content://media/external/images/media/42',
+      kind:'file',layer:'original',mimeType:'image/png',
+      metadata:{version:1,file:{sizeBytes:pngBytes.length}},
+      document:{
+        recordedAt:at,
+        originalMetadata:{
+          provider:'android_media_store',bucketId:'1001',bucketDisplayName:'Screenshots',
+          relativePath:'Pictures/Screenshots/',width:1,height:1,isScreenshotAlbum:true,
+          estimatedForegroundApp:{basis:'usage_stats_window_estimate',packageName:'dev.generated.reader',appName:'Generated Reader',authoritative:false},
+        },
+      },
+    },
+  };
+
+  const begun=await node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers:collectorHeaders,payload:manifest});
+  assert.ok([200,201].includes(begun.statusCode),begun.body);
+  const uploadId=begun.json().uploadId as string;
+  const part=await node.app.inject({method:'PUT',url:`/api/file-sync/v1/uploads/${uploadId}/parts/0`,headers:{...collectorHeaders,'content-type':'application/octet-stream'},payload:pngBytes});
+  assert.equal(part.statusCode,200,part.body);
+  const committed=await node.app.inject({method:'POST',url:`/api/file-sync/v1/uploads/${uploadId}/commit`,headers:collectorHeaders,payload:{}});
+  assert.ok([200,201].includes(committed.statusCode),committed.body);
+  const captureId=committed.json().id as string;
+
+  const head=await node.app.inject({method:'GET',url:`/api/file-sync/v1/head?sourceId=${encodeURIComponent(sourceId)}&externalId=${encodeURIComponent(externalId)}`,headers:collectorHeaders});
+  assert.equal(head.statusCode,200,head.body);
+  assert.equal(head.json().revision,revision);
+  assert.equal(head.json().forgotten,false);
+
+  // Owner forgets the synced image on Central -> emits forgotten=true and rejects revival with 410
+  const forgotten=node.files.forget(captureId);
+  assert.equal(forgotten.deleted,1);
+  const headAfter=await node.app.inject({method:'GET',url:`/api/file-sync/v1/head?sourceId=${encodeURIComponent(sourceId)}&externalId=${encodeURIComponent(externalId)}`,headers:collectorHeaders});
+  assert.equal(headAfter.statusCode,200,headAfter.body);
+  assert.equal(headAfter.json().forgotten,true);
+
+  const revive=await node.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers:collectorHeaders,payload:{...manifest,item:{...manifest.item,revision:'rev-album-42-2'}}});
+  assert.equal(revive.statusCode,410,revive.body);
+});

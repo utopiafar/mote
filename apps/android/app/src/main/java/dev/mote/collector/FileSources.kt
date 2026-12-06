@@ -135,13 +135,17 @@ object FileUpload {
                     if (final != null) { FileUploadConfirmation.canonicalId(source.id, manifest, final); "received" } else "transferred"
                 }) { TransferRequestGuard.within(::current) { request(context, stage, config, path, method, body, binary) } }.second!!
             }
-            queue.configure(source); val row = queue.next(source.id) ?: FileSources(context).prepare(source, onSelected = { observe(it, FileSyncPhase.PREPARING) }) { external ->
-                check(stillSelected())
-                val q = "sourceId=" + java.net.URLEncoder.encode(source.id, "UTF-8") + "&externalId=" + java.net.URLEncoder.encode(external, "UTF-8")
-                val head = send(EventStage.FILE_UPLOAD, "/api/file-sync/v1/head?$q", "GET")
-                requireCurrentHead(head)
-                check(stillSelected())
-                head.optString("revision").takeIf { head.has("revision") && !head.isNull("revision") && it.isNotEmpty() }
+            queue.configure(source); val row = queue.next(source.id) ?: run {
+                val anchor: (String) -> String? = { external ->
+                    check(stillSelected())
+                    val q = "sourceId=" + java.net.URLEncoder.encode(source.id, "UTF-8") + "&externalId=" + java.net.URLEncoder.encode(external, "UTF-8")
+                    val head = send(EventStage.FILE_UPLOAD, "/api/file-sync/v1/head?$q", "GET")
+                    requireCurrentHead(head)
+                    check(stillSelected())
+                    head.optString("revision").takeIf { head.has("revision") && !head.isNull("revision") && it.isNotEmpty() }
+                }
+                if (source.kind == MediaAlbumSources.KIND) MediaAlbumSources(context).prepare(source, onSelected = { observe(it, FileSyncPhase.PREPARING) }, anchor = anchor)
+                else FileSources(context).prepare(source, onSelected = { observe(it, FileSyncPhase.PREPARING) }, anchor = anchor)
             } ?: return queue.pendingCount(source.id) == 0
             selectedRow = row
             observe(row, FileSyncPhase.UPLOADING)
@@ -171,8 +175,12 @@ object FileUpload {
             return queue.pendingCount(source.id) == 0
         } catch (error: Exception) {
             if (error !is SliceYield && error !is SyncConditionsUnavailable && stillSelected()) observedRow?.let {
-                queue.recordFailure(source, it, if (phase == FileSyncPhase.PREPARING) "prepare" else "upload",
-                    when (error) { is FileTransportFailure -> error.httpStatus; is FileIngressRejection -> error.httpStatus; else -> null }, error is FileIngressRejection)
+                if (error is FileIngressRejection && error.httpStatus == 410) {
+                    queue.markForgotten(source, it)
+                } else {
+                    queue.recordFailure(source, it, if (phase == FileSyncPhase.PREPARING) "prepare" else "upload",
+                        when (error) { is FileTransportFailure -> error.httpStatus; is FileIngressRejection -> error.httpStatus; else -> null }, error is FileIngressRejection)
+                }
             }
             throw error
         } finally {
