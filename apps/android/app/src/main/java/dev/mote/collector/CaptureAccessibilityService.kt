@@ -23,12 +23,13 @@ class CaptureAccessibilityService : AccessibilityService() {
     private data class Prepared(val settings: Settings, val config: CollectorConfig, val owner: CaptureControllers, val pipeline: CapturePipeline?)
     private val pixels = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1))
     @Volatile private var destroyed = false
-    @Volatile private var contentRevision=0L
+    private val privacyGeneration = CapturePrivacyGeneration()
     @Volatile private var pageActivity = ""
     @Volatile private var pagePackage = ""
     private val activityClasses = linkedMapOf<Pair<String,String>, Boolean>()
     private val pageWorker = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1))
     private val pageMerge = UiPageMerge()
+    private val semanticDedupe = SemanticTreeDedupe()
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: android.content.Intent) { refreshSchedule() }
     }
@@ -58,14 +59,17 @@ class CaptureAccessibilityService : AccessibilityService() {
     fun refreshSchedule() {
         handler.post {
             if (destroyed) return@post
-            configurationGeneration++; inFlight = false; nextCapture = 0
+            configurationGeneration++; privacyGeneration.bump(); inFlight = false; nextCapture = 0
             pageMerge.reset()
+            semanticDedupe.reset()
             handler.removeCallbacks(tick)
             handler.post(tick)
         }
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if(event!=null && (event.packageName?.toString()==pagePackage || event.eventType in setOf(AccessibilityEvent.TYPE_WINDOWS_CHANGED,AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)))contentRevision++
+        if (event != null && CapturePrivacyGeneration.isPrivacyRelevantEvent(event.eventType)) {
+            privacyGeneration.bump()
+        }
         ProjectionService.instance?.onWindowChanged()
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val app = event.packageName?.toString().orEmpty()
@@ -81,7 +85,8 @@ class CaptureAccessibilityService : AccessibilityService() {
             pagePackage = app
             if (activity != null) pageActivity = activity
             if (changed) {
-                configurationGeneration++; inFlight = false; nextCapture = 0; pageMerge.reset()
+                configurationGeneration++; privacyGeneration.bump(); inFlight = false; nextCapture = 0
+                pageMerge.reset(); semanticDedupe.reset()
                 handler.removeCallbacks(tick); handler.post(tick)
             }
         }
@@ -208,9 +213,9 @@ class CaptureAccessibilityService : AccessibilityService() {
             runCatching { SupportEvents.runtime(this).captureDecision(windowCounts.first, windowCounts.second, windowCounts.third, restricted, snapshot.trustworthy, snapshot.foreground != null, protected, mode) }
             lastDecision = decision; lastDecisionAt = now
         }
-        val revision=contentRevision
-        val sample=CaptureObservation(contentCurrent={revision==contentRevision})
-        val generation=configurationGeneration
+        val privacyGen = privacyGeneration.current()
+        val sample = CaptureObservation(contentCurrent = { privacyGeneration.isCurrent(privacyGen) })
+        val generation = configurationGeneration
         if(CapturePipeline.allows(config,snapshot,AppCollectionChannel.DURATION)) {
             ConnectionGuard.processing.incrementAndGet()
             try {pageWorker.execute {
@@ -292,11 +297,26 @@ class CaptureAccessibilityService : AccessibilityService() {
     private fun captureCurrent(snapshot: WindowSnapshot, config: CollectorConfig, generation: Long, collection: AppCollectionMode = AppCollectionMode.CONTENT): Boolean =
         runCatching { captureOwner?.active == true && CapturePlugin.controllers() === captureOwner && !destroyed && generation == configurationGeneration && !ConnectionGuard.changing() && settings.enabled && settings.read().sameCaptureConfiguration(config) &&
             CapturePipeline.unlocked(this) && windowSnapshot() == snapshot && CapturePipeline.policy(config, snapshot) == collection }.getOrDefault(false)
+    private fun displayGeometry(): Triple<Int, Int, Int> {
+        val wm = getSystemService(android.view.WindowManager::class.java)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            val rotation = runCatching { display?.rotation ?: 0 }.getOrDefault(0)
+            return Triple(bounds.width(), bounds.height(), rotation)
+        }
+        val size = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val defaultDisplay = wm.defaultDisplay
+        @Suppress("DEPRECATION")
+        defaultDisplay.getRealMetrics(size)
+        @Suppress("DEPRECATION")
+        val rotation = defaultDisplay.rotation
+        return Triple(size.widthPixels, size.heightPixels, rotation)
+    }
     private fun collectPage(snapshot: WindowSnapshot, config: CollectorConfig, sample:CaptureObservation) {
         inFlight=true
         val generation=configurationGeneration
         val sampledAt=sample.at
-        val observedAtMs=sample.elapsed
         val activity=if(pagePackage==snapshot.foreground) pageActivity else ""
         ConnectionGuard.processing.incrementAndGet()
         try { pageWorker.execute {
@@ -305,59 +325,107 @@ class CaptureAccessibilityService : AccessibilityService() {
             var localSnapshot:org.json.JSONObject?=null
             try {
                 val appId=snapshot.foreground ?: return@execute
-                fun valid() = sample.contentCurrent() && captureCurrent(snapshot, config, generation) && (pagePackage != appId || pageActivity == activity)
+                val geometryBefore = displayGeometry()
+                fun valid() = sample.contentCurrent() && captureCurrent(snapshot, config, generation) &&
+                    (pagePackage != appId || pageActivity == activity) && displayGeometry() == geometryBefore
                 if(!valid())return@execute
                 outcome = UiPageOutcome.EMPTY
                 val version=runCatching { packageManager.getPackageInfo(appId,0).versionName.orEmpty() }.getOrDefault("")
                 if(!CapturePipeline.allows(config,snapshot,AppCollectionChannel.STRUCTURED)) {outcome=UiPageOutcome.EMPTY;return@execute}
-                val rules=config.pageRules.filter { it.optInt("formatVersion") == 3 && it.getString("platform")=="android" && it.getString("appId")==appId && (!it.has("activity")||it.getString("activity")==activity) && it.getString("appVersion")==version }
 
                 val root=rootInActiveWindow ?: return@execute
                 val windowId=root.windowId
-                val pageSnapshot=try {
+                val read=try {
                     if(root.packageName?.toString()!=appId)return@execute
                     val viewport=android.graphics.Rect(); root.getBoundsInScreen(viewport)
                     val all=windows; val target=all.firstOrNull { it.id==windowId } ?: return@execute
                     val occlusions=all.filter { it.layer>target.layer }.map { android.graphics.Rect().also(it::getBoundsInScreen) }
-                    val size=android.util.DisplayMetrics()
-                    @Suppress("DEPRECATION")
-                    (getSystemService(WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.getRealMetrics(size)
-                    if(!viewport.intersect(0,0,size.widthPixels,size.heightPixels))return@execute
-                    val masks=Mask.parse(config.masks).map { android.graphics.Rect((it.left*size.widthPixels).toInt(),(it.top*size.heightPixels).toInt(),kotlin.math.ceil(it.right*size.widthPixels.toDouble()).toInt(),kotlin.math.ceil(it.bottom*size.heightPixels.toDouble()).toInt()) }
-                    UiPageReader.read(root,appId,version,activity,viewport,masks,occlusions).put("observedAt", sampledAt)
+                    val screenWidth = geometryBefore.first
+                    val screenHeight = geometryBefore.second
+                    if(!viewport.intersect(0,0,screenWidth,screenHeight))return@execute
+                    val masks=Mask.parse(config.masks).map { android.graphics.Rect((it.left*screenWidth).toInt(),(it.top*screenHeight).toInt(),kotlin.math.ceil(it.right*screenWidth.toDouble()).toInt(),kotlin.math.ceil(it.bottom*screenHeight.toDouble()).toInt()) }
+                    UiPageReader.readTree(root,appId,version,activity,viewport,masks,occlusions).also { it.snapshot.put("observedAt", sampledAt) }
                 } finally { @Suppress("DEPRECATION") root.recycle() }
-                localSnapshot=pageSnapshot
-                if(!valid())return@execute
+                localSnapshot=read.snapshot
+                if(!valid()) { outcome = UiPageOutcome.STATE_CHANGED; return@execute }
                 val current=rootInActiveWindow
                 val sameWindow=current?.windowId==windowId
                 @Suppress("DEPRECATION") current?.recycle()
-                if(!sameWindow)return@execute
-                val allText=pageSnapshot.getJSONArray("nodes").let{nodes->(0 until nodes.length()).flatMap{i->val n=nodes.getJSONObject(i);listOf(n.optString("text"),n.optString("description"))}.joinToString("\n")}
-                if(UploadGate.review(config.uploadGate){allText}!="allow"){outcome=UiPageOutcome.PRIVACY_REJECTED;pipeline?.pause(MoteI18n.text("页面隐私审查未通过，已跳过"));return@execute}
-                val pages=UiPageRules.extractAll(pageSnapshot,rules,sampledAt)
-                if (pages.isEmpty()) return@execute
+                if(!sameWindow) { outcome = UiPageOutcome.STATE_CHANGED; return@execute }
+                val allText=read.snapshot.getJSONArray("nodes").let{nodes->(0 until nodes.length()).flatMap{i->val n=nodes.getJSONObject(i);listOf(n.optString("text"),n.optString("description"))}.joinToString("\n")}
+                val initialGate = UploadGate.review(config.uploadGate) { allText }
+                if (initialGate == "drop") {
+                    outcome = UiPageOutcome.PRIVACY_REJECTED
+                    pipeline?.pause(MoteI18n.text("页面隐私审查未通过，已跳过"))
+                    return@execute
+                }
+                // Route S3 dual-layer: Layer 1 declarative v3 rules first; Layer 2 SemanticTreeBuilder fallback.
+                val layer1Pages = UiPageRules.extractAll(read.snapshot, config.pageRules, sampledAt)
+                val isLayer2Fallback = layer1Pages.isEmpty()
+                val candidatePages = if (!isLayer2Fallback) {
+                    layer1Pages
+                } else {
+                    listOfNotNull(
+                        SemanticTreeBuilder.buildPage(
+                            root = read.root,
+                            appId = appId,
+                            appVersion = version,
+                            activity = activity,
+                            observedAt = sampledAt,
+                            viewport = read.viewport,
+                            masks = read.masks,
+                            occlusions = read.occlusions,
+                            rawTruncated = read.truncated
+                        )
+                    )
+                }
+                if (candidatePages.isEmpty()) return@execute
+                val context = "$generation:$appId"
+                val semanticContext = "$generation:$appId:$activity"
+                // Merge Layer-1 fragments BEFORE UploadGate review so cross-fragment text is reviewed
+                // and held fragments can never be merged into a later reviewHeld=false record.
+                val finalPages = if (isLayer2Fallback) candidatePages else candidatePages.map { pageMerge.merge(it, context) }
+                val pageGate = UploadGate.review(config.uploadGate) { finalPages.joinToString("\n") { UiPageRules.text(it) } }
+                val effectiveGate = when {
+                    pageGate == "drop" -> "drop"
+                    initialGate == "hold" || pageGate == "hold" -> "hold"
+                    else -> "allow"
+                }
+                if (effectiveGate == "drop") {
+                    outcome = UiPageOutcome.PRIVACY_REJECTED
+                    pipeline?.pause(MoteI18n.text("页面隐私审查未通过，已跳过"))
+                    return@execute
+                }
+                val reviewHeld = effectiveGate == "hold"
                 // Structured success excludes the screenshot even for partial visible content.
                 // A queue failure retries next sample instead of switching representation or losing a fragment.
                 outcome=UiPageOutcome.EXTRACTED
-                val context = "$generation:$appId"
-                for (extracted in pages) {
-                    val page=pageMerge.merge(extracted, context)
+                for (page in finalPages) {
+                    if (isLayer2Fallback && !reviewHeld && semanticDedupe.isDuplicate(semanticContext, appId, page)) continue
+                    val privacy = org.json.JSONObject().put("excluded",false).put("redacted",true).put("mode","local").put("collection","content")
+                        .apply { if (reviewHeld) put("reason", "upload review pending") }
                     val event=org.json.JSONObject().put("id",java.util.UUID.randomUUID().toString()).put("deviceId",settings.deviceId)
                         .put("deviceName",config.deviceName).put("platform","android").put("capturedAt",sampledAt).put("durationMs",0)
                         .put("appId",appId).put("appName",CollectorMetadata.appName(this,appId)).put("source","ui_page").put("ocrText",UiPageRules.text(page))
-                        .put("privacy",org.json.JSONObject().put("excluded",false).put("redacted",true).put("mode","local").put("collection","content"))
+                        .put("privacy",privacy)
                         .put("metadata",org.json.JSONObject().put("version",1).put("observedAt",sampledAt).put("collector",org.json.JSONObject().put("method","accessibility")).put("captureObservation",sample.metadata(config,snapshot)).put("uiPage",page))
                     UiPageRules.validateEvent(event)
                     if(!valid()) { outcome=UiPageOutcome.STATE_CHANGED; return@execute }
-                    queue().enqueue(event,null)
+                    queue().enqueue(event, null, reviewHeld)
                     queued++
-                    if(valid())pageMerge.accepted(page,context)
+                    if (valid() && !reviewHeld) {
+                        if (isLayer2Fallback) {
+                            semanticDedupe.accepted(semanticContext, appId, page)
+                        } else {
+                            pageMerge.accepted(page, context)
+                        }
+                    }
                 }
                 outcome=UiPageOutcome.CAPTURED
-                if(valid()){
+                if (queued > 0 && valid()) {
                     settings.captured(sampledAt)
-                    val message=MoteI18n.text("页面内容已保存")
-                    settings.status("capturing",message)
+                    val message = if (reviewHeld) MoteI18n.text("审查未完成，已隔离暂存待复核") else MoteI18n.text("页面内容已保存")
+                    settings.status(if (reviewHeld) "paused" else "capturing", message)
                     settings.screenStatus(message)
                 }
             } catch (_: Exception) {
@@ -386,8 +454,9 @@ class CaptureAccessibilityService : AccessibilityService() {
     }
     fun stopCapture() {
         handler.removeCallbacks(tick)
-        configurationGeneration++; nextCapture = 0; inFlight = false
+        configurationGeneration++; privacyGeneration.bump(); nextCapture = 0; inFlight = false
         pageMerge.reset()
+        semanticDedupe.reset()
         captureOwner?.closePipeline(pipeline) ?: pipeline?.close()
         pipeline = null; captureOwner = null
         if (!ProjectionService.running) systemEntries().clear()

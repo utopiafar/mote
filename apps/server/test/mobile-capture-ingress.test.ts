@@ -273,3 +273,84 @@ test('explicit note enters automatic Memory intake with personal recipe, respect
   assert.equal(node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy(),['authored-record']),true);
   assert.equal(node.featureServices.evidenceReader.materialAllowedForMemory(noteMaterial.ref,new EvidenceExposurePolicy([{sourceId,operation:'memory',allow:false}]),['authored-record']),false);
 });
+
+test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organizer isolation by immutable captureId, and automatic Memory intake',async t=>{
+  const {node}=await createNode(t,{
+    createModelAgent:async(_settings:unknown,reader:import('@mote/agent').ContextReader)=>({
+      configured:true,close:async()=>{},
+      query:async(input:QueryInput)=>{
+        if(await planGeneratedMemory(input))return {answer:'Generated plan submitted.',citations:[],trace:[],runId:randomUUID()};
+        const records=await reader.evidence({ids:input.evidenceIds!});
+        const first=records[0]!;
+        const range=input.evidenceRanges?.find(r=>r.id===first.id);
+        const quote=range?first.ocrText.slice(range.offset,range.offset+range.length):first.ocrText;
+        const memories=[{
+          domain:'personal',
+          title:'Generated outline takeaway',
+          statement:`Captured page outline [${first.id}].`,
+          uncertainty:'Visible screen outline.',
+          admission:{layer:'memory',reason:'Observed visible page outline',scope:'Work notes',attribution:'observed'},
+          evidenceIds:[first.id],
+          evidence:[{id:first.id,quote,offset:range?.offset??0}],
+        }];
+        return {answer:generatedMemoryOutput(input,memories),citations:[{id:first.id,capturedAt:first.capturedAt,appName:first.appName,excerpt:quote}],trace:[],runId:randomUUID()};
+      },
+    }),
+  });
+  await authorizeFixtureModels(node);
+  const cfgRes=await node.app.inject({method:'PUT',url:'/api/memory-recipe-settings',headers:ownerHeaders,payload:{recipes:[personal]}});
+  assert.equal(cfgRes.statusCode,200,cfgRes.body);
+
+  const invite=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:ownerHeaders,payload:{serverUrl:'http://127.0.0.1:47842',label:'Generated Android S3'}});
+  assert.equal(invite.statusCode,200,invite.body);
+  const redeemed=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invite.json().invitation.code as string,deviceId:'android-s3-1',deviceName:'Generated Android',platform:'android'}});
+  assert.equal(redeemed.statusCode,200,redeemed.body);
+  const collectorHeaders={authorization:`Bearer ${redeemed.json().token as string}`,'x-mote-ingress-version':'2'};
+
+  function semanticOutlineCapture(at:string,outlineText:string,truncated=false):CaptureInput{
+    const page:UiPageV3={
+      version:3,scope:'visible_window',adapterId:'mote.semantic-tree',adapterVersion:'1',appVersion:'8.0.51',
+      activity:'dev.generated.chat.ChatActivity',status:truncated?'partial':'ok',truncated,
+      observations:{firstAt:at,lastAt:at,count:1},
+      objects:[{kind:'page_outline',fields:[{name:'outline',values:[{text:outlineText,source:'text'}]}]}],
+    };
+    return captureSchema.parse({
+      id:randomUUID(),deviceId:'android-s3-1',deviceName:'Generated Android',platform:'android',source:'ui_page',
+      appId:'dev.generated.chat',appName:'Generated Chat',capturedAt:at,durationMs:0,
+      ocrText:uiPageText(page),
+      privacy:{excluded:false,redacted:true,mode:'local',collection:'content'},
+      metadata:{version:1,observedAt:at,collector:{method:'accessibility'},uiPage:page},
+    });
+  }
+
+  // Two distinct chats inside the SAME Activity must NOT be merged into one Material!
+  const chatA=semanticOutlineCapture('2026-10-12T12:00:00.000Z','- [text] Project Alpha chat\n- [text] Ship release candidate Friday');
+  const chatB=semanticOutlineCapture('2026-10-12T12:05:00.000Z','- [text] Family dinner chat\n- [text] Reserve table for 7pm',true);
+  const bundleRes=await node.app.inject({
+    method:'POST',url:'/api/captures/bundle',
+    headers:{...collectorHeaders,'content-type':'application/x-ndjson+gzip'},
+    payload:gzipSync(`${JSON.stringify(chatA)}\n${JSON.stringify(chatB)}`),
+  });
+  assert.equal(bundleRes.statusCode,200,bundleRes.body);
+  assert.deepEqual(bundleRes.json().results.map((r:{status:number})=>r.status),[201,201]);
+
+  for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
+  const pageMaterials=node.materials.list({kind:'mote.ui-page-object'}).items;
+  assert.equal(pageMaterials.length,2,'two Layer-2 outlines in the same Activity must stay two distinct Materials');
+  assert.notEqual(pageMaterials[0]!.id,pageMaterials[1]!.id);
+  assert.notEqual(pageMaterials[0]!.origin.externalId,pageMaterials[1]!.origin.externalId);
+  const memberIds=pageMaterials.flatMap(m=>node.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(m.id,m.revision).map(row=>String(row.ref).slice('capture:'.length))).sort();
+  assert.deepEqual(memberIds,[chatA.id,chatB.id].sort());
+
+  // Verify stored evidence preserves exact outline & truncated status
+  const stored=node.store.evidence([chatA.id,chatB.id]);
+  assert.equal(stored.length,2);
+  assert.ok(stored.some(r=>r.id===chatB.id&&r.metadata?.uiPage?.truncated===true&&r.metadata?.uiPage?.status==='partial'));
+
+  // Verify Layer-2 page_outline flows into automatic Memory extraction without conflation
+  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+  await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
+  for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
+  const published=node.memories.list();
+  assert.ok(published.some(m=>m.title==='Generated outline takeaway'),'Layer-2 semantic-tree outline should enter automatic Memory');
+});

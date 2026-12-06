@@ -9,6 +9,7 @@ internal object NamedPageRules {
     fun validate(rule: JSONObject) {
         require(rule.keys().asSequence().all { it in setOf("formatVersion","id","version","platform","appId","appVersion","activity","kind","region","repeat","repeatParent","repeatSubtreeHash","required","fields") })
         for (key in listOf("id","version","platform","appId","appVersion","kind")) require(rule.has(key) && rule.get(key) is String && rule.getString(key).isNotBlank() && rule.getString(key).length <= if(key=="kind") 100 else 300)
+        require(UiPageRules.isValidAppVersionPattern(rule.getString("appVersion")))
         require(rule.getInt("formatVersion")==3 && rule.getDouble("formatVersion")==3.0 && rule.getString("platform") in setOf("android","macos"))
         for(key in listOf("region","repeat","repeatParent")) rule.optJSONObject(key)?.let(::selector)
         if(rule.has("repeatParent") || rule.has("repeatSubtreeHash"))require(rule.has("repeat"))

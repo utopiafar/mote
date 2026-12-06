@@ -30,6 +30,27 @@ function uiStructureHash(value: string): string {
 
 const short = z.string().min(1).max(300);
 const nonblank = (max: number) => z.string().max(max).refine(value => value.trim().length > 0, 'Blank fields are not allowed');
+const edgeWhitespace = /^[\x00-\x20\s\uFEFF]|[\x00-\x20\s\uFEFF]$/;
+const blankOnly = /^[\x00-\x20\s\uFEFF]*$/;
+/** Bounded rule appVersion grammar: literal version (no '*'), catch-all '*', or prefix wildcard ending strictly in '.*'. */
+export function isValidRuleAppVersion(pattern: string): boolean {
+  if (!pattern || pattern.length > 300 || edgeWhitespace.test(pattern)) return false;
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return true;
+  return pattern.endsWith('.*') && pattern.length > 2 && !pattern.slice(0, -2).includes('*');
+}
+/** Deterministic version specificity: exact > longest prefix wildcard > '*'; 0 means no match. */
+export function ruleAppVersionSpecificity(pattern: string, installed: string): number {
+  if (!installed || blankOnly.test(installed) || !isValidRuleAppVersion(pattern)) return 0;
+  if (pattern === installed) return 1_000_000;
+  if (pattern === '*') return 1;
+  if (pattern.endsWith('.*')) {
+    const prefix = pattern.slice(0, -1);
+    if (installed.startsWith(prefix)) return 10 + prefix.length;
+  }
+  return 0;
+}
+const ruleAppVersion = nonblank(300).refine(isValidRuleAppVersion, 'Invalid rule appVersion pattern');
 const observedAt = z.string().max(64).datetime({offset: true});
 const pageUrl = nonblank(2000).refine(value => {
   try { const url = new URL(value); return /^https?:\/\/[A-Za-z0-9.\[\]:-]+(?:[/?#]|$)/.test(value) && !/\s/.test(value) && Boolean(url.hostname) && !url.username && !url.password; } catch { return false; }
@@ -51,7 +72,7 @@ export const uiNamedFieldRuleSchema = uiFieldRuleSchema.extend({
   cardinality: z.enum(['one', 'many']).default('one'),
 });
 export const uiNamedRuleSchema = z.object({
-  ...ruleBase, formatVersion: z.literal(3), appVersion: nonblank(300), kind: nonblank(100),
+  ...ruleBase, formatVersion: z.literal(3), appVersion: ruleAppVersion, kind: nonblank(100),
   region: uiSelectorSchema.optional(), repeat: uiSelectorSchema.optional(), repeatParent: uiSelectorSchema.optional(),
   repeatSubtreeHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   fields: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,99}$/), uiNamedFieldRuleSchema),
@@ -74,7 +95,7 @@ const nodeBase = {id: short, resourceId: z.string().max(300), role: z.string().m
 export const uiNodeSchema = z.object({...nodeBase, parentId: short.optional(), childIndex: z.number().int().min(0).max(4095).optional(), text: z.string().max(32000), description: z.string().max(32000).optional(), state: z.string().max(1000).optional()}).strict();
 export const uiSnapshotSchema = z.object({
   appId: short, appVersion: z.string().max(300), activity: z.string().max(300), observedAt: observedAt.optional(),
-  nodes: z.array(uiNodeSchema).max(256), truncated: z.boolean(),
+  nodes: z.array(uiNodeSchema).max(1200), truncated: z.boolean(),
 }).strict().superRefine((snapshot, ctx) => {
   const ids = new Set<string>();
   for (const node of snapshot.nodes) {
@@ -124,11 +145,24 @@ export function matchesUi(node: UiSnapshot['nodes'][number], selector: UiSelecto
 /** Structural field mapping only. This function does not infer topics, intent, authors or attention. */
 export function extractUiPages(snapshot: UiSnapshot, rules: UiRule[], platform: 'android' | 'macos', at = snapshot.observedAt): UiPage[] {
   if (!at || !observedAt.safeParse(at).success) return [];
+  const candidates = rules
+    .map(rule => {
+      const versionSpecificity = rule.platform === platform && rule.appId === snapshot.appId && (rule.activity === undefined || rule.activity === snapshot.activity) ? ruleAppVersionSpecificity(rule.appVersion, snapshot.appVersion) : 0;
+      return {rule, precedence: versionSpecificity > 0 ? versionSpecificity * 2 + (rule.activity !== undefined ? 1 : 0) : 0};
+    })
+    .filter(entry => entry.precedence > 0)
+    .sort((a, b) => b.precedence - a.precedence || (a.rule.id < b.rule.id ? -1 : a.rule.id > b.rule.id ? 1 : 0));
   const accumulated:UiPageV3[]=[];
-  for (const rule of rules) {
-    if (rule.platform !== platform || rule.appId !== snapshot.appId || rule.activity !== undefined && rule.activity !== snapshot.activity || rule.appVersion !== snapshot.appVersion) continue;
+  const matchedPrecedence = new Map<string, number>();
+  for (const {rule, precedence} of candidates) {
+    const priorPrecedence = matchedPrecedence.get(rule.kind);
+    if (priorPrecedence !== undefined && precedence < priorPrecedence) continue;
     if (!rule.required.every(selector => snapshot.nodes.some(node => matchesUi(node, selector)))) continue;
-    accumulated.push(...extractNamedPages(snapshot,rule,at));
+    const pages = extractNamedPages(snapshot,rule,at);
+    if (pages.length) {
+      matchedPrecedence.set(rule.kind, Math.max(priorPrecedence ?? 0, precedence));
+      accumulated.push(...pages);
+    }
     if (accumulated.length>=64) break;
   }
   return accumulated.slice(0,64).map(p=>accumulated.length>=64?{...p,status:'partial' as const,truncated:true}:p);
