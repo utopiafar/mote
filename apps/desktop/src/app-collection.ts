@@ -48,3 +48,27 @@ export function collectionForApp(appId: string | undefined, policy: CollectionPo
 export function permitsVisibleContent(ids: string[], unknown: boolean, policy: CollectionPolicy): boolean {
   return !unknown && ids.every(id => collectionForApp(id, policy).screenshots);
 }
+
+export function isAppFullyExcluded(appId: string | undefined, policy: CollectionPolicy): boolean {
+  const mode = collectionForApp(appId, policy);
+  return !mode.duration && !mode.screenshots && !mode.structured;
+}
+
+export interface AudioCapturePolicy {
+  readonly defaultExcluded: boolean;
+  readonly excludedAppIds: readonly string[];
+  readonly allowedAppIds: readonly string[];
+}
+
+/** Derives effective system-audio exclusion policy honoring both defaultCollection and per-app overrides. */
+export function audioCapturePolicy(policy: CollectionPolicy): AudioCapturePolicy {
+  const defaultExcluded = !policy.defaultCollection.duration && !policy.defaultCollection.screenshots && !policy.defaultCollection.structured;
+  const excludedAppIds: string[] = [];
+  const allowedAppIds: string[] = [];
+  for (const [appId, mode] of Object.entries(policy.appCollectionRules)) {
+    const fullyExcluded = !mode.duration && !mode.screenshots && !mode.structured;
+    if (fullyExcluded) excludedAppIds.push(appId);
+    else allowedAppIds.push(appId);
+  }
+  return { defaultExcluded, excludedAppIds, allowedAppIds };
+}

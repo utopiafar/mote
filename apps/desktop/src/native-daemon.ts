@@ -69,6 +69,18 @@ export type DaemonEvent =
       readonly observedAt: string;
       readonly gapDetected?: boolean;
       readonly payload: Record<string, never>;
+    }
+  | {
+      readonly event: 'mic_activity';
+      readonly sessionId: string;
+      readonly seq: number;
+      readonly monotonicMs: number;
+      readonly observedAt: string;
+      readonly gapDetected?: boolean;
+      readonly payload: {
+        readonly micActive: boolean;
+        readonly meetingApps: readonly { readonly appId: string; readonly appName: string; readonly pid: number }[];
+      };
     };
 
 export interface DaemonWatchOptions {
@@ -295,7 +307,7 @@ function parseReadyFrame(raw: Record<string, unknown>): DaemonReadyInfo | undefi
 
 function parseDaemonEvent(raw: Record<string, unknown>, expectedSessionId: string): DaemonEvent | undefined {
   const event = raw.event;
-  if (event !== 'app_activated' && event !== 'window_changed' && event !== 'system_sleep' && event !== 'system_wake') return undefined;
+  if (event !== 'app_activated' && event !== 'window_changed' && event !== 'system_sleep' && event !== 'system_wake' && event !== 'mic_activity') return undefined;
   if (raw.sessionId !== expectedSessionId) return undefined;
   if (typeof raw.seq !== 'number' || !Number.isSafeInteger(raw.seq) || raw.seq < 1) return undefined;
   if (typeof raw.monotonicMs !== 'number' || !Number.isSafeInteger(raw.monotonicMs) || raw.monotonicMs < 0) return undefined;
@@ -312,6 +324,26 @@ function parseDaemonEvent(raw: Record<string, unknown>, expectedSessionId: strin
       return undefined;
     }
     return { event, sessionId: expectedSessionId, seq: raw.seq, monotonicMs: raw.monotonicMs, observedAt: raw.observedAt, payload: { appId: payload.appId, appName: payload.appName, pid: payload.pid, notification: payload.notification } };
+  }
+  if (event === 'mic_activity') {
+    if (typeof payload.micActive !== 'boolean') return undefined;
+    const rawApps = Array.isArray(payload.meetingApps) ? payload.meetingApps.slice(0, 32) : [];
+    const meetingApps: { appId: string; appName: string; pid: number }[] = [];
+    for (const item of rawApps) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.appId === 'string' && entry.appId && typeof entry.appName === 'string' && entry.appName && typeof entry.pid === 'number' && Number.isInteger(entry.pid)) {
+        meetingApps.push({ appId: entry.appId.slice(0, 256), appName: entry.appName.slice(0, 256), pid: entry.pid });
+      }
+    }
+    return {
+      event,
+      sessionId: expectedSessionId,
+      seq: raw.seq,
+      monotonicMs: raw.monotonicMs,
+      observedAt: raw.observedAt,
+      payload: { micActive: payload.micActive, meetingApps },
+    };
   }
   return { event, sessionId: expectedSessionId, seq: raw.seq, monotonicMs: raw.monotonicMs, observedAt: raw.observedAt, payload: {} };
 }

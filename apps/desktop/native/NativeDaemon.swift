@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreAudio
 import Foundation
 
 private func monotonicMillis() -> Int64 {
@@ -78,6 +79,12 @@ private final class DaemonEventWatcher {
     private var axObservedPid: pid_t = 0
     private var axObservedApp: AXUIElement?
     private var axObservedWindow: AXUIElement?
+    private var micListenerDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var micListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultInputDeviceBlock: AudioObjectPropertyListenerBlock?
+    private var processListBlock: AudioObjectPropertyListenerBlock?
+    private var processInputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var lastMicActive: Bool?
 
     init(sessionId: String, writer: DaemonStdoutWriter) {
         self.sessionId = sessionId
@@ -124,6 +131,7 @@ private final class DaemonEventWatcher {
         } else {
             teardownAX()
         }
+        installMicActivityListener()
     }
 
     func teardown() {
@@ -134,6 +142,186 @@ private final class DaemonEventWatcher {
         }
         workspaceObservers.removeAll()
         teardownAX()
+        teardownMicActivityListener()
+    }
+
+    private func installMicActivityListener() {
+        assert(Thread.isMainThread)
+        if defaultInputDeviceBlock == nil {
+            var defaultAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.enabled else { return }
+                    self.rebindMicRunningListener()
+                }
+            }
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddr, DispatchQueue.main, defaultBlock) == noErr {
+                defaultInputDeviceBlock = defaultBlock
+            }
+        }
+        if #available(macOS 14.2, *), processListBlock == nil {
+            var procAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let pBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.enabled else { return }
+                    self.rebindProcessInputListeners()
+                    self.pollAndEmitMicActivity()
+                }
+            }
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &procAddr, DispatchQueue.main, pBlock) == noErr {
+                processListBlock = pBlock
+            }
+            rebindProcessInputListeners()
+        }
+        rebindMicRunningListener()
+    }
+
+    @available(macOS 14.2, *)
+    private func rebindProcessInputListeners() {
+        assert(Thread.isMainThread)
+        let current = Set(allCoreAudioProcessObjectIDs())
+        var inputAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        // Remove listeners for audio processes that have exited.
+        for (objID, block) in processInputListeners where !current.contains(objID) {
+            _ = AudioObjectRemovePropertyListenerBlock(objID, &inputAddr, DispatchQueue.main, block)
+            processInputListeners.removeValue(forKey: objID)
+        }
+        // Attach per-process input-running listener so pre-existing playback processes (e.g. Chrome/Zoom
+        // already playing speaker audio on a duplex device) emit mic_activity immediately when mic starts.
+        for objID in current where processInputListeners[objID] == nil {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.enabled else { return }
+                    self.pollAndEmitMicActivity()
+                }
+            }
+            if AudioObjectAddPropertyListenerBlock(objID, &inputAddr, DispatchQueue.main, block) == noErr {
+                processInputListeners[objID] = block
+            }
+        }
+    }
+
+    private func pollAndEmitMicActivity() {
+        assert(Thread.isMainThread)
+        let active = isDefaultMicrophoneRunning()
+        if lastMicActive == active { return }
+        lastMicActive = active
+        emit(event: "mic_activity", payload: [
+            "micActive": active,
+            "meetingApps": runningMeetingApplications(),
+        ])
+    }
+
+    private func rebindMicRunningListener() {
+        assert(Thread.isMainThread)
+        if let block = micListenerBlock, micListenerDeviceID != kAudioObjectUnknown {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(micListenerDeviceID, &addr, DispatchQueue.main, block)
+            micListenerBlock = nil
+            micListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        }
+        let deviceID = defaultInputAudioDeviceID()
+        guard deviceID != kAudioObjectUnknown else {
+            if lastMicActive == true {
+                lastMicActive = false
+                emit(event: "mic_activity", payload: [
+                    "micActive": false,
+                    "meetingApps": runningMeetingApplications(),
+                ])
+            }
+            return
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.enabled else { return }
+                self.pollAndEmitMicActivity()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block) == noErr {
+            micListenerDeviceID = deviceID
+            micListenerBlock = block
+            let previous = lastMicActive
+            let active = isDefaultMicrophoneRunning()
+            lastMicActive = active
+            if (previous != nil && previous != active) || (previous == nil && active) {
+                emit(event: "mic_activity", payload: [
+                    "micActive": active,
+                    "meetingApps": runningMeetingApplications(),
+                ])
+            }
+        }
+    }
+
+    private func teardownMicActivityListener() {
+        if let defaultBlock = defaultInputDeviceBlock {
+            var defaultAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultAddr, DispatchQueue.main, defaultBlock)
+            defaultInputDeviceBlock = nil
+        }
+        if #available(macOS 14.2, *) {
+            if let pBlock = processListBlock {
+                var procAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyProcessObjectList,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &procAddr, DispatchQueue.main, pBlock)
+                processListBlock = nil
+            }
+            if !processInputListeners.isEmpty {
+                var inputAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioProcessPropertyIsRunningInput,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                for (objID, block) in processInputListeners {
+                    _ = AudioObjectRemovePropertyListenerBlock(objID, &inputAddr, DispatchQueue.main, block)
+                }
+                processInputListeners.removeAll()
+            }
+        }
+        if let block = micListenerBlock, micListenerDeviceID != kAudioObjectUnknown {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(micListenerDeviceID, &addr, DispatchQueue.main, block)
+        }
+        micListenerBlock = nil
+        micListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        if lastMicActive == true {
+            emit(event: "mic_activity", payload: [
+                "micActive": false,
+                "meetingApps": [],
+            ])
+        }
+        lastMicActive = nil
     }
 
     private func teardownAX() {
@@ -209,7 +397,7 @@ private final class DaemonEventWatcher {
 
     private func emit(event: String, payload: [String: Any]) {
         seq += 1
-        let critical = (event == "app_activated" || event == "system_sleep" || event == "system_wake")
+        let critical = (event == "app_activated" || event == "system_sleep" || event == "system_wake" || event == "mic_activity")
         writer.writeEvent([
             "event": event,
             "sessionId": sessionId,
@@ -281,9 +469,10 @@ func runNativeDaemon() {
     ])
 
     let shutdownNow = {
-        writer.flush {
-            DispatchQueue.main.async {
-                watcher.teardown()
+        DispatchQueue.main.async {
+            // Tear down BEFORE flushing stdout so any final critical mic_activity(false) event is delivered.
+            watcher.teardown()
+            writer.flush {
                 exit(0)
             }
         }
@@ -391,6 +580,10 @@ func runNativeDaemon() {
                 case "ax-context":
                     axQueue.async {
                         reply(captureAXContext(params), nil)
+                    }
+                case "audio-activity":
+                    DispatchQueue.main.async {
+                        reply(helperAudioActivity(), nil)
                     }
                 case "capture-screen":
                     captureScreenAsync(params) { result in

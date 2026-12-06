@@ -329,6 +329,8 @@ do {
         try output(captureAXContext(params))
     case "meeting-audio":
         try meetingAudioCapture()
+    case "meeting-recover":
+        try meetingAudioRecover()
     case "notifications":
         try output(helperNotifications())
     case "calendar-status":

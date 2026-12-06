@@ -916,7 +916,11 @@ function meetingPermissionText(value: import('./contracts/sources').MeetingRecor
     value.permissions.microphone === 'granted' ? '' : moteText('麦克风'),
     value.permissions.systemAudio === 'granted' ? '' : moteText('系统音频'),
   ].filter(Boolean);
-  return missing.length ? moteText('尚未允许：{0}', missing.join('、')) : moteText('麦克风与系统音频已允许');
+  if (missing.length) return moteText('尚未允许：{0}', missing.join('、'));
+  if (value.permissions.systemAudioMode === 'process_tap') {
+    return moteText('麦克风已允许，系统音频将在开始录音时请求权限');
+  }
+  return moteText('麦克风与系统音频已允许');
 }
 function meetingTime(value: string): string { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleString(getLocale()); }
 function renderMeeting(value: import('./contracts/sources').MeetingRecordingStatus): void {
@@ -946,6 +950,7 @@ function renderMeeting(value: import('./contracts/sources').MeetingRecordingStat
     meetingTime(session.startedAt),
     session.durationMs ? moteText('{0} 分钟', String(Math.max(1, Math.round(session.durationMs / 60000)))) : '',
     session.localContentRelease?(session.localContentRelease.pending?moteText('需要处理'):moteText('本机副本已清理')):session.state === 'uploaded' ? receivedHere?moteText('中心已接收'):moteText('原件已保留') : session.state === 'completed' ? moteText('保存在本机，等待上传') : session.state === 'failed' ? moteText('未完成') : moteText('正在录音'),
+    session.partial ? moteText('中断后已恢复分段') : '',
     !session.microphone && session.state !== 'recording' ? moteText('仅系统音频') : !session.systemAudio && session.state !== 'recording' ? moteText('仅麦克风') : '',
     session.error ?? '',
   ].filter(Boolean).join(' · ');

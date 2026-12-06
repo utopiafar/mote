@@ -26,6 +26,8 @@ import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
 import { NativeDaemonClient } from './native-daemon';
+import { MeetingDetector } from './meeting-detector';
+import { isAppFullyExcluded } from './app-collection';
 import { ConnectionError, testConnection } from './connection';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -339,6 +341,92 @@ else {
     });
     localSources = sourcesPlugin.manager;
     await sourcesPlugin.initialize();
+    if (nativeDaemon && process.platform === 'darwin') {
+      const meetingDetector = new MeetingDetector();
+      let lastMicActive = false;
+      let lastMeetingApps: readonly { readonly appId: string; readonly appName: string; readonly pid: number }[] = [];
+      let lastForegroundAppId: string | undefined;
+      let meetingCheckTimer: ReturnType<typeof setInterval> | undefined;
+      const stopMeetingTimer = () => {
+        if (meetingCheckTimer) { clearInterval(meetingCheckTimer); meetingCheckTimer = undefined; }
+      };
+      const evaluateMeetingPrompt = () => {
+        if (quitting || !Notification.isSupported() || !sourcesPlugin) return;
+        if (!collector?.status().running) {
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+          return;
+        }
+        const foregroundExcluded = Boolean(lastForegroundAppId && isAppFullyExcluded(lastForegroundAppId, settings));
+        const visibleMeetingApps = lastMeetingApps.filter(app => !isAppFullyExcluded(app.appId, settings));
+        const foregroundAppId = lastForegroundAppId && !foregroundExcluded ? lastForegroundAppId : undefined;
+        const browserObs = collector.observedBrowserUrl();
+        const browserUrl =
+          browserObs &&
+          !foregroundExcluded &&
+          browserObs.appId === lastForegroundAppId &&
+          Date.now() - browserObs.observedAtMs <= 60_000
+            ? browserObs.url
+            : undefined;
+        const suggestion = meetingDetector.evaluate({
+          micActive: lastMicActive,
+          meetingApps: visibleMeetingApps,
+          foregroundAppId,
+          foregroundExcluded,
+          browserUrl,
+          recordingActive: sourcesPlugin.meetings.status().recording,
+          nowMs: Date.now(),
+        });
+        if (!suggestion) return;
+        const notification = new Notification({ title: suggestion.title, body: suggestion.body });
+        // Privacy invariant: clicking the prompt ONLY opens the meeting page for explicit owner confirmation.
+        notification.on('click', () => showClientPage('meeting'));
+        notification.show();
+      };
+      const unsubMeetingEvents = nativeDaemon.onEvent(event => {
+        if (event.gapDetected) {
+          // Dropped daemon events break continuity of the 10-second sustained-activity guarantee.
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+        }
+        if (event.event === 'app_activated') {
+          lastForegroundAppId = event.payload.appId;
+          if (lastMicActive) evaluateMeetingPrompt();
+          return;
+        }
+        if (event.event === 'mic_activity') {
+          lastMicActive = event.payload.micActive;
+          lastMeetingApps = event.payload.meetingApps;
+          if (lastMicActive) {
+            if (!meetingCheckTimer) {
+              meetingCheckTimer = setInterval(evaluateMeetingPrompt, 2000);
+              meetingCheckTimer.unref?.();
+            }
+          } else {
+            stopMeetingTimer();
+          }
+          evaluateMeetingPrompt();
+          return;
+        }
+        if (event.event === 'system_sleep') {
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+        }
+      });
+      const unsubMeetingDisconnect = nativeDaemon.onDisconnect(() => {
+        lastMicActive = false;
+        stopMeetingTimer();
+        meetingDetector.reset();
+      });
+      app.once('before-quit', () => {
+        stopMeetingTimer();
+        unsubMeetingEvents();
+        unsubMeetingDisconnect();
+      });
+    }
     const diagnostics = new DiagnosticsRecorder(join(dataDirectory, 'diagnostics'));
     diagnosticsRecorder = diagnostics;
     const configureDiagnostics = async () => diagnostics.configure({ enabled: settings.diagnosticsEnabled, intervalMs: settings.diagnosticIntervalSeconds * 1000 }, async () => ({

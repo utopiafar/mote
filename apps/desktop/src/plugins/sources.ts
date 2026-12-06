@@ -15,6 +15,7 @@ import { failureCode, safeErrorName, type EventJournal, type EventStage } from '
 import {sourcesChannels} from '../desktop-ipc-channels';
 import { MeetingRecordingManager } from '../meeting-recording';
 import { NativeMeetingAudioBackend, meetingRecordingPermissions, requestMeetingMicrophone } from '../meeting-audio';
+import { audioCapturePolicy } from '../app-collection';
 import { join } from 'node:path';
 import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
 
@@ -84,6 +85,7 @@ export function createSourcesPlugin(options: SourcesPluginOptions): SourcesPlugi
     connection: () => {const settings=options.settings();return {...settings,token:connectionToken(settings),generation:manager.connectionGeneration};},
     backend: new NativeMeetingAudioBackend(options.helperPath),
     permissions: meetingRecordingPermissions,
+    audioPolicy: () => audioCapturePolicy(options.settings()),
     platform: 'macos',
   });
   const selections = new SourceSelectionController((path: string, input: unknown) => manager.addFiles(path, input));
