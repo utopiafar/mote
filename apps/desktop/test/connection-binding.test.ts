@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { JSDOM } from 'jsdom';
 import { DurableQueue } from '../src/queue';
+import { QUEUE_DB_FILENAME } from '../src/queue-db';
 import { defaultConfig } from '../src/config';
 import { connectionBinding } from '../src/connection-binding';
 import { event, image } from './fixtures';
@@ -55,5 +57,6 @@ it('persists interval checkpoints and clears retry deadlines without changing pe
 
 it('rejects a missing binding for an existing current backlog and never adopts its owner',async()=>{
  const config=defaultConfig(),queue=new DurableQueue(directory,config);await queue.initialize();await queue.enqueue(event(),image);await rm(join(directory,'connection-binding.json'));
- const reopened=new DurableQueue(directory,config);await expect(reopened.initialize()).rejects.toThrow('Unsupported desktop storage format');await expect(stat(join(directory,'connection-binding.json'))).rejects.toMatchObject({code:'ENOENT'});expect(await readFile(join(directory,'events',event().id+'.json'),'utf8')).toContain(event().id);
+ const reopened=new DurableQueue(directory,config);await expect(reopened.initialize()).rejects.toThrow('Unsupported desktop storage format');await expect(stat(join(directory,'connection-binding.json'))).rejects.toMatchObject({code:'ENOENT'});
+ const db=new DatabaseSync(join(directory,QUEUE_DB_FILENAME),{readOnly:true});try{expect((db.prepare('SELECT id FROM records WHERE id=?').get(event().id) as {id:string}|undefined)?.id).toBe(event().id);}finally{db.close();}
 });

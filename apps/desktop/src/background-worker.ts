@@ -7,11 +7,13 @@ import {scanCodingAgent} from './coding-agents';
 import {compressionPreview} from './compression-preview';
 import { parentPort } from 'node:worker_threads';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import sharp from 'sharp';
 import { maskBitmap } from './privacy';
 import { validateRecord, validateImage, type QueueArchive, type QueueRecord } from './queue';
+import { QUEUE_DB_FILENAME } from './queue-db';
 import type { BackgroundRequest, WorkProgress } from './background';
 import { encodeLocalContent, readLocalContent } from './local-content';
 
@@ -63,20 +65,54 @@ async function execute(request: BackgroundRequest, progress: (value: WorkProgres
     }
     case 'archive-export': {
       signal?.throwIfAborted();
-      const names = (await readdir(join(request.directory, 'events'))).filter(name => /^[0-9a-f-]{36}\.json$/i.test(name));
+      const dbPath = join(request.directory, QUEUE_DB_FILENAME);
+      let hasSqlite = false;
+      try {
+        const info = await lstat(dbPath);
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
+        hasSqlite = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') hasSqlite = false;
+        else throw error;
+      }
       const temporary = `${request.path}.${randomUUID()}.tmp`;
       signal?.throwIfAborted();
       const file = await open(temporary, 'wx', 0o600);
       const blobs = new Set<string>();
+      let db: DatabaseSync | undefined;
       try {
         await file.writeFile(`{"format":"mote-desktop-queue","version":${DESKTOP_STORAGE_VERSION},"records":[`);
-        for (let i = 0; i < names.length; i++) {
-          signal?.throwIfAborted();
-          const record = validateRecord(JSON.parse((await readLocalContent(join(request.directory, 'events', names[i]))).toString('utf8')));
-          signal?.throwIfAborted();
-          if (record.blobHash) blobs.add(record.blobHash);
-          await file.writeFile((i ? ',' : '') + JSON.stringify(record));
-          progress({ message: moteText("正在导出记录"), completed: i + 1, total: names.length });
+        if (hasSqlite) {
+          db = new DatabaseSync(dbPath, { readOnly: true });
+          const total = Number((db.prepare('SELECT COUNT(*) AS n FROM records').get() as { n: number }).n);
+          const pageStmt = db.prepare('SELECT record_json FROM records ORDER BY seq ASC LIMIT ? OFFSET ?');
+          const batchSize = 500;
+          let written = 0;
+          for (let offset = 0; offset < total; offset += batchSize) {
+            signal?.throwIfAborted();
+            const rows = pageStmt.all(batchSize, offset) as { record_json: string }[];
+            for (const row of rows) {
+              signal?.throwIfAborted();
+              const record = validateRecord(JSON.parse(row.record_json));
+              signal?.throwIfAborted();
+              if (record.blobHash) blobs.add(record.blobHash);
+              await file.writeFile((written ? ',' : '') + JSON.stringify(record));
+              written++;
+              progress({ message: moteText("正在导出记录"), completed: written, total });
+            }
+          }
+          db.close();
+          db = undefined;
+        } else {
+          const names = (await readdir(join(request.directory, 'events'))).filter(name => /^[0-9a-f-]{36}\.json$/i.test(name));
+          for (let i = 0; i < names.length; i++) {
+            signal?.throwIfAborted();
+            const record = validateRecord(JSON.parse((await readLocalContent(join(request.directory, 'events', names[i]))).toString('utf8')));
+            signal?.throwIfAborted();
+            if (record.blobHash) blobs.add(record.blobHash);
+            await file.writeFile((i ? ',' : '') + JSON.stringify(record));
+            progress({ message: moteText("正在导出记录"), completed: i + 1, total: names.length });
+          }
         }
         signal?.throwIfAborted();
         await file.writeFile('],"blobs":{');
@@ -90,7 +126,12 @@ async function execute(request: BackgroundRequest, progress: (value: WorkProgres
         }
         signal?.throwIfAborted();
         await file.writeFile('}}'); await file.sync();
-      } catch (error) { await file.close(); await unlink(temporary).catch(() => {}); throw error; }
+      } catch (error) {
+        if (db) { try { db.close(); } catch { /* ignore */ } }
+        await file.close();
+        await unlink(temporary).catch(() => {});
+        throw error;
+      }
       await file.close();
       try {
         // The CAS is the commit boundary: cancellation that wins it leaves the
