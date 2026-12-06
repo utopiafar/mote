@@ -43,6 +43,18 @@ object ConfigurationArchive {
             .put("ocrMode", c.ocrMode)
             .put("ocrAppModes", c.ocrAppModes)
             .put("imageDedupeDiagnosticsEnabled", c.imageDedupeDiagnosticsEnabled)
+            .put("policyMigrationVersion", LegacyPolicyMigration.CURRENT_VERSION)
+            .put("screenScopeMode", c.screenScopeMode)
+            .put("screenWhitelistPackages", c.screenWhitelistPackages)
+            .put("durationCollectionEnabled", c.durationCollectionEnabled)
+            .put("durationScopeMode", c.durationScopeMode)
+            .put("durationPackages", c.durationPackages)
+            .put("notificationScopeMode", c.notificationScopeMode)
+            .put("notificationPackages", c.notificationPackages)
+            .put("notificationContentLevel", c.notificationContentLevel)
+            .put("mediaScopeMode", c.mediaScopeMode)
+            .put("mediaPackages", c.mediaPackages)
+            .put("mediaContentLevel", c.mediaContentLevel)
 
         if (includeToken) settings.put("token", c.token)
         return JSONObject().put("format", "mote-android-settings").put("version", 2).put("settings", settings).toString(2)
@@ -91,13 +103,30 @@ object ConfigurationArchive {
             syncChargingOnly = boolean(values, "syncChargingOnly", current.syncChargingOnly),
             syncBatteryNotLow = boolean(values, "syncBatteryNotLow", current.syncBatteryNotLow),
             imageDedupeMode = string(values, "imageDedupeMode", current.imageDedupeMode),
-            localContentOcr = boolean(values, "localContentOcr", current.localContentOcr),
+            localContentOcr = boolean(values, "localContentOcr", false).let { false },
             ocrMode = string(values, "ocrMode", current.ocrMode),
             ocrAppModes = string(values, "ocrAppModes", current.ocrAppModes),
             imageDedupeDiagnosticsEnabled = boolean(values, "imageDedupeDiagnosticsEnabled", current.imageDedupeDiagnosticsEnabled),
-
+            policyMigrationVersion = int(values, "policyMigrationVersion", if (LegacyPolicyMigration.hasExplicitPolicyFields(values)) LegacyPolicyMigration.CURRENT_VERSION else 0),
+            screenScopeMode = string(values, "screenScopeMode", current.screenScopeMode),
+            screenWhitelistPackages = string(values, "screenWhitelistPackages", current.screenWhitelistPackages),
+            durationCollectionEnabled = boolean(values, "durationCollectionEnabled", current.durationCollectionEnabled),
+            durationScopeMode = string(values, "durationScopeMode", current.durationScopeMode),
+            durationPackages = string(values, "durationPackages", current.durationPackages),
+            notificationScopeMode = string(values, "notificationScopeMode", current.notificationScopeMode),
+            notificationPackages = string(values, "notificationPackages", current.notificationPackages),
+            notificationContentLevel = string(values, "notificationContentLevel", current.notificationContentLevel),
+            mediaScopeMode = string(values, "mediaScopeMode", current.mediaScopeMode),
+            mediaPackages = string(values, "mediaPackages", current.mediaPackages),
+            mediaContentLevel = string(values, "mediaContentLevel", current.mediaContentLevel),
             token = string(values, "token", if (nextServer == current.server) current.token else "")
-        ).also { it.validate() }
+        ).let { decoded ->
+            val legacyPolicyChanged = !LegacyPolicyMigration.hasExplicitPolicyFields(values) &&
+                listOf("appCollectionRules", "excludedPackages", "notificationCollectionEnabled", "mediaCollectionEnabled").any(values::has)
+            val normalized = if (legacyPolicyChanged) LegacyPolicyMigration.migrate(decoded.copy(policyMigrationVersion = 0))
+            else decoded.copy(policyMigrationVersion = LegacyPolicyMigration.CURRENT_VERSION, localContentOcr = false)
+            normalized.also { it.validate() }
+        }
     }
     private fun string(j: JSONObject, key: String, fallback: String): String = if (!j.has(key)) fallback else j.get(key) as? String ?: error(MoteI18n.text("{0} 必须为文本", key))
     private fun boolean(j: JSONObject, key: String, fallback: Boolean): Boolean = if (!j.has(key)) fallback else j.get(key) as? Boolean ?: error(MoteI18n.text("{0} 必须为布尔值", key))
@@ -108,5 +137,5 @@ object ConfigurationArchive {
     private fun int(j: JSONObject, key: String, fallback: Int): Int {
         val n = long(j, key, fallback.toLong()); require(n in Int.MIN_VALUE..Int.MAX_VALUE); return n.toInt()
     }
-    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled")
+    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel")
 }

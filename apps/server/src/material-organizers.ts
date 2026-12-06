@@ -801,6 +801,11 @@ export class MaterialOrganizerRuntime {
             if(last)this.memoryWork?.observe(input.materialId,this.claimedImageRequirements(input.materialId,last,prepared.draft.artifacts?.some(item=>item.key==='image-original')?['image-original',...(prepared.draft.artifacts?.some(item=>item.key==='image-ocr')?['image-ocr']:[])]:['ocr']),{inputKey:last,change:input.sourceChanged?'source':'rebuild',excludeRecipeIds:DAILY_EVENT_RECIPE_IDS},15000);
           }else if(input.organizerId===captureEvent.id){
             this.memoryWork?.observe(input.materialId,['daily-events'],{inputKey:input.group.captureId,change:input.sourceChanged?'source':'rebuild',recipeIds:DAILY_EVENT_RECIPE_IDS},15000);
+          }else if(input.organizerId===authored.id&&prepared.draft.kind==='mote.note'){
+            const artifacts=prepared.draft.artifacts??[];
+            const required=['authored-record',...artifacts.filter(item=>item.key.startsWith('attachment/')&&(item.key.endsWith('/original-image')||item.key.endsWith('/text')&&(item.state==='pending'||item.state==='ready'&&item.blockIds?.length))).map(item=>item.key)];
+            const last=prepared.draft.members[0]?.id;
+            if(last)this.memoryWork?.observe(input.materialId,this.claimedImageRequirements(input.materialId,last,required),{inputKey:last,change:input.sourceChanged?'source':'rebuild',excludeRecipeIds:DAILY_EVENT_RECIPE_IDS});
           }
         }else if(!other){
           const prior=materials.get(input.materialId);if(prior)materials.retire(input.materialId,{expectedRevision:prior.revision});

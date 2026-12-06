@@ -146,8 +146,9 @@ class MainActivity : MoteActivity() {
     private lateinit var name: EditText
     private lateinit var interval: EditText
     private lateinit var excludes: EditText
-    private lateinit var uiPageMode: Spinner
-    private val uiPageModes = listOf("screen_only", "ui_preferred")
+    private lateinit var screenScopeMode: Spinner
+    private val scopeModes = listOf(ScopeMode.BLACKLIST.wire, ScopeMode.WHITELIST.wire)
+    private lateinit var screenWhitelistPackages: EditText
     private lateinit var uiPageRules: EditText
     private lateinit var masks: EditText
     private lateinit var appCaptureEditor: AppCaptureEditor
@@ -161,9 +162,18 @@ class MainActivity : MoteActivity() {
     private lateinit var appPolicies: EditText
     private lateinit var metadataEnabled: CheckBox
     private lateinit var mediaCollectionEnabled: CheckBox
+    private lateinit var mediaContentEnabled: CheckBox
+    private lateinit var mediaScopeMode: Spinner
+    private lateinit var mediaPackages: EditText
     private lateinit var notificationCollectionEnabled: CheckBox
+    private lateinit var notificationContentEnabled: CheckBox
+    private lateinit var notificationScopeMode: Spinner
+    private lateinit var notificationPackages: EditText
     private lateinit var deviceEventCollectionEnabled: CheckBox
     private lateinit var screenCollectionEnabled: CheckBox
+    private lateinit var durationCollectionEnabled: CheckBox
+    private lateinit var durationScopeMode: Spinner
+    private lateinit var durationPackages: EditText
     private lateinit var mediaStatus: TextView
     private lateinit var imageDedupeMode: Spinner
     private val imageDedupeModes = listOf("off", "exact", "conservative", "balanced", "aggressive")
@@ -171,7 +181,6 @@ class MainActivity : MoteActivity() {
     private lateinit var captureMaxSide: EditText
     private lateinit var batteryBelow: EditText
     private lateinit var chargingOnly: CheckBox
-    private lateinit var localContentOcr: CheckBox
     private lateinit var ocrMode: Spinner
     private lateinit var ocrAppModes: EditText
     private lateinit var diagnosticEnabled: CheckBox
@@ -1032,10 +1041,34 @@ class MainActivity : MoteActivity() {
         button(MoteI18n.text("编辑采集来源说明")) { CaptureContextDialog(this).show() }
         section(MoteI18n.text("采集来源"))
         screenCollectionEnabled = sourceCheck("采集屏幕与前台应用活动", config.screenCollectionEnabled)
+        durationCollectionEnabled = sourceCheck("独立统计应用使用时长（使用情况权限）", config.durationCollectionEnabled)
+        durationScopeMode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(MoteI18n.text("时长范围：黑名单（排除以下应用）"), MoteI18n.text("时长范围：白名单（仅统计以下应用）")))
+            setSelection(scopeModes.indexOf(config.durationScopeMode).coerceAtLeast(0))
+        }
+        content.addView(durationScopeMode); track(durationScopeMode, "durationScopeMode")
+        durationPackages = sourceField("时长范围包名列表（每行一个或逗号分隔）", config.durationPackages, "com.example.private", multiline = true)
+        button(MoteI18n.text("授权应用使用情况权限")) {
+            startActivity(Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }
         notificationCollectionEnabled = sourceCheck("采集通知（正文、持续状态与更新）", config.notificationCollectionEnabled)
+        notificationContentEnabled = sourceCheck("记录通知正文（关闭则仅记通知事件）", config.notificationContentLevel == ContentLevel.CONTENT.wire)
+        notificationScopeMode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(MoteI18n.text("通知范围：黑名单（排除以下应用）"), MoteI18n.text("通知范围：白名单（仅采集以下应用）")))
+            setSelection(scopeModes.indexOf(config.notificationScopeMode).coerceAtLeast(0))
+        }
+        content.addView(notificationScopeMode); track(notificationScopeMode, "notificationScopeMode")
+        notificationPackages = sourceField("通知范围包名列表（每行一个或逗号分隔）", config.notificationPackages, "com.example.private", multiline = true)
         deviceEventCollectionEnabled = sourceCheck("采集亮屏、熄屏与锁定 / 解锁事件", config.deviceEventCollectionEnabled)
-        help(MoteI18n.text("通知与设备事件说明"), MoteI18n.text("通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知遵循应用规则：仅活动不读取正文，不记录会完全跳过。系统可能隐藏敏感内容；熄屏不等同于锁定。"))
+        help(MoteI18n.text("通知与设备事件说明"), MoteI18n.text("通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。"))
         mediaCollectionEnabled = sourceCheck("采集媒体播放状态（需通知使用权）", config.mediaCollectionEnabled)
+        mediaContentEnabled = sourceCheck("记录播放曲目信息（关闭则仅记播放状态）", config.mediaContentLevel == ContentLevel.CONTENT.wire)
+        mediaScopeMode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(MoteI18n.text("媒体范围：黑名单（排除以下应用）"), MoteI18n.text("媒体范围：白名单（仅采集以下应用）")))
+            setSelection(scopeModes.indexOf(config.mediaScopeMode).coerceAtLeast(0))
+        }
+        content.addView(mediaScopeMode); track(mediaScopeMode, "mediaScopeMode")
+        mediaPackages = sourceField("媒体范围包名列表（每行一个或逗号分隔）", config.mediaPackages, "com.example.private", multiline = true)
         help(MoteI18n.text("媒体采集说明"), MoteI18n.text("媒体采集可单独开启，在前台、后台和锁屏时观察播放器公开的状态、应用及曲目/章节信息；不录音、不控制播放。普通通知由单独的通知采集开关控制。使用本机页的开始/暂停控制采集。媒体沿用应用隐私规则、电量限制和同步策略；关闭元数据会同时暂停媒体。"))
         mediaStatus = text(MoteI18n.text("媒体状态正在读取…"), NativeFontRole.SUPPORT, NativeColorRole.MUTED).also { MoteComponents.reading(it, it.text.toString()) }
         button(MoteI18n.text("授权通知、媒体与设备事件")) { mediaPermission() }
@@ -1284,7 +1317,18 @@ class MainActivity : MoteActivity() {
         val rawRules = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         button(MoteI18n.text("高级：手工编辑包名规则")) { rawRules.visibility = if (rawRules.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         regular.addView(rawRules); content = rawRules
+        screenScopeMode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf(MoteI18n.text("屏幕范围：黑名单模式（排除以下应用）"), MoteI18n.text("屏幕范围：白名单模式（仅采集以下应用）")))
+            setSelection(scopeModes.indexOf(config.screenScopeMode).coerceAtLeast(0))
+        }
+        content.addView(screenScopeMode); track(screenScopeMode, "screenScopeMode")
         excludes = sourceField("不采集的应用包名（每行一个或逗号分隔）", config.excludedPackages, "com.example.private", multiline = true)
+        button(MoteI18n.text("添加常见高隐私应用到排除列表")) {
+            val merged = (PrivacyRules.exclusions(excludes.text.toString()) + SuggestedPrivacyExclusions.packages).sorted()
+            excludes.setText(merged.joinToString("\n"))
+            updateSaveBar(); renderAppRules()
+        }
+        screenWhitelistPackages = sourceField("白名单允许采集的应用包名（每行一个，留空则不采集）", config.screenWhitelistPackages, "com.example.reader", multiline = true)
         appPolicies = sourceField("应用选项（每行 包名=采集选项）", appRules.apps.entries.joinToString("\n") { "${it.key}=${it.value.wire}" }, "com.example.chat=activity\ncom.example.private=off", multiline = true)
         appPolicies.filters = arrayOf(android.text.InputFilter.LengthFilter(32768))
         text(AppCollectionMode.entries.joinToString("\n") { "${it.wire}：${appModeLabel(it)}" }, NativeFontRole.SUPPORT, NativeColorRole.MUTED)
@@ -1316,10 +1360,6 @@ class MainActivity : MoteActivity() {
         text(MoteI18n.text("端侧提取可见字段，中央整理资料和活动。"), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
         text(MoteI18n.text("各应用分别设置截图和结构化。"), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
         text(MoteI18n.text("按应用和版本匹配，仅在应用启用结构化时运行。"), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
-        uiPageMode=Spinner(this).apply {
-            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf(MoteI18n.text("只截图"),MoteI18n.text("页面优先，未取得内容时截图")))
-            setSelection(if (config.uiPageMode == "screen_only") 0 else 1)
-        }; uiPageMode.visibility = View.GONE
         text(MoteI18n.text("截图与结构化独立，解析不改截图设置。投屏不支持结构化。"), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
         val ruleEditor = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         button(MoteI18n.text("高级：查看或编辑全部页面规则")) { ruleEditor.visibility = if (ruleEditor.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
@@ -1327,12 +1367,10 @@ class MainActivity : MoteActivity() {
         val pageOwner = content; content = ruleEditor
         uiPageRules=sourceField("页面规则 JSON",config.uiPageRules,"[]",multiline=true)
         content = pageOwner
-        localContentOcr = sourceCheck("使用本机 OCR 补充结构化内容", config.localContentOcr)
-        localContentOcr.setOnCheckedChangeListener { _, _ -> updateSaveBar(); renderAppRules() }
         uiPageRules.addTextChangedListener(rulesWatcher)
         appCaptureEditor = dev.mote.collector.plugins.SystemEntriesPlugin.appCaptureEditor(this,
             snapshot = { runCatching { AppCapturePresentation.Snapshot(currentAppRules(), PrivacyRules.exclusions(excludes.text.toString()), uiPageRules.text.toString(),
-                loadedConfig.mode == "projection", localContentOcr.isChecked) }.getOrNull() },
+                loadedConfig.mode == "projection", false) }.getOrNull() },
             change = { id, mode ->
                 val rules = currentAppRules(); val selected = rules.apps.toMutableMap()
                 if (mode == null) selected.remove(id) else selected[id] = mode
@@ -1403,8 +1441,6 @@ class MainActivity : MoteActivity() {
         actions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("编辑采集来源说明"); setOnClickListener { CaptureContextDialog(this@MainActivity).show() } },MoteUi.ButtonRole.TEXT),LinearLayout.LayoutParams(0,-2,1f))
         actions.addView(MoteUi.action(Button(this).apply { text = MoteI18n.text("通知与设备信息"); setOnClickListener { showObservations() } },MoteUi.ButtonRole.TEXT),LinearLayout.LayoutParams(0,-2,1f))
         content.addView(actions)
-        (localContentOcr.parent as ViewGroup).removeView(localContentOcr); localContentOcr.text = MoteI18n.text("本机 OCR 补充"); content.addView(localContentOcr)
-        text(MoteI18n.text("仅对已选结构化内容的应用生效。截图关闭时，临时像素识别后释放；截图按独立选择保存和发送。"),NativeFontRole.META,NativeColorRole.MUTED)
         content.addView(appCaptureEditor.advancedFilters())
         MoteUi.action(button(MoteI18n.text("高级采集设置")) { advancedPrivacyExpanded = !advancedPrivacyExpanded; globalSettings.visibility = if (advancedPrivacyExpanded) View.VISIBLE else View.GONE },MoteUi.ButtonRole.TEXT)
         (globalSettings.parent as ViewGroup).removeView(globalSettings); content.addView(globalSettings)
@@ -1430,8 +1466,11 @@ class MainActivity : MoteActivity() {
             return value
         }
         val notifications = choice(MoteI18n.text("通知内容"),MoteI18n.text("仅在系统通知使用权已授权后采集。"),expected.notificationCollectionEnabled)
+        val notificationContent = choice(MoteI18n.text("记录通知正文"),MoteI18n.text("关闭则仅记录通知时间与应用，不读取正文。"),expected.notificationContentLevel == ContentLevel.CONTENT.wire)
         val events = choice(MoteI18n.text("设备事件"),MoteI18n.text("设备状态与活动线索。"),expected.deviceEventCollectionEnabled)
         val media = choice(MoteI18n.text("正在播放的信息"),MoteI18n.text("公开的标题与播放状态，不录音、不控制播放。"),expected.mediaCollectionEnabled)
+        val mediaContent = choice(MoteI18n.text("记录播放曲目信息"),MoteI18n.text("关闭则仅记录播放状态，不读取曲目标题。"),expected.mediaContentLevel == ContentLevel.CONTENT.wire)
+        val duration = choice(MoteI18n.text("应用使用时长"),MoteI18n.text("通过系统使用情况权限独立统计，不依赖无障碍。"),expected.durationCollectionEnabled)
         val dialog = MoteDialogBuilder(this).setTitle(MoteI18n.text("通知与设备信息")).setView(body)
             .setNegativeButton(MoteI18n.text("取消"),null).setPositiveButton(MoteI18n.text("保存选择"),null).create()
         dialog.setOnShowListener {
@@ -1439,7 +1478,14 @@ class MainActivity : MoteActivity() {
             dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (applyingSettings || uiTask.busy) return@setOnClickListener
                 if (loadedConfig != expected) { toast(MoteI18n.text("配置或相关操作状态已变化，重新读取后再确认")); return@setOnClickListener }
-                applySettings(expected.copy(notificationCollectionEnabled = notifications.isChecked,deviceEventCollectionEnabled = events.isChecked,mediaCollectionEnabled = media.isChecked),
+                applySettings(expected.copy(
+                    notificationCollectionEnabled = notifications.isChecked,
+                    notificationContentLevel = if (notificationContent.isChecked) ContentLevel.CONTENT.wire else ContentLevel.ACTIVITY_ONLY.wire,
+                    deviceEventCollectionEnabled = events.isChecked,
+                    mediaCollectionEnabled = media.isChecked,
+                    mediaContentLevel = if (mediaContent.isChecked) ContentLevel.CONTENT.wire else ContentLevel.ACTIVITY_ONLY.wire,
+                    durationCollectionEnabled = duration.isChecked
+                ),
                     expected = expected,appliedFields = emptySet(),submitted = baseline,saved = { dialog.dismiss() })
             }
         }
@@ -1577,16 +1623,29 @@ class MainActivity : MoteActivity() {
             deviceName = checked(name) { name.text.toString().trim().also { require(it.isNotBlank() && it.length <= 128) { MoteI18n.text("填写 1..128 字符的设备名称") } } })
         Page.CAPTURE -> current.copy(
             intervalSeconds = number(interval, 5..300), mode = if (projectionMode.isChecked) "projection" else "accessibility",
-            uiPageMode = if (projectionMode.isChecked) "screen_only" else current.uiPageMode,
+            uiPageMode = "ui_preferred",
             chargingOnly = chargingOnly.isChecked, batteryPauseBelowPct = number(batteryBelow, 0..95),
-            mediaCollectionEnabled = mediaCollectionEnabled.isChecked, screenCollectionEnabled = screenCollectionEnabled.isChecked,
-            notificationCollectionEnabled = notificationCollectionEnabled.isChecked, deviceEventCollectionEnabled = deviceEventCollectionEnabled.isChecked)
+            mediaCollectionEnabled = mediaCollectionEnabled.isChecked,
+            mediaContentLevel = if (mediaContentEnabled.isChecked) ContentLevel.CONTENT.wire else ContentLevel.ACTIVITY_ONLY.wire,
+            mediaScopeMode = scopeModes[mediaScopeMode.selectedItemPosition],
+            mediaPackages = checked(mediaPackages) { mediaPackages.text.toString().also(AppScopePolicy::validatePackages) },
+            screenCollectionEnabled = screenCollectionEnabled.isChecked,
+            durationCollectionEnabled = durationCollectionEnabled.isChecked,
+            durationScopeMode = scopeModes[durationScopeMode.selectedItemPosition],
+            durationPackages = checked(durationPackages) { durationPackages.text.toString().also(AppScopePolicy::validatePackages) },
+            notificationCollectionEnabled = notificationCollectionEnabled.isChecked,
+            notificationContentLevel = if (notificationContentEnabled.isChecked) ContentLevel.CONTENT.wire else ContentLevel.ACTIVITY_ONLY.wire,
+            notificationScopeMode = scopeModes[notificationScopeMode.selectedItemPosition],
+            notificationPackages = checked(notificationPackages) { notificationPackages.text.toString().also(AppScopePolicy::validatePackages) },
+            deviceEventCollectionEnabled = deviceEventCollectionEnabled.isChecked)
         Page.STORAGE -> current
         Page.PROCESSING -> current.copy(
             jpegQuality = number(jpegQuality, 40..95), captureMaxSide = number(captureMaxSide, 640..2560),
             imageDedupeMode = imageDedupeModes[imageDedupeMode.selectedItemPosition], imageDedupeDiagnosticsEnabled = imageDedupeDiagnosticsEnabled.isChecked)
         Page.PRIVACY -> current.copy(
-            localContentOcr = localContentOcr.isChecked, uiPageMode=current.uiPageMode, uiPageRules=checked(uiPageRules){uiPageRules.text.toString().also{UiPageRules.parse(it)}},
+            localContentOcr = false, uiPageMode = "ui_preferred", uiPageRules=checked(uiPageRules){uiPageRules.text.toString().also{UiPageRules.parse(it)}},
+            screenScopeMode = scopeModes[screenScopeMode.selectedItemPosition],
+            screenWhitelistPackages = checked(screenWhitelistPackages) { screenWhitelistPackages.text.toString().also(AppScopePolicy::validatePackages) },
             excludedPackages = excludes.text.toString(), masks = checked(masks) { masks.text.toString().also { Mask.parse(it) } },
             appCollectionRules = checked(appPolicies) { currentAppRules().json() },
             ocrMode = OcrPolicy.modes[ocrMode.selectedItemPosition], ocrAppModes = checked(ocrAppModes) { ocrAppModes.text.toString().also { OcrPolicy.validate(OcrPolicy.modes[ocrMode.selectedItemPosition], it) } },
@@ -1687,20 +1746,26 @@ class MainActivity : MoteActivity() {
         if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) { notifications(); toast(MoteI18n.text("先允许通知，然后再次点击开始")); return }
         val c = loadedConfig
         if (!c.screenCollectionEnabled) {
-            if (!c.observesSystem()) { showPage(Page.CAPTURE); toast(MoteI18n.text("至少启用一种采集来源")); return }
-            if (!MediaCollection.permissionAllowed(this)) { mediaPermission(); return }
+            if (!c.observesSystem() && !c.durationCollectionEnabled) { showPage(Page.CAPTURE); toast(MoteI18n.text("至少启用一种采集来源")); return }
+            if (c.observesSystem() && !MediaCollection.permissionAllowed(this)) { mediaPermission(); return }
+            if (!c.observesSystem() && c.durationCollectionEnabled && !ForegroundApps.usageAllowed(this)) {
+                startActivity(Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                toast(MoteI18n.text("先授予应用使用情况权限，返回后再开始"))
+                return
+            }
             enableCapture(c, MoteI18n.text("通知、设备事件或媒体采集已启用；等待系统事件")) {
                 MediaCollectionService.refresh()
-                if (!MediaCollectionService.connected) android.service.notification.NotificationListenerService.requestRebind(ComponentName(this, MediaCollectionService::class.java))
+                if (c.observesSystem() && !MediaCollectionService.connected) android.service.notification.NotificationListenerService.requestRebind(ComponentName(this, MediaCollectionService::class.java))
+                UsageDurationCollector.schedule(applicationContext, settings, c)
             }
             return
         }
         if (c.effectiveMode() == "accessibility") {
-            if (Build.VERSION.SDK_INT < 30 && (c.collectionRules.mayCollectScreenshots() || c.localContentOcr && c.collectionRules.mayCollectStructured())) { toast(MoteI18n.text("Android 10 内容截图勾选投屏模式；仅活动无需投屏")); return }
+            if (Build.VERSION.SDK_INT < 30 && c.collectionRules.mayCollectScreenshots()) { toast(MoteI18n.text("Android 10 内容截图勾选投屏模式；仅活动无需投屏")); return }
             if (!CaptureAccessibilityService.connected) { showPage(Page.PERMISSIONS); toast(MoteI18n.text("先启用无障碍截图服务，返回后再开始")); return }
             enableCapture(c, MoteI18n.text("采集已启用，等待首帧；配置页受系统安全保护")) {}
         } else {
-            if (!CaptureAccessibilityService.connected && AppCollectionRules.parse(c.appCollectionRules).requiresWindowIdentity(PrivacyRules.exclusions(c.excludedPackages))) {
+            if (!CaptureAccessibilityService.connected && AppCollectionRules.parse(c.appCollectionRules).requiresWindowIdentity(PrivacyRules.exclusions(c.excludedPackages), ScopeMode.from(c.screenScopeMode), AppScopePolicy.parsePackages(c.screenWhitelistPackages))) {
                 showPage(Page.PERMISSIONS); toast(MoteI18n.text("分级采集须可靠识别窗口。启用无障碍服务，不读控件文字。")); return
             }
             requestProjectionConsent()
@@ -1719,7 +1784,7 @@ class MainActivity : MoteActivity() {
     }
     private fun requestProjectionConsent() {
         val c = loadedConfig
-        if (!CaptureAccessibilityService.connected && AppCollectionRules.parse(c.appCollectionRules).requiresWindowIdentity(PrivacyRules.exclusions(c.excludedPackages))) {
+        if (!CaptureAccessibilityService.connected && AppCollectionRules.parse(c.appCollectionRules).requiresWindowIdentity(PrivacyRules.exclusions(c.excludedPackages), ScopeMode.from(c.screenScopeMode), AppScopePolicy.parsePackages(c.screenWhitelistPackages))) {
             showPage(Page.PERMISSIONS); toast(MoteI18n.text("分级采集须可靠识别窗口，先启用无障碍服务")); return
         }
         val manager = getSystemService(MediaProjectionManager::class.java)
@@ -1763,7 +1828,7 @@ class MainActivity : MoteActivity() {
                     if (uiPageRules.text.toString() != previousRules || appVersion(target.first) != target.second) {
                         toast(MoteI18n.text("应用版本或规则草稿已变化，重新导入"))
                     } else {
-                        uiPageRules.setText(merged); uiPageMode.setSelection(uiPageModes.indexOf("ui_preferred"))
+                        uiPageRules.setText(merged)
                         toast(MoteI18n.text("草稿已加入字段规则，返回后保存生效。应用内容授权不变。"))
                     }
                 }.onFailure { toast(it.message ?: MoteI18n.text("字段规则格式无效")) }
@@ -2596,7 +2661,7 @@ class MainActivity : MoteActivity() {
                 else fields["itemId"] = item.text.toString()
                 val rule = AppPageSetup.fieldRule(id, version, selectedKind, fields, activity.text.toString(), region.text.toString(), if (selectedKind == "product") repeat.text.toString() else "")
                 uiPageRules.setText(AppPageSetup.merge(uiPageRules.text.toString(), rule, id, version))
-                uiPageMode.setSelection(uiPageModes.indexOf("ui_preferred")); onChanged(); dialog.dismiss()
+                onChanged(); dialog.dismiss()
             }.onFailure { error.text = it.message ?: MoteI18n.text("字段规则格式无效") }
         } }; dialog.show()
     }
@@ -2618,7 +2683,6 @@ class MainActivity : MoteActivity() {
                 MoteI18n.text("来源：可见文字、本机 OCR 或安全控件状态")
             ).joinToString("\n"))
             detail(MoteI18n.text("格式为示例，应用支持范围须核对实际规则。只记录匹配规则取得的可见字段，截图按独立选择执行。"))
-            detail(MoteI18n.text("本机 OCR 补充：{0}", if (config.localContentOcr) MoteI18n.text("已选择") else MoteI18n.text("未选择")))
         }
         if (appId == null) detail(MoteI18n.text("通知：{0} · 设备事件：{1} · 媒体：{2}", if (config.notificationCollectionEnabled) MoteI18n.text("已选择") else MoteI18n.text("未选择"), if (config.deviceEventCollectionEnabled) MoteI18n.text("已选择") else MoteI18n.text("未选择"), if (config.mediaCollectionEnabled && config.metadataEnabled) MoteI18n.text("已选择") else MoteI18n.text("未选择")))
         detail(if (config.hasSyncConnection()) MoteI18n.text("记录按已保存的同步策略发送到：{0}", config.server) else MoteI18n.text("尚未连接中央，记录只保存在本机"))

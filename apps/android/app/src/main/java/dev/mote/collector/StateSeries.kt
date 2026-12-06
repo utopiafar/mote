@@ -14,14 +14,22 @@ object StateSeries {
     }
     fun extend(previous: JSONObject?, next: JSONObject): JSONObject {
         if (!eligible(next)) return next
+        // Pre-grouped deterministic series (e.g. UsageStats intervals) preserve their own ID and samples verbatim.
+        if ((next.optJSONObject("stateSeries")?.optJSONArray("samples")?.length() ?: 0) > 0) return next
         val samples = previous?.optJSONObject("stateSeries")?.optJSONArray("samples")
         val at = Instant.parse(next.getString("capturedAt")).toEpochMilli()
         val last = samples?.takeIf { it.length() > 0 }?.getJSONObject(samples.length() - 1)
         val gap = last?.let { at - Instant.parse(it.getString("at")).toEpochMilli() } ?: Long.MAX_VALUE
         val observation = JSONObject().put("at", next.getString("capturedAt")).put("durationMs", next.optLong("durationMs"))
         next.optJSONObject("metadata")?.optJSONObject("state")?.let { state -> listOf("idleSeconds", "availableStorageBytes").forEach { if (state.has(it)) observation.put(it, state.get(it)) } }
-        if (previous != null && samples != null && eligible(previous) && key(previous) == key(next) && gap in 1..300000 && samples.length() < 720 && at - Instant.parse(previous.getString("capturedAt")).toEpochMilli() <= 21600000) {
-            return JSONObject(previous.toString()).apply { getJSONObject("stateSeries").getJSONArray("samples").put(observation) }
+        if (previous != null && samples != null && eligible(previous) && key(previous) == key(next)) {
+            val canonicalObs = SourceRules.canonical(observation)
+            if ((0 until samples.length()).any { SourceRules.canonical(samples.getJSONObject(it)) == canonicalObs }) {
+                return JSONObject(previous.toString())
+            }
+            if (gap in 1..300000 && samples.length() < 720 && at - Instant.parse(previous.getString("capturedAt")).toEpochMilli() <= 21600000) {
+                return JSONObject(previous.toString()).apply { getJSONObject("stateSeries").getJSONArray("samples").put(observation) }
+            }
         }
         return JSONObject(next.toString()).put("stateSeries", JSONObject().put("version", 1).put("samples", JSONArray().put(observation)))
     }
