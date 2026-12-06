@@ -1095,8 +1095,10 @@ class MainActivity : MoteActivity() {
         chargingOnly = sourceCheck("仅充电时采集屏幕、活动和媒体", config.chargingOnly)
         batteryBelow = sourcePresetNumber("低于此电量暂停 / % · 0 为关闭", config.batteryPauseBelowPct, "0", 0..95, listOf(0, 10, 15, 20, 30, 50))
         section(MoteI18n.text("更多采集设置"))
+        menu(MoteI18n.text("按应用范围、规则与遮罩"), MoteI18n.text("黑/白名单、结构化规则、遮罩与上传审查"), "shield") { showPage(Page.PRIVACY) }
         menu(MoteI18n.text("图像质量与去重"), MoteI18n.text("清晰度与图片去重"), "capture") { showPage(Page.PROCESSING) }
         menu(MoteI18n.text("本机存储"), MoteI18n.text("备份配置与本机记录"), "folder") { showPage(Page.STORAGE) }
+        menu(MoteI18n.text("权限与后台运行"), MoteI18n.text("系统权限与分机型后台保活指引"), "settings") { showPage(Page.PERMISSIONS) }
     }
     private fun buildStorage(config: CollectorConfig) {
         page(Page.STORAGE, MoteI18n.text("保留你需要回看的本机副本"))
@@ -1453,6 +1455,7 @@ class MainActivity : MoteActivity() {
 
     private fun requestedPage(value: String): Page? = when (value) {
         "CAPTURE", "OBSERVATIONS" -> Page.PRIVACY
+        "CAPTURE_ENGINE" -> Page.CAPTURE
         // The old home and "my Mote" are gone; either saved destination opens the chat tab.
         "OVERVIEW", "MANAGE" -> Page.ASK
         else -> Page.entries.find { it.name == value }
@@ -1534,6 +1537,10 @@ class MainActivity : MoteActivity() {
         permissionRow("通知使用权",MoteI18n.text("通知使用权：读取通知与媒体会话")) { mediaPermission() }
         permissionRow("通知",MoteI18n.text("通知提醒：显示运行通知")) { notifications() }
         permissionRow("使用情况",MoteI18n.text("使用情况访问")) { safeOpen(Intent(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS)) }
+        permissionRow("相册与截屏",MoteI18n.text("相册与截屏权限")) {
+            if (MediaAlbumPermissions.accessLevel(this) == MediaAccessLevel.FULL) safeOpen(detailsIntent())
+            else requestPermissions(MediaAlbumPermissions.requiredPermissions(), 102)
+        }
         card(NativeColorRole.TINT) {
             text(MoteI18n.text("投屏会话"),NativeFontRole.SUPPORT)
             permissionBadges["投屏会话"] = text("",NativeFontRole.META,NativeColorRole.MUTED).apply { tag = "permission-detail" }
@@ -1542,18 +1549,24 @@ class MainActivity : MoteActivity() {
         permissionRow("电池优化",MoteI18n.text("电池优化设置")) { safeOpen(Intent(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         permissionRow("自启动",MoteI18n.text("自启动设置")) { autostart() }
         settingsRow(MoteI18n.text("应用详情 / 受限制设置"),MoteI18n.text("侧载应用可能需允许受限制设置")) { safeOpen(detailsIntent()) }
-        val hyperOsCapture = listOf(
-            MoteI18n.text("小米 / HyperOS 系统应用设置：启用 Mote 自启动、通知，省电设为无限制。"),
-            MoteI18n.text("可在最近任务锁定应用。菜单随系统版本变化。"),
-            MoteI18n.text("侧载 APK 无障碍受限，应用详情菜单查看「允许受限制的设置」。"),
-            MoteI18n.text("系统仍可能终止采集。")
-        ).joinToString("\n")
-        val hyperOsNotifications = listOf(
-            MoteI18n.text("HyperOS 通知使用权：按需开启实时、对话、通知和静音类别。"),
-            MoteI18n.text("旧版曾停用。更新后仍为灰色时，撤回并重授通知使用权。"),
-            MoteI18n.text("类别和应用开关会影响接收的事件。")
-        ).joinToString("\n")
-        help(MoteI18n.text("HyperOS 帮助"), "$hyperOsCapture\n\n$hyperOsNotifications")
+        val detectedFamily = OemKeepAliveGuide.detect()
+        val primaryGuide = OemKeepAliveGuide.guide(detectedFamily)
+        card(NativeColorRole.TINT) {
+            text(MoteI18n.text("当前机型保活向导 · {0}", primaryGuide.familyName), NativeFontRole.SUPPORT).apply { tag = "oem-keepalive-title" }
+            text(primaryGuide.bodyText(), NativeFontRole.META, NativeColorRole.MUTED).apply { tag = "oem-keepalive-body" }
+            button(MoteI18n.text("查看其他机型保活指引")) {
+                val families = OemFamily.entries
+                val labels = families.map { OemKeepAliveGuide.displayName(it) }.toTypedArray()
+                MoteDialogBuilder(this@MainActivity).setTitle(MoteI18n.text("分机型后台保活指引"))
+                    .setItems(labels) { _, idx ->
+                        val chosen = OemKeepAliveGuide.guide(families[idx])
+                        MoteDialogBuilder(this@MainActivity).setTitle(chosen.title)
+                            .setMessage(chosen.bodyText())
+                            .setPositiveButton(MoteI18n.text("关闭"), null)
+                            .show()
+                    }.setNegativeButton(MoteI18n.text("取消"), null).show()
+            }
+        }
         text(MoteI18n.text("授权后仍需明确开始。"),NativeFontRole.SUPPORT,NativeColorRole.MUTED)
         projectionButton = button(MoteI18n.text("返回采集范围")) { showPage(Page.PRIVACY) }
         if (permissionReturnPage != Page.PRIVACY) button(MoteI18n.text("返回原配置页面")) { showPage(permissionReturnPage) }
@@ -1596,6 +1609,16 @@ class MainActivity : MoteActivity() {
         projectionButton.text = MoteI18n.text("返回采集范围")
         setPermissionStatus("通知", if (notifications) MoteI18n.text("已允许") else MoteI18n.text("未允许"), notifications)
         setPermissionStatus("使用情况", if (usage) MoteI18n.text("已授权") else MoteI18n.text("未授权"), usage)
+        val photoAccess = MediaAlbumPermissions.accessLevel(this)
+        setPermissionStatus(
+            "相册与截屏",
+            when (photoAccess) {
+                MediaAccessLevel.FULL -> MoteI18n.text("已授权全部照片")
+                MediaAccessLevel.PARTIAL_USER_SELECTED -> MoteI18n.text("仅授权部分照片 · 改授全部以覆盖全部相册")
+                MediaAccessLevel.DENIED -> MoteI18n.text("未授权")
+            },
+            photoAccess == MediaAccessLevel.FULL
+        )
         setPermissionStatus("电池优化", if (power) MoteI18n.text("已豁免") else MoteI18n.text("未豁免") + " · " + MoteI18n.text("系统可能限制后台运行"), if (power) true else null)
         setPermissionStatus("自启动", MoteI18n.text("系统未提供可靠查询，在系统设置确认"), null)
     }
@@ -2076,11 +2099,28 @@ class MainActivity : MoteActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 101) updatePermissionStatuses()
+        else if (requestCode == 102) {
+            updatePermissionStatuses()
+            if (MediaAlbumPermissions.hasAnyAccess(this) && !statusExecutor.isShutdown) {
+                statusExecutor.execute {
+                    runCatching {
+                        MediaAlbumSources.requestFullReconciliation(applicationContext)
+                        if (localSources().sources().any { it.enabled && it.kind == MediaAlbumSources.KIND }) {
+                            dev.mote.collector.plugins.SourceProviderPlugin.owner(applicationContext).schedule()
+                        }
+                    }
+                }
+            }
+        }
     }
     private fun detailsIntent() = Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
     private fun autostart() {
-        val intent = Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))
-        safeOpen(intent)
+        val targets = OemKeepAliveGuide.autostartTargets(OemKeepAliveGuide.detect())
+        for (target in targets) {
+            if (runCatching { startActivity(target.intent()) }.isSuccess) return
+        }
+        try { startActivity(detailsIntent()); toast(MoteI18n.text("在应用详情或系统搜索中查找")) }
+        catch (_: Exception) { toast(MoteI18n.text("手动打开系统设置")) }
     }
     private fun safeOpen(intent: Intent) {
         try { startActivity(intent) }
@@ -2406,7 +2446,7 @@ class MainActivity : MoteActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBundle("library", libraryView?.saveState() ?: libraryState);outState.putInt("logExportHours",logExportHours)
-        outState.putString("page", currentPage.name)
+        outState.putString("page", if (currentPage == Page.CAPTURE) "CAPTURE_ENGINE" else currentPage.name)
         outState.putString("permissionReturnPage", permissionReturnPage.name)
         if (currentPage == Page.CONNECTION) connectionOrigin?.let { outState.putString("connectionOrigin", it.name) }
         pageRuleImportTarget?.let { (id, version) -> outState.putString("pageRuleImportApp", id); outState.putString("pageRuleImportVersion", version) }

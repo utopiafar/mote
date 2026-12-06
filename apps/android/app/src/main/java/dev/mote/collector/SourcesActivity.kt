@@ -203,7 +203,8 @@ class SourcesActivity : MoteActivity() {
         val rows: List<CaptureSyncPresentation.SourceRow>, val send: CaptureSyncPresentation.SendView,
         val sendMethod: String, val sendPaused: Boolean, val storageText: String,
         val switches: ManageMenuState,
-    ) { val signature get() = rows.toString() + send.toString() + sendMethod + sendPaused + storageText + switches }
+        val config: CaptureSyncPresentation.ConfigOverview,
+    ) { val signature get() = rows.toString() + send.toString() + sendMethod + sendPaused + storageText + switches + config }
 
     private fun loadOverview(): Overview {
         val settings = Settings(this)
@@ -219,6 +220,15 @@ class SourcesActivity : MoteActivity() {
         val observationSelected = config.notificationCollectionEnabled || config.deviceEventCollectionEnabled
         val mediaSelected = config.mediaCollectionEnabled && config.metadataEnabled
         val notifyPermission = MediaCollection.permissionAllowed(this)
+        val usagePermission = ForegroundApps.usageAllowed(this)
+        val albumSources = snapshots.filter { it.source.kind == MediaAlbumSources.KIND }
+        val albumAccess = MediaAlbumPermissions.accessLevel(this)
+        val missingPermissions = listOf(
+            settings.enabled && config.screenCollectionEnabled && !screenLive,
+            settings.enabled && (observationSelected || mediaSelected) && !notifyPermission,
+            settings.enabled && config.durationCollectionEnabled && !usagePermission,
+            albumSources.any { it.source.enabled } && albumAccess != MediaAccessLevel.FULL,
+        ).count { it }
         val meetingSessions = applicationContext.meetingRecordings().sessions()
         val meetingLast = meetingSessions.maxByOrNull { it.startedAt }?.startedAt
         val rows = CaptureSyncPresentation.sources(
@@ -234,7 +244,7 @@ class SourcesActivity : MoteActivity() {
                 paused = !settings.enabled, lastAt = latest["media"]),
             files = snapshots.filter { it.source.kind == "local-files" }.map(::facts),
             calendars = snapshots.filter { it.source.kind == "local-calendar" }.map(::facts),
-            albums = snapshots.filter { it.source.kind == MediaAlbumSources.KIND }.map(::facts))
+            albums = albumSources.map(::facts))
         val sendState = when {
             UploadHistoryRecovery.unavailable -> "error"
             local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"
@@ -243,9 +253,15 @@ class SourcesActivity : MoteActivity() {
         val send = CaptureSyncPresentation.send(config.server, config.hasSyncConnection(), config.syncPaused, sendState,
             local.pending, settings.lastAcknowledgedAt())
         val storageBytes = local.active?.diskBytes?.plus(local.quarantine?.diskBytes ?: 0)
+        val configOverview = CaptureSyncPresentation.configOverview(
+            config = config,
+            oemFamily = OemKeepAliveGuide.detect(),
+            missingPermissionCount = missingPermissions,
+        )
         return Overview(rows, send, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
             config.syncPaused, CaptureSyncPresentation.storageLabel(storageBytes),
-            ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused))
+            ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused),
+            configOverview)
     }
 
     private fun showOverview(overview: Overview) {
@@ -284,7 +300,11 @@ class SourcesActivity : MoteActivity() {
         val sourcesGroup = MoteComponents.group(this)
         overview.rows.forEachIndexed { index, row ->
             val trailing = row.actionLabel?.let { label -> MoteComponents.smallButton(this, label) { handleSourceRow(row) } }
-            val view = MoteComponents.row(this, glyphFor(row.kind), row.title, value = row.detail.takeIf(String::isNotBlank),
+            val subtitle = if (row.kind == CaptureSyncPresentation.SourceKind.MEETING) {
+                MoteI18n.text("麦克风 + 系统内录 · 区分于随手语音")
+            } else null
+            val view = MoteComponents.row(this, glyphFor(row.kind), row.title, subtitle = subtitle,
+                value = row.detail.takeIf(String::isNotBlank),
                 valueFont = NativeFontRole.BODY,
                 valueColor = if (row.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, trailing = trailing, iconSizeDp = 20) {
                 if (row.actionLabel != null) handleSourceRow(row) else openSourceRow(row)
@@ -296,6 +316,22 @@ class SourcesActivity : MoteActivity() {
             showAddSheet(overview.rows.map { it.kind }.toSet())
         }.apply { tag = "sources-add" }, overview.rows.isEmpty())
         list.addView(sourcesGroup, LinearLayout.LayoutParams(-1, -2))
+        val configGroup = MoteComponents.group(this)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.SLIDERS, MoteI18n.text("采集引擎与独立来源"),
+            subtitle = overview.config.engineSummary, iconSizeDp = 20) { openMoteLocalPage("CAPTURE_ENGINE") }
+            .apply { tag = "sources-config-engine" }, true)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.LOCK, MoteI18n.text("按应用范围、规则与遮罩"),
+            subtitle = overview.config.scopeSummary, iconSizeDp = 20) { openMoteLocalPage("PRIVACY") }
+            .apply { tag = "sources-config-scope" }, false)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.PHOTO, MoteI18n.text("图像质量与去重"),
+            subtitle = overview.config.processingSummary, iconSizeDp = 20) { openMoteLocalPage("PROCESSING") }
+            .apply { tag = "sources-config-processing" }, false)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.GEAR, MoteI18n.text("权限与分机型保活"),
+            subtitle = overview.config.permissionsSummary,
+            subtitleColor = if (overview.config.permissionsWarn) NativeColorRole.WARNING else NativeColorRole.MUTED,
+            iconSizeDp = 20) { openMoteLocalPage("PERMISSIONS") }
+            .apply { tag = "sources-config-permissions" }, false)
+        list.addView(configGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
         val sendGroup = MoteComponents.group(this)
         sendGroup.addView(MoteComponents.row(this, MoteGlyph.SEND, overview.send.host, subtitle = overview.send.text,
             subtitleColor = if (overview.send.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, iconSizeDp = 20,
@@ -310,6 +346,12 @@ class SourcesActivity : MoteActivity() {
         val storageGroup = MoteComponents.group(this)
         storageGroup.addView(MoteComponents.row(this, MoteGlyph.DISK, MoteI18n.text("本机存储"),
             value = overview.storageText.takeIf(String::isNotBlank), valueFont = NativeFontRole.BODY, iconSizeDp = 20) { openMoteLocalPage("STORAGE") })
+        storageGroup.addView(MoteComponents.divider(this))
+        storageGroup.addView(MoteComponents.row(this, MoteGlyph.GLOBE, MoteI18n.text("中央高级设置"),
+            subtitle = MoteI18n.text("模型、连接器与云端策略在中央设置"), iconSizeDp = 20,
+            trailing = MoteComponents.icon(this, MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 16)) {
+            startActivity(Intent(this, CentralActivity::class.java).putExtra("page", "settings"))
+        }.apply { tag = "sources-central-settings" })
         list.addView(storageGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
     }
 
