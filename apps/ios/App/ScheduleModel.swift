@@ -15,13 +15,16 @@ final class ScheduleModel {
     private(set) var loading = false
     private(set) var contextVersion = 0
     var message: String?
+    #if DEBUG
     private let fixture: Bool
+    #endif
     private let connectionProvider: () -> StoredConnection?
     private let session: URLSession
     private var identity: StoredConnection?
     private var generation = 0
     private var pendingTodo: (title: String, id: UUID)?
 
+    #if DEBUG
     init(fixture: String? = nil,
          connectionProvider: @escaping () -> StoredConnection? = { (try? MoteStorage.connectionStore().read()) ?? nil },
          session: URLSession = .shared) {
@@ -33,6 +36,13 @@ final class ScheduleModel {
             todos = Self.decode([CalendarTodo].self, Self.todoJSON)
         }
     }
+    #else
+    init(connectionProvider: @escaping () -> StoredConnection? = { (try? MoteStorage.connectionStore().read()) ?? nil },
+         session: URLSession = .shared) {
+        self.connectionProvider = connectionProvider
+        self.session = session
+    }
+    #endif
 
     private func currentConnection() -> StoredConnection? {
         connectionProvider()
@@ -52,7 +62,9 @@ final class ScheduleModel {
     }
 
     func refresh() async {
+        #if DEBUG
         guard !fixture else { return }
+        #endif
         generation += 1
         let stamp = generation, connection = currentConnection()
         if connection != identity {
@@ -90,7 +102,10 @@ final class ScheduleModel {
 
     func moreActions() async {
         let expected = identity, stamp = generation
-        guard !fixture, let cursor = actionCursor, isCurrent(expected, stamp), let client = try? client(expected) else { return }
+        #if DEBUG
+        guard !fixture else { return }
+        #endif
+        guard let cursor = actionCursor, isCurrent(expected, stamp), let client = try? client(expected) else { return }
         do {
             let page = try await client.calendarActions(cursor: cursor)
             guard isCurrent(expected, stamp) else { return }
@@ -103,7 +118,10 @@ final class ScheduleModel {
     }
     func moreTodos() async {
         let expected = identity, stamp = generation
-        guard !fixture, let cursor = todoCursor, isCurrent(expected, stamp), let client = try? client(expected) else { return }
+        #if DEBUG
+        guard !fixture else { return }
+        #endif
+        guard let cursor = todoCursor, isCurrent(expected, stamp), let client = try? client(expected) else { return }
         do {
             let page = try await client.calendarTodos(cursor: cursor)
             guard isCurrent(expected, stamp) else { return }
@@ -120,7 +138,9 @@ final class ScheduleModel {
     }
     func dismiss(_ action: CalendarAction, context: Int) async -> Bool {
         guard context == contextVersion else { return false }
+        #if DEBUG
         if fixture { replace(action, status: .dismissed); return true }
+        #endif
         return await change(context: context) { client in _ = try await client.dismissCalendarAction(action) }
     }
     func supply(_ action: CalendarAction, event: CalendarEventDraft, context: Int) async -> Bool {
@@ -134,12 +154,16 @@ final class ScheduleModel {
                 }
             }
         }
+        #if DEBUG
         if fixture { replace(action, event: event); return true }
+        #endif
         return await change(context: context) { client in _ = try await client.supplyCalendarInformation(action, event: event) }
     }
     func confirm(_ action: CalendarAction, context: Int) async -> Bool {
         guard context == contextVersion else { return false }
+        #if DEBUG
         if fixture { replace(action, status: .succeeded); return true }
+        #endif
         return await change(context: context) { client in _ = try await client.confirmCalendarActionWithoutNativeWrite(action) }
     }
     func addTodo(_ title: String, context: Int) async -> Bool {
@@ -148,10 +172,12 @@ final class ScheduleModel {
             message = "待办标题"; return false
         }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if DEBUG
         if fixture {
             todos.insert(CalendarTodo(id: UUID().uuidString.lowercased(), version: 1, title: trimmed, status: "open"), at: 0)
             return true
         }
+        #endif
         let id = pendingTodo?.title == trimmed ? pendingTodo!.id : UUID()
         pendingTodo = (trimmed, id)
         let success = await change(context: context) { client in _ = try await client.createCalendarTodo(id: id, title: trimmed) }
@@ -160,6 +186,7 @@ final class ScheduleModel {
     }
     func setTodo(_ todo: CalendarTodo, status: String, context: Int) async {
         guard context == contextVersion else { return }
+        #if DEBUG
         if fixture {
             if let index = todos.firstIndex(where: { $0.id == todo.id }) {
                 todos[index] = CalendarTodo(id: todo.id, version: todo.version + 1, title: todo.title,
@@ -167,8 +194,10 @@ final class ScheduleModel {
             }
             return
         }
+        #endif
         await change(context: context) { client in _ = try await client.updateCalendarTodo(todo, status: status) }
     }
+    #if DEBUG
     private func replace(_ action: CalendarAction, status: CalendarActionStatus? = nil, event: CalendarEventDraft? = nil) {
         guard let index = actions.firstIndex(where: { $0.id == action.id }) else { return }
         actions[index] = CalendarAction(id: action.id, kind: action.kind, version: action.version + 1,
@@ -180,6 +209,7 @@ final class ScheduleModel {
                                         related: action.related, managed: action.managed,
                                         mutationAllowed: action.mutationAllowed, error: action.error)
     }
+    #endif
     private func change(context: Int, _ operation: (CentralClient) async throws -> Void) async -> Bool {
         let expected = identity, stamp = generation
         guard context == contextVersion, isCurrent(expected, stamp), let client = try? client(expected) else { message = "连接你的 Mote"; return false }
@@ -199,12 +229,15 @@ final class ScheduleModel {
         }
     }
     func requestCalendarAccess() async {
+        #if DEBUG
         if fixture { message = "未授权，不读取或写入日历。可随时重新连接。"; return }
+        #endif
         do {
             let granted = try await EKEventStore().requestFullAccessToEvents()
             message = granted ? "这条日程暂不可用。" : "未授权，不读取或写入日历。可随时重新连接。"
         } catch { message = "未授权，不读取或写入日历。可随时重新连接。" }
     }
+    #if DEBUG
     private static func decode<T: Decodable>(_ type: T.Type, _ json: String) -> T {
         try! JSONDecoder().decode(type, from: Data(json.utf8))
     }
@@ -214,4 +247,5 @@ final class ScheduleModel {
     {"id":"00000000-0000-4000-8000-000000000003","version":2,"kind":"calendar.create","status":"succeeded","event":{"title":"团队周会","start":"2026-11-06T02:00:00Z","end":"2026-11-06T03:00:00Z","timeZone":"Asia/Shanghai","allDay":false,"location":"","description":""},"createdAt":"2026-11-06T04:00:00Z","updatedAt":"2026-11-06T04:00:00Z","uncertainty":"","evidence":[]}]
     """#
     static let todoJSON = #"[{"id":"00000000-0000-4000-8000-000000000010","version":1,"title":"整理会议记录","description":"","dueAt":null,"status":"open"}]"#
+    #endif
 }

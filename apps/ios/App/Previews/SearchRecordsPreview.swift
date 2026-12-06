@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 
 /// Generated search states for visual acceptance and UI tests. They never
@@ -96,3 +97,4 @@ struct SearchRecordsPreview: View {
         ),
     ]
 }
+#endif

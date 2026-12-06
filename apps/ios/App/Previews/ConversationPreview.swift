@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import MoteCentral
 import MoteCore
@@ -161,3 +162,4 @@ struct ConversationPreview: View {
 private enum ConversationPreviewError: Error {
     case offline
 }
+#endif

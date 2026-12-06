@@ -12,10 +12,17 @@ struct ScheduleScreen: View {
     @State private var todoTitle = ""
     let onBack: () -> Void
 
+    #if DEBUG
     init(fixture: String? = nil, onBack: @escaping () -> Void) {
         _model = State(initialValue: ScheduleModel(fixture: fixture))
         self.onBack = onBack
     }
+    #else
+    init(onBack: @escaping () -> Void) {
+        _model = State(initialValue: ScheduleModel())
+        self.onBack = onBack
+    }
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {

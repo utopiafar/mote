@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import MoteCore
 import MoteStorage
@@ -74,3 +75,4 @@ struct ProfileMenuPreview: View {
         return MoteMenuPresentation(facts: facts).captureStatus
     }
 }
+#endif

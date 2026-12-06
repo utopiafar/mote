@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCore
 import SwiftUI
 
@@ -89,3 +90,4 @@ private extension CaptureSyncAction {
         }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import MoteCore
 import SwiftUI
@@ -166,3 +167,4 @@ struct LibraryMemoriesPreview: View {
         ]
     }
 }
+#endif

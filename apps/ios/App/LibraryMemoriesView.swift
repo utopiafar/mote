@@ -22,8 +22,11 @@ struct LibraryMemoriesView: View {
     private let onBack: () -> Void
     private let onOpenCapture: ((String) -> Void)?
     private let onConnect: (() -> Void)?
+    #if DEBUG
     private let previewFocused: Bool
+    #endif
 
+    #if DEBUG
     init(
         model: LibraryMemoriesModel? = nil,
         onBack: @escaping () -> Void,
@@ -37,6 +40,19 @@ struct LibraryMemoriesView: View {
         self.onConnect = onConnect
         self.previewFocused = previewFocused
     }
+    #else
+    init(
+        model: LibraryMemoriesModel? = nil,
+        onBack: @escaping () -> Void,
+        onOpenCapture: ((String) -> Void)? = nil,
+        onConnect: (() -> Void)? = nil
+    ) {
+        _model = State(initialValue: model ?? .live())
+        self.onBack = onBack
+        self.onOpenCapture = onOpenCapture
+        self.onConnect = onConnect
+    }
+    #endif
 
     var body: some View {
         Group {
@@ -50,21 +66,15 @@ struct LibraryMemoriesView: View {
                     onAsk: { _ in showingUnavailable = true }
                 )
             } else if let selectedMemoryID {
+                #if DEBUG
                 if model.previewMode {
                     MemoryDetailPreview()
                 } else {
-                    MemoryDetailRootView(
-                        id: selectedMemoryID,
-                        onBack: {
-                            self.selectedMemoryID = nil
-                            Task { await model.reloadCurrent() }
-                        },
-                        onOpenCapture: { id in selectedOriginalID = id },
-                        onChanged: {
-                            Task { await model.reloadCurrent() }
-                        }
-                    )
+                    memoryDetailRoot(for: selectedMemoryID)
                 }
+                #else
+                memoryDetailRoot(for: selectedMemoryID)
+                #endif
             } else {
                 libraryScreen
             }
@@ -78,6 +88,20 @@ struct LibraryMemoriesView: View {
         .alert("此功能将在后续版本提供", isPresented: $showingUnavailable) {
             Button("好", role: .cancel) {}
         }
+    }
+
+    private func memoryDetailRoot(for id: String) -> some View {
+        MemoryDetailRootView(
+            id: id,
+            onBack: {
+                self.selectedMemoryID = nil
+                Task { await model.reloadCurrent() }
+            },
+            onOpenCapture: { captureID in selectedOriginalID = captureID },
+            onChanged: {
+                Task { await model.reloadCurrent() }
+            }
+        )
     }
 
     private var libraryScreen: some View {
@@ -176,6 +200,7 @@ struct LibraryMemoriesView: View {
                 .submitLabel(.search)
                 .accessibilityLabel(model.tab == .library ? "搜索资料" : "搜索记忆")
                 .accessibilityIdentifier(model.tab == .library ? "library-search" : "memory-search")
+                #if DEBUG
                 .overlay(alignment: .leading) {
                     if previewFocused && focusedField == nil && !currentQuery.isEmpty {
                         HStack(spacing: 1) {
@@ -185,6 +210,7 @@ struct LibraryMemoriesView: View {
                         .allowsHitTesting(false)
                     }
                 }
+                #endif
             if !currentQuery.isEmpty {
                 Button {
                     if model.tab == .library {
@@ -210,16 +236,24 @@ struct LibraryMemoriesView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    focusedField != nil || previewFocused
+                    isSearchFieldFocused
                         ? MoteDesignTokens.accent.color
                         : MoteDesignTokens.controlBorder.color,
-                    lineWidth: focusedField != nil || previewFocused ? 2 : 1
+                    lineWidth: isSearchFieldFocused ? 2 : 1
                 )
         }
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture {
             focusedField = model.tab == .library ? .library : .memory
         }
+    }
+
+    private var isSearchFieldFocused: Bool {
+        #if DEBUG
+        focusedField != nil || previewFocused
+        #else
+        focusedField != nil
+        #endif
     }
 
     private var searchBinding: Binding<String> {

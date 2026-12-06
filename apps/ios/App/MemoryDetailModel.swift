@@ -31,7 +31,10 @@ final class MemoryDetailModel {
     var panel: Panel?
 
     var correctionInitial: CorrectionDraft {
-        previewCorrection ?? CorrectionDraft(
+        #if DEBUG
+        if let previewCorrection { return previewCorrection }
+        #endif
+        return CorrectionDraft(
             title: content?.title ?? "",
             statement: content?.statement ?? "",
             uncertainty: content?.uncertainty ?? "",
@@ -47,18 +50,23 @@ final class MemoryDetailModel {
     private(set) var saveError: String?
     private(set) var deleting = false
     private(set) var deletionError: String?
+    #if DEBUG
     var previewStatementFocused = false
+    #endif
 
     var onChanged: (() -> Void)?
     var onDeleted: (() -> Void)?
 
     private var id: String
+    #if DEBUG
     private let isPreview: Bool
     private let previewCorrection: CorrectionDraft?
+    #endif
     private var loadContent: ((String) async throws -> MemoryDetailContent)?
     private var saveContent: ((String, MemoryCorrectionRequest) async throws -> MemoryDetailContent)?
     private var deleteContent: ((String) async throws -> MemoryDeleteReceipt)?
 
+    #if DEBUG
     private init(id: String, preview: MemoryDetailContent? = nil, panel: Panel? = nil,
                  previewCorrection: CorrectionDraft? = nil) {
         self.id = id
@@ -67,6 +75,11 @@ final class MemoryDetailModel {
         self.content = preview
         self.isPreview = preview != nil
     }
+    #else
+    private init(id: String) {
+        self.id = id
+    }
+    #endif
 
     static func live(id: String) -> MemoryDetailModel {
         let model = MemoryDetailModel(id: id)
@@ -99,6 +112,7 @@ final class MemoryDetailModel {
         return model
     }
 
+    #if DEBUG
     static func preview(state: String) -> MemoryDetailModel {
         let content = previewContent()
         let panel: Panel? = switch state {
@@ -124,9 +138,13 @@ final class MemoryDetailModel {
         model.previewStatementFocused = state == "correct"
         return model
     }
+    #endif
 
     func load() async {
-        guard !isPreview, let loadContent else { return }
+        #if DEBUG
+        guard !isPreview else { return }
+        #endif
+        guard let loadContent else { return }
         loading = true
         errorMessage = nil
         do {
@@ -148,10 +166,12 @@ final class MemoryDetailModel {
         saving = true
         saveError = nil
         defer { saving = false }
+        #if DEBUG
         if isPreview {
             panel = nil
             return
         }
+        #endif
         guard let saveContent, let content else { return }
         let request = MemoryCorrectionRequest(
             title: title,
@@ -178,11 +198,13 @@ final class MemoryDetailModel {
         deleting = true
         deletionError = nil
         defer { deleting = false }
+        #if DEBUG
         if isPreview {
             panel = nil
             onDeleted?()
             return
         }
+        #endif
         guard let deleteContent else { return }
         do {
             _ = try await deleteContent(id)
@@ -226,6 +248,7 @@ final class MemoryDetailModel {
         return try CentralClient(serverUrl: connection.serverUrl, token: connection.token)
     }
 
+    #if DEBUG
     private static func previewContent() -> MemoryDetailContent {
         MemoryDetailContent(
             id: "memory.generated-deposit",
@@ -269,6 +292,7 @@ final class MemoryDetailModel {
             ]
         )
     }
+    #endif
 }
 
 private enum MemoryDetailError: Error {

@@ -12,28 +12,36 @@ final class ProfileMenuModel {
     private(set) var captureStatus: MoteMenuStatus?
 
     private let fileManager: FileManager
+    #if DEBUG
     private let previewStatus: MoteMenuStatus?
     private let usesPreview: Bool
+    #endif
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
+        #if DEBUG
         previewStatus = nil
         usesPreview = false
+        #endif
         refresh()
     }
 
+    #if DEBUG
     init(previewStatus: MoteMenuStatus?) {
         fileManager = .default
         self.previewStatus = previewStatus
         usesPreview = true
         captureStatus = previewStatus
     }
+    #endif
 
     func refresh() {
+        #if DEBUG
         guard !usesPreview else {
             captureStatus = previewStatus
             return
         }
+        #endif
         let connection = (try? MoteStorage.connectionStore(fileManager: fileManager).read()) ?? nil
         let pending = (try? MoteStorage.sendQueue(fileManager: fileManager).pending().count) ?? 0
         let paused = MoteSendPause.isPaused()

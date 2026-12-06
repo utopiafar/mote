@@ -1,3 +1,4 @@
+#if DEBUG
 import UIKit
 import MoteStorage
 
@@ -88,3 +89,4 @@ enum EditorFixture {
         }
     }
 }
+#endif

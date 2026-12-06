@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import MoteDesign
 
@@ -178,3 +179,4 @@ struct ComponentPreview: View {
             .padding(.top, 2)
     }
 }
+#endif

@@ -22,11 +22,15 @@ final class DiscoveryModel {
     private var nextCursor: String?
     private var generation = 0
     private var loader: ((String?) async throws -> CentralPage<InsightReport>)?
+    #if DEBUG
     private var isPreview = false
     private var previewReports: [InsightReport] = []
+    #endif
     private var checksConnection = true
 
+    #if DEBUG
     var previewMode: Bool { isPreview }
+    #endif
     var rows: [InsightReport] { items }
     var state: DiscoveryLoadState {
         if denied { return .denied }
@@ -45,6 +49,7 @@ final class DiscoveryModel {
         self.connected = true
     }
 
+    #if DEBUG
     private init(preview reports: [InsightReport], denied: Bool, failed: Bool, connected: Bool) {
         isPreview = true
         previewReports = reports
@@ -53,6 +58,7 @@ final class DiscoveryModel {
         self.denied = denied
         self.failed = failed
     }
+    #endif
 
     static func live() -> DiscoveryModel {
         let model = DiscoveryModel()
@@ -62,6 +68,7 @@ final class DiscoveryModel {
         return model
     }
 
+    #if DEBUG
     /// Generated states for visual and interaction checks; they never touch a
     /// profile or Central.
     static func preview(state: String) -> DiscoveryModel {
@@ -78,11 +85,14 @@ final class DiscoveryModel {
             return DiscoveryModel(preview: previewReports(), denied: false, failed: false, connected: true)
         }
     }
+    #endif
 
     func refresh() async { await load() }
 
     func load() async {
+        #if DEBUG
         if isPreview { return }
+        #endif
         if checksConnection {
             guard Self.isConnected() else {
                 connected = false
@@ -122,22 +132,30 @@ final class DiscoveryModel {
     }
 
     func next() async {
-        guard !isPreview, let nextCursor else { return }
+        #if DEBUG
+        guard !isPreview else { return }
+        #endif
+        guard let nextCursor else { return }
         cursors.append(nextCursor)
         await load()
     }
 
     func previous() async {
-        guard !isPreview, cursors.count > 1 else { return }
+        #if DEBUG
+        guard !isPreview else { return }
+        #endif
+        guard cursors.count > 1 else { return }
         cursors.removeLast()
         await load()
     }
 
     func detailModel(for id: String) -> InsightDetailModel {
+        #if DEBUG
         if isPreview,
            let report = previewReports.first(where: { $0.runId == id || $0.id == id }) {
             return InsightDetailModel.preview(report)
         }
+        #endif
         return InsightDetailModel.live(id: id)
     }
 
@@ -156,6 +174,7 @@ final class DiscoveryModel {
         case notConnected
     }
 
+    #if DEBUG
     static func previewReports() -> [InsightReport] {
         [
             InsightReport(
@@ -215,6 +234,7 @@ final class DiscoveryModel {
             ),
         ]
     }
+    #endif
 }
 
 /// Reads one archived insight for the read-only detail page.
@@ -228,7 +248,9 @@ final class InsightDetailModel {
 
     private let id: String
     private var loader: ((String) async throws -> InsightReport)?
+    #if DEBUG
     private var isPreview = false
+    #endif
 
     private init(id: String) {
         self.id = id
@@ -240,15 +262,19 @@ final class InsightDetailModel {
         return model
     }
 
+    #if DEBUG
     static func preview(_ report: InsightReport) -> InsightDetailModel {
         let model = InsightDetailModel(id: InsightPresentation.id(report) ?? report.id ?? "preview")
         model.isPreview = true
         model.content = InsightDetailContent.present(report)
         return model
     }
+    #endif
 
     func load() async {
+        #if DEBUG
         if isPreview { return }
+        #endif
         guard let loader else { return }
         loading = true
         unavailable = false

@@ -32,6 +32,7 @@ struct MoteApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
+                #if DEBUG
                 if arguments.contains("-MoteSchedulePreview") {
                     SchedulePreview()
                         .preferredColorScheme(previewScheme)
@@ -89,6 +90,9 @@ struct MoteApp: App {
                 } else {
                     HomeRootView(arguments: arguments, editorStore: editorStore)
                 }
+                #else
+                HomeRootView(arguments: arguments, editorStore: editorStore)
+                #endif
             }
             .task {
                 await AppSendPipeline.shared.reconcileAndSend()
@@ -101,6 +105,7 @@ struct MoteApp: App {
         }
     }
 
+    #if DEBUG
     @ViewBuilder
     private var editorPreview: some View {
         if let editorStore {
@@ -121,4 +126,5 @@ struct MoteApp: App {
         default: return nil
         }
     }
+    #endif
 }
