@@ -254,6 +254,19 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
+  evidenceReader.memoryCategoryMembers=()=>{
+    const personIds=new Set<string>(),matterEvidenceIds=new Set<string>();
+    let cursor:string|undefined;
+    do{
+      const page=assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
+      for(const item of page.items){
+        if(item.personMemoryId)personIds.add(item.personMemoryId);
+        if(item.matterId)for(const id of item.evidenceDependencies.ids)matterEvidenceIds.add(id);
+      }
+      cursor=page.nextCursor??undefined;
+    }while(cursor);
+    return {personIds,matterEvidenceIds};
+  };
   const pluginControl=createPluginControlPlatform({store,executor,host:foundation.pluginHost,controlForScope:foundation.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'),undefined,undefined,dependencies?.officialCatalog)});
   const pluginControlHandle=await foundation.pluginHost.install({
     identity:{host:foundation.pluginHost.identity,packageId:'mote.plugin-control',installationId:'build:plugin-control@1.0.0',instanceId:'control',activationId:randomUUID()},
