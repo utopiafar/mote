@@ -85,6 +85,12 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         }
     }
     fun saveState(id: String, state: JSONObject) = synchronized(lock) { check(!state.has("transportQueueVersion") || state.getInt("transportQueueVersion") == LocalDataFormat.VERSION); write(stateFile(id), state.put("transportQueueVersion", LocalDataFormat.VERSION)) }
+    internal fun updateState(id: String, mutate: (JSONObject) -> Unit): JSONObject = synchronized(lock) {
+        val current = state(id)
+        mutate(current)
+        write(stateFile(id), current.put("transportQueueVersion", LocalDataFormat.VERSION))
+        current
+    }
     internal fun row(id: String, external: String): JSONObject = synchronized(lock) { read(itemFile(id, external)) }
     fun candidate(id: String, external: String): JSONObject? = synchronized(lock) { read(itemFile(id, external)).optJSONObject("candidate") }
     fun rows(id: String): List<JSONObject> = synchronized(lock) { root(id).listFiles()?.filter { it.name.startsWith("item-") && it.name.endsWith(".enc") }?.map { read(it) } ?: emptyList() }
@@ -97,13 +103,37 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
     private fun quarantine(id: String, row: JSONObject) {
         if (!row.has("quarantine")) { row.put("quarantine", SourceAdmission.quarantine()); saveRow(id, row) }
     }
+    /** Terminal Central 410 forgotten tombstone: immediately releases staged encrypted bytes and
+     *  prevents future incremental or full scans from resurrecting the forgotten externalId. */
+    internal fun markForgotten(source: LocalSource, observed: JSONObject) = synchronized(lock) {
+        val external = observed.getJSONObject("candidate").getString("externalId")
+        val path = itemFile(source.id, external)
+        if (!path.exists()) return@synchronized
+        val row = read(path)
+        val staged = if (row.has("pending")) spool(source.id, row) else null
+        val retainedHash = row.optJSONObject("pending")?.optJSONObject("manifest")?.optString("sha256")?.takeIf(String::isNotBlank)
+            ?: observed.optJSONObject("pending")?.optJSONObject("manifest")?.optString("sha256")?.takeIf(String::isNotBlank)
+            ?: row.optString("contentHash").takeIf(String::isNotBlank)
+        if (retainedHash != null) row.put("contentHash", retainedHash)
+        row.put("forgotten", true).put("forgottenAt", Instant.now().toString())
+        row.remove("pending"); row.remove("recheck"); row.remove("nextPrepareAt"); row.remove("syncFailure"); row.remove("snapshotRecovery")
+        saveRow(source.id, row)
+        staged?.deleteRecursively()
+    }
     internal fun reconcileScope(id: String, source: LocalSource?) = synchronized(lock) {
         rows(id).forEach { row ->
             val proof = if (row.has("pending")) row.getJSONObject("pending").optJSONObject("sourceScope") else row.optJSONObject("sourceScope")
             if (dirty(row) && (source == null || !SourceAdmission.permits(source, row.getJSONObject("candidate"), proof))) quarantine(id, row)
         }
     }
-    private fun dirty(row: JSONObject) = row.has("pending") || (!row.optBoolean("baseline") && (row.optBoolean("recheck") || row.optString("signature") != signature(row.getJSONObject("candidate"))))
+    private fun dirty(row: JSONObject): Boolean {
+        if (row.optBoolean("forgotten")) return false
+        if (row.has("pending")) return true
+        if (row.optBoolean("baseline")) return false
+        val currentSig = signature(row.getJSONObject("candidate"))
+        if (row.optString("gateRejectedSignature") == currentSig) return false
+        return row.optBoolean("recheck") || row.optString("signature") != currentSig
+    }
     private fun markers(id: String) = root(id).listFiles()?.filter { it.name.matches(Regex("todo-[a-f0-9]{64}")) } ?: emptyList()
     private fun mark(id: String, row: JSONObject) {
         val marker = File(root(id), "todo-" + SourceRules.hash(row.getJSONObject("candidate").getString("externalId")))
@@ -232,6 +262,8 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         require(allowed(source, item)) { "File excluded by current source policy" }
         SourcePrivacyGate.validate(source, item)
         val path = itemFile(source.id, item.getString("externalId")); var row = read(path)
+        // Never revive a Central 410 forgotten tombstone on subsequent incremental or full scans.
+        if (row.optBoolean("forgotten")) return@synchronized
         if (row.has("quarantine")) {
             val held = File(root(source.id), "quarantine-" + SourceRules.hash(SourceRules.canonical(row.optJSONObject("pending") ?: row)) + ".enc")
             write(held, row)
@@ -282,8 +314,8 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         JSONObject().put("total", all.size).put("items", JSONArray(items))
     }
     fun pendingCount(id: String): Int = synchronized(lock) { state(id); markers(id).size + quarantinedRows(id).size }
-    fun transportReady(id: String, now: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
-        state(id); rows(id).any { !it.has("quarantine") && dirty(it) && now >= it.optLong("nextPrepareAt") && (it.has("pending") || it.getJSONObject("candidate").optString("layer") == "reference" || it.getJSONObject("candidate").optBoolean("deleted") || now - it.optLong("stableSince", now) >= 60000) }
+    fun transportReady(id: String, now: Long = System.currentTimeMillis(), stabilityMs: Long = 60000L): Boolean = synchronized(lock) {
+        state(id); rows(id).any { !it.has("quarantine") && dirty(it) && now >= it.optLong("nextPrepareAt") && (it.has("pending") || it.getJSONObject("candidate").optString("layer") == "reference" || it.getJSONObject("candidate").optBoolean("deleted") || now - it.optLong("stableSince", now) >= stabilityMs) }
     }
     fun pendingSync(): PendingSync = synchronized(lock) {
         var count = 0; var oldest: Long? = null
@@ -300,7 +332,19 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         if (row.has("pending") && !row.has("quarantine")) row else { state.remove("activeKey"); saveState(id, state); null }
     }
     /** Open is called for archive or transient snapshot bytes, after stability and baseline checks. */
-    fun prepare(source: LocalSource, open: (JSONObject) -> InputStream, unchanged: (JSONObject) -> Boolean, now: Long = System.currentTimeMillis(), anchor: ((String) -> String?)? = null, captureImmediately: Boolean = false, onSelected: ((JSONObject) -> Unit)? = null, lease: SourceLease? = sourceLease(source), cancelled: () -> Boolean = { false }): JSONObject? {
+    fun prepare(
+        source: LocalSource,
+        open: (JSONObject) -> InputStream,
+        unchanged: (JSONObject) -> Boolean,
+        now: Long = System.currentTimeMillis(),
+        anchor: ((String) -> String?)? = null,
+        captureImmediately: Boolean = false,
+        onSelected: ((JSONObject) -> Unit)? = null,
+        lease: SourceLease? = sourceLease(source),
+        cancelled: () -> Boolean = { false },
+        stabilityMs: Long = 60000L,
+        reviewStaged: ((JSONObject, () -> InputStream) -> String)? = null
+    ): JSONObject? {
         val attempt = UUID.randomUUID().toString()
         val preparationKey = root(source.id).absolutePath
         if (cancelled()) return null
@@ -315,7 +359,7 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
                     else if (!allowed(source, row.getJSONObject("candidate"))) { quarantine(source.id, row); null }
                     else row.also { if (!dirty(it)) marker.delete() }
                 }
-            }.firstOrNull { dirty(it) && now >= it.optLong("nextPrepareAt") && (source.retention == "reference" || it.getJSONObject("candidate").optBoolean("deleted") || (captureImmediately && !source.tree && !source.syncContinuously) || now - it.optLong("stableSince", now) >= 60000) } ?: return null
+            }.firstOrNull { dirty(it) && now >= it.optLong("nextPrepareAt") && (source.retention == "reference" || it.getJSONObject("candidate").optBoolean("deleted") || (captureImmediately && !source.tree && !source.syncContinuously) || now - it.optLong("stableSince", now) >= stabilityMs) } ?: return null
             val state = state(source.id)
             if (preparations.containsKey(preparationKey)) return null
             preparations[preparationKey] = attempt
@@ -329,7 +373,10 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         fun current(): Boolean = !cancelled() && synchronized(lock) { currentLocked() }
         val row = JSONObject(selected.first)
         val candidate = row.getJSONObject("candidate")
-        val item = JSONObject(candidate.toString()).apply { remove("_relativePath") }
+        val item = JSONObject(candidate.toString()).apply {
+            remove("_relativePath")
+            remove("_mediaFingerprint")
+        }
         try {
             onSelected?.invoke(selectedRow)
             // All callbacks and provider operations run outside the shared metadata lock.
@@ -340,6 +387,7 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
             check(spool.mkdirs())
             var size = candidate.optJSONObject("metadata")?.optJSONObject("file")?.optLong("sizeBytes", 0) ?: 0L
             var hash: String? = null
+            var stagedParts = 0L
             if (source.retention in setOf("archive", "snapshot") && !item.optBoolean("deleted")) {
                 check(unchanged(candidate)) { MoteI18n.text("文件正在变化，稍后重新扫描") }
                 val digest = MessageDigest.getInstance("SHA-256"); size = 0; var part = 0L
@@ -355,6 +403,32 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
                 }
                 check(unchanged(candidate)) { MoteI18n.text("复制期间文件已变化，保留原文件并稍后重试") }
                 hash = digest.digest().joinToString("") { "%02x".format(it) }
+                stagedParts = part
+            }
+            if (reviewStaged != null && hash != null && stagedParts > 0L) {
+                val decision = reviewStaged(candidate) { StagedPartInputStream(spool, stagedParts, cipher) }
+                if (decision == "drop") {
+                    return synchronized(lock) {
+                        if (currentLocked()) {
+                            row.put("gateRejectedSignature", signature(candidate))
+                            row.put("gateRejectedAt", Instant.now().toString())
+                            row.remove("recheck"); row.remove("nextPrepareAt"); row.remove("syncFailure")
+                            saveRow(source.id, row)
+                        }
+                        null
+                    }
+                }
+                if (decision == "hold") {
+                    return synchronized(lock) {
+                        if (currentLocked()) {
+                            row.put("quarantine", SourceAdmission.quarantine("upload_review_held"))
+                            row.put("syncFailure", JSONObject().put("phase", "review").put("blocked", true).put("httpStatus", JSONObject.NULL))
+                            row.remove("recheck"); row.remove("nextPrepareAt")
+                            saveRow(source.id, row)
+                        }
+                        null
+                    }
+                }
             }
             if (row.optBoolean("recheck") && hash != null && hash == row.optString("contentHash") && row.optString("signature") == signature(candidate)) {
                 return synchronized(lock) {
@@ -396,11 +470,13 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
                 }
             }
         } catch (error: Exception) {
-            val stillCurrent = current()
-            synchronized(lock) {
-                if (stillCurrent && currentLocked()) {
-                    val failed = JSONObject(selected.first).put("nextPrepareAt", now + 60000).put("syncFailure", JSONObject().put("phase", "prepare").put("blocked", false))
-                    saveRow(source.id, failed)
+            if (error !is FileIngressRejection || error.httpStatus != 410) {
+                val stillCurrent = current()
+                synchronized(lock) {
+                    if (stillCurrent && currentLocked()) {
+                        val failed = JSONObject(selected.first).put("nextPrepareAt", now + 60000).put("syncFailure", JSONObject().put("phase", "prepare").put("blocked", false))
+                        saveRow(source.id, failed)
+                    }
                 }
             }
             if (error is SourceLeaseRevoked) return null
@@ -469,5 +545,41 @@ class FileArchiveQueue(private val directory: File, private val cipher: ByteCiph
         pending.forEach { quarantine(id, it) }
         if (pending.isEmpty() && quarantinedRows(id).isEmpty()) root(id).deleteRecursively()
         progressEntries.remove(root(id).absolutePath); LocalStateChanges.changed(records = true, storage = false)
+    }
+}
+
+/** Streams decrypted bytes sequentially across encrypted staged parts without buffering whole files in memory. */
+internal class StagedPartInputStream(
+    private val spoolDir: File,
+    private val totalParts: Long,
+    private val cipher: ByteCipher
+) : InputStream() {
+    private var nextPart = 0L
+    private var current: ByteArray = ByteArray(0)
+    private var offset = 0
+
+    private fun ensureBuffer(): Boolean {
+        while (offset >= current.size) {
+            if (nextPart >= totalParts) return false
+            val partFile = File(spoolDir, nextPart.toString())
+            nextPart++
+            current = cipher.open(partFile.readBytes())
+            offset = 0
+        }
+        return true
+    }
+
+    override fun read(): Int {
+        if (!ensureBuffer()) return -1
+        return current[offset++].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (!ensureBuffer()) return -1
+        val count = minOf(len, current.size - offset)
+        System.arraycopy(current, offset, b, off, count)
+        offset += count
+        return count
     }
 }

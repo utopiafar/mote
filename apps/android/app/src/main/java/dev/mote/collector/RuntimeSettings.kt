@@ -90,7 +90,7 @@ object RuntimeSettings {
                 HttpJson.cancelActive()
                 reportProgress(MoteI18n.text("正在等待后台处理结束"))
                 val work = WorkManager.getInstance(app)
-                listOf("mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery", "mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-source-scan", "mote-source-periodic", "mote-capture-ocr", "mote-capture-ocr-recovery", UsageDurationCollector.UNIQUE_WORK_NAME)
+                listOf("mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery", "mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-source-scan", "mote-source-periodic", "mote-capture-ocr", "mote-capture-ocr-recovery", UsageDurationCollector.UNIQUE_WORK_NAME, MediaAlbumWork.UNIQUE_TRIGGER_WORK)
                     .map { work.cancelUniqueWork(it).result }.forEach { it.get(10, TimeUnit.SECONDS) }
                 SyncSchedule.invalidate()
                 val deadline = SystemClock.elapsedRealtime() + 120_000

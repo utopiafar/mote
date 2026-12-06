@@ -1984,5 +1984,19 @@
   "允许无无障碍独立投屏（支持 Android 14+ 单应用共享）": "Eigenständige Projektion ohne Bedienungshilfen erlauben (Android 14+ Einzel-App-Freigabe)",
   "独立投屏边界说明": "Grenzen der eigenständigen Projektion",
   "未开无障碍时无法检测浮窗、通知栏或分屏副窗；已授予使用情况权限时会尽力按前台应用执行排除与白名单，Android 14+ 可在系统弹窗直接选择仅共享单个应用；锁屏、屏幕遮罩与上传审查始终生效。": "Ohne Bedienungshilfen lassen sich schwebende Overlays, Benachrichtigungsleisten oder geteilte Nebenfenster nicht erkennen. Mit Nutzungszugriff werden Ausschlüsse und Positivlisten bestmöglich für die Vordergrund-App angewendet; ab Android 14 lässt sich im Systemdialog eine einzelne App teilen. Sperrbildschirm, Masken und Upload-Prüfung bleiben aktiv.",
-  "继续投屏": "Projektion fortsetzen"
+  "继续投屏": "Projektion fortsetzen",
+  "选择有效的手机相册": "Gültiges Album wählen",
+  "截屏（{0}）": "Screenshots ({0})",
+  "截屏与相册": "Screenshots & Alben",
+  "当前仅授权访问部分照片，无法保证自动同步全部新增截屏或相册图片；改授全部照片权限以保持完整同步。": "Nur ausgewählte Fotos sind freigegeben. Neue Screenshots oder Alben werden möglicherweise nicht vollständig synchronisiert; für vollständigen Abgleich vollen Fotozugriff gewähren.",
+  "授权全部照片访问": "Vollen Fotozugriff gewähren",
+  "选择截屏或相册": "Screenshots oder Album wählen",
+  "相册同步只读取图片并复用文件同步队列，不删除手机原图；若已启用上传隐私审查，新增图片同步前同样会走审查。": "Die Albensynchronisierung nutzt die Datei-Warteschlange und löscht keine Originale auf dem Gerät. Bei aktiver Upload-Prüfung werden neue Bilder vor dem Hochladen geprüft.",
+  "自定义文件夹通过系统 SAF 文件选择器授权，受系统目录限制（部分受保护目录不可选）；普通截屏与相册推荐使用“截屏与相册”同步。": "Benutzerdefinierte Ordner nutzen den Android-SAF-Picker mit Systembeschränkungen. Für Screenshots und Fotos empfiehlt sich „Screenshots & Alben“.",
+  "正在读取手机相册…": "Alben werden gelesen…",
+  "当前仅授权访问部分照片，仅显示已授权相册；可在系统权限中改为全部照片": "Nur ausgewählte Fotos freigegeben; es erscheinen nur freigegebene Alben. In den Systemeinstellungen auf vollen Zugriff umstellen.",
+  "未发现可读相册。检查照片权限或先拍摄/截屏后重试。": "Keine lesbaren Alben gefunden. Fotoberechtigungen prüfen oder zuerst ein Foto/Screenshot erstellen.",
+  "截屏": "Screenshots",
+  "无法读取相册列表，检查照片访问权限": "Alben konnten nicht gelesen werden. Fotoberechtigung prüfen.",
+  "未授权，不读取相册；可在系统应用权限中重新允许": "Keine Berechtigung; Alben werden nicht gelesen. Zugriff jederzeit in den App-Berechtigungen erlauben."
 }

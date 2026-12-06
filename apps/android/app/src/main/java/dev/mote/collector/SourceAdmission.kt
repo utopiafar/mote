@@ -27,10 +27,10 @@ internal object SourceAdmission {
         require(proof != null && proof.getString("id").isNotBlank())
         require(proof.getString("kind") == source.kind && proof.getString("privacy") == privacy(source))
         SourcePrivacyGate.validate(source, item)
-        if (source.kind == "local-files") {
+        if (source.kind == "local-files" || source.kind == MediaAlbumSources.KIND) {
             require(proof.getBoolean("tree") == source.tree)
             val savedUri = proof.getString("uri")
-            require(savedUri == source.uri || SafIdentity.root(savedUri, source.tree)?.let { it == SafIdentity.root(source.uri, source.tree) } == true)
+            require(savedUri == source.uri || (source.kind == "local-files" && SafIdentity.root(savedUri, source.tree)?.let { it == SafIdentity.root(source.uri, source.tree) } == true))
             val path = item.optString("_relativePath", item.optString("title"))
             require(SourceRules.include(path, source))
             val parts = path.split('/')
@@ -47,8 +47,8 @@ internal object SourceAdmission {
         true
     }.getOrDefault(false)
 
-    fun quarantine(): JSONObject = JSONObject().put("at", Instant.now().toString()).put("localPolicy", true)
-        .put("reason", "source_scope_changed")
+    fun quarantine(reason: String = "source_scope_changed"): JSONObject = JSONObject().put("at", Instant.now().toString()).put("localPolicy", true)
+        .put("reason", reason)
 
     fun key(item: JSONObject) = item.getString("externalId") + "\u0000" + item.getString("revision")
 
