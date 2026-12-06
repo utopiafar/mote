@@ -125,7 +125,7 @@ export class MemoryPipeline {
     const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.key===key);
     if(member){member.state=member.memoryIds.length?'checked':'no_candidates';delete member.question;member.reason='Owner left this attribution unknown; current evaluation ended.';this.saveBatch(batch);
       const chunk=batch.chunks.find(chunk=>this.workMembers(this.storedJob(jobId),batch,[chunk])[0].key===key);if(chunk)this.store.db.prepare('INSERT OR IGNORE INTO memory_checkpoints VALUES(?,?,?)').run(chunk.key,chunk.id,new Date().toISOString());}
-    queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(jobId)){this.refreshJob(jobId);this.wake();}});
+    queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(jobId)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);this.wake();}});
   }
   /** The old execution stays immutable; a user-authorized current snapshot replaces its gap. */
   continuedOwnerQuestion(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string){
@@ -144,22 +144,28 @@ export class MemoryPipeline {
       if(changed){affected.status='completed';delete affected.errorCode;this.saveBatch(affected);}
     }
     const child=this.storedJob(continuation.id);if(child.continuationOf&&child.continuationOf!==jobId)throw new StoreError('Memory continuation parent changed',409);child.continuationOf=jobId;this.saveJob(child);
-    queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(continuation.id)){this.refreshJob(jobId);void this.run(continuation.id).catch(()=>{});this.wake();}});
+    queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(continuation.id)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);void this.run(continuation.id).catch(()=>{});this.wake();}});
   }
   readonly strategies:MemoryStrategies;
   readonly inputs:MemoryInputAdmissionPort;
   private inputAdmission:MemoryInputAdmission;
   private inputPlans:MemoryInputPlans;
   private active=new Map<string,Promise<MemoryJobDetail>>();
+  private dirtyJobs=new Set<string>();
   private batchTransitions=new Map<string,Map<string,Set<string>>>();
   readonly engine:ExecutionEngine;
   private owned:boolean;
   private completions=new Map<string,{resolve:(job:MemoryJobDetail)=>void;reject:(error:unknown)=>void}>();
   private scheduled=false;
+  isActive(id:string):boolean{return this.active.has(id);}
   /** Coalesce completion observers on the next loop turn, then fill slots. */
-  wake(){this.engine.localEffect(()=>{if(this.scheduled)return;this.scheduled=true;setImmediate(()=>{this.scheduled=false;this.settle();if(!this.closed)void this.engine.tick().catch(error=>{for(const done of this.completions.values())done.reject(error);this.completions.clear();this.active.clear();});});});}
-  private settle(ids:Iterable<string>=this.active.keys()){
-    for(const id of ids){
+  wake(){this.engine.localEffect(()=>{if(this.scheduled)return;this.scheduled=true;setImmediate(()=>{this.scheduled=false;this.settle();if(!this.closed)void this.engine.tick().catch(error=>{for(const done of this.completions.values())done.reject(error);this.completions.clear();this.active.clear();this.dirtyJobs.clear();});});});}
+  private settle(ids?:Iterable<string>){
+    const targets=ids!==undefined?[...ids]:this.closed?[...this.active.keys()]:[...this.dirtyJobs].filter(id=>this.active.has(id));
+    if(ids===undefined)this.dirtyJobs.clear();
+    else for(const id of targets)this.dirtyJobs.delete(id);
+    for(const id of targets){
+      if(!this.active.has(id))continue;
       const job=this.refreshJob(id);
       if(Number(job.runningBatches)===0&&!this.inputBusy(id)&&(this.closed||['paused','cancelled','waiting_for_model','waiting_for_input','completed','failed'].includes(job.status)||Number(job.pendingBatches)===0)){
         const done=this.completions.get(id);this.completions.delete(id);this.active.delete(id);done?.resolve(this.get(id));
@@ -263,7 +269,7 @@ export class MemoryPipeline {
     this.unregister.push(this.engine.register({kind:'memory.input',pool:'memory.input',concurrency:()=>4,policy:EXECUTION_POLICIES.deterministic,timeoutMs:300000,
       validate:step=>{const plan=this.inputPlans.get(String(step.input.planId));return Boolean(plan&&this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId));},
       admit:step=>{const plan=this.inputPlans.get(String(step.input.planId))!,job=this.storedJob(plan.jobId);if(this.closed||['paused','pausing','cancelled'].includes(job.status))return new ExecutionFailure('blocked',this.closed?'awaiting_activation':job.status);const state=this.inputAdmission.evaluatePlan(plan,job.modelProfileId);if(state.state!=='ready')return new ExecutionFailure(state.state==='waiting'?'waiting':state.state==='stale'?'stale':'blocked',state.code,30000);},
-      execute:async()=>undefined,commit:step=>this.bindInput(step),classify:error=>error instanceof StoreError&&error.statusCode===507?new ExecutionFailure('blocked','storage_full'):new ExecutionFailure('permanent',error instanceof StoreError&&error.statusCode===413?'memory_input_limit':'memory_input_failed'),project:step=>{if(this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(String(step.input.jobId))){this.refreshJob(String(step.input.jobId));this.wake();}}
+      execute:async()=>undefined,commit:step=>this.bindInput(step),classify:error=>error instanceof StoreError&&error.statusCode===507?new ExecutionFailure('blocked','storage_full'):new ExecutionFailure('permanent',error instanceof StoreError&&error.statusCode===413?'memory_input_limit':'memory_input_failed'),project:step=>{const jobId=String(step.input.jobId);if(this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(jobId)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);this.wake();}}
     }));
   }
   private initializePrivateStorage(){
@@ -412,7 +418,7 @@ export class MemoryPipeline {
     return rows.map(row=>decodeMemoryBatch<StoredBatch>(this.store,row.json));
   }
   private batch(id:string):StoredBatch {const row=this.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(id);if(!row)throw new StoreError('Memory batch not found',404);return decodeMemoryBatch<StoredBatch>(this.store,String(row.json));}
-  private saveJob(job:MemoryJob){const {batches:_batches,inputPlans:_plans,recipeProgress:_recipes,memoryCount:_count,outcome:_outcome,invalidatedBatches:_invalidated,priorValidationFailure:_validation,...value}=job as MemoryJobDetail;value.updatedAt=new Date().toISOString();const prior=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id),json=encodeMemoryJob(this.store,value,Boolean(prior&&JSON.parse(String(prior.json)).privateRetired));this.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(json,job.id);}
+  private saveJob(job:MemoryJob,markDirty=true){const {batches:_batches,inputPlans:_plans,recipeProgress:_recipes,memoryCount:_count,outcome:_outcome,invalidatedBatches:_invalidated,priorValidationFailure:_validation,...value}=job as MemoryJobDetail;value.updatedAt=new Date().toISOString();const prior=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id),json=encodeMemoryJob(this.store,value,Boolean(prior&&JSON.parse(String(prior.json)).privateRetired));this.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(json,job.id);if(markDirty)this.dirtyJobs.add(job.id);}
   private saveBatch(batch:StoredBatch){
     const priorRow=this.store.db.prepare('SELECT job_id,json FROM memory_batches WHERE id=?').get(batch.id) as {job_id:string;json:string}|undefined,prior=priorRow?JSON.parse(String(priorRow.json)) as StoredBatch&{privateRetired?:boolean}:undefined;
     const transitioned=prior!==undefined&&prior.status!==batch.status;
@@ -421,6 +427,7 @@ export class MemoryPipeline {
     // restores the previous stamp even when it restores the same status value.
     if(transitioned)batch.transitionStamp=randomUUID();
     const json=encodeMemoryBatch(this.store,batch,Boolean(prior?.privateRetired));this.store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(json,batch.id);
+    if(priorRow)this.dirtyJobs.add(String(priorRow.job_id));
     if(transitioned){
       const jobId=String(priorRow!.job_id),markers=this.batchTransitions.get(jobId)??new Map<string,Set<string>>(),stamps=markers.get(batch.id)??new Set<string>();
       // A later transaction can roll back to an earlier, still-unreconciled
@@ -662,6 +669,7 @@ export class MemoryPipeline {
     for(const id of newJobDependencies)this.store.db.prepare('INSERT OR IGNORE INTO memory_job_dependencies VALUES(?,?)').run(jobId,id);
     this.store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(batch.id,jobId,batch.index,json);
     for(const id of dependencies)this.store.db.prepare('INSERT INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)').run(batch.id,id);
+    this.dirtyJobs.add(jobId);
   }
   private retainReadDependencies(batchId:string,chunks:Chunk[]){
     const dependencies=this.evidenceDependencies(chunks.map(chunk=>chunk.id));
@@ -873,7 +881,14 @@ export class MemoryPipeline {
   /** A source/processing event may wake original plans, never rescan a range. */
   wakeInputs(materialIds?:readonly string[]){
     const filter=materialIds?new Set(materialIds):undefined;
-    for(const row of this.store.db.prepare("SELECT p.id,p.material_id FROM memory_input_plans p JOIN memory_jobs j ON j.id=p.job_id JOIN execution_steps e ON e.id=p.id WHERE e.state='waiting' AND json_extract(j.json,'$.status') NOT IN ('paused','pausing','cancelled','completed')").all())if(!filter||filter.has(String(row.material_id)))this.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id=? AND state='waiting'").run(row.id);
+    const wokenJobs=new Set<string>();
+    for(const row of this.store.db.prepare("SELECT p.id,p.job_id,p.material_id FROM memory_input_plans p JOIN memory_jobs j ON j.id=p.job_id JOIN execution_steps e ON e.id=p.id WHERE e.state='waiting' AND json_extract(j.json,'$.status') NOT IN ('paused','pausing','cancelled','completed')").all()){
+      if(!filter||filter.has(String(row.material_id))){
+        if(this.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id=? AND state='waiting'").run(row.id).changes)wokenJobs.add(String(row.job_id));
+      }
+    }
+    if(!wokenJobs.size)return;
+    for(const jobId of wokenJobs){this.refreshJob(jobId);this.dirtyJobs.add(jobId);}
     this.wake();
   }
   recover():void {
@@ -903,8 +918,8 @@ export class MemoryPipeline {
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');return Promise.reject(error);}
     let resolve!:(job:MemoryJobDetail)=>void,reject!:(error:unknown)=>void;
     const task=new Promise<MemoryJobDetail>((yes,no)=>{resolve=yes;reject=no;});
-    this.completions.set(id,{resolve,reject});this.active.set(id,task);
-    try{this.prepareJob(id,job);}catch(error){this.completions.delete(id);this.active.delete(id);reject(error);}
+    this.completions.set(id,{resolve,reject});this.active.set(id,task);this.dirtyJobs.add(id);
+    try{this.prepareJob(id,job);}catch(error){this.completions.delete(id);this.active.delete(id);this.dirtyJobs.delete(id);reject(error);}
     this.wake();return task;
   }
   /** A yielded coordinator can observe its terminal preparation on the next
@@ -1097,7 +1112,7 @@ export class MemoryPipeline {
     const availableAt=['rate_limited','provider_unavailable','provider_timeout','provider_network'].includes(step.error??'')?step.availableAt:undefined;
     if(step.state==='waiting'){
       const prior=this.store.db.prepare("SELECT json_extract(json,'$.status') status,json_extract(json,'$.errorCode') error,json_extract(json,'$.availableAt') available_at FROM memory_batches INDEXED BY memory_batches_scheduling WHERE job_id=? AND id=?").get(id,batchId);
-      if(prior?.status==='pending'&&(prior.error??undefined)===step.error&&(prior.available_at??undefined)===availableAt){this.refreshJob(id);this.wake();return;}
+      if(prior?.status==='pending'&&(prior.error??undefined)===step.error&&(prior.available_at??undefined)===availableAt){this.refreshJob(id);this.dirtyJobs.add(id);this.wake();return;}
     }
     const batch=this.batch(batchId),job=this.storedJob(id);
     if(batch.status==='invalidated'&&batch.coverage){batch.coverage=batch.coverage.map(member=>({...member,state:'stale',reason:batch.errorCode??'evidence_changed'}));this.saveBatch(batch);}
@@ -1112,7 +1127,7 @@ export class MemoryPipeline {
     if(step.state==='blocked'&&['memory_context_required','memory_owner_material_required','image_disclosure_disabled'].includes(step.error??'')&&!['cancelled','paused','pausing'].includes(job.status)){job.status='waiting_for_input';job.errorCode=step.error;this.saveJob(job);}
     if(step.state==='blocked'&&['semantic_processing_blocked','configuration_changed','model_unconfigured','provider_authentication','provider_quota','provider_endpoint','provider_redirect','memory_provider_unavailable'].includes(step.error??'')&&!['cancelled','paused','pausing'].includes(job.status)){job.status='waiting_for_model';job.errorCode=step.error;this.saveJob(job);}
     else if(['waiting','running'].includes(step.state)&&job.status==='waiting_for_model'&&this.active.has(id)){job.status='queued';delete job.errorCode;this.saveJob(job);}
-    this.refreshJob(id);this.wake();
+    this.refreshJob(id);this.dirtyJobs.add(id);this.wake();
   }
   private ownerInputPending(id:string){
     // Stopping a provider withdraws reply admission, not its durable questions.
@@ -1151,7 +1166,7 @@ export class MemoryPipeline {
     // Actual state changes still use the one private-storage writer (including
     // retirement checks and Activity ordering). Unchanged observers never
     // decode, clone, stringify or rewrite the frozen job.
-    if(transitioned||JSON.stringify(schedulingFields.map(field=>job[field]))!==before)this.saveJob(Object.assign(this.storedJob(id),job));
+    if(transitioned||JSON.stringify(schedulingFields.map(field=>job[field]))!==before)this.saveJob(Object.assign(this.storedJob(id),job),false);
     return job;
   }
   private assertStrategies(batch:StoredBatch){
