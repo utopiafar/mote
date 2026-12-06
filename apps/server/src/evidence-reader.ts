@@ -3,7 +3,7 @@ import {retiredConversationRoot} from './conversation-retention.js';
 import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
-import {scopeRecord,withinEvidenceScope} from './evidence-scope-record.js';
+import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
@@ -37,11 +37,11 @@ import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-or
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
-import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
+import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
 const ownerChatMemory=Symbol('owner chat Memory');
-export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range;
+export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range&{category?:MemoryCategoryFilter};
 export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
 export class MemoryOriginalWithdrawn extends StoreError {
   constructor(){super('Memory invalidated by original deletion',410);}
@@ -69,6 +69,7 @@ export interface EvidenceReaderAgentOptions {
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
 export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryInputAccess {
   readonly memories:MemoryStore;
+  memoryCategoryMembers?:()=>{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>};
   private readonly archivedFiles:ArchivedFileStore;
   private lifecycleDisposed=false;
   private readonly derivedChecks=new Set<string>();
@@ -112,7 +113,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return this.readEvidence(refs,scope,true);
   }
   hasCodingOriginals(ids:string[]){return this.materials?.hasCodingOriginals(ids)??false;}
-  private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>}){
+  private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},metadataOnly=false){
     const ids=[...new Set(refs.map(ref=>parseEvidenceRef(ref)).filter(ref=>ref?.kind==='capture').map(ref=>ref!.id))];
     const materialRecords=(this.materials?.evidence(ids)??[]).flatMap(record=>{
       const ref=record.provenance?.uri?.split('#')[0];if(!ref)return [];
@@ -127,8 +128,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const head=batchViews?batchViews.heads.get(material.ref):this.materialHead(material,scope);
       return [head?this.materialCard(material,head,undefined,selected)??selected:selected];
     });
-    const records=[...this.store.evidence(ids),...materialRecords,...(this.files?.evidence(ids)??[])];
-    const contexts=this.materials?.contextsForEvidence(records);
+    const captureRecords=metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
+    const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids)??[])];
+    const contexts=metadataOnly?undefined:this.materials?.contextsForEvidence(records);
     return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})).filter(record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
       const file=this.files?.fileForRead(record.id);if(file)return Boolean(this.files!.readableFile(record.id));
@@ -170,7 +172,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   async memoryPageAsync(args:MemoryPageArgs={},ownerArchive=false,exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'discover'}){
     this.assertOpen();
     const page=ownerArchive
-      ?(()=>{const candidates=this.memoryCatalogPage({...args,level:'overview'},true);return {...candidates,items:this.ownerMemoryListVisible(candidates.items,args)};})()
+      ?this.ownerMemoryPage(args)
       :this.agentMemoryPage({...args,level:'overview'},exposure);
     if(args.level!=='detail')return page;
     const items:Memory[]=[];
@@ -178,7 +180,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       try{items.push(memoryWithOriginalAvailability(this.store,memorySchema.parse(this.memories.get(metadata.id))));}
       catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
     }
-    return {...page,items:this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true)};
+    const present=this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true);
+    const pageTotal='total' in page&&typeof page.total==='number'?page.total:undefined;
+    const total=pageTotal===undefined?undefined:Math.max(0,pageTotal-(page.items.length-present.length));
+    return {...page,items:present,...(total===undefined?{}:{total})};
   }
   ownerChatMemoryPage(args:MemoryPageArgs={}){
     return this.memoryPageAsync(args,false,{policy:defaultEvidenceExposurePolicy,operation:'discover',[ownerChatMemory]:true});
@@ -315,18 +320,90 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
        OR (json_extract(s.json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference')`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
-  private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean){
-    const counts=new Map<string,number>();
-    const refs=[...new Set(ids)].map(id=>formatEvidenceRef('capture',id));
-    for(const record of this.readEvidence(refs,scope,ownerArchive,{scoped:new Map(),heads:new Map()}))counts.set(record.id,(counts.get(record.id)??0)+1);
+  private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},cache?:Map<string,number>){
+    const counts=new Map<string,number>(),missing:string[]=[];
+    for(const id of new Set(ids)){
+      const cached=cache?.get(id);
+      if(cached!==undefined){if(cached>0)counts.set(id,cached);}
+      else missing.push(id);
+    }
+    if(missing.length){
+      const fetched=new Map<string,number>();
+      const refs=missing.map(id=>formatEvidenceRef('capture',id));
+      for(const record of this.readEvidence(refs,scope,ownerArchive,batchViews??{scoped:new Map(),heads:new Map()},true))fetched.set(record.id,(fetched.get(record.id)??0)+1);
+      for(const id of missing){
+        const value=fetched.get(id)??0;
+        if(value>0)counts.set(id,value);
+        cache?.set(id,value);
+      }
+    }
     return counts;
+  }
+  private ownerMemoryPage(args:MemoryPageArgs){
+    if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
+    const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
+    const needTotal=args.includeTotal===true&&!args.cursor;
+    const empty=()=>({items:[] as Memory[],nextCursor:null as string|null,...(needTotal?{total:0}:{})});
+    if(args.id!==undefined&&!id)return empty();
+    const category=args.category;
+    if(category==='proposed'&&args.status&&args.status!=='proposed')return empty();
+    if(category&&category!=='proposed'&&args.status==='proposed')return empty();
+    const sqlStatus=args.status??(category==='proposed'?'proposed':!args.includeStale&&category?'published':undefined);
+    const sqlContextPriority=args.contextPriority??(category==='standing'?'standing':undefined);
+    const queryArgs={...args,id,status:sqlStatus,contextPriority:sqlContextPriority,offset:undefined,excludeWithdrawn:true,includeTotal:false};
+    const limit=Math.min(100,Math.max(1,args.limit??30));
+    const offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
+    const scan=()=>{
+      const members=category==='people'||category==='matters'||category==='preference'
+        ?(this.memoryCategoryMembers?.()??{personIds:new Set<string>(),matterEvidenceIds:new Set<string>()})
+        :undefined;
+      if(category==='people'&&members!.personIds.size===0||category==='matters'&&members!.matterEvidenceIds.size===0)return empty();
+      const batchViews={scoped:new Map<string,boolean>(),heads:new Map<string,CaptureRecord|undefined>()};
+      const originalsCache=new Map<string,number>();
+      const items:Memory[]=[];
+      let lastCursor:string|null=null,matched=0,hasMore=false;
+      const consume=(entries:{item:Memory;cursor:string}[])=>{
+        const cursorById=new Map(entries.map(entry=>[entry.item.id,entry.cursor]));
+        const visible=this.ownerMemoryListVisible(entries.map(entry=>entry.item),args,batchViews,originalsCache,category,members);
+        for(const item of visible){
+          if(matched>=offset&&items.length<limit){items.push(item);lastCursor=cursorById.get(item.id)??null;}
+          else if(matched>=offset+limit)hasMore=true;
+          matched++;
+        }
+      };
+      if(!needTotal){
+        const first=this.memories.page({...queryArgs,level:'overview',limit:Math.min(200,limit+1)});
+        const visible=this.ownerMemoryListVisible(first.items,args,batchViews,originalsCache,category,members);
+        for(const item of visible){
+          if(matched>=offset&&items.length<limit)items.push(item);
+          else if(matched>=offset+limit)hasMore=true;
+          matched++;
+        }
+        if(hasMore||!first.nextCursor){
+          const last=items.at(-1);
+          return {items,nextCursor:hasMore&&last?this.memories.cursorFor(last.id):null};
+        }
+        for(const chunk of this.memories.iterateOverview({...queryArgs,cursor:first.nextCursor},200)){
+          consume(chunk);
+          if(hasMore)break;
+        }
+        const last=items.at(-1);
+        return {items,nextCursor:hasMore&&last?(lastCursor??this.memories.cursorFor(last.id)):null};
+      }
+      for(const chunk of this.memories.iterateOverview(queryArgs,200)){
+        consume(chunk);
+      }
+      return {items,nextCursor:hasMore?lastCursor:null,total:matched};
+    };
+    return this.materials?this.materials.withReadMetadata(scan):scan();
   }
   private memoryCatalogPage(args:MemoryPageArgs,ownerArchive:boolean,visibility:'available'|'withdrawn'='available'){
     const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
     if(args.id!==undefined&&!id)return {items:[],nextCursor:null};
-    const page=this.memories.page({...args,id,level:'overview'});
+    const withdrawnOnly=visibility==='withdrawn';
+    const page=this.memories.page({...args,id,excludeWithdrawn:!withdrawnOnly,includeTotal:false,level:'overview'});
     const ids=page.items.map(value=>value.id);
-    const withdrawn=this.withdrawnMemoryIds(ids),withdrawnOnly=visibility==='withdrawn';
+    const withdrawn=this.withdrawnMemoryIds(ids);
     const revoked=ownerArchive?new Set<string>():this.memorySourceRevokedIds(ids);
     const candidates=page.items.filter(value=>withdrawn.has(value.id)===withdrawnOnly&&!revoked.has(value.id));
     // Every dependency must remain in scope, including filters not indexed by MemoryStore.
@@ -435,16 +512,26 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private ownerMemoryListVisible(items:Memory[],scope:Range){
+  private ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}){
     if(!items.length)return items;
     const ids=items.map(value=>value.id),dependencies=this.memoryDependencyIds(ids);
-    const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true);
-    const facts=new Map(this.store.db.prepare(`SELECT id,json_extract(json,'$.evidence') evidence,json_extract(json,'$.staleReason') stale_reason,
+    const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true,batchViews,originalsCache);
+    const facts=new Map(this.store.db.prepare(`SELECT id,json_extract(json,'$.evidence') evidence,json_extract(json,'$.evidenceIds') evidence_ids,json_extract(json,'$.staleReason') stale_reason,
       json_extract(json,'$.updatedAt') updated_at FROM memories WHERE id IN (SELECT value FROM json_each(?))`)
       .all(JSON.stringify(ids)).map(row=>[String(row.id),row]));
     return items.flatMap(value=>{
       const lineage=dependencies.get(value.id),stored=facts.get(value.id);
       if(!lineage?.length||!stored||!lineage.every(id=>originals.get(id)===1)||!this.memoryDeclarationsCurrent(JSON.parse(String(stored.evidence))))return [];
+      if(category){
+        const evidenceIds=stored.evidence_ids?JSON.parse(String(stored.evidence_ids)) as string[]:[];
+        const resolved=value.status==='proposed'?'proposed'
+          :value.contextPriority==='standing'?'standing'
+          :members?.personIds.has(value.id)?'people'
+          :value.coding?.kind==='preference'?'preference'
+          :evidenceIds.some(id=>members?.matterEvidenceIds.has(id))?'matters'
+          :value.domain==='personal'?'preference':'all';
+        if(resolved!==category)return [];
+      }
       return [{...value,...(stored.stale_reason?{staleReason:String(stored.stale_reason)}:{}),...(stored.updated_at?{updatedAt:String(stored.updated_at)}:{})} as Memory];
     });
   }
@@ -1308,7 +1395,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         items.push(memory);
         if(items.length===limit){
           const more=index<page.items.length-1||page.nextCursor!==null;
-          return {items,nextCursor:more?Buffer.from(JSON.stringify({at:memory.createdAt,id:memory.id})).toString('base64url'):null};
+          return {items,nextCursor:more?this.memories.cursorFor(memory.id):null};
         }
       }
       cursor=page.nextCursor??undefined;

@@ -3093,5 +3093,7 @@
   "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Elige «Por defecto del modelo» para conservar el valor predeterminado del CLI local; el soporte depende del modelo.",
   "本机 CLI 内部管理单次生成请求，此项不适用。": "El CLI local gestiona internamente cada solicitud de generación; esta opción no aplica.",
   "本机 CLI 管理输出；Agent 总运行超时 {0}": "Gestionado por el CLI local; tiempo total del Agente {0}",
-  "请先选择已启用的本机 CLI 插件实例。": "Selecciona primero una instancia habilitada del complemento CLI local."
+  "请先选择已启用的本机 CLI 插件实例。": "Selecciona primero una instancia habilitada del complemento CLI local.",
+  "记忆分页": "Paginación de memoria",
+  "第 {0} / {1} 页 · 共 {2} 条": "Página {0} / {1} · {2} en total"
 }
