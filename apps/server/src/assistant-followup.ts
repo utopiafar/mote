@@ -4,7 +4,7 @@ import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,type AssistantRequestCapacity} from './assistant-request-budget.js';
 import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,indexedAssistantWorkEvidence,
- isVerifiedCodingNextStepRequest,readAssistantCardOutput,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
+ isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence,type AssistantCheckIssue} from './assistant-card-output.js';
 import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {AssistantCards,type AssistantCardPublication} from './assistant-cards.js';
 import {AssistantCommitments,commitmentProposalSchema} from './assistant-commitments.js';
@@ -515,11 +515,29 @@ export class AssistantFollowup {
   const batchId=input.traceContext?.jobId;if(!batchId)return input;
   const row=this.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND b.kind='batch' AND f.kind='assistant.followup'").get(batchId);
   if(!row)return input;
-  const snapshot=this.snapshot(this.tasks.get(String(row.id)));
+  const taskId=String(row.id);
+  const snapshot=this.snapshot(this.tasks.get(taskId));
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
   const validated=withAssistantCardOutput(input,outputSchema,'Return {"reason":"why","cards":[],"commitments":[]} with supported items, plus optional recordingItems and activities when requested. Activity evidence is an array, e.g. [{"evidenceIndex":0}]. A recording item or progress uses one evidence object, e.g. {"evidenceIndex":0}. For a new activity use update:"milestone", cardId:null. For card actions use exactly "new", "update", "resolve" or "confirm". '+cardIdentityRule+' Optional display labels only belong in the feed object. Never put citationIds inside answer.',
-   output=>assistantCardQuoteIssue(output.cards,snapshot.originals)||followupCardIdentityIssue(output.cards,snapshot.cards)||this.activityIssue(output.activities,snapshot)||
-    this.recordingItemIssue(output.recordingItems,snapshot)||this.commitmentIssue(output.commitments,snapshot));
+   output=>{
+    const cardQuote=assistantCardQuoteIssue(output.cards,snapshot.originals);
+    if(cardQuote)return {code:'assistant_card_quote',detail:cardQuote,fieldPath:'cards',problem:'quote_mismatch'} satisfies AssistantCheckIssue;
+    const cardIdentity=followupCardIdentityIssue(output.cards,snapshot.cards);
+    if(cardIdentity)return {code:'assistant_card_identity',detail:cardIdentity,fieldPath:'cards',problem:'card_identity'} satisfies AssistantCheckIssue;
+    const activity=this.activityIssue(output.activities,snapshot);
+    if(activity)return {code:'assistant_activity',detail:activity,fieldPath:'activities',problem:'activity_evidence'} satisfies AssistantCheckIssue;
+    const recordingItem=this.recordingItemIssue(output.recordingItems,snapshot);
+    if(recordingItem)return {code:'assistant_recording_item',detail:recordingItem,fieldPath:'recordingItems',problem:'recording_evidence'} satisfies AssistantCheckIssue;
+    const commitment=this.commitmentIssue(output.commitments,snapshot);
+    if(commitment)return {code:'assistant_commitment',detail:commitment,fieldPath:'commitments',problem:'commitment_evidence'} satisfies AssistantCheckIssue;
+   },
+   failure=>{
+    this.diagnostics?.record('agent.output_validation_failed',{
+     taskId,batchId,runId:failure.runId,validationPhase:'followup',validationCode:failure.code,
+     ...(failure.fieldPath?{fieldPath:failure.fieldPath}:{}),
+     ...(failure.problem?{problem:failure.problem}:{}),
+    },'warn');
+   });
   const context=input.taskContext,capacity=this.requestCapacity?.(input);
   if(!capacity&&context&&(!('materials' in context)||'originals' in context))return validated;
   const saved=snapshot.queryContext;
@@ -793,7 +811,7 @@ export class AssistantFollowup {
     if('evidenceIndex' in ref){
      if(!this.indexedActivityQuote(ref,snapshot))return `Activity ${index+1} needs a valid evidenceIndex from activityOriginals. Omit quote to cite the whole supplied span, or copy an exact substring.`;
     }else if('workEvidenceIndex' in ref){
-     if(!snapshot.workEvidence?.[ref.workEvidenceIndex])return `Activity ${index+1} needs a valid workEvidenceIndex.`;
+     if(!resolveAssistantWorkEvidence(ref,snapshot.workEvidence))return `Activity ${index+1} needs a valid workEvidenceIndex from workEvidence. Omit quote to cite the whole supplied span, or copy an exact substring.`;
     }else{
      try{this.recordingEvidence(ref,snapshot);}
      catch(error){if(error instanceof StoreError)return `Activity ${index+1} contains a quote outside the selected new recording. Use an exact quote from the selected original or use evidenceIndex.`;throw error;}
@@ -802,7 +820,7 @@ export class AssistantFollowup {
   }
  }
  private activityEvidence(ref:z.infer<typeof activityProposal>['evidence'][number],snapshot:Snapshot){
-  const original='workEvidenceIndex' in ref?snapshot.workEvidence?.[ref.workEvidenceIndex]:
+  const original='workEvidenceIndex' in ref?resolveAssistantWorkEvidence(ref,snapshot.workEvidence):
    'evidenceIndex' in ref?this.indexedActivityQuote(ref,snapshot):undefined;
   if(original){
    const record=this.proof([original],snapshot).get(original.id)!;

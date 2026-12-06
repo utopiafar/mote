@@ -284,7 +284,7 @@ export class AssistantOnboarding {
    assistantCardQuoteIssue(activities,input.originals);
   if(quoteIssue)return quoteIssue;
   if(input.workEvidence?.length&&activities.some(proposal=>proposal.evidence.some(proof=>
-   !input.workEvidence!.some(work=>proof.id===work.id&&proof.offset===work.offset&&proof.quote===work.quote))))
+   !containsAssistantQuote(input.workEvidence!,proof))))
    return 'For activities, use evidence:[{"workEvidenceIndex":0}] with the actual index of a supporting workEvidence entry.';
  }
  private cancelAnalysis(id:string,batch:BatchProcessing){

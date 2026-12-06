@@ -1400,3 +1400,53 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
  });
  assert.equal(manual.cardIds.length,1);
 });
+
+test('assistant-card-output accepts optional exact quote on workEvidenceIndex, expands invalid_union errors, and logs structured diagnostics',async t=>{
+ const {assistantActivityEvidenceRef,assistantOriginalQuote,assistantWorkEvidenceRef,resolveAssistantWorkEvidence,withAssistantCardOutput}=await import('../src/assistant-card-output.js');
+ const {z}=await import('zod');
+ const {ServerDiagnostics}=await import('../src/diagnostics.js');
+ const workId=randomUUID();
+ const workEntries=[{id:workId,offset:10,quote:'Recorded: 2026-12-03T17:59:33.171Z shipped file-thumbnails fix'}];
+ const parsedRef=assistantWorkEvidenceRef.parse({workEvidenceIndex:0,quote:'shipped file-thumbnails fix'});
+ assert.deepEqual(resolveAssistantWorkEvidence(parsedRef,workEntries),{id:workId,offset:45,quote:'shipped file-thumbnails fix'});
+ assert.deepEqual(resolveAssistantWorkEvidence(assistantWorkEvidenceRef.parse({workEvidenceIndex:0}),workEntries),workEntries[0]);
+ assert.equal(resolveAssistantWorkEvidence(assistantWorkEvidenceRef.parse({workEvidenceIndex:0,quote:'not inside span'}),workEntries),undefined);
+
+ const unionSchema=z.object({
+  activities:z.array(z.object({
+   evidence:z.array(z.union([assistantOriginalQuote.partial({offset:true}),assistantWorkEvidenceRef,assistantActivityEvidenceRef])).min(1),
+  }).strict()),
+ }).strict();
+ const failures:unknown[]=[];
+ const dir=mkdtempSync(join(tmpdir(),'mote-followup-diag-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const diagnostics=new ServerDiagnostics({directory:dir,level:'warn'});
+ await diagnostics.init();
+ t.after(()=>diagnostics.close());
+ const query=withAssistantCardOutput({question:'Generated check'},unionSchema,'Format.',undefined,failure=>{
+  failures.push(failure);
+  diagnostics.record('agent.output_validation_failed',{
+   runId:failure.runId,validationPhase:'followup',validationCode:failure.code,
+   ...(failure.fieldPath?{fieldPath:failure.fieldPath}:{}),
+   ...(failure.problem?{problem:failure.problem}:{}),
+  },'warn');
+ });
+ const runId=randomUUID();
+ const issue=await query.validateOutput?.({
+  answer:JSON.stringify({activities:[{evidence:[{workEvidenceIndex:0,citationIds:['ignored'],PRIVATE_SECRET_KEY:'PRIVATE_SECRET_VALUE'}]}]}),
+  citations:[],trace:[],runId,
+ } as never);
+ assert.ok(issue);
+ assert.match(issue.feedback,/unrecognized_keys: citationIds/);
+ assert.doesNotMatch(issue.feedback,/PRIVATE_SECRET_KEY/);
+ assert.doesNotMatch(issue.feedback,/PRIVATE_SECRET_VALUE/);
+ assert.deepEqual(failures,[{runId,code:'assistant_output_schema',fieldPath:'activities[0].evidence[0]',problem:'unrecognized_keys'}]);
+ await diagnostics.flush();
+ const recorded=diagnostics.events().items.find(item=>item.event==='agent.output_validation_failed');
+ assert.ok(recorded);
+ assert.equal(recorded.validationPhase,'followup');
+ assert.equal(recorded.validationCode,'assistant_output_schema');
+ assert.equal(recorded.fieldPath,'activities[0].evidence[0]');
+ assert.equal(recorded.problem,'unrecognized_keys');
+ assert.doesNotMatch(JSON.stringify(recorded),/PRIVATE_SECRET/);
+});

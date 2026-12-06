@@ -1,5 +1,6 @@
 import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
-import {mkdir, mkdtemp, rm} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+import {mkdir, mkdtemp, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
@@ -211,12 +212,14 @@ async function executeCliInvocation(options: {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly workspace?: string;
   readonly mcp?: EphemeralMcpToolBridge;
+  readonly sessionId?: string;
   readonly resumeSessionId?: string;
   readonly signal: AbortSignal;
   readonly budget: ActiveExecutionBudget;
   readonly authorizeModelRequest?: () => void | Promise<void>;
   readonly onUsage?: (usage: TokenUsage) => void;
   readonly onProgress?: (progress: {message?: string; phase?: string}) => void;
+  readonly onSession?: (sessionId: string) => void;
   readonly hostFailure?: Promise<never>;
 }): Promise<CliInvocationExecutionResult> {
   options.signal.throwIfAborted();
@@ -226,6 +229,7 @@ async function executeCliInvocation(options: {
   const tempRoot = await mkdtemp(join(tmpdir(), 'mote-cli-'));
   const cwd = options.workspace ?? join(tempRoot, 'workspace');
   const configDir = join(tempRoot, 'config');
+  let childExited = Promise.resolve();
   try {
     await mkdir(configDir, {mode: 0o700});
     if (!options.workspace) await mkdir(cwd, {mode: 0o700});
@@ -250,6 +254,7 @@ async function executeCliInvocation(options: {
       tempRoot,
       configDir,
       ...(mcpTarget ? {mcp: mcpTarget} : {}),
+      ...(options.sessionId ? {sessionId: options.sessionId} : {}),
       ...(options.resumeSessionId ? {resumeSessionId: options.resumeSessionId} : {}),
       configuration: options.configuration,
     };
@@ -275,11 +280,22 @@ async function executeCliInvocation(options: {
       let sessionId: string | undefined;
       let streamError: Extract<CliStreamEvent, {type: 'error'}> | undefined;
 
+      if (effectiveSignal.aborted) {
+        const cause = cancellationCause(effectiveSignal, 'cancelled');
+        reject(cause === 'deadline_exceeded' ? new AgentTimeoutError() : new DOMException('CLI runtime cancelled', 'AbortError'));
+        return;
+      }
+
       const child = spawn(spec.command, [...spec.args], {
         cwd: spec.cwd ?? cwd,
         env: buildSafeEnv(spec.env),
         stdio: 'pipe',
       });
+      let resolveExit!: () => void;
+      childExited = new Promise<void>(done => { resolveExit = done; });
+      const markExited = () => resolveExit();
+      child.once('close', markExited);
+      child.once('error', markExited);
 
       const cleanup = () => {
         effectiveSignal.removeEventListener('abort', onAbort);
@@ -310,6 +326,7 @@ async function executeCliInvocation(options: {
       const applyEvent = (event: CliStreamEvent) => {
         if (event.type === 'session' && event.sessionId) {
           sessionId = event.sessionId;
+          options.onSession?.(event.sessionId);
         } else if (event.type === 'progress') {
           options.onProgress?.({message: event.message, phase: event.phase});
         } else if (event.type === 'text') {
@@ -430,11 +447,23 @@ async function executeCliInvocation(options: {
     } catch (error) {
       invocationAbort.abort(error instanceof AgentTimeoutError ? {kind: 'deadline_exceeded'} : {kind: 'cancelled'});
       await runChild.catch(() => {});
+      await childExited;
       throw error;
     }
   } finally {
+    await childExited;
     await rm(tempRoot, {recursive: true, force: true}).catch(() => {});
   }
+}
+
+const MAX_STATELESS_REPAIR_PREVIOUS_CHARS = 128_000;
+const STATELESS_REPAIR_HEAD_CHARS = 96_000;
+const STATELESS_REPAIR_TAIL_CHARS = 32_000;
+
+function formatStatelessPreviousText(previousText: string): string {
+  if (previousText.length <= MAX_STATELESS_REPAIR_PREVIOUS_CHARS) return previousText;
+  const omitted = previousText.length - STATELESS_REPAIR_HEAD_CHARS - STATELESS_REPAIR_TAIL_CHARS;
+  return `${previousText.slice(0, STATELESS_REPAIR_HEAD_CHARS)}\n...[omitted ${omitted} middle characters; head and tail preserved]...\n${previousText.slice(-STATELESS_REPAIR_TAIL_CHARS)}`;
 }
 
 function buildStatelessRepairPrompt(originalPrompt: string, previousText: string, repairPrompt: string): string {
@@ -443,7 +472,7 @@ function buildStatelessRepairPrompt(originalPrompt: string, previousText: string
     '',
     '---',
     'Your previous response:',
-    previousText.slice(0, 32_000),
+    formatStatelessPreviousText(previousText),
     '---',
     'Validation feedback and correction instructions:',
     repairPrompt,
@@ -512,12 +541,17 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
 
         let active: RuntimeAttempt | undefined;
         let task: Promise<RuntimeOutcome> | undefined;
+        const activeInvocations = new Set<Promise<unknown>>();
         let released = false;
         let closed: Promise<void> | undefined;
         let cancellation: Cancellation | undefined;
         let lastPrompt = '';
         let lastCandidateText = '';
         let lastSessionId: string | undefined;
+        let runTempRoot: string | undefined;
+        let runWorkspace: string | undefined;
+        const preassignedSessionId = binding.driver.capabilities.resumeRepair ? randomUUID() : undefined;
+        const sessionIds = new Set<string>();
         const runAbort = new AbortController();
         const budget = new ActiveExecutionBudget(
           model.value.agentTimeoutMs === undefined ? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS : model.value.agentTimeoutMs,
@@ -559,9 +593,30 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
           runAbort.abort({kind: 'scope_stopped'});
           await bridge?.close().catch(() => {});
           if (task) await Promise.allSettled([task]);
+          // Outer Host budgets can reject host.runModel() before the underlying
+          // CLI process exits. Drain active invocations (which await childExited)
+          // before removing persisted session files or the run workspace.
+          if (activeInvocations.size) await Promise.allSettled([...activeInvocations]);
+          if (runWorkspace && binding.driver.cleanupSession) {
+            for (const sessionId of sessionIds) {
+              await Promise.resolve().then(() => binding.driver.cleanupSession!({
+                sessionId,
+                cwd: runWorkspace!,
+                configuration: binding.configuration,
+              })).catch(() => {});
+            }
+          }
+          sessionIds.clear();
+          if (runTempRoot) await rm(runTempRoot, {recursive: true, force: true}).catch(() => {});
         })();
 
         try {
+          // Keep one canonical per-run workspace across the initial turn and all
+          // repair turns so CLIs that key persisted sessions by cwd can --resume
+          // and cleanupSession targets only this run's canonical project path.
+          runTempRoot = await realpath(await mkdtemp(join(tmpdir(), 'mote-cli-run-')));
+          runWorkspace = join(runTempRoot, 'workspace');
+          await mkdir(runWorkspace, {mode: 0o700});
           bridge = await startEphemeralMcpToolBridge({
             serverName: 'mote',
             definitions: host.tools.definitions,
@@ -600,36 +655,55 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
             task = (async (): Promise<RuntimeOutcome> => {
               try {
                 const useResume = Boolean(isRepair && binding.driver.capabilities.resumeRepair && lastSessionId);
+                const initialSessionId = !isRepair && preassignedSessionId ? preassignedSessionId : undefined;
+                if (initialSessionId) sessionIds.add(initialSessionId);
+                const previousCandidate = isRepair
+                  ? (request as RuntimeRepairRequest).previousCandidate ?? lastCandidateText
+                  : '';
                 const effectivePrompt = isRepair && !useResume
-                  ? buildStatelessRepairPrompt(lastPrompt, lastCandidateText, request.prompt)
+                  ? buildStatelessRepairPrompt(lastPrompt, previousCandidate, request.prompt)
                   : request.prompt;
                 if (!isRepair) lastPrompt = request.prompt;
 
-                const execution = await host.runModel(request.attempt, () => executeCliInvocation({
-                  driver: binding.driver,
-                  configuration: binding.configuration,
-                  mode: 'query',
-                  model: model.value.model!,
-                  reasoningEffort: model.value.reasoningEffort,
-                  maxTokens: model.value.maxTokens,
-                  contextWindow: model.value.contextWindow,
-                  systemPrompt: host.systemPrompt,
-                  prompt: effectivePrompt,
-                  outputSchema: request.outputSchema,
-                  mcp: bridge,
-                  ...(useResume ? {resumeSessionId: lastSessionId} : {}),
-                  signal: combinedSignal,
-                  budget,
-                  authorizeModelRequest: model.value.authorizeModelRequest,
-                  onUsage: usage => { if (active) host.emit({type: 'usage', usage}, active); },
-                  onProgress: progress => {
-                    if (active) host.emit({type: 'progress', progress: {stage: 'model', ...(progress.message ? {message: progress.message} : {})}}, active);
-                  },
-                  hostFailure,
-                }));
+                const execution = await host.runModel(request.attempt, () => {
+                  const invocation = executeCliInvocation({
+                    driver: binding.driver,
+                    configuration: binding.configuration,
+                    mode: 'query',
+                    model: model.value.model!,
+                    reasoningEffort: model.value.reasoningEffort,
+                    maxTokens: model.value.maxTokens,
+                    contextWindow: model.value.contextWindow,
+                    systemPrompt: host.systemPrompt,
+                    prompt: effectivePrompt,
+                    outputSchema: request.outputSchema,
+                    workspace: runWorkspace,
+                    mcp: bridge,
+                    ...(initialSessionId ? {sessionId: initialSessionId} : {}),
+                    ...(useResume ? {resumeSessionId: lastSessionId} : {}),
+                    signal: combinedSignal,
+                    budget,
+                    authorizeModelRequest: model.value.authorizeModelRequest,
+                    onUsage: usage => { if (active) host.emit({type: 'usage', usage}, active); },
+                    onProgress: progress => {
+                      if (active) host.emit({type: 'progress', progress: {stage: 'model', ...(progress.message ? {message: progress.message} : {})}}, active);
+                    },
+                    onSession: sid => { sessionIds.add(sid); },
+                    hostFailure,
+                  });
+                  activeInvocations.add(invocation);
+                  void invocation.finally(() => activeInvocations.delete(invocation)).catch(() => {});
+                  return invocation;
+                });
 
-                lastCandidateText = execution.text;
-                if (execution.sessionId) lastSessionId = execution.sessionId;
+                if (!isRepair || (request as RuntimeRepairRequest).previousCandidate === undefined) {
+                  lastCandidateText = execution.text;
+                }
+                const effectiveSessionId = execution.sessionId ?? initialSessionId;
+                if (effectiveSessionId) {
+                  sessionIds.add(effectiveSessionId);
+                  lastSessionId = effectiveSessionId;
+                }
                 return {terminal: {kind: 'completed'}, candidate: {text: execution.text}};
               } catch (error) {
                 if (cancellation || host.signal.aborted || binding.signal?.aborted) {
@@ -783,39 +857,56 @@ export function createCliImportAgent(
       options.agentTimeoutMs === undefined ? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS : options.agentTimeoutMs,
     );
     const initialPrompt = importRequestPayload(input);
+    const importWorkspace = await realpath(input.workspace).catch(() => input.workspace);
+    const preassignedSessionId = binding.driver.capabilities.resumeRepair ? randomUUID() : undefined;
     let currentPrompt = initialPrompt;
     let lastSessionId: string | undefined;
     let lastText = '';
+    const sessionIds = new Set<string>();
+    const activeInvocations = new Set<Promise<unknown>>();
 
     try {
       for (let repair = 0;; repair++) {
         const useResume = Boolean(repair > 0 && binding.driver.capabilities.resumeRepair && lastSessionId);
+        const initialSessionId = repair === 0 && preassignedSessionId ? preassignedSessionId : undefined;
+        if (initialSessionId) sessionIds.add(initialSessionId);
         const effectivePrompt = repair > 0 && !useResume
           ? buildStatelessRepairPrompt(initialPrompt, lastText, currentPrompt)
           : currentPrompt;
 
-        const run = () => executeCliInvocation({
-          driver: binding.driver,
-          configuration: binding.configuration,
-          mode: 'import',
-          model: options.model!,
-          reasoningEffort: options.reasoningEffort,
-          maxTokens: options.maxTokens,
-          contextWindow: options.contextWindow,
-          systemPrompt: importSkillDescriptor.content,
-          prompt: effectivePrompt,
-          outputSchema: importAnswerSchema,
-          workspace: input.workspace,
-          ...(useResume ? {resumeSessionId: lastSessionId} : {}),
-          signal,
-          budget,
-          authorizeModelRequest: options.authorizeModelRequest,
-          onUsage,
-        });
+        const run = () => {
+          const invocation = executeCliInvocation({
+            driver: binding.driver,
+            configuration: binding.configuration,
+            mode: 'import',
+            model: options.model!,
+            reasoningEffort: options.reasoningEffort,
+            maxTokens: options.maxTokens,
+            contextWindow: options.contextWindow,
+            systemPrompt: importSkillDescriptor.content,
+            prompt: effectivePrompt,
+            outputSchema: importAnswerSchema,
+            workspace: importWorkspace,
+            ...(initialSessionId ? {sessionId: initialSessionId} : {}),
+            ...(useResume ? {resumeSessionId: lastSessionId} : {}),
+            signal,
+            budget,
+            authorizeModelRequest: options.authorizeModelRequest,
+            onUsage,
+            onSession: sid => { sessionIds.add(sid); },
+          });
+          activeInvocations.add(invocation);
+          void invocation.finally(() => activeInvocations.delete(invocation)).catch(() => {});
+          return invocation;
+        };
 
         const execution = options.runModel ? await options.runModel(run, signal) : await run();
         lastText = execution.text;
-        if (execution.sessionId) lastSessionId = execution.sessionId;
+        const effectiveSessionId = execution.sessionId ?? initialSessionId;
+        if (effectiveSessionId) {
+          sessionIds.add(effectiveSessionId);
+          lastSessionId = effectiveSessionId;
+        }
         try {
           return parseImportPreview(execution.text, input.workspace);
         } catch (error) {
@@ -824,6 +915,18 @@ export function createCliImportAgent(
         }
       }
     } finally {
+      controller.abort({kind: 'cancelled'});
+      if (activeInvocations.size) await Promise.allSettled([...activeInvocations]);
+      if (binding.driver.cleanupSession) {
+        for (const sessionId of sessionIds) {
+          await Promise.resolve().then(() => binding.driver.cleanupSession!({
+            sessionId,
+            cwd: importWorkspace,
+            configuration: binding.configuration,
+          })).catch(() => {});
+        }
+      }
+      sessionIds.clear();
       controllers.delete(controller);
     }
   }

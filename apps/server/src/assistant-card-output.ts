@@ -3,11 +3,12 @@ import type {QueryInput} from '@mote/agent';
 import {z} from 'zod';
 import {StoreError} from './evidence-store.js';
 import {codingMessageProof} from './coding-session-context.js';
+import {validationLocation,validationProblem} from './memory-validation.js';
 
 const uuid=z.string().uuid();
 export const assistantOutputText=z.string().trim().min(1).max(8000);
 export const assistantOriginalQuote=z.object({id:uuid,quote:z.string().min(1).max(2000),offset:z.number().int().nonnegative().safe()}).strict();
-export const assistantWorkEvidenceRef=z.object({workEvidenceIndex:z.number().int().nonnegative().safe()}).strict();
+export const assistantWorkEvidenceRef=z.object({workEvidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()}).strict();
 export const assistantActivityEvidenceRef=z.object({evidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()}).strict();
 export const assistantCardProposal=z.object({
  action:z.enum(['new','update','resolve','confirm']),cardId:uuid.nullable(),relatedCardIds:z.array(uuid).max(100),
@@ -16,6 +17,64 @@ export const assistantCardProposal=z.object({
  codingNextStep:codingNextStepSchema.extend({request:assistantOriginalQuote}).optional(),
 }).strict();
 
+export type AssistantValidationFailure={
+ readonly runId?:string;
+ readonly code:string;
+ readonly fieldPath?:string;
+ readonly problem?:string;
+};
+export type AssistantCheckIssue=string|{
+ readonly code:string;
+ readonly detail:string;
+ readonly fieldPath?:string;
+ readonly problem?:string;
+};
+
+/** Only static schema/protocol-owned keys may be named in feedback so private
+ * model-authored keys can never be echoed into repair prompts or traces. */
+const KNOWN_SCHEMA_KEYS=new Set('answer citationIds draft reason cards commitments recordingItems activities action cardId relatedCardIds title body reminderReason feed category subject gist matterId codingNextStep request evidence id offset length quote workEvidenceIndex evidenceIndex commitmentId kind occurredAt summary changes direction dueText progress update memories coverage capacity saturated sourceTime actor status basis uncertainty ref memoryCandidates workRecords events actionCues'.split(' '));
+
+function pickClosestUnionBranch(unionErrors:readonly z.ZodError[]):z.ZodError|undefined {
+ let best:z.ZodError|undefined;
+ let bestScore=Infinity;
+ for(const branch of unionErrors){
+  if(!branch.issues.length)continue;
+  // Missing required keys strongly indicate a non-matching branch, whereas
+  // unrecognized_keys or refinement mismatches point to the intended branch.
+  const score=branch.issues.reduce((sum,item)=>sum+(item.code==='invalid_type'&&item.received==='undefined'?3:1),0);
+  if(score<bestScore){bestScore=score;best=branch;}
+ }
+ return best;
+}
+
+function describeLeafIssue(issue:z.ZodIssue):string {
+ if(issue.code==='unrecognized_keys'){
+  const keys=issue.keys.filter(key=>KNOWN_SCHEMA_KEYS.has(key)).slice(0,3);
+  return keys.length?`unrecognized_keys: ${keys.join(', ')}`:'unrecognized_keys';
+ }
+ if(issue.code==='invalid_type'&&issue.received==='undefined')return 'missing_required_field';
+ if(issue.code==='invalid_enum_value')return `invalid_enum_value; expected ${issue.options.join('|')}`;
+ return issue.code;
+}
+
+export function describeAssistantSchemaIssue(issue:z.ZodIssue):{path:(string|number)[];problem:string;feedback:string} {
+ if(issue.code==='invalid_union'&&issue.unionErrors.length){
+  const closest=pickClosestUnionBranch(issue.unionErrors);
+  const primary=closest?.issues[0];
+  if(primary){
+   const targetPath=primary.path.length?primary.path:issue.path;
+   const loc=targetPath.join('.')||'the top-level object';
+   const detail=closest!.issues.slice(0,2).map(item=>{
+    const sub=item.path.slice(issue.path.length).join('.');
+    return sub?`${sub}: ${describeLeafIssue(item)}`:describeLeafIssue(item);
+   }).join('; ');
+   return {path:targetPath,problem:validationProblem(primary),feedback:`Correct ${loc} (${detail}).`};
+  }
+ }
+ const loc=issue.path.join('.')||'the top-level object';
+ return {path:issue.path,problem:validationProblem(issue),feedback:`Correct ${loc} (${describeLeafIssue(issue)}).`};
+}
+
 export function readAssistantCardOutput<T>(schema:z.ZodType<T,z.ZodTypeDef,unknown>,answer:string):T {
  try{return schema.parse(JSON.parse(answer));}
  catch{throw new StoreError('Assistant analysis output is invalid',409);}
@@ -23,15 +82,48 @@ export function readAssistantCardOutput<T>(schema:z.ZodType<T,z.ZodTypeDef,unkno
 
 /** Select the structured task mode and repair product-specific output inside the
  * existing model turn. Publication still checks the current evidence and scope. */
-export function withAssistantCardOutput<T>(input:QueryInput,schema:z.ZodType<T,z.ZodTypeDef,unknown>,format:string,check?:(value:T)=>string|undefined):QueryInput {
+export function withAssistantCardOutput<T>(
+ input:QueryInput,
+ schema:z.ZodType<T,z.ZodTypeDef,unknown>,
+ format:string,
+ check?:(value:T)=>AssistantCheckIssue|undefined,
+ onValidationFailure?:(failure:AssistantValidationFailure)=>void,
+):QueryInput {
  const reject=(detail:string)=>({code:'assistant_output_schema',feedback:`Return the review as a JSON object with no surrounding Markdown or explanation. ${format} Empty arrays are valid. ${detail}`});
  return {...input,responseMode:'other',structuredAnswer:{instructions:format,allowBare:true},validateOutput:async result=>{
   const previous=await input.validateOutput?.(result);if(previous)return previous;
   let decoded:unknown;
-  try{decoded=JSON.parse(result.answer);}catch{return reject('The answer did not contain a JSON object.');}
+  try{decoded=JSON.parse(result.answer);}catch{
+   onValidationFailure?.({runId:result.runId,code:'assistant_output_schema',problem:'invalid_json'});
+   return reject('The answer did not contain a JSON object.');
+  }
   const parsed=schema.safeParse(decoded);
-  if(!parsed.success)return reject(parsed.error.issues.slice(0,3).map(issue=>`Correct ${issue.path.join('.')||'the top-level object'} (${issue.code}).`).join(' '));
-  const detail=check?.(parsed.data);if(detail)return reject(detail);
+  if(!parsed.success){
+   const described=parsed.error.issues.slice(0,3).map(describeAssistantSchemaIssue);
+   const first=described[0];
+   const fieldPath=first&&first.path.length?validationLocation(first.path):undefined;
+   onValidationFailure?.({
+    runId:result.runId,
+    code:'assistant_output_schema',
+    ...(fieldPath&&fieldPath!=='unrecognized_field'?{fieldPath}:{}),
+    ...(first?{problem:first.problem}:{}),
+   });
+   return reject(described.map(item=>item.feedback).join(' '));
+  }
+  const issue=check?.(parsed.data);
+  if(issue){
+   if(typeof issue==='string'){
+    onValidationFailure?.({runId:result.runId,code:'assistant_output_schema'});
+    return reject(issue);
+   }
+   onValidationFailure?.({
+    runId:result.runId,
+    code:issue.code,
+    ...(issue.fieldPath?{fieldPath:issue.fieldPath}:{}),
+    ...(issue.problem?{problem:issue.problem}:{}),
+   });
+   return reject(issue.detail);
+  }
  }};
 }
 
@@ -41,9 +133,16 @@ export function activityUpdate(record:CaptureRecord,proof:Original,kind:NonNulla
  return {kind,at:new Date(at).toISOString()};
 }
 type WorkEvidenceRef=z.infer<typeof assistantWorkEvidenceRef>;
+export function resolveAssistantWorkEvidence(ref:WorkEvidenceRef,workEvidence?:readonly Original[]):Original|undefined {
+ const entry=workEvidence?.[ref.workEvidenceIndex];
+ if(!entry)return;
+ if(ref.quote===undefined)return entry;
+ const offset=entry.quote.indexOf(ref.quote);
+ return offset>=0?{id:entry.id,offset:entry.offset+offset,quote:ref.quote}:undefined;
+}
 export function selectAssistantWorkEvidence<T extends {id:string;quote:string;offset?:number}>(refs:readonly (T|WorkEvidenceRef)[],workEvidence?:readonly Original[]):(Original|T)[]{
  return refs.flatMap(ref=>{
-  const proof='workEvidenceIndex' in ref?workEvidence?.[ref.workEvidenceIndex]:ref;
+  const proof='workEvidenceIndex' in ref?resolveAssistantWorkEvidence(ref,workEvidence):ref;
   return proof?[proof]:[];
  });
 }

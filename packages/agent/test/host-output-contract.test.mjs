@@ -624,3 +624,114 @@ test('a secondary cancel failure is reported once without hiding the primary too
   assert.equal(f.cleanupErrors.length, 1); assert.match(f.cleanupErrors[0].message, /cancel cleanup failure/);
   assert.ok(f.calls.includes('runtime.close')); assert.ok(f.calls.includes('bridge.close')); assert.equal(f.calls.filter(c => c.startsWith('release:')).length, 3);
 });
+
+test('structured non-prose modes normalize plain-object answers and ignore harmless null drafts while ordinary prose rejects object answers', async () => {
+  const ledger = empty(); ledger.records.set(id, record);
+  const payload = {summary: 'Generated conversation summary', evidence: [{id, quote: 'READ_ONLY'}]};
+  let seenAnswer;
+  const structured = fixture({
+    input: {responseMode: 'memory-extraction', validateOutput(result) { seenAnswer = JSON.parse(result.answer); }},
+    evidence: () => ledger,
+    run: async () => outcome(JSON.stringify({answer: payload, citationIds: [id], draft: null})),
+  });
+  const result = await (await structured.create()).execute();
+  assert.deepEqual(seenAnswer, payload);
+  assert.equal(result.citations.length, 1);
+  assert.equal(result.citations[0].id, id);
+
+  let feedback;
+  const ordinary = fixture({
+    run: async () => outcome(JSON.stringify({answer: {markdown: 'Object not allowed in prose'}, citationIds: []})),
+    repair: async request => { feedback = request.validation.feedback; return outcome(); },
+  });
+  await (await ordinary.create()).execute();
+  assert.match(feedback, /JSON object or array/);
+});
+
+test('malformed scoped Memory patch preserves the first-attempt full draft and repair scope instead of wiping memories', async () => {
+  const ledger = empty(); ledger.records.set(id, record);
+  const encode = (answer, citationIds = [id]) => JSON.stringify({answer: JSON.stringify(answer), citationIds});
+  const keep = {title: 'Sibling candidate', statement: 'Supported [' + id + ']', evidenceIds: [id], evidence: [{id, quote: 'READ_ONLY'}]};
+  const first = {...keep, title: 'Needs quote fix', evidence: [{id, quote: 'stale quote'}]};
+  const coverage = [{key: 'generated-target', state: 'checked', candidateIndexes: [0, 1]}];
+  const before = {memories: [first, keep], coverage};
+  const encodedBefore = encode(before);
+
+  const repairRequests = [];
+  let validations = 0;
+  const f = fixture({
+    input: {
+      responseMode: 'memory-extraction',
+      validateOutput(result) {
+        validations++;
+        const value = JSON.parse(result.answer);
+        assert.ok(Array.isArray(value.memories), 'malformed scoped patch must never be sent to full validator as missing memories');
+        assert.deepEqual(value.memories[1], keep);
+        if (value.memories[0].evidence[0].quote !== 'READ_ONLY') {
+          return {
+            code: 'quote_not_found',
+            feedback: 'Use exact original quote.',
+            memoryRepair: {section: 'memories', index: 0, spanIndex: 0, feedback: 'Use exact original quote.'},
+          };
+        }
+      },
+    },
+    evidence: () => ledger,
+    run: async () => outcome(encodedBefore),
+    repair: async request => {
+      repairRequests.push(request);
+      if (repairRequests.length === 1) {
+        // Malformed scoped patch: missing evidence id inside replacement.
+        return outcome(encode({replacement: {quote: 'READ_ONLY'}}, []));
+      }
+      // Second repair succeeds using an object-valued answer + harmless draft:null.
+      return outcome(JSON.stringify({answer: {replacement: {id, quote: 'READ_ONLY'}}, citationIds: [], draft: null}));
+    },
+  });
+
+  const result = await (await f.create()).execute();
+  assert.equal(validations, 2, 'full validator ran on initial attempt and merged second repair only');
+  assert.equal(repairRequests.length, 2);
+  assert.equal(repairRequests[0].previousCandidate, encodedBefore);
+  assert.equal(repairRequests[1].previousCandidate, encodedBefore, 'malformed patch must never overwrite previousCandidate');
+  const secondPrompt = JSON.parse(repairRequests[1].prompt);
+  assert.deepEqual(secondPrompt.location, {section: 'memories', index: 0, spanIndex: 0});
+  assert.match(secondPrompt.previousPatchError, /existing evidence id/i);
+  assert.deepEqual(JSON.parse(result.answer), {memories: [{...first, evidence: [{id, quote: 'READ_ONLY'}]}, keep], coverage});
+});
+
+test('compact memory-review repair remains accepted after a scoped quote rejection', async () => {
+  const ledger = empty(); ledger.records.set(id, record);
+  const encode = (answer, citationIds = []) => JSON.stringify({answer: JSON.stringify(answer), citationIds});
+  const keep = {title: 'Sibling', statement: 'Supported [' + id + ']', evidenceIds: [id], evidence: [{id, quote: 'READ_ONLY'}]};
+  const draftFirst = {...keep, title: 'Needs review quote fix', evidence: [{id, quote: 'stale quote'}]};
+  const coverage = [{key: 'generated-target', state: 'checked', candidateIndexes: [0, 1]}];
+  const draft = {memories: [draftFirst, keep], coverage};
+  const fixedFirst = {...draftFirst, evidence: [{id, quote: 'READ_ONLY'}]};
+  let validations = 0;
+
+  const f = fixture({
+    input: {
+      responseMode: 'memory-extraction',
+      memoryReviewDraft: {answer: JSON.stringify(draft), citationIds: [id]},
+      validateOutput(result) {
+        validations++;
+        const value = JSON.parse(result.answer);
+        if (value.memories[0].evidence[0].quote !== 'READ_ONLY') {
+          return {
+            code: 'quote_not_found',
+            feedback: 'Use exact original quote.',
+            memoryRepair: {section: 'memories', index: 0, spanIndex: 0, feedback: 'Use exact original quote.'},
+          };
+        }
+      },
+    },
+    evidence: () => ledger,
+    run: async () => outcome(encode({memoryChanges: [], coverageChanges: []})),
+    repair: async () => outcome(encode({memoryChanges: [{index: 0, candidate: fixedFirst}], coverageChanges: []})),
+  });
+
+  const result = await (await f.create()).execute();
+  assert.equal(validations, 2);
+  assert.deepEqual(JSON.parse(result.answer), {memories: [fixedFirst, keep], coverage});
+});
