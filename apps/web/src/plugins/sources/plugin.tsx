@@ -18,14 +18,6 @@ const Connections=React.lazy(loadConnections);
 const DevicePairing=React.lazy(loadDevicePairing);
 const ConnectionWorkspace=React.lazy(loadConnectionWorkspace);
 
-const connectionStyles=[
-  new URL('../../source-workspace.css?no-inline',import.meta.url).href,
-  new URL('../../settings-ui.css?no-inline',import.meta.url).href,
-  new URL('../../discovery-ui.css?no-inline',import.meta.url).href,
-  new URL('../../device-workspace.css?no-inline',import.meta.url).href,
-];
-function PageStyles(){return <>{connectionStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
-
 export const pages:PageEntry[]=[
   {
     id:'sourceCatalog',
@@ -35,7 +27,7 @@ export const pages:PageEntry[]=[
     order:0.5,
     featureId:'mote.sources',
     preload:preload(loadSourceCatalog),
-    render:({api,onPage}:PageProps)=><><PageStyles/><SourceCatalog api={api} onPage={onPage}/></>,
+    render:({api,onPage}:PageProps)=><SourceCatalog api={api} onPage={onPage}/>,
   },
   {
     id:'sources',
@@ -46,7 +38,7 @@ export const pages:PageEntry[]=[
     order:0,
     featureId:'mote.sources',
     preload:preload(loadConnectionWorkspace),
-    render:(props:PageProps)=><><PageStyles/><ConnectionWorkspace {...props}/></>,
+    render:(props:PageProps)=><ConnectionWorkspace {...props}/>,
   },
   {
     id:'lark',
@@ -56,7 +48,7 @@ export const pages:PageEntry[]=[
     order:3,
     featureId:'mote.sources',
     preload:preload(loadLarkSettings),
-    render:({api,onPage}:PageProps)=><><PageStyles/><LarkSettings api={api} onSources={()=>onPage('sources')}/></>,
+    render:({api,onPage}:PageProps)=><LarkSettings api={api} onSources={()=>onPage('sources')}/>,
   },
 ];
 
@@ -71,7 +63,7 @@ export const connectionsPages:PageEntry[]=[
     order:2,
     featureId:'mote.connections',
     preload:preload(loadConnections),
-    render:({api,devices}:PageProps)=><><PageStyles/><Connections key="chatbot" mode="chatbot" api={api} serverUrl={window.location.origin} devices={devices}/></>,
+    render:({api,devices}:PageProps)=><Connections key="chatbot" mode="chatbot" api={api} serverUrl={window.location.origin} devices={devices}/>,
   },
   {
     id:'deviceConnections',
@@ -81,7 +73,7 @@ export const connectionsPages:PageEntry[]=[
     order:1,
     featureId:'mote.connections',
     preload:preload(loadDevicePairing),
-    render:({api,devices}:PageProps)=><><PageStyles/><DevicePairing key="device" api={api} serverUrl={window.location.origin} devices={devices}/></>,
+    render:({api,devices}:PageProps)=><DevicePairing key="device" api={api} serverUrl={window.location.origin} devices={devices}/>,
   },
 ];
 

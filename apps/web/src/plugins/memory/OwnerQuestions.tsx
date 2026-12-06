@@ -19,8 +19,6 @@ const questionReturns=new WeakMap<Api,QuestionReturn>();
 function rememberQuestion(api:Api,id:string){let all=questionOrigins.get(api);if(!all){all=new Map();questionOrigins.set(api,all);}all.set(id,{hash:window.location.hash,scroll:window.scrollY,opener:document.activeElement as HTMLElement|null,questionId:id});}
 function draftFor(api:Api,id:string){let all=questionDrafts.get(api);if(!all){all=new Map();questionDrafts.set(api,all);}let value=all.get(id);if(!value){value={draft:'',reopened:false};all.set(id,value);}return value;}
 type QuestionPage={items:OwnerQuestion[];nextCursor:string|null};
-const presentationHref=new URL('../../owner-question-final.css',import.meta.url).href;
-function useOwnerQuestionStyle(){useEffect(()=>{if(document.head.querySelector('link[data-mote-owner-question-final]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=presentationHref;link.dataset.moteOwnerQuestionFinal='true';document.head.append(link);},[]);}
 const foregroundQuestions=new WeakSet<object>();
 function useQuestionForeground(api:Api,path:string){
  useEffect(()=>{
@@ -39,14 +37,12 @@ function useQuestionForeground(api:Api,path:string){
 const stateLabel=(state:OwnerQuestion['state'])=>({open:moteText('待回答'),deferred:moteText('稍后处理'),answered:moteText('已回答'),closed:moteText('已结束'),obsolete:moteText('已失效')}[state]);
 
 export function OwnerQuestionWorkspace({api,id,onOpen}:{api:Api;id:string;onOpen:(ref:string)=>void}){
-  useOwnerQuestionStyle();
   useEffect(()=>()=>{queueMicrotask(()=>{if(readOwnerQuestion(window.location.hash)===null)clearOwnerQuestionListOrigin(api);});},[api]);
   const returnTo=id?questionOrigins.get(api)?.get(id)?.hash??ownerQuestionRoute():ownerQuestionListOrigin(api)??'#/';
   return <div className="owner-question-workspace"><div className="owner-question-workspace-header">{!id&&<h1>{moteText('需要你补充')}</h1>}<a className="text-button" href={returnTo} onClick={()=>{const position=id?questionOrigins.get(api)?.get(id):undefined;if(position)questionReturns.set(api,position);}}><ArrowLeft size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('返回')}</a></div>{id?<OwnerQuestionConversation key={id} api={api} id={id} onOpen={onOpen} standalone/>:<OwnerQuestionLinks api={api} history standalone/>}</div>;
 }
 
 export function OwnerQuestionLinks({api,workId,materialId,operationIds,history=false,selectedId,standalone=false}:{api:Api;workId?:string;materialId?:string;operationIds?:string[];history?:boolean;selectedId?:string;standalone?:boolean}){
-  useOwnerQuestionStyle();
   const [filter,setFilter]=useState<'pending'|'all'>(()=>standalone?questionVisits.get(api)?.filter??'pending':'pending');
   const operationScope=operationIds?.length?JSON.stringify(operationIds.slice(0,100)):undefined;
   const scope=JSON.stringify([workId??null,materialId??null,operationScope??null]);
@@ -81,7 +77,6 @@ function QuestionSource({api,reference}:{api:Api;reference?:string}){
  return <>{!read.error&&read.data?.material?.ref===reference&&read.data?.material?read.data.material.title:moteText('资料')}</>;
 }
 export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:Api;id:string;onOpen:(ref:string)=>void;standalone?:boolean}){
-  useOwnerQuestionStyle();
   const path='/api/owner-questions/'+encodeURIComponent(id),detail=useResource<OwnerQuestion>(api,path,3000);
   useQuestionForeground(api,path);
   const [accepted,setAccepted]=useState<{api:Api;id:string;value:OwnerQuestion}>(),[draftState,setDraftState]=useState(()=>({api,id,...draftFor(api,id)})),[busy,setBusy]=useState(false),[error,setError]=useState(''),[workBusy,setWorkBusy]=useState(false),[workError,setWorkError]=useState('');

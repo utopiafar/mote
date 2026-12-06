@@ -1,5 +1,5 @@
 import {ArrowRight,AudioLines,Ellipsis} from 'lucide-react';
-import {installRecordingStyles,recordingClock,recordingSpeaker} from '../../recording-presentation';
+import {recordingClock,recordingSpeaker} from '../../recording-presentation';
 import {RecordingTools,RawRecording} from '../sources/RecordingTools';
 import {dialogueGroups,transcriptChunkText} from '../../dialogue-groups';
 import {failureMessage} from '../../failure-message';
@@ -74,7 +74,6 @@ function FileDetailContents({api,id,startMs=0,historical=false,onOpen,detailsTar
  const isRecording=Boolean(file?.item.mimeType?.startsWith('audio/')||file?.artifacts.some(artifact=>artifact.kind==='transcript'&&artifact.providerSupplied===true));
  const [tool,setTool]=useState<'processing'|'review'|'speakers'|'raw'|'compare'>(),[speakerFocus,setSpeakerFocus]=useState<string>(),[speakerDraft,setSpeakerDraft]=useState<{api:Api;id:string;diarizationId?:string;dialogueId?:string;namesId?:string;names:Record<string,string>}>();
  const [requestedTool]=useHashChoice('recordingTool',useCallback((hash:string)=>recordingToolFromHash(hash,id),[id]));
- useEffect(installRecordingStyles,[]);
  useEffect(()=>file?.job&&['running','waiting','blocked'].includes(file.job.state)?resources(api).get('/api/files/'+encodeURIComponent(id)).poll(2000):undefined,[api,id,file?.job?.state]);
  useLayoutEffect(()=>{setSpeakerDraft(undefined);setSpeakerFocus(undefined);},[api,id]);
  const unreadable=readError instanceof ApiError&&[401,403,404,410].includes(readError.status);

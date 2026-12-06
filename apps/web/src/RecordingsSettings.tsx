@@ -1,4 +1,4 @@
-import {useSourceConnectorStyle,connectorFailure} from './source-connectors-ui';
+import {connectorFailure} from './source-connectors-ui';
 import {SourceDisconnectReview} from './plugins/sources/SourceDisconnectReview';
 import {recordingBindingText,recordingSyncText} from './recording-status';
 import {RecordingAuthorization} from './plugins/sources/RecordingAuthorization';
@@ -172,7 +172,6 @@ export function RecordingsSettings({ api, onSources, onOpen, onAdd, embedded = f
     selected?: string;
     onSelect?: (provider: string) => void;
 }) {
-    useSourceConnectorStyle();
     const registry = useResource<Record<string, RecordingStatus>>(api, '/api/connectors/status');
     const providers = Object.values(registry.data ?? {}).filter(status => status?.category === 'recordings');
     const [hashSelected, choose] = useHashChoice('provider',readProvider);

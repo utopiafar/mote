@@ -11,7 +11,6 @@ import {parseAgentRuntimeStatus} from './agent-runtime-status';
 import { Loading } from '../../Loading';
 
 function moduleFailure(error:unknown){return error instanceof ApiError?(commonFailureMessage(error.code??'',error.status)??httpStatusMessage(error.status)):errorMessage(error);}
-function installStyle(){if(document.querySelector('link[data-model-assignments-final]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./model-assignments-final.css?no-inline',import.meta.url).href;link.dataset.modelAssignmentsFinal='';document.head.append(link);}
 const customModes=(models:ModelFeatureModels)=>Object.fromEntries(MODEL_FEATURES.map(feature=>[feature,Boolean(models[feature])]));
 function effectiveSummary(view:ModelSettingsView|undefined,receipt:AgentRuntimeStatusReceipt|undefined){
  if(!view||!receipt)return '';
@@ -39,7 +38,6 @@ export function ModelAssignments({api,revision,onApplied,onManage}:{api:Api;revi
  const receiptError=runtimeRead.error??(parsedReceipt instanceof Error?parsedReceipt:undefined);
  const effective=read.data&&(!view||read.data.revision>=view.revision)?read.data:view,effectiveValues=effectiveSummary(effective,receipt);
  const adopt=(next:ModelSettingsView)=>{viewOwner.current=api;setView(next);setDefaults(next.defaults);setModels(next.defaultModels);setCustom(customModes(next.defaultModels));};
- useEffect(installStyle,[]);
  useEffect(()=>{viewOwner.current=undefined;reloadPending.current=undefined;setView(undefined);setDefaults(undefined);setModels({});setCustom({});setError('');setNotice('');setBusy(false);return()=>{operation.current?.abort();operation.current=undefined;};},[api]);
  useEffect(()=>{
   const reloading=reloadPending.current===api;

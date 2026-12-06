@@ -122,15 +122,6 @@ export function ConnectionsPage({api}: {api: Api}) {
   const failure = services.error ? connectionReadState(services.error) : parsed && !parsed.success ? 'failed' : undefined;
   const loading = !failure && (!view || !cards.length && !access.length && (sources.loading || plugins.loading));
 
-  useEffect(() => {
-    if (document.head.querySelector('link[data-mote-connections]')) return;
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = new URL('./connections-page.css?no-inline', import.meta.url).href;
-    link.dataset.moteConnections = '';
-    document.head.append(link);
-  }, []);
-
   return <section className="connections-overview" aria-labelledby="connections-heading" data-state={failure ?? (loading ? 'loading' : sources.error ? 'partial' : 'ready')}>
     <header className="connection-line connections-heading">
       <h1 id="connections-heading">{moteText('连接')}</h1>

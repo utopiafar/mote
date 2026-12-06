@@ -8,11 +8,6 @@ const loadPluginCenter=()=>import('./PluginCenter').then(module=>({default:modul
 const loadSkillsPage=()=>import('./SkillsPage').then(module=>({default:module.SkillsPage}));
 const PluginCenter=React.lazy(loadPluginCenter);
 const SkillsPage=React.lazy(loadSkillsPage);
-const skillsStyles=[
-  new URL('../../plugin-center.css?no-inline',import.meta.url).href,
-  new URL('../../settings-ui.css?no-inline',import.meta.url).href,
-];
-function SkillsStyles(){return <>{skillsStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
 
 /** The skills surface owns the default page. Explicit tab deep links keep the
  * existing catalog and installed management surfaces reachable. */
@@ -25,8 +20,8 @@ function PluginCenterRoute({api,onPage}:Pick<PageProps,'api'|'onPage'>){
   },[]);
   const explicitTab=new URLSearchParams(hash.split('?')[1]??'').has('tab');
   return explicitTab
-    ? <><SkillsStyles/><button className="text-button" onClick={()=>{window.location.hash=pageHash('skills');}}><ArrowLeft size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('返回技能')}</button><PluginCenter api={api} onPage={onPage}/></>
-    : <><SkillsStyles/><SkillsPage api={api}/></>;
+    ? <><button className="text-button" onClick={()=>{window.location.hash=pageHash('skills');}}><ArrowLeft size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('返回技能')}</button><PluginCenter api={api} onPage={onPage}/></>
+    : <SkillsPage api={api}/>;
 }
 
 export const pluginCenterPage:PageEntry={

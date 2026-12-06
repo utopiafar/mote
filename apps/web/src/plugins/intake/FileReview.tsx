@@ -3,7 +3,7 @@ import {moteText,cjkLocale} from '@mote/shared/i18n';
 import {useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
 import {type Api,errorMessage} from '../../api';
 import {RecordingTools} from '../sources/RecordingTools';
-import {installRecordingStyles,recordingSpeaker} from '../../recording-presentation';
+import {recordingSpeaker} from '../../recording-presentation';
 import { Loading } from '../../Loading';
 
 export async function downloadFileExport(api:Api,id:string,signal?:AbortSignal){const response=await api.raw('/api/files/'+id+'/export',{signal});signal?.throwIfAborted();const blob=await response.blob();signal?.throwIfAborted();const url=URL.createObjectURL(blob);try{const a=document.createElement('a');a.href=url;a.download='mote-recording-'+id+'.tar.gz';a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),60000);}}
@@ -34,7 +34,7 @@ export function FileReview({api,id,artifacts,onChanged,initialSection,onClose,in
  const reviews=reviewState?.api===api&&reviewState.id===id&&reviewState.dialogueId===dialogue?.id?reviewState.items:[],selectedSample=sample?.api===api&&sample.id===id&&sample.artifactId===diarization?.id?sample:undefined;
  const visit=useRef({api,id,diarization:diarization?.id,dialogue:dialogue?.id,section:initialSection}),request=useRef<AbortController|null>(null),alive=useRef(true),focusName=useRef<HTMLInputElement>(null);
  if(visit.current.api!==api||visit.current.id!==id||visit.current.diarization!==diarization?.id||visit.current.dialogue!==dialogue?.id||visit.current.section!==initialSection)visit.current={api,id,diarization:diarization?.id,dialogue:dialogue?.id,section:initialSection};
- useEffect(()=>{alive.current=true;installRecordingStyles();return()=>{alive.current=false;};},[]);
+ useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
  useEffect(()=>{setLocalNames({...nameScope,values:savedNames});},[api,id,diarization?.id,dialogue?.id,nameArtifact?.id]);
  useLayoutEffect(()=>{setSample(undefined);setMessage('');setBusy(false);setSelected({});setReplacements({});return()=>{request.current?.abort();request.current=null;};},[api,id,diarization?.id,dialogue?.id,initialSection,initialSpeaker]);
  useEffect(()=>{focusName.current?.focus();},[api,id,initialSpeaker]);

@@ -1,5 +1,5 @@
 import type {BuiltinWebPlugin} from './types';
-import React,{createElement,lazy} from 'react';
+import {createElement,lazy} from 'react';
 import {assistantEntrypoints,assistantWorkbenchEntrypoint} from '../assistant-entrypoints';
 import {moteText} from '@mote/shared/i18n';
 
@@ -17,12 +17,6 @@ const AssistantMatters=lazy(loadMattersPage);
 const MemoryPage=lazy(loadMemoryPage);
 const preload=(loader:()=>Promise<unknown>)=>()=>{void loader().catch(()=>undefined);};
 const memory=assistantEntrypoints.find(entry=>entry.pageId==='assistantMemory')!;
-const memoryStyles=[
-  new URL('../memory-presentation.css?no-inline',import.meta.url).href,
-  new URL('../library.css?no-inline',import.meta.url).href,
-  new URL('../settings-ui.css?no-inline',import.meta.url).href,
-];
-const memoryStyleLinks=memoryStyles.map(href=>createElement('link',{key:href,rel:'stylesheet',href,precedence:'default'}));
 /** Ready assistant pages register here; reserved pages stay unavailable until their owners register. */
 export const assistant:BuiltinWebPlugin={id:'mote.assistant',pages:[{
   id:'assistantFeed',route:'feed',navItem:'feed',label:moteText('动态'),featureId:'mote.assistant',
@@ -38,7 +32,7 @@ export const assistant:BuiltinWebPlugin={id:'mote.assistant',pages:[{
   id:memory.pageId,route:memory.href.slice(2),navItem:'memory',featureId:'mote.assistant',requires:[...memory.requires??[]],
   get label(){return moteText('记忆');},
   preload:preload(loadMemoryPage),
-  render:({api,onOpen})=>createElement(React.Fragment,null,...memoryStyleLinks,createElement(MemoryPage,{api,onOpen})),
+  render:({api,onOpen})=>createElement(MemoryPage,{api,onOpen}),
 },{
   id:'assistantGoals',route:'goals',navItem:'goals',label:moteText('目标'),featureId:'mote.assistant',
   requires:['http:GET:/api/assistant/goals'],
@@ -51,5 +45,5 @@ export const assistant:BuiltinWebPlugin={id:'mote.assistant',pages:[{
   render:props=>createElement(AssistantWorkbenchPage,props),
 },{
  id:'assistantMatters',route:'assistant/matters',label:moteText('事项与规则'),featureId:'mote.assistant',
- requires:['http:GET:/api/assistant/matters'],preload:preload(loadMattersPage),render:({api,onOpen})=>React.createElement(AssistantMatters,{api,onOpen}),
+ requires:['http:GET:/api/assistant/matters'],preload:preload(loadMattersPage),render:({api,onOpen})=>createElement(AssistantMatters,{api,onOpen}),
 }]};

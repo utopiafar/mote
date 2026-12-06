@@ -28,13 +28,6 @@ const Files=React.lazy(loadFiles);
 const MediaActivitySummary=React.lazy(loadMedia);
 const CodingUploads=React.lazy(loadCodingUploads);
 
-const libraryStyles=[
-  new URL('../../library.css?no-inline',import.meta.url).href,
-  new URL('../../library-final.css?no-inline',import.meta.url).href,
-  new URL('../../special-materials-final.css?no-inline',import.meta.url).href,
-];
-function PageStyles(){return <>{libraryStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
-
 function ActivityCollection({api,range,revision,rangeSelectionKey}:CollectionProps){
   const continuity=rangeSelectionKey===undefined?undefined:JSON.stringify([rangeSelectionKey,range.deviceId]);
   const activity=useResource<Activity>(api,'/api/activity'+queryString(range),undefined,revision,continuity);
@@ -65,7 +58,7 @@ export const pages:PageEntry[]=[
     featureId:'mote.library',
     preload:preload(loadArchive),
     render:({api,devices,activity,onOpen,onPage,range,rangeSelectionKey,archiveTab,setArchiveTab,timelineRevision,refresh}:PageProps)=>
-      <><PageStyles/><Archive onChanged={refresh} tab={archiveTab} setTab={setArchiveTab} api={api} devices={devices} range={range} rangeSelectionKey={rangeSelectionKey} activity={activity} revision={timelineRevision} onOpen={onOpen} onPage={onPage}/></>,
+      <Archive onChanged={refresh} tab={archiveTab} setTab={setArchiveTab} api={api} devices={devices} range={range} rangeSelectionKey={rangeSelectionKey} activity={activity} revision={timelineRevision} onOpen={onOpen} onPage={onPage}/>,
   },
 ];
 

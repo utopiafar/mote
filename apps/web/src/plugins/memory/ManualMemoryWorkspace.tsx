@@ -16,7 +16,6 @@ import {MemoryIntegration,type IntegrationCandidate} from '../../MemoryIntegrati
 import type {MemoryRecipeRef} from '../../memory-recipes';
 import type {Material} from '../../Materials';
 import { Loading } from '../../Loading';
-export function installMemoryWorkspaceStyles(){if(document.querySelector('link[data-mote-memory-workspace]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('../../memory-workspace-final.css?no-inline',import.meta.url).href;link.dataset.moteMemoryWorkspace='';document.head.append(link);}
 
 export type MemoryWorkLaunch={api:Api;token:number|string;kind:'extract'|'integrate'|'current';choice?:ExtractionChoice;candidate?:IntegrationCandidate;jobId?:string};
 type Scope={kind:'range';after:string;before:string;deviceId?:string;sourceId?:string}|{kind:'source';choice:ExtractionChoice};

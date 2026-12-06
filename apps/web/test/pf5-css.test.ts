@@ -91,16 +91,23 @@ test('PF5-01 retired classes are detected in selector lists, CSS escapes and sco
   ]);
 });
 
-test('PF5-02 the shell imports the base and loads one chat stylesheet on demand', () => {
+test('PF5-02 the shell imports the base and loads chat and workspace stylesheets on demand', () => {
+  assert.deepEqual([...stylesheets].sort(), ['chat-page.css', 'design-tokens.css', 'styles.css', 'workspace.css']);
   const main = read('main.tsx');
   const styleImports = [...main.matchAll(/^import\s+['"]([^'"]+\.css)['"];?$/gm)].map(match => match[1]);
   assert.deepEqual(styleImports, ['./styles.css']);
   assert.deepEqual(imports(read('styles.css')), ['./design-tokens.css']);
   assert.match(main, /await import\('\.\/chat-page\.css'\)/);
   assert.match(main, /page==='ask'&&status&&<ChatStyles\/>/);
-  assert.match(main, /await import\('\.\/settings-surface\.css'\)/);
-  assert.match(main, /settingsContext&&<SettingsSurfaceStyles\/>/);
-  assert.deepEqual(imports(read(chatStylesheet)), ['./conversation-final.css', './plugins/ask/chat.css']);
+  assert.match(main, /await import\('\.\/workspace\.css'\)/);
+  assert.match(main, /<WorkspaceStyles\/>/);
+  assert.deepEqual(imports(read(chatStylesheet)), []);
+  assert.deepEqual(imports(read('workspace.css')), []);
+  for (const file of sourceFiles.filter(name => /\.[cm]?tsx?$/.test(name))) {
+    const text = read(file);
+    assert.doesNotMatch(text, /\.css\?no-inline/, `${file} must not use ad-hoc ?no-inline CSS links`);
+    assert.doesNotMatch(text, /rel\s*=\s*['"]stylesheet['"]/, `${file} must not inject runtime stylesheet links`);
+  }
 });
 
 test('PF5-02 selectors in the base belong to the shell and shared components', () => {
@@ -143,46 +150,43 @@ test('PF5-02 shared classes cannot bring page-only variants or conditions into t
   ]);
 });
 
-test('PF5-02 page selectors live with the stylesheet loaded by their surfaces', () => {
-  const sources = read('plugins/sources/Sources.tsx');
-  assert.match(sources, /sourceWorkspaceStyleHref=new URL\('\.\.\/\.\.\/source-workspace\.css\?no-inline'/);
-  assert.match(sources, /mode==='library'&&<link rel="stylesheet" href=\{sourceWorkspaceStyleHref\}/);
-  const pageStyles = {
-    'activity-final.css': ['.activity-detail .page-heading h1', '.settings-heading'],
-    'discovery-final.css': ['.insight-automatic-dialog .conversation-dialog', '.report-top-tools .report-more-menu',
-      ':where(.insight-report) .run-details pre', ':where(.final-insights) .field-label>select',
-      '.report-more-menu>[role=menuitemradio]', '.report-more-menu>[role=menuitemradio]:hover',
-      '.report-more-menu>[role=menuitemradio]:focus-visible', '.report-view-check',
-      '.report-more-menu>[aria-checked=true]>.report-view-check'],
-    'discovery-ui.css': ['.discovery-inline-guidance .text-button'],
-    'home-search-questions.css': ['.search-workspace .library-record'],
-    'imports-final.css': [':where(.final-imports) .workflow-line>svg', ':where(.final-imports) .file-row>svg',
-      ':where(.final-imports) .field-label>input',
-      ':where(.final-imports) .file-row>span:not(.archived-download)'],
-    'library.css': ['.capture-card', '.library-record', '.material-reader-ask'],
-    'library-final.css': [':where(.library-archive) .source-toolbar select'],
-    'material-processing.css': ['.policy-card summary'],
-    'memory-presentation.css': ['.memory-actions', '.execution-queue-overview p'],
-    'model-settings.css': ['.model-settings-fields', '.model-settings-editor .preference-field textarea'],
-    'notes.css': ['.notes-grid', '.notes-history'],
-    'owner-maintenance.css': ['.log-pagination', '.diagnostics-panel', '.transfer-panel input.hidden'],
-    'owner-question-final.css': ['.conversation-item.active'],
-    'plugin-center.css': ['.feature-inventory code', '.provider-list'],
-    'processing.css': ['.processing-list', '.processing-row'],
-    'recording-final.css': ['.file-detail.recording-view', '.recording-dialog', '.recording-raw-line', '.file-diarization-selection'],
-    'settings-surface.css': ['.settings-surface .panel'],
-    'settings-ui.css': ['.content[data-page=about]', '.final-settings-directory .settings-directory-group', '.settings-directory-rows>button', '.settings-heading', '.settings-locations', '.settings-destinations', '.web-preferences select', '.preference-toggle input:checked'],
-    'source-connectors-final.css': ['.lark-settings', '.lark-range'],
-    'source-final.css': ['.source-final-originals .source-item .badge',
-      '.source-final-originals .source-item .metadata-details'],
-    'source-workspace.css': ['.connections', '.sources-page .source-item form'],
-  };
-  for (const [file, required] of Object.entries(pageStyles)) {
-    const owned = new Set(selectors(read(file)));
-    for (const selector of required) assert.ok(owned.has(selector), `${file}: ${selector}`);
-  }
-  assert.ok(selectors(read('library.css')).some(selector => selector.startsWith('.library-archive:has(')));
-  assert.match(read('discovery-final.css'), /@media\s*\(pointer:coarse\)\s*\{\s*\.report-more-menu>\[role=menuitemradio\]\s*\{min-height:44px\}/);
+test('PF5-02 page selectors live in the consolidated workspace stylesheet', () => {
+  const workspace = read('workspace.css');
+  const owned = new Set(selectors(workspace));
+  const requiredSelectors = [
+    '.activity-detail .page-heading h1', '.settings-heading',
+    '.insight-automatic-dialog .conversation-dialog', '.report-top-tools .report-more-menu',
+    ':where(.insight-report) .run-details pre', ':where(.final-insights) .field-label>select',
+    '.report-more-menu>[role=menuitemradio]', '.report-more-menu>[role=menuitemradio]:hover',
+    '.report-more-menu>[role=menuitemradio]:focus-visible', '.report-view-check',
+    '.report-more-menu>[aria-checked=true]>.report-view-check',
+    '.discovery-inline-guidance .text-button',
+    '.search-workspace .library-record',
+    ':where(.final-imports) .workflow-line>svg', ':where(.final-imports) .file-row>svg',
+    ':where(.final-imports) .field-label>input',
+    ':where(.final-imports) .file-row>span:not(.archived-download)',
+    '.capture-card', '.library-record', '.material-reader-ask',
+    ':where(.library-archive) .source-toolbar select',
+    '.policy-card summary',
+    '.memory-actions', '.execution-queue-overview p',
+    '.model-settings-fields', '.model-settings-editor .preference-field textarea',
+    '.notes-grid', '.notes-history',
+    '.log-pagination', '.diagnostics-panel', '.transfer-panel input.hidden',
+    '.conversation-item.active',
+    '.feature-inventory code', '.provider-list',
+    '.processing-list', '.processing-row',
+    '.file-detail.recording-view', '.recording-dialog', '.recording-raw-line', '.file-diarization-selection',
+    '.settings-surface .panel',
+    '.content[data-page=about]', '.final-settings-directory .settings-directory-group',
+    '.settings-directory-rows>button', '.settings-locations', '.settings-destinations',
+    '.web-preferences select', '.preference-toggle input:checked',
+    '.lark-settings', '.lark-range',
+    '.source-final-originals .source-item .badge', '.source-final-originals .source-item .metadata-details',
+    '.connections', '.sources-page .source-item form',
+  ];
+  for (const selector of requiredSelectors) assert.ok(owned.has(selector), `workspace.css: ${selector}`);
+  assert.ok(selectors(workspace).some(selector => selector.startsWith('.library-archive:has(')));
+  assert.match(workspace, /@media\s*\(pointer:coarse\)\s*\{\s*\.report-more-menu>\[role=menuitemradio\]\s*\{min-height:44px\}/);
   const shared = new Set(selectors(read('styles.css')));
   for (const selector of ['.report-more-menu', '.reader-menu [role=menuitem]', '.conversation-dialog-backdrop', '.model-selector']) {
     assert.ok(shared.has(selector), `styles.css: ${selector}`);

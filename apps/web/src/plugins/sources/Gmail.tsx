@@ -2,12 +2,11 @@ import {ChevronRight} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
 import {ApiError,type Api} from '../../api';
-import {connectorFailure,useSourceConnectorStyle} from '../../source-connectors-ui';
+import {connectorFailure} from '../../source-connectors-ui';
 import {SourceDisconnectReview} from './SourceDisconnectReview';
 import { LoadingText } from '../../Loading';
 type Status={configured:boolean;connected:boolean;account?:string;state:string;hasMore:boolean;code?:string};
 export function Gmail({api,refresh,initiallyOpen=false}:{api:Api;refresh:()=>Promise<void>;initiallyOpen?:boolean}){
- useSourceConnectorStyle();
  const [status,setStatus]=useState<Status>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[url,setUrl]=useState(''),[message,setMessage]=useState(''),[disconnecting,setDisconnecting]=useState(false);
  const owner=useRef(api);owner.current=api;const scope=useRef(new AbortController());
  const current=(signal:AbortSignal)=>owner.current===api&&!signal.aborted;

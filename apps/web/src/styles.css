@@ -1749,7 +1749,6 @@ input[type=file]::file-selector-button:hover { background:var(--mote-tint); }
 .evidence-text>.muted { margin:0 0 var(--mote-space-item); font-size:var(--mote-font-support); line-height:1.6; }
 .evidence-text .evidence-body-heading { margin:var(--mote-space-item) 0 var(--mote-space-inline); font:600 var(--mote-font-row)/1.6 var(--mote-font); color:var(--mote-muted); }
 .evidence-text pre { margin:0 0 var(--mote-space-item); color:var(--mote-ink); }
-.evidence-passage { background:color-mix(in srgb, #e8ae2c 32%, var(--mote-surface)); color:var(--mote-ink); border-radius:2px; box-decoration-break:clone; }
 .evidence-processing-help { border-top:var(--mote-border-width) solid var(--mote-divider); font-size:var(--mote-font-support); color:var(--mote-muted); }
 .evidence-processing-help>summary { min-height:var(--mote-control-height); padding-block:var(--mote-space-item); cursor:pointer; }
 .evidence-processing-help>p { margin:0 0 var(--mote-space-item); line-height:1.6; }

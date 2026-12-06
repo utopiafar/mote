@@ -63,8 +63,5 @@ export function AgentAccessPage(props:PageProps){
     plugin.activate();
     return()=>plugin.deactivate();
   },[plugin]);
-  return <><AgentStyles/><AgentAccessContext.Provider value={plugin.context}><AgentInspector api={props.api} onOpen={props.onOpen} devices={props.devices}/></AgentAccessContext.Provider></>;
+  return <AgentAccessContext.Provider value={plugin.context}><AgentInspector api={props.api} onOpen={props.onOpen} devices={props.devices}/></AgentAccessContext.Provider>;
 }
-
-const agentStyles=new URL('../../agent-final.css?no-inline',import.meta.url).href;
-function AgentStyles(){return <link rel="stylesheet" href={agentStyles} precedence="default"/>;}

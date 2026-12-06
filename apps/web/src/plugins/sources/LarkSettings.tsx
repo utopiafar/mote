@@ -1,4 +1,4 @@
-import {useSourceConnectorStyle,useConnectorDraft,connectorFailure} from '../../source-connectors-ui';
+import {useConnectorDraft,connectorFailure} from '../../source-connectors-ui';
 import {useResource} from '../../useResource';
 import {readResource,resources} from '../../resource-cache';
 import {ApiError} from '../../api';
@@ -56,7 +56,7 @@ export function LarkJobStatus({job}:{job:LarkJob}){
 }
 export function LarkSettings(props:{api:Api;onSources:()=>void}){return <BundledConnector api={props.api} id="lark"><LarkSettingsContent {...props}/></BundledConnector>;}
 function LarkSettingsContent({api,onSources}:{api:Api;onSources:()=>void}){
- useSourceConnectorStyle();const preparation=useRef<HTMLDetailsElement>(null);const [draftDirty,setDraftDirty]=useConnectorDraft(api,'lark.dirty',false);
+ const preparation=useRef<HTMLDetailsElement>(null);const [draftDirty,setDraftDirty]=useConnectorDraft(api,'lark.dirty',false);
  const [status,setStatus]=useState<LarkStatus>(),[selection,setSelection]=useConnectorDraft<LarkSelection>(api,'lark.selection',emptySelection),[documents,setDocuments]=useConnectorDraft(api,'lark.documents',''),[folders,setFolders]=useConnectorDraft(api,'lark.folders',''),[wikiRoots,setWikiRoots]=useConnectorDraft(api,'lark.wikiRoots',''),[excludedDocuments,setExcludedDocuments]=useConnectorDraft(api,'lark.excludedDocuments',''),[calendars,setCalendars]=useState<LarkCalendar[]>([]),[calendarLoaded,setCalendarLoaded]=useState(false);
  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[appId,setAppId]=useState(''),[secret,setSecret]=useState(''),[brand,setBrand]=useState<'feishu'|'lark'>('feishu'),[disconnecting,setDisconnecting]=useState(false);
  const alive=useRef(true),dirty=useRef(draftDirty),wasConnected=useRef(false);

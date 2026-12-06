@@ -36,7 +36,6 @@ function Coverage({label,value}:{label:string;value:FileCoverage}){
 }
 
 export function FileStatus({api,status,historical=false}:{api:Api;status:ReturnType<typeof useFileStatus>;historical?:boolean}){
- useEffect(()=>{if(document.head.querySelector('link[data-mote-file-status]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('../../file-status.css',import.meta.url).href;link.dataset.moteFileStatus='true';document.head.append(link);},[]);
  const {view,error,current,supports}=status;
  if(error!==undefined)return <section className="file-status"><p role="alert">{errorMessage(error)} <button className="text-button" onClick={status.refresh}>{moteText('重新读取')}</button></p></section>;
  if(!view)return <section className="file-status"><p role="status">{moteText('正在读取文件状态…')}</p></section>;
