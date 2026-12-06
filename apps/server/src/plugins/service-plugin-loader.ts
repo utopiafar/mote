@@ -4,6 +4,7 @@ import type {PluginManifest} from '../plugin-release.js';
 import type {ConnectorManifest} from '../connectors/registry.js';
 import {StoreError} from '../evidence-store.js';
 import type {Plugin} from '@deepseek-ai/cordis';
+import {validateCliRuntimeDriver,type CliRuntimeDriver} from '@mote/agent';
 
 /** Load a trusted installed service package entry. Official packages have host
  * privileges; the installer never runs npm/shell lifecycle scripts. */
@@ -52,25 +53,33 @@ export function outboundExportFromModule(module: Record<string, unknown>): Outbo
   return Object.freeze({apiVersion: 1, id: value.id, format: Object.freeze({extension: 'md', frontmatter: format.frontmatter, folder: format.folder})});
 }
 
+export const isAgentRuntimeCapability=(id:string)=>id==='agent.runtime'||id.startsWith('agent.runtime.');
+export function cliDriverFromModule(module:Record<string,unknown>):CliRuntimeDriver {
+  const candidate=module.cliRuntimeDriver??module.default;
+  try{return validateCliRuntimeDriver(candidate);}
+  catch(error){throw new StoreError(error instanceof Error?error.message:'Service package has no valid CLI runtime driver export',422);}
+}
+
 /** Surfaces this Central host can activate for service-runtime packages. */
 export function servicePackageSurfaces(manifest: PluginManifest) {
   const surfaces = new Set((manifest.contributions ?? []).map(contribution => contribution.surface));
   return {
     ingress: surfaces.has('ingress'),
     processing: surfaces.has('processing'),
+    agent: surfaces.has('agent'),
   };
 }
 
 export function unsupportedServiceContributions(manifest: PluginManifest) {
   return (manifest.contributions ?? []).filter(
-    declaration => !['ingress', 'processing'].includes(declaration.surface) || declaration.runtime !== 'service',
+    declaration => !['ingress', 'processing', 'agent'].includes(declaration.surface) || declaration.runtime !== 'service',
   );
 }
 
 export function assertServicePackageSupported(manifest: PluginManifest) {
   if (manifest.runtime !== 'service') return;
   const surfaces = servicePackageSurfaces(manifest);
-  if ((!surfaces.ingress && !surfaces.processing) || unsupportedServiceContributions(manifest).length > 0) {
+  if ((!surfaces.ingress && !surfaces.processing && !surfaces.agent) || unsupportedServiceContributions(manifest).length > 0) {
     throw new StoreError('This release requires a service runtime that this host does not provide', 422);
   }
 }

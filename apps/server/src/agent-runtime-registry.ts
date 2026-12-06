@@ -12,12 +12,14 @@ import {createAgentModelHost} from './agent-model-host.js';
 import {agentModelConnection} from './model-authorization-host.js';
 import type {PreparedModelSettings} from './model-settings.js';
 import type {ProviderAdmission} from './provider-admission.js';
+import type {PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import type {ModelRequestBudget,QueryAgent,QueryRunLease} from './query-agent.js';
 import {StoreError} from './evidence-store.js';
 import type {UsageStatistics} from './usage-statistics.js';
 
 export interface AgentRuntimeRegistryDependencies {
   readonly codex:AgentOptions['codex'];
+  readonly cliRuntimeHost?:Pick<PluginCliRuntimeHost,'resolve'>;
   /** Trusted build adapter only; settings never choose executable code. */
   readonly createModelAgent?:ModelAgentFactory;
   readonly authorization:Pick<BackgroundModelAuthorization,'assertCurrent'>;
@@ -196,13 +198,48 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
     return pending;
   }
 
+  private createLiveCliPluginAgent(settings:ModelSettings,reader:ContextReader,host:ReturnType<typeof createAgentModelHost>):QueryAgent {
+    const cliHost=this.dependencies.cliRuntimeHost,codex=this.dependencies.codex;
+    const activeRuns=new Set<QueryAgent>();
+    let closed=false;
+    const resolveLive=()=>{
+      if(closed||!settings.model?.trim()||!settings.pluginInstanceId)return undefined;
+      return cliHost?.resolve(settings.pluginInstanceId);
+    };
+    return {
+      get configured(){return Boolean(resolveLive());},
+      async query(input,lease){
+        const resolved=resolveLive();
+        if(!resolved)throw new AgentNotConfiguredError();
+        const opKey=input.traceContext?.operationId??input.traceContext?.jobId;
+        const signal=input.signal?AbortSignal.any([input.signal,resolved.binding.signal!]):resolved.binding.signal;
+        return resolved.gate.run(async()=>{
+          resolved.binding.assertCurrent?.();
+          const inner=await createModelAgent(settings,reader,codex,host.runModel,host.authorizeModelRequest,resolved.binding);
+          activeRuns.add(inner);
+          try{return await inner.query({...input,signal},lease);}
+          finally{activeRuns.delete(inner);await inner.close();}
+        },signal,opKey);
+      },
+      async close(){
+        closed=true;
+        await Promise.allSettled([...activeRuns].map(agent=>agent.close()));
+        activeRuns.clear();
+      },
+    };
+  }
+
   private async create(settings:ModelSettings,reader:ContextReader,identity:ModelAgentIdentity,budget?:ModelRequestBudget){
     const d=this.dependencies,connection=agentModelConnection(identity,settings);
     // Only request capacity can vary. The exact authorized model and host
     // connection remain the same for admission and each physical request.
     const runtimeSettings=budget?{...settings,maxTokens:budget.maxTokens,contextWindow:budget.contextWindow}:settings;
     const host=createAgentModelHost(settings,connection,d);
-    const inner=await (d.createModelAgent?d.createModelAgent(runtimeSettings,reader,host,identity):createModelAgent(runtimeSettings,reader,d.codex,host.runModel,host.authorizeModelRequest));
+    const inner=await (d.createModelAgent
+      ?d.createModelAgent(runtimeSettings,reader,host,identity)
+      :runtimeSettings.protocol==='cli-plugin'
+        ?Promise.resolve(this.createLiveCliPluginAgent(runtimeSettings,reader,host))
+        :createModelAgent(runtimeSettings,reader,d.codex,host.runModel,host.authorizeModelRequest));
     if(this.shuttingDown||this.isClosed){
       const primary=new StoreError('Agent runtime registry is closed',503);
       try{await inner.close();}catch(cleanup){this.lateCleanupErrors.push(cleanup);throw new AggregateError([primary,cleanup],'Agent startup was stopped and cleanup failed',{cause:primary});}

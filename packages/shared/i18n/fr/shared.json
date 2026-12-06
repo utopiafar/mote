@@ -1189,5 +1189,7 @@
   "更新访问被拒绝。检查网络和发布权限。": "Le serveur de mise à jour a refusé l'accès. Vérifiez la passerelle réseau ou les autorisations d'accès aux ressources de publication.",
   "网页地址未获中央允许。检查公开地址和反向代理。": "Le nœud central a refusé l'origine de cette page. Vérifiez l'URL publique et la configuration du proxy inverse.",
   "入口无法连接中央（502）。检查中央和转发配置。": "La passerelle ne peut pas joindre le service central (502). Vérifiez l'état du nœud et la configuration de redirection de la passerelle.",
-  "入口响应超时（524）。查看节点诊断。": "La passerelle a dépassé le délai d'attente du service (524). Consultez les diagnostics du nœud ; les requêtes de modèle lentes peuvent dépasser le délai du proxy."
+  "入口响应超时（524）。查看节点诊断。": "La passerelle a dépassé le délai d'attente du service (524). Consultez les diagnostics du nœud ; les requêtes de modèle lentes peuvent dépasser le délai du proxy.",
+  "本机 CLI 插件": "Extension CLI locale",
+  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Exécute l’inférence via une extension Coding Agent CLI locale activée sans transférer les identifiants."
 }

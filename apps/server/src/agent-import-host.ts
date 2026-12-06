@@ -13,6 +13,7 @@ import type {ImportPreparation,ImportPreparationResult} from './imports.js';
 import type {ModelSettingsStore} from './model-settings.js';
 import {agentModelConnection} from './model-authorization-host.js';
 import type {ProviderAdmission} from './provider-admission.js';
+import type {PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import {StoreError} from './evidence-store.js';
 
 export type {ImportCapability};
@@ -25,6 +26,7 @@ export interface AgentImportHostDependencies {
   readonly authorizeModelRequest:NonNullable<AgentOptions['authorizeModelRequest']>;
   readonly runModelFor:(settings:ModelSettings,connection?:ModelConnection)=>NonNullable<AgentOptions['runModel']>;
   readonly codex:AgentOptions['codex'];
+  readonly cliRuntimeHost?:Pick<PluginCliRuntimeHost,'resolve'>;
   readonly admittedUsage:AdmittedUsageMeter;
   readonly agentGate:Pick<ConcurrencyGate,'run'>;
   readonly modelOperation:Pick<AsyncLocalStorage<string>,'run'>;
@@ -55,6 +57,10 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
     const selected=dependencies.modelSettings.select('import');
     if(!dependencies.agent.configuredFor(selected.id))throw new AgentNotConfiguredError();
     const settings=selected.settings,connection=agentModelConnection({kind:'profile',id:selected.id},settings);
+    const cliResolved=settings.protocol==='cli-plugin'
+      ?(settings.pluginInstanceId?dependencies.cliRuntimeHost?.resolve(settings.pluginInstanceId):undefined)
+      :undefined;
+    if(settings.protocol==='cli-plugin'&&!cliResolved)throw new AgentNotConfiguredError();
     const prepared=await prepareImportInput(input);
     if(closed)throw new StoreError('Import host is closed',503);
     input.signal?.throwIfAborted();
@@ -63,26 +69,30 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
     const operationId=input.operationId??'import:'+randomUUID();
     const meter=dependencies.admittedUsage(settings.provider,settings.model,'document-import',{agentId:'document-import',moduleId:'imports',skillId:'document-import',operationId});
     let runtime:ImportCapability|undefined;
+    const effectiveSignal=cliResolved?.binding.signal
+      ?(input.signal?AbortSignal.any([input.signal,cliResolved.binding.signal]):cliResolved.binding.signal)
+      :input.signal;
     const abort=()=>{void runtime?.close();};
-    input.signal?.addEventListener('abort',abort,{once:true});
+    effectiveSignal?.addEventListener('abort',abort,{once:true});
     try{
-      runtime=createCapability({...settings,codex:dependencies.codex,runModel:dependencies.runModelFor(settings,connection),
+      runtime=createCapability({...settings,codex:dependencies.codex,...(cliResolved?{cliRuntime:cliResolved.binding}:{}),runModel:dependencies.runModelFor(settings,connection),
         authorizeModelRequest:()=>{lease();dependencies.authorizeModelRequest();}});
       active.add(runtime);
       const {signal:_signal,operationId:_operationId,...preparedRequest}=prepared;
       const request:ImportAgentInput={...preparedRequest,modelSessionId:operationId,
         onOpenCodeUsage:(usage,runId)=>dependencies.diagnostics?.record('agent.opencode_request_usage',{...usage,runId,operationId,operation:'import'})};
+      const runImport=()=>dependencies.providerAdmission.run(settings,()=>runtime!.prepare({...request,language:requestLocale.getStore()??'zh-CN'},
+        dependencies.observeImport?event=>dependencies.observeImport!(input.workspace,event):undefined,usage=>meter.update(usage)));
       const result=await meter.run(()=>dependencies.agentGate.run(()=>dependencies.modelOperation.run(operationId,
-        ()=>dependencies.providerAdmission.run(settings,()=>runtime!.prepare({...request,language:requestLocale.getStore()??'zh-CN'},
-          dependencies.observeImport?event=>dependencies.observeImport!(input.workspace,event):undefined,usage=>meter.update(usage)))),
-      input.signal,input.operationId));
+        ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId):runImport()),
+      effectiveSignal,input.operationId));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.
-      input.signal?.throwIfAborted();lease();meter.completed();
+      effectiveSignal?.throwIfAborted();lease();meter.completed();
       return result;
     }catch(error){meter.failed(error);throw error;}
     finally{
-      input.signal?.removeEventListener('abort',abort);
+      effectiveSignal?.removeEventListener('abort',abort);
       try{await runtime?.close();}finally{if(runtime)active.delete(runtime);}
     }
   }

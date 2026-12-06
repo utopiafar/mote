@@ -17,6 +17,8 @@ import {runtimeService, type RuntimeCapabilities, type RuntimeToolCall, type Run
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
 import {DSH_RUNTIME_ID, dshRuntimePlugin, dshModelConfigured, prepareDshRun, DshProfileError, type DshModelAdapter, type NativeDshAssemblyBinding} from './runtime/dsh/provider.js';
 import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
+import {cliRuntimeId, cliRuntimePlugin, createCliImportAgent, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
+import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {contextToolPayload} from './runtime/dsh/context-plugin.js';
 import {ContextToolError} from './tool-errors.js';
 import {codexImageMetadata, type ImagePayload} from './tools/image-result.js';
@@ -51,7 +53,7 @@ export interface OfficialAgentRuntimeDescriptor {
   readonly profile: {readonly id: string; readonly name: string};
   readonly capabilities: RuntimeCapabilities;
   readonly configured: (options: AgentOptions) => boolean;
-  readonly modelAdapter: (options: AgentOptions) => DshModelAdapter | CodexModelAdapter;
+  readonly modelAdapter: (options: AgentOptions) => DshModelAdapter | CodexModelAdapter | CliModelAdapter;
   readonly modelSettings: (options: AgentOptions) => ModelProfile['settings'];
   readonly launch: (options: AgentOptions) => TrustedRuntimeLaunch | undefined;
   /** Codex has no child trace channel; DSH emits its own runtime events. */
@@ -105,6 +107,59 @@ function codexAdapter(options: AgentOptions): CodexModelAdapter {
 function codexLaunch(options: AgentOptions): TrustedRuntimeLaunch | undefined {
   const launch = Object.fromEntries(Object.entries({executable: options.codex?.executable, home: options.codex?.home}).filter(([, value]) => value !== undefined));
   return Object.keys(launch).length ? launch as TrustedRuntimeLaunch : undefined;
+}
+
+function cliAdapter(options: AgentOptions): CliModelAdapter {
+  return {
+    model: options.model,
+    contextWindow: options.contextWindow,
+    maxTokens: options.maxTokens,
+    reasoningEffort: options.reasoningEffort,
+    agentTimeoutMs: options.agentTimeoutMs,
+    pluginInstanceId: options.pluginInstanceId,
+    ...(options.authorizeModelRequest ? {authorizeModelRequest: options.authorizeModelRequest} : {}),
+  };
+}
+
+function createCliOfficialRuntimeDescriptor(binding: CliRuntimeBinding): OfficialAgentRuntimeDescriptor {
+  const id = cliRuntimeId(binding.instanceId);
+  return Object.freeze<OfficialAgentRuntimeDescriptor>({
+    id,
+    version: '1.0.0',
+    profile: {id: `cli-plugin-${binding.instanceId}`, name: binding.driver.name},
+    capabilities: Object.freeze({
+      modelTransports: ['cli-plugin'],
+      taskKinds: ['query'],
+      tools: binding.driver.capabilities.tools,
+      images: binding.driver.capabilities.images,
+      importWorkspace: false,
+      hostDelegation: true,
+      nativeDelegation: false,
+      recovery: 'same-process',
+      replacement: 'hot',
+    }),
+    configured: options => Boolean(options.model?.trim() && binding && !binding.signal?.aborted),
+    modelAdapter: cliAdapter,
+    modelSettings: options => ({
+      provider: options.provider ?? 'cli-plugin',
+      protocol: 'cli-plugin',
+      baseUrl: '',
+      model: options.model!,
+      pluginInstanceId: binding.instanceId,
+      apiKey: '',
+      headers: {},
+      extraBody: {},
+      allowUnauthenticatedLocal: false,
+      reasoningEffort: options.reasoningEffort ?? 'auto',
+      maxTokens: options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS,
+      modelRequestTimeoutMs: null,
+      agentTimeoutMs: options.agentTimeoutMs ?? null,
+    }),
+    launch: () => undefined,
+    emitHostToolTrace: true,
+    plugin: (identity, published) => cliRuntimePlugin(identity, binding, published),
+    prepare: (selection, dependencies, assembly) => prepareCliRun(id, selection, dependencies, assembly),
+  });
 }
 
 export const DSH_OFFICIAL_RUNTIME: OfficialAgentRuntimeDescriptor = Object.freeze<OfficialAgentRuntimeDescriptor>({
@@ -227,7 +282,7 @@ function selectOfficialRuntime(runtimes: readonly OfficialAgentRuntimeDescriptor
 class AgentClosedError extends Error { constructor() { super('Agent is closed'); } }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 // Private fixed-configuration adapter; the dynamic model plugin/transaction is A10/A09.
-const fixedModelService: ServiceContract<DshModelAdapter | CodexModelAdapter> = {id: 'mote.agent.fixed-model', apiVersion: '1'};
+const fixedModelService: ServiceContract<DshModelAdapter | CodexModelAdapter | CliModelAdapter> = {id: 'mote.agent.fixed-model', apiVersion: '1'};
 
 /** Public fixed-settings facade. The official composition installs every
  * registered runtime and resolves one by its declared model transport. */
@@ -246,10 +301,20 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
 } {
   const composition = resolveOfficialAgentComposition(selection);
   if (!composition.available) throw new OfficialCompositionUnavailableError(composition.missing, composition.reason);
-  const runtimes = composition.runtimes;
+  const cliRuntimeDescriptor = original.protocol === 'cli-plugin' && original.cliRuntime
+    ? createCliOfficialRuntimeDescriptor(original.cliRuntime)
+    : undefined;
+  const runtimes = cliRuntimeDescriptor ? [...composition.runtimes, cliRuntimeDescriptor] : composition.runtimes;
   validateModelOptions(original);
   const native = original.nativeDsh;
   const options = {...original, ...(native === undefined ? {} : {nativeDsh: typeof native === 'function' ? native : detachedNativeDsh(native)}), headers: original.headers && {...original.headers}, extraBody: original.extraBody && structuredClone(original.extraBody)};
+  if (options.protocol === 'cli-plugin' && !cliRuntimeDescriptor) {
+    return {
+      configured: false,
+      async query() { throw new AgentNotConfiguredError(); },
+      async close() {},
+    };
+  }
   const selectedRuntime = selectOfficialRuntime(runtimes, options);
   if (native && typeof native !== 'function' && selectedRuntime.id !== DSH_RUNTIME_ID) throw new DshProfileError('dsh_profile_invalid');
   const modelAdapter = selectedRuntime.modelAdapter(options);
@@ -503,6 +568,10 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
 export function createOfficialImportAgent(options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch, selection: OfficialAgentCompositionSelection = {}): ImportCapability {
   const composition = resolveOfficialAgentComposition(selection);
   if (!composition.available) throw new OfficialCompositionUnavailableError(composition.missing, composition.reason);
+  if (options.protocol === 'cli-plugin') {
+    if (!options.cliRuntime) throw new AgentNotConfiguredError();
+    return createCliImportAgent(options, options.cliRuntime);
+  }
   return createRegisteredImportAgent(options, prepareLaunch);
 }
 

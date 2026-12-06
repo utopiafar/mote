@@ -1189,5 +1189,7 @@
   "更新访问被拒绝。检查网络和发布权限。": "The update server denied access. Check the network gateway or release resource permissions.",
   "网页地址未获中央允许。检查公开地址和反向代理。": "The central node rejected this page origin. Check the public URL and reverse proxy configuration.",
   "入口无法连接中央（502）。检查中央和转发配置。": "The gateway cannot reach the central service (502). Check the node status and gateway forwarding configuration.",
-  "入口响应超时（524）。查看节点诊断。": "Gateway timed out waiting for the service (524). Check node diagnostics; slow model requests may exceed the proxy timeout."
+  "入口响应超时（524）。查看节点诊断。": "Gateway timed out waiting for the service (524). Check node diagnostics; slow model requests may exceed the proxy timeout.",
+  "本机 CLI 插件": "Local CLI plugin",
+  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Run inference through an enabled local Coding Agent CLI plugin without forwarding login credentials."
 }

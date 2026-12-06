@@ -21,6 +21,7 @@ import {agentModelConnection} from '../model-authorization-host.js';
 import {testModelConnection,type ModelAgentFactory,type ModelAgentIdentity} from '../model-agent.js';
 import type {AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';
 import {createAgentRuntimeServices} from '../plugins/agent-runtime.js';
+import type {PluginCliRuntimeHost} from '../plugins/cli-runtime-host.js';
 
 export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDependencies,'codex'|'archiveImagesEnabled'|'retainSnapshot'|'releaseSnapshot'|'agentStarted'|'recordTiming'|'agentGate'|'interactiveGate'> {
   readonly bootstrap:ConfigurationBootstrap;
@@ -43,6 +44,7 @@ export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDepe
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'manual'>;
   readonly queryAccounting:AsyncLocalStorage<{agentStarted:()=>void;modelQueued:()=>void;modelStarted:()=>void}>;
   readonly allowQueryImages:()=>boolean;
+  readonly cliRuntimeHost?:PluginCliRuntimeHost;
   readonly agent?:QueryAgent;
 }
 
@@ -53,7 +55,7 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
     agentGate:dependencies.agentGate,llmGate:dependencies.llmGate,interactiveGate:dependencies.interactiveGate,interactiveModelGate:dependencies.interactiveModelGate,
     onCloseError:()=>diagnostics.record('agent.failed',{category:'internal'},'error'),
     registry:{
-      createModelAgent:dependencies.createModelAgent,authorization:dependencies.authorization,admission:dependencies.admission,
+      createModelAgent:dependencies.createModelAgent,cliRuntimeHost:dependencies.cliRuntimeHost,authorization:dependencies.authorization,admission:dependencies.admission,
       runModelFor:dependencies.runModelFor,authorizeModelRequest:dependencies.authorizeModelRequest,assertPurpose:dependencies.assertPurpose,assertEvidence:dependencies.assertEvidence,assertEvidenceAsync:dependencies.assertEvidenceAsync,pinEvidence:dependencies.pinEvidence,
       modelContext:dependencies.modelContext,modelOperation:dependencies.modelOperation,archiveImagesEnabled:dependencies.allowQueryImages,
       agentStarted:()=>dependencies.queryAccounting.getStore()?.agentStarted(),
@@ -72,6 +74,10 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
   let initialAgent=dependencies.agent?runtime.wrap(dependencies.agent,dependencies.configService.current(modelsConfigDomain).deployment,{kind:'profile',id:DEPLOYMENT_MODEL_PROFILE_ID}):undefined;
   await dependencies.configurationPlatform.bindModels({
     codex,
+    ...(dependencies.cliRuntimeHost?{
+      cliRuntimes:()=>dependencies.cliRuntimeHost!.listActive(),
+      cliModels:instanceId=>dependencies.cliRuntimeHost!.listModels(instanceId),
+    }:{}),
     prepare:async (_settings,profiles,defaultProfileId)=>{
       const initial=initialAgent;initialAgent=undefined;
       return runtime.prepareModels(profiles,dependencies.reader,{defaultProfileId,initialAgent:initial});

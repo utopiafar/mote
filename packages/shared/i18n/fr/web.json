@@ -3081,5 +3081,17 @@
   "重试失败": "Échec de la relance",
   "个人记忆 · 复核": "Mémoire personnelle · Révision",
   "日常事件 · 复核": "Événements quotidiens · Révision",
-  "直接提取，已通过引用校验。": "Extraction directe ; citations vérifiées."
+  "直接提取，已通过引用校验。": "Extraction directe ; citations vérifiées.",
+  "推理插件": "Extensions d’inférence",
+  "CLI 插件实例": "Instance d’extension CLI",
+  "暂无已启用的 CLI 插件": "Aucune extension CLI activée",
+  "使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。": "Utilise une instance CLI locale activée dans le centre d’extensions ; la désactiver met la connexion en pause.",
+  "先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。": "Installez, vérifiez et activez d’abord une extension CLI locale dans le centre d’extensions, puis revenez choisir la connexion et le modèle.",
+  "使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。": "Exécute les tâches avec l’extension CLI connectée sur l’hôte Central ; les identifiants restent dans le CLI local sans transfert.",
+  "快捷选择模型": "Sélection rapide du modèle",
+  "自定义 · 在下方填写模型 ID": "Personnalisé · saisir l’ID du modèle ci-dessous",
+  "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Choisissez « Par défaut du modèle » pour conserver le réglage du CLI local ; la prise en charge dépend du modèle choisi.",
+  "本机 CLI 内部管理单次生成请求，此项不适用。": "Le CLI local gère lui-même chaque requête de génération ; ce paramètre ne s’applique pas.",
+  "本机 CLI 管理输出；Agent 总运行超时 {0}": "Géré par le CLI local ; délai total de l’Agent {0}",
+  "请先选择已启用的本机 CLI 插件实例。": "Sélectionnez d’abord une instance d’extension CLI locale activée."
 }

@@ -13,7 +13,7 @@ export type CapabilityState='verified'|'unsupported'|'unknown';
 export type PluginCapability={id:string;state:CapabilityState;reason?:string};
 export type PluginSource={repository:string;tag:string;commit:string;digest:string};
 export type PluginConfigurationField={id:string;label:string;type:'text'|'number'|'boolean'|'select'|'model-profile'|'secret-reference';required?:boolean;options?:{value:string;label:string}[];description?:string};
-export type PluginCatalogGroup='connectors'|'memory'|'outbound-processing';
+export type PluginCatalogGroup='connectors'|'memory'|'outbound-processing'|'agent-runtimes';
 /** Mainline-signed fixed artifacts shown in the official catalog. GitHub free-form
  * install stays off this surface. */
 export type PluginCatalogEntry={repository:string;tag?:string;name:string;description:string;group:PluginCatalogGroup;runtime:'worker'|'service';packageId?:string};

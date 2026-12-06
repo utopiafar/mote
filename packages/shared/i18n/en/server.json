@@ -221,5 +221,7 @@
   "Markdown / Obsidian 导出": "Markdown / Obsidian export",
   "按游标把已选来源连续写入本地文件夹或 Obsidian vault（官方出站包）": "Continuously write selected sources to a local folder or Obsidian vault by cursor (official outbound package)",
   "配置已发生变化，刷新后重试。": "The configuration changed. Refresh and retry.",
-  "回答已保存到这份资料。相关范围将重新提取并校验。": "Your answer was saved for this material. Its affected ranges will be extracted and validated again."
+  "回答已保存到这份资料。相关范围将重新提取并校验。": "Your answer was saved for this material. Its affected ranges will be extracted and validated again.",
+  "本机 Qoder CLI": "Local Qoder CLI",
+  "通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）": "Run tasks and imports via the locally signed-in qodercli without forwarding credentials (official runtime plugin)."
 }

@@ -42,7 +42,7 @@ test('the real Central response drives plugin switches, stopped-source guidance 
   await act(async()=>{root.render(React.createElement(PluginCenter,{api,onPage:()=>{}}));await settle();});
   assert.equal(element.querySelector('h1')?.textContent,'插件中心');
   assert.equal(element.querySelector('.plugin-memory-control'),null);
-  assert.equal(element.querySelectorAll('.plugin-official-catalog article').length,4);
+  assert.equal(element.querySelectorAll('.plugin-official-catalog article').length,5);
   assert.doesNotMatch(element.querySelector('.plugin-official-catalog')!.textContent!,/夹具|Mem0|Hindsight|Developer API/);
   await click('已安装插件');
   const gmail=element.querySelector<HTMLButtonElement>('[role=switch][aria-label=Gmail]');assert.ok(gmail);assert.equal(gmail.getAttribute('aria-checked'),'true');

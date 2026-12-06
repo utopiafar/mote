@@ -221,5 +221,7 @@
   "Markdown / Obsidian 导出": "Exportación a Markdown / Obsidian",
   "按游标把已选来源连续写入本地文件夹或 Obsidian vault（官方出站包）": "Escribir de forma continua las fuentes seleccionadas en una carpeta local o un vault de Obsidian por cursor (paquete de salida oficial)",
   "配置已发生变化，刷新后重试。": "La configuración ha cambiado. Actualiza y reintenta.",
-  "回答已保存到这份资料。相关范围将重新提取并校验。": "Tu respuesta se guardó para este material. Los rangos afectados se volverán a extraer y validar."
+  "回答已保存到这份资料。相关范围将重新提取并校验。": "Tu respuesta se guardó para este material. Los rangos afectados se volverán a extraer y validar.",
+  "本机 Qoder CLI": "Qoder CLI local",
+  "通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）": "Ejecuta tareas e importaciones con qodercli conectado localmente sin reenviar credenciales (complemento oficial)."
 }

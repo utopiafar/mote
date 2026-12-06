@@ -1,12 +1,12 @@
 import {isDeepStrictEqual} from 'node:util';
 import { moteText } from './i18n.js';
-import {providerModels,codexModels} from './model-catalog.js';
+import {providerModels,codexModels,ModelCatalogError,type CatalogModel} from './model-catalog.js';
 import { ConfigService, ConfigServiceError, type ConfigDomainReference, type PreparedConfigChange } from './config-service.js';
 import { z } from 'zod';
 import { validateModelOptions } from '@mote/agent';
 import {
-  DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MODEL_MAX_TOKENS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, MODEL_PROTOCOLS, MODEL_REASONING_EFFORTS, CODEX_SERVICE_TIERS, MODEL_FEATURES, modelProvider, DEPLOYMENT_MODEL_PROFILE_ID, DEFAULT_MODEL_PROFILE_ID,
-  type ModelProfile, type ModelFeature, type ModelFeatureDefaults,
+  DEFAULT_AGENT_TIMEOUT_MS, DEFAULT_MODEL_MAX_TOKENS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, MODEL_PROTOCOLS, MODEL_REASONING_EFFORTS, CODEX_SERVICE_TIERS, MODEL_FEATURES, isLocalCliProtocol, modelProvider, DEPLOYMENT_MODEL_PROFILE_ID, DEFAULT_MODEL_PROFILE_ID,
+  type CliRuntimeOption, type ModelProfile, type ModelFeature, type ModelFeatureDefaults,
   type ModelSettings, type ModelSettingsInput, type ModelSettingsView, type ModelTestResult,
 } from '@mote/shared/models';
 
@@ -18,6 +18,7 @@ const parameters = {
   model: line(512),
   reasoningEffort: z.enum(MODEL_REASONING_EFFORTS),
   serviceTier: z.enum(CODEX_SERVICE_TIERS).optional(),
+  pluginInstanceId: line(128, 1).optional(),
   maxTokens: z.number().int().min(1).max(128_000),
   contextWindow: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   modelRequestTimeoutMs: z.number().int().min(5000).max(MAX_MODEL_REQUEST_TIMEOUT_MS).nullable(),
@@ -27,18 +28,21 @@ const parameters = {
 const apiKey = line(8192);
 const headers = z.record(z.string().max(8192));
 const extraBody = z.record(z.unknown());
-const validateTimeouts = (value: {protocol: string; reasoningEffort:string; modelRequestTimeoutMs: number | null; agentTimeoutMs: number | null}, ctx: z.RefinementCtx) => {
-  if (value.protocol === 'codex-app-server' && (value as {serviceTier?:string}).serviceTier===undefined)ctx.addIssue({code:'custom',path:['serviceTier'],message:'Codex service tier is required'});
-  if (value.protocol === 'codex-app-server' && value.modelRequestTimeoutMs !== null) ctx.addIssue({ code: 'custom', path: ['modelRequestTimeoutMs'], message: 'Model request timeout is not applicable to Codex App Server' });
-  if (value.protocol !== 'codex-app-server' && value.modelRequestTimeoutMs === null) ctx.addIssue({ code: 'custom', path: ['modelRequestTimeoutMs'], message: 'Model request timeout is required for HTTP providers' });
-  if (value.protocol !== 'codex-app-server' && ['minimal', 'medium', 'xhigh', 'ultra'].includes(value.reasoningEffort)) ctx.addIssue({code:'custom',path:['reasoningEffort'],message:'This reasoning effort requires Codex App Server'});
+const validateTimeouts = (value: {protocol: string; reasoningEffort:string; modelRequestTimeoutMs: number | null; agentTimeoutMs: number | null; serviceTier?: string; pluginInstanceId?: string | null}, ctx: z.RefinementCtx) => {
+  const localCli = value.protocol === 'codex-app-server' || value.protocol === 'cli-plugin';
+  if (value.protocol === 'codex-app-server' && value.serviceTier===undefined)ctx.addIssue({code:'custom',path:['serviceTier'],message:'Codex service tier is required'});
+  if (value.protocol === 'cli-plugin' && !value.pluginInstanceId) ctx.addIssue({code:'custom',path:['pluginInstanceId'],message:'CLI plugin instance is required'});
+  if (value.protocol !== 'cli-plugin' && value.pluginInstanceId) ctx.addIssue({code:'custom',path:['pluginInstanceId'],message:'CLI plugin instance is only valid for cli-plugin protocol'});
+  if (localCli && value.modelRequestTimeoutMs !== null) ctx.addIssue({ code: 'custom', path: ['modelRequestTimeoutMs'], message: 'Model request timeout is not applicable to local CLI runtimes' });
+  if (!localCli && value.modelRequestTimeoutMs === null) ctx.addIssue({ code: 'custom', path: ['modelRequestTimeoutMs'], message: 'Model request timeout is required for HTTP providers' });
+  if (!localCli && ['minimal', 'medium', 'xhigh', 'ultra'].includes(value.reasoningEffort)) ctx.addIssue({code:'custom',path:['reasoningEffort'],message:'This reasoning effort requires a local CLI runtime'});
 };
 const modelSettingsObjectSchema = z.object({ ...parameters, apiKey, headers, extraBody }).strict().superRefine((value,ctx)=>{
   validateTimeouts(value,ctx);
   try {
     validateModelOptions(value);
-    if(value.protocol==='codex-app-server'&&value.apiKey)throw Error();
-    if(value.protocol!=='codex-app-server'&&!value.baseUrl.trim()&&value.model.trim())throw Error();
+    if(isLocalCliProtocol(value.protocol)&&value.apiKey)throw Error();
+    if(!isLocalCliProtocol(value.protocol)&&!value.baseUrl.trim()&&value.model.trim())throw Error();
   } catch {ctx.addIssue({code:'custom',message:'Invalid model parameters'});}
 });
 export const modelSettingsSchema=z.preprocess((value,ctx)=>{
@@ -50,7 +54,7 @@ export const modelSettingsSchema=z.preprocess((value,ctx)=>{
 },modelSettingsObjectSchema);
 const settingsSchema=modelSettingsSchema;
 const inputSchema = z.object({
-  ...parameters, contextWindow: parameters.contextWindow.nullable(), apiKey: apiKey.nullable().optional(),
+  ...parameters, contextWindow: parameters.contextWindow.nullable(), pluginInstanceId: parameters.pluginInstanceId.nullable().optional(), apiKey: apiKey.nullable().optional(),
   headers: headers.nullable().optional(), extraBody: extraBody.nullable().optional(),
 }).strict().superRefine(validateTimeouts);
 const revisionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -70,9 +74,9 @@ export function defaultModelSettings():ModelSettings {
 }
 export const deploymentModelSettingsSchema=z.preprocess(raw=>{
   if(!raw||typeof raw!=='object'||Array.isArray(raw))return raw;
-  const value=raw as Partial<ModelSettings>,provider=value.provider??'deepseek',preset=modelProvider(provider),protocol=value.protocol??preset?.protocol??'deepseek';
+  const value=raw as Partial<ModelSettings>,provider=value.provider??'deepseek',preset=modelProvider(provider),protocol=value.protocol??preset?.protocol??'deepseek',localCli=isLocalCliProtocol(protocol);
   return {...defaultModelSettings(),baseUrl:preset?.baseUrl??'',reasoningEffort:protocol==='deepseek'?'high':'auto',
-    modelRequestTimeoutMs:protocol==='codex-app-server'?null:DEFAULT_MODEL_REQUEST_TIMEOUT_MS,agentTimeoutMs:protocol==='codex-app-server'?null:DEFAULT_AGENT_TIMEOUT_MS,
+    modelRequestTimeoutMs:localCli?null:DEFAULT_MODEL_REQUEST_TIMEOUT_MS,agentTimeoutMs:localCli?null:DEFAULT_AGENT_TIMEOUT_MS,
     ...(protocol==='codex-app-server'?{serviceTier:'default'}:{}),allowUnauthenticatedLocal:preset?.allowUnauthenticatedLocal??false,...value,provider,protocol};
 },settingsSchema);
 export const modelDomainSchema = z.object({
@@ -89,7 +93,7 @@ export const modelDomainSchema = z.object({
   if(new Set(ids).size!==ids.length||Object.values(state.defaults).some(id=>!ids.includes(id)))ctx.addIssue({code:'custom',message:'Invalid model references'});
   if(state.memoryBudgetProfileId){
     const budget=state.memoryBudgetProfileId===DEPLOYMENT_MODEL_PROFILE_ID?state.deployment:state.profiles.find(p=>p.id===state.memoryBudgetProfileId)?.settings;
-    if(!budget||budget.protocol==='codex-app-server')ctx.addIssue({code:'custom',path:['memoryBudgetProfileId'],message:'Memory request budget requires an HTTP model profile'});
+    if(!budget||isLocalCliProtocol(budget.protocol))ctx.addIssue({code:'custom',path:['memoryBudgetProfileId'],message:'Memory request budget requires an HTTP model profile'});
   }
   const embedding=state.embedding;
   if(embedding.model&&!embedding.baseUrl)ctx.addIssue({code:'custom',path:['embedding','baseUrl'],message:'Embedding endpoint is required'});
@@ -133,6 +137,8 @@ export interface ModelSettingsStoreOptions {
   prepare(settings: ModelSettings, profiles: ModelProfile[], defaultProfileId:string, previousSettings?:ModelSettings): Promise<PreparedModelSettings>;
   probe(settings: ModelSettings): Promise<ModelTestResult>;
   codex?: {executable?:string;home?:string};
+  cliRuntimes?: () => CliRuntimeOption[];
+  cliModels?: (instanceId: string) => Promise<{items: CatalogModel[]}>;
 }
 
 function validSettings(value: unknown): ModelSettings {
@@ -141,8 +147,8 @@ function validSettings(value: unknown): ModelSettings {
     // Validate the original advanced objects as well: parsing must not hide protected keys.
     validateModelOptions(value as ModelSettings);
     validateModelOptions(parsed);
-    if(parsed.protocol==='codex-app-server'&&parsed.apiKey)throw new Error('Codex uses local login credentials');
-    if (parsed.protocol !== 'codex-app-server' && !parsed.baseUrl.trim() && parsed.model.trim()) throw new Error('Configured models need an endpoint');
+    if(isLocalCliProtocol(parsed.protocol)&&parsed.apiKey)throw new Error('Local CLI runtimes use local login credentials');
+    if (!isLocalCliProtocol(parsed.protocol) && !parsed.baseUrl.trim() && parsed.model.trim()) throw new Error('Configured models need an endpoint');
     return structuredClone(parsed);
   } catch { throw new ModelSettingsError('model_settings_invalid'); }
 }
@@ -207,11 +213,13 @@ export class ModelSettingsStore {
   view(): ModelSettingsView {
     const state = this.requireState(), settings = this.current();
     const defaults = {...defaultModelAssignments(),...state.defaults};
+    const cliRuntimes = this.options.cliRuntimes?.() ?? [];
     return {
       version: 1, revision: this.options.configService.revision, source: 'file',
       profiles:this.profiles().map(p=>({...p,settings:publicSettings(p.settings),readOnly:p.id===DEPLOYMENT_MODEL_PROFILE_ID,source:'file' as const})), defaults,
       defaultModels:{...state.defaultModels},
       ...(state.memoryBudgetProfileId?{memoryBudgetProfileId:state.memoryBudgetProfileId}:{}),
+      ...(cliRuntimes.length?{cliRuntimes}:{}),
       settings: publicSettings(settings),
     };
   }
@@ -234,7 +242,7 @@ export class ModelSettingsStore {
    * Requests keep the existing profile and authorization fingerprint. */
   memoryRequestBudget(settings:ModelSettings){
     const id=this.requireState().memoryBudgetProfileId;
-    if(!id||settings.protocol==='codex-app-server')return;
+    if(!id||isLocalCliProtocol(settings.protocol))return;
     const {maxTokens,contextWindow,...reference}=this.select('memory',id).settings;
     const {maxTokens:currentMax,contextWindow:currentWindow,...connection}=settings;
     if((maxTokens!==currentMax||contextWindow!==currentWindow)&&isDeepStrictEqual(reference,connection))return {maxTokens,contextWindow};
@@ -256,20 +264,25 @@ export class ModelSettingsStore {
       const normalized = body;
       update = updateSchema.parse(normalized);
       const original = (normalized as {settings: ModelSettingsInput}).settings;
-      validateModelOptions({ ...update.settings, contextWindow: update.settings.contextWindow ?? undefined, headers: original.headers ?? undefined, extraBody: original.extraBody ?? undefined });
-      if (update.settings.protocol !== 'codex-app-server' && !update.settings.baseUrl.trim() && update.settings.model.trim()) throw new Error('Configured models need an endpoint');
+      validateModelOptions({ ...update.settings, contextWindow: update.settings.contextWindow ?? undefined, pluginInstanceId: update.settings.pluginInstanceId ?? undefined, headers: original.headers ?? undefined, extraBody: original.extraBody ?? undefined });
+      if (!isLocalCliProtocol(update.settings.protocol) && !update.settings.baseUrl.trim() && update.settings.model.trim()) throw new Error('Configured models need an endpoint');
     } catch { throw new ModelSettingsError('model_settings_invalid'); }
     this.expectedRevision(update.revision);
     const input = update.settings;
     // New profiles never inherit another profile's credentials.
-    const current = this.profiles().find(p=>p.id===profileId)?.settings ?? (profileId===DEFAULT_MODEL_PROFILE_ID?this.current():{...input,apiKey:'',headers:{},extraBody:{}});
+    const current = this.profiles().find(p=>p.id===profileId)?.settings ?? (profileId===DEFAULT_MODEL_PROFILE_ID?this.current():{...input,pluginInstanceId:input.pluginInstanceId??undefined,apiKey:'',headers:{},extraBody:{}});
     const changed = input.provider !== current.provider || input.protocol !== current.protocol || input.baseUrl !== current.baseUrl;
     const retained = (input.apiKey === undefined && Boolean(current.apiKey))
       || (input.headers === undefined && Object.keys(current.headers).length > 0)
       || (input.extraBody === undefined && Object.keys(current.extraBody).length > 0);
     if (changed && retained && update.allowCredentialReuse !== true) throw new ModelSettingsError('model_settings_credential_reuse');
+    const pluginInstanceId = input.protocol === 'cli-plugin'
+      ? (input.pluginInstanceId ?? undefined)
+      : undefined;
+    const {pluginInstanceId: _pluginInstanceId, ...restInput} = input;
     return validSettings({
-      ...input,
+      ...restInput,
+      ...(pluginInstanceId !== undefined ? {pluginInstanceId} : {}),
       contextWindow: input.contextWindow === undefined && !changed && input.model === current.model ? current.contextWindow : input.contextWindow ?? undefined,
       apiKey: input.apiKey === undefined ? current.apiKey : input.apiKey ?? '',
       headers: input.headers === undefined ? current.headers : input.headers ?? {},
@@ -321,8 +334,22 @@ export class ModelSettingsStore {
     });
   }
 
+  private catalogFor(settings: ModelSettings): Promise<{items: CatalogModel[]}> {
+    if (settings.protocol === 'codex-app-server') return codexModels(undefined, this.options.codex);
+    if (settings.protocol === 'cli-plugin') {
+      if (!settings.pluginInstanceId || !this.options.cliModels) return Promise.reject(new ModelCatalogError());
+      return this.options.cliModels(settings.pluginInstanceId);
+    }
+    return providerModels(settings);
+  }
+
+  profileModels(profileId: string): Promise<{items: CatalogModel[]}> {
+    const profile = this.select('chat', profileId);
+    return this.catalogFor(profile.settings);
+  }
+
   models(body: unknown, profileId = DEFAULT_MODEL_PROFILE_ID) {
-    return this.serialize(async () => this.draft(body,profileId)).then(settings => settings.protocol==='codex-app-server'?codexModels(undefined,this.options.codex):providerModels(settings));
+    return this.serialize(async () => this.draft(body,profileId)).then(settings => this.catalogFor(settings));
   }
 
   updateProfile(id:string, body:unknown):Promise<ModelSettingsView> {

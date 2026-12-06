@@ -49,6 +49,16 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginCatalogEntry[] = Ob
     runtime: 'service',
     packageId: 'mote.official.markdown-export',
   },
+  {
+    repository: 'mote/official-qoder-cli',
+    tag: 'v0.1.0',
+    localDirectory: 'official-plugins/qoder-cli',
+    name: moteText('本机 Qoder CLI'),
+    description: moteText('通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）'),
+    group: 'agent-runtimes',
+    runtime: 'service',
+    packageId: 'mote.official.qoder-cli',
+  },
 ]);
 
 /** Public catalog projection. A repository-relative artifact location stays

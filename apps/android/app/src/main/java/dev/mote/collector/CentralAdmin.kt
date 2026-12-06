@@ -158,7 +158,7 @@ internal class CentralAdmin(
         }
         return { JSONObject().apply { reads.forEach { (key, read) ->
             val next = read(); if (next !== KeepValue && (key !in secrets || next.toString().isNotBlank())) put(key, next)
-        }; if (has("protocol") && optString("protocol") != "codex-app-server") remove("serviceTier") } }
+        }; if (has("protocol") && optString("protocol") != "codex-app-server") remove("serviceTier"); if (has("protocol") && optString("protocol") != "cli-plugin") remove("pluginInstanceId") } }
     }
     private fun edit(title: String, path: String, value: JSONObject, method: String = "PUT", back: () -> Unit = { screens.refresh() }, completed: (JSONObject) -> Unit = { screens.refresh() }) {
         body.removeAllViews(); screens.setBack(back); ui.text(title, NativeFontRole.TITLE_MOBILE)
@@ -287,7 +287,7 @@ internal class CentralAdmin(
             }
         }
     }
-    private fun cleanSettings(value: JSONObject) = pick(value, "provider", "protocol", "baseUrl", "model", "reasoningEffort", "serviceTier", "maxTokens", "modelRequestTimeoutMs", "agentTimeoutMs", "allowUnauthenticatedLocal").apply {
+    private fun cleanSettings(value: JSONObject) = pick(value, "provider", "protocol", "pluginInstanceId", "baseUrl", "model", "reasoningEffort", "serviceTier", "maxTokens", "modelRequestTimeoutMs", "agentTimeoutMs", "allowUnauthenticatedLocal").apply {
         if (getString("protocol") == "codex-app-server") require(getString("serviceTier") in setOf("default", "fast"))
     }
     private fun modelDefaults(value: JSONObject) {
@@ -900,7 +900,7 @@ internal class CentralAdmin(
     companion object {
         private object KeepValue
         private val secrets = setOf("apiKey", "token", "secret", "clientSecret", "localWorkerApiKey")
-        private val enums = mapOf("protocol" to listOf("deepseek", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "codex-app-server"),
+        private val enums = mapOf("protocol" to listOf("deepseek", "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "codex-app-server", "cli-plugin"),
             "reasoningEffort" to listOf("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
             "serviceTier" to listOf("default", "fast"),
             "level" to listOf("debug", "info", "warn", "error", "silent"), "access" to listOf("read", "write"), "brand" to listOf("feishu", "lark"))

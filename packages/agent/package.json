@@ -21,11 +21,15 @@
     "./runtime/codex": {
       "types": "./dist/runtime/codex/provider.d.ts",
       "default": "./dist/runtime/codex/provider.js"
+    },
+    "./runtime/cli": {
+      "types": "./dist/runtime/cli/provider.d.ts",
+      "default": "./dist/runtime/cli/provider.js"
     }
   },
   "scripts": {
     "native:prepare": "node native/prepare.mjs",
-    "build": "tsc -b --stopBuildOnErrors && cp src/plugin.mjs dist/plugin.mjs",
+    "build": "tsc -b --stopBuildOnErrors && cp src/plugin.mjs dist/plugin.mjs && cp src/runtime/cli/mcp-stdio-relay.mjs dist/runtime/cli/mcp-stdio-relay.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors"
   },

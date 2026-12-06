@@ -84,6 +84,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
  const catalogGroups:readonly {id:PluginCatalogGroup;label:string}[]=[
   {id:'connectors',label:moteText('连接器')},
   {id:'outbound-processing',label:moteText('出站与处理')},
+  {id:'agent-runtimes',label:moteText('推理插件')},
  ];
  const opener=useRef<HTMLElement|null>(null),identity=useRef(api),controller=useRef<AbortController|undefined>(undefined),busyRef=useRef(false);identity.current=api;
  useEffect(()=>{setSelected(undefined);setDialog(undefined);setBusy(false);busyRef.current=false;setError('');setNotice('');setRetry(undefined);setBindingDenied(deniedBindingApis.has(api)?api:undefined);return()=>controller.current?.abort();},[api]);

@@ -267,6 +267,7 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
     assert.deepEqual(discovery.json(),{
       connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
       processingService:{runtime:'service',factoryExports:['backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
+      agentRuntimeService:{runtime:'service',factoryExports:['cliRuntime','default'],surfaces:['agent'],supportedCapabilities:['agent.runtime','agent.runtime.query','agent.runtime.import']},
     });
     assert.ok(!discovery.body.includes(directory),'discovery never exposes private installation paths');
     const binding = await node.app.inject({url: '/api/memory-spaces/default/binding', headers: headers(token)});
