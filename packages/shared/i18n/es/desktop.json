@@ -1218,5 +1218,15 @@
   "默认对获准应用读取可见文字（已排除内置密码管理器与浏览器无痕/隐私窗口）。需要辅助功能权限，自动过滤输入框、密码与遮挡区域。": "Lee de forma predeterminada el texto visible de las aplicaciones permitidas (se excluyen los gestores de contraseñas integrados y las ventanas privadas). Requiere permiso de Accesibilidad y filtra automáticamente campos de entrada, contraseñas y áreas enmascaradas.",
   "排除的浏览器域名（每行一个，如 bank.example.com）": "Dominios de navegador excluidos (uno por línea, p. ej. bank.example.com)",
   "命中域名或无法确认网址时，跳过浏览器截图和文字。": "Omite capturas y texto del navegador cuando coincide un dominio o no se puede verificar la URL.",
-  "截图和可见文字按应用分别设置。截图前需要辅助功能隐私掩码与本机像素审查完整通过。": "Las capturas de pantalla y el texto visible se configuran por aplicación. Las capturas requieren un enmascaramiento completo de accesibilidad e inspección local de píxeles."
+  "截图和可见文字按应用分别设置。截图前需要辅助功能隐私掩码与本机像素审查完整通过。": "Las capturas de pantalla y el texto visible se configuran por aplicación. Las capturas requieren un enmascaramiento completo de accesibilidad e inspección local de píxeles.",
+  "录音未开始。请在系统设置中允许系统音频录音权限后重试。": "La grabación no comenzó. Permite el acceso a la grabación de audio del sistema en Ajustes del Sistema e inténtalo de nuevo.",
+  "检测到可能正在进行会议（{0}）": "Posible reunión detectada ({0})",
+  "点击打开 Mote 会议录音页面并手动确认开始。未确认前不会录音。": "Haz clic para abrir la página de grabación de reuniones de Mote y confirmar manualmente. No se grabará sin confirmación.",
+  "上一次会议录音因应用退出而中断，已恢复已完成的分段录音，未自动续录。": "La grabación de reunión anterior se interrumpió al cerrarse la aplicación. Se recuperaron los segmentos completados y no se reanudó automáticamente.",
+  "麦克风已允许，系统音频将在开始录音时请求权限": "Micrófono permitido; el permiso de audio del sistema se solicitará al iniciar la grabación",
+  "中断后已恢复分段": "Segmentos recuperados tras la interrupción",
+  "会议录音分段恢复超时，稍后将重试。": "Se agotó el tiempo de recuperación de los segmentos de la reunión; se reintentará más tarde.",
+  "会议录音分段恢复暂时失败，稍后将重试。": "La recuperación de los segmentos de la reunión falló temporalmente; se reintentará más tarde.",
+  "会议录音分段恢复未返回有效状态，稍后将重试。": "La recuperación de los segmentos de la reunión no devolvió un estado válido; se reintentará más tarde.",
+  "会议录音分段恢复未返回音频路径，稍后将重试。": "La recuperación de los segmentos de la reunión no devolvió la ruta del audio; se reintentará más tarde."
 }

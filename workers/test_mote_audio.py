@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import io
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -12,8 +13,9 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from mote_audio import (exclusive_sample, file_sha256, frame_interval, normalize,
-                        read_pcm, sample_bytes, speaker_previews)
+from mote_audio import (MOTE_DUAL_TRACK_COMMENT, exclusive_sample, file_sha256,
+                        frame_interval, is_verified_mote_dual_track, normalize,
+                        probe_mote_dual_track, read_pcm, sample_bytes, speaker_previews)
 
 
 def generated_wav(path, frames, channels=1, rate=16000):
@@ -146,6 +148,111 @@ class AudioPrimitives(unittest.TestCase):
             source.write_bytes(source.read_bytes()[:-2])
             with self.assertRaises(ValueError):
                 read_pcm(source)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'ffmpeg/ffprobe optional')
+    def test_verified_mote_dual_track_m4a_mixes_both_tracks_while_arbitrary_multitrack_does_not(self):
+        import math
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Track 0: 440Hz tone in [0s, 1s], silence in [1s, 2s], 0.85 full-scale 440Hz in [2s, 3s]
+            # Track 1: silence in [0s, 1s], 880Hz tone in [1s, 2s], 0.85 full-scale 440Hz in [2s, 3s]
+            # Segment [2s, 3s] sums to 1.70 (> 1.0) so alimiter is genuinely exercised.
+            rate = 48000
+            t0_vals = []
+            t1_vals = []
+            for i in range(rate * 3):
+                if i < rate:
+                    t0_vals.append(int(math.sin(2 * math.pi * 440 * i / rate) * 12000))
+                    t1_vals.append(0)
+                elif i < rate * 2:
+                    t0_vals.append(0)
+                    t1_vals.append(int(math.sin(2 * math.pi * 880 * i / rate) * 12000))
+                else:
+                    peak = int(math.sin(2 * math.pi * 440 * i / rate) * 27850)
+                    t0_vals.append(peak)
+                    t1_vals.append(peak)
+            t0_pcm = struct.pack(f'<{len(t0_vals)}h', *t0_vals)
+            t1_pcm = struct.pack(f'<{len(t1_vals)}h', *t1_vals)
+            t0, t1 = root / 't0.wav', root / 't1.wav'
+            for p, pcm in ((t0, t0_pcm), (t1, t1_pcm)):
+                with wave.open(str(p), 'wb') as w:
+                    w.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+                    w.writeframes(pcm)
+
+            verified_m4a = root / 'mote-verified.m4a'
+            subprocess.run([
+                'ffmpeg', '-y', '-loglevel', 'error', '-i', str(t0), '-i', str(t1),
+                '-map', '0:a:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '64k',
+                '-metadata', f'comment={MOTE_DUAL_TRACK_COMMENT}',
+                '-metadata', 'artist=mote-meeting-v2',
+                str(verified_m4a),
+            ], check=True)
+            unverified_m4a = root / 'arbitrary-multitrack.m4a'
+            subprocess.run([
+                'ffmpeg', '-y', '-loglevel', 'error', '-i', str(t0), '-i', str(t1),
+                '-map', '0:a:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '64k',
+                str(unverified_m4a),
+            ], check=True)
+
+            # Extensionless content-addressed blob copy must also be detected via `ftyp` magic bytes.
+            blob_copy = root / ('a' * 64)
+            blob_copy.write_bytes(verified_m4a.read_bytes())
+            self.assertTrue(probe_mote_dual_track(blob_copy))
+
+            mixed_wav = root / 'mixed.wav'
+            normalize(verified_m4a, mixed_wav, 10000)
+            mixed_samples = struct.unpack(f'<{len(read_pcm(mixed_wav)) // 2}h', read_pcm(mixed_wav))
+            first_half_energy = sum(abs(s) for s in mixed_samples[2000:14000])
+            second_half_energy = sum(abs(s) for s in mixed_samples[18000:30000])
+            overlap_peaks = [abs(s) for s in mixed_samples[34000:46000]]
+            self.assertGreater(first_half_energy, 1_000_000)
+            self.assertGreater(second_half_energy, 1_000_000)
+            # alimiter limit=0.95 keeps summed 1.70 peaks bounded below ~32200 without wraparound clipping.
+            self.assertGreater(max(overlap_peaks), 25_000)
+            self.assertLess(max(overlap_peaks), 32_200)
+
+            # Arbitrary multi-track M4A without Mote provenance must NOT blindly amix track 1!
+            single_wav = root / 'single.wav'
+            normalize(unverified_m4a, single_wav, 10000)
+            single_samples = struct.unpack(f'<{len(read_pcm(single_wav)) // 2}h', read_pcm(single_wav))
+            single_first = sum(abs(s) for s in single_samples[2000:14000])
+            single_second = sum(abs(s) for s in single_samples[18000:30000])
+            self.assertGreater(single_first, 1_000_000)
+            self.assertLess(single_second, 50_000)
+
+            # Pure detector rejects stereo streams even if tags were spoofed.
+            self.assertFalse(is_verified_mote_dual_track({
+                'format': {'format_name': 'mov,mp4,m4a', 'tags': {'comment': MOTE_DUAL_TRACK_COMMENT, 'encoder': 'mote-meeting-v2:tracks=microphone,system'}},
+                'streams': [{'codec_type': 'audio', 'channels': 2}, {'codec_type': 'audio', 'channels': 1}],
+            }))
+
+    def test_probe_fails_closed_when_ffprobe_unavailable_or_over_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_m4a = root / 'meeting.m4a'
+            fake_m4a.write_bytes(b'\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A ')
+            with patch('mote_audio.subprocess.Popen', side_effect=FileNotFoundError('ffprobe missing')):
+                with self.assertRaises(RuntimeError):
+                    probe_mote_dual_track(fake_m4a)
+            # Oversized ffprobe output must be killed & rejected rather than buffered unboundedly.
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b'x' * 65536)
+            class HugeProc:
+                def __init__(self):
+                    self.stdout = os.fdopen(r_fd, 'rb', buffering=0)
+                    self.killed = False
+                def kill(self):
+                    self.killed = True
+                def wait(self, timeout=None):
+                    return -9
+            proc = HugeProc()
+            try:
+                with patch('mote_audio.MAX_PROBE_BYTES', 1024), patch('mote_audio.subprocess.Popen', return_value=proc):
+                    with self.assertRaises(OverflowError):
+                        probe_mote_dual_track(fake_m4a)
+                self.assertTrue(proc.killed)
+            finally:
+                os.close(w_fd)
 
 
 if __name__ == '__main__':

@@ -112,6 +112,7 @@ export class Collector {
   private lastUploadAt?: string;
   private archiveAcknowledgment?:{at:string;origin:string};
   private lastUploadError?: string;
+  private lastBrowserObservation?: { readonly appId: string; readonly url: string; readonly observedAtMs: number };
   private powerWatchersBound = false;
   private readonly onLockScreen = () => { this.locked = true; this.pause(moteText("屏幕已锁定，暂停采集")); };
   private readonly onUnlockScreen = () => { this.locked = false; this.batteryPaused = false; this.batteryChecked = false; this.resumeCapture(); };
@@ -140,6 +141,10 @@ export class Collector {
     this.uploadTimer = setInterval(() => { if (this.uploading) this.publish(); else void this.upload(); }, 1000);
     this.heartbeatTimer = setInterval(() => void this.sendHeartbeat(), 30000);
     void this.upload();
+  }
+  observedBrowserUrl(): { readonly appId: string; readonly url: string; readonly observedAtMs: number } | undefined {
+    if (!this.running || this.closed || this.locked || this.sleeping || this.daemonSleeping) return undefined;
+    return this.lastBrowserObservation;
   }
   status(): Status {
     const queue = this.queue.stats(), sync = this.syncStatus();
@@ -240,6 +245,9 @@ export class Collector {
     if (event.gapDetected) {
       this.invalidateAnchor();
     }
+    if (event.event === 'mic_activity') {
+      return;
+    }
     if (event.event === 'system_sleep') {
       this.daemonSleeping = true;
       this.clearDebounce();
@@ -260,6 +268,7 @@ export class Collector {
       return;
     }
     this.focusGeneration++;
+    this.lastBrowserObservation = undefined;
     // app_activated: enforce shared lock/idle/battery eligibility before anchoring or sealing.
     const cfg = this.config;
     if (powerMonitor.getSystemIdleState(60) === 'locked') {
@@ -327,6 +336,7 @@ export class Collector {
   }
   private publish(): void { this.onChange(this.status()); }
   private pause(message: string): void {
+    this.lastBrowserObservation = undefined;
     this.clearDebounce();
     this.invalidateAnchor();
     this.captureAbort?.abort();
@@ -406,6 +416,7 @@ export class Collector {
     this.stopIntent++;
     void this.events?.record('CAPTURE', 'STOPPED');
     this.running = false; this.daemonSleeping = false; this.batteryPaused = false; this.batteryChecked = false;
+    this.lastBrowserObservation = undefined;
     this.invalidateAnchor(); this.powerDegrade.reset();
     this.clearDebounce();
     this.captureAbort?.abort();
@@ -448,6 +459,9 @@ export class Collector {
   private async capture(trigger: CaptureTrigger = 'fallback'): Promise<void> {
     if (!this.running || this.capturing) return;
     this.capturing = true;
+    // Clear cached browser URL at the start of every capture cycle so early returns
+    // (duration-only, excluded app, locked/stale AX) never expose a stale URL.
+    this.lastBrowserObservation = undefined;
     const startedAt = Date.now();
     const cfg = this.config,captureGeneration=this.captureConfigGeneration;
     let inferenceMs = 0, ocrMs = 0;
@@ -597,11 +611,18 @@ export class Collector {
         // `failed`, `private`, `unknown`, or excluded/unavailable host when exclusions exist).
         if (foregroundIsBrowser) {
           if (ax?.status !== 'ok' || ax.browserPrivateState !== 'normal') {
+            this.lastBrowserObservation = undefined;
             this.state = 'capturing'; this.publish(); void this.upload(); return;
           }
           if (matchesExcludedBrowserHost(ax.browserUrl, cfg.excludedBrowserHosts)) {
+            this.lastBrowserObservation = undefined;
             this.state = 'capturing'; this.publish(); void this.upload(); return;
           }
+          this.lastBrowserObservation = ax.browserUrl
+            ? { appId: foreground.appId, url: ax.browserUrl, observedAtMs: Date.now() }
+            : undefined;
+        } else {
+          this.lastBrowserObservation = undefined;
         }
 
         const axOk = ax?.status === 'ok' ? ax : undefined;

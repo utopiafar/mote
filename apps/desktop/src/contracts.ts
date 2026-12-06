@@ -11,7 +11,7 @@ export interface DiagnosticsStatus { enabled: boolean; sampleCount: number; file
 export interface SyncStatus { uploadBytesPerSecond?: number; state: 'unconfigured' | 'idle' | 'waiting' | 'uploading' | 'error' | 'manual'; mode: SyncMode; message: string; nextUploadAt?: string; lastUploadAt?: string; pendingRecords: number; localBacklogUnbound?: boolean }
 export interface CollectionMode { duration: boolean; screenshots: boolean; structured: boolean }
 export type Platform = 'macos' | 'windows' | 'linux';
-export type ClientPage = 'notes' | 'sources' | 'settings' | 'capture-sync' | 'central' | 'capture-start' | 'permissions' | 'storage' | 'sync' | 'connection';
+export type ClientPage = 'notes' | 'sources' | 'settings' | 'capture-sync' | 'central' | 'capture-start' | 'permissions' | 'storage' | 'sync' | 'connection' | 'meeting';
 export type Rectangle = { x: number; y: number; width: number; height: number };
 export interface Config {
   uploadGate?: import('./contracts/settings').UploadGateConfig;
