@@ -734,11 +734,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
-    if(settings.protocol!=='codex-app-server'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
+    if(settings.protocol!=='codex-app-server'&&settings.protocol!=='cli-plugin'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
     const budget=input?.modelBudget??queryModelBudget(settings.maxTokens,configService.current(conversationsConfigDomain).context);
     const capacity=settings.protocol==='codex-app-server'
       ?codexContextCapacity(input?.modelOverride??settings.model,budget.contextWindowSource==='configured'?budget.contextWindow:undefined)
-      :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
+      :settings.protocol==='cli-plugin'
+        ?(()=>{const contextWindow=budget.contextWindowSource==='conservative'?Math.max(budget.contextWindow,131_072):budget.contextWindow;return {contextWindow,maxOutputTokens:budget.maxTokens};})()
+        :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
     return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
   });
   late.assistantFollowup=assistantFollowup;
