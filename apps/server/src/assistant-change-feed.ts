@@ -11,8 +11,14 @@ import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js
 type ChangeRow={seq:number;kind:'original'|'material'|'feedback';identity:string;source_id:string|null;object_id:string|null;previous_revision:string|null;at:number};
 type WorkRow={key:string;root:string;source_id:string;capture_id:string|null;material_id:string|null;previous_revision:string|null;task_id:string;first_at:number;last_at:number;started_batch:string|null;needs_review:number};
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
-type ReadyRow=WorkRow&{blocked:number;retry_at:string};
-const readyOrder="t.state='blocked',CASE WHEN t.state='blocked' THEN t.updated_at ELSE '' END,w.first_at,w.key";
+type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null};
+const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'')";
+const ingestedTimeSql="COALESCE(c.captured_at,h.created_at,'')";
+const readyFrom=`FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id
+ LEFT JOIN material_heads h ON h.id=w.material_id
+ LEFT JOIN captures c ON c.id=w.capture_id
+ LEFT JOIN source_connections s ON s.id=w.source_id`;
+const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,w.last_at DESC,w.key ASC`;
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
   material?:MaterialState;readiness:'pending'|'ready'|'partial';evidenceIds:string[]};
@@ -347,8 +353,8 @@ export class AssistantChangeFeed {
  /** No handler means no model request. A later consumer can use this list after it has
   * built its actual scoped request; unready roots remain here across restart. */
  ready(taskIds?:readonly string[]):ReadyChange[]{
-  const at=this.now();return (this.store.db.prepare(`SELECT w.* FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id
-   WHERE started_batch IS NULL AND needs_review=0
+  const at=this.now();return (this.store.db.prepare(`SELECT w.* ${readyFrom}
+   WHERE w.started_batch IS NULL AND w.needs_review=0
    ${taskIds?'AND w.task_id IN (SELECT value FROM json_each(?))':''}
    ORDER BY ${readyOrder}`).all(...(taskIds?[JSON.stringify(taskIds)]:[])) as WorkRow[]).flatMap(row=>{const ready=this.readyInput(row,at);return ready?[ready]:[];});
  }
@@ -384,20 +390,24 @@ export class AssistantChangeFeed {
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean,
   assertActive:()=>void=()=>{},
-  acceptRow?:(row:{taskId:string;sourceId:string;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number})=>boolean,
+  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
   const selected:ReadyChange[]=[];let cursor:ReadyRow|undefined,skipped=0;
   do{
    assertActive();
-   const page=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,CASE WHEN t.state='blocked' THEN t.updated_at ELSE '' END retry_at
-    FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE started_batch IS NULL AND needs_review=0
-    ${cursor?`AND (${readyOrder})>(?,?,?,?)`:''} ORDER BY ${readyOrder} LIMIT 32`)
-    .all(...(cursor?[cursor.blocked,cursor.retry_at,cursor.first_at,cursor.key]:[])) as ReadyRow[];
+   const page=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind
+    ${readyFrom} WHERE w.started_batch IS NULL AND w.needs_review=0
+    ${cursor?`AND ((t.state='blocked')>?
+     OR ((t.state='blocked')=? AND ${contentTimeSql}<?)
+     OR ((t.state='blocked')=? AND ${contentTimeSql}=? AND w.last_at<?)
+     OR ((t.state='blocked')=? AND ${contentTimeSql}=? AND w.last_at=? AND w.key>?))`:''}
+    ORDER BY ${readyOrder} LIMIT 32`)
+    .all(...(cursor?[cursor.blocked,cursor.blocked,cursor.content_at,cursor.blocked,cursor.content_at,cursor.last_at,cursor.blocked,cursor.content_at,cursor.last_at,cursor.key]:[])) as ReadyRow[];
    if(!page.length)break;
    for(const row of page){
     assertActive();
-    if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at})){
+    if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
      if(++skipped%32===0){await yieldTurn();assertActive();}
      continue;
     }

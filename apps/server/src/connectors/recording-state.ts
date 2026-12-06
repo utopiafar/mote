@@ -26,6 +26,12 @@ export function recordingState(store:Pick<Store,'db'|'isCurrentEvidence'>,archiv
   cursor:(sourceId:string,epoch:string)=>db.prepare('SELECT * FROM recording_cursors WHERE source_id=? AND epoch=?').get(sourceId,epoch) as {scanned_until:string;full_at:number}|undefined,
   advanceCursor:(sourceId:string,epoch:string,scannedUntil:string,fullAt:number)=>{db.prepare('INSERT INTO recording_cursors VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET epoch=excluded.epoch,scanned_until=excluded.scanned_until,full_at=CASE WHEN excluded.full_at>0 THEN excluded.full_at ELSE recording_cursors.full_at END').run(sourceId,epoch,scannedUntil,fullAt);},
   media:(sourceId:string,id:string)=>{const row=db.prepare('SELECT file_id FROM recording_media WHERE source_id=? AND external_id=?').get(sourceId,id);return row?String(row.file_id):undefined;},
+  synced:(sourceId:string,id:string,backupAudio:boolean)=>{
+   const head=db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(sourceId,id);
+   if(!head||!isCurrentEvidence(String(head.capture_id)))return false;
+   if(backupAudio&&!db.prepare('SELECT 1 FROM recording_media WHERE source_id=? AND external_id=?').get(sourceId,id))return false;
+   return true;
+  },
   exportReceipt:(sourceId:string,id:string,fileId:string,metadata:RecordingMetadata,observedAt:string,state:'empty'|'unsupported')=>{db.prepare(`INSERT INTO recording_exports VALUES(?,?,?,?,?,'${state}') ON CONFLICT(source_id,external_id) DO UPDATE SET file_id=excluded.file_id,metadata=excluded.metadata,observed_at=excluded.observed_at,state=excluded.state`).run(sourceId,id,fileId,JSON.stringify(metadata),observedAt);},
   dropExport:(sourceId:string,id:string)=>{db.prepare('DELETE FROM recording_exports WHERE source_id=? AND external_id=?').run(sourceId,id);},
   publishMedia:(sourceId:string,id:string,fileId:string)=>{
