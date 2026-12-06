@@ -17,7 +17,7 @@ import {runtimeService, type RuntimeCapabilities, type RuntimeToolCall, type Run
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
 import {DSH_RUNTIME_ID, dshRuntimePlugin, dshModelConfigured, prepareDshRun, DshProfileError, type DshModelAdapter, type NativeDshAssemblyBinding} from './runtime/dsh/provider.js';
 import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
-import {cliRuntimeId, cliRuntimePlugin, createCliImportAgent, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
+import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, cliRuntimePlugin, createCliImportAgent, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {contextToolPayload} from './runtime/dsh/context-plugin.js';
 import {ContextToolError} from './tool-errors.js';
@@ -401,7 +401,9 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       const toolSnapshot=contextToolSnapshot(input);
       const assertToolPins=()=>{assertCurrent();try{toolSnapshot.assertAllActive();}catch{throw new ContextToolError('stale_tool_pin','The registered tool was revoked or replaced.','stop');}};
       const allowedTools=new Set(taskTools(input));
-      const definitions: RuntimeToolDefinition[] = contextToolDefinitions(input).filter(([name]) => allowedTools.has(name)).map(([name, description, fields]) => {
+      const definitions: RuntimeToolDefinition[] = contextToolDefinitions(input)
+        .filter(([name]) => allowedTools.has(name) && (selectedRuntime.capabilities.images || name !== 'read_image'))
+        .map(([name, description, fields]) => {
         const pin=toolSnapshot.entries.find(tool=>tool.name===name);
         return pin?toRuntimeToolDefinition(pin):{name,description,inputSchema:toolInputSchema(fields),version:'1',fingerprint:hash([description,fields])};
       });
@@ -416,8 +418,13 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       // The native gate still intersects this window with the actual catalog;
       // configured per-run and model windows remain pinned.
       const codexConservative=selectedRuntime.id===CODEX_RUNTIME_ID&&(input.modelBudget?.contextWindowSource==='conservative'||!input.modelBudget&&options.contextWindow===undefined);
+      const cliConservative=selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)&&(input.modelBudget?.contextWindowSource==='conservative'||!input.modelBudget&&options.contextWindow===undefined);
       const capacity=input.modelBudget??resolveModelCapabilities(options);
-      const requestedWindow=codexConservative?CODEX_CONSERVATIVE_CONTEXT_WINDOW:capacity.contextWindow;
+      const requestedWindow=codexConservative
+        ? CODEX_CONSERVATIVE_CONTEXT_WINDOW
+        : cliConservative
+          ? Math.max(capacity.contextWindow, CLI_CONSERVATIVE_CONTEXT_WINDOW)
+          : capacity.contextWindow;
       const nativeOutputReserve=selectedRuntime.id===CODEX_RUNTIME_ID?codexContextCapacity(options.model??'')?.maxOutputTokens:undefined;
       const window=requestedWindow,outputReserve=nativeOutputReserve??('maxOutputTokens' in capacity?capacity.maxOutputTokens:capacity.maxTokens);
       // This is a conservative pre-delivery allowance. The HTTP adapter checks

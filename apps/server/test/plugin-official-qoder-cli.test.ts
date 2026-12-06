@@ -156,6 +156,7 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
   assert.equal(driver.id, official.packageId);
   assert.equal(driver.defaultModel, 'efficient');
   assert.equal(driver.capabilities.tools, true);
+  assert.equal(driver.capabilities.images, true);
   assert.equal(driver.capabilities.importWorkspace, true);
 
   const parseModels = module.parseQoderModelsOutput as (text: string) => {id: string; name: string}[];

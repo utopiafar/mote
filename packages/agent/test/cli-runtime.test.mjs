@@ -10,6 +10,7 @@ import {
   createImportAgent,
   validateCliRuntimeDriver,
 } from '../dist/index.js';
+import {generatedImageRead} from './image-region-fixture.mjs';
 
 function createFakeCliScript(dir, body) {
   const file = join(dir, 'fake-cli.mjs');
@@ -279,4 +280,111 @@ test('cli-plugin import capability runs in the private workspace without MCP arc
   });
   assert.equal(result.summary, 'Imported 1 synthetic record.');
   assert.equal(result.recordsPath, 'records.jsonl');
+});
+
+test('cli-plugin runtime delivers MCP image blocks and confirms Host imageReadReceipts only when images capability is enabled', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-img-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+
+  const fakePngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+  const fakePngBase64 = fakePngBytes.toString('base64');
+  const imageRecord = {
+    ...record,
+    sourceType: 'screen',
+    blobHash: 'a'.repeat(64),
+    metadata: {mimeType: 'image/png', imageAvailable: true},
+  };
+  const imageReader = {
+    ...reader,
+    search: async () => [imageRecord],
+    timeline: async () => ({items: [imageRecord], nextCursor: null, totalCount: 1}),
+    evidence: async args => (args.ids.includes(recordId) ? [imageRecord] : []),
+    readImage: async args => generatedImageRead(fakePngBytes, args),
+  };
+
+  const script = createFakeCliScript(dir, `
+    import {spawn} from 'node:child_process';
+    import {readFileSync} from 'node:fs';
+    import {createInterface} from 'node:readline';
+
+    const mcpConfigPath = process.argv[5];
+    for await (const _ of process.stdin) {}
+    const cfg = JSON.parse(readFileSync(mcpConfigPath, 'utf8'));
+    const server = cfg.mcpServers.mote;
+    const relay = spawn(server.command, server.args, {env: {...process.env, ...server.env}, stdio: 'pipe'});
+    const rl = createInterface({input: relay.stdout});
+    const pending = new Map();
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    });
+    const rpc = (id, method, params) => new Promise(resolve => {
+      pending.set(id, resolve);
+      relay.stdin.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\\n');
+    });
+
+    await rpc(1, 'initialize', {protocolVersion: '2024-11-05', capabilities: {}, clientInfo: {name: 'fake', version: '1'}});
+    const list = await rpc(2, 'tools/list', {});
+    const toolNames = (list.result?.tools ?? []).map(t => t.name);
+    if (!toolNames.includes('read_image')) {
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'NO_READ_IMAGE_TOOL', citationIds: []})}));
+      relay.stdin.end();
+      await new Promise(resolve => relay.once('close', resolve));
+      process.exit(0);
+    }
+
+    await rpc(3, 'tools/call', {name: 'search_context', arguments: {query: 'fixture'}});
+    await rpc(4, 'tools/call', {name: 'evidence', arguments: {ids: ['${recordId}']}});
+    const imgRes = await rpc(5, 'tools/call', {name: 'read_image', arguments: {id: '${recordId}'}});
+    const content = imgRes.result?.content ?? [];
+    const imgBlock = content.find(block => block.type === 'image');
+    relay.stdin.end();
+    await new Promise(resolve => relay.once('close', resolve));
+
+    if (!imgBlock || imgBlock.mimeType !== 'image/png' || imgBlock.data !== '${fakePngBase64}') {
+      console.error('Missing or invalid MCP image block:', JSON.stringify(imgRes));
+      process.exit(3);
+    }
+    console.log(JSON.stringify({
+      type: 'text',
+      text: JSON.stringify({answer: 'Saw MCP image pixels cleanly.', citationIds: ['${recordId}']}),
+    }));
+  `);
+
+  // 1. When driver declares images: false, read_image must NOT be exposed.
+  const noImgAgent = createAgent({
+    reader: imageReader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-no-img',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-no-img', packageId: 'test.fake.cli', driver: makeFakeDriver(script, {images: false}), configuration: {}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => noImgAgent.close());
+  const noImgAnswer = await noImgAgent.query({question: 'Inspect image'});
+  assert.equal(noImgAnswer.answer, 'NO_READ_IMAGE_TOOL');
+  assert.deepEqual(noImgAnswer.imageReadReceipts ?? [], []);
+
+  // 2. When driver declares images: true, read_image delivers MCP image block and confirms Host receipt.
+  const imgAgent = createAgent({
+    reader: imageReader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-img',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-img', packageId: 'test.fake.cli', driver: makeFakeDriver(script, {images: true}), configuration: {}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => imgAgent.close());
+  const imgAnswer = await imgAgent.query({question: 'Inspect image'});
+  assert.equal(imgAnswer.answer, 'Saw MCP image pixels cleanly.');
+  assert.equal(imgAnswer.citations.length, 1);
+  assert.equal(imgAnswer.citations[0].id, recordId);
+  assert.ok(imgAnswer.trace.some(call => call.tool === 'read_image'));
+  assert.ok((imgAnswer.imageReadReceipts?.length ?? 0) >= 1, 'Host must record imageReadReceipts after confirmed MCP delivery');
+  assert.equal(imgAnswer.imageReadReceipts?.[0]?.id, recordId);
 });

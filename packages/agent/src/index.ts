@@ -63,7 +63,12 @@ export {
   prepareCliRun,
   type CliModelAdapter,
 } from './runtime/cli/provider.js';
-export {startEphemeralMcpToolBridge, type EphemeralMcpToolBridge} from './runtime/cli/mcp-bridge.js';
+export {
+  startEphemeralMcpToolBridge,
+  type EphemeralMcpToolBridge,
+  type EphemeralMcpToolDelivery,
+  type EphemeralMcpToolInvoker,
+} from './runtime/cli/mcp-bridge.js';
 
 /** The public Agent facade and import capability are exported only through the
  * official composition. It owns runtime/model/output/import selection and

@@ -9,11 +9,14 @@ import {ContextToolError} from '../../tool-errors.js';
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
+export type EphemeralMcpToolDelivery = (payload: RuntimeToolPayload) => Promise<void>;
+
 export type EphemeralMcpToolInvoker = (
   name: string,
   args: unknown,
   callId: string,
-) => Promise<RuntimeToolPayload>;
+  send: EphemeralMcpToolDelivery,
+) => Promise<void>;
 
 export interface EphemeralMcpToolBridge {
   readonly serverName: string;
@@ -41,6 +44,50 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const raw = JSON.stringify(body);
   res.writeHead(status, {'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(raw)});
   res.end(raw);
+}
+
+function sendJsonConfirmed(res: ServerResponse, status: number, body: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (res.destroyed || res.writableEnded) {
+      reject(new Error('mcp_response_closed'));
+      return;
+    }
+    const raw = JSON.stringify(body);
+    let settled = false;
+    const cleanup = () => {
+      res.removeListener('finish', onFinish);
+      res.removeListener('error', onError);
+      res.removeListener('close', onClose);
+    };
+    const onFinish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (res.writableFinished) resolve();
+      else reject(new Error('mcp_response_aborted'));
+    };
+    res.once('finish', onFinish);
+    res.once('error', onError);
+    res.once('close', onClose);
+    try {
+      res.writeHead(status, {'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(raw)});
+      res.end(raw);
+    } catch (error) {
+      onError(error instanceof Error ? error : new Error('mcp_response_failed'));
+    }
+  });
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -168,13 +215,21 @@ export async function startEphemeralMcpToolBridge(options: {
         return;
       }
       const args = params?.arguments === undefined ? {} : params.arguments;
+      let responseSent = false;
       try {
-        const payload = await options.invoke(toolName, args, `mcp_${randomUUID()}`);
-        const delivered = options.allowImages === false && payload.images?.length
-          ? {text: payload.text}
-          : payload;
-        sendJson(res, 200, {jsonrpc: '2.0', id, result: mcpToolResult(delivered)});
+        await options.invoke(toolName, args, `mcp_${randomUUID()}`, async payload => {
+          if (closed) throw new Error('mcp_bridge_closed');
+          if (options.allowImages === false && payload.images?.length) {
+            throw new ContextToolError('images_unsupported', 'This CLI runtime does not support image delivery.', 'use_existing_evidence');
+          }
+          responseSent = true;
+          await sendJsonConfirmed(res, 200, {jsonrpc: '2.0', id, result: mcpToolResult(payload)});
+        });
+        if (!responseSent && !res.headersSent && !res.destroyed) {
+          sendJson(res, 200, {jsonrpc: '2.0', id, result: {content: [{type: 'text', text: ''}]}});
+        }
       } catch (error) {
+        if (responseSent || res.headersSent || res.destroyed) return;
         if (error instanceof ContextToolError && error.recovery !== 'stop') {
           sendJson(res, 200, {
             jsonrpc: '2.0',
