@@ -54,6 +54,7 @@ import type {
 import {startEphemeralMcpToolBridge, type EphemeralMcpToolBridge} from './mcp-bridge.js';
 
 export const CLI_RUNTIME_ID_PREFIX = 'mote.runtime.cli.';
+export const CLI_CONSERVATIVE_CONTEXT_WINDOW = 131_072;
 export const cliRuntimeId = (instanceId: string) => `${CLI_RUNTIME_ID_PREFIX}${instanceId}`;
 
 const MAX_CLI_LINE_BYTES = 13 * 1024 * 1024;
@@ -565,11 +566,11 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
             serverName: 'mote',
             definitions: host.tools.definitions,
             allowImages: binding.driver.capabilities.images,
-            invoke: async (name, args, callId) => {
+            invoke: async (name, args, callId, send) => {
               const attempt = active;
               if (!attempt || released) throw new AgentProviderError();
               try {
-                return await host.tools.deliver(attempt, {callId, name, arguments: args}, async payload => payload);
+                await host.tools.deliver(attempt, {callId, name, arguments: args}, send);
               } catch (error) {
                 reportHostFailure(error);
                 throw error;
