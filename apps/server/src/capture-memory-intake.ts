@@ -11,7 +11,7 @@ export {noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js'
 export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,onOriginal?:(input:CaptureInput)=>void){
   const receive=(input:CaptureInput)=>{
     onOriginal?.(input);
-    const sourceId=input.imageBase64?screenImageSource(input.deviceId,sha256):
+    const sourceId=(input.imageBase64||(input.source==='screen'&&Boolean(input.ocrText.trim())))?screenImageSource(input.deviceId,sha256):
       input.source==='ui_page'&&input.metadata?.uiPage?.version===3?uiPageCaptureSource(input.deviceId):
       input.source==='note'&&!input.provenance?noteCaptureSource(input.deviceId):undefined;
     if(!sourceId)return;

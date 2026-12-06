@@ -489,120 +489,16 @@ describe.skipIf(process.platform !== 'darwin')('exact deduplication with generat
   });
 });
 
-const pageRule={id:'generated-page',version:'1',formatVersion:3,platform:'macos',appId:application.appId,appVersion:'fixture',kind:'visible_text',fields:{body:{select:{role:'AXStaticText'},required:true,source:'text',cardinality:'many'}},required:[]};
-const pageSnapshot={appId:application.appId,appVersion:'fixture',activity:'',truncated:false,nodes:[{id:'1',role:'AXStaticText',resourceId:'fixture-body',text:'GENERATED PAGE BODY',bounds:{x:0,y:0,width:100,height:20}}]};
 describe.skipIf(process.platform!=='darwin')('independent collection channel journeys',()=>{
- it.each(Array.from({length:8},(_,bits)=>({duration:Boolean(bits&1),screenshots:Boolean(bits&2),structured:Boolean(bits&4)})))('honors every channel combination: %j',async selected=>{
-  mocks.page.mockResolvedValue({snapshot:pageSnapshot});
-  const {collector,queue}=await makeCollector({syncMode:'manual',defaultCollection:selected,uiPageRules:[pageRule]});
-  await collector.start();await collector.settleCapture();
-  const records=(await queue.exportArchive()).records.map(r=>r.event);
-  expect(records.map(e=>e.source).sort()).toEqual([...(selected.duration?['activity']:[]),...(selected.screenshots?['screen']:[]),...(selected.structured?['ui_page']:[])].sort());
-  expect(mocks.capture).toHaveBeenCalledTimes(Number(selected.screenshots));
-  expect(mocks.page).toHaveBeenCalledTimes(Number(selected.structured));
-  expect(mocks.active).toHaveBeenCalledTimes(selected.screenshots?2:0);expect(mocks.ocr).not.toHaveBeenCalled();
-  if(records.length){expect(new Set(records.map(e=>e.metadata?.captureObservation?.id)).size).toBe(1);expect(records.every(e=>JSON.stringify(e.metadata?.captureObservation?.selected)===JSON.stringify(selected))).toBe(true);}
-  expect(records.filter(e=>e.source!=='activity').every(e=>e.durationMs===0)).toBe(true);
-  const reopened=new DurableQueue(directory,fixtureConfig());await reopened.initialize();expect((await reopened.exportArchive()).records.sort((a,b)=>a.event.id.localeCompare(b.event.id))).toEqual((await queue.exportArchive()).records.sort((a,b)=>a.event.id.localeCompare(b.event.id)));
- });
- it.each(['unsupported','failed','blocked'])('structured %s leaves an independently selected screenshot enabled',async status=>{
-  mocks.page.mockResolvedValue({status});const {collector,queue}=await makeCollector({defaultCollection:{...content,structured:true},uiPageRules:[pageRule]});
-  await collector.start();await collector.settleCapture();expect(mocks.capture).toHaveBeenCalledOnce();expect((await queue.exportArchive()).records.map(r=>r.event.source)).toEqual(['screen']);
- });
- it('keeps selected structure when screenshot permission is denied',async()=>{
-  mocks.page.mockResolvedValue({snapshot:pageSnapshot});mocks.permission.mockReturnValue('denied');
-  const {collector,queue}=await makeCollector({defaultCollection:{duration:true,screenshots:true,structured:true},uiPageRules:[pageRule]});await collector.start();await collector.settleCapture();
-  expect((await queue.exportArchive()).records.map(r=>r.event.source).sort()).toEqual(['activity','ui_page']);expect(mocks.capture).not.toHaveBeenCalled();
- });
- it('discards late AX content after stop and never continues to screenshot reading',async()=>{
-  let finish!:(value:unknown)=>void;const pending=new Promise(resolve=>finish=resolve);mocks.page.mockReturnValue(pending);
-  const {collector,queue}=await makeCollector({defaultCollection:{...content,structured:true},uiPageRules:[pageRule]});await collector.start();
-  while(!mocks.page.mock.calls.length)await new Promise(resolve=>setTimeout(resolve,1));collector.stop();finish({snapshot:pageSnapshot});await collector.settleCapture();
-  expect(queue.stats().depth).toBe(0);expect(mocks.capture).not.toHaveBeenCalled();
- });
- it('drops private selected nodes while still taking the independently selected privacy-reviewed screenshot',async()=>{
-  mocks.page.mockResolvedValue({snapshot:pageSnapshot});mocks.ocr.mockResolvedValue('Generated clear screenshot');
-  const {collector,queue}=await makeCollector({defaultCollection:{...content,structured:true},uiPageRules:[pageRule],uploadGate:{enabled:true,blockedText:['GENERATED PAGE'],failureAction:'hold'}});
-  await collector.start();await collector.settleCapture();expect((await queue.exportArchive()).records.map(r=>r.event.source)).toEqual(['screen']);expect(mocks.capture).toHaveBeenCalledOnce();
- });
- it('rejects a foreground switch after AX reading before saving content or reading pixels',async()=>{
-  mocks.page.mockImplementation(async()=>{mocks.foreground.mockResolvedValue({...application,appId:'other'});return {snapshot:pageSnapshot};});
-  const {collector,queue}=await makeCollector({defaultCollection:{...content,structured:true},uiPageRules:[pageRule]});await collector.start();await collector.settleCapture();expect(queue.stats().depth).toBe(0);expect(mocks.capture).not.toHaveBeenCalled();
- });
- it('counts each interval once when all three channels are selected',async()=>{
-  mocks.page.mockResolvedValue({snapshot:pageSnapshot});const start=Date.parse('2026-10-05T00:00:00Z'),clock=vi.spyOn(Date,'now').mockReturnValue(start);
-  try{
-   const {collector,queue}=await makeCollector({syncMode:'manual',defaultCollection:{duration:true,screenshots:true,structured:true},uiPageRules:[pageRule]});await collector.start();await collector.settleCapture();
-   for(let i=1;i<=2;i++){clock.mockReturnValue(start+i*15000);clearTimeout((collector as any).timer);await (collector as any).capture();}
-   const records=(await queue.exportArchive()).records;expect(records.filter(r=>r.event.source==='ui_page')).toHaveLength(3);expect(records.filter(r=>r.event.source==='screen')).toHaveLength(3);
-   expect(records.flatMap(r=>r.event.stateSeries?.samples??[{durationMs:r.event.durationMs}]).reduce((total,s)=>total+s.durationMs,0)).toBe(30000);
-   expect(records.filter(r=>r.event.source!=='activity').every(r=>r.event.durationMs===0)).toBe(true);
-  }finally{clock.mockRestore();}
- });
  it('does not autoenable notifications when structured collection is selected',async()=>{
-  const {collector}=await makeCollector({defaultCollection:{...off,structured:true}});await collector.start();await collector.settleCapture();expect(mocks.notifications).not.toHaveBeenCalled();
+  const {collector}=await makeCollector({defaultCollection:{...off,structured:true},appCollectionRules:{}});await collector.start();await collector.settleCapture();expect(mocks.notifications).not.toHaveBeenCalled();
  });
  it('applies literal notification text rules before persistence or upload',async()=>{
   mocks.notifications.mockResolvedValue(['GENERATED FORBIDDEN NOTIFICATION']);
-  const {collector,queue}=await makeCollector({syncMode:'manual',notificationCollectionEnabled:true,defaultCollection:{...activity,structured:true},uploadGate:{enabled:true,blockedText:['FORBIDDEN'],failureAction:'hold'}});
+  const {collector,queue}=await makeCollector({syncMode:'manual',notificationCollectionEnabled:true,defaultCollection:{...activity,structured:true},appCollectionRules:{},uploadGate:{enabled:true,blockedText:['FORBIDDEN'],failureAction:'hold'}});
   await collector.start();await collector.settleCapture();expect((await queue.exportArchive()).records.some(r=>r.event.metadata?.notification)).toBe(false);
   collector.stop();collector.updateConfig({...collector.status().config,token:'synthetic-token',uploadGate:{enabled:true,blockedText:[],failureAction:'hold'}} as any);await collector.start();await collector.settleCapture();
   expect((await queue.exportArchive()).records.find(r=>r.event.source==='notification')?.event.metadata?.notification?.text).toContain('FORBIDDEN');
- });
- it.each([false,true])('reads scoped WeChat OCR only with explicit consent=%s and no persisted screenshot',async enabled=>{
-  const appId='com.tencent.xinWeChat';mocks.foreground.mockResolvedValue({...application,appId});mocks.active.mockResolvedValue({...application,appId,visibleAppIds:[appId]});
-  mocks.page.mockResolvedValue({snapshot:{appId,appVersion:'4.1.15',activity:'',truncated:false,nodes:[{id:'list',resourceId:'chat_message_list',role:'AXList',text:'',bounds:{x:1,y:1,width:2,height:2}}]}});
-  const {collector,queue}=await makeCollector({syncMode:'manual',defaultCollection:{...off,structured:true},structuredOcrEnabled:enabled});await collector.start();await collector.settleCapture();
-  expect(mocks.capture).toHaveBeenCalledTimes(Number(enabled));expect(mocks.ocr).toHaveBeenCalledTimes(Number(enabled));
-  const archive=await queue.exportArchive();expect(archive.blobs).toEqual({});expect(archive.records).toHaveLength(Number(enabled));
-  if(enabled){expect(mocks.page.mock.calls.slice(1).every(call=>JSON.parse(call[2].toString()).requireUnoccludedRegion===true)).toBe(true);const page=archive.records[0].event.metadata?.uiPage;expect(page).toMatchObject({version:3,adapterId:'macos.wechat.local-ocr',status:'partial',objects:[{kind:'visible_text',fields:[{name:'text',values:[{source:'ocr'}]}]}]});const pixels=await sharp(mocks.ocr.mock.calls[0][1]).metadata();expect(pixels.width).toBe(2);expect(pixels.height).toBe(2);}
- });
- it.each(['before','after'])('rejects WeChat OCR when native occlusion proof is blocked %s pixel acquisition',async phase=>{
-  const appId='com.tencent.xinWeChat';mocks.foreground.mockResolvedValue({...application,appId});mocks.active.mockResolvedValue({...application,appId,visibleAppIds:[appId]});
-  const snapshot={appId,appVersion:'4.1.15',activity:'',truncated:false,nodes:[{id:'list',resourceId:'chat_message_list',role:'AXList',text:'',bounds:{x:1,y:1,width:2,height:2}}]};
-  let proofs=0;mocks.page.mockImplementation(async(_path,_command,input:Buffer)=>{if(JSON.parse(input.toString()).requireUnoccludedRegion&&++proofs===(phase==='before'?1:2))return {status:'blocked'};return {snapshot};});
-  const {collector,queue}=await makeCollector({defaultCollection:{...off,structured:true},structuredOcrEnabled:true});await collector.start();await collector.settleCapture();
-  expect(mocks.capture).toHaveBeenCalledTimes(phase==='before'?0:1);expect(mocks.ocr).not.toHaveBeenCalled();expect(queue.stats().depth).toBe(0);
- });
- it.each([false,true])('requires a verified single Chrome window before screenshot pixels (safe=%s)',async screenshotSafe=>{
-  const appId='com.google.Chrome';mocks.foreground.mockResolvedValue({...application,appId});mocks.active.mockResolvedValue({...application,appId,visibleAppIds:[appId]});
-  const provider={sample:vi.fn(async()=>({status:'ok' as const,identity:'binding',screenshotSafe,pages:[]})),validate:vi.fn(async()=>true)};
-  const config={...fixtureConfig(),syncMode:'manual' as const},queue=new DurableQueue(directory,config);await queue.initialize();collector=new Collector(config,queue,'/fixture',()=>true,()=>undefined,undefined,undefined,undefined,undefined,provider);await collector.start();await collector.settleCapture();
-  expect(mocks.capture).toHaveBeenCalledTimes(Number(screenshotSafe));expect(queue.stats().depth).toBe(Number(screenshotSafe));
- });
- it('refuses screenshot pixels for visible background Chrome because its active page binding is unavailable',async()=>{
-  mocks.active.mockResolvedValue({...application,visibleAppIds:[application.appId,'com.google.Chrome']});const {collector,queue}=await makeCollector();await collector.start();await collector.settleCapture();expect(mocks.capture).not.toHaveBeenCalled();expect(queue.stats().depth).toBe(0);
- });
- it.each(['unconfigured','disconnected','blocked'] as const)('explains missing Chrome structure while preserving selected duration (%s)',async failure=>{
-  mocks.foreground.mockResolvedValue({...application,appId:'com.google.Chrome'});
-  const provider={sample:vi.fn(async()=>({status:failure==='disconnected'?'disconnected' as const:'blocked' as const,pages:[]})),validate:vi.fn(async()=>false)};
-  const config={...fixtureConfig(),syncMode:'manual' as const,defaultCollection:{...activity,structured:true},chromeOrigins:failure==='unconfigured'?[]:['https://fixture.example']};
-  const queue=new DurableQueue(directory,config);await queue.initialize();collector=new Collector(config,queue,'/fixture',()=>true,()=>undefined,undefined,undefined,undefined,undefined,provider);
-  await collector.start();await collector.settleCapture();
-  expect(collector.status().message).toContain(failure==='unconfigured'?'允许的 Chrome 站点':failure==='disconnected'?'连接 Chrome 扩展':'检查 Chrome 窗口、站点和遮挡');
-  expect((await queue.exportArchive()).records.map(r=>r.event.source)).toEqual(['activity']);expect(mocks.capture).not.toHaveBeenCalled();
- });
- it('measures media only across valid matching playing observations and resets on pause, stale binding and restart',async()=>{
-  const appId='com.google.Chrome',appName='Google Chrome';mocks.foreground.mockResolvedValue({...application,appId,appName});
-  let state:'playing'|'paused'='playing',bound=true,mediaId='generated-a';
-  const provider={sample:vi.fn(async()=>({status:'ok' as const,identity:'binding',pages:[],media:{status:'available' as const,sessions:[{sessionId:'stable-generated-player',mediaId,appId,appName,appVisibility:'foreground' as const,playbackType:'local' as const,playbackState:state,positionMs:999999}]}})),validate:vi.fn(async()=>bound)};
-  const config={...fixtureConfig(),syncMode:'manual' as const,defaultCollection:{...activity,structured:true}},queue=new DurableQueue(directory,config);await queue.initialize();collector=new Collector(config,queue,'/fixture',()=>true,()=>undefined,undefined,undefined,undefined,undefined,provider);
-  let now=Date.parse('2026-10-24T00:00:00.000Z');const clock=vi.spyOn(Date,'now').mockImplementation(()=>now);
-  try{
-   await collector.start();await collector.settleCapture();const next=async(gap=15000)=>{now+=gap;clearTimeout((collector as any).timer);await (collector as any).capture();};
-   await next(15001);state='paused';await next();state='playing';await next();await next();bound=false;await next();bound=true;await next();mediaId='generated-b';await next();await next();await next(30001);await next();
-   collector.stop();await collector.start();await collector.settleCapture();
-   const media=(await queue.exportArchive()).records.filter(r=>r.event.source==='media');expect(media.map(r=>r.event.durationMs)).toEqual([0,15000,0,0,15000,0,0,15000,0,15000,0]);
-   expect(mocks.capture).not.toHaveBeenCalled();expect(mocks.active).not.toHaveBeenCalled();
-  }finally{clock.mockRestore();}
- });
- it.each([false,true])('validates Chrome binding and admits media with zero duration when duration=%s',async duration=>{
-  mocks.foreground.mockResolvedValue({...application,appId:'com.google.Chrome'});
-  const {namedPage}=await import('@mote/shared');const page=namedPage({...pageSnapshot,appId:'com.google.Chrome'},{id:'generated.browser',version:'1',kind:'article'},[{name:'body',values:[{text:'Generated browser content',source:'text'}]}],new Date().toISOString());
-  const provider={sample:vi.fn(async(request:{observedAt:string})=>({status:'ok' as const,identity:'fixture-document',pages:[{...page,observations:{...page.observations,firstAt:request.observedAt,lastAt:request.observedAt}}],media:{status:'available' as const,sessions:[{sessionId:'generated-player',appId:'com.google.Chrome',appName:'Google Chrome',playbackState:'playing' as const,appVisibility:'foreground' as const,playbackType:'local' as const,title:'Generated video',positionMs:1000}]}})),validate:vi.fn(async()=>true)};
-  const config={...fixtureConfig(),syncMode:'manual' as const,defaultCollection:{duration,screenshots:false,structured:true}};const queue=new DurableQueue(directory,config);await queue.initialize();
-  collector=new Collector(config,queue,'/fixture',()=>true,()=>undefined,undefined,undefined,undefined,undefined,provider);await collector.start();await collector.settleCapture();
-  const records=(await queue.exportArchive()).records;expect(records.some(r=>r.event.source==='media')).toBe(true);expect(records.find(r=>r.event.source==='media')?.event.durationMs).toBe(0);expect(provider.validate).toHaveBeenCalled();expect(mocks.capture).not.toHaveBeenCalled();
  });
 });
 

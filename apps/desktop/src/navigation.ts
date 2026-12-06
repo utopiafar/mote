@@ -1,6 +1,6 @@
 export const desktopSections = ['sources', 'permissions', 'work', 'storage', 'records'] as const;
 export type DesktopSection = typeof desktopSections[number];
-export const desktopPages = [...desktopSections, 'restore', 'export-result', 'mac-options', 'preferences', 'backup', 'chrome', 'source-detail', 'source-editor', 'source-connect', 'content-reader', 'screen', 'meeting', 'statistics', 'notes', 'uploads', 'settings', 'capture-sync', 'connection', 'sync', 'capture', 'privacy', 'developer', 'about', 'activity', 'compression'] as const;
+export const desktopPages = [...desktopSections, 'restore', 'export-result', 'mac-options', 'preferences', 'backup', 'source-detail', 'source-editor', 'source-connect', 'content-reader', 'screen', 'meeting', 'statistics', 'notes', 'uploads', 'settings', 'capture-sync', 'connection', 'sync', 'capture', 'privacy', 'developer', 'about', 'activity', 'compression'] as const;
 export type DesktopPage = typeof desktopPages[number];
 
 const roots = new Set<DesktopPage>(desktopSections);

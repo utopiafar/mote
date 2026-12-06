@@ -2,14 +2,17 @@ import { moteText } from '@mote/shared/i18n';
 import { spawn } from 'node:child_process';
 import { UNKNOWN_FOREGROUND } from './app-collection';
 import {
+  parseNativeAxContextResult,
   parseNativeScreenCaptureResult,
+  type NativeAxContextParams,
+  type NativeAxContextResult,
   type NativeDaemonPort,
   type NativeScreenCaptureParams,
   type NativeScreenCaptureResult,
 } from './native-daemon';
 
 export interface ActiveApplication { appId: string; appName: string; pid: number; visibleAppIds: string[]; unknownVisibleWindows: boolean }
-export type HelperCommand = 'browser-context' | 'ui-page' | 'calendar-status' | 'notifications' | 'active' | 'activity' | 'device' | 'ocr' | 'power' | 'qr' | 'installed-apps' | 'permission-settings-window';
+export type HelperCommand = 'ax-context' | 'calendar-status' | 'notifications' | 'active' | 'activity' | 'device' | 'ocr' | 'power' | 'qr' | 'installed-apps' | 'permission-settings-window';
 
 function daemonParamsForHelper(command: HelperCommand, input?: Buffer): Record<string, unknown> {
   if (!input) return {};
@@ -58,6 +61,26 @@ function runHelperOneShot(path: string, command: HelperCommand, input?: Buffer, 
   });
 }
 
+export async function captureAxContextNative(
+  daemon: NativeDaemonPort,
+  params: NativeAxContextParams,
+  signal?: AbortSignal,
+): Promise<NativeAxContextResult> {
+  try {
+    const raw = await daemon.request('ax-context', {
+      pid: params.pid,
+      ...(params.appId ? { appId: params.appId } : {}),
+      masks: params.masks.map(mask => ({ x: mask.x, y: mask.y, width: mask.width, height: mask.height })),
+      includeText: params.includeText,
+      ...(params.budgetMs !== undefined ? { budgetMs: params.budgetMs } : {}),
+    }, { timeoutMs: 3000, signal });
+    return parseNativeAxContextResult(raw);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { status: 'failed', error: error instanceof Error ? error.message : 'ax_failed' };
+  }
+}
+
 export async function captureScreenNative(
   daemon: NativeDaemonPort,
   params: NativeScreenCaptureParams,
@@ -67,6 +90,11 @@ export async function captureScreenNative(
     const raw = await daemon.request('capture-screen', {
       pid: params.pid,
       ...(params.appId ? { appId: params.appId } : {}),
+      ...(params.expectedWindowId !== undefined ? { expectedWindowId: params.expectedWindowId } : {}),
+      ...(params.expectedDisplayId ? { expectedDisplayId: params.expectedDisplayId } : {}),
+      ...(params.expectedDisplayBounds ? { expectedDisplayBounds: params.expectedDisplayBounds } : {}),
+      ...(params.expectedWindowBounds ? { expectedWindowBounds: params.expectedWindowBounds } : {}),
+      ...(params.expectedFocusEpoch !== undefined ? { expectedFocusEpoch: params.expectedFocusEpoch } : {}),
       defaultScreenshotsAllowed: params.defaultScreenshotsAllowed,
       excludedAppIds: [...params.excludedAppIds],
       allowedAppIds: [...params.allowedAppIds],

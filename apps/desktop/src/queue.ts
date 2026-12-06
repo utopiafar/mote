@@ -70,7 +70,7 @@ function validateEvent(value: unknown): CaptureEvent {
   }
   if (v.ocrText !== undefined && (typeof v.ocrText !== 'string' || v.ocrText.length > 100000)) throw new Error(moteText("OCR 文本超出限制"));
   if (v.privacy?.excluded !== false || typeof v.privacy?.redacted !== 'boolean') throw new Error(moteText("队列隐私标记无效"));
-  if (v.metadata?.captureObservation || v.source === 'media') captureSchema.parse({...v,ocrText:v.ocrText??'',...(v.source==='screen'?{imageBase64:'/9j/2Q=='}:{})});
+  if (v.metadata?.captureObservation || v.source === 'media') captureSchema.parse({...v,ocrText:v.ocrText??'',...(v.source==='screen'&&v.imageMime==='image/jpeg'?{imageBase64:'/9j/2Q=='}:{})});
   const metadata = v.metadata === undefined ? undefined : recordMetadataSchema.parse(v.metadata);
   const stateSeries=v.stateSeries?stateSeriesSchema.parse(v.stateSeries):undefined;
   if(stateSeries&&(!stateOnly(v)||Date.parse(stateSeries.samples[0].at)!==Date.parse(v.capturedAt)||stateSeries.samples[0].durationMs!==v.durationMs||stateSeries.samples.some((sample,i)=>i>0&&(Date.parse(sample.at)<=Date.parse(stateSeries.samples[i-1].at)||Date.parse(sample.at)-Date.parse(stateSeries.samples[i-1].at)>300000))||Date.parse(stateSeries.samples.at(-1)!.at)-Date.parse(v.capturedAt)>21600000))throw Error('Invalid state series');
@@ -93,10 +93,13 @@ function validateEvent(value: unknown): CaptureEvent {
     if (v.durationMs !== 0 || v.imageMime !== undefined || typeof v.ocrText !== 'string' || !v.ocrText.trim() || v.ocrText.length > 20000 || v.privacy.mode !== 'none' || v.privacy.redacted !== false || (v.mood !== undefined && (typeof v.mood !== 'string' || !v.mood.trim() || v.mood.length > 80))) throw new Error(moteText("记录格式无效"));
     return { ...base, ocrText: v.ocrText, source: 'note', mood: v.mood, privacy: { excluded: false, redacted: false, mode: 'none' } };
   }
-  if (v.imageMime !== 'image/jpeg' || v.privacy.mode !== 'local' || typeof v.privacy.reason !== 'string' || v.privacy.reason.length > 500) throw new Error(moteText("截图隐私标记无效"));
-  if (v.ocr !== undefined && (!['completed', 'disabled'].includes(v.ocr.status) || (v.ocr.reason !== undefined && v.ocr.reason !== 'charging') || (v.ocr.updatedAt !== undefined && !Number.isFinite(Date.parse(v.ocr.updatedAt))))) throw new Error(moteText("OCR 状态无效"));
+  if (v.windowTitle !== undefined && (typeof v.windowTitle !== 'string' || v.windowTitle.length > 1000)) throw new Error(moteText("队列事件元数据无效"));
+  const hasImage = v.imageMime === 'image/jpeg';
+  const hasTextOnlyScreen = v.imageMime === undefined && typeof v.ocrText === 'string' && v.ocrText.trim().length > 0;
+  if ((!hasImage && !hasTextOnlyScreen) || v.privacy.mode !== 'local' || typeof v.privacy.reason !== 'string' || v.privacy.reason.length > 500) throw new Error(moteText("截图隐私标记无效"));
+  if (v.ocr !== undefined && (!['completed', 'disabled', 'failed'].includes(v.ocr.status) || (v.ocr.reason !== undefined && v.ocr.reason !== 'charging') || (v.ocr.updatedAt !== undefined && !Number.isFinite(Date.parse(v.ocr.updatedAt))))) throw new Error(moteText("OCR 状态无效"));
   const ocr = v.ocr ? { status: v.ocr.status, ...(v.ocr.reason ? { reason: v.ocr.reason } : {}), ...(v.ocr.updatedAt ? { updatedAt: v.ocr.updatedAt } : {}) } : undefined;
-  return { ...base, ocrText: v.ocrText, ...(ocr ? { ocr } : {}), source: 'screen', imageMime: 'image/jpeg', privacy: { excluded: false, redacted: v.privacy.redacted, mode: 'local', ...(v.privacy.collection ? { collection: v.privacy.collection } : {}), reason: v.privacy.reason } };
+  return { ...base, ...(v.windowTitle ? { windowTitle: v.windowTitle } : {}), ocrText: v.ocrText ?? '', ...(ocr ? { ocr } : {}), source: 'screen', ...(hasImage ? { imageMime: 'image/jpeg' as const } : {}), privacy: { excluded: false, redacted: v.privacy.redacted, mode: 'local', ...(v.privacy.collection ? { collection: v.privacy.collection } : {}), reason: v.privacy.reason } };
 }
 /** A released record is evidence of receipt, never another transport event. */
 function releasedEvent(value:CaptureEvent):CaptureEvent {
@@ -111,7 +114,7 @@ export function validateRecord(value: unknown): QueueRecord {
   if(released&&(!v.archiveAcknowledgment||!Number.isFinite(Date.parse(released.at))||released.pending!==undefined&&released.pending!==true||released.imageHash!==undefined&&!HASH.test(released.imageHash)))throw Error('Invalid local release');
   const event = released?releasedEvent(v.event):validateEvent(v?.event);
   if(v.archiveAcknowledgment!==undefined&&(!v.archiveAcknowledgment||typeof v.archiveAcknowledgment.at!=='string'||!Number.isFinite(Date.parse(v.archiveAcknowledgment.at))||validateServerUrl(v.archiveAcknowledgment.origin)!==v.archiveAcknowledgment.origin))throw Error('Invalid archive acknowledgment');
-  if ((released?(v.blobHash!==undefined||v.blobBytes!==0||v.syncBlocked===true):(event.source === 'screen' ? (!v.blobHash || !HASH.test(v.blobHash) || !Number.isInteger(v.blobBytes) || v.blobBytes < 4 || v.blobBytes > MAX_IMAGE_BYTES) : (v.blobHash !== undefined || v.blobBytes !== 0))) || !Number.isInteger(v.attempts) || v.attempts < 0 || !Number.isFinite(v.nextAttemptAt) || v.nextAttemptAt < 0) throw new Error(moteText("队列记录无效"));
+  if ((released?(v.blobHash!==undefined||v.blobBytes!==0||v.syncBlocked===true):(event.source === 'screen' && event.imageMime === 'image/jpeg' ? (!v.blobHash || !HASH.test(v.blobHash) || !Number.isInteger(v.blobBytes) || v.blobBytes < 4 || v.blobBytes > MAX_IMAGE_BYTES) : (v.blobHash !== undefined || v.blobBytes !== 0))) || !Number.isInteger(v.attempts) || v.attempts < 0 || !Number.isFinite(v.nextAttemptAt) || v.nextAttemptAt < 0) throw new Error(moteText("队列记录无效"));
   if(['uploaded','ocrResult','ocrRetryAt','localArchiveOnly'].some(key=>Object.hasOwn(v,key)))throw Error('Unsupported desktop queue record format');
   if ((v.syncBlocked !== undefined && typeof v.syncBlocked !== 'boolean') || (v.syncError !== undefined && (typeof v.syncError !== 'string' || v.syncError.length > 300))) throw new Error(moteText("同步失败状态无效"));
   return { ...(released?{localContentRelease:{at:released.at,...(released.pending?{pending:true as const}:{}),...(released.imageHash?{imageHash:released.imageHash}:{})}}:{}),...(v.archiveAcknowledgment?{archiveAcknowledgment:{at:v.archiveAcknowledgment.at,origin:v.archiveAcknowledgment.origin}}:{}),event, blobHash: v.blobHash, blobBytes: v.blobBytes, attempts: v.attempts, nextAttemptAt: v.nextAttemptAt, ...(v.syncBlocked ? { syncBlocked: true, syncError: v.syncError } : {}) };
@@ -329,7 +332,10 @@ export class DurableQueue {
     return this.exclusive(async () => {
       this.assertReady();
       event = validateEvent(event);
-      if (event.source === 'screen') { if (!image) throw new Error(moteText("截图缺少图像")); validateImage(image); }
+      if (event.source === 'screen') {
+        if (event.imageMime === 'image/jpeg') { if (!image) throw new Error(moteText("截图缺少图像")); validateImage(image); }
+        else if (image) throw new Error(moteText("记录或仅活动记录不得包含图片"));
+      }
       else if (image) throw new Error(moteText("记录或仅活动记录不得包含图片"));
       const transactionId=randomUUID(),blobHash=image?imageHash(image):undefined;
       if(image&&blobHash)await atomicWrite(this.blobPath(blobHash),image);
@@ -378,7 +384,10 @@ export class DurableQueue {
       const output=validateEvent(packet.event),outputImage=packet.image;
       if(privacyFloor.activity&&output.privacy.collection!=='activity'||privacyFloor.redacted&&!output.privacy.redacted)throw new Error('Capture stage weakened privacy');
       if(flush&&outputImage)throw new Error('Capture stages cannot flush image bytes from a metadata checkpoint');
-      if(output.source==='screen'){if(!Buffer.isBuffer(outputImage))throw new Error(moteText('截图缺少图像'));validateImage(outputImage);}
+      if(output.source==='screen'){
+        if(output.imageMime==='image/jpeg'){if(!Buffer.isBuffer(outputImage))throw new Error(moteText('截图缺少图像'));validateImage(outputImage);}
+        else if(outputImage!==undefined)throw new Error(moteText('记录或仅活动记录不得包含图片'));
+      }
       else if(outputImage!==undefined)throw new Error(moteText('记录或仅活动记录不得包含图片'));
       const hash=outputImage?imageHash(outputImage):undefined,existing=this.records.get(output.id);
       if(existing){

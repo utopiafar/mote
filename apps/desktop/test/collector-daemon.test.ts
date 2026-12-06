@@ -202,10 +202,12 @@ function activityDurationsByApp(items: Awaited<ReturnType<typeof drainQueue>>): 
 }
 
 describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & ScreenCaptureKit path', () => {
-  it('enables balanced dedupe by default while keeping defaultCollection privacy-safe in PR 1', () => {
+  it('enables balanced dedupe and blacklist defaultCollection with built-in password manager exclusions', () => {
     const cfg = defaultConfig();
     expect(cfg.imageDedupeMode).toBe('balanced');
-    expect(cfg.defaultCollection).toEqual({ duration: true, screenshots: false, structured: false });
+    expect(cfg.defaultCollection).toEqual({ duration: true, screenshots: true, structured: true });
+    expect(cfg.appCollectionRules['com.1password.1password']).toEqual({ duration: false, screenshots: false, structured: false });
+    expect(cfg.appCollectionRules['com.apple.Passwords']).toEqual({ duration: false, screenshots: false, structured: false });
   });
 
   it('derives SCK app filters cleanly for both whitelist and blacklist policies', () => {
@@ -216,7 +218,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
         'com.google.Chrome': { duration: true, screenshots: true, structured: false },
         'com.1password.1password': { duration: false, screenshots: false, structured: false },
       },
-    }, false)).toEqual({
+    }, ['com.google.Chrome'])).toEqual({
       defaultScreenshotsAllowed: false,
       excludedAppIds: [],
       allowedAppIds: ['com.microsoft.VSCode'],
@@ -228,9 +230,9 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
         'com.1password.1password': { duration: false, screenshots: false, structured: false },
         'com.tencent.xinWeChat': { duration: true, screenshots: false, structured: false },
       },
-    }, false)).toEqual({
+    }, ['com.apple.Safari'])).toEqual({
       defaultScreenshotsAllowed: true,
-      excludedAppIds: ['com.1password.1password', 'com.tencent.xinWeChat', 'com.google.Chrome'],
+      excludedAppIds: ['com.1password.1password', 'com.tencent.xinWeChat', 'com.apple.Safari'],
       allowedAppIds: [],
     });
   });
@@ -241,9 +243,14 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.power = () => ({ onBattery: false, charging: true, batteryPercent: 100 });
     daemon.handlers.device = () => ({ device: { manufacturer: 'Apple' }, state: { thermalState: 'nominal', powerSave: false } });
 
-    const cfg = { ...defaultConfig(), syncMode: 'manual' as const, intervalMs: 60_000 };
+    const cfg = {
+      ...defaultConfig(),
+      syncMode: 'manual' as const,
+      intervalMs: 60_000,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
+    };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
 
     await collector.start();
     await collector.settleCapture();
@@ -276,10 +283,11 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       ...defaultConfig(),
       syncMode: 'manual' as const,
       intervalMs: 300_000,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
       appCollectionRules: { 'com.1password.1password': { duration: false, screenshots: false, structured: false } },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
 
     await collector.start();
     await collector.settleCapture();
@@ -322,6 +330,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.power = () => ({ onBattery: false, charging: true, batteryPercent: 100 });
     daemon.handlers.device = () => ({ device: { manufacturer: 'Apple' }, state: { thermalState: 'nominal', powerSave: false } });
     daemon.handlers['capture-screen'] = () => nextShot;
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: current.appId, pid: current.pid, windowTitle: 'Workspace', displayId: nextShot.displayId, windowId: 101, windowBounds: { x: 0, y: 0, width: 1000, height: 800 }, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
 
     const cfg = {
       ...defaultConfig(),
@@ -331,7 +341,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: false, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 60 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 60 });
 
     await collector.start();
     await collector.settleCapture();
@@ -377,6 +387,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.power = () => ({ onBattery: false, charging: true, batteryPercent: 100 });
     daemon.handlers.device = () => ({ device: { manufacturer: 'Apple' }, state: { thermalState: 'nominal', powerSave: false } });
     daemon.handlers['capture-screen'] = () => ({ status: 'display_unknown' });
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: 'com.microsoft.VSCode', pid: 100, windowTitle: 'Editor', displayId: '1', windowId: 101, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
 
     const cfg = {
       ...defaultConfig(),
@@ -385,7 +397,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: true, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
 
     await collector.start();
     await collector.settleCapture();
@@ -410,6 +422,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.power = () => ({ onBattery: false, charging: true, batteryPercent: 100 });
     daemon.handlers.device = () => ({ device: { manufacturer: 'Apple' }, state: { thermalState: thermal, powerSave: false } });
     daemon.handlers['capture-screen'] = () => makeFakeScreenshot(++shotSeed, '1');
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: 'com.microsoft.VSCode', pid: 100, windowTitle: 'Editor', displayId: '1', windowId: 101, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
     mocks.metadata.mockImplementation(async () => ({
       version: 1, observedAt: '2026-09-14T01:00:00Z',
       collector: { version: 'synthetic' }, device: { osVersion: '15.0' },
@@ -423,13 +437,13 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: true, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
 
-    // Sample 1 (serious): duration recorded, screenshots degraded (skipped), AX NEVER called.
+    // Sample 1 (serious): duration recorded, screenshots degraded (skipped), AX text NOT extracted when structured=false.
     await collector.start();
     await collector.settleCapture();
     expect(daemon.requests.filter(r => r.cmd === 'capture-screen')).toHaveLength(0);
-    expect(daemon.requests.filter(r => r.cmd === 'ui-page')).toHaveLength(0);
+    expect(daemon.requests.filter(r => r.cmd === 'ax-context')).toHaveLength(0);
 
     // Sample 2 (1st healthy): still degraded due to hysteresis!
     thermal = 'nominal';
@@ -443,7 +457,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     await new Promise(r => setTimeout(r, 80));
     await collector.settleCapture();
     expect(daemon.requests.filter(r => r.cmd === 'capture-screen')).toHaveLength(1);
-    expect(daemon.requests.filter(r => r.cmd === 'ui-page')).toHaveLength(0);
+    expect(daemon.requests.filter(r => r.cmd === 'ax-context' && r.params.includeText === true)).toHaveLength(0);
   });
 
   it('does not double-count or backfill excluded apps when activation arrives mid-deferred enqueue', async () => {
@@ -455,6 +469,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       ...defaultConfig(),
       syncMode: 'manual' as const,
       intervalMs: 60_000,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
       appCollectionRules: { 'com.1password.1password': { duration: false, screenshots: false, structured: false } },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
@@ -470,7 +485,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       return await origEnqueue(...args);
     });
 
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
     await collector.start();
     await collector.settleCapture(); // enqueue #1 anchors Notes at 10_000
 
@@ -505,9 +520,15 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.activity = () => ({ appId: 'com.apple.Notes', appName: 'Notes', pid: 10, monotonicMs: 10_000 });
     daemon.handlers.power = () => ({ onBattery: true, charging: false, batteryPercent: 30 });
 
-    const cfg = { ...defaultConfig(), syncMode: 'manual' as const, intervalMs: 60_000, pauseOnBattery: true };
+    const cfg = {
+      ...defaultConfig(),
+      syncMode: 'manual' as const,
+      intervalMs: 60_000,
+      pauseOnBattery: true,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
+    };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
 
     await collector.start();
     await collector.settleCapture();
@@ -525,9 +546,14 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     const daemon = new MockDaemon();
     daemon.handlers.activity = () => ({ appId: 'com.apple.Terminal', appName: 'Terminal', pid: 10, monotonicMs: 10_000 });
 
-    const cfg = { ...defaultConfig(), syncMode: 'manual' as const, intervalMs: 60_000 };
+    const cfg = {
+      ...defaultConfig(),
+      syncMode: 'manual' as const,
+      intervalMs: 60_000,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
+    };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
 
     await collector.start();
     await collector.settleCapture();
@@ -569,6 +595,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       captureAttempt++;
       return captureAttempt === 1 ? { status: 'stale_display' } : makeFakeScreenshot(42, 'display-2');
     };
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: 'com.microsoft.VSCode', pid: 100, windowTitle: 'Editor', displayId: captureAttempt === 0 ? 'display-1' : 'display-2', windowId: 101, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
 
     const cfg = {
       ...defaultConfig(),
@@ -577,7 +605,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: false, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
 
     await collector.start();
     await new Promise(r => setTimeout(r, 120));
@@ -606,10 +634,11 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       ...defaultConfig(),
       syncMode: 'manual' as const,
       intervalMs: 60_000,
+      defaultCollection: { duration: true, screenshots: false, structured: false },
       appCollectionRules: { 'com.1password.1password': { duration: false, screenshots: false, structured: false } },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 200 });
 
     await collector.start();
     await new Promise(r => setTimeout(r, 20));
@@ -648,6 +677,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       }
       return makeFakeScreenshot(22, 'display-2');
     };
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: 'com.microsoft.VSCode', pid: 100, windowTitle: 'Editor', displayId: shotCalls === 0 ? 'display-1' : 'display-2', windowId: 101, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
 
     const cfg = {
       ...defaultConfig(),
@@ -656,7 +687,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: false, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 40 });
 
     await collector.start();
     await new Promise(r => setTimeout(r, 20));
@@ -684,6 +715,8 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
     daemon.handlers.power = () => powerState;
     daemon.handlers.device = () => ({ device: { manufacturer: 'Apple' }, state: { thermalState: thermal, powerSave: false } });
     daemon.handlers['capture-screen'] = () => makeFakeScreenshot(++seq, '1');
+    daemon.handlers['ax-context'] = () => ({ status: 'ok', appId: 'com.microsoft.VSCode', pid: 100, windowTitle: 'Editor', displayId: '1', windowId: 101, focusEpoch: 1, browserPrivateState: 'not_browser', text: '', textNodeCount: 0, truncated: false, maskCoverageComplete: true, rejectedMasks: [] });
+    daemon.handlers.ocr = () => ({ text: '' });
     mocks.metadata.mockImplementation(async () => ({
       version: 1, observedAt: '2026-09-14T01:00:00Z',
       collector: { version: 'synthetic' }, device: { osVersion: '15.0' },
@@ -698,7 +731,7 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
       defaultCollection: { duration: false, screenshots: true, structured: false },
     };
     const queue = new DurableQueue(directory, cfg); await queue.initialize();
-    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, eventDebounceMs: 30 });
 
     // 1. Hot -> degraded (0 screenshots).
     await collector.start();

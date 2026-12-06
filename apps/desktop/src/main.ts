@@ -14,7 +14,6 @@ import { DesktopIpcHost, electronIpcRouter } from './ipc-host';
 import { deviceSettingsChannels, hostChannels, pushChannels } from './desktop-ipc-channels';
 import { createNotesPlugin } from './plugins/notes';
 import { createLibraryWorkspacePlugin } from './plugins/library-workspace';
-import { createChromePlugin, type ChromePlugin } from './plugins/chrome';
 import { createSourcesPlugin, type SourcesPlugin } from './plugins/sources';
 import { createCapturePlugin, createCaptureStages, type CapturePlugin } from './plugins/capture';
 import { createDeviceSettingsPlugin } from './plugins/device-settings';
@@ -252,7 +251,6 @@ let registerHostIpc: (channel: string, operation: (...args: unknown[]) => unknow
   throw new Error('Host IPC is not ready');
 };
 
-let chromePlugin:ChromePlugin|undefined;
 let nativeDaemon: NativeDaemonClient | undefined;
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -263,7 +261,7 @@ else {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
-    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
+    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
   app.on('activate', showWindow);
@@ -347,11 +345,10 @@ else {
       queueBytes: queue.stats().bytes, modelBytes: 0, ...await readPowerState(helperPath, undefined, nativeDaemon).catch(() => ({})),
     }));
     const syncHistory = new SyncHistory(join(dataDirectory,'sync-history.sqlite')); await syncHistory.initialize();
-    chromePlugin=createChromePlugin({profileDirectory:dataDirectory,helperPath,extensionDirectory:app.isPackaged?join(process.resourcesPath,'chrome-extension'):join(__dirname,'..','chrome-extension'),electronExecutable:process.execPath,platform:process.platform,settings:()=>settings.chromeOrigins,guard:()=>{if(recoveryRequired)throw new Error(recoveryRequired);},openPath:path=>shell.openPath(path),openExtensions:async url=>{await promisify(execFile)('/usr/bin/open',['-a','Google Chrome',url]);}});await chromePlugin.initialize();
     capturePlugin = createCapturePlugin({
       queue, settings: () => settings, helperPath, encryptedStorageAvailable,
       onChange: updateUi, status: clientStatus, diagnostics, events, sources: localSources,
-      history: syncHistory, browserCapture: chromePlugin?.provider, daemon: nativeDaemon, serialize,
+      history: syncHistory, daemon: nativeDaemon, serialize,
       background: (channel, label, operation) => backgroundJobs.run(channel, label, operation),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
       changed: () => { if (!quitting) updateUi(clientStatus()); },
@@ -459,7 +456,7 @@ else {
     const trusted = (event: IpcMainInvokeEvent) => {
       if (!([window,quickNoteWindow].some(owned=>owned && !owned.isDestroyed() && event.sender===owned.webContents && event.senderFrame===owned.webContents.mainFrame && event.senderFrame?.url===(owned===quickNoteWindow?pageUrl+'#quick-note':pageUrl)))) throw new Error(moteText("请求来源不受信任"));
     };
-    for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, chromePlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
+    for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
       await mod.register({ host, pageUrl });
     }
     openQuickNote=async()=>{

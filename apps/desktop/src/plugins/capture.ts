@@ -5,7 +5,6 @@
  * after a process restart. */
 import { moteText } from '@mote/shared/i18n';
 import type { DiagnosticsRecorder } from '../diagnostics';
-import type { BrowserCaptureProvider } from '../browser-capture';
 import { builtInCaptureStages, type CaptureStageRegistry } from '../capture-stages';
 import { Collector } from '../collector';
 import type { NativeDaemonPort } from '../native-daemon';
@@ -37,7 +36,6 @@ export interface CapturePluginOptions {
   readonly events?: EventJournal;
   readonly sources?: LocalSourceManager;
   readonly history?: SyncHistory;
-  readonly browserCapture?: BrowserCaptureProvider;
   readonly daemon?: NativeDaemonPort;
   /** Serialized with the shell's other control-plane writes. */
   readonly serialize?: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -56,7 +54,7 @@ export interface CapturePlugin extends DesktopModule {
 export function createCapturePlugin(options: CapturePluginOptions): CapturePlugin {
   const collector = new Collector(
     options.settings(), options.queue, options.helperPath, options.encryptedStorageAvailable,
-    options.onChange, options.diagnostics, options.events, options.sources, options.history, options.browserCapture,
+    options.onChange, options.diagnostics, options.events, options.sources, options.history,
     options.daemon ? { daemon: options.daemon } : undefined,
   );
   const serialize = <T>(operation: () => Promise<T>): Promise<T> =>

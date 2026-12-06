@@ -323,10 +323,10 @@ do {
         // Detect permission revocation during the query; never report an empty successful scan.
         if !fullAccess() { try output(["permission": "required", "calendars": []]); break }
         try output(["permission": "granted", "events": events, "complete": complete])
-    case "browser-context":
-        try output(browserCaptureContext(FileHandle.standardInput.readDataToEndOfFile()))
-    case "ui-page":
-        try output(wechatCaptureSnapshot(FileHandle.standardInput.readDataToEndOfFile()))
+    case "ax-context":
+        let raw = FileHandle.standardInput.readDataToEndOfFile()
+        let params = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] ?? [:]
+        try output(captureAXContext(params))
     case "meeting-audio":
         try meetingAudioCapture()
     case "notifications":

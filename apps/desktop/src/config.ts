@@ -7,32 +7,22 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { readFile, mkdir, open, rename, chmod } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
-import { normalizeAppCollectionRules, normalizeCollectionMode } from './app-collection';
+import { defaultExcludedAppRules, normalizeAppCollectionRules, normalizeCollectionMode, NO_COLLECTION } from './app-collection';
+import { normalizeExcludedBrowserHosts } from './browser-policy';
 import type { Config, ConfigUpdate, PublicConfig, Rectangle } from './contracts';
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export function defaultConfig(): Config {
   return {
-    uiPageRules:[], structuredOcrEnabled:false, chromeOrigins:[],
+    uiPageRules:[], structuredOcrEnabled:false,
     uploadGate: uploadGateConfig(undefined),
     serverUrl: 'http://127.0.0.1:47832', deviceId: randomUUID(), deviceName: hostname(),
     syncPaused:false, syncMode: 'batch', syncIntervalMinutes: 1, syncBatchSize: 100, packedUpload:true,
     intervalMs: 15000, captureStorageDirectory: '', notificationCollectionEnabled: false,
-    defaultCollection: {duration:true,screenshots:false,structured:false}, appCollectionRules: {}, masks: [], idlePauseSeconds: 300,
+    defaultCollection: {duration:true,screenshots:true,structured:true}, appCollectionRules: defaultExcludedAppRules(), masks: [], idlePauseSeconds: 300,
     openAtLogin: false,
     metadataEnabled: true, diagnosticsEnabled: false, diagnosticIntervalSeconds: 60, imageDedupeMode: 'balanced', jpegQuality: 75, captureMaxSide: 1600, pauseOnBattery: false, batteryPauseBelowPct: 0,
   };
-}
-
-/** Explicit origins grant only the exact HTTP(S) authority; no wildcard or path grants. */
-export function normalizeChromeOrigins(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 100) throw new Error('Expected at most 100 Chrome origins');
-  return [...new Set(value.map(origin => {
-    if (typeof origin !== 'string' || origin.length > 2048 || origin !== origin.trim() || !/^https?:\/\/[^/\\?#]+\/?$/i.test(origin)) throw new Error('Invalid Chrome origin');
-    let url: URL; try { url = new URL(origin); } catch { throw new Error('Invalid Chrome origin'); }
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname) || /[\s\x00-\x1f]/.test(origin) || origin.includes('*')) throw new Error('Chrome grants require exact HTTP(S) origins');
-    return url.origin;
-  }))];
 }
 
 function integer(value: unknown, min: number, max: number, name: string): number {
@@ -91,8 +81,12 @@ export function updateConfig(current: Config, input: ConfigUpdate, queuedEvents 
     authSourceBinding: serverUrl === current.serverUrl && current.authSourceBinding ? validSourceBinding(current.authSourceBinding) : undefined,
     authSignedOut: current.authSignedOut, authExpiresAt: current.authExpiresAt, authSessionOnly: current.authSessionOnly,
     structuredOcrEnabled:input.structuredOcrEnabled??current.structuredOcrEnabled,
-    chromeOrigins:normalizeChromeOrigins(input.chromeOrigins===undefined?current.chromeOrigins:input.chromeOrigins),
     uiPageRules:uiRulesSchema.parse(input.uiPageRules??current.uiPageRules),
+    ...(input.excludedBrowserHosts !== undefined
+      ? { excludedBrowserHosts: normalizeExcludedBrowserHosts(input.excludedBrowserHosts) }
+      : current.excludedBrowserHosts !== undefined
+        ? { excludedBrowserHosts: normalizeExcludedBrowserHosts(current.excludedBrowserHosts) }
+        : {}),
     uploadGate: uploadGateConfig(input.uploadGate ?? current.uploadGate),
     serverUrl,
     syncPaused: input.syncPaused ?? current.syncPaused ?? false, syncMode, syncIntervalMinutes: integer(input.syncIntervalMinutes ?? current.syncIntervalMinutes, 1, 1440, moteText("同步间隔（分钟）")), syncBatchSize: integer(input.syncBatchSize ?? current.syncBatchSize, 1, 500, moteText("批量同步条数")), deviceId: current.deviceId, deviceName: input.deviceName.trim(),
@@ -149,14 +143,39 @@ export class ConfigStore {
       if (stored.developmentToken !== undefined && (typeof stored.developmentToken !== 'string' || !stored.developmentToken)) throw new CredentialStorageMismatch();
       const required=Object.keys(defaultConfig());
       if(required.some(key=>!Object.hasOwn(stored.config,key))||['excludedAppIds','localContentEncryption','ocrEnabled','ocrOnlyWhileCharging','uiPageMode'].some(key=>Object.hasOwn(stored.config,key)))throw Error(RESET_REQUIRED);
-      const current: Config = { ...Object.fromEntries(Object.entries(stored.config).filter(([key]) => !retiredModelKeys.includes(key))), token: undefined } as Config;
+      const storedRaw = stored.config as unknown as Record<string, unknown>;
+      const hadLegacyChromeKey = Object.hasOwn(storedRaw, 'chromeOrigins');
+      const current: Config = { ...Object.fromEntries(Object.entries(storedRaw).filter(([key]) => !retiredModelKeys.includes(key) && key !== 'chromeOrigins')), token: undefined } as Config;
+      // Retiring Chrome site-whitelist origins (including empty allowlists `[]`) must never
+      // silently widen Chrome content capture to unrestricted sites; preserve duration only.
+      // When a valid profile already has 500 explicit non-Chrome rules, tighten defaultCollection
+      // fail-closed instead of exceeding the 500-rule limit.
+      if (hadLegacyChromeKey) {
+        const rules = current.appCollectionRules ?? {};
+        const hasChromeRule = Object.hasOwn(rules, 'com.google.Chrome');
+        const existingChrome = hasChromeRule ? rules['com.google.Chrome'] : (current.defaultCollection ?? NO_COLLECTION);
+        if (existingChrome.screenshots || existingChrome.structured) {
+          if (hasChromeRule || Object.keys(rules).length < 500) {
+            current.appCollectionRules = {
+              ...rules,
+              'com.google.Chrome': { duration: existingChrome.duration, screenshots: false, structured: false },
+            };
+          } else {
+            current.defaultCollection = {
+              duration: (current.defaultCollection ?? NO_COLLECTION).duration,
+              screenshots: false,
+              structured: false,
+            };
+          }
+        }
+      }
       if (this.secrets.mode === 'json' && !current.authSignedOut) current.token = stored.developmentToken;
       if (stored.encryptedToken && !current.authSignedOut) {
         if (!this.secrets.available()) throw new Error(moteText("系统密钥存储不可用，无法解密令牌"));
         current.token = this.secrets.decrypt(Buffer.from(stored.encryptedToken, 'base64'));
       }
       const normalized = updateConfig(current, { ...current, token: current.token });
-      if (retiredModelKeys.some(key => Object.hasOwn(stored.config,key))) await this.save(normalized);
+      if (hadLegacyChromeKey || retiredModelKeys.some(key => Object.hasOwn(stored.config,key))) await this.save(normalized);
       return normalized;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return this.bootstrap();
