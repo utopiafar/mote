@@ -66,10 +66,18 @@ it('a scope withdrawal during an actual head preflight blocks late dispatch even
  const attempt=manager.flushPending(new AbortController().signal).catch(error=>error);await seen;const update=manager.update(id,{...manager.status()[0].source,excludedPaths:['pending.txt']});await Promise.resolve();release();await attempt;await update;await manager.sync(true);expect(uploads).toBe(0);expect(manager.status()[0]).toMatchObject({pending:0,blocked:1,failures:[{localPolicy:true}]});expect(manager.pendingContent()[0].item.localOriginal).toBeDefined();expect(await readFile(join(selected,'pending.txt'),'utf8')).toBe('Generated scope preflight original');
 });
 
-it('a real event rename failure retains old records and the sole journaled input for recovery',async()=>{
- const root=await realpath(await mkdtemp(join(tmpdir(),'mote-mac-write-failure-')));roots.push(root);const first=event(randomUUID()),second=event(randomUUID()),queue=new DurableQueue(root,{});await queue.initialize();await queue.enqueue(first,image);await mkdir(join(root,'events',second.id+'.json'));
- await expect(queue.enqueue(second,image)).rejects.toMatchObject({code:'EISDIR'});expect(queue.recordForHistory(first.id)?.event).toEqual(first);expect(await readFile(join(root,'blobs',hash(image)+'.jpg'))).toEqual(image);expect(JSON.parse(await readFile(join(root,'capture-input-journal.json'),'utf8')).event.id).toBe(second.id);
- await rm(join(root,'events',second.id+'.json'),{recursive:true});const reopened=new DurableQueue(root,{});await reopened.initialize();expect(reopened.stats().depth).toBe(2);expect(reopened.contentRecords().map(row=>row.event.id).sort()).toEqual([first.id,second.id].sort());expect(await reopened.imageForBrowser(second.id)).toEqual(image);
+it('a real queue write failure retains old records and the sole journaled input for recovery',async()=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'mote-mac-write-failure-')));roots.push(root);const first=event(randomUUID()),second=event(randomUUID());
+ const queue=new DurableQueue(root,{},undefined,undefined,()=>{});
+ await queue.initialize();await queue.enqueue(first,image);
+ const db=(queue as unknown as {db?:{db?:DatabaseSync}}).db!.db!;
+ db.exec('PRAGMA query_only = ON');
+ await expect(queue.enqueue(second,image)).rejects.toMatchObject({code:'ERR_SQLITE_ERROR'});
+ db.exec('PRAGMA query_only = OFF');
+ expect(queue.recordForHistory(first.id)?.event).toEqual(first);expect(await readFile(join(root,'blobs',hash(image)+'.jpg'))).toEqual(image);expect(JSON.parse(await readFile(join(root,'capture-input-journal.json'),'utf8')).event.id).toBe(second.id);
+ await queue.close();
+ const reopened=new DurableQueue(root,{});await reopened.initialize();expect(reopened.stats().depth).toBe(2);expect(reopened.contentRecords().map(row=>row.event.id).sort()).toEqual([first.id,second.id].sort());expect(await reopened.imageForBrowser(second.id)).toEqual(image);
+ await reopened.close();
 });
 
 

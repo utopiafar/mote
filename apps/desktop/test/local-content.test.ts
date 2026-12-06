@@ -1,15 +1,16 @@
 import {afterEach,beforeEach,expect,it} from 'vitest';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {DatabaseSync} from 'node:sqlite';
 import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {decodeLocalContent,encodeLocalContent,readLocalContent} from '../src/local-content';
-import {DurableQueue,imageHash} from '../src/queue';import {defaultConfig} from '../src/config';
+import {DurableQueue,imageHash} from '../src/queue';import {QUEUE_DB_FILENAME} from '../src/queue-db';import {defaultConfig} from '../src/config';
 import {NoteDraftStore} from '../src/note-draft';import {SourceSync} from '../src/source-sync';import {event,image} from './fixtures';
 let directory:string;
 beforeEach(async()=>{directory=await mkdtemp(join(tmpdir(),'mote-content-format4-'));});
 afterEach(async()=>{await rm(directory,{recursive:true,force:true});});
 it('writes directly readable current records, originals and drafts and survives restart and portable export',async()=>{
  const config=defaultConfig(),queue=new DurableQueue(join(directory,'queue'),config);await queue.initialize();await queue.enqueue(event(),image);
- expect(JSON.parse(await readFile(join(queue.directory,'events',event().id+'.json'),'utf8')).event).toEqual(event());
+ const db=new DatabaseSync(join(queue.directory,QUEUE_DB_FILENAME),{readOnly:true});try{expect(JSON.parse((db.prepare('SELECT record_json FROM records WHERE id=?').get(event().id) as {record_json:string}).record_json).event).toEqual(event());}finally{db.close();}
  expect(await readFile(join(queue.directory,'blobs',imageHash(image)+'.jpg'))).toEqual(image);
  const draft=new NoteDraftStore(join(directory,'notes'));await draft.initialize();await draft.update({...draft.get(),text:'Generated draft',revision:1});
  const sources=new SourceSync(join(directory,'sources','state.json'));await sources.initialize();await sources.stage({items:[{externalId:'generated',title:'Generated',text:'Generated body',kind:'message',layer:'snapshot',deleted:false}],seen:['generated'],complete:true,skipped:0},false);

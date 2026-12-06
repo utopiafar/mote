@@ -116,6 +116,7 @@ let tray: Tray | undefined;
 let quickNoteWindow: BrowserWindow | undefined;
 let openQuickNote: (()=>Promise<void>) | undefined;
 let collector: Collector;
+let activeQueue: DurableQueue | undefined;
 let capturePlugin: CapturePlugin | undefined;
 let sourcesPlugin: SourcesPlugin | undefined;
 let localSources: SourcesPlugin['manager'] | undefined;
@@ -263,7 +264,7 @@ else {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
-    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
+    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => activeQueue?.close().catch(() => undefined)).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
   app.on('activate', showWindow);
@@ -300,6 +301,7 @@ else {
     void events.record('APP', 'STARTED');
     const storage = localStorageBackup.storage;
     const queue = new DurableQueue(await storage.open(settings.captureStorageDirectory), settings, createCaptureStages());
+    activeQueue = queue;
     queue.setStorageGuard(async () => { if (recoveryRequired) throw new Error(recoveryRequired); await storage.assertOwned(queue.directory); });
     await queue.initialize();
     await storage.recover(queue.directory);
