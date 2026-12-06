@@ -446,6 +446,10 @@ open class RecordEditorActivity : MoteActivity() {
             addView(TextView(context).apply { text = MoteI18n.text("录音已暂停"); MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = moteDp(12) })
         }
         addView(recordingNotice, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(16) })
+        addView(TextView(context).apply {
+            text = MoteI18n.text("随手语音记录 · 仅录麦克风（会议内录见采集与同步）")
+            MoteUi.type(this, NativeFontRole.META); MoteUi.textColor(this, NativeColorRole.MUTED)
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(8) })
         val meter = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         recordingTime = TextView(context).apply { tag = "recording-time"; MoteUi.type(this, 34, medium = true); MoteUi.textColor(this, NativeColorRole.INK); text = "00:00" }
         meter.addView(recordingTime, LinearLayout.LayoutParams(moteDp(104), -2))

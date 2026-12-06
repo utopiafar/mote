@@ -43,6 +43,7 @@ class MeetingRecordingActivity : MoteActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val content = moteDetailPage(title = MoteI18n.text("本机会议录音"))
         SecondaryUi.text(content, MoteI18n.text("一场一记 · 由你开始和结束"), muted = true)
+        SecondaryUi.text(content, MoteI18n.text("同时录制麦克风与系统内录；日常随手语音记录可在记录页点击麦克风。"), muted = true)
         state = SecondaryUi.text(content, "", heading = true)
         summary = SecondaryUi.text(content, "", muted = true)
         val actions = SecondaryUi.actions(content)

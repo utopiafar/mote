@@ -392,7 +392,7 @@ object MoteNavigation {
         "OVERVIEW" -> MotePrimaryTab.HOME
         "LIBRARY", "NOTES" -> MotePrimaryTab.LIBRARY
         "ASK" -> MotePrimaryTab.ASK
-        "SOURCES", "CONNECTION", "CAPTURE", "PRIVACY", "PERMISSIONS" -> MotePrimaryTab.SOURCES
+        "SOURCES", "CONNECTION", "CAPTURE", "CAPTURE_ENGINE", "PRIVACY", "PROCESSING", "STORAGE", "PERMISSIONS" -> MotePrimaryTab.SOURCES
         "ACTIVITY" -> MotePrimaryTab.ACTIVITY
         else -> MotePrimaryTab.LIBRARY
     }
