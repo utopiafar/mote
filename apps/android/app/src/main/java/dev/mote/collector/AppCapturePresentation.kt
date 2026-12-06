@@ -26,9 +26,9 @@ internal object AppCapturePresentation {
     fun mode(snapshot: Snapshot, id: String): AppCollectionMode = if (id in snapshot.excluded) AppCollectionMode.OFF
         else snapshot.collection.apps[id] ?: snapshot.collection.defaultMode
     fun configured(snapshot: Snapshot, id: String) = id in snapshot.excluded || id in snapshot.collection.apps
-    fun matching(rules: List<Rule>, version: String) = rules.filter { version.isNotBlank() && it.appVersion == version }
-    fun needsAttention(snapshot: Snapshot, app: App, rules: List<Rule>): Boolean = mode(snapshot, app.id).structured &&
-        (snapshot.projection || (!snapshot.ocr && matching(rules, app.version).isEmpty()))
+    fun matching(rules: List<Rule>, version: String) = rules.filter { version.isNotBlank() && UiPageRules.matchesAppVersion(it.appVersion, version) }
+    fun needsAttention(snapshot: Snapshot, app: App, rules: List<Rule>): Boolean =
+        mode(snapshot, app.id).structured && (snapshot.projection || (!snapshot.ocr && rules.isNotEmpty() && matching(rules, app.version).isEmpty()))
 
     fun visible(snapshot: Snapshot, apps: List<App>, scope: Scope, query: String): List<App> = apps.filter { app ->
         (query.isBlank() || app.label.contains(query, true) || app.id.contains(query, true)) && when (scope) {
