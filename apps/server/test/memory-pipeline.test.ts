@@ -824,3 +824,49 @@ test('an interrupted count-schema installation preserves the caller transaction 
  assert.equal(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_job_counts'").get().n),1);
  for(const name of ['batch_count_insert','batch_count_delete','batch_count_update'])assert.equal(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name=?").get(name).n),1,`${name} retries on the same handle`);
 });
+
+test('wake() settles only dirty active jobs instead of scanning every queued job',async t=>{
+ const f=fixture(t);
+ const releases:Array<()=>void>=[];
+ const pipeline=fixtureMemoryPipeline({
+  store:f.store,memories:f.memories,concurrency:()=>1,
+  models:{model:()=>'fixture',configured:()=>true},
+  phases:{query:async()=>{await new Promise<void>(resolve=>{releases.push(resolve);});return empty();}},
+ });
+ t.after(async()=>{while(releases.length)releases.shift()!();await pipeline.close();});
+ const jobs:string[]=[];
+ for(let i=0;i<12;i++){
+  const id=(await f.sources.upsert('generated',item('queued-'+i,`Generated queued note ${i}.`))).id;
+  const created=pipeline.create({evidenceIds:[id]});
+  jobs.push(created.id);
+ }
+ const runs=jobs.map(id=>pipeline.run(id));
+ // Wait until the first job enters query() and all 12 jobs are tracked active.
+ for(let i=0;i<50&&releases.length===0;i++)await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(releases.length,1);
+ assert.ok(jobs.every(id=>pipeline.isActive(id)),'all queued and running jobs are active');
+ // Count memory_job_counts reads triggered by a single dirty wake().
+ let countReads=0;
+ const prepare=f.store.db.prepare.bind(f.store.db);
+ const spy=t.mock.method(f.store.db,'prepare',(sql:string)=>{
+  const statement=prepare(sql);
+  if(sql==='SELECT * FROM memory_job_counts WHERE job_id=?'){
+   const get=statement.get.bind(statement);
+   statement.get=((...args:unknown[])=>{countReads++;return get(...args as Parameters<typeof get>);}) as typeof statement.get;
+  }
+  return statement;
+ });
+ // Pause one untouched queued job -> wake() should refresh only that dirty job, not all 12.
+ pipeline.pause(jobs[jobs.length-1]!);
+ await new Promise(resolve=>setImmediate(resolve));
+ spy.mock.restore();
+ assert.ok(countReads<=4,`expected dirty-only settle reads <= 4 for 12 active jobs, got ${countReads}`);
+ assert.equal(pipeline.isActive(jobs[jobs.length-1]!),false,'paused job settled cleanly');
+ // Finish remaining jobs cleanly.
+ for(let step=0;step<200;step++){
+  while(releases.length)releases.shift()!();
+  if(jobs.every(id=>!pipeline.isActive(id)))break;
+  await new Promise(resolve=>setTimeout(resolve,5));
+ }
+ await Promise.all(runs);
+});

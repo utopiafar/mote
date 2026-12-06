@@ -11,12 +11,13 @@ import type {MemoryInputSelection} from './evidence-read-ports.js';
 
 const requiredSchema=materialRequirementsSchema;
 type WorkRow={material_id:string;scope:string;revision:string;required_json:string;source_required_json:string;input_fingerprint:string|null;ready_at:number;job_id:string|null;error:string|null;input_key:string;auto_authorized:number;binding_json:string|null;context_time:string|null};
-const TERMINAL_AT=Number.MAX_SAFE_INTEGER,RESUME_DELAY_MS=5000,RETRY_DELAY_MS=60000;
+const TERMINAL_AT=Number.MAX_SAFE_INTEGER,RESUME_DELAY_MS=5000,ACTIVE_POLL_DELAY_MS=60000,RETRY_DELAY_MS=60000;
 export type MaterialMemoryRunner={
   create:(input:{evidenceIds:string[];originKey:string;contextTime?:string;recipes?:MemoryStrategyRef[];automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage})=>{id:string};
-  state:(id:string)=>{status:string;errorCode?:string};configurationStillChanged?:(id:string)=>boolean;run:(id:string)=>Promise<unknown>;cancel:(id:string,options?:{cause:'authority'})=>unknown;
+  state:(id:string)=>{status:string;errorCode?:string;availableAt?:number};configurationStillChanged?:(id:string)=>boolean;run:(id:string)=>Promise<unknown>;cancel:(id:string,options?:{cause:'authority'})=>unknown;
 };
 const isConfigurationWait=(job:{status:string;errorCode?:string})=>job.status==='waiting_for_model'&&job.errorCode==='configuration_changed';
+const isParkedInputWait=(job:{status:string;errorCode?:string})=>job.status==='waiting_for_input'&&['memory_owner_input_required','memory_context_required','memory_owner_material_required','image_disclosure_disabled'].includes(job.errorCode??'');
 const configurationStillChanged=(runner:MaterialMemoryRunner,id:string)=>{try{return runner.configurationStillChanged?.(id)??true;}catch{return true;}};
 export type MemoryWorkCandidate={key:string;materialId:string;ref:string;title:string;sourceId:string;inputKey:string;scope:string;contextTime:string;fingerprint:string;characters:number;evidenceCount:number;evidenceIds:string[];recipe?:MemoryStrategyRef};
 export type MaterialMemoryObservation={inputKey:string;change:'source'|'rebuild';automatic?:boolean;recipeIds?:readonly string[];excludeRecipeIds?:readonly string[]};
@@ -165,14 +166,24 @@ export class MaterialMemoryWork {
   }return true;}
   private launch(runner:MaterialMemoryRunner,row:WorkRow,allowed:(id:string)=>boolean){
     const id=row.job_id!;if(this.disposed||this.active.has(id))return false;this.active.add(id);
+    let started=false;
     void Promise.resolve().then(()=>{
       if(this.disposed)return;
       const current=this.rows(row.material_id).find(r=>r.scope===row.scope&&r.job_id===id&&r.auto_authorized);
       if(!current||!this.automaticEnabled()||!allowed(row.material_id))return;
       const material=this.materials.get(row.material_id);
       if(material?.revision!==current.revision||!this.readyForMemory(material.ref,current.scope)||!this.available(current,material.origin.sourceId,id))return;
+      started=true;
       return runner.run(id);
-    }).catch(()=>{if(!this.disposed)this.update(row,"error='memory_run_failed'");}).finally(()=>this.active.delete(id));
+    }).catch(()=>{if(!this.disposed)try{this.update(row,"error='memory_run_failed'");}catch{/* db closed */}}).finally(()=>{
+      this.active.delete(id);
+      if(this.disposed||!started)return;
+      try{
+        let settled=false;
+        try{settled=!['queued','running'].includes(runner.state(id).status);}catch{settled=true;}
+        this.store.db.prepare('UPDATE material_memory_requests SET ready_at=min(ready_at,?) WHERE job_id=? AND ready_at<?').run(settled?this.now():this.now()+RESUME_DELAY_MS,id,TERMINAL_AT);
+      }catch{/* db closed */}
+    });
     return true;
   }
   /** A product resume/retry has already changed its job state. Rejoin that
@@ -181,12 +192,21 @@ export class MaterialMemoryWork {
   private rejoinResumed(runner:MaterialMemoryRunner,limit:number){
     const rows=this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at=? AND error IS NOT NULL AND (material_id,scope)>(?,?) ORDER BY material_id,scope LIMIT ?').all(TERMINAL_AT,...this.dormantCursor,limit) as WorkRow[];
     this.dormantCursor=rows.length===limit?[rows.at(-1)!.material_id,rows.at(-1)!.scope]:['',''];
-    for(const row of rows){let job:{status:string;errorCode?:string};let changed:boolean|undefined;try{
-      if(row.error==='memory_job_configuration_changed'&&runner.configurationStillChanged){changed=configurationStillChanged(runner,row.job_id!);if(changed)continue;}
-      job=runner.state(row.job_id!);
-    }catch{continue;}
-      if((!isConfigurationWait(job)||changed===false)&&['queued','running','waiting_for_model','waiting_for_input'].includes(job.status))this.update(row,'ready_at=?,error=NULL',[this.now()]);
-    }
+    const states=new Map<string,{status:string;errorCode?:string;availableAt?:number}|null>();
+    const readState=(id:string)=>{
+      if(states.has(id))return states.get(id);
+      try{const job=runner.state(id);states.set(id,job);return job;}catch{states.set(id,null);return null;}
+    };
+    this.transaction(()=>{
+      for(const row of rows){
+        let changed:boolean|undefined;
+        if(row.error==='memory_job_configuration_changed'&&runner.configurationStillChanged){changed=configurationStillChanged(runner,row.job_id!);if(changed)continue;}
+        const job=readState(row.job_id!);if(!job)continue;
+        if(job.status==='completed'){this.update(row,'error=NULL');continue;}
+        if(isParkedInputWait(job))continue;
+        if((!isConfigurationWait(job)||changed===false)&&['queued','running','waiting_for_model','waiting_for_input'].includes(job.status))this.update(row,'ready_at=?,error=NULL',[this.now()]);
+      }
+    });
   }
   /** A metadata catalog supports model planning without another full-corpus read. */
   catalog(limit=64,allowed:(materialId:string)=>boolean=()=>true,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):MemoryWorkCandidate[]{
@@ -212,16 +232,41 @@ export class MaterialMemoryWork {
     this.planning=true;
     try{
       this.rejoinResumed(runner,limit);
-      for(const row of this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at<=? ORDER BY ready_at LIMIT ?').all(this.now(),limit) as WorkRow[]){
+      const dueRows=this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at<=? ORDER BY ready_at LIMIT ?').all(this.now(),limit) as WorkRow[];
+      const toLaunch:WorkRow[]=[];
+      if(dueRows.length){
+        const states=new Map<string,{status:string;errorCode?:string;availableAt?:number}|null>();
+        const configChanged=new Map<string,boolean>();
+        const readState=(id:string)=>{
+          if(states.has(id))return states.get(id);
+          try{const job=runner.state(id);states.set(id,job);return job;}catch{states.set(id,null);return null;}
+        };
+        const isConfigChanged=(id:string)=>{
+          if(!configChanged.has(id))configChanged.set(id,configurationStillChanged(runner,id));
+          return configChanged.get(id)!;
+        };
+        const now=this.now();
+        this.transaction(()=>{
+          for(const row of dueRows){
+            const jobId=row.job_id!,job=readState(jobId);
+            if(!job){this.update(row,"ready_at=?,error='memory_job_unavailable'",[TERMINAL_AT]);continue;}
+            if(job.status==='completed')this.update(row,'ready_at=?,error=NULL',[TERMINAL_AT]);
+            else if(isConfigurationWait(job)&&isConfigChanged(jobId))this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_configuration_changed']);
+            else if(isParkedInputWait(job))this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_'+job.errorCode]);
+            else if(['queued','running','waiting_for_model','waiting_for_input'].includes(job.status)){
+              const deferredInput=job.status==='waiting_for_input'&&typeof job.availableAt==='number'&&job.availableAt>now;
+              const alreadyActive=this.active.has(jobId);
+              const nextAt=deferredInput?Math.max(now+RESUME_DELAY_MS,job.availableAt!):now+(alreadyActive?ACTIVE_POLL_DELAY_MS:RESUME_DELAY_MS);
+              this.update(row,'ready_at=?',[nextAt]);
+              if(!deferredInput&&!alreadyActive)toLaunch.push(row);
+            }
+            else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_'+job.status]);
+          }
+        });
+      }
+      for(const row of toLaunch){
         if(this.disposed)return 0;
-        let job:{status:string;errorCode?:string};try{job=runner.state(row.job_id!);}catch{this.update(row,"ready_at=?,error='memory_job_unavailable'",[TERMINAL_AT]);continue;}
-        if(job.status==='completed')this.update(row,'ready_at=?,error=NULL',[TERMINAL_AT]);
-        else if(isConfigurationWait(job)&&configurationStillChanged(runner,row.job_id!))this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_configuration_changed']);
-        else if(['queued','running','waiting_for_model','waiting_for_input'].includes(job.status)){
-          this.update(row,'ready_at=?',[this.now()+RESUME_DELAY_MS]);
-          if(this.launch(runner,row,allowed))await yieldTurn();
-        }
-        else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_'+job.status]);
+        if(this.launch(runner,row,allowed))await yieldTurn();
       }
       if(this.disposed)return 0;
       const catalog=this.catalog(limit,allowed,allowCandidate);if(!catalog.length)return 0;

@@ -93,11 +93,12 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
     const current=readable().lifecycle;
     recoveryWork=(async()=>{
       for(const id of recoverableMemoryJobs(dependencies.store,current)){
-        if(recovering.has(id))continue;
+        if(recovering.has(id)||dependencies.pipeline.isActive?.(id))continue;
         // Preparing a saved job opens its private inputs and validates every
         // pending batch. Give HTTP and execution renewals a turn between jobs.
         await yieldTurn();
         if(phase!=='active')return;
+        if(recovering.has(id)||dependencies.pipeline.isActive?.(id))continue;
         recovering.add(id);
         void dependencies.pipeline.run(id).catch(()=>{}).finally(()=>{recovering.delete(id);});
       }
