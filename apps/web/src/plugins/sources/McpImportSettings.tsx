@@ -2,11 +2,10 @@ import {ChevronRight} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
 import {ApiError,type Api} from '../../api';
-import {connectorFailure,useSourceConnectorStyle,useConnectorDraft} from '../../source-connectors-ui';
+import {connectorFailure,useConnectorDraft} from '../../source-connectors-ui';
 type Resource={uri:string;name:string};
 type Intent={sourceId:string;url:string;name:string;token:string;description:string;resourceUris:string[];registered:boolean;contextSaved:boolean};
 export function McpImportSettings({api,refresh}:{api:Api;refresh:()=>Promise<void>}){
- useSourceConnectorStyle();
  const [url,setUrl]=useConnectorDraft(api,'mcp.url',''),[name,setName]=useConnectorDraft(api,'mcp.name',moteText('MCP 导入资料')),[token,setToken]=useConnectorDraft(api,'mcp.token',''),[description,setDescription]=useConnectorDraft(api,'mcp.description',''),[remote,setRemote]=useConnectorDraft<Resource[]|null>(api,'mcp.resources',null),[uris,setUris]=useConnectorDraft<string[]>(api,'mcp.selected',[]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
  const [storedIntent,setStoredIntent]=useConnectorDraft<Intent|undefined>(api,'mcp.intent',undefined);
  const owner=useRef(api);owner.current=api;const scope=useRef(new AbortController()),running=useRef(false),intent=useRef<Intent|undefined>(storedIntent);

@@ -5,7 +5,7 @@ import {ApiError,type Api} from '../../api';
 import {useResource} from '../../useResource';
 import {resources} from '../../resource-cache';
 import {useUnsavedChanges} from '../../unsaved';
-import {connectorFailure,useSourceConnectorStyle} from '../../source-connectors-ui';
+import {connectorFailure} from '../../source-connectors-ui';
 import {Loading} from '../../Loading';
 import {InstalledConnector} from './BundledConnector';
 import {SourceDisconnectReview} from './SourceDisconnectReview';
@@ -35,7 +35,6 @@ export function OfficialConnectorSettings(props:{api:Api;provider:OfficialProvid
  return <InstalledConnector api={props.api} packageId={definition.packageId} contributionId={definition.id}>{instanceId=><OfficialConnectorContent key={instanceId} {...props}/>}</InstalledConnector>;
 }
 function OfficialConnectorContent({api,provider,sourceId,refresh}:{api:Api;provider:OfficialProvider;sourceId?:string;refresh:()=>Promise<void>}){
- useSourceConnectorStyle();
  const definition=officialConnectorDefinitions[provider],path='/api/connectors/'+provider;
  const page=useResource<Status>(api,path,3000),sourcePage=useResource<{items:SourceConnection[]}>(api,'/api/sources',3000),status=page.data;
  const ready=Boolean(status?.connected&&(provider!=='feishu-session'||status.archiveAuthorized&&status.readScopesOk));

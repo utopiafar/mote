@@ -6,7 +6,7 @@ import {assistantWorkbenchEntrypoint} from '../../assistant-entrypoints';
 import {NavStateContext} from '../../use-nav-state';
 import {useResource} from '../../useResource';
 import {currentMemoryMaterial,currentMemorySource,subscribeMemorySource} from '../../memory-source-route';
-import {ManualMemoryWorkspace,installMemoryWorkspaceStyles,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
+import {ManualMemoryWorkspace,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
 import {MemoryDetailPage,type Memory} from './Memories';
 import {useMemoryJob} from './MemoryProgress';
 import {refreshMemoryResources} from './memory-resources';
@@ -83,7 +83,6 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;request.current?.abort();};},[]);
   useEffect(()=>{if(typeof window==='undefined')return;const change=()=>setOnline(navigator.onLine!==false);window.addEventListener('online',change);window.addEventListener('offline',change);return()=>{window.removeEventListener('online',change);window.removeEventListener('offline',change);};},[]);
   useEffect(()=>{if(typeof window==='undefined')return;const sync=()=>{const params=new URLSearchParams(window.location.hash.split('?')[1]??'');const id=params.get('memory');if(id){setSelectedId(id);setRouteSelected(true);}else if(params.has('memorySource')||params.has('memoryMaterial')){setSelectedId(null);setRouteSelected(false);}};window.addEventListener('hashchange',sync);return()=>window.removeEventListener('hashchange',sync);},[]);
-  useEffect(()=>{if(activeWork)installMemoryWorkspaceStyles();},[Boolean(activeWork)]);
 
   const list=useResource<Page<Memory>>(api,memoryPath('',cursor),undefined,revision);
   const commitments=useResource<Page<Commitment>>(api,commitmentsPath(),10000,commitmentRevision);

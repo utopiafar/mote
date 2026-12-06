@@ -14,7 +14,7 @@ export {MemoryHistory,readMemoryHistory,savedMemoryValidAt} from './MemoryHistor
 export {MemoryProgress,memoryJobLabel,useMemoryJob} from './MemoryProgress';
 export type {MemoryInputSummary,MemoryJob,MemoryRecipeProgress} from './MemoryProgress';
 export {MemoryDeleteDialog} from './MemoryDeleteDialog';
-export {ManualMemoryWorkspace,installMemoryWorkspaceStyles} from './ManualMemoryWorkspace';
+export {ManualMemoryWorkspace} from './ManualMemoryWorkspace';
 export type {MemoryWorkLaunch} from './ManualMemoryWorkspace';
 export {ManualMemoryRecipes} from './ManualMemoryRecipes';
 export {MemoryRecipeSelection} from './MemoryRecipeSelection';

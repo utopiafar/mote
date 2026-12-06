@@ -5,7 +5,6 @@ import type {BuiltinWebPlugin} from '../types';
 
 const loadNotes=()=>import('./Notes').then(module=>({default:module.Notes}));
 const Notes=React.lazy(loadNotes);
-const notesStyles=new URL('../../notes.css?no-inline',import.meta.url).href;
 
 const pages:PageEntry[]=[
   {
@@ -16,7 +15,7 @@ const pages:PageEntry[]=[
     order:5,
     featureId:'mote.notes',
     preload:()=>{void loadNotes().catch(()=>undefined);},
-    render:({api,onOpen:setEvidenceId,timelineRevision,refresh}:PageProps)=><><link rel="stylesheet" href={notesStyles} precedence="default"/><Notes key={window.location.origin} api={api} namespace={window.location.origin} revision={timelineRevision} onOpen={setEvidenceId} onSaved={refresh}/></>,
+    render:({api,onOpen:setEvidenceId,timelineRevision,refresh}:PageProps)=><Notes key={window.location.origin} api={api} namespace={window.location.origin} revision={timelineRevision} onOpen={setEvidenceId} onSaved={refresh}/>,
   },
 ];
 

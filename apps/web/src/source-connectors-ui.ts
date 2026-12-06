@@ -1,8 +1,6 @@
-import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
+import {useRef,useState,type Dispatch,type SetStateAction} from 'react';
 import {commonFailureMessage,httpStatusMessage} from '@mote/shared';
 import {ApiError,errorMessage,type Api} from './api';
-const stylesheet=new URL('./source-connectors-final.css',import.meta.url).href;
-export function useSourceConnectorStyle(){useEffect(()=>{if(document.head.querySelector('link[data-mote-source-connectors]'))return;const link=document.createElement('link');link.rel='stylesheet';link.href=stylesheet;link.dataset.moteSourceConnectors='true';document.head.append(link);},[]);}
 export const connectorFailure=(error:unknown)=>error instanceof ApiError?commonFailureMessage(error.code??'',error.status)||httpStatusMessage(error.status):errorMessage(error);
 const drafts=new WeakMap<Api,Map<string,unknown>>();
 /** Temporary form state follows this exact owner API session; never browser storage. */

@@ -8,7 +8,6 @@ import {useDiscoveryState} from '../../DiscoveryLink';
 import {featureRequirementsAvailable,pageHash,sourceItemKinds} from '@mote/shared';
 import {MemoryDetailPage} from '../../plugins/memory/Memories';
 import {ChevronRight,ArrowRight,ArrowUpRight,Brain} from 'lucide-react';
-import {useWorkspaceStyle} from './workspace-final-style';
 import {materialTextExcerpt} from '../../material-preview-text';
 import type {Material} from '../../Materials';
 import {LibraryBrowseLayout,LibraryMaterialRow} from '../library/LibraryBrowse';
@@ -29,7 +28,6 @@ function useSearchWorkspace(api:Api):{controller:SearchController;snapshot:Searc
  return {controller,snapshot:snapshot.owner===api?snapshot:emptySearchSnapshot(api)};
 }
 export function SearchWorkspace({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}) {
- useWorkspaceStyle();
  const availability=useDiscoveryState(api),supports=(path:string)=>!availability.inventoryError&&featureRequirementsAvailable(['http:GET:'+path],availability.inventory);
  const preview={read:supports('/api/materials/:id/read'),image:supports('/api/materials/:id/members')&&supports('/api/files/:id')&&supports('/api/files/:id/thumbnail')};
  const {controller,snapshot}=useSearchWorkspace(api);

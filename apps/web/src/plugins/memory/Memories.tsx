@@ -1,4 +1,4 @@
-import {ManualMemoryWorkspace,installMemoryWorkspaceStyles,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
+import {ManualMemoryWorkspace,type MemoryWorkLaunch} from './ManualMemoryWorkspace';
 import {MemoryDeleteDialog} from './MemoryDeleteDialog';
 import {MemoryHistory} from './MemoryHistory';
 import {originalReferenceRoute} from '../../ask-original-reference';
@@ -52,7 +52,6 @@ type ImportMemorySnapshot={selectedId:string|null;selectedReadScope:string;filte
 export function memoryStatus(item:Memory,at:number){if(item.status==='published'){if(item.supersededBy&&(!item.supersededAt||Date.parse(item.supersededAt)<=at))return moteText("已由新版本替代");if(item.validUntil&&Date.parse(item.validUntil)<=at)return moteText("已过期");if(item.validFrom&&Date.parse(item.validFrom)>at)return moteText("尚未生效");}return labels[item.status]||item.status;}
 export function Memories({api,range,rangeSelectionKey,onOpen,refreshVersion=0,embedded=false,onChanged,initialMemoryId,standaloneDetail=false,isolatedSelection=false,onBack}:{onChanged?:()=>void;embedded?:boolean;refreshVersion?:number;api:Api;range:Range;rangeSelectionKey?:string;onOpen:(id:string)=>void;initialMemoryId?:string;standaloneDetail?:boolean;isolatedSelection?:boolean;onBack?:()=>void}){
   const [restored]=useState(()=>standaloneDetail?undefined:importSnapshot<ImportMemorySnapshot>(api,'memories'));
-  useEffect(installMemoryWorkspaceStyles,[]);
   const requestedSource=useSyncExternalStore(subscribeMemorySource,()=>standaloneDetail?null:currentMemorySource(),()=>null);
   const requestedMaterial=useSyncExternalStore(subscribeMemorySource,()=>standaloneDetail?null:currentMemoryMaterial(),()=>null);
   const explicitMaterial=requestedMaterial!==null,explicitSource=requestedSource!==null||explicitMaterial;
@@ -204,9 +203,8 @@ export function Memories({api,range,rangeSelectionKey,onOpen,refreshVersion=0,em
 }
 
 const detailApiKeys=new WeakMap<Api,number>();let nextDetailApiKey=0;
-const memoryDetailStyles = new URL('../../memory-presentation.css?no-inline', import.meta.url).href;
 /** The same Memory detail/More/correction/history reader for exact external selections. */
 export function MemoryDetailPage({api,id,scope={},onOpen,onBack,isolatedSelection=false}:{api:Api;id:string;scope?:Range;onOpen:(ref:string)=>void;onBack:()=>void;isolatedSelection?:boolean}){
  let owner=detailApiKeys.get(api);if(owner===undefined){owner=++nextDetailApiKey;detailApiKeys.set(api,owner);}
- return <><link rel="stylesheet" href={memoryDetailStyles} precedence="default"/><Memories key={JSON.stringify([owner,id,scope.deviceId,scope.after,scope.before])} api={api} range={scope} onOpen={onOpen} initialMemoryId={id} standaloneDetail isolatedSelection={isolatedSelection} onBack={onBack}/></>;
+ return <Memories key={JSON.stringify([owner,id,scope.deviceId,scope.after,scope.before])} api={api} range={scope} onOpen={onOpen} initialMemoryId={id} standaloneDetail isolatedSelection={isolatedSelection} onBack={onBack}/>;
 }

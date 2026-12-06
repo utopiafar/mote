@@ -13,7 +13,3 @@ export function recordingSpeaker(speaker:string|undefined,diarized:boolean,confi
  const match=diarized&&speaker?.match(/^SPEAKER_(\d+)$/),index=match?Number(match[1]):undefined;
  return index!==undefined&&Number.isSafeInteger(index)&&index>=0?moteText('说话人 {0}',index+1):speaker||moteText('未标记说话人');
 }
-export function installRecordingStyles(){
- if(document.querySelector('link[data-mote-recording-final]'))return;
- const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./recording-final.css?no-inline',import.meta.url).href;link.dataset.moteRecordingFinal='';document.head.append(link);
-}

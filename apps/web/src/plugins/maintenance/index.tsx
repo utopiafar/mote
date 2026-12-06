@@ -67,22 +67,15 @@ export function MaintenancePage({api,children}:{api:Api;children:ReactNode}){
   return <MaintenanceContext.Provider value={plugin.context}>{children}</MaintenanceContext.Provider>;
 }
 
-const maintenanceStyles=[
-  new URL('../../owner-maintenance.css?no-inline',import.meta.url).href,
-  new URL('../../settings-ui.css?no-inline',import.meta.url).href,
-];
-const statisticsStyle=new URL('../../usage-statistics.css?no-inline',import.meta.url).href;
-function MaintenanceStyles(){return <>{maintenanceStyles.map(href=><link key={href} rel="stylesheet" href={href} precedence="default"/>)}</>;}
-
 export function VaultView({api,status,refresh,disconnect}:PageProps){
-  return status?<><MaintenanceStyles/><MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}/></MaintenanceFrame></MaintenancePage></>:null;
+  return status?<MaintenancePage api={api}><MaintenanceFrame title={moteText('存储与备份')}><Vault api={api} embedded status={status} refresh={refresh} disconnect={disconnect}/></MaintenanceFrame></MaintenancePage>:null;
 }
 export function StatisticsView({api,onPage}:PageProps){
-  return <><MaintenanceStyles/><MaintenancePage api={api}><StorageStatistics api={api} onUsage={()=>onPage("usage")}/></MaintenancePage></>;
+  return <MaintenancePage api={api}><StorageStatistics api={api} onUsage={()=>onPage("usage")}/></MaintenancePage>;
 }
 export function UsageStatisticsView({api,onOpen}:PageProps){
-  return <><MaintenanceStyles/><link rel="stylesheet" href={statisticsStyle} precedence="default"/><MaintenancePage api={api}><UsageStatistics api={api} onOpen={onOpen}/></MaintenancePage></>;
+  return <MaintenancePage api={api}><UsageStatistics api={api} onOpen={onOpen}/></MaintenancePage>;
 }
 export function UsageView({api}:PageProps){
-  return <><MaintenanceStyles/><MaintenancePage api={api}><Usage api={api}/></MaintenancePage></>;
+  return <MaintenancePage api={api}><Usage api={api}/></MaintenancePage>;
 }

@@ -62,16 +62,10 @@ const ChatStyles = React.lazy(async () => {
   await import('./chat-page.css');
   return {default: () => null};
 });
-// Keep the settings shell rules after the page sheets in the cascade.
-const SettingsSurfaceStyles = React.lazy(async () => {
-  await import('./settings-surface.css');
+const WorkspaceStyles = React.lazy(async () => {
+  await import('./workspace.css');
   return {default: () => null};
 });
-
-// React inserts its first page stylesheet after an existing precedence group.
-// Vite loads the base before this module, as a link in a build or a style in dev.
-const baseSheet = document.head.querySelector<HTMLElement>('link[rel="stylesheet"], style[data-vite-dev-id]');
-if (baseSheet) baseSheet.dataset.precedence = 'base';
 
 initializeBrowserLogging();
 installGlobalErrorLogging(window);
@@ -455,7 +449,7 @@ function App() {
       footer={null}
     >
         <React.Suspense key={page} fallback={<div data-page-loading={page}><Loading/></div>}><div data-page={page} data-session={!connection?'signed-out':verified?'ready':error||verificationError?'verification-failed':'verifying'} aria-busy={Boolean(connection&&loading)} className={`content ${settingsContext?'settings-surface':''}`}>
-          <React.Suspense fallback={null}>{settingsContext&&<SettingsSurfaceStyles/>}</React.Suspense>
+          <React.Suspense fallback={null}>{(page!=='ask'||Boolean(evidenceId)||Boolean(quickNoteApi)||Boolean(clientLogin)||new URLSearchParams(routeHash.split('?')[1]??'').has('question'))&&<WorkspaceStyles/>}</React.Suspense>
           <div className="workspace-tools">
           {connection&&verified&&<WorkspaceNavigation page={page} onPage={onPage}/> }
           <div className="workspace-range">

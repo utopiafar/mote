@@ -17,7 +17,6 @@ export function AssistantMatters({api,onOpen}:{api:Api;onOpen:(ref:string)=>void
 }
 function AssistantMattersContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
  const [hash,setHash]=useState(()=>window.location.hash),can=useAssistantCapabilities(api);
- useEffect(()=>{const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('../../assistant-matters.css?no-inline',import.meta.url).href;document.head.append(link);return()=>link.remove();},[]);
  useEffect(()=>{const sync=()=>setHash(window.location.hash);window.addEventListener('hashchange',sync);return()=>window.removeEventListener('hashchange',sync);},[]);
  const query=new URLSearchParams(hash.split('?')[1]),kind=query.has('matter')?'matter':query.has('routine')?'routine':query.has('commitment')?'commitment':undefined,id=kind?query.get(kind):undefined;
  let scope:QueryScope=all;
