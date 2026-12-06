@@ -14,7 +14,7 @@ import {imageWork} from '../src/background';
 const off={duration:false,screenshots:false,structured:false};
 const activity={...off,duration:true};
 const content={...off,screenshots:true};
-const fixtureConfig=()=>({...defaultConfig(),defaultCollection:content,syncMode:'realtime' as const,syncIntervalMinutes:15,syncBatchSize:20,packedUpload:false});
+const fixtureConfig=()=>({...defaultConfig(),defaultCollection:content,imageDedupeMode:'off' as const,syncMode:'realtime' as const,syncIntervalMinutes:15,syncBatchSize:20,packedUpload:false});
 
 const mocks = vi.hoisted(() => ({ notifications: vi.fn(), page: vi.fn(), capture: vi.fn(), foreground: vi.fn(), metadata: vi.fn(), idleState: vi.fn(), active: vi.fn(), ocr: vi.fn(), idle: vi.fn(), permission: vi.fn(), power: vi.fn() }));
 vi.mock('electron', async () => {

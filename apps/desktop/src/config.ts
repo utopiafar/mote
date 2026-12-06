@@ -20,7 +20,7 @@ export function defaultConfig(): Config {
     intervalMs: 15000, captureStorageDirectory: '', notificationCollectionEnabled: false,
     defaultCollection: {duration:true,screenshots:false,structured:false}, appCollectionRules: {}, masks: [], idlePauseSeconds: 300,
     openAtLogin: false,
-    metadataEnabled: true, diagnosticsEnabled: false, diagnosticIntervalSeconds: 60, imageDedupeMode: 'off', jpegQuality: 75, captureMaxSide: 1600, pauseOnBattery: false, batteryPauseBelowPct: 0,
+    metadataEnabled: true, diagnosticsEnabled: false, diagnosticIntervalSeconds: 60, imageDedupeMode: 'balanced', jpegQuality: 75, captureMaxSide: 1600, pauseOnBattery: false, batteryPauseBelowPct: 0,
   };
 }
 
@@ -81,6 +81,7 @@ export function updateConfig(current: Config, input: ConfigUpdate, queuedEvents 
   if (typeof captureStorageDirectory !== 'string' || captureStorageDirectory.length > 2048 || /[\x00-\x1f]/.test(captureStorageDirectory) || (captureStorageDirectory && (!isAbsolute(captureStorageDirectory) || resolve(captureStorageDirectory) !== captureStorageDirectory))) throw new Error(moteText("通过文件夹选择器选择截图保存位置"));
   if (typeof input.openAtLogin !== 'boolean') throw new Error(moteText("开关值不正确"));
   if (typeof input.diagnosticsEnabled !== 'boolean' || typeof input.pauseOnBattery !== 'boolean') throw new Error(moteText("诊断或电量策略开关值无效"));
+  if (input.lowPowerDegradeEnabled !== undefined && typeof input.lowPowerDegradeEnabled !== 'boolean') throw new Error(moteText("诊断或电量策略开关值无效"));
   if (input.token !== undefined && (typeof input.token !== 'string' || input.token.length > 4096 || /[\r\n]/.test(input.token))) throw new Error(moteText("令牌格式不正确"));
   if(input.syncPaused!==undefined&&typeof input.syncPaused!=='boolean')throw new Error('Invalid paused sync setting');
   const syncMode = input.syncMode ?? current.syncMode;
@@ -106,6 +107,11 @@ export function updateConfig(current: Config, input: ConfigUpdate, queuedEvents 
     metadataEnabled: input.metadataEnabled ?? current.metadataEnabled, diagnosticsEnabled: input.diagnosticsEnabled, diagnosticIntervalSeconds: integer(input.diagnosticIntervalSeconds, 15, 3600, moteText("诊断采样秒数")),
     jpegQuality: integer(input.jpegQuality, 40, 95, moteText("JPEG 质量")), captureMaxSide: integer(input.captureMaxSide, 640, 2560, moteText("截图最大边长")),
     pauseOnBattery: input.pauseOnBattery, batteryPauseBelowPct: integer(input.batteryPauseBelowPct, 0, 95, moteText("低电量暂停百分比")),
+    ...(input.lowPowerDegradeEnabled !== undefined
+      ? { lowPowerDegradeEnabled: input.lowPowerDegradeEnabled }
+      : current.lowPowerDegradeEnabled !== undefined
+        ? { lowPowerDegradeEnabled: current.lowPowerDegradeEnabled }
+        : {}),
     token: input.token === undefined ? current.token : input.token.trim() || undefined,
   };
   if (config.serverUrl === current.serverUrl && config.token === current.token && current.credentialScope === 'owner') config.credentialScope = current.credentialScope;

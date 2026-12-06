@@ -41,6 +41,7 @@ export interface Config {
   captureMaxSide: number;
   pauseOnBattery: boolean;
   batteryPauseBelowPct: number;
+  lowPowerDegradeEnabled?: boolean;
   openAtLogin: boolean;
   token?: string;
   credentialScope?: 'owner';
