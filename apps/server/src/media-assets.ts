@@ -24,8 +24,8 @@ const msFile=(repo:string,revision:string,name:string)=>`https://modelscope.cn/a
 type DialogueComponent={revision:string;license:string;files:{name:string;size:number;sha256:string;url?:string}[]};
 // Shipped with the worker scripts in Native, Docker and packaged Central. Both
 // consumers read these pins; no Python runtime is needed to inspect the catalog.
-const dialogueBundle=JSON.parse(readFileSync(new URL('../../../scripts/funasr-models.json',import.meta.url),'utf8')) as Record<string,DialogueComponent>;
-const qwenBundle=JSON.parse(readFileSync(new URL('../../../scripts/qwen-asr-models.json',import.meta.url),'utf8')) as Record<string,DialogueComponent&{id:string}>;
+const dialogueBundle=JSON.parse(readFileSync(new URL('../../../workers/funasr-models.json',import.meta.url),'utf8')) as Record<string,DialogueComponent>;
+const qwenBundle=JSON.parse(readFileSync(new URL('../../../workers/qwen-asr-models.json',import.meta.url),'utf8')) as Record<string,DialogueComponent&{id:string}>;
 export function dialogueCatalog(qwen:boolean):Catalog {
   const models:Record<string,ModelSource>={},files:Item[]=[];
   for(const [directory,id] of Object.entries(qwen?QWEN_DIALOGUE_MODEL_IDS:FUNASR_MODEL_IDS)){

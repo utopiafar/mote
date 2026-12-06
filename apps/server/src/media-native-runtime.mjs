@@ -108,10 +108,10 @@ async function prepareRoleRuntime({repository,directory,role,signal,onStage=()=>
  checkSignal(signal);
  if(!isAbsolute(directory))throw Error('media.runtime.profile_directory');
  if(!mediaRoleSupported(role))throw Error('media.runtime.unsupported_platform');
- const platform=nativeMediaPlatform(),spec=runtimeSpec(role),requirements=spec.requirements.map(name=>join(repository,'scripts',name)),probeScript=spec.probe;
+ const platform=nativeMediaPlatform(),spec=runtimeSpec(role),requirements=spec.requirements.map(name=>join(repository,'workers',name)),probeScript=spec.probe;
  // Release paths are probe inputs, not installed dependency identity.
- const probeArguments=['-c',probeScript,...(role==='dialogue'?[join(repository,'scripts')]:[])];
- const inputs=await requirementIdentities(requirements,resolve(repository,'scripts'));
+ const probeArguments=['-c',probeScript,...(role==='dialogue'?[join(repository,'workers')]:[])];
+ const inputs=await requirementIdentities(requirements,resolve(repository,'workers'));
  const version=digest(JSON.stringify([role,process.platform,process.arch,MEDIA_UV_VERSION,MEDIA_PYTHON_REQUEST,MEDIA_PYTHON_BUILD,platform.target,inputs,probeScript]));
  const clean=mediaInstallerEnvironment(directory,env),marker=join(directory,'current.json');
  await mkdir(directory,{recursive:true,mode:0o700});

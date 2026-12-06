@@ -11,8 +11,8 @@ import os
 from pathlib import Path
 import sys
 
-SCRIPTS = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(SCRIPTS))
+WORKERS = Path(__file__).resolve().parents[3] / 'workers'
+sys.path.insert(0, str(WORKERS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mote_vlm as vlm
 
@@ -67,7 +67,7 @@ def main():
     model_root = Path(sys.argv[sys.argv.index('--model-root') + 1])
     directory = model_root.parent.parent
     (directory / 'worker.pid').write_text(str(os.getpid()))
-    spec = importlib.util.spec_from_file_location('img08_generated_worker_http', SCRIPTS / 'vlm-server.py')
+    spec = importlib.util.spec_from_file_location('img08_generated_worker_http', WORKERS / 'vlm-server.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.VlmWorker = lambda root, **options: vlm.VlmWorker(root, factory=GeneratedFactory(), **options)

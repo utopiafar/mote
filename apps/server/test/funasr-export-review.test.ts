@@ -45,7 +45,7 @@ coarse_recognition=c.recognize_to_checkpoint(request,source,request['identity'],
 coarse_request={**diarize_request,'checkpoint':json.loads(coarse_recognition)['checkpoint']}
 coarse_diarization=c.diarize_from_checkpoint(coarse_request,source,request['identity'],lambda cp,options:result)
 print(c.serialize({'recognition':recognition,'diarization':diarization,'coarseDiarization':coarse_diarization,'native':native}))
-`],{cwd:fileURLToPath(new URL('../../../scripts/',import.meta.url)),encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
+`],{cwd:fileURLToPath(new URL('../../../workers/',import.meta.url)),encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
 assert.equal(producer.status,0,producer.stderr||String(producer.error));
 const generated=JSON.parse(producer.stdout),nativeResponse=parseFunasrResponse(generated.diarization);
 if(nativeResponse.status!=='succeeded'||nativeResponse.operation!=='diarize')throw Error('Expected generated diarization');

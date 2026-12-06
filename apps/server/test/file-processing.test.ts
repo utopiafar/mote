@@ -1115,7 +1115,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
    assert.deepEqual(JSON.parse(String(saved.json)).output.payload.checkpoint,request.checkpoint);
   }
   if(held?.path===req.url){const gate=held;held=undefined;gate.started();await gate.gate;}
-  const wire=execFileSync('python3',['-c',generatedFunasrProducer,fileURLToPath(new URL('../../../scripts',import.meta.url))],{input:JSON.stringify({request,loaded:identity,audioSha256:sha256(audio),...(request.operation==='diarize'&&fail?{failure:fail}:{})}),encoding:'utf8',maxBuffer:4*1024*1024,timeout:30000}).trim();
+  const wire=execFileSync('python3',['-c',generatedFunasrProducer,fileURLToPath(new URL('../../../workers',import.meta.url))],{input:JSON.stringify({request,loaded:identity,audioSha256:sha256(audio),...(request.operation==='diarize'&&fail?{failure:fail}:{})}),encoding:'utf8',maxBuffer:4*1024*1024,timeout:30000}).trim();
   parseFunasrResponse(wire,request);wires.push(wire);res.end(wire);
  })().catch(error=>{errors.push(error);res.writeHead(500).end();});});
  await new Promise<void>(resolve=>worker.listen(0,'127.0.0.1',resolve));const upstreamPort=(worker.address() as {port:number}).port;

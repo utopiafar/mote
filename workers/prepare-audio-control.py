@@ -48,7 +48,7 @@ def new_output(path):
 def baseline(directory):
     directory = Path(directory).resolve()
     reference = json.loads((directory / 'reference.json').read_text())
-    fixture = Path(__file__).with_name('fixtures') / 'audio-two-voices.json'
+    fixture = Path(__file__).resolve().parent.parent / 'scripts/fixtures/audio-two-voices.json'
     original = json.loads(fixture.read_text())
     if reference.get('personalDataUsed') is not False or reference.get('humanAudioTested') is not False:
         raise ValueError('Only the generated non-personal baseline is accepted')

@@ -78,13 +78,13 @@ test('close never probes or signals a reused group number after observing its ow
 const fixture = async t => {
   const root=await mkdtemp(join(tmpdir(),'mote-workers-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
-  await mkdir(join(root,'scripts'));
-  for(const name of ['audio','ocr'])await writeFile(join(root,'scripts',`requirements-${name}.txt`),'generated fixture');
+  await mkdir(join(root,'workers'));
+  for(const name of ['audio','ocr'])await writeFile(join(root,'workers',`requirements-${name}.txt`),'generated fixture');
   return root;
 };
 test('media execution facts reject incompatible storage before worker readiness and preserve current receipt lifecycles',async()=>{
   const {execFileSync}=await import('node:child_process');
-  execFileSync('python3',[fileURLToPath(new URL('./test_mote_execution_facts.py',import.meta.url))],{stdio:'pipe'});
+  execFileSync('python3',[fileURLToPath(new URL('../workers/test_mote_execution_facts.py',import.meta.url))],{stdio:'pipe'});
 });
 // Reuse the current generated FunASR engine boundary and production multipart,
 // normalization, process owner and serializers. Missing dependencies must fail
@@ -96,7 +96,7 @@ sys.path.insert(0, sys.argv[1])
 suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
-`,fileURLToPath(new URL('.',import.meta.url)),...names],{stdio:'pipe'});
+`,fileURLToPath(new URL('../workers',import.meta.url)),...names],{stdio:'pipe'});
 };
 const asrHttpRegressions = names => audioRegressions(names.map(name=>'test_transcription_server.TranscriptionHTTP.'+name));
 test('Qwen alignment keeps recognized windows when an optional tokenizer is unavailable',()=>audioRegressions([
@@ -136,8 +136,8 @@ test('OCR HTTP worker certifies capacity rejection before execution with the sam
  await writeFile(join(root,'paddlex/__init__.py'),'');await writeFile(join(root,'paddlex/inference/__init__.py'),'');
  await writeFile(join(root,'paddlex/inference/pipelines.py'),`def load_pipeline_config(name): return {'SubModules':{'TextDetection':{},'TextRecognition':{}}}\nclass Pipeline:\n    def predict(self, image): pass\ndef create_pipeline(**kwargs): return Pipeline()\n`);
  await writeFile(join(root,'mote_ocr.py'),`from pathlib import Path\nimport time\nclass UnsupportedImage(Exception): pass\ndef recognize_image(image, predict):\n    Path(__file__).with_name('recognition-started').write_text('generated')\n    time.sleep(0.5)\n    return {'durationMs':0,'segments':[{'startMs':0,'endMs':0,'text':'Generated OCR'}]}\n`);
- await writeFile(join(root,'worker.py'),await readFile(new URL('./ocr-server.py',import.meta.url)));
- await writeFile(join(root,'mote_execution_facts.py'),await readFile(new URL('./mote_execution_facts.py',import.meta.url)));
+ await writeFile(join(root,'worker.py'),await readFile(new URL('../workers/ocr-server.py',import.meta.url)));
+ await writeFile(join(root,'mote_execution_facts.py'),await readFile(new URL('../workers/mote_execution_facts.py',import.meta.url)));
  const reservation=createServer();reservation.listen(0,'127.0.0.1');await once(reservation,'listening');const port=reservation.address().port;await new Promise(r=>reservation.close(r));
  const python=execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim();
  const child=spawn(python,[join(root,'worker.py'),'--model-root',models,'--port',String(port)],{cwd:root,env:{PATH:process.env.PATH,PYTHONPATH:root,MOTE_MEDIA_WORKER_TOKEN:'generated-token'},stdio:'ignore'}),closed=new Promise(resolve=>child.once('close',resolve));
@@ -167,7 +167,7 @@ for(const crash of [false,true])test(`the actual sidecar entry ${crash?'reaps ch
  const root=await fixture(t),entry=fileURLToPath(new URL('./media-worker-entry.mjs',import.meta.url));
  const python=execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim(),modelDirectory=join(root,'models');await mkdir(modelDirectory);
  await writeFile(join(root,'mote.yaml'),JSON.stringify({version:1,revision:0,media:{modelDirectory,workerToken:'generated-sidecar-worker-token',ocrPort:19001,asrPort:19002}}));
- await writeFile(join(root,'scripts/ocr-server.py'),String.raw`import json,os,signal,subprocess,sys,time
+ await writeFile(join(root,'workers/ocr-server.py'),String.raw`import json,os,signal,subprocess,sys,time
 from pathlib import Path
 root=Path(__file__).parent.parent
 (root/'arguments.json').write_text(json.dumps(sys.argv[1:]))
@@ -203,9 +203,9 @@ test('file journey ASR worker uses the current model-root CLI and rejects the re
  assert.equal(source.includes('--speaker-model'),false,'the journey must not pass the removed speaker bundle flag');
  const modelRoot=join(root,'dialogue'),temporary=join(root,'worker-tmp');
  await mkdir(modelRoot,{recursive:true});await mkdir(temporary,{recursive:true});
- const legacy=childProcess.spawnSync(python,[join('scripts','transcription-server.py'),'--model',modelRoot,'--segmentation-model',join(modelRoot,'segmentation.onnx'),'--speaker-model',join(modelRoot,'speaker.onnx'),'--port','0'],{cwd:repo,encoding:'utf8',timeout:10000,env:{PATH:process.env.PATH}});
+ const legacy=childProcess.spawnSync(python,[join('workers','transcription-server.py'),'--model',modelRoot,'--segmentation-model',join(modelRoot,'segmentation.onnx'),'--speaker-model',join(modelRoot,'speaker.onnx'),'--port','0'],{cwd:repo,encoding:'utf8',timeout:10000,env:{PATH:process.env.PATH}});
  assert.equal(legacy.status,2);assert.match(legacy.stderr,/unrecognized arguments: --segmentation-model/);
- const child=childProcess.spawn(python,[join('scripts','transcription-server.py'),'--model-root',modelRoot,'--timeout','3600','--load-timeout','300','--temporary-root',temporary,'--port','0'],{cwd:repo,env:{PATH:process.env.PATH,MOTE_MEDIA_WORKER_TOKEN:'generated-token'},stdio:['ignore','pipe','pipe']});
+ const child=childProcess.spawn(python,[join('workers','transcription-server.py'),'--model-root',modelRoot,'--timeout','3600','--load-timeout','300','--temporary-root',temporary,'--port','0'],{cwd:repo,env:{PATH:process.env.PATH,MOTE_MEDIA_WORKER_TOKEN:'generated-token'},stdio:['ignore','pipe','pipe']});
  let stdout='',stderr='';child.stdout.on('data',bytes=>stdout+=bytes);child.stderr.on('data',bytes=>stderr+=bytes);
  const closed=once(child,'close');t.after(async()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGTERM');await closed;});
  for(let i=0;i<200&&!stdout.includes('"port"');i++){assert.equal(child.exitCode,null,stderr);await new Promise(resolve=>setTimeout(resolve,10));}
@@ -223,9 +223,9 @@ test('file journey ASR worker uses the current model-root CLI and rejects the re
 
 test('Docker carries worker/domain sources and isolates CPU audio dependencies from OCR',async()=>{
  const docker=await readFile(new URL('../Dockerfile',import.meta.url),'utf8'),{parse}=await import('yaml'),compose=parse(await readFile(new URL('../compose.yaml',import.meta.url),'utf8'),{merge:true});
- assert.match(docker,/COPY scripts \.\/scripts\//,'all worker sources, contracts and fixed manifests ship together');
- assert.match(docker,/\/opt\/mote-media\/ocr\/bin\/pip install[^\n]+requirements-ocr\.txt/);
- assert.match(docker,/\/opt\/mote-media\/dialogue\/bin\/pip install[^\n]+requirements-audio\.txt/);
+ assert.match(docker,/COPY[\s\S]*workers\/transcription-server\.py[\s\S]*\.\/workers\//,'all worker sources, contracts and fixed manifests ship together');
+ assert.match(docker,/\/opt\/mote-media\/ocr\/bin\/pip install[^\n]+workers\/requirements-ocr\.txt/);
+ assert.match(docker,/\/opt\/mote-media\/dialogue\/bin\/pip install[^\n]+workers\/requirements-audio\.txt/);
  assert.doesNotMatch(docker,/pip install[^\n]+requirements-audio\.txt[^\n]+requirements-ocr\.txt/);
  assert.deepEqual(compose.services['ocr-worker'].command,['node','scripts/media-worker-entry.mjs','ocr','/opt/mote-media/ocr/bin/python']);
  assert.deepEqual(compose.services['asr-worker'].command,['node','scripts/media-worker-entry.mjs','asr','/opt/mote-media/dialogue/bin/python']);

@@ -59,7 +59,7 @@ export function affectedComponents(paths, graph = workspaceGraph()) {
       if (workspace.name === '@mote/shared') { mark(['android']); result.protocol = true; }
       continue;
     }
-    if (path.startsWith('plugins/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { mark(['central']); continue; }
+    if (path.startsWith('plugins/') || path.startsWith('workers/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { mark(['central']); continue; }
     if (path.startsWith('licenses/')) { mark(['desktop', 'android']); continue; }
     if (path.startsWith('models/') || path.startsWith('vendor/')) { mark(groups); continue; }
     // Root tooling/configuration and unknown inputs conservatively check every consumer.

@@ -210,7 +210,7 @@ class WorkerFixture:
         self.scratch = self.root/'scratch'
         self.scratch.mkdir(mode=0o700)
         for name in ('transcription-server.py', 'mote_execution_facts.py', 'mote_asr_contract.py', 'mote_audio.py'):
-            shutil.copyfile(ROOT/'scripts'/name, self.root/name)
+            shutil.copyfile(ROOT/'workers'/name, self.root/name)
         (self.root/'mote_funasr.py').write_text(ENGINE)
         (self.root/'mode').write_text('success')
         if install:

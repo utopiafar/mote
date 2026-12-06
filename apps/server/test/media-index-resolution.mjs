@@ -18,7 +18,7 @@ await runMediaCommand(values.python,['-c','import sys; assert sys.version_info[:
 const root=await mkdtemp(join(tmpdir(),'mote-media-indexes-'));
 try{
  const repository=join(root,'repository'),directory=join(root,'runtime'),primary=join(root,'pypi'),cpu=join(root,'cpu');
- await mkdir(join(repository,'scripts'),{recursive:true,mode:0o700});
+ await mkdir(join(repository,'workers'),{recursive:true,mode:0o700});
  async function wheel(index,name,version,files={}){
   const normalized=name.replaceAll('-','_'),info=`${normalized}-${version}.dist-info`,contents={
    [`${normalized}/__init__.py`]:'',...files,
@@ -39,8 +39,8 @@ try{
  for(const name of ['funasr','numpy'])await wheel(primary,name,'1.0');
  await wheel(primary,'imageio-ffmpeg','1.0',{'imageio_ffmpeg/__init__.py':
   "import os\ndef get_ffmpeg_exe():\n p=os.path.join(os.path.dirname(__file__),'ffmpeg')\n with open(p,'w') as f: f.write('#!/bin/sh\\nexit 0\\n')\n os.chmod(p,0o700)\n return p\n"});
- await writeFile(join(repository,'scripts','mote_asr_contract.py'),"SDK_VERSION='1.0'\n");
- await writeFile(join(repository,'scripts','requirements-audio.txt'),`--extra-index-url ${pathToFileURL(cpu+'/').href}\nmote-index-pin==2.0\ntorch==1.0+cpu\nfunasr==1.0\nnumpy==1.0\nimageio-ffmpeg==1.0\n`);
+ await writeFile(join(repository,'workers','mote_asr_contract.py'),"SDK_VERSION='1.0'\n");
+ await writeFile(join(repository,'workers','requirements-audio.txt'),`--extra-index-url ${pathToFileURL(cpu+'/').href}\nmote-index-pin==2.0\ntorch==1.0+cpu\nfunasr==1.0\nnumpy==1.0\nimageio-ffmpeg==1.0\n`);
  const platform=nativeMediaPlatform(),bootstrap=join(directory,'dialogue','bootstrap',MEDIA_UV_VERSION,platform.target),binary=await readFile(values.uv);
  await mkdir(bootstrap,{recursive:true,mode:0o700});await writeFile(join(bootstrap,'uv'),binary,{mode:0o700});await chmod(join(bootstrap,'uv'),0o700);
  await writeFile(join(bootstrap,'receipt.json'),JSON.stringify({archiveSha256:platform.sha256,binarySha256:createHash('sha256').update(binary).digest('hex')}));

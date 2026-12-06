@@ -15,7 +15,7 @@ import time
 import wave
 
 if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parents[4]/'scripts'))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]/'workers'))
 
 import mote_asr_contract as contract
 from mote_audio import normalize, read_pcm, speaker_previews
@@ -129,7 +129,7 @@ def prepare(directory):
     root = Path(__file__).resolve().parents[4]
     directory.mkdir(mode=0o700)
     for name in ('transcription-server.py', 'mote_execution_facts.py', 'mote_asr_contract.py', 'mote_audio.py'):
-        shutil.copyfile(root/'scripts'/name, directory/name)
+        shutil.copyfile(root/'workers'/name, directory/name)
     shutil.copyfile(__file__, directory/'mote_funasr.py')
     bundle = directory/'bundle'
     for role in contract.MODEL_IDS:

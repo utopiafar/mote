@@ -11,7 +11,7 @@ import {FUNASR_PROTOCOL,FUNASR_SDK_VERSION,FUNASR_SDK_WHEEL_SHA256,FUNASR_PINS,F
 
 // The production Python serializer supplies every valid native message. No
 // separately authored TS success fixture can hide producer/consumer drift.
-const producer=spawnSync('python3',[fileURLToPath(new URL('../../../scripts/test_mote_asr_contract.py',import.meta.url)),'--emit'],
+const producer=spawnSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],
   {encoding:'utf8',maxBuffer:4*1024*1024,timeout:30_000});
 assert.equal(producer.status,0,producer.stderr||String(producer.error));
 const bundle=JSON.parse(producer.stdout);

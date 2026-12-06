@@ -66,8 +66,8 @@ test('cancellation also reaps a detached-output descendant that ignores TERM aft
 
 async function isolatedInstaller(t:import('node:test').TestContext){
  const root=await mkdtemp(join(tmpdir(),'mote-role-runtime-')),repository=join(root,'repository'),directory=join(root,'runtime');
- t.after(()=>rm(root,{recursive:true,force:true}));await mkdir(join(repository,'scripts'),{recursive:true});
- for(const role of ['ocr','audio','vlm'])await writeFile(join(repository,'scripts',`requirements-${role}.txt`),`# Generated ${role} dependencies\n`);
+ t.after(()=>rm(root,{recursive:true,force:true}));await mkdir(join(repository,'workers'),{recursive:true});
+ for(const role of ['ocr','audio','vlm'])await writeFile(join(repository,'workers',`requirements-${role}.txt`),`# Generated ${role} dependencies\n`);
  const platform=nativeMediaPlatform(),binary=Buffer.from('generated verified bootstrap, never executed');
  for(const role of ['ocr','dialogue','local-image']){
   const bootstrap=join(directory,role,'bootstrap',MEDIA_UV_VERSION,platform.target);await mkdir(bootstrap,{recursive:true});
@@ -94,7 +94,7 @@ test('parallel roles publish independent verified environments and an audio depe
  for(const role of ['ocr','dialogue']){
   const pip=f.calls.find(call=>call.args[0]==='pip'&&call.command.includes(`/runtime/${role}/`))!;
   assert.equal(pip.args.filter(arg=>arg==='-r').length,1,'each feature installs only its requirements');
-  assert.equal(pip.args.at(-1),join(f.repository,'scripts',role==='ocr'?'requirements-ocr.txt':'requirements-audio.txt'));
+  assert.equal(pip.args.at(-1),join(f.repository,'workers',role==='ocr'?'requirements-ocr.txt':'requirements-audio.txt'));
   const strategy=pip.args.indexOf('--index-strategy');
   if(role==='dialogue')assert.equal(pip.args[strategy+1],'unsafe-first-match','the fixed audio lock needs pinned PyPI fallback after the official CPU index');
   else assert.equal(strategy,-1,'single-index OCR keeps the default resolver policy');
@@ -102,7 +102,7 @@ test('parallel roles publish independent verified environments and an audio depe
  const probes=f.calls.filter(call=>call.args[0]==='-c');
  assert.match(probes.find(call=>call.command===audio.python)!.args[1],/funasr/);assert.doesNotMatch(probes.map(call=>call.args[1]).join('\n'),/faster_whisper|sherpa_onnx/);
  const ocrMarker=await readFile(join(f.directory,'ocr/current.json'),'utf8');
- await writeFile(join(f.repository,'scripts/requirements-audio.txt'),'# Generated changed audio lock\n');
+ await writeFile(join(f.repository,'workers/requirements-audio.txt'),'# Generated changed audio lock\n');
  const changed=await prepareNativeMediaRuntime({...f,role:'dialogue',sourcePython:'/generated/python'});assert.notEqual(changed.version,audio.version);
  assert.equal(await readFile(join(f.directory,'ocr/current.json'),'utf8'),ocrMarker);
  assert.equal((await prepareNativeMediaRuntime({...f,role:'ocr',allowInstall:false})).created,false);
@@ -110,10 +110,10 @@ test('parallel roles publish independent verified environments and an audio depe
 
 test('audio runtime survives release relocation, probes the current scripts and still rejects changed dependencies',async t=>{
  const f=await isolatedInstaller(t);
- await writeFile(join(f.repository,'scripts/requirements-audio.txt'),'-r audio-dependencies.txt\n# Generated audio entry\n');
- await writeFile(join(f.repository,'scripts/audio-dependencies.txt'),'# Generated audio dependency v1\n');
+ await writeFile(join(f.repository,'workers/requirements-audio.txt'),'-r audio-dependencies.txt\n# Generated audio entry\n');
+ await writeFile(join(f.repository,'workers/audio-dependencies.txt'),'# Generated audio dependency v1\n');
  const probeSource=join(f.directory,'probe-source');
- await writeFile(join(f.repository,'scripts/mote_asr_contract.py'),`SDK_VERSION='generated-sdk'\nfrom pathlib import Path\nPath(${JSON.stringify(probeSource)}).write_text(__file__)\n`);
+ await writeFile(join(f.repository,'workers/mote_asr_contract.py'),`SDK_VERSION='generated-sdk'\nfrom pathlib import Path\nPath(${JSON.stringify(probeSource)}).write_text(__file__)\n`);
  // Execute the actual probe and generated contract module with only unavailable
  // managed Python/package dependencies substituted at the subprocess boundary.
  const probeRuntime=[
@@ -129,33 +129,33 @@ test('audio runtime survives release relocation, probes the current scripts and 
   return runMediaCommand('python3',['-c',probeRuntime,args[1],...args.slice(2),join(command.replace(/\/bin\/python$/,''),'lib/ffmpeg')],{timeoutMs:5000});
  };
  const first=await prepareNativeMediaRuntime({...f,run,role:'dialogue',sourcePython:'/generated/python'});
- assert.equal(await readFile(probeSource,'utf8'),join(f.repository,'scripts/mote_asr_contract.py'));
+ assert.equal(await readFile(probeSource,'utf8'),join(f.repository,'workers/mote_asr_contract.py'));
  const firstProbe=f.calls.find(call=>call.command===first.python&&call.args[0]==='-c')!;
  const markerPath=join(f.directory,'dialogue/current.json'),saved=await readFile(markerPath,'utf8');
  const repository=join(f.repository,'..','relocated release');await cp(f.repository,repository,{recursive:true});
  f.calls.length=0;
  const reused=await prepareNativeMediaRuntime({...f,repository,run,role:'dialogue',allowInstall:false});
- assert.equal(await readFile(probeSource,'utf8'),join(repository,'scripts/mote_asr_contract.py'));
+ assert.equal(await readFile(probeSource,'utf8'),join(repository,'workers/mote_asr_contract.py'));
  assert.equal(reused.version,first.version);assert.equal(reused.python,first.python);assert.equal(reused.generation,first.generation);assert.equal(reused.created,false);
  assert.equal(f.targets.size,1);assert.equal(await readFile(markerPath,'utf8'),saved);
  assert.deepEqual(f.calls.map(call=>call.command),[first.python,join(f.directory,'dialogue',first.generation,'bin/ffmpeg')],'restart only probes the existing Python and ffmpeg');
  const currentProbe=f.calls[0];
  assert.equal(currentProbe.args[1],firstProbe.args[1],'probe source is independent of the release directory');
  assert.equal(currentProbe.args[1].includes(f.repository),false);assert.equal(currentProbe.args[1].includes(repository),false);
- assert.deepEqual(firstProbe.args.slice(2),[join(f.repository,'scripts')]);assert.deepEqual(currentProbe.args.slice(2),[join(repository,'scripts')]);
+ assert.deepEqual(firstProbe.args.slice(2),[join(f.repository,'workers')]);assert.deepEqual(currentProbe.args.slice(2),[join(repository,'workers')]);
  for(const name of ['requirements-audio.txt','audio-dependencies.txt']){
-  const path=join(repository,'scripts',name),bytes=await readFile(path);await writeFile(path,Buffer.concat([bytes,Buffer.from('# Generated dependency change\n')]));
+  const path=join(repository,'workers',name),bytes=await readFile(path);await writeFile(path,Buffer.concat([bytes,Buffer.from('# Generated dependency change\n')]));
   f.calls.length=0;
   await assert.rejects(prepareNativeMediaRuntime({...f,repository,run,role:'dialogue',allowInstall:false}),/not_prepared/);
   assert.equal(f.calls.length,0,'changed dependencies cannot probe or install the prior environment on restart');
   assert.equal(await readFile(markerPath,'utf8'),saved);await writeFile(path,bytes);
  }
- await writeFile(join(repository,'scripts/audio-dependencies.txt'),'# Generated audio dependency v2\n');
+ await writeFile(join(repository,'workers/audio-dependencies.txt'),'# Generated audio dependency v2\n');
  const changed=await prepareNativeMediaRuntime({...f,repository,run,role:'dialogue',sourcePython:'/generated/python'});
  assert.notEqual(changed.version,first.version);assert.notEqual(changed.generation,first.generation);assert.notEqual(changed.python,first.python);
  assert.equal(f.targets.size,2);
- assert.equal(f.calls.find(call=>call.args[0]==='pip')!.args.at(-1),join(repository,'scripts/requirements-audio.txt'));
- assert.deepEqual(f.calls.find(call=>call.command===changed.python&&call.args[0]==='-c')!.args.slice(2),[join(repository,'scripts')]);
+ assert.equal(f.calls.find(call=>call.args[0]==='pip')!.args.at(-1),join(repository,'workers/requirements-audio.txt'));
+ assert.deepEqual(f.calls.find(call=>call.command===changed.python&&call.args[0]==='-c')!.args.slice(2),[join(repository,'workers')]);
 });
 
 test('missing packages, a corrupt Python and cancellation during dependency verification preserve the last successful marker',async t=>{
@@ -172,7 +172,7 @@ test('missing packages, a corrupt Python and cancellation during dependency veri
  const corruptRun=async(command:string,args:string[])=>{if(args[0]==='-c')return runMediaCommand(join(f.directory,'missing-python'),[],{timeoutMs:5000});return f.run(command,args);};
  await assert.rejects(prepareNativeMediaRuntime({...f,role:'ocr',allowInstall:false,run:corruptRun}),/not_prepared/);
  assert.equal(await readFile(markerPath,'utf8'),saved);
- const controller=new AbortController();await writeFile(join(f.repository,'scripts/requirements-ocr.txt'),'# Generated replacement\n');
+ const controller=new AbortController();await writeFile(join(f.repository,'workers/requirements-ocr.txt'),'# Generated replacement\n');
  await assert.rejects(prepareNativeMediaRuntime({...f,role:'ocr',sourcePython:'/generated/python',signal:controller.signal,onStage:stage=>{if(stage==='verifying_dependencies')controller.abort();}}));
  assert.equal(await readFile(markerPath,'utf8'),saved);
  assert.deepEqual((await readdir(join(f.directory,'ocr'))).filter(name=>name.startsWith('environment-')),[first.generation]);
@@ -184,7 +184,7 @@ test('VLM platform rejection precedes dependency installation and MLX is never t
  const f=await isolatedInstaller(t);
  if(mediaRoleSupported('local-image')){
   await prepareNativeMediaRuntime({...f,role:'local-image',sourcePython:'/generated/python'});
-  const pip=f.calls.find(call=>call.args[0]==='pip')!;assert.equal(pip.args.at(-1),join(f.repository,'scripts/requirements-vlm.txt'));
+  const pip=f.calls.find(call=>call.args[0]==='pip')!;assert.equal(pip.args.at(-1),join(f.repository,'workers/requirements-vlm.txt'));
   assert.equal(pip.args.includes('--index-strategy'),false,'VLM keeps its single-index resolver policy');
   assert.match(f.calls.find(call=>call.args[0]==='-c')!.args[1],/mlx/);
  }else{
@@ -193,9 +193,9 @@ test('VLM platform rejection precedes dependency installation and MLX is never t
 });
 
 test('environment identity includes selected nested requirements and never reuses OCR after its constraint changes',async t=>{
- const f=await isolatedInstaller(t);await writeFile(join(f.repository,'scripts/requirements-ocr.txt'),'-c ocr-constraints.txt\n# Generated OCR entry\n');await writeFile(join(f.repository,'scripts/ocr-constraints.txt'),'# Generated constraint v1\n');
+ const f=await isolatedInstaller(t);await writeFile(join(f.repository,'workers/requirements-ocr.txt'),'-c ocr-constraints.txt\n# Generated OCR entry\n');await writeFile(join(f.repository,'workers/ocr-constraints.txt'),'# Generated constraint v1\n');
  const first=await prepareNativeMediaRuntime({...f,role:'ocr',sourcePython:'/generated/python'});
- await writeFile(join(f.repository,'scripts/ocr-constraints.txt'),'# Generated constraint v2\n');
+ await writeFile(join(f.repository,'workers/ocr-constraints.txt'),'# Generated constraint v2\n');
  await assert.rejects(prepareNativeMediaRuntime({...f,role:'ocr',allowInstall:false}),/not_prepared/);
  const next=await prepareNativeMediaRuntime({...f,role:'ocr',sourcePython:'/generated/python'});assert.notEqual(next.version,first.version);assert.notEqual(next.python,first.python);
 });

@@ -26,7 +26,7 @@ test('IMG08 matrix 8: the default Central isolates three role environments, port
  assert.ok(roles.every(role=>mediaRoleSupported(role)),'this generated native lifecycle requires the existing supported host');
  const directory=await mkdtemp(join(tmpdir(),'mote-img08-three-roles-')),models=join(directory,'models'),runtime=join(directory,'data','media-runtime');
  const python=execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim();
- const identity=JSON.parse(execFileSync(python,[fileURLToPath(new URL('../../test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8'})).request.identity;
+ const identity=JSON.parse(execFileSync(python,[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8'})).request.identity;
  const previous=Object.fromEntries(roles.map(role=>[role,MEDIA_CATALOG[role]])),bytes=Buffer.from('Generated IMG08 lifecycle model boundary'),calls:{role:string;kind:string;args:string[]}[]=[],downloads:string[]=[];
  const worker=join(directory,'generated-roles.py');
  await writeFile(join(directory,'identity.json'),JSON.stringify(identity));

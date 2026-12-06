@@ -104,7 +104,7 @@ audio=io.BytesIO()
 with wave.open(audio,'wb') as wav:
  wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(16000);wav.writeframes(b'\0\0'*32000)
 print(c.serialize({'identity':identity,'recognition':recognition,'diarization':diarization,'audio':base64.b64encode(audio.getvalue()).decode()}))
- `],{cwd:fileURLToPath(new URL('../../../scripts/',import.meta.url)),input:JSON.stringify(mediaModelIdentities('dialogue')),encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024});
+ `],{cwd:fileURLToPath(new URL('../../../workers/',import.meta.url)),input:JSON.stringify(mediaModelIdentities('dialogue')),encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024});
  assert.equal(producer.status,0,producer.stderr||String(producer.error));
  const generated=JSON.parse(producer.stdout),bytes=Buffer.from(generated.audio,'base64'),requests:FunasrRequest[]=[],workerErrors:unknown[]=[];
  const directory=mkdtempSync(join(tmpdir(),'mote-native-analysis-'));
