@@ -16,7 +16,7 @@ import {SourceArchive,archiveHash} from '../src/source-archive.js';
 import {ImportStore,type ImportPreparation} from '../src/imports.js';
 import {restoreProfile,verifiedBackup,repository} from '../../../scripts/profile-lib.mjs';
 
-const backupScript=fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url));
+const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
 const takeBackup=(source:string,snapshot:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',snapshot],{stdio:'pipe'});
 
 test('restored import rebases all paths and replays a partial import without losing new evidence IDs',async t=>{
@@ -28,7 +28,7 @@ test('restored import rebases all paths and replays a partial import without los
  const attach=files.attach.bind(files);let fail=true;files.attach=(id,ids)=>{if(fail&&original.evidence([id])[0].provenance?.externalId==='second'){fail=false;throw Error('Synthetic interruption');}attach(id,ids);};
  const partial=await imports.confirm(job.id);assert.equal(partial.progress.processed,1);const oldWorkspace=join(originalDirectory,'imports',job.id);writeFileSync(join(oldWorkspace,'generated-secret-script.mjs'),'synthetic original marker');
  const completed=await imports.create({files:[{name:'completed.txt',dataBase64:Buffer.from('another synthetic source').toString('base64')}]});await imports.prepare(completed.id);await imports.confirm(completed.id);
- execFileSync(process.execPath,[fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url)),'--data',originalDirectory,'--out',snapshot]);
+ execFileSync(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',originalDirectory,'--out',snapshot]);
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'missing-process.json')},snapshot);
  restored=new Store(target);const resumedIds:string[][]=[];
  const resumed=new ImportStore(restored,new ArchivedFileStore(restored),new SourceStore(restored),{prepare:async input=>{assert.ok(input.workspace.startsWith(target+'/imports/'));assert.ok(input.inputPaths.every(path=>path.startsWith(target+'/imports/')));assert.equal(readFileSync(input.inputPaths[0],'utf8'),'synthetic source');return parser(input);},onImported:async ids=>{resumedIds.push(ids);return {memoryJobId:'resumed-memory'};}});

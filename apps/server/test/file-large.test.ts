@@ -91,6 +91,6 @@ test('one real original above 512 MiB survives Desktop resume, both archive entr
  }finally{queue?.close();await browser.close();}
  assert.ok((await readdir(join(f.node.store.assets.directory,expected.sha256))).every(name=>/^\d+\.(plain|aes)$/.test(name)),'worker metadata is not part of the persistent asset format');assert.equal((await stat(sourcePath)).size,size);assert.equal(f.modelCalls,0);
  const data=f.data,backup=join(f.directory,'backup'),restored=join(f.directory,'restored');await f.stop();
- await run(process.execPath,[fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url)),'--data',data,'--out',backup],{timeout:30000});await verifiedBackup(backup);await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:restored,processFile:join(f.directory,'absent-process.json')},backup);await f.restart(restored);
+ await run(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',data,'--out',backup],{timeout:30000});await verifiedBackup(backup);await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:restored,processFile:join(f.directory,'absent-process.json')},backup);await f.restart(restored);
  const response=await f.raw('/api/files/'+archived.captureId+'/content');assert.equal(response.status,200);assert.deepEqual(await digest(response.body!),expected);assert.equal(f.modelCalls,0);
 });

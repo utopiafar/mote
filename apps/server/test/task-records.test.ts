@@ -210,7 +210,7 @@ test('private task bodies survive complete backup and never appear in ordinary m
   assert.throws(()=>tasks.saveResult(task.id,finished.revision,{answer:'Generated private result marker'},dependencies(),ownerInputOnly),error=>conflict(error)&&!String(error).includes('Generated private'));
   const bytes=store.storageBreakdown().plugins.find(plugin=>plugin.plugin==='task-records')!.bytes;assert.ok(bytes>raw.length);
   store.close();
-  execFileSync(process.execPath,[fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url)),'--data',source,'--out',snapshot],{stdio:'pipe'});
+  execFileSync(process.execPath,[fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',source,'--out',snapshot],{stdio:'pipe'});
   await verifiedBackup(snapshot);
   assert.ok(!readFileSync(join(snapshot,'backup-manifest.json'),'utf8').includes('Generated private'));
   await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(directory,'absent-process')},snapshot);

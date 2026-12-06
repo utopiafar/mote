@@ -3,12 +3,12 @@ import { constants, createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile, copyFile, rm, realpath, lstat, chmod } from 'node:fs/promises';
 import { resolve, join, relative, dirname, basename, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import {pluginMemoryBackup} from './plugin-memory-backup.mjs';
+import {pluginMemoryBackup} from '../scripts/plugin-memory-backup.mjs';
 import {LEGACY_ENCRYPTION_ERROR,hasLegacyEncryptedSqliteState} from '../apps/server/src/legacy-encryption-check.mjs';
 
 const args = process.argv.slice(2);
 const usage = 'Stop the central node first. Usage: npm run backup -- --data ./data --out /absolute/new-backup-directory';
-if (args.includes('--help')) { console.info(usage + '\nBacks up storage epoch 7 SQLite, referenced chunked originals, source archive batches, processing layers and checksums. Older vaults require their matching older binary or a stopped full-directory backup; legacy encrypted vaults must first be decrypted with scripts/decrypt-legacy-vault.mjs. Import scripts/workspaces and tokens/keys are excluded; unfinished imports must be analyzed again after restore.'); process.exit(0); }
+if (args.includes('--help')) { console.info(usage + '\nBacks up storage epoch 7 SQLite, referenced chunked originals, source archive batches, processing layers and checksums. Older vaults require their matching older binary or a stopped full-directory backup; legacy encrypted vaults must first be decrypted with ops/decrypt-legacy-vault.mjs. Import scripts/workspaces and tokens/keys are excluded; unfinished imports must be analyzed again after restore.'); process.exit(0); }
 function argument(name: string, fallback?: string) {
   const index = args.indexOf(name);
   if (index < 0 && fallback !== undefined) return fallback;

@@ -85,7 +85,7 @@ test('real backup and restore retain conversation authority while raw SQLite cac
  const childId='c'.repeat(64);f.node.store.archive.save(childId,'generated-child','1'.repeat(64),{kind:'semantic',text:'Generated child context',metadata:{}},[],'generated','1','generated',[],[{id:f.artifactId,revision:'1'.repeat(64)}]);
  await f.node.working.compact(f.conversationId,{...defaultLifecycleSettings,recentTurns:0},async()=>result([],'Generated retained summary.'));
  const before=f.node.conversations.get(f.conversationId);await f.node.app.close();
- execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url)),'--data',f.node.store.directory,'--out',snapshot],{stdio:'pipe'});
+ execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',f.node.store.directory,'--out',snapshot],{stdio:'pipe'});
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(directory,'missing-process')},snapshot);
  const seen:QueryInput[]=[],agent={configured:true,close:async()=>{},query:async(input:QueryInput)=>{seen.push(input);return result([]);}};
  restored=await buildApp(config(target),{backgroundWorker:false,agent});

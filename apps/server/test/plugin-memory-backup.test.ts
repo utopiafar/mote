@@ -17,7 +17,7 @@ import {memorySchema,type Memory} from '../src/memory-schema.js';
 import {restoreProfile,verifiedBackup,repository as releaseRepository} from '../../../scripts/profile-lib.mjs';
 
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const backupScript=fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url));
+const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
 const takeBackup=(source:string,out:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',out],{stdio:'pipe'});
 
 test('stopped-host CLI backup and fresh restore preserve memories, invalidation state and installed fixed plugin artifacts',async t=>{

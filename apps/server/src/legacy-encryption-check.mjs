@@ -1,5 +1,5 @@
 export const LEGACY_ENCRYPTION_ERROR =
-  'Legacy application-encrypted content detected. Run `node scripts/decrypt-legacy-vault.mjs --data <dataDir>` first.';
+  'Legacy application-encrypted content detected. Run `node ops/decrypt-legacy-vault.mjs --data <dataDir>` first.';
 
 /** Exhaustive list of SQLite tables/columns that previously stored `aes:` envelopes. */
 export const LEGACY_ENCRYPTED_COLUMNS = Object.freeze([

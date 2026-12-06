@@ -60,7 +60,7 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (task === 'integration-units') return [
     npm('test', '-w', '@mote/shared', '-w', '@mote/agent', '-w', '@mote/desktop', '-w', '@mote/web'),
     ...[1, 2, 3, 4].map(shard => server(serverFiles(shard, root), '--test-skip-pattern', automaticSkipPattern)),
-    node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root), 'scripts/media-workers.test.mjs', 'scripts/security-tests.mjs', 'scripts/reset-mvp-vault.test.mjs', 'scripts/journey-network-proxy.test.mjs'),
+    node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root), 'scripts/media-workers.test.mjs', 'scripts/security-tests.mjs', 'ops/reset-mvp-vault.test.mjs', 'scripts/journey-network-proxy.test.mjs'),
     node('--import', 'tsx', '--test', 'scripts/client.test.ts'), imageAuditTests(), node('scripts/test-central-runner.mjs'),
   ];
   if (task === 'tooling') return [node('--test', ...listTests('scripts/ci', '.test.mjs', root), ...listTests('scripts/release', '.test.mjs', root))];

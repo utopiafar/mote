@@ -10,7 +10,7 @@ import { EvidenceStore as Store } from '../apps/server/src/evidence-store.js';
 import { contentFileExists, readContentFile } from '../apps/server/src/private-storage.js';
 import { decodeMemoryPrivate } from '../apps/server/src/plugins/memory-private-storage.js';
 import { decryptLegacyVault } from './decrypt-legacy-vault.mjs';
-import { verifiedBackup } from './profile-lib.mjs';
+import { verifiedBackup } from '../scripts/profile-lib.mjs';
 
 const backupScript = fileURLToPath(new URL('./backup.ts', import.meta.url));
 
@@ -328,13 +328,13 @@ test('delegation events prefixed with aes: or json:, multi-chunk/empty streaming
   const reopenedAgain = new Store(dir);
   t.after(() => reopenedAgain.close());
 
-  // Verify Dockerfile ships scripts/decrypt-legacy-vault.mjs and legacy-encryption-check.mjs in both core and deploy-cli stages.
+  // Verify Dockerfile ships ops/decrypt-legacy-vault.mjs and legacy-encryption-check.mjs in both core and deploy-cli stages.
   const dockerfile = readFileSync(fileURLToPath(new URL('../Dockerfile', import.meta.url)), 'utf8');
   const stages = dockerfile.split(/^FROM /m);
   const coreStage = stages.find(s => /^node:.* AS core\b/.test(s)) ?? '';
   const deployCliStage = stages.find(s => /^node:.* AS deploy-cli\b/.test(s)) ?? '';
-  assert.ok(coreStage.includes('scripts/decrypt-legacy-vault.mjs'));
+  assert.ok(coreStage.includes('ops/decrypt-legacy-vault.mjs'));
   assert.ok(coreStage.includes('apps/server/src/legacy-encryption-check.mjs'));
-  assert.ok(deployCliStage.includes('scripts/decrypt-legacy-vault.mjs'));
+  assert.ok(deployCliStage.includes('ops/decrypt-legacy-vault.mjs'));
   assert.ok(deployCliStage.includes('apps/server/src/legacy-encryption-check.mjs'));
 });

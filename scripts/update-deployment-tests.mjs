@@ -35,6 +35,7 @@ test('real isolated central update and rollback preserve credentials, data, conn
       // A real source release includes these runtime helpers and workers alongside dist.
       await cp(join(repository,'scripts'),join(path,'scripts'),{recursive:true});
       await cp(join(repository,'workers'),join(path,'workers'),{recursive:true});
+      await cp(join(repository,'ops'),join(path,'ops'),{recursive:true});
       await cp(join(repository,'apps/server/src'),join(path,'apps/server/src'),{recursive:true});
       await writeFile(join(path, 'apps/server/package.json'), JSON.stringify({ name: '@mote/server', type: 'module', version }));
       await symlink(join(repository, 'node_modules'), join(path, 'node_modules'), 'dir');

@@ -8,7 +8,8 @@
     "disableSourceOfProjectReferenceRedirect": true
   },
   "include": [
-    "scripts/**/*.ts"
+    "scripts/**/*.ts",
+    "ops/**/*.ts"
   ],
   "references": [
     {

@@ -21,7 +21,7 @@ Mac现有事件／图片存储同时保留正式采集内容及每条真实ACK�
 如升级前曾启用过旧版应用层加密（资料库存在 `settings.content-key-id`、`.aes` 文件或 `aes:` 行，或 `mote.yaml` 配置了 `storage.contentEncryptionEnabled: true`），中央服务与备份脚本会显式拒绝启动并保留原始数据。请先停止旧进程，使用独立离线脚本一次性解密转换：
 
 ```sh
-node scripts/decrypt-legacy-vault.mjs --data <dataDir> [--dry-run] [--key <64-hex>]
+node ops/decrypt-legacy-vault.mjs --data <dataDir> [--dry-run] [--key <64-hex>]
 ```
 
 转换完成后移除 `mote.yaml` 中的 `storage.contentEncryptionEnabled` 与 `storage.dataKey` 即可正常启动。

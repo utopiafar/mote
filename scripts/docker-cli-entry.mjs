@@ -6,7 +6,7 @@ import {validateDeploymentContract} from './deployment-contract.mjs';
 
 try{
   const home=process.env.MOTE_DEPLOY_HOME;
-  if(process.env.MOTE_DEPLOY_DOCKER_CLI!=='1'||!isAbsolute(home??''))throw Error('Use scripts/mote-docker to bind a local Docker socket and profile home');
+  if(process.env.MOTE_DEPLOY_DOCKER_CLI!=='1'||!isAbsolute(home??''))throw Error('Use ops/mote-docker to bind a local Docker socket and profile home');
   validateDeploymentContract(JSON.parse(await readFile(new URL('../deploy/deployment-contract.json',import.meta.url),'utf8')));
   const input=process.argv.slice(2),split=input.indexOf('--'),head=split<0?input:input.slice(0,split),tail=split<0?[]:input.slice(split);
   let args=[...head,'--home',home,...tail];
@@ -29,7 +29,7 @@ try{
   args=[...head,'--home',home,...tail];
   const paths=profilePaths(values.profile,home);
   if(values.help||command==='help'){
-    console.info('Mote Docker profiles (host: POSIX shell + local Docker; no host Node/npm)\n  scripts/mote-docker init --profile prod --home /srv/mote/profiles --image LOCAL_IMAGE\n  scripts/mote-docker start|stop|status|config|token|backup|restore|upgrade|rollback [--profile NAME] [--home PATH]\n  scripts/mote-docker backup-schedule configure|status|run-due|watch|restore-check [--profile NAME] [--home PATH]\nUse --image for upgrade, --restore-data for rollback, --out/--from inside the mounted home for backups. Scheduling defaults to disabled; configure installs no service.\nImages must be built or pulled with the host Docker CLI first. Native/source update commands use node scripts/mote.mjs.');
+    console.info('Mote Docker profiles (host: POSIX shell + local Docker; no host Node/npm)\n  ops/mote-docker init --profile prod --home /srv/mote/profiles --image LOCAL_IMAGE\n  ops/mote-docker start|stop|status|config|token|backup|restore|upgrade|rollback [--profile NAME] [--home PATH]\n  ops/mote-docker backup-schedule configure|status|run-due|watch|restore-check [--profile NAME] [--home PATH]\nUse --image for upgrade, --restore-data for rollback, --out/--from inside the mounted home for backups. Scheduling defaults to disabled; configure installs no service.\nImages must be built or pulled with the host Docker CLI first. Native/source update commands use node scripts/mote.mjs.');
   }else if(command==='init'){
     const version=JSON.parse(await readFile(new URL('../apps/server/package.json',import.meta.url),'utf8')).version;
     const image=values.image??`mote-central:${version}-${values['image-variant']??'core'}`;

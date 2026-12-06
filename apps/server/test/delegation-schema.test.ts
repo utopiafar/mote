@@ -69,7 +69,7 @@ test('fresh and repeated current delegation initialization retain kind-qualified
   assert.deepEqual(store.db.prepare(`PRAGMA table_info(${table})`).all(), columns);
   await repeated.close();
   await engine.close();
-  const backupScript = fileURLToPath(new URL('../../../scripts/backup.ts', import.meta.url));
+  const backupScript = fileURLToPath(new URL('../../../ops/backup.ts', import.meta.url));
   execFileSync(process.execPath, [backupScript, '--data', directory, '--out', snapshot], {stdio: 'pipe'});
   await restoreProfile({meta: {runtime: 'native', release: repository}, env: {}, dataDir: restoredDirectory, processFile: join(root, 'missing-process')}, snapshot);
   const restored = new Store(restoredDirectory); stores.push(restored);

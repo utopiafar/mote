@@ -36,14 +36,14 @@ try{
   const context=await docker(['context','show']),env={PATH:bin,LC_ALL:'C',MOTE_DEPLOY_CLI_IMAGE:values.cli,DOCKER_CONTEXT:context,DOCKER_HOST:'tcp://127.0.0.1:1'};
   const security=JSON.parse(await docker(['info','--format','{{json .SecurityOptions}}'])),runtimeUser=security.includes('name=rootless')?'0:0':`${process.getuid()}:${process.getgid()}`;
   const run=async(action,args=[],{fail=false,allowFailure=false,extraEnv={}}={})=>{
-    const result=await command(join(repository,'scripts/mote-docker'),[action,'--home',home,'--profile',profile,...args],{env:{...env,...extraEnv},timeoutMs:180000});
+    const result=await command(join(repository,'ops/mote-docker'),[action,'--home',home,'--profile',profile,...args],{env:{...env,...extraEnv},timeoutMs:180000});
     if(fail)assert.notEqual(result.code,0,action+' should refuse');else if(!allowFailure)assert.equal(result.code,0,action+': '+result.stderr);
     return result;
   };
   const missing=await command('/bin/sh',['-c','command -v node || command -v npm'],{env:{PATH:bin}});assert.notEqual(missing.code,0);
   for(const endpoint of ['tcp://127.0.0.1:1','ssh://generated.invalid']){
     const remoteHome=join(root,'remote-'+endpoint.split(':')[0]);
-    const result=await command(join(repository,'scripts/mote-docker'),['init','--home',remoteHome,'--profile',profile,'--image',values.image],{env:{...env,DOCKER_CONTEXT:'',DOCKER_HOST:endpoint}});
+    const result=await command(join(repository,'ops/mote-docker'),['init','--home',remoteHome,'--profile',profile,'--image',values.image],{env:{...env,DOCKER_CONTEXT:'',DOCKER_HOST:endpoint}});
     assert.notEqual(result.code,0);assert.match(result.stderr,/local Unix Docker engine/);
     assert.equal(await stat(remoteHome).then(()=>true,()=>false),false,'Remote refusal precedes home/profile creation');
   }
@@ -122,7 +122,7 @@ try{
   if(p){
     const current=await loadProfile(paths).catch(()=>p);ownedVolumes.push(current.meta.volume,current.meta.modelsVolume);
     const env={MOTE_DEPLOY_CLI_IMAGE:values.cli};
-    const down=await command(join(repository,'scripts/mote-docker'),['compose','--home',home,'--profile',profile,'--','down','--remove-orphans'],{env,timeoutMs:120000});
+    const down=await command(join(repository,'ops/mote-docker'),['compose','--home',home,'--profile',profile,'--','down','--remove-orphans'],{env,timeoutMs:120000});
     if(down.code!==0)cleanupError=Error('Fixture Compose cleanup failed: '+down.stderr);
   }
   const remaining=await docker(['ps','--all','--quiet','--filter',`label=com.docker.compose.project=${ownedProject}`]);

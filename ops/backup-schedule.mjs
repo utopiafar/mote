@@ -4,8 +4,8 @@ import {join,resolve,isAbsolute} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {loadProfile,withProfileLock,atomicJson,assertDeploymentCompatible,nativeIdentity,execute,dockerContainer,backupProfile,verifiedBackup,prepareBackupRestore,health} from './profile-lib.mjs';
-import {startProfile,stopProfile} from './update-deploy.mjs';
+import {loadProfile,withProfileLock,atomicJson,assertDeploymentCompatible,nativeIdentity,execute,dockerContainer,backupProfile,verifiedBackup,prepareBackupRestore,health} from '../scripts/profile-lib.mjs';
+import {startProfile,stopProfile} from '../scripts/update-deploy.mjs';
 
 const hour=3600000,day=24*hour,uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,hash=/^[a-f0-9]{64}$/;
 const digest=value=>createHash('sha256').update(value).digest('hex');

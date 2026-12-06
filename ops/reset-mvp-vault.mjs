@@ -28,7 +28,7 @@ export function resetMvpVault(directory,{confirm=false}={}){
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const index=process.argv.indexOf('--data-dir');
   if(index!==2||!process.argv[index+1]||process.argv.length!==5||process.argv[4]!=='--confirm-clear'){
-    console.error('Usage: node scripts/reset-mvp-vault.mjs --data-dir <directory> --confirm-clear');process.exitCode=2;
+    console.error('Usage: node ops/reset-mvp-vault.mjs --data-dir <directory> --confirm-clear');process.exitCode=2;
   }else{
     try{console.log(JSON.stringify(resetMvpVault(process.argv[index+1],{confirm:true})));}
     catch(error){console.error(error.message);process.exitCode=1;}
