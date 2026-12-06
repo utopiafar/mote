@@ -14,9 +14,9 @@ import {modelConfiguration} from './model-configuration.js';
 import {moteText} from './i18n.js';
 
 const decisionSchema=z.discriminatedUnion('kind',[
-  z.object({kind:z.literal('independent')}).strict(),
-  z.object({kind:z.literal('supplement'),targetMessageId:z.string().uuid(),reply:z.string().min(1)}).strict(),
-  z.object({kind:z.literal('task-supplement'),targetTaskId:z.string().uuid(),reply:z.string().min(1)}).strict(),
+  z.object({kind:z.literal('independent'),reason:z.string().max(2000).nullable().optional()}).strict(),
+  z.object({kind:z.literal('supplement'),targetMessageId:z.string().uuid(),reply:z.string().min(1),reason:z.string().max(2000).nullable().optional()}).strict(),
+  z.object({kind:z.literal('task-supplement'),targetTaskId:z.string().uuid(),reply:z.string().min(1),reason:z.string().max(2000).nullable().optional()}).strict(),
 ]);
 const strictSelection=(scope:ConversationMessage['scope'])=>scope.evidenceIds??(scope.kind==='selection'&&scope.sourceIds?.length===0?[]:undefined);
 export const conversationSteeringScopeContains=(current:ConversationMessage['scope'],prior:ConversationMessage['scope'])=>scopeContainsHistory(current,prior)&&
@@ -74,12 +74,32 @@ export function createConversationSteering(dependencies:QueryRunDependencies,run
       const candidates=conversations.pendingHeads({parallel:true}).filter(compatible);
       const tasks=dependencies.taskSteering?.candidates(message,input,runtime.journal.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)??[];
       if(!candidates.length&&!tasks.length){conversations.disposition(message.id,{kind:'independent'});return perform(input);}
-      const question=JSON.stringify({task:'mote.conversation-disposition',instruction:'Decide whether this owner message supplements/corrects one listed current work item, or is an independent request. Interpret meaning from the actual message, visible conversation and work. Do not classify by keywords. Return answer as one JSON object: {kind:"independent"}; for a query candidate {kind:"supplement",targetMessageId:exact candidate id,reply:brief acknowledgement}; for an assistant.task candidate {kind:"task-supplement",targetTaskId:exact candidate id,reply:brief acknowledgement}. The acknowledgement is usable only after an actual native steering ACK. Never claim a queued continuation has been applied. Choose only a listed identity; no tools or actions.',message:{id:message.id,question:message.question,scope:message.scope},candidates:[...candidates.map(candidate=>({kind:'query',id:candidate.id,runId:candidate.runId,version:candidate.version,question:candidate.question,status:candidate.status})),...tasks.map(({reference:_,...metadata})=>metadata)]});
-      const parse=(result:QueryResult)=>decisionSchema.parse(JSON.parse(result.answer));
-      const routed=await perform({...input,question,responseMode:'other',assistantDraft:undefined,hostControlChannel:undefined,hostToolSelection:[],contextCapabilitySnapshot:undefined,onContextCapabilities:undefined,validateOutput:result=>{
-        try{const decision=parse(result);if(decision.kind==='supplement'&&!candidates.some(candidate=>candidate.id===decision.targetMessageId)||decision.kind==='task-supplement'&&!tasks.some(candidate=>candidate.id===decision.targetTaskId))throw Error();if(result.citations.length)throw Error();}
-        catch{return {code:'conversation_disposition',feedback:'Return only the requested JSON decision in answer, using an exact listed target id and no citations.'};}
-      }});
+      const question=JSON.stringify({task:'mote.conversation-disposition',instruction:'Decide whether this owner message supplements/corrects one listed current work item, or is an independent request. Interpret meaning from the actual message, visible conversation and work. Do not classify by keywords. Return answer as one JSON object: {kind:"independent"}; for a query candidate {kind:"supplement",targetMessageId:exact candidate id,reply:brief acknowledgement}; for an assistant.task candidate {kind:"task-supplement",targetTaskId:exact candidate id,reply:brief acknowledgement}. Keep the acknowledgement neutral and tentative; never claim a queued continuation has already been applied. Choose only a listed identity; no tools, actions or citations.',message:{id:message.id,question:message.question,scope:message.scope},candidates:[...candidates.map(candidate=>({kind:'query',id:candidate.id,runId:candidate.runId,version:candidate.version,question:candidate.question,status:candidate.status})),...tasks.map(({reference:_,...metadata})=>metadata)]});
+      const parse=(result:QueryResult)=>decisionSchema.parse(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')));
+      const steeringInput:QueryInput={
+        question,responseMode:'other',hostRetrieval:'none',hostToolSelection:[],
+        ...(input.language!==undefined?{language:input.language}:{}),
+        ...(input.contextTime!==undefined?{contextTime:input.contextTime}:{}),
+        ...(input.timeZone!==undefined?{timeZone:input.timeZone}:{}),
+        ...(input.executionLane!==undefined?{executionLane:input.executionLane}:{}),
+        ...(input.modelProfileId!==undefined?{modelProfileId:input.modelProfileId}:{}),
+        ...(input.modelOverride!==undefined?{modelOverride:input.modelOverride}:{}),
+        ...(input.modelBudget!==undefined?{modelBudget:input.modelBudget}:{}),
+        ...(input.modelSessionId!==undefined?{modelSessionId:input.modelSessionId}:{}),
+        ...(input.traceContext!==undefined?{traceContext:input.traceContext}:{}),
+        ...(input.signal!==undefined?{signal:input.signal}:{}),
+        ...(input.onUsage!==undefined?{onUsage:input.onUsage}:{}),
+        ...(input.onTrace!==undefined?{onTrace:input.onTrace}:{}),
+        ...(input.onProgress!==undefined?{onProgress:input.onProgress}:{}),
+        ...(input.assertContextAuthority!==undefined?{assertContextAuthority:input.assertContextAuthority}:{}),
+        ...(input.contextEvidenceDependencies!==undefined?{contextEvidenceDependencies:input.contextEvidenceDependencies}:{}),
+        ...(input.contextSourceContextDependencies!==undefined?{contextSourceContextDependencies:input.contextSourceContextDependencies}:{}),
+        validateOutput:result=>{
+          try{const decision=parse(result);if(decision.kind==='supplement'&&!candidates.some(candidate=>candidate.id===decision.targetMessageId)||decision.kind==='task-supplement'&&!tasks.some(candidate=>candidate.id===decision.targetTaskId))throw Error();if(result.citations.length)throw Error();}
+          catch{return {code:'conversation_disposition',feedback:'Return only the requested JSON decision in answer, using an exact listed target id and no citations.'};}
+        },
+      };
+      const routed=await perform(steeringInput);
       assertCurrent();const decision=parse(routed);
       if(decision.kind==='independent'){conversations.disposition(message.id,decision);return perform(input);}
       if(decision.kind==='task-supplement')message=conversations.disposition(message.id,{kind:'task-supplement',...tasks.find(candidate=>candidate.id===decision.targetTaskId)!.reference,acknowledgement:{...routed,answer:decision.reply}});

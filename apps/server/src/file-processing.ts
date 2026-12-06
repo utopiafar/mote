@@ -31,7 +31,7 @@ import type {MediaPreparation} from './media-preparation.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {withinEvidenceScope} from './evidence-reader.js';
 import {TaskRecords} from './task-records.js';
-import {alignDialogue,applySemanticGroups,TURN_GROUP_PROMPT} from './file-dialogue.js';
+import {alignDialogue,applySemanticGroups,turnGroupingPrompt} from './file-dialogue.js';
 import {defaultFileRecipe,defaultFileOutput,type FileRecipeContext,type FileDialogueCleanup} from './file-recipes.js';
 import {FUNASR_PINS,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization} from './funasr-contract.js';
 import {FunasrWorkerFailure} from './funasr-client.js';
@@ -56,8 +56,9 @@ type MaintenancePreview={revision:string;expires:number;scope:QueryScope;items:{
 const transcriptCoverage=(transcript:Transcript)=>transcript.extraction
   ?transcript.extraction.status==='ready'?'full':transcript.segments.length?'partial':'none'
   :transcript.coverage??'full';
-const parseSemanticGrouping=(transcript:Transcript,answer:string)=>applySemanticGroups(transcript,z.object({groups:z.array(z.array(z.number().int().nonnegative()).min(1)).max(200)}).strict().parse(JSON.parse(answer)).groups);
-export type FileAnalysis=(records:ContextRecord[],prompt:string,settings:FileProcessingSettings&{analysisModel?:ProcessingService;modelSnapshot?:ModelSettings;modelIdentity?:ModelAgentIdentity},signal?:AbortSignal,host?:{operationId:string;jobId:string;requestId:string},validateOutput?:QueryInput['validateOutput'])=>Promise<{answer:string;citations:{id:string}[]}>;
+const parseSemanticGrouping=(transcript:Transcript,answer:string)=>applySemanticGroups(transcript,z.object({groups:z.array(z.array(z.number().int().nonnegative()).min(1)).max(200)}).strict().parse(JSON.parse(answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,''))).groups);
+export type FileAnalysisOptions={responseMode?:QueryInput['responseMode']};
+export type FileAnalysis=(records:ContextRecord[],prompt:string,settings:FileProcessingSettings&{analysisModel?:ProcessingService;modelSnapshot?:ModelSettings;modelIdentity?:ModelAgentIdentity},signal?:AbortSignal,host?:{operationId:string;jobId:string;requestId:string},validateOutput?:QueryInput['validateOutput'],options?:FileAnalysisOptions)=>Promise<{answer:string;citations:{id:string}[]}>;
 export type SummarizeFiles=(records:ContextRecord[],signal?:AbortSignal)=>Promise<{answer:string;citations:{id:string}[]}>;
 export class FileProcessing {
   imageControl?:{owns(id:string):boolean;settings():import('./image-processing.js').ImageSettings;prepare():string[];tick():Promise<void>;retry(id:string,recompute?:boolean,confirmUnknown?:boolean):{queued:boolean};cancel(id:string):{state:string};cancellation(id:string):{canCancel:boolean;wait:'running'|'unknown'|null};configurationChanged?():void;mediaCallCurrent?:(call:MediaExecutionCall)=>boolean};
@@ -959,7 +960,7 @@ export class FileProcessing {
               if(records.length!==aligned.segments.length)throw new StoreError('Semantic grouping currently supports up to 200 turns per file',413);
               this.semanticCallStarted(id);
               const validateOutput:NonNullable<QueryInput['validateOutput']>=result=>{try{parseSemanticGrouping(aligned,result.answer);return undefined;}catch{return {code:'invalid_semantic_grouping',feedback:'Return answer as a JSON object with only groups, an array of nonempty turn-index arrays. Include every supplied turn exactly once in its original order. Merge only adjacent turns with identical speaker, overlap and uncertain values; preserve all original text and attribution.'};}};
-              const response=await this.runModelStage({operationId:step.operationId,captureId:id,stage:'semantic-turns',ownerIntentId:this.modelIntent(id,'pipeline')},processorSignal,authorizedSignal=>this.options.analyze!(this.withAttribution(records).map((r,i)=>({...r,ocrText:JSON.stringify({turnIndex:i,...aligned.segments[i]})})),TURN_GROUP_PROMPT,this.snapshotAnalysisSettings(effective),authorizedSignal,this.analysisHost(id),validateOutput));
+              const response=await this.runModelStage({operationId:step.operationId,captureId:id,stage:'semantic-turns',ownerIntentId:this.modelIntent(id,'pipeline')},processorSignal,authorizedSignal=>this.options.analyze!(this.withAttribution(records).map((r,i)=>({...r,ocrText:JSON.stringify({turnIndex:i,...aligned.segments[i]})})),turnGroupingPrompt(),this.snapshotAnalysisSettings(effective),authorizedSignal,this.analysisHost(id),validateOutput,{responseMode:'other'}));
               return parseSemanticGrouping(aligned,response.answer);
             },result=>{if(contextFingerprint!==this.semanticContextFingerprint(id)||db.prepare('SELECT 1 FROM file_semantic_withdrawals WHERE capture_id=?').get(id))throw new ExecutionFailure('stale','attribution_context_changed');return this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:true,inputArtifacts:[alignId],sourceContextFingerprint:contextFingerprint,snapshot:file.item.layer==='snapshot'},revision,result);},false,true,EXECUTION_POLICIES.modelCall);
           },
@@ -1027,7 +1028,7 @@ export class FileProcessing {
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
   private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}
-  async analyze(id:string,records:ContextRecord[],prompt:string){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id);const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id));}
+  async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id);const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
   close(){return this.closing??=(async()=>{
     if(this.owned)await this.engine.close();
     // Unregister stops this module's claims and interrupts its local work while

@@ -41,9 +41,27 @@ export type MemoryValidationDetails={
   coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number;quoteIssues?:MemoryQuoteIssue[];omittedQuoteIssues?:number;
 };
 
-/** A quote without an offset must occur at exactly one authorized UTF-16 position. */
+/** Map harmless serialization differences (CRLF, curly quotes, NBSP) to canonical
+ * ASCII while tracking exact UTF-16 start/end code-unit offsets in the original text. */
+function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];ends:number[]} {
+  let out='';
+  const starts:number[]=[],ends:number[]=[];
+  for(let i=0;i<value.length;i++){
+    const ch=value[i];
+    if(ch==='\r'&&value[i+1]==='\n'){out+='\n';starts.push(i);ends.push(i+2);i++;continue;}
+    if(ch==='\u201c'||ch==='\u201d'){out+='"';starts.push(i);ends.push(i+1);continue;}
+    if(ch==='\u2018'||ch==='\u2019'){out+="'";starts.push(i);ends.push(i+1);continue;}
+    if(ch==='\u00a0'){out+=' ';starts.push(i);ends.push(i+1);continue;}
+    out+=ch;starts.push(i);ends.push(i+1);
+  }
+  return {text:out,starts,ends};
+}
+
+/** A quote without an offset must occur at exactly one authorized UTF-16 position.
+ * Fast-path checks verbatim UTF-16 substring; fallback canonicalizes only harmless
+ * quote/newline/NBSP drift and always returns the verbatim slice from `text`. */
 export function locateMemoryQuote(text:string,quote:string,offset:number|undefined,length:number,ranges:readonly {offset:number;length:number}[]):
-  {offset:number}|{code:QuoteIssueCode;message:string;authorizedMatches?:number} {
+  {offset:number;length:number;quote:string}|{code:QuoteIssueCode;message:string;authorizedMatches?:number} {
   if(length!==quote.length)return {code:'quote_length_mismatch',message:'Memory quote length differs from its UTF-16 length'};
   if(offset===undefined){
     const positions=new Set<number>();
@@ -53,15 +71,41 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
         if(positions.size>1)return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:2};
       }
     }
-    if(!positions.size)return {code:text.includes(quote)?'quote_range':'quote_not_found',message:'Memory quote has no exact match within the supplied segment',authorizedMatches:0};
-    return {offset:[...positions][0]};
+    if(positions.size===1){
+      const matched=[...positions][0];
+      return {offset:matched,length,quote};
+    }
+    // Lossless canonical fallback for curly/straight quotes, CRLF and NBSP
+    // strictly inside authorized ranges; persisted quote remains verbatim original.
+    // Run before checking unauthorized exact occurrences so unauthorized text
+    // cannot mask a unique authorized canonical match.
+    const canonicalQuote=canonicalizeWithUtf16Map(quote).text;
+    if(canonicalQuote.length){
+      const canonicalMatches=new Map<string,{offset:number;length:number}>();
+      for(const range of ranges){
+        const slice=text.slice(range.offset,range.offset+range.length);
+        const mapped=canonicalizeWithUtf16Map(slice);
+        for(let at=mapped.text.indexOf(canonicalQuote);at>=0;at=mapped.text.indexOf(canonicalQuote,at+1)){
+          const origStart=range.offset+mapped.starts[at];
+          const origEnd=range.offset+mapped.ends[at+canonicalQuote.length-1];
+          const origLen=origEnd-origStart;
+          canonicalMatches.set(`${origStart}:${origLen}`,{offset:origStart,length:origLen});
+          if(canonicalMatches.size>1)return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:2};
+        }
+      }
+      if(canonicalMatches.size===1){
+        const match=[...canonicalMatches.values()][0];
+        return {offset:match.offset,length:match.length,quote:text.slice(match.offset,match.offset+match.length)};
+      }
+    }
+    return {code:text.includes(quote)?'quote_range':'quote_not_found',message:'Memory quote has no exact match within the supplied segment',authorizedMatches:0};
   }
   if(text.slice(offset,offset+length)!==quote){
     if(!text.includes(quote))return {code:'quote_not_found',message:'Memory quote is not an exact substring of original evidence'};
     return {code:'quote_offset_mismatch',message:'Memory quote does not match original evidence at the declared offset'};
   }
   if(!ranges.some(range=>range.offset<=offset&&offset+length<=range.offset+range.length))return {code:'quote_range',message:'Memory quote is outside the supplied segment'};
-  return {offset};
+  return {offset,length,quote};
 }
 
 /** Schema-owned locations only; never echo arbitrary keys, bad values or model text. */

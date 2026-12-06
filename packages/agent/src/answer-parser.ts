@@ -75,7 +75,9 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     throw new AgentResponseError(
       "The model cited evidence that was not retrieved in this run.", 'unretrieved_citation',
     );
-  validateInlineCitations(value.answer, ids, records.keys());
+  // Bare structured answers have no ordinary Chat citation envelope; the
+  // product's own validateOutput owns every field and evidence proof.
+  if (!bare) validateInlineCitations(value.answer, ids, records.keys());
   let draftProposal: AssistantDraftProposal | undefined;
   if (value.draft !== undefined) {
     // A draft is a semantic proposal. It never carries scope, identity,

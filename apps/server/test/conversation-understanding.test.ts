@@ -319,7 +319,7 @@ test('shared quote resolver uses only authorized positions and rejects cross-win
  assert.equal(parseSemanticProducts(value(0),[record],[f.anchor]).evidence[0].offset,0);
  assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor]),/evidence\[0\]\.quote.*multiple authorized positions/);
  assert.throws(()=>parseSemanticProducts(value(0),[record],[f.anchor],scope),/evidence\[0\]\.offset.*within one supplied range/);
- assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[range(last,3),range(last+3,6)]),/evidence\[0\]\.quote.*not an exact substring/);
+ assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[range(last,3),range(last+3,6)]),/evidence\[0\]\.offset.*within one supplied range/);
  assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[]),/evidence\[0\]\.id.*supplied original/);
 });
 

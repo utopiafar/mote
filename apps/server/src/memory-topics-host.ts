@@ -1,13 +1,15 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {z} from 'zod';
 import {AgentTimeoutError,type QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
+import {describeAssistantSchemaIssue} from './assistant-card-output.js';
 import {TOPIC_CLASSIFICATION_INSTRUCTION,parseTopicClassification,type AutomaticTopics} from './automatic-topics.js';
 import {type BackgroundModelAuthorization,type ModelConnection} from './background-model-authorization.js';
 import type {ModelAuthorizationHost} from './model-authorization-host.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {memoryBodyDigest,type Memory} from './memory-schema.js';
-import {sha256,type EvidenceStore as Store} from './evidence-store.js';
+import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import type {MemoryStore} from './memory.js';
 
 export type MemoryTopicsSelection={profileId:string;model:string;connection:ModelConnection};
@@ -29,13 +31,18 @@ export class MemoryTopicsHost {
    const context=this.context.getStore();if(!context)throw new ExecutionFailure('blocked','topic_admission_missing');
    context.assert();host.assertEvidence(memories.flatMap(memory=>memory.evidenceIds));
    const input:QueryInput={question:TOPIC_CLASSIFICATION_INSTRUCTION+'\n'+JSON.stringify(memories.map(memory=>({id:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,attribution:memory.admission?.attribution}))),modelProfileId:context.input.selection.profileId,modelOverride:context.input.selection.model,signal,assertContextAuthority:context.assert,
+    hostRetrieval:'none',hostToolSelection:[],
     responseMode:'other',structuredAnswer:{allowBare:true,instructions:'Return the topic object with its trees array. Use only supplied Memory IDs for membership.'},
     validateOutput:result=>{
      context.assert();
-     try{parseTopicClassification(JSON.parse(result.answer),memories.map(memory=>memory.id));}
-     catch{return {code:'topic_classification_invalid',feedback:'Return only the requested topic JSON. Use zero to twenty trees, each with one to one hundred nodes. Every node must reference one to one hundred supplied Memory UUIDs, without duplicate or invented references. Tree IDs must be unique; node IDs must be unique within each tree. Tree and node IDs must match [a-z][a-z0-9.-]{0,99}; labels must contain one to one hundred characters. Omit parentId for root nodes; every parent must exist in the same tree, with no cycles. Return {"trees":[]} when no supported grouping is useful.'};}
+     try{parseTopicClassification(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')),memories.map(memory=>memory.id));}
+     catch(error){
+      const detail=error instanceof z.ZodError?' '+error.issues.slice(0,3).map(issue=>describeAssistantSchemaIssue(issue).feedback).join(' ')
+       :error instanceof StoreError?' '+error.message:'';
+      return {code:'topic_classification_invalid',feedback:`Return only the requested topic JSON. Use zero to twenty trees, each with one to one hundred nodes. Every leaf node must reference supplied Memory UUIDs (parent grouping nodes may have empty memoryIds when descendants reference supplied UUIDs), without duplicate or invented references. Tree IDs must be unique; node IDs must be unique within each tree and match [a-z][a-z0-9.-]{0,99}; labels must contain one to one hundred characters. Omit parentId or set null for root nodes; every parent must exist in the same tree, with no cycles. Return {"trees":[]} when no supported grouping is useful.${detail}`};
+     }
     }};
-   const result=await options.query(input);context.assert();return parseTopicClassification(JSON.parse(result.answer),memories.map(memory=>memory.id));
+   const result=await options.query(input);context.assert();return parseTopicClassification(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')),memories.map(memory=>memory.id));
   }}));
   this.disposers.push(executor.register({kind:'memory.topics',pool:'memory.topics',concurrency:()=>1,policy:EXECUTION_POLICIES.modelCall,
    validate:step=>this.current(step),

@@ -7,6 +7,7 @@ import {mediaModelIdentities} from './media-assets.js';
 import {mediaRoleEndpoint,mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
 import {requestLocalJson} from './local-http.js';
 import {sha256,StoreError} from './evidence-store.js';
+import {requestLocale} from './i18n.js';
 import type {UsageLedger} from './usage.js';
 import type {LocalImageProcessingPort} from './plugins/local-image-processing.js';
 
@@ -43,8 +44,8 @@ export function localImageUnderstanding(options:LocalImageUnderstandingBinding&{
     const check=()=>{signal.throwIfAborted();assertCurrent();};check();
     // Read only the accepted original via the existing guarded host reader.
     const image=await input.readImage({id:input.record.id,expectedImageSha256:input.original.hash});check();
-    const document=input.record.provenance?.document;
-    const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.operationId,captureId:input.record.id,image,ocr:input.ocr,
+    const document=input.record.provenance?.document,language=requestLocale.getStore()??'zh-CN';
+    const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.operationId,captureId:input.record.id,language,image,ocr:input.ocr,
      context:{capturedAt:input.record.capturedAt,sourceType:input.record.source,sourceId:input.record.provenance?.sourceId,sourceRevision:input.record.provenance?.revision,title:input.record.windowTitle,appName:input.record.appName,attributionContext:input.record.attributionContext,
       document:document?{contentRole:document.contentRole,timeBasis:document.timeBasis,recordedAt:document.recordedAt,occurredAt:document.occurredAt,attachmentOf:document.attachmentOf}:undefined}});
     const bytes=Buffer.from(JSON.stringify(request)),timeoutMs=options.timeoutMs();

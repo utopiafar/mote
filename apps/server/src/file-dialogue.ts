@@ -88,4 +88,5 @@ export function applySemanticGroups(transcript:Transcript,groups:number[][]):Tra
     return {...rows[0],endMs:Math.max(...rows.map(r=>r.endMs)),text:rows.map(r=>r.text).join('\n')};
   });return transcriptSchema.parse({...transcript,segments,engine:'mote-semantic-grouping-v1'});
 }
-export const TURN_GROUP_PROMPT=modelPrompt('turnGrouping');
+export const turnGroupingPrompt=()=>modelPrompt('turnGrouping');
+export const TURN_GROUP_PROMPT=turnGroupingPrompt();

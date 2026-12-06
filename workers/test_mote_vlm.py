@@ -342,6 +342,21 @@ class VlmTests(unittest.TestCase):
                 vlm.interpretation(raw, geometry)
         self.assertEqual(vlm.interpretation('{"text":"uncertain generated scene","regions":[]}', geometry)['regions'], [])
 
+    def test_minor_float_overshoot_clamps_and_language_prompt_switches(self):
+        geometry = vlm.Geometry(160, 80, 1)
+        tiny_overshoot = json.dumps({'text': 'Edge box.', 'regions': [
+            {'x': 0.82, 'y': 0.80, 'width': 0.185, 'height': 0.205, 'description': 'Corner'}]})
+        parsed = vlm.interpretation(tiny_overshoot, geometry)
+        self.assertEqual(parsed['regions'], [{'x': 131, 'y': 64, 'width': 29, 'height': 16, 'description': 'Corner'}])
+        self.assertIn('English', vlm.prompt_for_language('en'))
+        self.assertIn('简体中文', vlm.prompt_for_language('zh-CN'))
+        req = generated_request()
+        req['language'] = 'en'
+        self.assertEqual(vlm.parse_request(json.dumps(req))['language'], 'en')
+        req['language'] = 'xx-INVALID'
+        with self.assertRaisesRegex(vlm.VlmError, 'invalid_request'):
+            vlm.parse_request(json.dumps(req))
+
     def test_interpretation_accepts_one_complete_outer_code_fence_with_whitespace(self):
         geometry = vlm.Geometry(160, 80, 1)
         expected = {'text': json.loads(GENERATED_OUTPUT)['text'], 'regions': [

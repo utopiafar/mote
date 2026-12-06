@@ -1,12 +1,8 @@
 import type {TokenUsage} from '@mote/shared';
 import {CodexSession} from './codex-session.js';
-import {IMPORT_CAPABILITY_API_VERSION,defineImportCapabilityDescriptor,importRepairPrompt,importRequestPayload,parseImportPreview,type ImportAgentInput,type ImportAgentLaunch,type ImportAgentObserver,type ImportAgentResult,type ImportCapability} from './runtime/import-capability.js';
+import {IMPORT_ANSWER_SCHEMA,IMPORT_CAPABILITY_API_VERSION,defineImportCapabilityDescriptor,importRepairPrompt,importRequestPayload,parseImportPreview,type ImportAgentInput,type ImportAgentLaunch,type ImportAgentObserver,type ImportAgentResult,type ImportCapability} from './runtime/import-capability.js';
 import {importSkillDescriptor} from './tasks/import.js';
 import {AgentNotConfiguredError,AgentProviderError,AgentResponseError,MAX_OUTPUT_REPAIRS,type AgentOptions} from './types.js';
-
-const importAnswerSchema={
- type:'object',properties:{summary:{type:'string'},recordsPath:{type:['string','null']},warnings:{type:'array',items:{type:'string'}},reviewDecision:{type:['object','null'],properties:{confidence:{type:'string',enum:['high','low','unknown']},ambiguous:{type:'boolean'},requiresConfirmation:{type:'boolean'},reason:{type:'string'}},required:['confidence','ambiguous','requiresConfirmation','reason'],additionalProperties:false}},required:['summary','recordsPath','warnings','reviewDecision'],additionalProperties:false,
-};
 
 /** Codex transport for the same writable Import capability. It receives only
  * the import workspace, and returns the shared preview contract instead of
@@ -18,12 +14,12 @@ export function createCodexImportAgent(options:Omit<AgentOptions,'reader'>):Impo
     const session=new CodexSession(options,async()=>{throw new AgentProviderError();},undefined,onUsage);sessions.add(session);
     try{
       await session.start(importSkillDescriptor.content,[],input.workspace);
-      let text=await session.run(importRequestPayload(input),importAnswerSchema);
+      let text=await session.run(importRequestPayload(input),IMPORT_ANSWER_SCHEMA);
       for(let repair=0;;repair++){
         try{return parseImportPreview(text,input.workspace);}
         catch(error){
           if(!(error instanceof AgentResponseError)||repair>=MAX_OUTPUT_REPAIRS)throw error;
-          text=await session.run(importRepairPrompt(error.message),importAnswerSchema);
+          text=await session.run(importRepairPrompt(error.message),IMPORT_ANSWER_SCHEMA);
         }
       }
     }finally{await session.close();sessions.delete(session);}

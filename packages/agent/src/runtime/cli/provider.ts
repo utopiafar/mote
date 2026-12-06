@@ -23,6 +23,7 @@ import {
   type AgentOptions,
 } from '../../types.js';
 import {
+  IMPORT_ANSWER_SCHEMA,
   importRepairPrompt,
   importRequestPayload,
   parseImportPreview,
@@ -69,28 +70,6 @@ const SAFE_BASE_ENV_KEYS = [
   'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy',
   'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'SystemRoot',
 ] as const;
-
-const importAnswerSchema = Object.freeze({
-  type: 'object',
-  properties: {
-    summary: {type: 'string'},
-    recordsPath: {type: ['string', 'null']},
-    warnings: {type: 'array', items: {type: 'string'}},
-    reviewDecision: {
-      type: ['object', 'null'],
-      properties: {
-        confidence: {type: 'string', enum: ['high', 'low', 'unknown']},
-        ambiguous: {type: 'boolean'},
-        requiresConfirmation: {type: 'boolean'},
-        reason: {type: 'string'},
-      },
-      required: ['confidence', 'ambiguous', 'requiresConfirmation', 'reason'],
-      additionalProperties: false,
-    },
-  },
-  required: ['summary', 'recordsPath', 'warnings', 'reviewDecision'],
-  additionalProperties: false,
-});
 
 export type CliModelAdapter = Pick<
   AgentOptions,
@@ -885,7 +864,7 @@ export function createCliImportAgent(
             contextWindow: options.contextWindow,
             systemPrompt: importSkillDescriptor.content,
             prompt: effectivePrompt,
-            outputSchema: importAnswerSchema,
+            outputSchema: IMPORT_ANSWER_SCHEMA,
             workspace: importWorkspace,
             ...(initialSessionId ? {sessionId: initialSessionId} : {}),
             ...(useResume ? {resumeSessionId: lastSessionId} : {}),

@@ -166,10 +166,27 @@ def failure(request, code):
             'error': {'code': code, **({'retryAfterMs': 1000} if code == 'busy' else {})}}
 
 
+SUPPORTED_LANGUAGES = {
+    'zh-CN': '用简体中文撰写text和description，图中文字原文可保留。',
+    'en': 'Write text and description in English; preserve literal text visible in the image.',
+    'de': 'Verfassen Sie text und description auf Deutsch; sichtbarer Text im Bild kann wörtlich erhalten bleiben.',
+    'es': 'Escribe text y description en español; conserva literalmente el texto visible en la imagen.',
+    'fr': 'Rédigez text et description en français ; conservez le texte littéral visible dans l\'image.',
+    'ja': 'text と description は日本語で記述し、画像内の文字原文はそのまま保持してください。',
+    'ru': 'Пишите text и description на русском языке; буквальный текст на изображении можно сохранить.',
+}
+
+def prompt_for_language(language='zh-CN'):
+    directive = SUPPORTED_LANGUAGES.get(language, SUPPORTED_LANGUAGES['zh-CN'])
+    return PROMPT.replace(SUPPORTED_LANGUAGES['zh-CN'], directive, 1)
+
+
 def parse_request(data):
     """Decode host-approved pixels, never a filename/URL. Keep the v1 lineage."""
     request = loads(data)
-    fields(request, ('version', 'operationId', 'captureId', 'image', 'context'), ('ocr',))
+    fields(request, ('version', 'operationId', 'captureId', 'image', 'context'), ('ocr', 'language'))
+    if 'language' in request:
+        require(type(request['language']) is str and request['language'] in SUPPORTED_LANGUAGES)
     require(type(request['version']) is int and request['version'] == VERSION, 'version_mismatch')
     correlation(request)
     image = request['image']
@@ -320,15 +337,19 @@ def interpretation(raw, geometry):
             text(region['description'], 4000)
             for key in ('x', 'y', 'width', 'height'):
                 number(region[key], 0, 1, False)
-            require(region['width'] > 0 and region['height'] > 0
-                    and region['x'] + region['width'] <= 1 and region['y'] + region['height'] <= 1,
+            rx, ry = float(region['x']), float(region['y'])
+            rw, rh = float(region['width']), float(region['height'])
+            require(rw > 0 and rh > 0 and rx + rw <= 1.01 and ry + rh <= 1.01,
                     'invalid_image_region')
+            rx1, ry1 = min(1.0, rx + rw), min(1.0, ry + rh)
+            require(rx1 > rx and ry1 > ry, 'invalid_image_region')
             w, h = geometry.display_size
-            x0, y0 = region['x'] * w, region['y'] * h
-            x1, y1 = (region['x'] + region['width']) * w, (region['y'] + region['height']) * h
+            x0, y0 = rx * w, ry * h
+            x1, y1 = rx1 * w, ry1 * h
             points = [geometry.original_point(x, y) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
             x, y = math.floor(min(p[0] for p in points)), math.floor(min(p[1] for p in points))
             right, bottom = math.ceil(max(p[0] for p in points)), math.ceil(max(p[1] for p in points))
+            require(right > x and bottom > y, 'invalid_image_region')
             box = (x, y, right-x, bottom-y)
             key = (box, region['description'])
             require(key not in seen, 'invalid_model_output')
@@ -420,7 +441,8 @@ class MlxEngine:
                         'view': {'originalSha256': request['image']['imageView']['original']['sha256'],
                                  'region': request['image']['imageView']['region']}}
             prompt = apply_chat_template(self.processor, self.config,
-                                         PROMPT + serialize(evidence, MAX_REQUEST_BYTES).decode()
+                                         prompt_for_language(request.get('language', 'zh-CN'))
+                                         + serialize(evidence, MAX_REQUEST_BYTES).decode()
                                          + '\n请仅输出当前图片的一份JSON响应，不复述示例，不使用Markdown。', num_images=1)
             patches = grid[0]*grid[1] + int(normalization['thumbnail'])
             # Reserve the complete expanded image token span conservatively.

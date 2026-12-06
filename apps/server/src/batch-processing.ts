@@ -100,7 +100,7 @@ export class BatchProcessing {
     };
   }
   private frozen(input:BatchQuery):FrozenQuery{
-    if(!input||typeof input.question!=='string'||!input.question.trim()||input.question.length>8000||!Array.isArray(input.evidenceIds)||
+    if(!input||typeof input.question!=='string'||!input.question.trim()||input.question.length>16000||!Array.isArray(input.evidenceIds)||
        input.evidenceIds.some(id=>typeof id!=='string'||!id)||new Set(input.evidenceIds).size!==input.evidenceIds.length)
       throw new StoreError('Invalid batch query',400);
     const ids=[...input.evidenceIds],records=this.evidence.readCurrentEvidence(ids);
