@@ -76,9 +76,55 @@ export interface DaemonWatchOptions {
   readonly observeWindows: boolean;
 }
 
+export type BrowserPrivateState = 'normal' | 'private' | 'unknown' | 'not_browser';
+
+export interface NativeAxContextParams {
+  readonly pid: number;
+  readonly appId?: string;
+  readonly masks: readonly Rectangle[];
+  readonly includeText: boolean;
+  readonly budgetMs?: number;
+}
+
+export interface WindowBoundsRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type NativeAxContextResult =
+  | {
+      readonly status: 'ok';
+      readonly appId: string;
+      readonly pid: number;
+      readonly windowTitle: string;
+      readonly displayId?: string;
+      readonly displayBounds?: WindowBoundsRect;
+      readonly windowId?: number;
+      readonly windowBounds?: WindowBoundsRect;
+      readonly focusEpoch?: number;
+      readonly browserUrl?: string;
+      readonly browserPrivateState: BrowserPrivateState;
+      readonly text: string;
+      readonly textNodeCount: number;
+      readonly truncated: boolean;
+      readonly maskCoverageComplete: boolean;
+      readonly rejectedMasks: readonly Rectangle[];
+    }
+  | {
+      readonly status: 'permission_required' | 'stale_app' | 'locked' | 'failed';
+      readonly error?: string;
+    };
+
 export interface NativeScreenCaptureParams {
   readonly pid: number;
   readonly appId?: string;
+  readonly expectedWindowId?: number;
+  readonly expectedDisplayId?: string;
+  readonly expectedDisplayBounds?: WindowBoundsRect;
+  readonly expectedWindowBounds?: WindowBoundsRect;
+  readonly expectedFocusEpoch?: number;
   readonly defaultScreenshotsAllowed: boolean;
   readonly excludedAppIds: readonly string[];
   readonly allowedAppIds: readonly string[];
@@ -113,6 +159,81 @@ export interface NativeDaemonPort {
   onDisconnect(listener: (info: { reason: string; epoch: number }) => void): () => void;
   onReconnect(listener: (info: DaemonReadyInfo) => void): () => void;
   close(): Promise<void>;
+}
+
+export function parseNativeAxContextResult(raw: unknown): NativeAxContextResult {
+  if (!raw || typeof raw !== 'object') return { status: 'failed', error: 'invalid_response' };
+  const record = raw as Record<string, unknown>;
+  const status = record.status;
+  if (status === 'permission_required' || status === 'stale_app' || status === 'locked') {
+    return { status };
+  }
+  if (status !== 'ok') {
+    return { status: 'failed', error: typeof record.error === 'string' ? record.error : 'ax_failed' };
+  }
+  const appId = typeof record.appId === 'string' ? record.appId : '';
+  const pid = typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : 0;
+  const windowTitle = typeof record.windowTitle === 'string' ? record.windowTitle.slice(0, 1000) : '';
+  const displayId = typeof record.displayId === 'string' && record.displayId.length > 0 && record.displayId.length <= 128 ? record.displayId : undefined;
+  const windowId = typeof record.windowId === 'number' && Number.isSafeInteger(record.windowId) && record.windowId > 0 ? record.windowId : undefined;
+  const focusEpoch = typeof record.focusEpoch === 'number' && Number.isSafeInteger(record.focusEpoch) && record.focusEpoch >= 0 ? record.focusEpoch : undefined;
+  let windowBounds: WindowBoundsRect | undefined;
+  const parseRect = (rawRect: unknown): WindowBoundsRect | undefined => {
+    if (!rawRect || typeof rawRect !== 'object') return undefined;
+    const b = rawRect as Record<string, unknown>;
+    if (
+      typeof b.x === 'number' && typeof b.y === 'number' && typeof b.width === 'number' && typeof b.height === 'number' &&
+      [b.x, b.y, b.width, b.height].every(n => Number.isFinite(n)) && b.width > 0 && b.height > 0
+    ) {
+      return { x: b.x, y: b.y, width: b.width, height: b.height };
+    }
+    return undefined;
+  };
+  windowBounds = parseRect(record.windowBounds);
+  const displayBounds = parseRect(record.displayBounds);
+  const browserUrl = typeof record.browserUrl === 'string' && record.browserUrl.length > 0 && record.browserUrl.length <= 4000 ? record.browserUrl : undefined;
+  const rawPrivate = record.browserPrivateState;
+  const browserPrivateState: BrowserPrivateState =
+    rawPrivate === 'normal' || rawPrivate === 'private' || rawPrivate === 'unknown' || rawPrivate === 'not_browser'
+      ? rawPrivate
+      : 'unknown';
+  const text = typeof record.text === 'string' ? record.text.slice(0, 100_000) : '';
+  const textNodeCount = typeof record.textNodeCount === 'number' && Number.isSafeInteger(record.textNodeCount) && record.textNodeCount >= 0 ? record.textNodeCount : 0;
+  const truncated = record.truncated === true;
+  const maskCoverageComplete = record.maskCoverageComplete === true && !truncated;
+  const rejectedMasks: Rectangle[] = [];
+  if (Array.isArray(record.rejectedMasks)) {
+    for (const item of record.rejectedMasks.slice(0, 64)) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const { x, y, width, height } = r;
+      if (
+        typeof x === 'number' && typeof y === 'number' && typeof width === 'number' && typeof height === 'number' &&
+        [x, y, width, height].every(n => Number.isFinite(n)) &&
+        x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1
+      ) {
+        rejectedMasks.push({ x, y, width, height });
+      }
+    }
+  }
+  return {
+    status: 'ok',
+    appId,
+    pid,
+    windowTitle,
+    ...(displayId ? { displayId } : {}),
+    ...(displayBounds ? { displayBounds } : {}),
+    ...(windowId !== undefined ? { windowId } : {}),
+    ...(windowBounds ? { windowBounds } : {}),
+    ...(focusEpoch !== undefined ? { focusEpoch } : {}),
+    ...(browserUrl ? { browserUrl } : {}),
+    browserPrivateState,
+    text,
+    textNodeCount,
+    truncated,
+    maskCoverageComplete,
+    rejectedMasks,
+  };
 }
 
 export function parseNativeScreenCaptureResult(raw: unknown): NativeScreenCaptureResult {

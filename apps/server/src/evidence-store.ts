@@ -149,7 +149,7 @@ export class EvidenceStore {
     if(snapshotIndexJson&&original.provenance?.document)original.provenance.document.fileIndex=JSON.parse(snapshotIndexJson);
     const ocrJob=!original.ocrText&&captureOcrState(original).status==='disabled'?jobs.find(j=>j.kind==='ocr'):undefined;
     const {transcript:_,text:ocrText,...ocrMetadata}=ocr??{};
-    return {...original,...(ocr?{ocrText:ocr.text,ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
+    return {...original,...(ocr?{ocrText:ocr.text??'',ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
   }
   private perceptionEnabled():boolean {
     return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;

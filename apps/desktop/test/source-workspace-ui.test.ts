@@ -429,14 +429,14 @@ const captureStatus=(overrides:Partial<Status>={}):Status=>({
   running:true,state:'capturing',message:'Generated capture',queueDepth:0,queueBytes:0,
   screenPermission:'granted',platform:'macos',encryptedTokenStorage:true,
   sync:{state:'idle',mode:'realtime',message:'Generated sync',pendingRecords:12},
-  config:{serverUrl:'https://mote.example.net',tokenConfigured:true,syncPaused:false,chromeOrigins:['https://example.com']},
+  config:{serverUrl:'https://mote.example.net',tokenConfigured:true,syncPaused:false},
   ...overrides,
 } as Status);
 const captureApi=()=>({
   permissionSettings:vi.fn(async()=>{}),
   storageStatistics:vi.fn(async()=>({bytes:3.4*1024*1024*1024,files:1,skipped:0,generatedAt:'2026-11-06T00:00:00.000Z',timeZone:'UTC' as const,dateBasis:'modified' as const,days:[],types:[]})),
 });
-const captureActions=()=>({start:vi.fn(),stop:vi.fn(),addSource:vi.fn(),openChrome:vi.fn(),openCalendar:vi.fn(),openCodingAgent:vi.fn(),openSources:vi.fn(),sendNow:vi.fn(),setPaused:vi.fn(),failure:vi.fn()});
+const captureActions=()=>({start:vi.fn(),stop:vi.fn(),addSource:vi.fn(),openCalendar:vi.fn(),openCodingAgent:vi.fn(),openSources:vi.fn(),sendNow:vi.fn(),setPaused:vi.fn(),failure:vi.fn()});
 const captureRow=(id:string,kind:SourceStatus['source']['kind'],enabled=true):SourceStatus=>({...structuredClone(source),source:{...structuredClone(source.source),id,kind,enabled}});
 
 it('keeps the Mac capture and sync window structure, order and routes',()=>{
@@ -450,8 +450,8 @@ it('keeps the Mac capture and sync window structure, order and routes',()=>{
     .toEqual(['来源', '发送', '本机']);
   const groups=page.querySelectorAll('.capture-sync-group');
   expect(groups).toHaveLength(3);
-  expect(Array.from(groups[0].querySelectorAll<HTMLElement>('[data-capture-sync-source]')).map(row=>row.dataset.captureSyncSource)).toEqual(['meeting','chrome','calendar','folders','agent','add']);
-  expect(Array.from(groups[0].querySelectorAll('strong')).map(row=>row.textContent)).toEqual(['会议录音','Chrome 页面','日历','同步文件夹','本机 Coding Agent','添加来源']);
+  expect(Array.from(groups[0].querySelectorAll<HTMLElement>('[data-capture-sync-source]')).map(row=>row.dataset.captureSyncSource)).toEqual(['meeting','calendar','folders','agent','add']);
+  expect(Array.from(groups[0].querySelectorAll('strong')).map(row=>row.textContent)).toEqual(['会议录音','日历','同步文件夹','本机 Coding Agent','添加来源']);
   expect(Array.from(groups[1].querySelectorAll('strong')).map(row=>row.textContent).filter(Boolean)).toEqual(['发送方式']);
   expect(Array.from(groups[2].querySelectorAll('strong')).map(row=>row.textContent)).toEqual(['权限管理','本机记录','隐私与过滤','本机存储']);
   expect(groups[0].querySelector('[data-capture-sync-source=meeting]')!.getAttribute('data-nav')).toBe('meeting');
@@ -463,7 +463,6 @@ it('keeps the Mac capture and sync window structure, order and routes',()=>{
   expect(groups[2].querySelector('[data-nav=storage]')).not.toBeNull();
   expect(el('capture-sync-screen-settings').textContent).toBe('打开系统设置');
   expect(el('capture-sync-screen-toggle').getAttribute('aria-label')).toBe('屏幕与应用');
-  expect(el('capture-sync-chrome-toggle').getAttribute('aria-label')).toBe('Chrome 页面');
   expect(el('capture-sync-calendar-toggle').getAttribute('aria-label')).toBe('日历');
   expect(el('capture-sync-send-toggle').getAttribute('aria-label')).toBe('发送到中央');
   expect(document.querySelector('[data-nav="capture-sync"]')).not.toBeNull();
@@ -477,8 +476,6 @@ it('shows source, sending and storage facts and opens the screen recording setti
   expect(el('capture-sync-screen-state').dataset.tone).toBe('warning');
   expect(el('capture-sync-screen-settings').hidden).toBe(false);
   expect(el('capture-sync-screen-toggle').hidden).toBe(true);
-  expect(el('capture-sync-chrome-state').textContent).toBe('采集中');
-  expect(el('capture-sync-chrome-toggle').getAttribute('aria-checked')).toBe('true');
   expect(el('capture-sync-calendar-state').textContent).toBe('采集中');
   expect(el('capture-sync-calendar-toggle').getAttribute('aria-checked')).toBe('true');
   expect(el('capture-sync-folder-count').textContent).toBe('2 个');
@@ -496,12 +493,10 @@ it('keeps stopped, paused, reconnect and empty-source states explicit',async()=>
   const api=captureApi(),actions=captureActions(),capture=createCaptureSyncUi(api,actions);
   capture.update(captureStatus({running:false,state:'stopped',sync:{state:'error',mode:'manual',message:'Generated reconnect',pendingRecords:0} as Status['sync']}),[captureRow('folder-one','local-files'),captureRow('calendar-one','local-calendar',false)]);
   expect(el('capture-sync-screen-state').textContent).toBe('已停止');
-  expect(el('capture-sync-chrome-state').textContent).toBe('已停止');
   expect(el('capture-sync-calendar-state').textContent).toBe('已暂停');
   expect(el('capture-sync-send-state').textContent).toBe('需要重新连接');
   expect(el('capture-sync-mode').textContent).toBe('仅手动发送');
-  capture.update(captureStatus({config:{...captureStatus().config,syncPaused:true,chromeOrigins:[]},sync:{state:'idle',mode:'interval',message:'Generated paused',pendingRecords:0}}),[]);
-  expect(el('capture-sync-chrome-state').textContent).toBe('未选择');
+  capture.update(captureStatus({config:{...captureStatus().config,syncPaused:true},sync:{state:'idle',mode:'interval',message:'Generated paused',pendingRecords:0}}),[]);
   expect(el('capture-sync-calendar-state').textContent).toBe('尚未连接');
   expect(el('capture-sync-send-state').textContent).toBe('发送已暂停');
   expect(el('capture-sync-send-toggle').getAttribute('aria-checked')).toBe('false');
@@ -513,10 +508,8 @@ it('routes toggles and the add-source row without changing unrelated settings',(
   const api=captureApi(),actions=captureActions(),capture=createCaptureSyncUi(api,actions);
   capture.update(captureStatus({screenPermission:'granted',running:false}),[captureRow('folder-one','local-files')]);
   el<HTMLButtonElement>('capture-sync-screen-toggle').click();expect(actions.start).toHaveBeenCalledOnce();
-  el<HTMLButtonElement>('capture-sync-chrome-toggle').click();expect(actions.start).toHaveBeenCalledTimes(2);
   capture.update(captureStatus({screenPermission:'granted',running:true}),[captureRow('folder-one','local-files')]);
   el<HTMLButtonElement>('capture-sync-screen-toggle').click();expect(actions.stop).toHaveBeenCalledOnce();
-  el<HTMLButtonElement>('capture-sync-chrome-toggle').click();expect(actions.stop).toHaveBeenCalledTimes(2);
   el<HTMLButtonElement>('capture-sync-calendar-toggle').click();expect(actions.openCalendar).toHaveBeenCalledOnce();
   el<HTMLButtonElement>('capture-sync-add-source').click();expect(actions.addSource).toHaveBeenCalledOnce();
   el<HTMLButtonElement>('capture-sync-coding-agent').click();
@@ -527,10 +520,7 @@ it('routes toggles and the add-source row without changing unrelated settings',(
   el<HTMLButtonElement>('capture-sync-send-toggle').click();
   expect(actions.setPaused).toHaveBeenLastCalledWith(false);
   el<HTMLButtonElement>('capture-sync-send-now').click();expect(actions.sendNow).toHaveBeenCalledOnce();
-  capture.update(captureStatus({running:false,state:'stopped',config:{...captureStatus().config,chromeOrigins:[]}}),[captureRow('calendar-one','local-calendar',false)]);
-  el<HTMLButtonElement>('capture-sync-chrome-toggle').click();expect(actions.openChrome).toHaveBeenCalledOnce();
-  capture.update(captureStatus({running:true,config:{...captureStatus().config,chromeOrigins:[]}}),[captureRow('calendar-one','local-calendar',false)]);
-  el<HTMLButtonElement>('capture-sync-chrome-toggle').click();expect(actions.openChrome).toHaveBeenCalledTimes(2);expect(actions.stop).toHaveBeenCalledTimes(2);
+  capture.update(captureStatus({running:false,state:'stopped'}),[captureRow('calendar-one','local-calendar',false)]);
   el<HTMLButtonElement>('capture-sync-calendar-toggle').click();expect(actions.openSources).toHaveBeenCalledOnce();
   capture.dispose();
 });

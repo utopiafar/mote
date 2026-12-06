@@ -25,8 +25,8 @@ export interface Config {
   intervalMs: number;
   captureStorageDirectory: string;
   structuredOcrEnabled: boolean;
-  chromeOrigins: string[];
   uiPageRules?: import('@mote/shared').UiRule[];
+  excludedBrowserHosts?: string[];
   notificationCollectionEnabled?: boolean;
   defaultCollection: CollectionMode;
   appCollectionRules: Record<string, CollectionMode>;
@@ -63,6 +63,7 @@ export interface CaptureEvent {
   durationMs: number;
   appId: string;
   appName: string;
+  windowTitle?: string;
   imageMime?: 'image/jpeg';
   ocrText?: string;
   ocr?: { status: 'pending' | 'completed' | 'disabled' | 'failed'; reason?: 'charging'; updatedAt?: string };
@@ -97,12 +98,8 @@ export interface Status {
   diagnostics?: DiagnosticsStatus;
 }
 export interface DesktopApi {
-  checkChromePermissions(id:string):Promise<import('./contracts/chrome').ChromePermissionStatus>;
-  cancelChromePermissions(id:string):Promise<void>;
-  openChromeExtensions():Promise<void>;
   captureContext(channel:import('./contracts/sources').CaptureContextChannel):Promise<import('./contracts/sources').SourceContextState>;
   saveCaptureContext(channel:import('./contracts/sources').CaptureContextChannel,input:{expectedVersion:number;description:string}):Promise<import('./contracts/sources').SourceContextState>;
-  setupChromeCapture():Promise<{extensionId:string;extensionDirectory:string;manifestPath:string}>;
   initialAppearance: import('@mote/shared').AppearanceSnapshot;
   setAppearance(preference: import('@mote/shared').AppearancePreference): Promise<import('@mote/shared').AppearanceSnapshot>;
   onAppearance(callback: (value: import('@mote/shared').AppearanceSnapshot) => void): () => void;

@@ -5,7 +5,6 @@ import {appendDiagnostic,renderReadableFailure} from './ui-diagnostic';
 import {sourceSelectionResult} from './source-selection-result';
 import {createWorkPendingUi} from './work-pending-ui';
 import {queueImportPresentation} from './queue-import-presentation';
-import {createChromeCaptureUi} from './chrome-capture-ui';
 import {createCaptureContextUi} from './capture-context-ui';
 import {renderSettingsWorkspace,beginDiagnosticFactsRefresh} from './settings-workspace';
 import {createBackupOperationUi} from './backup-operation-ui';
@@ -24,6 +23,7 @@ import {createCaptureSyncUi} from './capture-sync-ui';
 import {nativeStatusSummary} from './native-status';
 import { moteText, getLocale } from '@mote/shared/i18n';
 import {createAppCaptureUi,describeCaptureSelection} from './app-capture-ui';
+import {normalizeExcludedBrowserHosts} from './browser-policy';
 import {normalizeAppCollectionRules} from './app-collection';
 import { DesktopNavigation, desktopPages, needsCollectionSetup, restoreDesktopSection, type DesktopPage } from './navigation';
 import {showSkeleton} from './loading-ui';
@@ -39,7 +39,7 @@ const fields = byId<HTMLFieldSetElement>('settings-fields');
 const settingsForm = byId<HTMLFormElement>('settings');
 const appCaptureUi=createAppCaptureUi({root:byId('app-collection-rules'),defaultRoot:byId('default-collection'),rulesEditor:byId<HTMLTextAreaElement>('ui-page-rules'),
   applications:()=>desktopApi.installedApplications(),changed:markSettingsDirty,permissions:()=>{showPage('permissions');},
-  editRules:appId=>{const editor=byId<HTMLTextAreaElement>(appId==='com.google.Chrome'?'chrome-origins':'ui-page-rules');revealField(editor);editor.focus();}});
+  editRules:()=>{const editor=byId<HTMLTextAreaElement>('ui-page-rules');revealField(editor);editor.focus();}});
 byId('device-name').addEventListener('input', () => markSettingsDirty());
 const pageNames = desktopPages;
 type Page = DesktopPage;
@@ -55,7 +55,7 @@ let wasRunningBeforeSave = false;
 let pageRevision = 0;
 let pageEnteredAt = Date.now();
 const pageScroll = new Map<Page, number>();
-const settingsPages = new Set<Page>(['screen','connection', 'sync', 'capture', 'privacy', 'developer','storage','chrome']);
+const settingsPages = new Set<Page>(['screen','connection', 'sync', 'capture', 'privacy', 'developer','storage']);
 let contentOrigin:Page='records';
 const libraryUi=createContentLibraryUi(desktopApi,()=>void desktopApi.openCentral('memory').catch(error=>feedback(error instanceof Error?error.message:String(error))),{
   open(){contentOrigin=currentPage;const title=document.querySelector<HTMLElement>(`[data-page="${currentPage}"] [data-page-title]`)?.textContent?.trim()??moteText('内容');byId('content-detail-close').replaceChildren(desktopIcon(document,'arrow-left',true),' '+title);showPage('content-reader');},
@@ -64,7 +64,6 @@ const libraryUi=createContentLibraryUi(desktopApi,()=>void desktopApi.openCentra
 function refreshContent():Promise<void>{return libraryUi.refresh();}
 const sourceWorkspace=createSourceWorkspaceUi(desktopApi,{openDetail:()=>showPage('source-detail'),edit:id=>void editSource(id),toggle:row=>sourceAction(()=>desktopApi.updateSource(row.source.id,{...row.source,enabled:!row.source.enabled})),content:()=>showPage('records'),read:item=>libraryUi.open(item)});
 const workPendingUi=createWorkPendingUi(desktopApi,item=>void libraryUi.open(item),()=>showPage('uploads'));
-const chromeCaptureUi=createChromeCaptureUi(desktopApi);
 const syncHistoryUi = createSyncHistoryUi(desktopApi, page => showPage(page));
 const workActivityUi=createWorkActivityUi(desktopApi,page=>showPage(page));
 const permissionsUi=createPermissionsUi(desktopApi);
@@ -72,7 +71,6 @@ const captureSyncUi=createCaptureSyncUi(desktopApi,{
   start:()=>byId('start').click(),
   stop:()=>void desktopApi.stop().then(render).catch(error=>feedback((error as Error).message)),
   addSource:()=>byId('source-add').click(),
-  openChrome:()=>showPage('chrome'),
   openCalendar:()=>byId('source-calendar-choice-open').click(),
   openCodingAgent: () => byId('source-agent-choice-open').click(),
   openSources:()=>showPage('sources'),
@@ -105,7 +103,6 @@ function showPage(page: Page, focus = true, preserveSettingsDraft = false, prese
       if (!settingsApplying) void desktopApi.cancelConnection().catch(() => {});
     }
   }
-  if(currentPage==='chrome'&&page!=='chrome')chromeCaptureUi.hide();
   if(currentPage==='source-editor'&&page!=='source-editor')invalidateSourceEditor();
   if (currentPage === 'uploads' && page !== 'uploads') syncHistoryUi.hide();
   if (currentPage === 'work' && page !== 'work') {workActivityUi.hide();workPendingUi.hide();}
@@ -113,7 +110,6 @@ function showPage(page: Page, focus = true, preserveSettingsDraft = false, prese
   if (currentPage === 'content-reader' && page !== 'content-reader') libraryUi.close(false);
   currentPage = page;document.body.dataset.workspacePage=page;
   if(initialized) renderOperations(currentStatus.operations??[]);
-  if(page==='chrome')chromeCaptureUi.refresh();
   if (page === 'uploads') syncHistoryUi.show();
   if (page === 'work') {workActivityUi.show();workPendingUi.show();}
   const selected = navigation.section;
@@ -154,7 +150,6 @@ for (const button of Array.from(document.querySelectorAll<HTMLElement>('[data-na
 byId('connection-central-content').addEventListener('click',()=>openCentral('library'));
 byId('settings-central-models').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('models')));
 byId('settings-central-plugins').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('plugins')));
-byId('chrome-back').addEventListener('click',()=>showPage(navigation.backTarget));
 byId('workspace-back').addEventListener('click', () => showPage(navigation.backTarget));
 function updateNoteAction(): void {
   const action = byId('note-action');
@@ -185,7 +180,7 @@ byId('setup-primary').addEventListener('click', () => {if(showPage('screen')){re
 byId('setup-current').addEventListener('click', () => { reviewCollectionSetup(); byId('start').focus(); });
 byId('pause-sending').addEventListener('click',()=>void perform(async()=>{ const updated=await desktopApi.setSyncPaused(!currentStatus.config.syncPaused); render(updated); }));
 function updateSettingsHint(): void {
-  byId('settings-save-bar').hidden = !settingsDirty||currentPage==='sync'||!settingsPages.has(currentPage)||currentPage==='chrome'||currentPage==='developer';
+  byId('settings-save-bar').hidden = !settingsDirty||currentPage==='sync'||!settingsPages.has(currentPage)||currentPage==='developer';
   byId('settings-pending').hidden = !settingsDirty;
   byId('save-hint').textContent = settingsDirty ? moteText("有未保存的修改，离开前会提醒。保存后立即生效。") : currentStatus?.running ? moteText("保存后立即应用；必要时会短暂暂停并自动恢复采集。") : moteText("设置保存后立即生效；采集保持当前开停状态。");
   byId<HTMLButtonElement>('settings-reset').disabled = !settingsDirty || busy;
@@ -361,8 +356,6 @@ function fillConfig(config: import('./contracts').PublicConfig): void {
   captureContextUi.reset();
   byId<HTMLInputElement>('packed-upload').checked = config.packedUpload ?? false;
   writeChannels(byId('default-collection'),config.defaultCollection);
-  byId<HTMLInputElement>('structured-ocr').checked=config.structuredOcrEnabled;
-  byId<HTMLTextAreaElement>('chrome-origins').value=config.chromeOrigins.join('\n');
   byId<HTMLTextAreaElement>('ui-page-rules').value=JSON.stringify(config.uiPageRules??[],null,2);
   byId<HTMLInputElement>('notification-collection').checked=Boolean(config.notificationCollectionEnabled);
   captureStorageDirectory = config.captureStorageDirectory || '';
@@ -383,13 +376,14 @@ function fillConfig(config: import('./contracts').PublicConfig): void {
   byId<HTMLInputElement>('gate-enabled').checked = config.uploadGate?.enabled ?? true;
   byId<HTMLTextAreaElement>('gate-text').value = (config.uploadGate?.blockedText ?? []).join('\n');
   byId<HTMLSelectElement>('gate-failure').value = config.uploadGate?.failureAction ?? 'hold';
+  byId<HTMLTextAreaElement>('excluded-browser-hosts').value = (config.excludedBrowserHosts ?? []).join('\n');
   byId<HTMLInputElement>('token').value = '';
   byId<HTMLInputElement>('token').placeholder = config.tokenConfigured ? moteText("已安全保存；留空保留已有令牌") : moteText("输入中央访问令牌");
   byId<HTMLSelectElement>('sync-mode').value=config.syncMode;
   byId<HTMLInputElement>('confirm-local-backlog').checked = false;
   refreshPresets(); updateSyncOptions(); renderMaskEditor(); updateLocalBacklog();
   updateTokenField();
-  settingsDirty = false; updateSettingsHint();chromeCaptureUi.refresh();
+  settingsDirty = false; updateSettingsHint();
 }
 function renderStorage(): void { renderStorageLocation(document,currentStatus,captureStorageDirectory); }
 byId('storage-restart').addEventListener('click', () => void desktopApi.restartForStorageRecovery());
@@ -414,7 +408,7 @@ function render(status: import('./contracts').Status): void {
   if(currentStatus&&(currentStatus.authorizationGeneration!==status.authorizationGeneration||currentStatus.config.serverUrl!==status.config.serverUrl||currentStatus.config.tokenConfigured!==status.config.tokenConfigured||currentStatus.config.authSignedOut!==status.config.authSignedOut||currentStatus.config.authExpiresAt!==status.config.authExpiresAt)){
     sourceSyncPreview?.close();sourceWorkspace.clear();localSourceRows=[];invalidateSourceEditor();byId<HTMLTextAreaElement>('source-initial-description').value='';byId<HTMLTextAreaElement>('source-initial-description').disabled=true;sourceReadGeneration++;recordsRevision++;closeRecordDetail();byId('records-grid').replaceChildren();byId('record-detail-title').textContent='';byId('record-detail-meta').textContent='';byId('record-detail-text').textContent='';
   }
-  currentStatus = status;sourceSyncPreview?.revalidate();workPendingUi.update(status);chromeCaptureUi.update(status);captureContextUi.update(status);renderSettingsWorkspace(status);sourceWorkspace.status(status);captureSyncUi.update(status,localSourceRows);renderStorage();appCaptureUi.setStatus(status);
+  currentStatus = status;sourceSyncPreview?.revalidate();workPendingUi.update(status);captureContextUi.update(status);renderSettingsWorkspace(status);sourceWorkspace.status(status);captureSyncUi.update(status,localSourceRows);renderStorage();appCaptureUi.setStatus(status);
   updateTokenField();
   renderOperations(status.operations??[]);
   byId('connection-device').textContent = moteText("设备：{0} · ID {1}。迁移已有设备时，在中央邀请中选择此 ID。", status.config.deviceName, status.config.deviceId);
@@ -543,6 +537,9 @@ byId('settings').addEventListener('submit', event => {
   catch { revealField(byId('masks')); feedback(moteText("遮挡区域格式无效，或超出了屏幕范围。检查高级 JSON。")); return; }
   try { appCollectionRules = appCaptureUi.readRules(); }
   catch (error) { feedback((error as Error).message); return; }
+  let excludedBrowserHosts: string[];
+  try { excludedBrowserHosts = normalizeExcludedBrowserHosts(readInput('excluded-browser-hosts').split('\n').map(s => s.trim()).filter(Boolean)); }
+  catch { revealField(byId('excluded-browser-hosts')); feedback(moteText("排除的浏览器域名格式无效，请每行输入一个有效域名。")); return; }
   void perform(async () => {
     const token = readInput('token').trim();
     settingsApplying = true; wasRunningBeforeSave = currentStatus.running; render(currentStatus);
@@ -551,7 +548,7 @@ byId('settings').addEventListener('submit', event => {
     let updated: import('./contracts').Status;
     try { updated = await desktopApi.configure({
       syncPaused:currentStatus.config.syncPaused, captureStorageDirectory,
-      structuredOcrEnabled:byId<HTMLInputElement>('structured-ocr').checked, chromeOrigins:readInput('chrome-origins').split('\n').map(s=>s.trim()).filter(Boolean), uiPageRules:JSON.parse(readInput('ui-page-rules')||'[]'),
+      structuredOcrEnabled: false, uiPageRules:JSON.parse(readInput('ui-page-rules')||'[]'),
       notificationCollectionEnabled: byId<HTMLInputElement>('notification-collection').checked,
       metadataEnabled: byId<HTMLInputElement>('metadata-enabled').checked,
       defaultCollection: readChannels(byId('default-collection')), appCollectionRules,
@@ -561,6 +558,7 @@ byId('settings').addEventListener('submit', event => {
       ...(byId<HTMLInputElement>('confirm-local-backlog').checked ? { confirmLocalBacklog: true } : {}),
       serverUrl: readInput('server-url'), deviceName: readInput('device-name'), intervalMs: numberInput('interval') * 1000,
       masks,
+      excludedBrowserHosts,
       idlePauseSeconds: numberInput('idle'),
       uploadGate: {enabled:byId<HTMLInputElement>('gate-enabled').checked,blockedText:readInput('gate-text').split('\n').map(s=>s.trim()).filter(Boolean),failureAction:readInput('gate-failure') as 'drop'|'hold'|'allow'},
       openAtLogin: byId<HTMLInputElement>('login').checked,
@@ -576,7 +574,7 @@ let captureConfirmedConfig='';
 function showCaptureConfirmation():void {
   const config=currentStatus.config;captureConfirmedConfig=JSON.stringify(config);
   const describe=(v:import('./contracts').CollectionMode)=>[v.duration?moteText('记录时长'):'',v.screenshots?moteText('保存截图'):'',v.structured?moteText('结构化解析'):''].filter(Boolean).join(' / ')||moteText('不记录');
-  byId('capture-confirm-range').textContent=[moteText('未单独配置的应用：{0}',describe(config.defaultCollection)),...Object.entries(config.appCollectionRules).map(([id,mode])=>`${id} · ${describe(mode)}`),moteText('固定遮挡：{0} 个区域',config.masks.length)].join('\n');
+  byId('capture-confirm-range').textContent=[moteText('未单独配置的应用：{0}',describe(config.defaultCollection)),...Object.entries(config.appCollectionRules).map(([id,mode])=>`${id} · ${describe(mode)}`),...(config.excludedBrowserHosts?.length?[moteText('排除的浏览器域名：{0}',config.excludedBrowserHosts.join(', '))]:[]),moteText('固定遮挡：{0} 个区域',config.masks.length)].join('\n');
   byId('capture-confirm-destination').textContent=config.serverUrl?moteText('先保存本机，再按发送策略发送到：{0}',config.serverUrl):moteText('尚未连接中央，先保存在本机');
   captureConfirmation.showModal();
 }
@@ -1131,7 +1129,6 @@ byId('add-custom-app-rule').addEventListener('click', () => {
   catch{feedback(moteText('输入有效的应用 Bundle ID'));input.focus();return;}
   const existing=appCaptureUi.readRules()[id];appCaptureUi.addOverride(id,existing??{duration:true,screenshots:false,structured:false});input.value='';
 });
-byId('chrome-origins').addEventListener('input',()=>appCaptureUi.setOrigins(readInput('chrome-origins').split('\n').map(value=>value.trim()).filter(Boolean)));
 
 // Friendly controls write the same validated configuration as the custom fields.
 const syncModeLabels: Record<import('./contracts').SyncMode, string> = { get realtime() { return moteText("实时"); }, get interval() { return moteText("定时"); }, get batch() { return moteText("积攒一批"); }, get manual() { return moteText("仅手动"); } };

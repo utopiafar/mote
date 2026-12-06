@@ -370,6 +370,7 @@ describe.skipIf(process.platform !== 'darwin' || !existsSync(helperBinary))('liv
 
       const mainSwift = join(dir, 'main.swift');
       await writeFile(mainSwift, `
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -400,6 +401,215 @@ let incWhitelist = selectIncludedAppBundleIDs(
   allowedAppIds: Set(["com.microsoft.VSCode"])
 ).sorted()
 
+// Verify StructuredCapture generic AX extraction, browser 3-state privacy, URL sanitization, UTF-8 bounds, window binding, and background private browser detection.
+let privNormal = detectBrowserPrivateState(bundleID: "com.google.Chrome", windowTitle: "Docs - Google Chrome", windowDescription: "", windowSubrole: "AXStandardWindow", observedPrivateMarker: false, observedWebArea: true, browserUrl: "https://docs.example.com", traversalComplete: true)
+let privMissingUrl = detectBrowserPrivateState(bundleID: "com.google.Chrome", windowTitle: "Docs - Google Chrome", windowDescription: "", windowSubrole: "AXStandardWindow", observedPrivateMarker: false, observedWebArea: true, browserUrl: nil, traversalComplete: true)
+let privTruncated = detectBrowserPrivateState(bundleID: "com.google.Chrome", windowTitle: "Docs - Google Chrome", windowDescription: "", windowSubrole: "AXStandardWindow", observedPrivateMarker: false, observedWebArea: true, browserUrl: "https://docs.example.com", traversalComplete: false)
+let privIncognito = detectBrowserPrivateState(bundleID: "com.google.Chrome", windowTitle: "Secret - Google Chrome (Incognito)", windowDescription: "", windowSubrole: "AXStandardWindow", observedPrivateMarker: false, observedWebArea: true, browserUrl: "https://docs.example.com", traversalComplete: true)
+let privChinese = detectBrowserPrivateState(bundleID: "com.apple.Safari", windowTitle: "无痕浏览", windowDescription: "", windowSubrole: "AXStandardWindow", observedPrivateMarker: false, observedWebArea: true, browserUrl: "https://docs.example.com", traversalComplete: true)
+let privUnknown = detectBrowserPrivateState(bundleID: "org.mozilla.firefox", windowTitle: "", windowDescription: "", windowSubrole: "", observedPrivateMarker: false, observedWebArea: false, browserUrl: nil, traversalComplete: true)
+let privNonBrowser = detectBrowserPrivateState(bundleID: "com.microsoft.VSCode", windowTitle: "", windowDescription: "", windowSubrole: "", observedPrivateMarker: false, observedWebArea: false, browserUrl: nil, traversalComplete: true)
+
+let urlClean = sanitizeBrowserURL("https://user:secretpass@docs.example.com/path?a=1") ?? ""
+let urlFile = sanitizeBrowserURL("file:///Users/alice/secret.txt") ?? ""
+let urlJs = sanitizeBrowserURL("javascript:alert(1)") ?? ""
+
+// UTF-8 byte cap before grapheme processing (combining marks cannot bypass byte limit).
+let combiningAdversary = "a" + String(repeating: "\\u{0301}", count: 5000)
+let boundedUtf8 = boundedUTF8Slice(combiningAdversary, maxBytes: 128)
+let utf8WithinCap = boundedUtf8.text.utf8.count <= 128 && boundedUtf8.truncated
+
+// Background private browser detection fails closed on empty browser window titles too.
+let bgPrivate = Array(backgroundPrivateBrowserBundleIDs(
+  windows: [
+    [kCGWindowOwnerPID as String: NSNumber(value: 10), kCGWindowName as String: "Work - Google Chrome", kCGWindowAlpha as String: 1.0, kCGWindowLayer as String: 0],
+    [kCGWindowOwnerPID as String: NSNumber(value: 20), kCGWindowName as String: "Bank - InPrivate - Microsoft Edge", kCGWindowAlpha as String: 1.0, kCGWindowLayer as String: 0],
+    [kCGWindowOwnerPID as String: NSNumber(value: 25), kCGWindowName as String: "", kCGWindowAlpha as String: 1.0, kCGWindowLayer as String: 0],
+    [kCGWindowOwnerPID as String: NSNumber(value: 30), kCGWindowName as String: "Hidden Incognito", kCGWindowAlpha as String: 0.0, kCGWindowLayer as String: 0],
+    [kCGWindowOwnerPID as String: NSNumber(value: 40), kCGWindowName as String: "Incognito notes.md", kCGWindowAlpha as String: 1.0, kCGWindowLayer as String: 0],
+  ],
+  resolveBundle: { pid in
+    switch pid {
+    case 10: return "com.google.Chrome"
+    case 20: return "com.microsoft.edgemac"
+    case 25: return "com.apple.Safari"
+    case 30: return "com.brave.Browser"
+    case 40: return "com.microsoft.VSCode"
+    default: return nil
+    }
+  }
+)).sorted()
+
+// Window binding helper rejects moved/wrong-PID/offscreen windows.
+let winMatched = selectValidatedCaptureWindow(
+  windows: [
+    ScreenWindowDescriptor(windowID: 501, ownerPID: 100, bundleID: "com.google.Chrome", frame: CGRect(x: 10, y: 20, width: 800, height: 600), isOnScreen: true),
+    ScreenWindowDescriptor(windowID: 502, ownerPID: 100, bundleID: "com.google.Chrome", frame: CGRect(x: 50, y: 50, width: 800, height: 600), isOnScreen: true),
+  ],
+  pid: 100,
+  expectedWindowId: 501,
+  expectedBounds: CGRect(x: 11, y: 20, width: 800, height: 600),
+  displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
+)?.windowID ?? 0
+let winMoved = selectValidatedCaptureWindow(
+  windows: [
+    ScreenWindowDescriptor(windowID: 501, ownerPID: 100, bundleID: "com.google.Chrome", frame: CGRect(x: 300, y: 20, width: 800, height: 600), isOnScreen: true),
+  ],
+  pid: 100,
+  expectedWindowId: 501,
+  expectedBounds: CGRect(x: 10, y: 20, width: 800, height: 600),
+  displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
+)?.windowID ?? 0
+
+struct FakeNode {
+  let id: String
+  let desc: GenericAXDescriptor
+  let children: [FakeNode]
+  let attrs: [String: String]
+}
+
+let tree = FakeNode(
+  id: "win",
+  desc: GenericAXDescriptor(role: "AXWindow", subrole: "AXStandardWindow", bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), childCount: 2),
+  children: [
+    FakeNode(
+      id: "web",
+      desc: GenericAXDescriptor(role: "AXWebArea", bounds: CGRect(x: 0, y: 0, width: 1000, height: 800), childCount: 4),
+      children: [
+        // Container holding a password field + a container AXValue attempt (must be blocked by container bypass guard).
+        FakeNode(
+          id: "form",
+          desc: GenericAXDescriptor(role: "AXGroup", bounds: CGRect(x: 100, y: 100, width: 400, height: 200), childCount: 2),
+          children: [
+            FakeNode(
+              id: "pw",
+              desc: GenericAXDescriptor(role: "AXSecureTextField", bounds: CGRect(x: 100, y: 100, width: 200, height: 40), editable: true, childCount: 0),
+              children: [],
+              attrs: [kAXValueAttribute as String: "TOP_SECRET_PASSWORD"]
+            ),
+            FakeNode(
+              id: "label",
+              desc: GenericAXDescriptor(role: "AXStaticText", bounds: CGRect(x: 100, y: 160, width: 200, height: 30), childCount: 0),
+              children: [],
+              attrs: [kAXValueAttribute as String: "Sign in to workspace"]
+            ),
+          ],
+          attrs: [kAXValueAttribute as String: "CONTAINER_BYPASS_SECRET"]
+        ),
+        // Editable text field must be skipped AND projected as a rejected display mask.
+        FakeNode(
+          id: "input",
+          desc: GenericAXDescriptor(role: "AXTextField", bounds: CGRect(x: 500, y: 200, width: 300, height: 100), editable: true, childCount: 0),
+          children: [],
+          attrs: [kAXValueAttribute as String: "draft_api_key_value"]
+        ),
+        // Masked user area text must NOT be extracted.
+        FakeNode(
+          id: "masked",
+          desc: GenericAXDescriptor(role: "AXStaticText", bounds: CGRect(x: 10, y: 10, width: 50, height: 20), childCount: 0),
+          children: [],
+          attrs: [kAXValueAttribute as String: "USER_MASKED_TEXT"]
+        ),
+        // Leaf with missing bounds while owner masks are active MUST be skipped (fail-closed!).
+        FakeNode(
+          id: "unbounded",
+          desc: GenericAXDescriptor(role: "AXStaticText", bounds: nil, childCount: 0),
+          children: [],
+          attrs: [kAXValueAttribute as String: "NO_GEOMETRY_SECRET"]
+        ),
+      ],
+      attrs: ["AXURL": "https://alice:hunter2@app.example.com/board"]
+    ),
+    FakeNode(
+      id: "heading",
+      desc: GenericAXDescriptor(role: "AXHeading", bounds: CGRect(x: 100, y: 400, width: 400, height: 40), childCount: 0),
+      children: [],
+      attrs: [kAXTitleAttribute as String: "Quarterly Roadmap"]
+    ),
+  ],
+  attrs: [:]
+)
+let fakeReader = GenericAXReader<FakeNode>(
+  describe: { $0.desc },
+  children: { node, limit in Array(node.children.prefix(limit)) },
+  text: { node, attr in node.attrs[attr] }
+)
+let axExtracted = extractGenericAXText(
+  tree,
+  reader: fakeReader,
+  windowBounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
+  displayFrame: CGRect(x: 0, y: 0, width: 1000, height: 800),
+  userDisplayMasks: [CGRect(x: 0, y: 0, width: 80, height: 50)],
+  deadline: Date().addingTimeInterval(5.0),
+  includeText: true,
+  isBrowser: true
+)
+// Verify mask overflow sets maskCoverageComplete = false.
+let axOverflow = extractGenericAXText(
+  tree,
+  reader: fakeReader,
+  windowBounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
+  displayFrame: CGRect(x: 0, y: 0, width: 1000, height: 800),
+  userDisplayMasks: [],
+  deadline: Date().addingTimeInterval(5.0),
+  includeText: true,
+  isBrowser: true,
+  maxMasks: 1
+)
+// Verify Finding A: failed enumeration (childCount = -1) and short child array invalidate maskCoverageComplete.
+let failedEnumNode = FakeNode(
+  id: "bad-count",
+  desc: GenericAXDescriptor(role: "AXGroup", bounds: CGRect(x: 0, y: 0, width: 500, height: 500), childCount: -1),
+  children: [],
+  attrs: [:]
+)
+let axFailedEnum = extractGenericAXText(
+  failedEnumNode,
+  reader: fakeReader,
+  windowBounds: CGRect(x: 0, y: 0, width: 500, height: 500),
+  displayFrame: CGRect(x: 0, y: 0, width: 500, height: 500),
+  userDisplayMasks: [],
+  deadline: Date().addingTimeInterval(5.0)
+)
+let shortChildNode = FakeNode(
+  id: "short-children",
+  desc: GenericAXDescriptor(role: "AXGroup", bounds: CGRect(x: 0, y: 0, width: 500, height: 500), childCount: 3),
+  children: [FakeNode(id: "only-one", desc: GenericAXDescriptor(role: "AXStaticText", bounds: CGRect(x: 10, y: 10, width: 50, height: 20), childCount: 0), children: [], attrs: [kAXValueAttribute as String: "Hi"])],
+  attrs: [:]
+)
+let axShortChildren = extractGenericAXText(
+  shortChildNode,
+  reader: fakeReader,
+  windowBounds: CGRect(x: 0, y: 0, width: 500, height: 500),
+  displayFrame: CGRect(x: 0, y: 0, width: 500, height: 500),
+  userDisplayMasks: [],
+  deadline: Date().addingTimeInterval(5.0)
+)
+// Verify Finding C: owner masks configured with unprojectable display (userDisplayMasks = []) suppresses ALL leaf text.
+let axUnprojectedOwnerMask = extractGenericAXText(
+  tree,
+  reader: fakeReader,
+  windowBounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
+  displayFrame: CGRect.zero,
+  userDisplayMasks: [],
+  deadline: Date().addingTimeInterval(5.0),
+  includeText: true,
+  isBrowser: false,
+  hasOwnerMasks: true
+)
+// Verify Finding B: matchFocusedCGWindow rejects ambiguous equal-sized overlapping windows of same PID,
+// and disambiguates when exact non-empty windowTitle matches uniquely.
+let boundsDict = CGRect(x: 0, y: 0, width: 800, height: 600).dictionaryRepresentation
+let cgOverlap: [[String: Any]] = [
+  [kCGWindowOwnerPID as String: NSNumber(value: 100), kCGWindowNumber as String: NSNumber(value: 701), kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: boundsDict, kCGWindowName as String: "Window A"],
+  [kCGWindowOwnerPID as String: NSNumber(value: 100), kCGWindowNumber as String: NSNumber(value: 702), kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: boundsDict, kCGWindowName as String: "Window B"],
+]
+let cgAmbiguous = matchFocusedCGWindow(pid: 100, windowBounds: CGRect(x: 0, y: 0, width: 800, height: 600), windowTitle: "", windows: cgOverlap)?.windowID ?? 0
+let cgDisambiguated = matchFocusedCGWindow(pid: 100, windowBounds: CGRect(x: 0, y: 0, width: 800, height: 600), windowTitle: "Window B", windows: cgOverlap)?.windowID ?? 0
+let rejectedMasksJson: [[String: Double]] = axExtracted.rejectedNormalizedMasks.map {
+  ["x": $0.minX, "y": $0.minY, "width": $0.width, "height": $0.height]
+}
+
 let out: [String: Any] = [
   "features": features,
   "selNeg": selNeg.map { Int($0) } ?? -1,
@@ -409,6 +619,31 @@ let out: [String: Any] = [
   "selNilSingle": selNilSingle.map { Int($0) } ?? -1,
   "incBlacklist": incBlacklist,
   "incWhitelist": incWhitelist,
+  "privNormal": privNormal,
+  "privMissingUrl": privMissingUrl,
+  "privTruncated": privTruncated,
+  "privIncognito": privIncognito,
+  "privChinese": privChinese,
+  "privUnknown": privUnknown,
+  "privNonBrowser": privNonBrowser,
+  "urlClean": urlClean,
+  "urlFile": urlFile,
+  "urlJs": urlJs,
+  "utf8WithinCap": utf8WithinCap,
+  "bgPrivate": bgPrivate,
+  "winMatched": Int(winMatched),
+  "winMoved": Int(winMoved),
+  "cgAmbiguous": Int(cgAmbiguous),
+  "cgDisambiguated": Int(cgDisambiguated),
+  "axText": axExtracted.text,
+  "axNodeCount": axExtracted.textNodeCount,
+  "axUrl": axExtracted.browserUrl ?? "",
+  "axMaskComplete": axExtracted.maskCoverageComplete,
+  "axOverflowComplete": axOverflow.maskCoverageComplete,
+  "axFailedEnumComplete": axFailedEnum.maskCoverageComplete,
+  "axShortChildrenComplete": axShortChildren.maskCoverageComplete,
+  "axUnprojectedOwnerMaskText": axUnprojectedOwnerMask.text,
+  "axMasks": rejectedMasksJson,
 ]
 let json = try! JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
 FileHandle.standardOutput.write(json)
@@ -418,6 +653,7 @@ FileHandle.standardOutput.write(json)
       const compile = spawnSync('swiftc', [
         '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos13.3`,
         join(nativeDir, 'WindowIdentity.swift'),
+        join(nativeDir, 'StructuredCapture.swift'),
         join(nativeDir, 'ScreenCapture.swift'),
         mainSwift,
         '-module-cache-path', join(nativeDir, 'bin', 'swift-module-cache'),
@@ -431,6 +667,12 @@ FileHandle.standardOutput.write(json)
         features: unknown;
         selNeg: number; selOverlap: number; selOffscreen: number; selNilMulti: number; selNilSingle: number;
         incBlacklist: string[]; incWhitelist: string[];
+        privNormal: string; privMissingUrl: string; privTruncated: string; privIncognito: string; privChinese: string; privUnknown: string; privNonBrowser: string;
+        urlClean: string; urlFile: string; urlJs: string; utf8WithinCap: boolean;
+        bgPrivate: string[]; winMatched: number; winMoved: number; cgAmbiguous: number; cgDisambiguated: number;
+        axText: string; axNodeCount: number; axUrl: string; axMaskComplete: boolean; axOverflowComplete: boolean;
+        axFailedEnumComplete: boolean; axShortChildrenComplete: boolean; axUnprojectedOwnerMaskText: string;
+        axMasks: { x: number; y: number; width: number; height: number }[];
       };
 
       const expected = imageFeatures(bgra, width, height);
@@ -447,6 +689,35 @@ FileHandle.standardOutput.write(json)
       expect(output.selNilSingle).toBe(1);
       expect(output.incBlacklist).toEqual(['com.apple.Terminal', 'com.microsoft.VSCode']);
       expect(output.incWhitelist).toEqual(['com.microsoft.VSCode']);
+
+      expect(output.privNormal).toBe('normal');
+      expect(output.privMissingUrl).toBe('unknown');
+      expect(output.privTruncated).toBe('unknown');
+      expect(output.privIncognito).toBe('private');
+      expect(output.privChinese).toBe('private');
+      expect(output.privUnknown).toBe('unknown');
+      expect(output.privNonBrowser).toBe('not_browser');
+      expect(output.urlClean).toBe('https://docs.example.com/path?a=1');
+      expect(output.urlFile).toBe('');
+      expect(output.urlJs).toBe('');
+      expect(output.utf8WithinCap).toBe(true);
+      expect(output.bgPrivate).toEqual(['com.apple.Safari', 'com.microsoft.edgemac']);
+      expect(output.winMatched).toBe(501);
+      expect(output.winMoved).toBe(0);
+      expect(output.cgAmbiguous).toBe(0);
+      expect(output.cgDisambiguated).toBe(702);
+      expect(output.axText).toBe('Sign in to workspace\nQuarterly Roadmap');
+      expect(output.axNodeCount).toBe(2);
+      expect(output.axUrl).toBe('https://app.example.com/board');
+      expect(output.axMaskComplete).toBe(true);
+      expect(output.axOverflowComplete).toBe(false);
+      expect(output.axFailedEnumComplete).toBe(false);
+      expect(output.axShortChildrenComplete).toBe(false);
+      expect(output.axUnprojectedOwnerMaskText).toBe('');
+      expect(output.axMasks).toEqual([
+        { x: 0.1, y: 0.125, width: 0.2, height: 0.05 },
+        { x: 0.5, y: 0.25, width: 0.3, height: 0.125 },
+      ]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

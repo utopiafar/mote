@@ -40,7 +40,8 @@ export const captureSchema = z.object({
   const noteContent=v.source==='note'&&Boolean(v.metadata?.attachments?.length||v.metadata?.noteOrigin?.text?.trim());
   if(v.metadata?.noteOrigin&&v.source!=='note')ctx.addIssue({code:'custom',message:'Note origin belongs only to notes'});
   const selected=v.metadata?.captureObservation?.selected;
-  if(selected && (v.source==='ui_page'&&!selected.structured || v.source==='screen'&&!selected.screenshots || v.source==='activity'&&!selected.duration || v.source==='media'&&(!selected.structured||!selected.duration&&v.durationMs!==0) || ['screen','ui_page'].includes(v.source)&&v.durationMs!==0))ctx.addIssue({code:'custom',message:'Capture channels disagree with the selected sampling policy'});
+  const screenPermitted = Boolean(selected && (selected.screenshots || (!v.imageBase64 && Boolean(v.ocrText.trim()) && selected.structured)));
+  if(selected && (v.source==='ui_page'&&!selected.structured || v.source==='screen'&&!screenPermitted || v.source==='activity'&&!selected.duration || v.source==='media'&&(!selected.structured||!selected.duration&&v.durationMs!==0) || ['screen','ui_page'].includes(v.source)&&v.durationMs!==0))ctx.addIssue({code:'custom',message:'Capture channels disagree with the selected sampling policy'});
   if (v.metadata?.uiPage && v.source !== 'ui_page') ctx.addIssue({code:'custom',message:'Page evidence belongs to ui_page'});
   if (v.source === 'ui_page') {
     const p=v.metadata?.uiPage;

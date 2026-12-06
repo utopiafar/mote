@@ -10,7 +10,7 @@
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -b --stopBuildOnErrors && node scripts/build.mjs",
     "typecheck": "tsc -b tsconfig.check.json --stopBuildOnErrors",
     "test": "vitest run --maxWorkers=2 --testTimeout=15000",
-    "test:release": "npm run test -- --exclude test/chrome-central.test.ts && npm run test -- --no-file-parallelism test/chrome-central.test.ts",
+    "test:release": "npm run test",
     "test:fixture": "npm run build && electron scripts/fixture-smoke.cjs",
     "test:profiles": "npm run build && node scripts/test-profiles.mjs",
     "test:ui": "npm run build && electron scripts/ui-smoke.cjs && electron scripts/sync-history-smoke.cjs",
@@ -68,10 +68,6 @@
       {
         "from": "resources/zh_CN.lproj",
         "to": "zh_CN.lproj"
-      },
-      {
-        "from": "chrome-extension",
-        "to": "chrome-extension"
       }
     ],
     "mac": {

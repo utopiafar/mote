@@ -264,6 +264,7 @@ func runNativeDaemon() {
     let watcher = DaemonEventWatcher(sessionId: sessionId, writer: writer)
     let state = DaemonState()
     let rpcQueue = DispatchQueue(label: "mote.daemon.rpc", qos: .userInitiated, attributes: .concurrent)
+    let axQueue = DispatchQueue(label: "mote.daemon.ax", qos: .userInitiated)
 
     let osVersion = ProcessInfo.processInfo.operatingSystemVersion
     writer.writeReply([
@@ -387,21 +388,9 @@ func runNativeDaemon() {
                         do { reply(try helperRecognizeQr(bytes), nil) }
                         catch { reply(nil, "qr_failed") }
                     }
-                case "browser-context":
-                    rpcQueue.async {
-                        guard let inputData = try? JSONSerialization.data(withJSONObject: params) else {
-                            reply(nil, "invalid_params")
-                            return
-                        }
-                        reply(browserCaptureContext(inputData), nil)
-                    }
-                case "ui-page":
-                    rpcQueue.async {
-                        guard let inputData = try? JSONSerialization.data(withJSONObject: params) else {
-                            reply(nil, "invalid_params")
-                            return
-                        }
-                        reply(wechatCaptureSnapshot(inputData), nil)
+                case "ax-context":
+                    axQueue.async {
+                        reply(captureAXContext(params), nil)
                     }
                 case "capture-screen":
                     captureScreenAsync(params) { result in

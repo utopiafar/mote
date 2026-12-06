@@ -79,7 +79,32 @@ it('requires every current configuration field and persists independent channels
  const store=new ConfigStore(directory,{available:()=>true,encrypt:Buffer.from,decrypt:value=>value.toString()}),config=defaultConfig();
  const {syncPaused:_,...incomplete}=config;await writeFile(join(directory,'config.json'),JSON.stringify({version:4,config:incomplete}));
  await expect(store.load()).rejects.toThrow('Unsupported desktop storage format');
- const selected={duration:false,screenshots:true,structured:true};await store.save({...config,defaultCollection:selected,chromeOrigins:['https://example.test'],structuredOcrEnabled:true});
- expect(await store.load()).toMatchObject({defaultCollection:selected,chromeOrigins:['https://example.test'],structuredOcrEnabled:true});
+ const selected={duration:false,screenshots:true,structured:true};await store.save({...config,defaultCollection:selected,excludedBrowserHosts:['vault.example.com'],structuredOcrEnabled:true});
+ expect(await store.load()).toMatchObject({defaultCollection:selected,excludedBrowserHosts:['vault.example.com'],structuredOcrEnabled:true});
  expect(()=>updateConfig(config,{...config,syncPaused:'true'} as any)).toThrow();
+});
+
+it('retires legacy chromeOrigins (both non-empty and empty allowlists) without expanding Chrome capture',async()=>{
+ const store=new ConfigStore(directory,{available:()=>true,encrypt:Buffer.from,decrypt:value=>value.toString()}),config=defaultConfig();
+ const legacy={version:4,config:{...config,defaultCollection:{duration:true,screenshots:true,structured:true},appCollectionRules:{},chromeOrigins:['https://only-one-site.example']}};
+ await writeFile(join(directory,'config.json'),JSON.stringify(legacy));
+ const loaded=await store.load();
+ expect(loaded).not.toHaveProperty('chromeOrigins');
+ expect(loaded.appCollectionRules['com.google.Chrome']).toEqual({duration:true,screenshots:false,structured:false});
+
+ const legacyEmpty={version:4,config:{...config,defaultCollection:{duration:true,screenshots:true,structured:true},appCollectionRules:{},chromeOrigins:[]}};
+ await writeFile(join(directory,'config.json'),JSON.stringify(legacyEmpty));
+ const loadedEmpty=await store.load();
+ expect(loadedEmpty).not.toHaveProperty('chromeOrigins');
+ expect(loadedEmpty.appCollectionRules['com.google.Chrome']).toEqual({duration:true,screenshots:false,structured:false});
+
+ // Max-sized 500-rule profile without Chrome override + chromeOrigins: [] must remain loadable and fail closed!
+ const maxRules:Record<string,{duration:boolean;screenshots:boolean;structured:boolean}>={};
+ for(let i=0;i<500;i++)maxRules[`dev.generated.app${i}`]={duration:true,screenshots:false,structured:false};
+ const legacyMax={version:4,config:{...config,defaultCollection:{duration:true,screenshots:true,structured:true},appCollectionRules:maxRules,chromeOrigins:[]}};
+ await writeFile(join(directory,'config.json'),JSON.stringify(legacyMax));
+ const loadedMax=await store.load();
+ expect(loadedMax).not.toHaveProperty('chromeOrigins');
+ expect(Object.keys(loadedMax.appCollectionRules)).toHaveLength(500);
+ expect(loadedMax.defaultCollection).toEqual({duration:true,screenshots:false,structured:false});
 });

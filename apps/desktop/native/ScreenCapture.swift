@@ -320,9 +320,40 @@ func selectIncludedAppBundleIDs(
     return included
 }
 
-/// Asynchronous, non-blocking ScreenCaptureKit screenshot with per-application
-/// positive inclusion filtering, focused-display targeting + post-capture display
-/// revalidation, CoreGraphics masking, JPEG encoding and deduplication features.
+struct ScreenWindowDescriptor {
+    let windowID: UInt32
+    let ownerPID: Int32
+    let bundleID: String
+    let frame: CGRect
+    let isOnScreen: Bool
+}
+
+/// Pure helper binding screenshot capture strictly to the AX-validated window identity,
+/// owner PID, bounds (within 2pt), and target display so background windows and unmasked
+/// sibling windows can never leak into a screenshot.
+func selectValidatedCaptureWindow(
+    windows: [ScreenWindowDescriptor],
+    pid: Int32,
+    expectedWindowId: UInt32,
+    expectedBounds: CGRect?,
+    displayFrame: CGRect
+) -> ScreenWindowDescriptor? {
+    for win in windows {
+        guard win.isOnScreen, win.windowID == expectedWindowId, win.ownerPID == pid else { continue }
+        if let expectedBounds, !rectsClose(win.frame, expectedBounds, tolerance: 2.0) {
+            return nil
+        }
+        let inter = win.frame.intersection(displayFrame)
+        guard !inter.isNull, !inter.isEmpty else { return nil }
+        return win
+    }
+    return nil
+}
+
+/// Asynchronous, non-blocking ScreenCaptureKit screenshot with single-window positive
+/// inclusion binding (when expectedWindowId is supplied) or per-application positive
+/// inclusion filtering, focused-display targeting + post-capture revalidation, CoreGraphics
+/// masking, JPEG encoding and deduplication features.
 func captureScreenAsync(_ params: [String: Any], completion: @escaping ([String: Any]) -> Void) {
     screenCaptureWorkQueue.async {
         guard CGPreflightScreenCaptureAccess() else {
@@ -331,6 +362,27 @@ func captureScreenAsync(_ params: [String: Any], completion: @escaping ([String:
         }
         let pid = (params["pid"] as? NSNumber)?.int32Value ?? 0
         let expectedAppId = (params["appId"] as? String) ?? ""
+        let expectedWindowId = (params["expectedWindowId"] as? NSNumber)?.uint32Value
+        let expectedDisplayId = (params["expectedDisplayId"] as? String).flatMap { UInt32($0) }
+        let expectedFocusEpoch = (params["expectedFocusEpoch"] as? NSNumber)?.uint64Value
+        let expectedWindowBounds: CGRect? = {
+            guard let b = params["expectedWindowBounds"] as? [String: Any],
+                  let x = (b["x"] as? NSNumber)?.doubleValue,
+                  let y = (b["y"] as? NSNumber)?.doubleValue,
+                  let w = (b["width"] as? NSNumber)?.doubleValue,
+                  let h = (b["height"] as? NSNumber)?.doubleValue,
+                  [x, y, w, h].allSatisfy({ $0.isFinite }), w > 0, h > 0 else { return nil }
+            return CGRect(x: x, y: y, width: w, height: h)
+        }()
+        let expectedDisplayBounds: CGRect? = {
+            guard let b = params["expectedDisplayBounds"] as? [String: Any],
+                  let x = (b["x"] as? NSNumber)?.doubleValue,
+                  let y = (b["y"] as? NSNumber)?.doubleValue,
+                  let w = (b["width"] as? NSNumber)?.doubleValue,
+                  let h = (b["height"] as? NSNumber)?.doubleValue,
+                  [x, y, w, h].allSatisfy({ $0.isFinite }), w > 0, h > 0 else { return nil }
+            return CGRect(x: x, y: y, width: w, height: h)
+        }()
         let defaultAllowed = (params["defaultScreenshotsAllowed"] as? Bool) ?? false
         let excludedAppIds = Set((params["excludedAppIds"] as? [String]) ?? [])
         let allowedAppIds = Set((params["allowedAppIds"] as? [String]) ?? [])
@@ -370,8 +422,18 @@ func captureScreenAsync(_ params: [String: Any], completion: @escaping ([String:
                     completion(["status": rejectStatus ?? "stale_app"])
                     return
                 }
-                let focusEpochBefore = currentNativeFocusTransitionEpoch()
+                let focusEpochBefore = expectedFocusEpoch ?? currentNativeFocusTransitionEpoch()
+                if let expectedFocusEpoch, currentNativeFocusTransitionEpoch() != expectedFocusEpoch {
+                    completion(["status": "stale_display"])
+                    return
+                }
                 let windowBounds = focusedWindowBounds(for: pid)
+                if let expectedWindowBounds {
+                    guard let currentBounds = windowBounds, rectsClose(currentBounds, expectedWindowBounds, tolerance: 2.0) else {
+                        completion(["status": "stale_display"])
+                        return
+                    }
+                }
 
                 SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
                     screenCaptureWorkQueue.async {
@@ -396,24 +458,76 @@ func captureScreenAsync(_ params: [String: Any], completion: @escaping ([String:
                             completion(["status": "display_unknown"])
                             return
                         }
-
-                        // Positive inclusion filter: only explicitly enumerated, permitted applications are
-                        // rendered by WindowServer. Any newly appearing disallowed app cannot bypass this filter.
-                        let permittedBundleIDs = selectIncludedAppBundleIDs(
-                            runningBundleIDs: content.applications.map { $0.bundleIdentifier },
-                            defaultScreenshotsAllowed: defaultAllowed,
-                            excludedAppIds: excludedAppIds,
-                            allowedAppIds: allowedAppIds
-                        )
-                        let includedApps: [SCRunningApplication] = content.applications.filter { app in
-                            permittedBundleIDs.contains(app.bundleIdentifier)
+                        if let expectedDisplayId, targetID != expectedDisplayId {
+                            completion(["status": "stale_display"])
+                            return
                         }
-                        guard !includedApps.isEmpty else {
-                            completion(["status": "excluded"])
+                        if let expectedDisplayBounds, !rectsClose(display.frame, expectedDisplayBounds, tolerance: 1.0) {
+                            completion(["status": "stale_display"])
                             return
                         }
 
-                        let filter = SCContentFilter(display: display, including: includedApps, exceptingWindows: [])
+                        let filter: SCContentFilter
+                        if let expectedWindowId, pid > 0 {
+                            // Window-bound positive inclusion filter: render ONLY the single AX-validated,
+                            // host-validated, mask-covered focused window on this display.
+                            let descriptors = content.windows.map { w in
+                                ScreenWindowDescriptor(
+                                    windowID: w.windowID,
+                                    ownerPID: w.owningApplication?.processID ?? 0,
+                                    bundleID: w.owningApplication?.bundleIdentifier ?? "",
+                                    frame: w.frame,
+                                    isOnScreen: w.isOnScreen
+                                )
+                            }
+                            guard let matchedDesc = selectValidatedCaptureWindow(
+                                windows: descriptors,
+                                pid: pid,
+                                expectedWindowId: expectedWindowId,
+                                expectedBounds: expectedWindowBounds,
+                                displayFrame: display.frame
+                            ), let targetSCWindow = content.windows.first(where: { $0.windowID == matchedDesc.windowID }) else {
+                                completion(["status": "stale_display"])
+                                return
+                            }
+                            let permitted = selectIncludedAppBundleIDs(
+                                runningBundleIDs: [matchedDesc.bundleID],
+                                defaultScreenshotsAllowed: defaultAllowed,
+                                excludedAppIds: excludedAppIds,
+                                allowedAppIds: allowedAppIds
+                            )
+                            guard permitted.contains(matchedDesc.bundleID) else {
+                                completion(["status": "excluded"])
+                                return
+                            }
+                            filter = SCContentFilter(display: display, including: [targetSCWindow])
+                        } else {
+                            // Fallback positive app inclusion filter (when invoked without AX window binding).
+                            let cgWindows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+                            var pidToBundle: [Int32: String] = [:]
+                            for app in content.applications {
+                                pidToBundle[app.processID] = app.bundleIdentifier
+                            }
+                            let privateBrowsers = backgroundPrivateBrowserBundleIDs(windows: cgWindows) { winPid in
+                                pidToBundle[winPid]
+                            }
+                            let effectiveExcluded = excludedAppIds.union(privateBrowsers)
+                            let effectiveAllowed = allowedAppIds.subtracting(privateBrowsers)
+                            let permittedBundleIDs = selectIncludedAppBundleIDs(
+                                runningBundleIDs: content.applications.map { $0.bundleIdentifier },
+                                defaultScreenshotsAllowed: defaultAllowed,
+                                excludedAppIds: effectiveExcluded,
+                                allowedAppIds: effectiveAllowed
+                            )
+                            let includedApps: [SCRunningApplication] = content.applications.filter { app in
+                                permittedBundleIDs.contains(app.bundleIdentifier)
+                            }
+                            guard !includedApps.isEmpty else {
+                                completion(["status": "excluded"])
+                                return
+                            }
+                            filter = SCContentFilter(display: display, including: includedApps, exceptingWindows: [])
+                        }
                         let scale = displayPixelScale(display.displayID)
                         let nativeW = Double(display.width) * Double(scale)
                         let nativeH = Double(display.height) * Double(scale)
@@ -445,7 +559,29 @@ func captureScreenAsync(_ params: [String: Any], completion: @escaping ([String:
                                             return
                                         }
                                         let postBounds = focusedWindowBounds(for: pid)
-                                        let postDisplayID = selectFocusedDisplay(windowBounds: postBounds, displays: displayRects, mainDisplayID: mainDisplayID)
+                                        if let expectedWindowBounds {
+                                            guard let postBounds, rectsClose(postBounds, expectedWindowBounds, tolerance: 2.0) else {
+                                                completion(["status": "stale_display"])
+                                                return
+                                            }
+                                        }
+                                        // Freshly query live display layout/bounds (never reuse stale pre-capture displayRects)
+                                        // so resolution/arrangement changes during capture invalidate stale normalized masks.
+                                        var liveCount: UInt32 = 0
+                                        var liveDisplays: [ScreenDisplayRect] = []
+                                        if CGGetActiveDisplayList(0, nil, &liveCount) == .success && liveCount > 0 {
+                                            var liveIds = [CGDirectDisplayID](repeating: 0, count: Int(liveCount))
+                                            if CGGetActiveDisplayList(liveCount, &liveIds, &liveCount) == .success {
+                                                liveDisplays = liveIds.prefix(Int(liveCount)).map { ScreenDisplayRect(id: $0, frame: CGDisplayBounds($0)) }
+                                            }
+                                        }
+                                        guard !liveDisplays.isEmpty,
+                                              let liveTargetDisplay = liveDisplays.first(where: { $0.id == targetID }),
+                                              rectsClose(liveTargetDisplay.frame, expectedDisplayBounds ?? display.frame, tolerance: 1.0) else {
+                                            completion(["status": "stale_display"])
+                                            return
+                                        }
+                                        let postDisplayID = selectFocusedDisplay(windowBounds: postBounds, displays: liveDisplays, mainDisplayID: CGMainDisplayID())
                                         if postDisplayID != targetID {
                                             completion(["status": "stale_display"])
                                             return

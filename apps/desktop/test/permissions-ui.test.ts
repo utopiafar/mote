@@ -105,8 +105,8 @@ it('disables unsupported grants, provides no drag claim for unpackaged runs, and
 
 it('opens the screen recording settings pane from the capture and sync window', async () => {
   const api = { permissionSettings: vi.fn(async () => {}), storageStatistics: vi.fn(async () => ({ bytes: 0, files: 0, skipped: 0, generatedAt: '2026-11-06T00:00:00.000Z', timeZone: 'UTC' as const, dateBasis: 'modified' as const, days: [], types: [] })) };
-  const capture = createCaptureSyncUi(api, { start: vi.fn(), stop: vi.fn(), addSource: vi.fn(), openChrome: vi.fn(), openCalendar: vi.fn(), openSources: vi.fn(), sendNow: vi.fn(), setPaused: vi.fn(), failure: vi.fn() });
-  capture.update({ running: false, state: 'permission_required', message: 'Generated', queueDepth: 0, queueBytes: 0, screenPermission: 'denied', platform: 'macos', encryptedTokenStorage: true, sync: { state: 'idle', mode: 'realtime', message: 'Generated', pendingRecords: 0 }, config: { serverUrl: '', tokenConfigured: false, syncPaused: false, chromeOrigins: [] } } as Status, []);
+  const capture = createCaptureSyncUi(api, { start: vi.fn(), stop: vi.fn(), addSource: vi.fn(), openCalendar: vi.fn(), openCodingAgent: vi.fn(), openSources: vi.fn(), sendNow: vi.fn(), setPaused: vi.fn(), failure: vi.fn() });
+  capture.update({ running: false, state: 'permission_required', message: 'Generated', queueDepth: 0, queueBytes: 0, screenPermission: 'denied', platform: 'macos', encryptedTokenStorage: true, sync: { state: 'idle', mode: 'realtime', message: 'Generated', pendingRecords: 0 }, config: { serverUrl: '', tokenConfigured: false, syncPaused: false } } as Status, []);
   el<HTMLButtonElement>('#capture-sync-screen-settings').click(); await flush();
   expect(api.permissionSettings).toHaveBeenCalledWith('screen');
   capture.dispose();

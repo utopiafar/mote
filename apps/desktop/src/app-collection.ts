@@ -1,6 +1,26 @@
 import type { CollectionMode, Config } from './contracts';
 export type CollectionPolicy = Pick<Config, 'defaultCollection' | 'appCollectionRules'>;
 export const NO_COLLECTION: Readonly<CollectionMode> = Object.freeze({duration:false,screenshots:false,structured:false});
+
+/** Sensitive password managers and credential vaults excluded by default under blacklist mode. */
+export const DEFAULT_EXCLUDED_APP_IDS: readonly string[] = [
+  'com.1password.1password',
+  'com.agilebits.onepassword7',
+  'com.bitwarden.desktop',
+  'com.apple.keychainaccess',
+  'com.apple.Passwords',
+  'org.keepassxc.keepassxc',
+  'com.lastpass.LastPass',
+  'com.dashlane.Dashlane',
+];
+
+export function defaultExcludedAppRules(): Record<string, CollectionMode> {
+  const rules: Record<string, CollectionMode> = {};
+  for (const appId of DEFAULT_EXCLUDED_APP_IDS) {
+    rules[appId] = { ...NO_COLLECTION };
+  }
+  return rules;
+}
 export function normalizeCollectionMode(value: unknown): CollectionMode {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 || !['duration','screenshots','structured'].every(key => Object.hasOwn(value,key) && typeof (value as Record<string,unknown>)[key] === 'boolean')) throw new Error('Collection channels require duration, screenshots and structured booleans');
   const {duration,screenshots,structured}=value as CollectionMode;
