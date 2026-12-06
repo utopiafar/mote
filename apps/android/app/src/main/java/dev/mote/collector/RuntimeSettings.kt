@@ -129,7 +129,8 @@ object RuntimeSettings {
                     when (reconfiguration?.resume(wasEnabled, enabled, if (config.screenCollectionEnabled) config.effectiveMode() else "accessibility", ProjectionService.instance != null) ?: CaptureResume.STOPPED) {
                         CaptureResume.EXISTING_PROJECTION -> ProjectionService.instance!!.applyConfiguration(config)
                         CaptureResume.NEW_PROJECTION -> {
-                            if (!config.observesSystem() && !config.durationCollectionEnabled) { executor.execute { settings.enabled = false }; needsConsent = true }
+                            if (!config.observesSystem() && !config.durationCollectionEnabled) executor.execute { settings.enabled = false }
+                            needsConsent = true
                         }
                         CaptureResume.ACCESSIBILITY -> {
                             ProjectionService.instance?.finishForModeChange()

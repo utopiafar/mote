@@ -30,12 +30,14 @@ class CaptureAccessibilityService : AccessibilityService() {
     private val pageWorker = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1))
     private val pageMerge = UiPageMerge()
     private val semanticDedupe = SemanticTreeDedupe()
+    private val scheduler = AccessibilityCaptureScheduler()
+    private val systemOwnerCache = linkedMapOf<String, Boolean>()
+    @Volatile private var fallbackIntervalMs = 30_000L
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: android.content.Intent) { refreshSchedule() }
     }
     private var inFlight = false
     private var preparing = false
-    private var nextCapture = 0L
     private var windowCounts = Triple(0, 0, 0)
     private var lastDecision = ""
     private var lastDecisionAt = 0L
@@ -59,7 +61,8 @@ class CaptureAccessibilityService : AccessibilityService() {
     fun refreshSchedule() {
         handler.post {
             if (destroyed) return@post
-            configurationGeneration++; privacyGeneration.bump(); inFlight = false; nextCapture = 0
+            configurationGeneration++; privacyGeneration.bump(); inFlight = false
+            scheduler.onReset(android.os.SystemClock.elapsedRealtime())
             pageMerge.reset()
             semanticDedupe.reset()
             handler.removeCallbacks(tick)
@@ -71,6 +74,16 @@ class CaptureAccessibilityService : AccessibilityService() {
             privacyGeneration.bump()
         }
         ProjectionService.instance?.onWindowChanged()
+        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            val app = event.packageName?.toString().orEmpty()
+            if (app.isNotBlank() && app == pagePackage) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                scheduler.onScroll(now)
+                handler.removeCallbacks(tick)
+                handler.postDelayed(tick, scheduler.nextDelayMs(now, fallbackIntervalMs).coerceAtLeast(100L))
+            }
+            return
+        }
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val app = event.packageName?.toString().orEmpty()
             val className = event.className?.toString().orEmpty()
@@ -85,14 +98,33 @@ class CaptureAccessibilityService : AccessibilityService() {
             pagePackage = app
             if (activity != null) pageActivity = activity
             if (changed) {
-                configurationGeneration++; privacyGeneration.bump(); inFlight = false; nextCapture = 0
+                configurationGeneration++; privacyGeneration.bump(); inFlight = false
                 pageMerge.reset(); semanticDedupe.reset()
-                handler.removeCallbacks(tick); handler.post(tick)
+                val now = android.os.SystemClock.elapsedRealtime()
+                scheduler.onPageChanged(now)
+                handler.removeCallbacks(tick)
+                handler.postDelayed(tick, scheduler.nextDelayMs(now, fallbackIntervalMs).coerceAtLeast(100L))
             }
         }
     }
     override fun onInterrupt() {
         if (!destroyed) stateWorker.execute { runCatching { Settings(this).status("permission_required", MoteI18n.text("无障碍服务中断，检查系统设置")) } }
+    }
+    private fun isSystemOwned(packageName: String?): Boolean {
+        if (packageName.isNullOrBlank()) return false
+        synchronized(systemOwnerCache) {
+            systemOwnerCache[packageName]?.let { return it }
+        }
+        val owned = runCatching {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getApplicationInfo(packageName, 0)
+            info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
+        }.getOrDefault(false)
+        synchronized(systemOwnerCache) {
+            if (systemOwnerCache.size >= 256) systemOwnerCache.remove(systemOwnerCache.keys.first())
+            systemOwnerCache[packageName] = owned
+        }
+        return owned
     }
     fun windowSnapshot(): WindowSnapshot {
         return try {
@@ -100,50 +132,51 @@ class CaptureAccessibilityService : AccessibilityService() {
             val metrics = if (Build.VERSION.SDK_INT >= 30) runCatching { getSystemService(android.view.WindowManager::class.java).maximumWindowMetrics }.getOrNull() else null
             val barInsets = if (Build.VERSION.SDK_INT >= 30) metrics?.windowInsets?.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.systemBars()) else null
             val navigationBottom = if (Build.VERSION.SDK_INT >= 30) metrics?.windowInsets?.getInsets(android.view.WindowInsets.Type.navigationBars())?.bottom ?: 0 else 0
-            val displayBounds = if (Build.VERSION.SDK_INT >= 30) metrics?.bounds?.let { CaptureBounds(it.left, it.top, it.right, it.bottom) } else null
-            val miuiSystemOwner = runCatching {
-                @Suppress("DEPRECATION")
-                val info = packageManager.getApplicationInfo(SystemBarRegion.MIUI_HOME, 0)
-                info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
-            }.getOrDefault(false)
-            val miuiStatusOwner = runCatching {
-                @Suppress("DEPRECATION")
-                val info = packageManager.getApplicationInfo(SystemBarRegion.MIUI_SYSTEM_UI, 0)
-                info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
-            }.getOrDefault(false)
+            val displayBounds = if (Build.VERSION.SDK_INT >= 30) {
+                metrics?.bounds?.let { CaptureBounds(it.left, it.top, it.right, it.bottom) }
+            } else {
+                val dm = resources.displayMetrics
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) CaptureBounds(0, 0, dm.widthPixels, dm.heightPixels) else null
+            }
+            val insetBounds = barInsets?.let { CaptureBounds(it.left, it.top, it.right, it.bottom) }
             val observed = all.map { window ->
                 val root = window.root
                 val name = root?.packageName?.toString()
                 @Suppress("DEPRECATION") root?.recycle()
                 val bounds = android.graphics.Rect(); window.getBoundsInScreen(bounds)
-                val inBar = if (displayBounds != null && barInsets != null) SystemBarRegion.contains(
-                        CaptureBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                        displayBounds,
-                        CaptureBounds(barInsets.left, barInsets.top, barInsets.right, barInsets.bottom))
-                    else {
-                        // Android 10 projection mode has no WindowMetrics API.
-                        val display = resources.displayMetrics; val limit = (96 * display.density).toInt()
+                val winBounds = CaptureBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
+                val systemOwner = window.type == 3 && isSystemOwned(name)
+                val chrome = if (displayBounds != null && insetBounds != null) {
+                    SystemBarRegion.systemChrome(
+                        winBounds, displayBounds, insetBounds, navigationBottom, resources.displayMetrics.density,
+                        name, systemOwner, window.type, window.isActive, window.isFocused
+                    )
+                } else {
+                    // Android 10 projection mode has no WindowMetrics API.
+                    val display = resources.displayMetrics; val limit = (96 * display.density).toInt()
+                    window.type == 3 && systemOwner && !window.isActive && !window.isFocused &&
                         window.title?.toString() in setOf("StatusBar", "NavigationBar") &&
-                            (bounds.width() >= display.widthPixels * .9 && bounds.height() <= limit && (bounds.top <= 0 || bounds.bottom >= display.heightPixels) ||
-                             bounds.height() >= display.heightPixels * .9 && bounds.width() <= limit && (bounds.left <= 0 || bounds.right >= display.widthPixels))
-                    }
-                val miuiBar = displayBounds != null && SystemBarRegion.miuiNavigation(
-                    CaptureBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                    displayBounds,
-                    navigationBottom, resources.displayMetrics.density, name, miuiSystemOwner,
-                    window.type, window.isActive, window.isFocused)
-                val miuiStatus = displayBounds != null && barInsets != null && SystemBarRegion.miuiStatus(
-                    CaptureBounds(bounds.left, bounds.top, bounds.right, bounds.bottom), displayBounds,
-                    CaptureBounds(barInsets.left, barInsets.top, barInsets.right, barInsets.bottom), name, miuiStatusOwner,
-                    window.type, window.isActive, window.isFocused)
-                val chrome = (window.type == 3 && name == "com.android.systemui" && !window.isActive && !window.isFocused && inBar) || miuiBar || miuiStatus
-                CollectionWindow(window.type, name, chrome)
+                        (bounds.width() >= display.widthPixels * .9 && bounds.height() <= limit && (bounds.top <= 0 || bounds.bottom >= display.heightPixels) ||
+                         bounds.height() >= display.heightPixels * .9 && bounds.width() <= limit && (bounds.left <= 0 || bounds.right >= display.widthPixels))
+                }
+                val imeMask = if (window.type == 2 && !name.isNullOrBlank() && displayBounds != null && !bounds.isEmpty &&
+                    displayBounds.right > displayBounds.left && displayBounds.bottom > displayBounds.top) {
+                    val w = (displayBounds.right - displayBounds.left).toFloat()
+                    val h = (displayBounds.bottom - displayBounds.top).toFloat()
+                    val left = ((bounds.left - displayBounds.left) / w).coerceIn(0f, 1f)
+                    val top = ((bounds.top - displayBounds.top) / h).coerceIn(0f, 1f)
+                    val right = ((bounds.right - displayBounds.left) / w).coerceIn(0f, 1f)
+                    val bottom = ((bounds.bottom - displayBounds.top) / h).coerceIn(0f, 1f)
+                    if (right > left && bottom > top) Mask(left, top, right, bottom) else null
+                } else null
+                CollectionWindow(window.type, name, chrome, systemOwner, imeMask)
             }
             windowCounts = Triple(observed.size, observed.count { it.packageName.isNullOrBlank() || it.type !in 1..3 }, observed.count { it.systemBar })
             val root = rootInActiveWindow
             val foreground = root?.packageName?.toString()
             @Suppress("DEPRECATION") root?.recycle()
-            // Keyboards and system/other overlays may contain private content even when inactive.
+            // Keyboards with verified bounds are auto-masked (and still honor explicit exclusions/rules);
+            // unmasked overlays or unknown surfaces remain fail-closed.
             CollectionWindows.snapshot(observed, foreground)
         } catch (_: Exception) { windowCounts = Triple(0, 0, 0); WindowSnapshot(emptySet(), null, false) }
     }
@@ -179,8 +212,12 @@ class CaptureAccessibilityService : AccessibilityService() {
                         Operations.record(this, OperationKind.CAPTURE_FAILED, Operations.failure(error, EventStage.CAPTURE))
                         stateWorker.execute { settings.status("paused", MoteI18n.text("无障碍采集暂不可用，下一周期重试")) }
                     }
-                    if (shouldSchedule(ready.config)) handler.postDelayed(tick, (nextCapture - android.os.SystemClock.elapsedRealtime()).coerceIn(1000L, 300_000L))
-                    else if (settings.enabled && ready.config.screenCollectionEnabled && ready.config.effectiveMode() == "accessibility")
+                    if (shouldSchedule(ready.config)) {
+                        val intervalMs = ready.config.intervalSeconds * 1000L
+                        fallbackIntervalMs = intervalMs
+                        val delayMs = scheduler.nextDelayMs(android.os.SystemClock.elapsedRealtime(), intervalMs).coerceIn(250L, 300_000L)
+                        handler.postDelayed(tick, delayMs)
+                    } else if (settings.enabled && ready.config.screenCollectionEnabled && ready.config.effectiveMode() == "accessibility")
                         pipeline?.pause(MoteI18n.text("锁屏或熄屏，暂停采集"), OperationReason.LOCKED)
                 }.onFailure { if (!destroyed && owner.active) handler.postDelayed(tick, 1000) }
             }
@@ -201,14 +238,16 @@ class CaptureAccessibilityService : AccessibilityService() {
             return
         }
         systemEntries().show(LocalStatusProducer.get(this).state.value.captureLabel)
-        if (inFlight || android.os.SystemClock.elapsedRealtime() < nextCapture || pipeline!!.isBusy()) return
-        nextCapture = android.os.SystemClock.elapsedRealtime() + config.intervalSeconds * 1000L
+        val now = android.os.SystemClock.elapsedRealtime()
+        val intervalMs = config.intervalSeconds * 1000L
+        fallbackIntervalMs = intervalMs
+        if (inFlight || !scheduler.canSampleNow(now) || pipeline!!.isBusy()) return
+        scheduler.onSampleStarted(now, intervalMs)
         val snapshot = windowSnapshot()
         val mode = CapturePipeline.policy(config, snapshot)
         val restricted = snapshot.packages.count { it in PrivacyRules.exclusions(config.excludedPackages) || (config.collectionRules.apps[it] ?: config.collectionRules.defaultMode) != AppCollectionMode.CONTENT }
         val protected = CapturePipeline.protectedWindow(snapshot)
         val decision = "$windowCounts:$restricted:${snapshot.trustworthy}:${snapshot.foreground != null}:$protected:$mode"
-        val now = android.os.SystemClock.elapsedRealtime()
         if (decision != lastDecision || now - lastDecisionAt >= 60_000) {
             runCatching { SupportEvents.runtime(this).captureDecision(windowCounts.first, windowCounts.second, windowCounts.third, restricted, snapshot.trustworthy, snapshot.foreground != null, protected, mode) }
             lastDecision = decision; lastDecisionAt = now
@@ -248,7 +287,6 @@ class CaptureAccessibilityService : AccessibilityService() {
         val capturePipeline = pipeline!!
         val generation = configurationGeneration
         inFlight = true
-        nextCapture = android.os.SystemClock.elapsedRealtime() + config.intervalSeconds * 1000L
         val at = sample.at
         val observedAtMs = sample.elapsed
         Operations.record(this, OperationKind.CAPTURE_REQUESTED)
@@ -454,7 +492,8 @@ class CaptureAccessibilityService : AccessibilityService() {
     }
     fun stopCapture() {
         handler.removeCallbacks(tick)
-        configurationGeneration++; privacyGeneration.bump(); nextCapture = 0; inFlight = false
+        configurationGeneration++; privacyGeneration.bump(); inFlight = false
+        scheduler.onReset(android.os.SystemClock.elapsedRealtime())
         pageMerge.reset()
         semanticDedupe.reset()
         captureOwner?.closePipeline(pipeline) ?: pipeline?.close()

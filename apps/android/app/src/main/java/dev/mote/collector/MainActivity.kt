@@ -155,6 +155,7 @@ class MainActivity : MoteActivity() {
     private lateinit var maskEditor: MaskEditorView
     private lateinit var http: CheckBox
     private lateinit var projectionMode: CheckBox
+    private lateinit var projectionStandalone: CheckBox
     private lateinit var appDefaultDuration: CheckBox
     private lateinit var appDefaultScreenshots: CheckBox
     private lateinit var appDefaultStructured: CheckBox
@@ -1087,6 +1088,8 @@ class MainActivity : MoteActivity() {
         section(MoteI18n.text("采样与空间"))
         interval = sourcePresetNumber("采集间隔 / 秒", config.intervalSeconds, "30", 5..300, listOf(5, 15, 30, 60, 120, 300))
         projectionMode = sourceCheck("使用投屏模式（只截图，每次需授权）", config.mode == "projection")
+        projectionStandalone = sourceCheck("允许无无障碍独立投屏（支持 Android 14+ 单应用共享）", config.projectionAllowStandaloneFullDisplay)
+        help(MoteI18n.text("独立投屏边界说明"), MoteI18n.text("未开无障碍时无法检测浮窗、通知栏或分屏副窗；已授予使用情况权限时会尽力按前台应用执行排除与白名单，Android 14+ 可在系统弹窗直接选择仅共享单个应用；锁屏、屏幕遮罩与上传审查始终生效。"))
         help(MoteI18n.text("截图模式说明"), MoteI18n.text("默认无障碍采集支持页面字段与截图回退。选择投屏会同时改为只截图，锁屏或应用被系统终止后必须重新授权。Android 10 截图用投屏模式。"))
         section(MoteI18n.text("电量策略"))
         chargingOnly = sourceCheck("仅充电时采集屏幕、活动和媒体", config.chargingOnly)
@@ -1623,6 +1626,7 @@ class MainActivity : MoteActivity() {
             deviceName = checked(name) { name.text.toString().trim().also { require(it.isNotBlank() && it.length <= 128) { MoteI18n.text("填写 1..128 字符的设备名称") } } })
         Page.CAPTURE -> current.copy(
             intervalSeconds = number(interval, 5..300), mode = if (projectionMode.isChecked) "projection" else "accessibility",
+            projectionAllowStandaloneFullDisplay = projectionStandalone.isChecked,
             uiPageMode = "ui_preferred",
             chargingOnly = chargingOnly.isChecked, batteryPauseBelowPct = number(batteryBelow, 0..95),
             mediaCollectionEnabled = mediaCollectionEnabled.isChecked,
@@ -1784,11 +1788,12 @@ class MainActivity : MoteActivity() {
     }
     private fun requestProjectionConsent() {
         val c = loadedConfig
-        if (!CaptureAccessibilityService.connected && AppCollectionRules.parse(c.appCollectionRules).requiresWindowIdentity(PrivacyRules.exclusions(c.excludedPackages), ScopeMode.from(c.screenScopeMode), AppScopePolicy.parsePackages(c.screenWhitelistPackages))) {
+        val standalone = !CaptureAccessibilityService.connected
+        if (standalone && !ProjectionConsent.canRequestWithoutAccessibility(c)) {
             showPage(Page.PERMISSIONS); toast(MoteI18n.text("分级采集须可靠识别窗口，先启用无障碍服务")); return
         }
         val manager = getSystemService(MediaProjectionManager::class.java)
-        val intent = if (Build.VERSION.SDK_INT >= 34) manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay()) else manager.createScreenCaptureIntent()
+        val intent = ProjectionConsent.createIntent(manager, standalone = standalone)
         projectionRequestStamp = c.captureStamp()
         @Suppress("DEPRECATION") startActivityForResult(intent, 100)
     }
@@ -1867,7 +1872,7 @@ class MainActivity : MoteActivity() {
             uiTask.start(MoteI18n.text("正在启用投屏采集…"), MoteComponents.progress(status, read = false), {
                 stamp != null && if (settings.enabled) ConnectionGuard.sync {
                     val c = settings.read()
-                    if (stamp == c.captureStamp() && c.screenCollectionEnabled && c.effectiveMode() == "projection" && c.observesSystem() && !ProjectionService.running) {
+                    if (stamp == c.captureStamp() && c.screenCollectionEnabled && c.effectiveMode() == "projection" && !ProjectionService.running) {
                         startProjection(); true
                     } else false
                 } == true else ConnectionGuard.startCapture(applicationContext, stamp, startProjection)
@@ -1901,7 +1906,7 @@ class MainActivity : MoteActivity() {
                 settings.screenPaused(null)
                 // Applying settings resumes accessibility capture and requests consent for a sole projection source itself.
                 if (!wasEnabled) startConfiguredCapture()
-                else if (next.effectiveMode() == "projection" && next.observesSystem() && !ProjectionService.running) requestProjectionConsent()
+                else if (next.effectiveMode() == "projection" && !ProjectionService.running) requestProjectionConsent()
             }
         }
     }

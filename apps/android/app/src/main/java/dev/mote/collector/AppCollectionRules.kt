@@ -33,6 +33,8 @@ data class AppCollectionRules(val defaultMode: AppCollectionMode, val apps: Map<
     fun allows(windows: WindowSnapshot, excludedPackages: Set<String>, channel: AppCollectionChannel,
                scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()): Boolean {
         if (windows.packages.any { it in excludedPackages }) return false
+        if (windows.imePackages.any { it in excludedPackages }) return false
+        if (windows.imePackages.any { ime -> apps[ime]?.let { !it.allows(channel) } == true }) return false
         if (scopeMode == ScopeMode.WHITELIST) {
             if (!windows.trustworthy || windows.packages.isEmpty() || whitelistPackages.isEmpty()) return false
             if (windows.packages.any { it !in whitelistPackages }) return false
@@ -87,11 +89,38 @@ data class AppCollectionRules(val defaultMode: AppCollectionMode, val apps: Map<
 }
 
 /** All identified visible windows participate, including launchers, keyboards and system surfaces. */
-internal data class CollectionWindow(val type: Int, val packageName: String?, val systemBar: Boolean = false)
+internal data class CollectionWindow(
+    val type: Int,
+    val packageName: String?,
+    val systemBar: Boolean = false,
+    val systemOwner: Boolean = false,
+    val imeMask: Mask? = null
+)
 internal data class CaptureBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
 internal object SystemBarRegion {
     const val MIUI_HOME = "com.miui.home"
     const val MIUI_SYSTEM_UI = "miui.systemui.plugin"
+    /** Generalized OS system chrome rule across AOSP & OEM ROMs (HyperOS / EMUI / ColorOS / OriginOS / OneUI):
+     * requires FLAG_SYSTEM package ownership, TYPE_SYSTEM, inactive & unfocused state, and OS-provided bar geometry. */
+    fun systemChrome(
+        window: CaptureBounds,
+        display: CaptureBounds,
+        insets: CaptureBounds,
+        navigationBottom: Int,
+        density: Float,
+        packageName: String?,
+        systemOwner: Boolean,
+        type: Int,
+        active: Boolean,
+        focused: Boolean
+    ): Boolean {
+        if (packageName.isNullOrBlank() || !systemOwner || type != 3 || active || focused) return false
+        if (contains(window, display, insets)) return true
+        if (navigationBottom <= 0 || !density.isFinite() || density <= 0f) return false
+        val height = window.bottom - window.top
+        return window.left == display.left && window.right == display.right && window.bottom == display.bottom &&
+            window.top >= display.top && height >= navigationBottom && height <= (32 * density).toInt()
+    }
     /** A system-owned OEM status surface is chrome only inside OS-provided bar geometry. */
     fun miuiStatus(window: CaptureBounds, display: CaptureBounds, insets: CaptureBounds,
         packageName: String?, systemOwner: Boolean, type: Int, active: Boolean, focused: Boolean): Boolean =
@@ -119,11 +148,19 @@ internal object SystemBarRegion {
     }
 }
 internal object CollectionWindows {
+    private val knownSystemChromePackages = setOf("com.android.systemui", SystemBarRegion.MIUI_HOME, SystemBarRegion.MIUI_SYSTEM_UI)
     fun snapshot(windows: List<CollectionWindow>, foreground: String?): WindowSnapshot {
-        val contentWindows = windows.filterNot { it.type == 3 && it.packageName in setOf("com.android.systemui", SystemBarRegion.MIUI_HOME, SystemBarRegion.MIUI_SYSTEM_UI) && it.systemBar }
+        val nonChrome = windows.filterNot {
+            it.type == 3 && it.systemBar && (it.systemOwner || it.packageName in knownSystemChromePackages)
+        }
+        val maskedImes = nonChrome.filter { it.type == 2 && !it.packageName.isNullOrBlank() && it.imeMask != null }
+        val contentWindows = nonChrome.filterNot { it.type == 2 && !it.packageName.isNullOrBlank() && it.imeMask != null }
         val packages = contentWindows.mapNotNull { it.packageName }.toSet()
-        val trustworthy = contentWindows.isNotEmpty() && contentWindows.all { it.type in 1..3 && !it.packageName.isNullOrBlank() } &&
+        val imePackages = maskedImes.mapNotNull { it.packageName }.toSet()
+        val imeMasks = maskedImes.mapNotNull { it.imeMask }
+        val allVisibleValid = nonChrome.isNotEmpty() && nonChrome.all { it.type in 1..3 && !it.packageName.isNullOrBlank() }
+        val trustworthy = allVisibleValid && contentWindows.isNotEmpty() &&
             (foreground.isNullOrBlank() || foreground in packages)
-        return WindowSnapshot(packages, foreground, trustworthy)
+        return WindowSnapshot(packages, foreground, trustworthy, imePackages, imeMasks)
     }
 }
