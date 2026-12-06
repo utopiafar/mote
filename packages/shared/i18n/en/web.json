@@ -2949,15 +2949,15 @@
   "未连接模型": "No model connected",
   "没有匹配的消息": "No matching messages",
   "没连上": "Not connected",
-  "搜索技能": "Search skills",
+  "搜索扩展": "Search extensions",
   "加载失败": "Failed to load",
   "固定到侧栏": "Pin to sidebar",
   "取消固定": "Unpin",
   "例行": "Routines",
   "第三方": "Third-party",
   "还没有例行。": "No routines yet.",
-  "没有匹配的技能。": "No matching skills.",
-  "返回技能": "Back to skills",
+  "没有匹配的扩展。": "No matching extensions.",
+  "返回扩展": "Back to extensions",
   "诊断": "Diagnostics",
   "目前没有后台活动": "No background activity",
   "目前没有处理任务": "No processing tasks",
@@ -3093,5 +3093,6 @@
   "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Choose “Model default” to keep the local CLI default; actual support depends on the selected model.",
   "本机 CLI 内部管理单次生成请求，此项不适用。": "The local CLI manages individual model generation requests internally; this setting does not apply.",
   "本机 CLI 管理输出；Agent 总运行超时 {0}": "Managed by local CLI; total Agent timeout {0}",
-  "请先选择已启用的本机 CLI 插件实例。": "Select an enabled local CLI plugin instance first."
+  "请先选择已启用的本机 CLI 插件实例。": "Select an enabled local CLI plugin instance first.",
+  "插件与连接器": "Plugins & connectors"
 }

@@ -251,3 +251,60 @@ test('skills page polls at 15s when settled and accelerates to 3s while a build 
  await act(async()=>{t.mock.timers.tick(3000);await flush();await flush();});
  assert.equal(fixture.count('/api/plugins'),afterSettledPoll+1,'starting build accelerates polling to 3s');
 });
+
+test('superseded disabled digests of the same logical package collapse to the active plugin row with runtime label',async t=>{
+ const olderPkg:PluginPackageView={id:'mote.official.qoder-cli@1111111111111111',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'1111111111111111111111111111111111111111',digest:'1'.repeat(64)},runtime:'service',state:'installed',desired:false,observed:'installed',issues:[],instanceIds:['old-qoder-inst'],allowedActions:['configure','uninstall']};
+ const olderInst:PluginInstanceView={id:'old-qoder-inst',packageId:olderPkg.id,name:'本机 Qoder CLI',revision:8,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:false,observed:'stopped',issues:[],allowedActions:['configure','check','enable']};
+ const activePkg:PluginPackageView={id:'mote.official.qoder-cli@2222222222222222',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'2222222222222222222222222222222222222222',digest:'2'.repeat(64)},runtime:'service',state:'installed',desired:true,observed:'installed',issues:[],instanceIds:['new-qoder-inst'],allowedActions:['configure']};
+ const activeInst:PluginInstanceView={id:'new-qoder-inst',packageId:activePkg.id,name:'本机 Qoder CLI',revision:5,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:true,observed:'ready',issues:[],allowedActions:['configure','check','disable']};
+ const fixture=generatedApi();
+ fixture.initial.plugins.packages=[olderPkg,activePkg];
+ fixture.initial.plugins.instances=[olderInst,activeInst];
+ const {element}=await mount(t,fixture.api);
+ assert.equal(element.querySelector('h1')!.textContent,'扩展');
+ assert.equal(element.querySelector('.skills-panel-head h2')!.textContent,'插件与连接器');
+ const qoderRows=[...element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
+ assert.equal(qoderRows.length,1,'disabled older digest is collapsed when an active digest of the same package exists');
+ assert.equal(qoderRows[0]!.getAttribute('data-skill-id'),'package:'+activePkg.id);
+ assert.equal(qoderRows[0]!.getAttribute('data-skill-state'),'enabled');
+ assert.match(qoderRows[0]!.textContent!,/推理插件/);
+});
+
+test('two simultaneously enabled digests expand disambiguator prefix when 7-char prefixes collide',async t=>{
+ const firstPkg:PluginPackageView={id:'mote.official.qoder-cli@1111111a',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'aaaaaaa1'.padEnd(40,'0'),digest:'1111111a'.padEnd(64,'0')},runtime:'service',state:'installed',desired:true,observed:'installed',issues:[],instanceIds:['first-qoder-inst'],allowedActions:['configure']};
+ const firstInst:PluginInstanceView={id:'first-qoder-inst',packageId:firstPkg.id,name:'本机 Qoder CLI',revision:2,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:true,observed:'ready',issues:[],allowedActions:['configure','check','disable']};
+ const secondPkg:PluginPackageView={id:'mote.official.qoder-cli@1111111b',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'aaaaaaa2'.padEnd(40,'0'),digest:'1111111b'.padEnd(64,'0')},runtime:'service',state:'installed',desired:true,observed:'installed',issues:[],instanceIds:['second-qoder-inst'],allowedActions:['configure']};
+ const secondInst:PluginInstanceView={id:'second-qoder-inst',packageId:secondPkg.id,name:'本机 Qoder CLI',revision:3,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:true,observed:'ready',issues:[],allowedActions:['configure','check','disable']};
+ const fixture=generatedApi();
+ fixture.initial.plugins.packages=[firstPkg,secondPkg];
+ fixture.initial.plugins.instances=[firstInst,secondInst];
+ const {element}=await mount(t,fixture.api);
+ const qoderRows=[...element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
+ assert.equal(qoderRows.length,2,'both active digests remain visible until one is disabled');
+ assert.match(qoderRows[0]!.textContent!,/aaaaaaa1/);
+ assert.match(qoderRows[1]!.textContent!,/aaaaaaa2/);
+});
+
+test('failed replacement keeps installed rollback build visible and draining predecessor stays visible alongside active replacement',async t=>{
+ const installedOld:PluginPackageView={id:'mote.official.qoder-cli@11111111',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'1'.repeat(40),digest:'1'.repeat(64)},runtime:'service',state:'installed',desired:false,observed:'installed',issues:[],instanceIds:['old-inst'],allowedActions:['configure','uninstall']};
+ const installedOldInst:PluginInstanceView={id:'old-inst',packageId:installedOld.id,name:'本机 Qoder CLI',revision:2,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:false,observed:'disabled',issues:[],allowedActions:['configure','check','enable']};
+ const failedNew:PluginPackageView={id:'mote.official.qoder-cli@22222222',name:'本机 Qoder CLI',version:'0.1.0',source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'2'.repeat(40),digest:'2'.repeat(64)},runtime:'service',state:'failed',desired:false,observed:'failed',issues:['plugin_install_failed'],instanceIds:[],allowedActions:['uninstall']};
+ const f1=generatedApi();
+ f1.initial.plugins.packages=[installedOld,failedNew];
+ f1.initial.plugins.instances=[installedOldInst];
+ const mounted1=await mount(t,f1.api);
+ const rollbackRows=[...mounted1.element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
+ assert.equal(rollbackRows.length,2,'a failed replacement never hides the installed rollback predecessor');
+ assert.equal(rollbackRows[0]!.getAttribute('data-skill-id'),'package:'+installedOld.id);
+ assert.equal(rollbackRows[1]!.getAttribute('data-skill-id'),'package:'+failedNew.id);
+
+ const drainingOldInst:PluginInstanceView={...installedOldInst,observed:'draining',issues:['Active sync retains this instance'],allowedActions:[]};
+ const activeNew:PluginPackageView={...failedNew,state:'installed',desired:true,observed:'installed',issues:[],instanceIds:['new-inst'],allowedActions:['configure']};
+ const activeNewInst:PluginInstanceView={id:'new-inst',packageId:activeNew.id,name:'本机 Qoder CLI',revision:3,scope:'default',configurationSchema:[],configuration:{},secretStatus:{},capabilities:[{id:'agent.runtime',state:'verified'}],desired:true,observed:'ready',issues:[],allowedActions:['configure','check','disable']};
+ const f2=generatedApi();
+ f2.initial.plugins.packages=[installedOld,activeNew];
+ f2.initial.plugins.instances=[drainingOldInst,activeNewInst];
+ const mounted2=await mount(t,f2.api);
+ const drainingRows=[...mounted2.element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
+ assert.equal(drainingRows.length,2,'a draining predecessor stays visible alongside the active replacement');
+});
