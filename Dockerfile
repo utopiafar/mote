@@ -36,11 +36,8 @@ ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_
 # Deployment/import code and public contracts stay available without installing
 # optional inference environments or third-party connector CLI binaries.
 COPY \
-  scripts/backup.ts \
-  scripts/backup-schedule.mjs \
   scripts/central-runner.mjs \
   scripts/connector-runtime.mjs \
-  scripts/decrypt-legacy-vault.mjs \
   scripts/deployment-contract.mjs \
   scripts/docker-cli-entry.mjs \
   scripts/docker-media.mjs \
@@ -61,6 +58,11 @@ COPY \
   scripts/update-private.mjs \
   scripts/update-release.mjs \
   ./scripts/
+COPY \
+  ops/backup.ts \
+  ops/backup-schedule.mjs \
+  ops/decrypt-legacy-vault.mjs \
+  ./ops/
 COPY \
   workers/funasr-models.json \
   workers/mote_asr_contract.py \
@@ -132,9 +134,6 @@ COPY --from=docker-client /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-client /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY --from=production-deps /app/node_modules/yaml ./node_modules/yaml
 COPY \
-  scripts/backup.ts \
-  scripts/backup-schedule.mjs \
-  scripts/decrypt-legacy-vault.mjs \
   scripts/deployment-contract.mjs \
   scripts/docker-cli-entry.mjs \
   scripts/docker-media.mjs \
@@ -150,6 +149,11 @@ COPY \
   scripts/update-private.mjs \
   scripts/update-release.mjs \
   ./scripts/
+COPY \
+  ops/backup.ts \
+  ops/backup-schedule.mjs \
+  ops/decrypt-legacy-vault.mjs \
+  ./ops/
 COPY compose*.yaml ./
 COPY deploy/empty.env ./deploy/empty.env
 COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts

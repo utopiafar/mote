@@ -8,9 +8,9 @@ import test from 'node:test';
 function cliFixture(t,checkout='Application Support # % ? 中文'){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-reset-cli-')));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
-  const script=join(checkout,'scripts','reset-mvp-vault.mjs');
+  const script=join(checkout,'ops','reset-mvp-vault.mjs');
   mkdirSync(dirname(join(root,script)),{recursive:true});
-  copyFileSync(new URL('../reset-mvp-vault.mjs',import.meta.url),join(root,script));
+  copyFileSync(new URL('../../ops/reset-mvp-vault.mjs',import.meta.url),join(root,script));
   const directory=join(root,'vault data # % ? 中文');
   const evidence=['mote.sqlite','mote.sqlite-wal','mote.sqlite-shm','mote.sqlite-journal','blobs/item','files/item','source-archive/item','imports/item','import-uploads/item','model-settings.json','file-processing.json'];
   const preserved=['access-token','content-key','connectors/client-connections.json','connectors/remote-account.json','logs/item','media-models/item','unrelated.txt'];

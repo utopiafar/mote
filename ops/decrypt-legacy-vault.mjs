@@ -19,7 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { LEGACY_ENCRYPTED_COLUMNS, hasLegacyEncryptedSqliteState } from '../apps/server/src/legacy-encryption-check.mjs';
 
-const USAGE = 'Stop the central server first. Usage: node scripts/decrypt-legacy-vault.mjs --data <dataDir> [--key <64-hex>] [--dry-run]';
+const USAGE = 'Stop the central server first. Usage: node ops/decrypt-legacy-vault.mjs --data <dataDir> [--key <64-hex>] [--dry-run]';
 
 /** Managed subdirectories that stored flat/nested `.aes` content chunks or batches. */
 const MANAGED_CONTENT_ROOTS = [

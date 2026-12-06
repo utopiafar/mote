@@ -145,7 +145,7 @@ exit "$check_status"
 For an explicitly selected backup scheduling check, build Central and run the small generated-profile contract:
 
 ```sh
-node --test --test-concurrency=1 --test-timeout=120000 scripts/backup-schedule.test.mjs
+node --test --test-concurrency=1 --test-timeout=120000 ops/backup-schedule.test.mjs
 # Select already built local images; this driver performs no build or pull.
 node scripts/test-backup-schedule-container.mjs --image LOCAL_CORE_IMAGE --cli LOCAL_DEPLOY_CLI_IMAGE --evidence /absolute/private/result.json
 ```

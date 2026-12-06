@@ -489,7 +489,7 @@ export async function backupProfile(p, out, { instance } = {}) {
       // A stopped container's PID namespace is unrelated to host PIDs. Remove only the copied lock.
       await rm(join(stage, 'server.pid'), { force: true }); source = stage;
     }
-    await execute(process.execPath, [join(repository, 'scripts/backup.ts'), '--data', source, '--out', destination,'--profile-lock',join(await realpath(p.directory),'lifecycle.lock'),...(instance?['--mote-backup-instance='+instance]:[])], { env: isolatedEnvironment(p,{...(process.env.MOTE_DEPLOY_DOCKER_CLI==='1'?{MOTE_DEPLOY_DOCKER_CLI:'1'}:{})}) });
+    await execute(process.execPath, [join(repository, 'ops/backup.ts'), '--data', source, '--out', destination,'--profile-lock',join(await realpath(p.directory),'lifecycle.lock'),...(instance?['--mote-backup-instance='+instance]:[])], { env: isolatedEnvironment(p,{...(process.env.MOTE_DEPLOY_DOCKER_CLI==='1'?{MOTE_DEPLOY_DOCKER_CLI:'1'}:{})}) });
     return destination;
   } finally { if (stage) await rm(stage, { recursive: true, force: true }); }
 }

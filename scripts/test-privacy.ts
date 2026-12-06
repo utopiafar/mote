@@ -75,7 +75,7 @@ const model = createServer(async (req, res) => {
 
 function launch(base: string, port: number): { child: ChildProcess; output: () => string } {
   let output = '';
-  const child = spawn(process.execPath, ['--import', loader, join(project, 'scripts/privacy-gateway.ts')], {
+  const child = spawn(process.execPath, ['--import', loader, join(project, 'ops/privacy-gateway.ts')], {
     cwd: scratch, // Select only generated YAML, without ambient project configuration.
     env: { ...inheritedEnv, MOTE_CONFIG_FILE: fixtureConfig, MOTE_PRIVACY_MODEL: 'synthetic-vision-fixture', MOTE_PRIVACY_BASE_URL: base,
       MOTE_PRIVACY_PORT: String(port), MOTE_PRIVACY_API_KEY: '', MOTE_PRIVACY_POLICY: 'Mask only generated fixture regions.' },

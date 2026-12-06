@@ -19,7 +19,7 @@ import {ExecutionEngine} from '../src/execution-engine.js';
 import {Operations} from '../src/operations.js';
 import {InsightRuns} from '../src/insight-runs.js';
 import {restoreProfile,verifiedBackup,repository} from '../../../scripts/profile-lib.mjs';
-const backupScript=fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url));
+const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
 const takeBackup=(source:string,out:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',out],{stdio:'pipe'});
 const empty=()=>({answer:JSON.stringify({memories:[]}),citations:[],trace:[],runId:randomUUID()});
 

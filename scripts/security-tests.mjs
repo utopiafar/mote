@@ -31,7 +31,7 @@ async function currentAsset(source,hash,parts,suffixes=parts.map(()=>'.plain')){
   for(const [index,bytes] of parts.entries())await writeFile(join(source,'files','objects',hash,index+suffixes[index]),bytes);
   const db=new DatabaseSync(join(source,'mote.sqlite'));try{db.prepare("INSERT INTO assets VALUES(?,?,'chunks')").run(hash,parts.length);db.prepare('INSERT INTO asset_references VALUES(?,?)').run('generated-'+hash,hash);}finally{db.close();}
 }
-const backup = (source, out) => run(process.execPath, [join(repository, 'scripts/backup.ts'), '--data', source, '--out', out], { timeout: 15000 });
+const backup = (source, out) => run(process.execPath, [join(repository, 'ops/backup.ts'), '--data', source, '--out', out], { timeout: 15000 });
 
 test('backup makes private files and preserves only the database and ordinary referenced chunks', async () => fixture(async directory => {
   const { source, hash } = await vault(directory), out = join(directory, 'snapshot');

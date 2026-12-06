@@ -7,8 +7,8 @@ import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
-import {initializeFixture,cli,request,note,capture} from './profile-fixtures.mjs';
-import {repository,profilePaths,loadProfile,atomicJson,nativeIdentity,prepareBackupRestore} from './profile-lib.mjs';
+import {initializeFixture,cli,request,note,capture} from '../scripts/profile-fixtures.mjs';
+import {repository,profilePaths,loadProfile,atomicJson,nativeIdentity,prepareBackupRestore} from '../scripts/profile-lib.mjs';
 import {configureBackupSchedule,runDueBackup} from './backup-schedule.mjs';
 
 const json=result=>JSON.parse(result.stdout.trim().split('\n').at(-1));
@@ -72,7 +72,7 @@ test('SCHEDULE: actual restart failure cannot advance away from recovery; retry 
 
 test('SCHEDULE: real lifecycle contention and killed owner retain recovery without creating two completed backups', {timeout:120000},async t=>{
  const {p}=await fixture(t,{running:true});await configureBackupSchedule(p,{enabled:true});
- const script=`import{runDueBackup}from${JSON.stringify(pathToFileURL(join(repository,'scripts/backup-schedule.mjs')).href)};await runDueBackup(${JSON.stringify(profilePaths(p.profile,p.home))},{onStage:async e=>{if(e.phase==='copying'){console.log('GENERATED_COPY_HOLD');await new Promise(()=>{setInterval(()=>{},1000);});}}});`;
+ const script=`import{runDueBackup}from${JSON.stringify(pathToFileURL(join(repository,'ops/backup-schedule.mjs')).href)};await runDueBackup(${JSON.stringify(profilePaths(p.profile,p.home))},{onStage:async e=>{if(e.phase==='copying'){console.log('GENERATED_COPY_HOLD');await new Promise(()=>{setInterval(()=>{},1000);});}}});`;
  const child=spawn(process.execPath,['--input-type=module','-e',script],{stdio:['ignore','pipe','pipe']});t.after(()=>child.kill('SIGKILL'));
  await awaitLine(child,'GENERATED_COPY_HOLD');assert.equal((await nativeIdentity(p)).running,false);
  assert.match((await schedule(p,'run-due',[],{fail:true})).stderr,/Another profile command/);

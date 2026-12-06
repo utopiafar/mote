@@ -60,7 +60,7 @@ test('current backup restores a durable query and never repeats its completed an
  let node=await buildApp(config(source),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{entered=true;await new Promise(resolve=>input.signal!.addEventListener('abort',resolve,{once:true}));throw input.signal!.reason;}}});
  t.after(async()=>{await node.app.close();rmSync(root,{recursive:true,force:true});});
  const accepted=await node.app.inject({method:'POST',url:'/api/query-runs',headers:{authorization:'Bearer generated-mvp-owner'},payload:{id,input:{question:'Generated saved question'}}});assert.equal(accepted.statusCode,202,accepted.body);await until(()=>entered);
- await node.app.close();execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('../../../scripts/backup.ts',import.meta.url)),'--data',source,'--out',backup],{stdio:'pipe'});
+ await node.app.close();execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url)),'--data',source,'--out',backup],{stdio:'pipe'});
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'missing-process')},backup);
  const agent:QueryAgent={configured:true,close:async()=>{},query:async()=>{calls++;return result();}};
  node=await buildApp(config(target),{agent,backgroundWorker:false});await until(()=>node.queryRuns.get(id).status==='completed');

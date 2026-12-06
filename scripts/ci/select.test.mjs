@@ -38,6 +38,7 @@ test('new plugin API/host paths select their real consumers without all-light fa
   assert.deepEqual(hostTasks, ['tooling', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
   assert.ok(!hostTasks.some(task => /benchmark|scale|recovery/.test(task)));
   assert.deepEqual(changed('workers/transcription-server.py'), { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
+  assert.deepEqual(changed('ops/backup.ts'), { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
 });
 test('unknown scripts fall back conservatively to all scopes', () => {
   for (const path of ['scripts/test-web-login.cjs.bak', 'scripts/test-web-login-other.cjs', 'scripts/test-web-unknown.cjs']) {

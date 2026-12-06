@@ -233,7 +233,7 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   if (resolved.storage && typeof resolved.storage === 'object' && !Array.isArray(resolved.storage)) {
     const rawStorage = resolved.storage as Record<string, unknown>;
     if (rawStorage.contentEncryptionEnabled === true) {
-      throw new ConfigError('storage.contentEncryptionEnabled', 'Application-layer content encryption has been removed. Run node scripts/decrypt-legacy-vault.mjs --data <dataDir>, then remove contentEncryptionEnabled and dataKey from mote.yaml');
+      throw new ConfigError('storage.contentEncryptionEnabled', 'Application-layer content encryption has been removed. Run node ops/decrypt-legacy-vault.mjs --data <dataDir>, then remove contentEncryptionEnabled and dataKey from mote.yaml');
     }
     if ('contentEncryptionEnabled' in rawStorage || 'dataKey' in rawStorage) {
       const { contentEncryptionEnabled: _enc, dataKey: _key, ...cleanStorage } = rawStorage;

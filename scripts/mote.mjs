@@ -52,7 +52,7 @@ async function main() {
   if (Number(process.versions.node.split('.')[0]) < 24) throw Error('Node.js 24 or newer is required');
   if(command==='backup-schedule'){
     if(positionals.length!==2||tail.length)throw Error('backup-schedule requires one action and named options');
-    const {runBackupSchedule}=await import('./backup-schedule.mjs');
+    const {runBackupSchedule}=await import('../ops/backup-schedule.mjs');
     await runBackupSchedule(profilePaths(values.profile,values.home),positionals[1],values,print);return;
   }
   if (positionals.length > 1) throw Error('Unexpected arguments; use -- before exec/compose arguments');

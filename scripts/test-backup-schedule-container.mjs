@@ -22,13 +22,13 @@ const before=await inventory(),evidence={before,core:selected.image,cli:selected
 const json=result=>JSON.parse(result.stdout.trim().split('\n').at(-1));
 let cleanupFailure,testFailure;
 try{
- const files=['scripts/backup-schedule.mjs','scripts/profile-lib.mjs','scripts/backup.ts','scripts/plugin-memory-backup.mjs','scripts/update-deploy.mjs','scripts/mote.mjs','scripts/mote-options.mjs','scripts/docker-cli-entry.mjs'];
+ const files=['ops/backup-schedule.mjs','scripts/profile-lib.mjs','ops/backup.ts','scripts/plugin-memory-backup.mjs','scripts/update-deploy.mjs','scripts/mote.mjs','scripts/mote-options.mjs','scripts/docker-cli-entry.mjs'];
  const probe=`const fs=require('node:fs'),crypto=require('node:crypto');console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(files)}.map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync('/app/'+p)).digest('hex')]))));`;
  const actual=JSON.parse(await docker(['run','--rm','--network','none','--entrypoint','node',values.cli,'-e',probe]));
  for(const file of files){const expected=createHash('sha256').update(await readFile(join(repository,file))).digest('hex');assert.equal(actual[file],expected,file+' must be the current source inside the actual CLI image');evidence.scriptHashes[file]=expected;}
  const bin=join(root,'host-bin');await mkdir(bin);for(const name of ['docker','id','stat','uname','mkdir','dirname']){const found=await command('/bin/sh',['-c','command -v "$1"','fixture',name]);assert.equal(found.code,0);await symlink(found.stdout.trim(),join(bin,name));}
  const context=await docker(['context','show']),env={PATH:bin,LC_ALL:'C',DOCKER_CONTEXT:context,MOTE_DEPLOY_CLI_IMAGE:values.cli};
- const run=async(action,args=[],fail=false)=>{const r=await command(join(repository,'scripts/mote-docker'),[action,'--profile',profile,'--home',home,...args],{env,timeoutMs:120000});if(fail)assert.notEqual(r.code,0);else assert.equal(r.code,0,r.stderr);return r;};
+ const run=async(action,args=[],fail=false)=>{const r=await command(join(repository,'ops/mote-docker'),[action,'--profile',profile,'--home',home,...args],{env,timeoutMs:120000});if(fail)assert.notEqual(r.code,0);else assert.equal(r.code,0,r.stderr);return r;};
  const schedule=(action,args=[],fail=false)=>run('backup-schedule',[action,...args],fail);
  assert.notEqual((await command('/bin/sh',['-c','command -v node || command -v npm'],{env:{PATH:bin}})).code,0);
  await run('init',['--port',String(await freePort()),'--image',values.image]);p=await loadProfile(paths);
@@ -51,7 +51,7 @@ try{
  // The offline check kept the explicitly selected core image and stopped data.
  await run('start');await schedule('configure',['--enable']);
  const socket=JSON.parse(await docker(['context','inspect',context,'--format','{{json .Endpoints.docker.Host}}'])).replace(/^unix:\/\//,''),security=JSON.parse(await docker(['info','--format','{{json .SecurityOptions}}'])),user=security.includes('name=rootless')?'0:0':`${process.getuid()}:${process.getgid()}`;
- const script=`import{profilePaths}from'/app/scripts/profile-lib.mjs';import{runDueBackup}from'/app/scripts/backup-schedule.mjs';await runDueBackup(profilePaths(process.argv[1],process.argv[2]),{onStage:async e=>{if(e.phase==='copying'){console.log('GENERATED_DOCKER_COPY_HOLD');await new Promise(()=>{setInterval(()=>{},1000);});}}});`;
+ const script=`import{profilePaths}from'/app/scripts/profile-lib.mjs';import{runDueBackup}from'/app/ops/backup-schedule.mjs';await runDueBackup(profilePaths(process.argv[1],process.argv[2]),{onStage:async e=>{if(e.phase==='copying'){console.log('GENERATED_DOCKER_COPY_HOLD');await new Promise(()=>{setInterval(()=>{},1000);});}}});`;
  await docker(['run','--detach','--name',holder,'--network','none','--user',user,'--group-add',String((await stat(socket)).gid),'--group-add','0','--mount',`type=bind,source=${socket},target=/var/run/docker.sock`,'--mount',`type=bind,source=${home},target=${home}`,'--env','DOCKER_HOST=unix:///var/run/docker.sock','--env','MOTE_DEPLOY_DOCKER_CLI=1','--entrypoint','node',values.cli,'--input-type=module','-e',script,profile,home]);
  const deadline=Date.now()+30000;let held=false;while(Date.now()<deadline){const logs=await docker(['logs',holder]);if(logs.includes('GENERATED_DOCKER_COPY_HOLD')){held=true;break;}await new Promise(r=>setTimeout(r,100));}assert.ok(held,'Actual CLI container holds the persisted stopped intent');
  assert.match((await schedule('run-due',[],true)).stderr,/Another profile command/);await docker(['rm','--force',holder]);
@@ -63,7 +63,7 @@ try{
 }finally{
  const holderId=await docker(['ps','--all','--quiet','--filter','name=^/'+holder+'$']);if(holderId)await docker(['rm','--force',holder]);
  if(p){
-  const down=await command(join(repository,'scripts/mote-docker'),['compose','--profile',profile,'--home',home,'--','down','--remove-orphans'],{env:{MOTE_DEPLOY_CLI_IMAGE:values.cli},timeoutMs:120000});if(down.code!==0)cleanupFailure=Error('Owned Compose cleanup failed');
+  const down=await command(join(repository,'ops/mote-docker'),['compose','--profile',profile,'--home',home,'--','down','--remove-orphans'],{env:{MOTE_DEPLOY_CLI_IMAGE:values.cli},timeoutMs:120000});if(down.code!==0)cleanupFailure=Error('Owned Compose cleanup failed');
   const remaining=(await docker(['ps','--all','--quiet','--filter','label=com.docker.compose.project='+p.project])).split('\n').filter(Boolean);if(remaining.length)await docker(['rm','--force',...remaining]);
   for(const volume of [p.meta.volume,p.meta.modelsVolume]){assert.ok(volume.startsWith(p.project+'-'));const exists=await docker(['volume','ls','--quiet','--filter','name=^'+volume+'$']);if(exists)await docker(['volume','rm',volume]);}
   const networks=(await docker(['network','ls','--quiet','--filter','label=com.docker.compose.project='+p.project])).split('\n').filter(Boolean);
