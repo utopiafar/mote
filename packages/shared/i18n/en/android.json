@@ -1980,5 +1980,9 @@
   "通知范围：白名单（仅采集以下应用）": "Notification scope: Whitelist (collect listed apps only)",
   "媒体范围：黑名单（排除以下应用）": "Media scope: Blacklist (exclude listed apps)",
   "媒体范围：白名单（仅采集以下应用）": "Media scope: Whitelist (collect listed apps only)",
-  "通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。": "Notifications and device events can be enabled independently via the system notification listener and uploaded per your sync policy. Notification text and blacklist/whitelist scope are independent of screen capture; turning off text records event metadata only. Android may redact sensitive content; screen-off is not the same as locked."
+  "通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。": "Notifications and device events can be enabled independently via the system notification listener and uploaded per your sync policy. Notification text and blacklist/whitelist scope are independent of screen capture; turning off text records event metadata only. Android may redact sensitive content; screen-off is not the same as locked.",
+  "允许无无障碍独立投屏（支持 Android 14+ 单应用共享）": "Allow standalone projection without Accessibility (supports Android 14+ single-app sharing)",
+  "独立投屏边界说明": "Standalone projection boundaries",
+  "未开无障碍时无法检测浮窗、通知栏或分屏副窗；已授予使用情况权限时会尽力按前台应用执行排除与白名单，Android 14+ 可在系统弹窗直接选择仅共享单个应用；锁屏、屏幕遮罩与上传审查始终生效。": "Without Accessibility, floating overlays, notification shades, and split-screen secondary windows cannot be detected. When Usage Access is granted, exclusions and allowlists are enforced best-effort for the foreground app; on Android 14+, you can choose to share a single app in the system prompt. Lock screen, screen masks, and upload review remain active.",
+  "继续投屏": "Resume projection"
 }

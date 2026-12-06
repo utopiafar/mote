@@ -55,6 +55,7 @@ object ConfigurationArchive {
             .put("mediaScopeMode", c.mediaScopeMode)
             .put("mediaPackages", c.mediaPackages)
             .put("mediaContentLevel", c.mediaContentLevel)
+            .put("projectionAllowStandaloneFullDisplay", c.projectionAllowStandaloneFullDisplay)
 
         if (includeToken) settings.put("token", c.token)
         return JSONObject().put("format", "mote-android-settings").put("version", 2).put("settings", settings).toString(2)
@@ -119,6 +120,7 @@ object ConfigurationArchive {
             mediaScopeMode = string(values, "mediaScopeMode", current.mediaScopeMode),
             mediaPackages = string(values, "mediaPackages", current.mediaPackages),
             mediaContentLevel = string(values, "mediaContentLevel", current.mediaContentLevel),
+            projectionAllowStandaloneFullDisplay = boolean(values, "projectionAllowStandaloneFullDisplay", current.projectionAllowStandaloneFullDisplay),
             token = string(values, "token", if (nextServer == current.server) current.token else "")
         ).let { decoded ->
             val legacyPolicyChanged = !LegacyPolicyMigration.hasExplicitPolicyFields(values) &&
@@ -137,5 +139,5 @@ object ConfigurationArchive {
     private fun int(j: JSONObject, key: String, fallback: Int): Int {
         val n = long(j, key, fallback.toLong()); require(n in Int.MIN_VALUE..Int.MAX_VALUE); return n.toInt()
     }
-    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel")
+    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel", "projectionAllowStandaloneFullDisplay")
 }

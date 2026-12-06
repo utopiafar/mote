@@ -1980,5 +1980,9 @@
   "通知范围：白名单（仅采集以下应用）": "Portée notifications : liste blanche (collecter uniquement ces applications)",
   "媒体范围：黑名单（排除以下应用）": "Portée médias : liste noire (exclure ces applications)",
   "媒体范围：白名单（仅采集以下应用）": "Portée médias : liste blanche (collecter uniquement ces applications)",
-  "通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。": "Les notifications et événements système peuvent être activés indépendamment via le service de notifications et synchronisés selon votre politique. Le texte et la portée liste noire/blanche sont indépendants de la capture d'écran ; sans texte, seules les métadonnées sont enregistrées. Le système peut masquer le contenu sensible ; écran éteint ne signifie pas verrouillé."
+  "通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。": "Les notifications et événements système peuvent être activés indépendamment via le service de notifications et synchronisés selon votre politique. Le texte et la portée liste noire/blanche sont indépendants de la capture d'écran ; sans texte, seules les métadonnées sont enregistrées. Le système peut masquer le contenu sensible ; écran éteint ne signifie pas verrouillé.",
+  "允许无无障碍独立投屏（支持 Android 14+ 单应用共享）": "Autoriser la projection autonome sans Accessibilité (partage d’une seule app Android 14+)",
+  "独立投屏边界说明": "Limites de la projection autonome",
+  "未开无障碍时无法检测浮窗、通知栏或分屏副窗；已授予使用情况权限时会尽力按前台应用执行排除与白名单，Android 14+ 可在系统弹窗直接选择仅共享单个应用；锁屏、屏幕遮罩与上传审查始终生效。": "Sans Accessibilité, les fenêtres flottantes, le panneau de notifications et la fenêtre secondaire en écran partagé ne peuvent pas être détectés. Avec l’accès à l’utilisation, les exclusions et listes autorisées s’appliquent au mieux à l’app au premier plan ; sur Android 14+, vous pouvez choisir une seule app dans la boîte système. L’écran verrouillé, les masques et la révision restent actifs.",
+  "继续投屏": "Reprendre la projection"
 }

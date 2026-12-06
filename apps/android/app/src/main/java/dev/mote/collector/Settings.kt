@@ -33,7 +33,8 @@ data class CollectorConfig(
     val notificationContentLevel: String = ContentLevel.CONTENT.wire,
     val mediaScopeMode: String = ScopeMode.BLACKLIST.wire,
     val mediaPackages: String = "",
-    val mediaContentLevel: String = ContentLevel.CONTENT.wire
+    val mediaContentLevel: String = ContentLevel.CONTENT.wire,
+    val projectionAllowStandaloneFullDisplay: Boolean = false
 ) {
     /** Sending pause never changes screen/media/privacy authorization or an in-flight capture. */
     fun captureStamp() = SourceRules.hash(copy(syncPaused = false).toString())
@@ -148,7 +149,8 @@ class Settings(private val context: Context) {
         notificationContentLevel = prefs.getString("notificationContentLevel", ContentLevel.CONTENT.wire)!!,
         mediaScopeMode = prefs.getString("mediaScopeMode", ScopeMode.BLACKLIST.wire)!!,
         mediaPackages = prefs.getString("mediaPackages", "")!!,
-        mediaContentLevel = prefs.getString("mediaContentLevel", ContentLevel.CONTENT.wire)!!
+        mediaContentLevel = prefs.getString("mediaContentLevel", ContentLevel.CONTENT.wire)!!,
+        projectionAllowStandaloneFullDisplay = prefs.getBoolean("projectionAllowStandaloneFullDisplay", false)
     )
         val needsMigration = prefs.contains("configurationFormat") && (storedFormat < CONFIGURATION_FORMAT_VERSION || !hasMigration || rawConfig.policyMigrationVersion < LegacyPolicyMigration.CURRENT_VERSION)
         val config = if (!prefs.contains("configurationFormat")) {
@@ -203,7 +205,8 @@ class Settings(private val context: Context) {
         "notificationContentLevel" to c.notificationContentLevel,
         "mediaScopeMode" to c.mediaScopeMode,
         "mediaPackages" to c.mediaPackages,
-        "mediaContentLevel" to c.mediaContentLevel
+        "mediaContentLevel" to c.mediaContentLevel,
+        "projectionAllowStandaloneFullDisplay" to c.projectionAllowStandaloneFullDisplay
     )
     private fun configurationValues(c: CollectorConfig, origin: String): Map<String, Any> = mapOf(
             "configurationFormat" to CONFIGURATION_FORMAT_VERSION, "authSignedOut" to c.authSignedOut, "authExpiresAt" to c.authExpiresAt, "authProcess" to c.authProcess,
@@ -320,7 +323,8 @@ class Settings(private val context: Context) {
             "screenScopeMode", "screenWhitelistPackages",
             "durationCollectionEnabled", "durationScopeMode", "durationPackages",
             "notificationScopeMode", "notificationPackages", "notificationContentLevel",
-            "mediaScopeMode", "mediaPackages", "mediaContentLevel"
+            "mediaScopeMode", "mediaPackages", "mediaContentLevel",
+            "projectionAllowStandaloneFullDisplay"
         )
 
     }
