@@ -346,3 +346,230 @@ test('the former fixed repository and tag now install through the same third-par
   assert.ok(requested.some(url => url.endsWith('/releases/latest')), 'omitted tags resolve latest, never a hardcoded release');
   assert.ok(requested.every(url => !url.includes('/releases/tags/')), 'no legacy tag default remains');
 });
+
+test('upgrading to a new digest auto-retires disabled unreferenced siblings while preserving rollback and live connector ownership', async t => {
+  const v1 = generatedRelease({
+    tag: 'v1.0.0',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// rev 1\n`)},
+  });
+  const v2 = generatedRelease({
+    tag: 'v1.0.1',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// rev 2\n`)},
+  });
+  const v3 = generatedRelease({
+    tag: 'v1.0.2',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// rev 3\n`)},
+  });
+  const otherRepo = generatedRelease({
+    repository: 'generated-other/mote-adapter',
+    tag: 'v1.0.0',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// other repo\n`)},
+  });
+  const releasesByKey = [v1, v2, v3, otherRepo];
+  const combinedTransport: PluginReleaseTransport = async url => {
+    for (const candidate of releasesByKey) {
+      if (url.includes(`/${candidate.repository}/`) && url.includes(candidate.tag)) return candidate.transport(url);
+    }
+    throw new Error('Unexpected fixture URL: ' + url);
+  };
+  const f = fixture(t, {...v1, transport: combinedTransport});
+  const stoppedConnectors: string[] = [];
+  const retiredIds: string[] = [];
+  const installedConnectors = new Set<string>();
+  f.plugins.connectorHost = {
+    install: async manifest => { installedConnectors.add(manifest.id); },
+    known: id => installedConnectors.has(id),
+    restart: async id => { installedConnectors.add(id); },
+    stop: async id => { stoppedConnectors.push(id); },
+    inventory: () => [...installedConnectors].map(id => ({id, active: true})),
+  };
+  f.plugins.retired = id => { retiredIds.push(id); };
+
+  const installTag = async (repository: string, tag: string) => {
+    const preview = await f.plugins.resolve({repository, tag});
+    const pkgId = `generated.fixed-release@${preview.source.digest}`;
+    f.plugins.install({...pluginCommand(f), previewId: preview.id});
+    await waitFor(() => f.plugins.view().packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${repository}@${tag} settles`);
+    return pkgId;
+  };
+  const configureAndEnable = async (packageId: string, name: string) => {
+    const inst = f.plugins.configure(undefined, {...pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
+    f.plugins.action(inst.id, 'check', instanceCommand(f, inst.id));
+    await waitFor(() => f.plugins.instanceView(inst.id).observed === 'ready', `check ${name} completes`);
+    f.plugins.action(inst.id, 'enable', instanceCommand(f, inst.id));
+    await waitFor(() => f.plugins.buildView(inst.id).observed === 'active', `enable ${name} settles`);
+    return inst.id;
+  };
+
+  // 1. Different repository with the same manifest.id is never retired by sibling upgrades.
+  const otherPkgId = await installTag(otherRepo.repository, otherRepo.tag);
+  const v1PkgId = await installTag(v1.repository, v1.tag);
+  const v1InstId = await configureAndEnable(v1PkgId, 'Generated v1');
+  assert.equal(f.plugins.view().packages.some(p => p.id === otherPkgId), true, 'other repository package stays untouched');
+
+  // 2. Blue-green upgrade: installing v2 keeps active v1 alive.
+  const v2PkgId = await installTag(v2.repository, v2.tag);
+  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v1PkgId, v2PkgId].sort());
+
+  // Enable v2 while v1 is still enabled -> v1 stays alive until disabled.
+  const v2InstId = await configureAndEnable(v2PkgId, 'Generated v2');
+  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'active v1 is not retired before owner disables it');
+
+  // Retaining a reference on v1 prevents retirement while draining.
+  f.plugins.references = id => id === v1InstId ? ['Retained reference'] : [];
+  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
+  assert.equal(f.plugins.buildView(v1InstId).observed, 'draining');
+  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'draining v1 is not auto-retired while referenced');
+
+  // Re-enable, release references, then disable v1 while v2 is active -> v1 auto-retires without stopping v2's live connector.
+  f.plugins.references = () => [];
+  f.plugins.action(v1InstId, 'enable', instanceCommand(f, v1InstId));
+  await waitFor(() => f.plugins.buildView(v1InstId).observed === 'active', 'v1 re-activates');
+  stoppedConnectors.length = 0;
+  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
+  await waitFor(() => retiredIds.includes(v1InstId), 'v1 retired callback fires');
+  assert.equal(f.plugins.buildView(v1PkgId).retired, true, 'superseded v1 package is auto-retired on disable');
+  assert.equal(f.plugins.buildView(v1InstId).retired, true, 'superseded v1 instance is auto-retired on disable');
+  assert.deepEqual(stoppedConnectors, [], 'disabling superseded v1 does not stop the shared live connector owned by v2');
+  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v2PkgId].sort());
+
+  // 3. Stop-first upgrade preserves rollback until v3 actually becomes ready.
+  const v3PkgId = await installTag(v3.repository, v3.tag);
+  f.plugins.action(v2InstId, 'disable', instanceCommand(f, v2InstId));
+  assert.equal(f.plugins.buildView(v2PkgId).retired, false, 'v2 stays unretired for rollback until v3 has an active instance');
+  assert.equal(f.plugins.buildView(v2InstId).retired, false);
+  const v3InstId = await configureAndEnable(v3PkgId, 'Generated v3');
+  assert.equal(f.plugins.buildView(v2PkgId).retired, true, 'v2 auto-retires once v3 becomes ready');
+  assert.equal(f.plugins.buildView(v2InstId).retired, true);
+  assert.ok(retiredIds.includes(v2InstId));
+  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v3PkgId].sort());
+
+  // 4. Disabling the sole remaining digest of a package does not auto-retire it; reinstalling an older digest when v3 is disabled retires v3 on install.
+  f.plugins.action(v3InstId, 'disable', instanceCommand(f, v3InstId));
+  assert.equal(f.plugins.buildView(v3PkgId).retired, false, 'sole installed package is not retired when disabled');
+  const reinstalledV1PkgId = await installTag(v1.repository, v1.tag);
+  assert.equal(reinstalledV1PkgId, v1PkgId);
+  await waitFor(() => retiredIds.includes(v3InstId), 'v3 retired callback fires after new install commits');
+  assert.equal(f.plugins.buildView(v3PkgId).retired, true, 'disabled v3 auto-retires when a new digest finishes installing');
+  assert.equal(f.plugins.buildView(v3InstId).retired, true);
+  assert.deepEqual(f.plugins.view().packages.map(p => p.id).sort(), [otherPkgId, v1PkgId].sort());
+});
+
+test('upgrade activation fault isolation: failed activation keeps predecessor connector, commit failure rolls back retirements, throwing observer keeps replacement active, and selectBuild replay is idempotent', async t => {
+  const v1 = generatedRelease({
+    tag: 'v1.0.0',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// fault rev 1\n`)},
+  });
+  const v2 = generatedRelease({
+    tag: 'v1.0.1',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// fault rev 2\n`)},
+  });
+  const v3 = generatedRelease({
+    tag: 'v1.0.2',
+    entries: {'plugin.mjs': strToU8(`export default { apiVersion: 1, id: 'generated.fixed-release', sourceKinds: ['generated'], create() { return { init() {}, close() {} }; } };\n// fault rev 3\n`)},
+  });
+  const releasesByKey = [v1, v2, v3];
+  const combinedTransport: PluginReleaseTransport = async url => {
+    for (const candidate of releasesByKey) {
+      if (url.includes(`/${candidate.repository}/`) && url.includes(candidate.tag)) return candidate.transport(url);
+    }
+    throw new Error('Unexpected fixture URL: ' + url);
+  };
+  const f = fixture(t, {...v1, transport: combinedTransport});
+  const stoppedConnectors: string[] = [];
+  const installedConnectors = new Set<string>();
+  let failNextRestart = false;
+  f.plugins.connectorHost = {
+    install: async manifest => { installedConnectors.add(manifest.id); },
+    known: id => installedConnectors.has(id),
+    restart: async id => {
+      if (failNextRestart) { failNextRestart = false; throw new Error('injected_restart_failure'); }
+      installedConnectors.add(id);
+    },
+    stop: async id => { stoppedConnectors.push(id); },
+    inventory: () => [...installedConnectors].map(id => ({id, active: true})),
+  };
+
+  const installTag = async (tag: string) => {
+    const preview = await f.plugins.resolve({repository: v1.repository, tag});
+    const pkgId = `generated.fixed-release@${preview.source.digest}`;
+    f.plugins.install({...pluginCommand(f), previewId: preview.id});
+    await waitFor(() => f.plugins.view().packages.some(p => p.id === pkgId && p.state === 'installed'), `install ${tag} settles`);
+    return pkgId;
+  };
+  const configureAndCheck = async (packageId: string, name: string) => {
+    const inst = f.plugins.configure(undefined, {...pluginCommand(f), packageId, name, scope: 'default', configuration: f.configuration()});
+    f.plugins.action(inst.id, 'check', instanceCommand(f, inst.id));
+    await waitFor(() => f.plugins.instanceView(inst.id).observed === 'ready', `check ${name} completes`);
+    return inst.id;
+  };
+
+  // 1. Failed activation of v2 must NOT stop the live connector owned by active v1.
+  const v1PkgId = await installTag(v1.tag);
+  const v1InstId = await configureAndCheck(v1PkgId, 'Fault v1');
+  f.plugins.action(v1InstId, 'enable', instanceCommand(f, v1InstId));
+  await waitFor(() => f.plugins.buildView(v1InstId).observed === 'active', 'v1 becomes active');
+
+  const v2PkgId = await installTag(v2.tag);
+  const v2InstId = await configureAndCheck(v2PkgId, 'Fault v2');
+  stoppedConnectors.length = 0;
+  failNextRestart = true;
+  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
+  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked', 'failed v2 settles to blocked');
+  assert.deepEqual(stoppedConnectors, [], 'failed replacement activation must not stop the connector still owned by v1');
+  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'v1 stays unretired after v2 activation failure');
+  assert.equal(f.plugins.buildView(v1InstId).observed, 'active');
+
+  // 2. Persistence failure during readiness+retirement commit rolls back v1 retirement atomically.
+  f.plugins.action(v1InstId, 'disable', instanceCommand(f, v1InstId));
+  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'v1 stays available for rollback before v2 succeeds');
+  // Re-verify v2 so enable is allowed after prior blocked state.
+  f.plugins.action(v2InstId, 'check', instanceCommand(f, v2InstId));
+  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 re-check completes');
+  // Trigger aborts bump() ONLY after retireSupersededPackages has marked v1 retired inside the transaction.
+  // Because ROLLBACK un-retires v1, the catch block's subsequent blocked-state bump succeeds cleanly.
+  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON plugin_center WHEN EXISTS (SELECT 1 FROM plugin_build_instances WHERE id='${v1PkgId}' AND json_extract(json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
+  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
+  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked' && f.plugins.instanceView(v2InstId).issues.includes('injected_commit_failure'), 'v2 rolls back commit failure to blocked');
+  f.store.db.exec(`DROP TRIGGER fail_plugin_bump;`);
+  assert.equal(f.plugins.buildView(v1PkgId).retired, false, 'atomic transaction rollback leaves v1 unretired when readiness commit fails');
+  assert.equal(f.plugins.buildView(v1InstId).retired, false);
+
+  // 3. Throwing retired observer runs post-commit outside activation cleanup so v2 stays active.
+  let observerCalls = 0;
+  f.plugins.retired = () => { observerCalls++; throw new Error('injected_observer_failure'); };
+  f.plugins.action(v2InstId, 'check', instanceCommand(f, v2InstId));
+  await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 check completes before observer test');
+  stoppedConnectors.length = 0;
+  f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
+  await waitFor(() => f.plugins.buildView(v2InstId).observed === 'active', 'v2 stays active despite throwing retired observer');
+  assert.equal(observerCalls, 1, 'post-commit retired observer was invoked once');
+  assert.equal(f.plugins.buildView(v1PkgId).retired, true, 'v1 retired atomically with v2 readiness');
+  assert.equal(f.plugins.instanceView(v2InstId).desired, true, 'observer error never rolls back or disables v2');
+  assert.deepEqual(stoppedConnectors, [], 'observer error never triggers connector stop on active v2');
+
+  // 4. selectBuild disable retires superseded sibling and idempotent replay returns the same retired view.
+  f.plugins.retired = undefined;
+  const v3PkgId = await installTag(v3.tag);
+  const v3InstId = await configureAndCheck(v3PkgId, 'Fault v3');
+  f.plugins.action(v3InstId, 'enable', instanceCommand(f, v3InstId));
+  await waitFor(() => f.plugins.buildView(v3InstId).observed === 'active', 'v3 becomes active');
+  const selectDisable = {operationId: randomUUID(), expectedRevision: f.plugins.buildView(v2InstId).revision, selection: null};
+  const disabled = await f.plugins.selectBuild(v2InstId, selectDisable);
+  assert.equal(disabled.retired, true, 'selectBuild disable auto-retires superseded v2');
+  assert.equal(f.plugins.buildView(v2PkgId).retired, true);
+  const replayed = await f.plugins.selectBuild(v2InstId, selectDisable);
+  assert.deepEqual(replayed, disabled, 'replaying selectBuild disable is idempotent');
+  assert.deepEqual(f.plugins.view().packages.map(p => p.id), [v3PkgId]);
+
+  // 5. Idempotent replay of action('disable') after auto-retire returns the same view without error.
+  const v1AgainPkgId = await installTag(v1.tag);
+  const v1AgainInstId = await configureAndCheck(v1AgainPkgId, 'Fault v1 replay');
+  f.plugins.action(v1AgainInstId, 'enable', instanceCommand(f, v1AgainInstId));
+  await waitFor(() => f.plugins.buildView(v1AgainInstId).observed === 'active', 'reinstalled v1 becomes active');
+  const actionDisable = instanceCommand(f, v3InstId);
+  const firstDisabledView = f.plugins.action(v3InstId, 'disable', actionDisable);
+  assert.equal(f.plugins.buildView(v3PkgId).retired, true, 'v3 auto-retired on action disable');
+  const replayedActionView = f.plugins.action(v3InstId, 'disable', actionDisable);
+  assert.deepEqual(replayedActionView, firstDisabledView, 'replaying action disable after auto-retire is idempotent');
+});

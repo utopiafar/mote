@@ -103,7 +103,7 @@ export class PluginCenter {
     this.disposeHandlers.push(executor.register({kind:'plugin.install',pool:'plugin-control',concurrency:()=>1,policy:EXECUTION_POLICIES.control,admit:()=>this.admit(),
       validate:step=>Boolean(this.package(String(step.input.packageId))?.view.state==='installing'),
       execute:async(step,signal)=>{const value=this.preview(String(step.input.previewId));const directory=await releases.install(value);if(signal.aborted)throw new ExecutionFailure('stale','plugin_install_cancelled');return directory;},
-      commit:(step,result)=>{const pkg=this.package(String(step.input.packageId));pkg.directory=String(result);pkg.view.state='installed';pkg.view.observed='installed';pkg.view.issues=[];this.savePackage(pkg);this.bump();},
+      commit:(step,result)=>{const pkg=this.package(String(step.input.packageId));pkg.directory=String(result);pkg.view.state='installed';pkg.view.observed='installed';pkg.view.issues=[];this.savePackage(pkg);const retired=this.retireSupersededPackages(pkg);this.bump();if(retired.length)queueMicrotask(()=>{if(!this.closed)this.notifyRetiredInstances(retired.filter(id=>Boolean(this.instanceBuild(id)?.retired)));});},
       project:step=>{if(['failed','blocked','stale','cancelled'].includes(step.state)){const pkg=this.package(String(step.input.packageId));pkg.view.state='failed';pkg.view.observed=step.state;pkg.view.issues=[step.error??'plugin_install_failed'];this.savePackage(pkg);}},
       classify:()=>new ExecutionFailure('blocked','plugin_install_requires_attention'),
     }));
@@ -306,7 +306,8 @@ export class PluginCenter {
     });return this.instanceView(resultId??input.operationId);
   }
   action(id:string,kind:'check'|'enable'|'disable',raw:unknown){const input=memoryControlCommandSchema.parse(raw);
-    this.command(kind+':'+id,input,()=>this.instance(id).view.revision,()=>{const instance=this.instance(id),view=this.instanceView(id);if(!view.allowedActions.includes(kind))throw new StoreError('This plugin action is unavailable in its current state',409);
+    let retired:string[]=[],serviceLifecycle:'activate'|'deactivate'|undefined;
+    const applied=this.command(kind+':'+id,input,()=>this.instance(id).view.revision,()=>{const instance=this.instance(id),view=this.instanceView(id);if(!view.allowedActions.includes(kind))throw new StoreError('This plugin action is unavailable in its current state',409);
       if(kind==='check'){this.validateConfiguration(this.package(instance.view.packageId).manifest,instance.view.configuration,true);instance.view.observed='checking';instance.view.issues=[];instance.stepId='plugin-check:'+input.operationId;instance.view.revision++;this.saveInstance(instance);this.executor.enqueue(input.operationId,'plugin.check',{instanceId:id,revision:instance.view.revision},{id:instance.stepId});}
       else{
         const pkg=this.package(instance.view.packageId);
@@ -314,17 +315,77 @@ export class PluginCenter {
           // Connector activation is awaited after the durable command commits.
           instance.view.desired=true;instance.view.observed='checking';instance.view.revision++;this.saveInstance(instance);
           this.admissionChanged?.(id,true);
-          void this.activateServiceInstance(id).catch(()=>{});
+          serviceLifecycle='activate';
         }else if(kind==='disable'&&pkg.manifest.runtime==='service'){
           instance.view.desired=false;instance.view.observed=this.references(id).length?'draining':'disabled';instance.view.revision++;this.saveInstance(instance);
           this.admissionChanged?.(id,false);
-          void this.deactivateServiceInstance(id).catch(()=>{});
+          serviceLifecycle='deactivate';
+          retired=this.retireIfSupersededByActiveSibling(pkg);
         }else{
           if(kind==='enable'&&this.blockUnsupportedInstance(instance,pkg.manifest))return;
           instance.view.desired=kind==='enable';instance.view.observed=kind==='enable'?'ready':this.references(id).length?'draining':'disabled';instance.view.revision++;this.saveInstance(instance);this.admissionChanged?.(id,kind==='enable');
+          retired=kind==='enable'?this.retireSupersededPackages(pkg):this.retireIfSupersededByActiveSibling(pkg);
         }
       }
-    });return this.instanceView(id);
+    });
+    if(applied){
+      if(serviceLifecycle==='activate')void this.activateServiceInstance(id).catch(()=>{});
+      else if(serviceLifecycle==='deactivate')void this.deactivateServiceInstance(id).catch(()=>{});
+      this.notifyRetiredInstances(retired,serviceLifecycle==='deactivate'?id:undefined);
+    }
+    return this.instanceView(id);
+  }
+  /** Retires superseded sibling digests of the same logical plugin (matching
+   * manifest.id and source.repository) once they have no enabled, checking,
+   * draining, or referenced instances. Never retires `keep` or an installing
+   * package, preserving rollback until a replacement is installed or active. */
+  private retireSupersededPackages(keep:StoredPackage):string[]{
+    if(keep.view.state!=='installed')return [];
+    const keepRecord=this.packageBuild(keep.view.id);
+    if(!keepRecord||keepRecord.retired)return [];
+    const records=this.buildRecords(),retiredInstanceIds:string[]=[];
+    for(const pkgRecord of records){
+      if(pkgRecord.kind!=='package'||pkgRecord.retired||!pkgRecord.package)continue;
+      const other=pkgRecord.package;
+      if(other.view.id===keep.view.id)continue;
+      if(other.manifest.id!==keep.manifest.id||other.view.source.repository!==keep.view.source.repository)continue;
+      if(other.view.state==='installing')continue;
+      const otherInstances=records.filter(record=>record.kind==='instance'&&!record.retired&&record.packageId===other.view.id);
+      const busy=otherInstances.some(record=>{
+        const inst=record.instance;
+        const pending=Boolean(inst?.stepId&&['waiting','running'].includes(this.executor.get(inst.stepId)?.state??''));
+        return Boolean(record.desired||inst?.view.desired||this.references(record.id).length||inst?.view.observed==='checking'||record.observed==='starting'||record.observed==='draining'||pending);
+      });
+      if(busy)continue;
+      this.saveBuild({...pkgRecord,retired:true,activeSelection:null});
+      for(const instRecord of otherInstances){
+        this.saveBuild({...instRecord,retired:true,activeSelection:null});
+        retiredInstanceIds.push(instRecord.id);
+      }
+    }
+    return retiredInstanceIds;
+  }
+  /** On disable, only retire a superseded package when another installed digest
+   * of the same logical plugin already has a healthy active instance. */
+  private retireIfSupersededByActiveSibling(pkg:StoredPackage):string[]{
+    const records=this.buildRecords();
+    const activeSibling=records.find(pkgRecord=>{
+      if(pkgRecord.kind!=='package'||pkgRecord.retired||!pkgRecord.package)return false;
+      const other=pkgRecord.package;
+      if(other.view.id===pkg.view.id||other.view.state!=='installed')return false;
+      if(other.manifest.id!==pkg.manifest.id||other.view.source.repository!==pkg.view.source.repository)return false;
+      return records.some(instRecord=>instRecord.kind==='instance'&&!instRecord.retired&&instRecord.packageId===other.view.id&&Boolean(instRecord.instance?.view.desired)&&instRecord.instance?.view.observed==='ready'&&!instRecord.instance?.view.issues.length);
+    });
+    return activeSibling?.package?this.retireSupersededPackages(activeSibling.package):[];
+  }
+  private notifyRetiredInstances(retiredIds:readonly string[],skipDeactivateId?:string){
+    for(const retiredId of retiredIds){
+      if(retiredId!==skipDeactivateId)void this.deactivateServiceInstance(retiredId).catch(()=>{});
+      try{this.retired?.(retiredId);}catch{/* Post-commit observer failures never undo retirement or escape microtasks. */}
+    }
+  }
+  private hasOtherConnectorOwner(connectorId:string){
+    return [...this.activeConnectors.values()].some(entry=>entry.connectorId===connectorId);
   }
   /** Owner inspection of the Central export cursor and hand-edit conflicts. */
   outboundStatus(id:string){
@@ -496,7 +557,7 @@ export class PluginCenter {
   private async startServiceInstance(instanceId:string,epoch:number){
     const pkg=this.packageForInstance(instanceId),surfaces=servicePackageSurfaces(pkg.manifest);
     if(this.blockUnsupportedInstance(this.instance(instanceId),pkg.manifest)){this.bump();return;}
-    let connectorId:string|undefined;
+    let connectorId:string|undefined,retired:string[]=[];
     try{
       assertServicePackageSupported(pkg.manifest);
       this.releases.verifyInstalled(pkg.directory!,pkg.view.source.digest,pkg.manifest);
@@ -526,10 +587,24 @@ export class PluginCenter {
         await this.cliRuntimeHost.activate(instanceId,{packageId:pkg.view.id,name:current.view.name||pkg.manifest.name,driver,configuration:{...current.view.configuration}});
       }
       if(this.admit())throw new PluginHostError('stale_scope');
-      const instance=this.instance(instanceId);if(instance.view.desired&&this.serviceEpochs.get(instanceId)===epoch){instance.view.observed='ready';instance.view.issues=[];instance.view.revision++;this.saveInstance(instance);this.bump();}
+      const instance=this.instance(instanceId);
+      if(instance.view.desired&&!this.instanceBuild(instanceId)?.retired&&this.serviceEpochs.get(instanceId)===epoch){
+        const db=this.store.db,own=!db.isTransaction;
+        if(own)db.exec('BEGIN IMMEDIATE');
+        try{
+          instance.view.observed='ready';instance.view.issues=[];instance.view.revision++;this.saveInstance(instance);
+          retired=this.retireSupersededPackages(pkg);
+          this.bump();
+          if(own)db.exec('COMMIT');
+        }catch(commitError){
+          retired=[];
+          if(own&&db.isTransaction)db.exec('ROLLBACK');
+          throw commitError;
+        }
+      }
     }catch(error){
       this.activeConnectors.delete(instanceId);
-      if(connectorId&&this.connectorHost)try{await this.connectorHost.stop(connectorId);}catch{/* The blocked state below remains the visible fact. */}
+      if(connectorId&&this.connectorHost&&!this.hasOtherConnectorOwner(connectorId))try{await this.connectorHost.stop(connectorId);}catch{/* The blocked state below remains the visible fact. */}
       if(this.outboundHost)try{await this.outboundHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
       if(this.cliRuntimeHost)try{await this.cliRuntimeHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
       const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);processing?.controller.abort();if(processing?.handle)await processing.handle.close('disabled');
@@ -538,6 +613,7 @@ export class PluginCenter {
       // A still-admitting host records genuine startup/dependency failures.
       if(!this.admit()&&instance.view.desired&&this.serviceEpochs.get(instanceId)===epoch){instance.view.observed='blocked';instance.view.desired=false;instance.view.issues=[error instanceof PluginHostError?error.code:error instanceof Error?error.message:'service_activation_failed'];instance.view.revision++;this.saveInstance(instance);this.bump();}
     }
+    if(retired.length)this.notifyRetiredInstances(retired);
   }
   private deactivateServiceInstance(instanceId:string){
     this.fenceProcessing(instanceId);
@@ -546,7 +622,7 @@ export class PluginCenter {
   private async stopServiceInstance(instanceId:string){
     const owned=this.activeConnectors.get(instanceId);this.activeConnectors.delete(instanceId);
     const tasks:Promise<unknown>[]=[];
-    if(owned&&this.connectorHost)tasks.push(this.connectorHost.stop(owned.connectorId));
+    if(owned&&this.connectorHost&&!this.hasOtherConnectorOwner(owned.connectorId))tasks.push(this.connectorHost.stop(owned.connectorId));
     if(this.outboundHost)tasks.push(this.outboundHost.deactivate(instanceId));
     if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.deactivate(instanceId));
     const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close('disabled'));
@@ -631,6 +707,7 @@ export class PluginCenter {
     if(prior?.kind==='instance'){
       const selection=input.selection,command=input.expectedRevision!==prior.revision&&input.expectedRevision===this.revision()?{...input,expectedRevision:prior.revision}:input;
       if(selection&&(selection.packageId!==prior.packageId||selection.version!==prior.version))throw new StoreError('Choose the installed build version for this instance',409);
+      let retired:string[]=[];
       const applied=this.command('build:'+id,command,()=>this.control.build(id)?.revision??prior.revision,()=>{
         const current=this.control.build(id) as StoredBuild;if(!current?.instance)throw new StoreError('Build instance not found',404);if(current.retired)throw new StoreError('Build instance is retired',409);
         const value=current.instance,references=this.references(id);
@@ -646,12 +723,19 @@ export class PluginCenter {
         this.saveInstance(value);this.admissionChanged?.(id,Boolean(selection));
         const saved=this.instanceBuild(id)!;saved.observed=selection?(ready?(service?'starting':'active'):'blocked'):references.length?'draining':'stopped';
         saved.desired=selection;this.saveBuild(saved);
+        if(!selection)retired=this.retireIfSupersededByActiveSibling(pkg);
+        else if(!service&&ready)retired=this.retireSupersededPackages(pkg);
       });
-      if(applied&&this.package(prior.packageId).manifest.runtime==='service'){
-        // The shared build endpoint must drive the same live service lifecycle
-        // as instance controls; changing desired alone leaves polling active.
-        if(!selection)await this.deactivateServiceInstance(id);
-        else if(this.instanceView(id).observed!=='blocked')await this.activateServiceInstance(id);
+      const isService=this.package(prior.packageId).manifest.runtime==='service';
+      if(applied){
+        try{
+          if(isService){
+            // The shared build endpoint must drive the same live service lifecycle
+            // as instance controls; changing desired alone leaves polling active.
+            if(!selection)await this.deactivateServiceInstance(id);
+            else if(this.instanceView(id).observed!=='blocked')await this.activateServiceInstance(id);
+          }
+        }finally{this.notifyRetiredInstances(retired,!selection&&isService?id:undefined);}
       }
       if(!applied)await this.applying.get(id);
       return this.buildView(id);

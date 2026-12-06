@@ -52,7 +52,7 @@
     },
     {
       "id": "skills",
-      "label": "技能",
+      "label": "扩展",
       "group": "manage",
       "order": 20,
       "icon": "puzzle",

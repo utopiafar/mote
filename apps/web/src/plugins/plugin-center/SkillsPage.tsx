@@ -19,10 +19,31 @@ type SkillRow={
   contributions:string[];pages:readonly PinnablePage[];instance?:PluginInstanceView;build?:PluginBuildView;
 };
 
+const TRANSITIONING_INSTANCE_STATES=new Set(['checking','starting','draining','stopping','installing','queued']);
+
+function logicalPackageId(id:string){
+  const separator=id.indexOf('@');
+  return separator>0?id.slice(0,separator):id;
+}
+
+function shortDisambiguators(packages:readonly NonNullable<PluginCenterView['packages']>[number][],minLength=7):string[]{
+  const commits=packages.map(pkg=>pkg.source.commit);
+  const useCommits=commits.every(Boolean)&&new Set(commits).size===commits.length;
+  const digests=packages.map(pkg=>pkg.source.digest);
+  const values=useCommits?commits:new Set(digests).size===digests.length?digests:packages.map(pkg=>pkg.id);
+  const maxLength=Math.max(minLength,...values.map(value=>value.length));
+  for(let length=minLength;length<=maxLength;length++){
+    const prefixes=values.map(value=>value.slice(0,length));
+    if(new Set(prefixes).size===prefixes.length)return prefixes;
+  }
+  return values;
+}
+
 function contributionLabels(connectors:number,pages:number,capabilities:readonly string[],external:boolean):string[]{
   const labels:string[]=[];
   if(connectors)labels.push(moteText('连接器'));
   if(pages){labels.push(moteText('页面'));if(external)labels.push(moteText('第三方'));}
+  if(capabilities.some(id=>id.startsWith('agent.runtime')))labels.push(moteText('推理插件'));
   if(capabilities.some(id=>id.startsWith('memory.')))labels.push(moteText('记忆'));
   if(capabilities.some(id=>id.includes('export')))labels.push(moteText('导出'));
   return labels;
@@ -104,13 +125,32 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     finally{refreshRoutines();setBusy('');}
   }
 
-  const packageRows:SkillRow[]=(view?.packages??[]).map(pkg=>{
-    const instances=(view?.instances??[]).filter(instance=>instance.packageId===pkg.id),instance=instances[0];
-    const packagePages=contributedPages(pkg.id),connectors=(view?.sourceContributions??[]).filter(entry=>entry.packageId===pkg.id);
-    const capabilities=instances.flatMap(entry=>entry.capabilities.map(capability=>capability.id));
-    return {key:'package:'+pkg.id,name:pkg.name,
-      enabled:instance?instance.desired:false,failed:pkg.state==='failed',
-      contributions:contributionLabels(connectors.length,packagePages.length,capabilities,true),pages:packagePages,instance};
+  const packageGroups=new Map<string,NonNullable<PluginCenterView['packages']>[number][]>();
+  for(const pkg of view?.packages??[]){
+    const groupId=logicalPackageId(pkg.id)+'\0'+pkg.source.repository,list=packageGroups.get(groupId);
+    if(list)list.push(pkg);else packageGroups.set(groupId,[pkg]);
+  }
+  const packageRows:SkillRow[]=[...packageGroups.values()].flatMap(group=>{
+    const isBusyOrActionable=(pkg:NonNullable<PluginCenterView['packages']>[number])=>{
+      if(pkg.state==='installing'||pkg.state==='failed')return true;
+      const instances=(view?.instances??[]).filter(instance=>instance.packageId===pkg.id);
+      return instances.some(instance=>instance.desired||TRANSITIONING_INSTANCE_STATES.has(instance.observed)||instance.issues.length>0);
+    };
+    const hasActive=group.some(pkg=>(view?.instances??[]).some(instance=>instance.packageId===pkg.id&&instance.desired));
+    const latestInstalled=group.filter(pkg=>pkg.state==='installed').at(-1);
+    const filtered=group.length<=1?group:group.filter(pkg=>isBusyOrActionable(pkg)||(!hasActive&&pkg===latestInstalled));
+    const visible=filtered.length>0?filtered:[group.at(-1)!];
+    const tags=visible.length>1?shortDisambiguators(visible):[];
+    return visible.map((pkg,index)=>{
+      const instances=(view?.instances??[]).filter(instance=>instance.packageId===pkg.id),instance=instances.find(entry=>entry.desired)??instances[0];
+      const packagePages=contributedPages(pkg.id),connectors=(view?.sourceContributions??[]).filter(entry=>entry.packageId===pkg.id);
+      const capabilities=instances.flatMap(entry=>entry.capabilities.map(capability=>capability.id));
+      const contributions=contributionLabels(connectors.length,packagePages.length,capabilities,true);
+      if(tags[index])contributions.push(tags[index]!);
+      return {key:'package:'+pkg.id,name:pkg.name,
+        enabled:instance?instance.desired:false,failed:pkg.state==='failed',
+        contributions,pages:packagePages,instance};
+    });
   });
   const buildRows:SkillRow[]=builds.filter(build=>!build.retired&&build.runtime==='host'&&Boolean(build.allowedActions?.includes('disable'))).map(build=>{
     const buildPages=contributedPages(build.packageId),connector=build.id.startsWith('bundled:')||build.packageId.startsWith('mote.connector.');
@@ -126,16 +166,16 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
 
   return <div className="plugin-center skills-page">
     <style>{skillsStyles}</style>
-    <div className="page-heading split-heading"><div><h1>{moteText('技能')}</h1></div><button className="button subtle" onClick={()=>{window.location.hash=pageHash('skills',{tab:'discover'});}}><Plus size={16}/>{moteText('添加')}</button></div>
-    <label className="skills-search"><Search size={16} aria-hidden="true"/><input aria-label={moteText('搜索技能')} placeholder={moteText('搜索技能')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
+    <div className="page-heading split-heading"><div><h1>{moteText('扩展')}</h1></div><button className="button subtle" onClick={()=>{window.location.hash=pageHash('skills',{tab:'discover'});}}><Plus size={16}/>{moteText('添加')}</button></div>
+    <label className="skills-search"><Search size={16} aria-hidden="true"/><input aria-label={moteText('搜索扩展')} placeholder={moteText('搜索扩展')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
     {error&&<p className="notice error" role="alert">{error}</p>}
-    <section className="skills-panel" aria-label={moteText('已安装')}>
-      <h2>{moteText('已安装')}</h2>
+    <section className="skills-panel" aria-label={moteText('插件与连接器')}>
+      <div className="skills-panel-head"><h2>{moteText('插件与连接器')}</h2><a className="text-button" href={pageHash('skills',{tab:'installed'})}>{moteText('已安装插件')}</a></div>
       {pluginResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(pluginResource.error)}<button className="text-button" onClick={pluginResource.refresh}>{moteText('重试')}</button></p>}
       {buildResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(buildResource.error)}<button className="text-button" onClick={buildResource.refresh}>{moteText('重试')}</button></p>}
       {configuration.error!==undefined&&<p className="notice error" role="alert">{errorMessage(configuration.error)}<button className="text-button" onClick={configuration.refresh}>{moteText('重试')}</button></p>}
       {pluginLoading&&<Loading/>}
-      {!pluginLoading&&!visibleRows.length&&<p className="plugin-empty">{normalized?moteText('没有匹配的技能。'):moteText('还没有安装外部插件。')}</p>}
+      {!pluginLoading&&!visibleRows.length&&<p className="plugin-empty">{normalized?moteText('没有匹配的扩展。'):moteText('还没有安装外部插件。')}</p>}
       <div className="skills-list">{visibleRows.map(row=>{
         const action=row.build?(row.build.desired?'disable':'enable'):row.instance?(row.instance.desired?'disable':'enable'):undefined;
         const allowed=row.build?Boolean(row.build.allowedActions?.includes(action as 'enable'|'disable'))&&!['starting','draining'].includes(row.build.observed):Boolean(row.instance?.allowedActions.includes(action as 'enable'|'disable'));
@@ -174,6 +214,7 @@ const skillsStyles=`
 .skills-search input {width:100%;border:0;outline:none;background:transparent;color:inherit;font:inherit;}
 .skills-panel {margin:0;padding:0;border:0;background:transparent;}
 .skills-panel h2 {margin:22px 0 6px;font-size:var(--mote-font-body);}
+.skills-panel-head {display:flex;align-items:baseline;justify-content:space-between;gap:12px;}
 .skills-list {display:flex;flex-direction:column;}
 .skills-row {display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:12px;padding:15px 4px;border-bottom:1px solid var(--mote-hair);}
 .skills-row-icon {display:flex;justify-content:center;color:var(--mote-muted);}

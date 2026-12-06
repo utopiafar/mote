@@ -125,7 +125,7 @@ class MainActivity : MoteActivity() {
     private var draftGeneration = 0
     private enum class Page(private val titleKey: String, val parent: String? = null) {
         OVERVIEW("首页"), MANAGE("我的 Mote", "OVERVIEW"), LIBRARY("资料库"), ASK("问一问"),
-        FEED("动态"), IDEAS("点子"), GOALS("目标"), MEMORY("记忆"), SKILLS("技能"),
+        FEED("动态"), IDEAS("点子"), GOALS("目标"), MEMORY("记忆"), SKILLS("扩展"),
         SERVICES("连接"),
         ACTIVITY("活动", "MANAGE"), NOTES("记录", "LIBRARY"), SOURCES("采集与同步", "MANAGE"), SETTINGS("设置"),
         CONNECTION("连接与设备", "SETTINGS"), CAPTURE("采集与存储", "SETTINGS"),

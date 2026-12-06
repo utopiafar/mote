@@ -29,7 +29,7 @@ Web and the Mac main window render the same Central workspace. They open to Chat
 | Daily | Goals | Commitments, matters, to-dos, calendars and follow-up. |
 | Daily | Library | Materials, records, files, screenshots, recordings, import and device sources. |
 | Manage | Memory | Memory, people, topics and items awaiting review. |
-| Manage | Skills | Installed plugins, the official catalog and routine services. |
+| Manage | Extensions | Installed plugins, the official catalog and routine services. |
 | Manage | Connections | External sources, AI access and “Get to know me.” |
 | Manage | Settings | Model and service configuration, appearance, storage, usage, diagnostics and app settings. |
 
