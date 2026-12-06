@@ -238,7 +238,7 @@ class CaptureAccessibilityService : AccessibilityService() {
     }
     private fun requestScreen(snapshot: WindowSnapshot, config: CollectorConfig, sample:CaptureObservation) {
         if(captureOwner?.active != true || CapturePlugin.controllers() !== captureOwner)return
-        if(!CapturePipeline.allows(config,snapshot,AppCollectionChannel.SCREENSHOT)&&!(config.localContentOcr&&sample.contentCurrent()&&CapturePipeline.allows(config,snapshot,AppCollectionChannel.OCR)&&sample.nodes?.optBoolean("ocrSafe")==true))return
+        if(!CapturePipeline.allows(config,snapshot,AppCollectionChannel.SCREENSHOT))return
         if (Build.VERSION.SDK_INT < 30) { stateWorker.execute { settings.status("permission_required", MoteI18n.text("此系统需投屏模式采集内容；仅应用活动无需截图API")) }; return }
         val capturePipeline = pipeline!!
         val generation = configurationGeneration
@@ -378,7 +378,7 @@ class CaptureAccessibilityService : AccessibilityService() {
                     inFlight=false
                     if (!captureCurrent(snapshot,config,generation)) return@post
                     val selected=CapturePipeline.allows(config,snapshot,AppCollectionChannel.SCREENSHOT)
-                    if(UiPageCaptureChoice.screenshot(selected,outcome) || outcome !in setOf(UiPageOutcome.PRIVACY_REJECTED,UiPageOutcome.STATE_CHANGED) && config.localContentOcr && localSnapshot?.optBoolean("ocrSafe")==true)
+                    if(UiPageCaptureChoice.screenshot(selected,outcome))
                         captureScreen(snapshot,config,sample.copy(nodes=localSnapshot,fieldsSaved=outcome==UiPageOutcome.CAPTURED))
                 } }
             }

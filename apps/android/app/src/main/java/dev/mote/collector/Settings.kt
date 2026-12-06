@@ -21,12 +21,25 @@ data class CollectorConfig(
     val notificationCollectionEnabled: Boolean = false, val deviceEventCollectionEnabled: Boolean = false,
     val syncChargingOnly: Boolean = false, val syncBatteryNotLow: Boolean = false, val imageDedupeMode: String = "off",
     val localContentOcr: Boolean = false, val ocrMode: String = "chinese", val ocrAppModes: String = "{}",
-    val imageDedupeDiagnosticsEnabled: Boolean = false
+    val imageDedupeDiagnosticsEnabled: Boolean = false,
+    val policyMigrationVersion: Int = LegacyPolicyMigration.CURRENT_VERSION,
+    val screenScopeMode: String = ScopeMode.BLACKLIST.wire,
+    val screenWhitelistPackages: String = "",
+    val durationCollectionEnabled: Boolean = true,
+    val durationScopeMode: String = ScopeMode.BLACKLIST.wire,
+    val durationPackages: String = "",
+    val notificationScopeMode: String = ScopeMode.BLACKLIST.wire,
+    val notificationPackages: String = "",
+    val notificationContentLevel: String = ContentLevel.CONTENT.wire,
+    val mediaScopeMode: String = ScopeMode.BLACKLIST.wire,
+    val mediaPackages: String = "",
+    val mediaContentLevel: String = ContentLevel.CONTENT.wire
 ) {
     /** Sending pause never changes screen/media/privacy authorization or an in-flight capture. */
     fun captureStamp() = SourceRules.hash(copy(syncPaused = false).toString())
     fun sameCaptureConfiguration(other: CollectorConfig?) = other != null && copy(syncPaused = false) == other.copy(syncPaused = false)
     fun observesSystem() = (mediaCollectionEnabled && metadataEnabled) || notificationCollectionEnabled || deviceEventCollectionEnabled
+    fun hasAnyCaptureSource() = screenCollectionEnabled || observesSystem() || durationCollectionEnabled
     val pageRules by lazy { UiPageRules.parse(uiPageRules) }
     val collectionRules by lazy { AppCollectionRules.parse(appCollectionRules) }
     fun effectiveMode() = if (collectionRules.mayCollectContent()) mode else "accessibility"
@@ -51,6 +64,16 @@ data class CollectorConfig(
         require(jsonlWindowMinutes in 1..1440) { MoteI18n.text("JSONL 合并窗口为 1..1440 分钟") }
         Mask.parse(masks)
         AppCollectionRules.parse(appCollectionRules)
+        ScopeMode.from(screenScopeMode)
+        ScopeMode.from(durationScopeMode)
+        ScopeMode.from(notificationScopeMode)
+        ScopeMode.from(mediaScopeMode)
+        ContentLevel.from(notificationContentLevel)
+        ContentLevel.from(mediaContentLevel)
+        AppScopePolicy.validatePackages(screenWhitelistPackages)
+        AppScopePolicy.validatePackages(durationPackages)
+        AppScopePolicy.validatePackages(notificationPackages)
+        AppScopePolicy.validatePackages(mediaPackages)
         require(mode in setOf("accessibility", "projection"))
         require(jpegQuality in 40..95 && captureMaxSide in 640..2560 && batteryPauseBelowPct in 0..95) { MoteI18n.text("检查 JPEG 质量、图片最长边或电量配置") }
         require(diagnosticsIntervalSeconds in 15..3600) { MoteI18n.text("诊断采样间隔为 15..3600 秒") }
@@ -70,21 +93,28 @@ class Settings(private val context: Context) {
         prefs.getString("deviceId", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("deviceId", it).commit() }
     }
     var enabled: Boolean get() = prefs.getBoolean("enabled", false); set(value) {
-        if (!value) MediaCollectionService.suspendObservation()
+        if (!value) {
+            MediaCollectionService.suspendObservation()
+            runCatching { UsageDurationCollector.recordPause(context) }
+        }
         prefs.edit().putBoolean("enabled", value).commit()
         CaptureAccessibilityService.instance?.refreshSchedule()
+        runCatching { UsageDurationCollector.schedule(context, this, read()) }
         runCatching { HeartbeatWorker.stateChanged(context, read()) }
     }
     fun read(): CollectorConfig = synchronized(Settings::class.java) {
         if (!prefs.contains("configurationFormat")) check(prefs.all.isEmpty()) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
+        val storedFormat = prefs.getInt("configurationFormat", 0)
         if (prefs.contains("configurationFormat")) {
-            check(prefs.getInt("configurationFormat", 0) == LocalDataFormat.VERSION && configurationKeys.all(prefs::contains)) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
+            val supportedFormat = storedFormat == CONFIGURATION_FORMAT_VERSION || storedFormat == LEGACY_CONFIGURATION_FORMAT_VERSION
+            check(supportedFormat && configurationKeys.all(prefs::contains)) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
         }
         // SharedPreferences already keeps values in memory. Compare only configuration keys,
         // so status/counter writes never rebuild a snapshot or decrypt credentials.
-        val values = prefs.all.filterKeys { it in configurationKeys || it == "syncPaused" || it == "localContentOcr" }
+        val values = prefs.all.filterKeys { it in configurationKeys || it in optionalConfigurationKeys }
         if (cachedPrefs === prefs && cachedValues == values) return@synchronized requireNotNull(cachedConfig)
-        val config = CollectorConfig(
+        val hasMigration = prefs.contains("policyMigrationVersion")
+        val rawConfig = CollectorConfig(
         uiPageMode = prefs.getString("uiPageMode", "ui_preferred")!!, uiPageRules = prefs.getString("uiPageRules", "[]")!!,
         uploadGate = UploadGateConfig(prefs.getBoolean("uploadGateEnabled", true), prefs.getString("uploadGateText", "")!!, prefs.getString("uploadGateFailure", "hold")!!),
         authSignedOut = prefs.getBoolean("authSignedOut", false), authExpiresAt = prefs.getLong("authExpiresAt", 0), authProcess = prefs.getString("authProcess", "")!!,
@@ -106,8 +136,28 @@ class Settings(private val context: Context) {
         notificationCollectionEnabled = prefs.getBoolean("notificationCollectionEnabled", false), deviceEventCollectionEnabled = prefs.getBoolean("deviceEventCollectionEnabled", false),
         syncChargingOnly = prefs.getBoolean("syncChargingOnly", false), syncBatteryNotLow = prefs.getBoolean("syncBatteryNotLow", false), imageDedupeMode = prefs.getString("imageDedupeMode", "off")!!,
         imageDedupeDiagnosticsEnabled = prefs.getBoolean("imageDedupeDiagnosticsEnabled", false),
-        localContentOcr = prefs.getBoolean("localContentOcr", false), ocrMode = prefs.getString("ocrMode", "chinese")!!, ocrAppModes = prefs.getString("ocrAppModes", "{}")!!
+        localContentOcr = false, ocrMode = prefs.getString("ocrMode", "chinese")!!, ocrAppModes = prefs.getString("ocrAppModes", "{}")!!,
+        policyMigrationVersion = if (hasMigration) prefs.getInt("policyMigrationVersion", LegacyPolicyMigration.CURRENT_VERSION) else 0,
+        screenScopeMode = prefs.getString("screenScopeMode", ScopeMode.BLACKLIST.wire)!!,
+        screenWhitelistPackages = prefs.getString("screenWhitelistPackages", "")!!,
+        durationCollectionEnabled = prefs.getBoolean("durationCollectionEnabled", true),
+        durationScopeMode = prefs.getString("durationScopeMode", ScopeMode.BLACKLIST.wire)!!,
+        durationPackages = prefs.getString("durationPackages", "")!!,
+        notificationScopeMode = prefs.getString("notificationScopeMode", ScopeMode.BLACKLIST.wire)!!,
+        notificationPackages = prefs.getString("notificationPackages", "")!!,
+        notificationContentLevel = prefs.getString("notificationContentLevel", ContentLevel.CONTENT.wire)!!,
+        mediaScopeMode = prefs.getString("mediaScopeMode", ScopeMode.BLACKLIST.wire)!!,
+        mediaPackages = prefs.getString("mediaPackages", "")!!,
+        mediaContentLevel = prefs.getString("mediaContentLevel", ContentLevel.CONTENT.wire)!!
     )
+        val needsMigration = prefs.contains("configurationFormat") && (storedFormat < CONFIGURATION_FORMAT_VERSION || !hasMigration || rawConfig.policyMigrationVersion < LegacyPolicyMigration.CURRENT_VERSION)
+        val config = if (!prefs.contains("configurationFormat")) {
+            rawConfig.copy(policyMigrationVersion = LegacyPolicyMigration.CURRENT_VERSION, uiPageMode = "ui_preferred", localContentOcr = false)
+        } else if (needsMigration) {
+            LegacyPolicyMigration.migrate(rawConfig.copy(policyMigrationVersion = if (storedFormat < CONFIGURATION_FORMAT_VERSION) 0 else rawConfig.policyMigrationVersion))
+        } else {
+            rawConfig
+        }
         if (!prefs.contains("configurationFormat")) {
             val editor = prefs.edit().putBoolean("enabled", prefs.getBoolean("enabled", false))
             configurationValues(config, "").forEach { (key, value) -> when (value) {
@@ -116,8 +166,19 @@ class Settings(private val context: Context) {
                 else -> error("Unsupported configuration value")
             } }
             if (!editor.commit()) throw SettingsWriteFailure()
+        } else if (needsMigration) {
+            // Atomically commit new policy keys and advance configurationFormat from 4 -> 5
+            // so downgrading to a pre-A1 build fails closed instead of ignoring new privacy restrictions.
+            val editor = prefs.edit().putInt("configurationFormat", CONFIGURATION_FORMAT_VERSION)
+            policyValues(config).forEach { (key, value) -> when (value) {
+                is String -> editor.putString(key, value); is Int -> editor.putInt(key, value)
+                is Long -> editor.putLong(key, value); is Boolean -> editor.putBoolean(key, value)
+                else -> error("Unsupported configuration value")
+            } }
+            if (!editor.commit()) throw SettingsWriteFailure()
         }
-        cachedPrefs = prefs; cachedValues = values; cachedConfig = config
+        val latestValues = prefs.all.filterKeys { it in configurationKeys || it in optionalConfigurationKeys }
+        cachedPrefs = prefs; cachedValues = latestValues; cachedConfig = config
         config
     }
     private fun credentials(ciphertext: String?): String {
@@ -128,11 +189,27 @@ class Settings(private val context: Context) {
         }
         return cachedToken
     }
+    private fun policyValues(c: CollectorConfig): Map<String, Any> = mapOf(
+        "policyMigrationVersion" to LegacyPolicyMigration.CURRENT_VERSION,
+        "uiPageMode" to "ui_preferred",
+        "localContentOcr" to false,
+        "screenScopeMode" to c.screenScopeMode,
+        "screenWhitelistPackages" to c.screenWhitelistPackages,
+        "durationCollectionEnabled" to c.durationCollectionEnabled,
+        "durationScopeMode" to c.durationScopeMode,
+        "durationPackages" to c.durationPackages,
+        "notificationScopeMode" to c.notificationScopeMode,
+        "notificationPackages" to c.notificationPackages,
+        "notificationContentLevel" to c.notificationContentLevel,
+        "mediaScopeMode" to c.mediaScopeMode,
+        "mediaPackages" to c.mediaPackages,
+        "mediaContentLevel" to c.mediaContentLevel
+    )
     private fun configurationValues(c: CollectorConfig, origin: String): Map<String, Any> = mapOf(
-            "configurationFormat" to LocalDataFormat.VERSION, "authSignedOut" to c.authSignedOut, "authExpiresAt" to c.authExpiresAt, "authProcess" to c.authProcess,
-            "uiPageMode" to c.uiPageMode, "uiPageRules" to c.uiPageRules,
+            "configurationFormat" to CONFIGURATION_FORMAT_VERSION, "authSignedOut" to c.authSignedOut, "authExpiresAt" to c.authExpiresAt, "authProcess" to c.authProcess,
+            "uiPageMode" to "ui_preferred", "uiPageRules" to c.uiPageRules,
             "uploadGateEnabled" to c.uploadGate.enabled, "uploadGateText" to c.uploadGate.blockedText, "uploadGateFailure" to c.uploadGate.failureAction,
-            "localContentOcr" to c.localContentOcr, "ocrMode" to c.ocrMode, "ocrAppModes" to c.ocrAppModes, "imageDedupeMode" to c.imageDedupeMode, "imageDedupeDiagnosticsEnabled" to c.imageDedupeDiagnosticsEnabled,
+            "localContentOcr" to false, "ocrMode" to c.ocrMode, "ocrAppModes" to c.ocrAppModes, "imageDedupeMode" to c.imageDedupeMode, "imageDedupeDiagnosticsEnabled" to c.imageDedupeDiagnosticsEnabled,
             "syncPaused" to c.syncPaused, "dataOrigin" to origin, "syncMode" to c.syncMode, "syncIntervalMinutes" to c.syncIntervalMinutes,
             "syncChargingOnly" to c.syncChargingOnly, "syncBatteryNotLow" to c.syncBatteryNotLow,
             "packedUpload" to c.packedUpload, "syncBatchSize" to c.syncBatchSize, "jsonlWindowMinutes" to c.jsonlWindowMinutes, "server" to c.server.trim().trimEnd('/'),
@@ -144,7 +221,7 @@ class Settings(private val context: Context) {
             "jpegQuality" to c.jpegQuality, "captureMaxSide" to c.captureMaxSide, "chargingOnly" to c.chargingOnly,
             "notificationCollectionEnabled" to c.notificationCollectionEnabled, "deviceEventCollectionEnabled" to c.deviceEventCollectionEnabled,
             "mediaCollectionEnabled" to c.mediaCollectionEnabled, "screenCollectionEnabled" to c.screenCollectionEnabled, "batteryPauseBelowPct" to c.batteryPauseBelowPct,
-            "diagnosticsEnabled" to c.diagnosticsEnabled, "diagnosticsIntervalSeconds" to c.diagnosticsIntervalSeconds)
+            "diagnosticsEnabled" to c.diagnosticsEnabled, "diagnosticsIntervalSeconds" to c.diagnosticsIntervalSeconds) + policyValues(c)
 
     fun save(c: CollectorConfig, expected: CollectorConfig? = null, confirmCentralEndpoint: Boolean = false) = synchronized(Settings::class.java) {
         if (expected != null && read() != expected) throw SettingsChangedFailure()
@@ -229,12 +306,22 @@ class Settings(private val context: Context) {
         edit.apply()
     }
     companion object {
+        const val LEGACY_CONFIGURATION_FORMAT_VERSION = LocalDataFormat.VERSION
+        /** Configuration format 5 prevents downgraded pre-A1 builds from ignoring decoupled whitelist/content restrictions. */
+        const val CONFIGURATION_FORMAT_VERSION = 5
         private var cachedPrefs: android.content.SharedPreferences? = null
         private var cachedValues: Map<String, *>? = null
         private var cachedConfig: CollectorConfig? = null
         private var cachedCiphertext: String? = null
         private var cachedToken = ""
         private val configurationKeys = setOf("configurationFormat", "dataOrigin", "authSignedOut", "authExpiresAt", "authProcess", "uiPageMode", "uiPageRules", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "appCollectionRules", "batteryPauseBelowPct", "captureMaxSide", "chargingOnly", "debugHttp", "deviceEventCollectionEnabled", "deviceName", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "enabled", "excluded", "imageDedupeDiagnosticsEnabled", "imageDedupeMode", "interval", "jpegQuality", "jsonlWindowMinutes", "masks", "mediaCollectionEnabled", "metadataEnabled", "mode", "notificationCollectionEnabled", "ocrAppModes", "ocrMode", "screenCollectionEnabled", "server", "syncBatchSize", "syncBatteryNotLow", "syncChargingOnly", "syncIntervalMinutes", "syncMode", "token", "wifiOnly")
+        private val optionalConfigurationKeys = setOf(
+            "syncPaused", "localContentOcr", "policyMigrationVersion",
+            "screenScopeMode", "screenWhitelistPackages",
+            "durationCollectionEnabled", "durationScopeMode", "durationPackages",
+            "notificationScopeMode", "notificationPackages", "notificationContentLevel",
+            "mediaScopeMode", "mediaPackages", "mediaContentLevel"
+        )
 
     }
     fun status(state: String, message: String) {

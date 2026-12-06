@@ -6,16 +6,18 @@ import org.json.JSONObject
 /** Platform-reported facts only. Neither titles nor package names dispatch semantic categories. */
 internal object MediaPrivacy {
     val contentKeys = setOf("title", "artist", "album", "displaySubtitle", "mediaId")
-    fun mode(appId: String, config: CollectorConfig): AppCollectionMode {
-        if (appId.isBlank() || appId in PrivacyRules.exclusions(config.excludedPackages)) return AppCollectionMode.OFF
-        val rules = AppCollectionRules.parse(config.appCollectionRules)
-        return rules.apps[appId] ?: rules.defaultMode
+    fun mediaLevel(appId: String, config: CollectorConfig): ObservationLevel = CapturePolicies.mediaLevel(appId, config)
+    fun notificationLevel(appId: String, config: CollectorConfig): ObservationLevel = CapturePolicies.notificationLevel(appId, config)
+    fun mode(appId: String, config: CollectorConfig): AppCollectionMode = when (mediaLevel(appId, config)) {
+        ObservationLevel.OFF -> AppCollectionMode.OFF
+        ObservationLevel.ACTIVITY -> AppCollectionMode.ACTIVITY
+        ObservationLevel.CONTENT -> AppCollectionMode.CONTENT
     }
     fun session(raw: JSONObject, config: CollectorConfig, activityOnly: Boolean = false): JSONObject? {
-        val mode = mode(raw.optString("appId"), config)
-        if (mode == AppCollectionMode.OFF) return null
+        val level = mediaLevel(raw.optString("appId"), config)
+        if (level == ObservationLevel.OFF) return null
         return JSONObject(raw.toString()).apply {
-            if (activityOnly || mode == AppCollectionMode.ACTIVITY) contentKeys.forEach(::remove)
+            if (activityOnly || level == ObservationLevel.ACTIVITY) contentKeys.forEach(::remove)
         }
     }
     fun snapshot(status: String, sessions: List<JSONObject>, observedAt: String = java.time.Instant.now().toString()) = JSONObject().put("status", status).put("observedAt", observedAt)

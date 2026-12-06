@@ -77,9 +77,10 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
         try { executor.execute {
             try {
                 if (!isCurrent() || !settings.enabled || closed || ConnectionGuard.changing() || !unlocked(context) || !settings.read().sameCaptureConfiguration(config) || policy(config, windows) != selected) return@execute
+                val appId = requireNotNull(windows.foreground)
+                if (!config.durationCollectionEnabled || !CapturePolicies.allowsDuration(appId, config)) return@execute
                 checkStorage(config)
                 val now = observedAtMs
-                val appId = requireNotNull(windows.foreground)
                 val duration = duration(now, appId, selected, config.intervalSeconds)
                 val event = JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", settings.deviceId)
                     .put("deviceName", config.deviceName).put("platform", "android").put("capturedAt", capturedAt).put("durationMs", duration)
@@ -102,37 +103,21 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
         observationClock.interval(now, appId, mode, intervalSeconds * 1000L)
     /** Duration is a separate durable observation, never multiplied by content objects. */
     @Synchronized internal fun recordDuration(windows:WindowSnapshot,config:CollectorConfig,sample:CaptureObservation,isCurrent:()->Boolean={true}) {
+        // Respect decoupled duration enablement & scope across both UsageStats and Accessibility paths.
+        if (!config.durationCollectionEnabled) return
+        if (ForegroundApps.usageAllowed(context)) return
         if(!allows(config,windows,AppCollectionChannel.DURATION)||closed||!isCurrent()||!settings.enabled||!unlocked(context)||!settings.read().sameCaptureConfiguration(config))return
         val battery=Diagnostics.battery(context)
         if(config.chargingOnly&&!battery.second||config.batteryPauseBelowPct>0&&(battery.first<0||battery.first<config.batteryPauseBelowPct))return
         val app=windows.foreground?:return
+        if (!CapturePolicies.allowsDuration(app, config)) return
         val event=JSONObject().put("id",java.util.UUID.randomUUID().toString()).put("deviceId",settings.deviceId).put("deviceName",config.deviceName).put("platform","android")
             .put("capturedAt",sample.at).put("durationMs",duration(sample.elapsed,app,AppCollectionMode.CONTENT,config.intervalSeconds)).put("appId",app).put("appName",CollectorMetadata.appName(context,app)).put("source","activity")
             .put("privacy",JSONObject().put("excluded",false).put("redacted",false).put("mode","none").put("collection","activity"))
-            .put("metadata",JSONObject().put("version",1).put("observedAt",sample.at).put("collector",JSONObject().put("method","accessibility")).put("captureObservation",sample.metadata(config,windows)))
+            .put("metadata",JSONObject().put("version",1).put("observedAt",sample.at).put("collector",JSONObject().put("method",if (config.effectiveMode() == "projection") "media_projection" else "accessibility")).put("captureObservation",sample.metadata(config,windows)))
         if(!isCurrent())return
         context.queue().enqueue(event,null)
         observationClock.accept(sample.elapsed,app,AppCollectionMode.CONTENT);settings.captured(sample.at);scheduleUpload(config)
-    }
-    private class ContentPrivacyRejected:IllegalStateException()
-    private fun contentOcr(bitmap:Bitmap,windows:WindowSnapshot,config:CollectorConfig,sample:CaptureObservation,isCurrent:()->Boolean) {
-        if(!config.localContentOcr||!sample.contentCurrent()||!allows(config,windows,AppCollectionChannel.OCR)||sample.nodes?.optBoolean("ocrSafe")!=true)return
-        val approved=bitmap.copy(Bitmap.Config.ARGB_8888,true)
-        try {
-            ImagePrivacy.applyMasks(approved,Mask.parse(config.masks))
-            if(!ImagePrivacy.applyOcrRegions(approved,sample.nodes))return
-            val text=ocrInstance.value.recognize(approved,config,windows.foreground){sample.contentCurrent()&&isCurrent()&&settings.enabled&&unlocked(context)&&settings.read().sameCaptureConfiguration(config)}
-            if(text.isBlank()||!sample.contentCurrent()||!isCurrent()||!allows(config,windows,AppCollectionChannel.OCR))return
-            if(UploadGate.review(config.uploadGate){text}!="allow")throw ContentPrivacyRejected()
-            val app=windows.foreground?:return
-            val page=sample.ocrPage(text,sample.nodes.optString("appVersion"),sample.nodes.optString("activity"))
-            val event=JSONObject().put("id",UUID.randomUUID().toString()).put("deviceId",settings.deviceId).put("deviceName",config.deviceName).put("platform","android").put("capturedAt",sample.at).put("durationMs",0).put("appId",app).put("appName",CollectorMetadata.appName(context,app)).put("source","ui_page").put("ocrText",UiPageRules.text(page))
-                .put("privacy",JSONObject().put("excluded",false).put("redacted",true).put("mode","local").put("collection","content"))
-                .put("metadata",JSONObject().put("version",1).put("observedAt",sample.at).put("collector",JSONObject().put("method","accessibility")).put("captureObservation",sample.metadata(config,windows)).put("uiPage",page))
-            UiPageRules.validateEvent(event)
-            if(!sample.contentCurrent()||!isCurrent()||!settings.enabled||!unlocked(context)||!settings.read().sameCaptureConfiguration(config))return
-            context.queue().enqueue(event,null);settings.captured(sample.at);scheduleUpload(config)
-        } finally {approved.recycle()}
     }
     fun submit(bitmap: Bitmap, windows: WindowSnapshot, config: CollectorConfig, capturedAt: String = Instant.now().toString(), observedAtMs: Long = SystemClock.elapsedRealtime(), sample: CaptureObservation = CaptureObservation(at=capturedAt,elapsed=observedAtMs), isCurrent: () -> Boolean = { true }) {
         if (closed || !busy.compareAndSet(false, true)) { bitmap.recycle(); Operations.record(context, OperationKind.FRAME_BLOCKED, OperationReason.STATE_CHANGED); return }
@@ -151,9 +136,6 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                 stage = EventStage.QUEUE
                 checkStorage(config)
                 if(config.effectiveMode()=="projection")recordDuration(windows,config,sample,isCurrent)
-                try { contentOcr(bitmap,windows,config,sample,isCurrent) }
-                catch(_:ContentPrivacyRejected){pause(MoteI18n.text("页面隐私审查未通过，已跳过"));return@execute}
-                catch(error:Exception){if(!isCurrent())return@execute;Operations.record(context,OperationKind.CAPTURE_FAILED,Operations.failure(error,EventStage.CAPTURE))}
                 if(!allows(config,windows,AppCollectionChannel.SCREENSHOT))return@execute
                 // Approximate matches only discard this frame. They never inherit an approval,
                 // image, or OCR result. Diagnostics deliberately retains the reviewed-pair path.
@@ -290,11 +272,25 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
     }
     @Synchronized fun close() { if (closed) return; closed = true; dedupeReference = null; executor.execute { if (ocrInstance.isInitialized()) ocrInstance.value.close() }; executor.shutdown() }
     companion object {
-        fun allows(config:CollectorConfig,windows:WindowSnapshot,channel:AppCollectionChannel):Boolean = (channel==AppCollectionChannel.DURATION || !protectedWindow(windows)) && config.screenCollectionEnabled && config.collectionRules.allows(windows,PrivacyRules.exclusions(config.excludedPackages),channel)
+        fun allows(config:CollectorConfig,windows:WindowSnapshot,channel:AppCollectionChannel):Boolean {
+            if (channel == AppCollectionChannel.OCR) return false
+            if (channel == AppCollectionChannel.DURATION) {
+                if (!config.durationCollectionEnabled) return false
+                val fg = windows.foreground
+                if (fg.isNullOrBlank() || !CapturePolicies.allowsDuration(fg, config)) return false
+                if (!CapturePolicies.durationScope(config).allowsVisibleWindows(windows)) return false
+            }
+            val scopeMode = ScopeMode.from(config.screenScopeMode)
+            val whitelist = AppScopePolicy.parsePackages(config.screenWhitelistPackages)
+            return (channel==AppCollectionChannel.DURATION || !protectedWindow(windows)) && config.screenCollectionEnabled &&
+                config.collectionRules.allows(windows,PrivacyRules.exclusions(config.excludedPackages),channel,scopeMode,whitelist)
+        }
 
         fun protectedWindow(windows: WindowSnapshot) = MoteApplication.visibleActivities > 0 || BuildConfig.APPLICATION_ID in windows.packages || windows.foreground == BuildConfig.APPLICATION_ID
         fun policy(config: CollectorConfig, windows: WindowSnapshot): AppCollectionMode {
-            val selected = config.collectionRules.decide(windows, PrivacyRules.exclusions(config.excludedPackages))
+            val scopeMode = ScopeMode.from(config.screenScopeMode)
+            val whitelist = AppScopePolicy.parsePackages(config.screenWhitelistPackages)
+            val selected = config.collectionRules.decide(windows, PrivacyRules.exclusions(config.excludedPackages), scopeMode, whitelist)
             // FLAG_SECURE pages yield black/partial frames. Also detect our visible activity
             // without accessibility permission; retain explicit activity-only accounting.
             return if (selected == AppCollectionMode.CONTENT && protectedWindow(windows)) AppCollectionMode.OFF else selected

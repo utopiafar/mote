@@ -90,7 +90,7 @@ object RuntimeSettings {
                 HttpJson.cancelActive()
                 reportProgress(MoteI18n.text("正在等待后台处理结束"))
                 val work = WorkManager.getInstance(app)
-                listOf("mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery", "mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-source-scan", "mote-source-periodic", "mote-capture-ocr", "mote-capture-ocr-recovery")
+                listOf("mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery", "mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-source-scan", "mote-source-periodic", "mote-capture-ocr", "mote-capture-ocr-recovery", UsageDurationCollector.UNIQUE_WORK_NAME)
                     .map { work.cancelUniqueWork(it).result }.forEach { it.get(10, TimeUnit.SECONDS) }
                 SyncSchedule.invalidate()
                 val deadline = SystemClock.elapsedRealtime() + 120_000
@@ -101,8 +101,11 @@ object RuntimeSettings {
                 reportProgress(MoteI18n.text("正在保存设置"))
                 ConnectionGuard.reconfigure(app, nextServer, bindLocal, expected) {
                     if (change == null) {
-                        val discardImageComparisons = settings.read().imageDedupeDiagnosticsEnabled && !next.imageDedupeDiagnosticsEnabled
+                        val previousConfig = settings.read()
+                        val discardImageComparisons = previousConfig.imageDedupeDiagnosticsEnabled && !next.imageDedupeDiagnosticsEnabled
+                        val durationPolicyChanged = UsageDurationEngine.policyStamp(previousConfig) != UsageDurationEngine.policyStamp(next)
                         settings.save(next, expected, confirmCentralEndpoint)
+                        if (durationPolicyChanged) UsageDurationCollector.recordPolicyChange(app, next)
                         if (discardImageComparisons) app.imageDedupeDiagnostics().clear()
                         ImageDedupeDiagnosticsMaintenance.configure(app, next.imageDedupeDiagnosticsEnabled)
                     } else change()
@@ -119,14 +122,14 @@ object RuntimeSettings {
                 val reconfiguration = CapturePlugin.controllers()?.reconfiguration
                 val applied = runCatching {
                     val config = current.getOrThrow()
-                    val enabled = settings.enabled && (config.screenCollectionEnabled || config.observesSystem()) && stopVersion == stopGeneration.get()
-                    if (!config.screenCollectionEnabled && !config.observesSystem()) executor.execute { settings.enabled = false }
+                    val enabled = settings.enabled && config.hasAnyCaptureSource() && stopVersion == stopGeneration.get()
+                    if (!config.hasAnyCaptureSource()) executor.execute { settings.enabled = false }
                     val resume = wasEnabled && enabled
                     var needsConsent = false
                     when (reconfiguration?.resume(wasEnabled, enabled, if (config.screenCollectionEnabled) config.effectiveMode() else "accessibility", ProjectionService.instance != null) ?: CaptureResume.STOPPED) {
                         CaptureResume.EXISTING_PROJECTION -> ProjectionService.instance!!.applyConfiguration(config)
                         CaptureResume.NEW_PROJECTION -> {
-                            if (!config.observesSystem()) { executor.execute { settings.enabled = false }; needsConsent = true }
+                            if (!config.observesSystem() && !config.durationCollectionEnabled) { executor.execute { settings.enabled = false }; needsConsent = true }
                         }
                         CaptureResume.ACCESSIBILITY -> {
                             ProjectionService.instance?.finishForModeChange()
@@ -152,6 +155,7 @@ object RuntimeSettings {
                 executor.execute {
                     runCatching {
                         if (applied.isSuccess) current.getOrNull()?.let { config ->
+                            UsageDurationCollector.schedule(app, settings, config)
                             UploadWorker.schedule(app, config)
                             dev.mote.collector.plugins.SourceProviderPlugin.owner(app).schedule()
                         }

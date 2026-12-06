@@ -27,23 +27,31 @@ data class AppCollectionRules(val defaultMode: AppCollectionMode, val apps: Map<
     fun mayCollectContent() = defaultMode.screenshots || defaultMode.structured || apps.values.any { it.screenshots || it.structured }
     fun mayCollectScreenshots() = defaultMode.screenshots || apps.values.any { it.screenshots }
     fun mayCollectStructured() = defaultMode.structured || apps.values.any { it.structured }
-    fun requiresWindowIdentity(excludedPackages: Set<String>) = excludedPackages.isNotEmpty() || defaultMode != AppCollectionMode.CONTENT || apps.values.any { it != AppCollectionMode.CONTENT }
-    /** Independent channel admission. OCR is structured content, with its separate opt-in checked by the caller. */
-    fun allows(windows: WindowSnapshot, excludedPackages: Set<String>, channel: AppCollectionChannel): Boolean {
+    fun requiresWindowIdentity(excludedPackages: Set<String>, scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()) =
+        scopeMode == ScopeMode.WHITELIST || excludedPackages.isNotEmpty() || defaultMode != AppCollectionMode.CONTENT || apps.values.any { it != AppCollectionMode.CONTENT }
+    /** Independent channel admission. Empty whitelist always fails closed. */
+    fun allows(windows: WindowSnapshot, excludedPackages: Set<String>, channel: AppCollectionChannel,
+               scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()): Boolean {
         if (windows.packages.any { it in excludedPackages }) return false
-        if (!windows.trustworthy && requiresWindowIdentity(excludedPackages)) return false
+        if (scopeMode == ScopeMode.WHITELIST) {
+            if (!windows.trustworthy || windows.packages.isEmpty() || whitelistPackages.isEmpty()) return false
+            if (windows.packages.any { it !in whitelistPackages }) return false
+        }
+        if (!windows.trustworthy && requiresWindowIdentity(excludedPackages, scopeMode, whitelistPackages)) return false
         val selected = windows.foreground?.let { apps[it] } ?: defaultMode
         if (!selected.allows(channel)) return false
         if (channel == AppCollectionChannel.DURATION) return windows.trustworthy && !windows.foreground.isNullOrBlank() && windows.foreground in windows.packages
         return windows.packages.none { it != windows.foreground && !(apps[it] ?: defaultMode).allows(channel) }
     }
-    fun selection(windows: WindowSnapshot, excludedPackages: Set<String>) = AppCollectionMode.fromChoices(
-        allows(windows, excludedPackages, AppCollectionChannel.DURATION),
-        allows(windows, excludedPackages, AppCollectionChannel.SCREENSHOT),
-        allows(windows, excludedPackages, AppCollectionChannel.STRUCTURED))
+    fun selection(windows: WindowSnapshot, excludedPackages: Set<String>,
+                  scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()) = AppCollectionMode.fromChoices(
+        allows(windows, excludedPackages, AppCollectionChannel.DURATION, scopeMode, whitelistPackages),
+        allows(windows, excludedPackages, AppCollectionChannel.SCREENSHOT, scopeMode, whitelistPackages),
+        allows(windows, excludedPackages, AppCollectionChannel.STRUCTURED, scopeMode, whitelistPackages))
     /** Scheduling projection for existing metadata observers; never capture-channel authorization. */
-    fun decide(windows: WindowSnapshot, excludedPackages: Set<String>): AppCollectionMode {
-        val selected = selection(windows, excludedPackages)
+    fun decide(windows: WindowSnapshot, excludedPackages: Set<String>,
+               scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()): AppCollectionMode {
+        val selected = selection(windows, excludedPackages, scopeMode, whitelistPackages)
         val requested = windows.foreground?.let { apps[it] } ?: defaultMode
         return if (selected.screenshots || selected.structured) AppCollectionMode.CONTENT
         else if (requested.screenshots || requested.structured) AppCollectionMode.OFF
