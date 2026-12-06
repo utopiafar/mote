@@ -2,13 +2,14 @@ import { app, powerMonitor } from 'electron';
 import { arch } from 'node:os';
 import { statfs } from 'node:fs/promises';
 import type { RecordMetadata } from '@mote/shared';
+import type { NativeDaemonPort } from './native-daemon';
 import { readDeviceMetadata, readPowerState } from './native';
 
 /** Optional observations never invent a value when the platform probe fails. No identifiers or paths leave here. */
-export async function collectRecordMetadata(helperPath: string, dataDirectory: string, method: NonNullable<RecordMetadata['collector']>['method'], signal?: AbortSignal): Promise<RecordMetadata> {
+export async function collectRecordMetadata(helperPath: string, dataDirectory: string, method: NonNullable<RecordMetadata['collector']>['method'], signal?: AbortSignal, daemon?: NativeDaemonPort): Promise<RecordMetadata> {
   const observedAt = new Date().toISOString();
   const [hardware, power, disk] = await Promise.allSettled([
-    readDeviceMetadata(helperPath, signal), readPowerState(helperPath, signal), statfs(dataDirectory),
+    readDeviceMetadata(helperPath, signal, daemon), readPowerState(helperPath, signal, daemon), statfs(dataDirectory),
   ]);
   signal?.throwIfAborted();
   const device: NonNullable<RecordMetadata['device']> = { ...(hardware.status === 'fulfilled' ? hardware.value.device : {}), architecture: arch() };

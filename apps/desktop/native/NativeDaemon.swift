@@ -1,0 +1,418 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+private func monotonicMillis() -> Int64 {
+    Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+}
+
+private func isoNow() -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.string(from: Date())
+}
+
+/// Dedicated serial stdout writer so large JPEG RPC responses never stall the
+/// main RunLoop, and bounded unsolicited events drop cleanly under backpressure.
+private final class DaemonStdoutWriter {
+    private let queue = DispatchQueue(label: "mote.daemon.stdout", qos: .utility)
+    private let lock = NSLock()
+    private var pendingEvents = 0
+    private let maxPendingEvents = 64
+
+    func writeReply(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        var line = data
+        line.append(0x0A)
+        queue.async {
+            FileHandle.standardOutput.write(line)
+        }
+    }
+
+    func writeEvent(_ payload: [String: Any], critical: Bool = false) {
+        if !critical {
+            lock.lock()
+            if pendingEvents >= maxPendingEvents {
+                lock.unlock()
+                return
+            }
+            pendingEvents += 1
+            lock.unlock()
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            if !critical {
+                lock.lock(); pendingEvents = max(0, pendingEvents - 1); lock.unlock()
+            }
+            return
+        }
+        var line = data
+        line.append(0x0A)
+        queue.async { [weak self] in
+            FileHandle.standardOutput.write(line)
+            guard !critical, let self else { return }
+            self.lock.lock()
+            self.pendingEvents = max(0, self.pendingEvents - 1)
+            self.lock.unlock()
+        }
+    }
+
+    func flush(completion: @escaping () -> Void) {
+        queue.async {
+            completion()
+        }
+    }
+}
+
+/// Main-thread OS observer for NSWorkspace app activation, sleep/wake, and
+/// optional AXObserver focused-window/title notifications. Starts disabled and
+/// never reads AX or windows until explicitly enabled via RPC `watch`.
+private final class DaemonEventWatcher {
+    private let sessionId: String
+    private let writer: DaemonStdoutWriter
+    private var seq: Int64 = 0
+    private var enabled = false
+    private var observeWindows = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var axObserver: AXObserver?
+    private var axObservedPid: pid_t = 0
+    private var axObservedApp: AXUIElement?
+    private var axObservedWindow: AXUIElement?
+
+    init(sessionId: String, writer: DaemonStdoutWriter) {
+        self.sessionId = sessionId
+        self.writer = writer
+    }
+
+    func configure(enabled: Bool, observeWindows: Bool) {
+        assert(Thread.isMainThread)
+        self.enabled = enabled
+        self.observeWindows = enabled && observeWindows
+        if !enabled {
+            teardown()
+            return
+        }
+        if workspaceObservers.isEmpty {
+            let center = NSWorkspace.shared.notificationCenter
+            workspaceObservers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                bumpNativeFocusTransitionEpoch()
+                guard let self, self.enabled else { return }
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication ?? NSWorkspace.shared.frontmostApplication
+                let id = foregroundIdentity(bundleID: app?.bundleIdentifier, name: app?.localizedName, pid: app?.processIdentifier)
+                self.emit(event: "app_activated", payload: ["appId": id.id, "appName": id.name, "pid": id.pid])
+                if self.observeWindows {
+                    self.bindAXObserver(pid: pid_t(id.pid))
+                } else {
+                    self.teardownAX()
+                }
+            })
+            workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.enabled else { return }
+                self.teardownAX()
+                self.emit(event: "system_sleep", payload: [:])
+            })
+            workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.enabled else { return }
+                self.emit(event: "system_wake", payload: [:])
+                if self.observeWindows, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                    self.bindAXObserver(pid: pid)
+                }
+            })
+        }
+        if self.observeWindows, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            bindAXObserver(pid: pid)
+        } else {
+            teardownAX()
+        }
+    }
+
+    func teardown() {
+        assert(Thread.isMainThread)
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        teardownAX()
+    }
+
+    private func teardownAX() {
+        if let observer = axObserver {
+            if let win = axObservedWindow {
+                AXObserverRemoveNotification(observer, win, kAXTitleChangedNotification as CFString)
+            }
+            if let app = axObservedApp {
+                AXObserverRemoveNotification(observer, app, kAXFocusedWindowChangedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        axObserver = nil
+        axObservedPid = 0
+        axObservedApp = nil
+        axObservedWindow = nil
+    }
+
+    private func bindAXObserver(pid: pid_t) {
+        assert(Thread.isMainThread)
+        teardownAX()
+        guard pid > 0, AXIsProcessTrusted() else { return }
+        var observer: AXObserver?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let callback: AXObserverCallback = { _, _, notification, userData in
+            guard let userData else { return }
+            let watcher = Unmanaged<DaemonEventWatcher>.fromOpaque(userData).takeUnretainedValue()
+            watcher.handleAXNotification(notification as String)
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let created = observer else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
+        AXObserverAddNotification(created, appElement, kAXFocusedWindowChangedNotification as CFString, refcon)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+        axObserver = created
+        axObservedPid = pid
+        axObservedApp = appElement
+        rebindFocusedWindowTitleObserver()
+    }
+
+    private func rebindFocusedWindowTitleObserver() {
+        guard let observer = axObserver, let appElement = axObservedApp else { return }
+        if let oldWin = axObservedWindow {
+            AXObserverRemoveNotification(observer, oldWin, kAXTitleChangedNotification as CFString)
+            axObservedWindow = nil
+        }
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else { return }
+        let win = unsafeBitCast(focused, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(win, 0.05)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(observer, win, kAXTitleChangedNotification as CFString, refcon)
+        axObservedWindow = win
+    }
+
+    private func handleAXNotification(_ notification: String) {
+        bumpNativeFocusTransitionEpoch()
+        guard enabled, observeWindows else { return }
+        if notification == kAXFocusedWindowChangedNotification as String {
+            rebindFocusedWindowTitleObserver()
+        }
+        let app = NSWorkspace.shared.frontmostApplication
+        let id = foregroundIdentity(bundleID: app?.bundleIdentifier, name: app?.localizedName, pid: app?.processIdentifier)
+        emit(event: "window_changed", payload: [
+            "appId": id.id,
+            "appName": id.name,
+            "pid": id.pid,
+            "notification": notification,
+        ])
+    }
+
+    private func emit(event: String, payload: [String: Any]) {
+        seq += 1
+        let critical = (event == "app_activated" || event == "system_sleep" || event == "system_wake")
+        writer.writeEvent([
+            "event": event,
+            "sessionId": sessionId,
+            "seq": seq,
+            "monotonicMs": monotonicMillis(),
+            "observedAt": isoNow(),
+            "payload": payload,
+        ], critical: critical)
+    }
+}
+
+private final class DaemonState {
+    private let lock = NSLock()
+    private var inFlight = 0
+    private var screenCaptureInFlight = false
+    private let maxInFlight = 16
+
+    func tryAcquire(isScreenCapture: Bool) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if inFlight >= maxInFlight { return "busy" }
+        if isScreenCapture && screenCaptureInFlight { return "coalesced" }
+        inFlight += 1
+        if isScreenCapture { screenCaptureInFlight = true }
+        return nil
+    }
+
+    func release(isScreenCapture: Bool) {
+        lock.lock()
+        inFlight = max(0, inFlight - 1)
+        if isScreenCapture { screenCaptureInFlight = false }
+        lock.unlock()
+    }
+}
+
+private func daemonCapabilities() -> [String: Any] {
+    var processTap = false
+    if #available(macOS 14.2, *) { processTap = true }
+    return [
+        "sckScreenshot": true,
+        "axObserver": true,
+        "processTap": processTap,
+    ]
+}
+
+func runNativeDaemon() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+
+    let sessionId = UUID().uuidString.lowercased()
+    let writer = DaemonStdoutWriter()
+    let watcher = DaemonEventWatcher(sessionId: sessionId, writer: writer)
+    let state = DaemonState()
+    let rpcQueue = DispatchQueue(label: "mote.daemon.rpc", qos: .userInitiated, attributes: .concurrent)
+
+    let osVersion = ProcessInfo.processInfo.operatingSystemVersion
+    writer.writeReply([
+        "event": "ready",
+        "protocolVersion": 1,
+        "sessionId": sessionId,
+        "monotonicMs": monotonicMillis(),
+        "macOSVersion": "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)",
+        "capabilities": daemonCapabilities(),
+        "permissions": [
+            "screen": CGPreflightScreenCaptureAccess(),
+            "accessibility": AXIsProcessTrusted(),
+        ],
+    ])
+
+    let shutdownNow = {
+        writer.flush {
+            DispatchQueue.main.async {
+                watcher.teardown()
+                exit(0)
+            }
+        }
+    }
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        let stdinHandle = FileHandle.standardInput
+        var buffer = Data()
+        let maxLineBytes = 12 * 1024 * 1024
+
+        while true {
+            let chunk = stdinHandle.availableData
+            if chunk.isEmpty {
+                shutdownNow()
+                return
+            }
+            buffer.append(chunk)
+            if buffer.count > maxLineBytes {
+                buffer.removeAll(keepingCapacity: false)
+                continue
+            }
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<newline)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                guard !lineData.isEmpty else { continue }
+                guard let request = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                      let id = request["id"] as? String, !id.isEmpty, id.count <= 128,
+                      let cmd = request["cmd"] as? String, !cmd.isEmpty else { continue }
+                let params = (request["params"] as? [String: Any]) ?? [:]
+
+                if cmd == "shutdown" {
+                    writer.writeReply(["id": id, "ok": true, "result": ["stopped": true]])
+                    shutdownNow()
+                    return
+                }
+
+                let isCapture = (cmd == "capture-screen")
+                if let rejection = state.tryAcquire(isScreenCapture: isCapture) {
+                    writer.writeReply(["id": id, "ok": false, "error": rejection])
+                    continue
+                }
+
+                let reply: ([String: Any]?, String?) -> Void = { result, error in
+                    state.release(isScreenCapture: isCapture)
+                    if let error = error {
+                        writer.writeReply(["id": id, "ok": false, "error": error])
+                    } else {
+                        writer.writeReply(["id": id, "ok": true, "result": result ?? [:]])
+                    }
+                }
+
+                switch cmd {
+                case "ping":
+                    reply(["pong": true, "monotonicMs": monotonicMillis(), "sessionId": sessionId], nil)
+                case "watch":
+                    let enabled = (params["enabled"] as? Bool) ?? false
+                    let observeWindows = (params["observeWindows"] as? Bool) ?? false
+                    DispatchQueue.main.async {
+                        watcher.configure(enabled: enabled, observeWindows: observeWindows)
+                        reply(["enabled": enabled, "observeWindows": enabled && observeWindows], nil)
+                    }
+                case "activity":
+                    DispatchQueue.main.async {
+                        var res = helperActivity()
+                        res["monotonicMs"] = monotonicMillis()
+                        reply(res, nil)
+                    }
+                case "active":
+                    DispatchQueue.main.async {
+                        do { reply(try helperActive(), nil) }
+                        catch { reply(nil, "active_failed") }
+                    }
+                case "power":
+                    rpcQueue.async { reply(helperPowerState(), nil) }
+                case "device":
+                    rpcQueue.async { reply(helperDeviceInfo(), nil) }
+                case "installed-apps":
+                    rpcQueue.async { reply(helperInstalledApps(), nil) }
+                case "permission-settings-window":
+                    DispatchQueue.main.async { reply(helperPermissionSettingsWindow(), nil) }
+                case "calendar-status":
+                    rpcQueue.async { reply(helperCalendarStatus(), nil) }
+                case "notifications":
+                    rpcQueue.async { reply(helperNotifications(), nil) }
+                case "ocr":
+                    rpcQueue.async {
+                        guard let b64 = params["imageBase64"] as? String,
+                              let bytes = Data(base64Encoded: b64) else {
+                            reply(nil, "invalid_image")
+                            return
+                        }
+                        do { reply(try helperRecognizeOcr(bytes), nil) }
+                        catch { reply(nil, "ocr_failed") }
+                    }
+                case "qr":
+                    rpcQueue.async {
+                        guard let b64 = params["imageBase64"] as? String,
+                              let bytes = Data(base64Encoded: b64) else {
+                            reply(nil, "invalid_image")
+                            return
+                        }
+                        do { reply(try helperRecognizeQr(bytes), nil) }
+                        catch { reply(nil, "qr_failed") }
+                    }
+                case "browser-context":
+                    rpcQueue.async {
+                        guard let inputData = try? JSONSerialization.data(withJSONObject: params) else {
+                            reply(nil, "invalid_params")
+                            return
+                        }
+                        reply(browserCaptureContext(inputData), nil)
+                    }
+                case "ui-page":
+                    rpcQueue.async {
+                        guard let inputData = try? JSONSerialization.data(withJSONObject: params) else {
+                            reply(nil, "invalid_params")
+                            return
+                        }
+                        reply(wechatCaptureSnapshot(inputData), nil)
+                    }
+                case "capture-screen":
+                    captureScreenAsync(params) { result in
+                        reply(result, nil)
+                    }
+                default:
+                    reply(nil, "unknown_command")
+                }
+            }
+        }
+    }
+
+    app.run()
+}

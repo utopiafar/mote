@@ -26,6 +26,7 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
+import { NativeDaemonClient } from './native-daemon';
 import { ConnectionError, testConnection } from './connection';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -252,6 +253,7 @@ let registerHostIpc: (channel: string, operation: (...args: unknown[]) => unknow
 };
 
 let chromePlugin:ChromePlugin|undefined;
+let nativeDaemon: NativeDaemonClient | undefined;
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
@@ -261,7 +263,7 @@ else {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
-    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
+    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
   app.on('activate', showWindow);
@@ -305,6 +307,7 @@ else {
     let pendingStorageDirectory: string | undefined;
 
     const helperPath = app.isPackaged ? join(process.resourcesPath, 'native', 'mote-helper') : join(__dirname, '..', 'native', 'bin', 'mote-helper');
+    nativeDaemon = process.platform === 'darwin' ? new NativeDaemonClient(helperPath) : undefined;
     const bundlePath = app.isPackaged ? await realpath(resolve(process.resourcesPath, '../..')) : undefined;
     await systemTools.initialize({
       updatesDirectory: join(dataDirectory, 'updates'),
@@ -341,14 +344,14 @@ else {
     const diagnostics = new DiagnosticsRecorder(join(dataDirectory, 'diagnostics'));
     diagnosticsRecorder = diagnostics;
     const configureDiagnostics = async () => diagnostics.configure({ enabled: settings.diagnosticsEnabled, intervalMs: settings.diagnosticIntervalSeconds * 1000 }, async () => ({
-      queueBytes: queue.stats().bytes, modelBytes: 0, ...await readPowerState(helperPath).catch(() => ({})),
+      queueBytes: queue.stats().bytes, modelBytes: 0, ...await readPowerState(helperPath, undefined, nativeDaemon).catch(() => ({})),
     }));
     const syncHistory = new SyncHistory(join(dataDirectory,'sync-history.sqlite')); await syncHistory.initialize();
     chromePlugin=createChromePlugin({profileDirectory:dataDirectory,helperPath,extensionDirectory:app.isPackaged?join(process.resourcesPath,'chrome-extension'):join(__dirname,'..','chrome-extension'),electronExecutable:process.execPath,platform:process.platform,settings:()=>settings.chromeOrigins,guard:()=>{if(recoveryRequired)throw new Error(recoveryRequired);},openPath:path=>shell.openPath(path),openExtensions:async url=>{await promisify(execFile)('/usr/bin/open',['-a','Google Chrome',url]);}});await chromePlugin.initialize();
     capturePlugin = createCapturePlugin({
       queue, settings: () => settings, helperPath, encryptedStorageAvailable,
       onChange: updateUi, status: clientStatus, diagnostics, events, sources: localSources,
-      history: syncHistory, browserCapture: chromePlugin?.provider, serialize,
+      history: syncHistory, browserCapture: chromePlugin?.provider, daemon: nativeDaemon, serialize,
       background: (channel, label, operation) => backgroundJobs.run(channel, label, operation),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
       changed: () => { if (!quitting) updateUi(clientStatus()); },
@@ -367,7 +370,7 @@ else {
       queue,
       platform: currentPlatform,
       serialize,
-      metadata: () => collectRecordMetadata(helperPath, dataDirectory, 'manual'),
+      metadata: () => collectRecordMetadata(helperPath, dataDirectory, 'manual', undefined, nativeDaemon),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
       onSubmitted: () => { updateUi(clientStatus()); if (!quitting) void collector.upload(); },
       event: (stage, code, details) => void events.record(stage, code, details),
@@ -405,7 +408,7 @@ else {
         const selected = await dialog.showOpenDialog(window!, { title: kind === 'qr' ? moteText("选择中央连接二维码图片") : moteText("选择中央连接邀请 JSON"), properties: ['openFile'], filters: [{ name: kind === 'qr' ? 'QR image' : 'Mote connection JSON', extensions: kind === 'qr' ? ['png', 'jpg', 'jpeg'] : ['json', 'txt'] }] });
         return selected.canceled ? undefined : selected.filePaths[0];
       },
-      recognizeQr: bytes => recognizeInvitationQr(helperPath, bytes),
+      recognizeQr: bytes => recognizeInvitationQr(helperPath, bytes, nativeDaemon),
       settleNotes: () => notes.settle(),
       onLanguageChanged: () => { refreshApplicationMenu(); updateUi(clientStatus()); },
       reloadWindows: () => { window?.webContents.reload(); if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.webContents.reload(); },
@@ -504,7 +507,7 @@ else {
       broadcastAppearance();return appearanceState();
     });
     registerHostIpc(hostChannels.getStatus, () => clientStatus());
-    registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath).catch(() => []) : []);
+    registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath, nativeDaemon).catch(() => []) : []);
     registerHostIpc(hostChannels.feedback, () => shell.openExternal(githubFeedbackUrl({
       version: app.getVersion(),
       platform: `${process.platform === 'darwin' ? 'macOS' : currentPlatform} ${process.getSystemVersion()} · ${process.arch}`,
