@@ -33,7 +33,7 @@ export async function generatedLocalImageSetup(t:TestContext,runtime:'native'|'d
  t.mock.method(globalThis,'fetch',(input:Parameters<typeof fetch>[0],init?:RequestInit)=>String(input).startsWith('https://generated-image-setup.invalid/')?originalFetch(downloadEndpoint,init):originalFetch(input,init));
  const reservation=createServer();reservation.listen(0,'127.0.0.1');await once(reservation,'listening');const port=(reservation.address() as {port:number}).port;await new Promise<void>(resolve=>reservation.close(()=>resolve()));
  const python=execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim(),worker=workerFixture?.script??join(directory,'generated-vlm.py'),pidPath=join(directory,'worker.pid');
- const scripts=fileURLToPath(new URL('../../../../scripts/',import.meta.url));
+ const scripts=fileURLToPath(new URL('../../../../workers/',import.meta.url));
  if(!workerFixture)await writeFile(worker,`import json,os,sys
 from pathlib import Path
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler

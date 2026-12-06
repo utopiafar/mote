@@ -28,7 +28,7 @@ import {type PluginControlStore} from '../src/plugins/plugin-control-store.js';
 import {agentModelConnection} from '../src/model-authorization-host.js';
 import {authorizeFixtureModels,setFixtureModelProcessing,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 
-const scripts=fileURLToPath(new URL('../../../scripts/',import.meta.url));
+const scripts=fileURLToPath(new URL('../../../workers/',import.meta.url));
 const token='generated-img03-worker-token-at-least-32-characters',revision='generated-img03-weights';
 const producer=`import sys,json
 import mote_vlm as v

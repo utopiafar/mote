@@ -49,7 +49,7 @@ def diarize(flip):
      {'speaker':1,'startMs':250,'endMs':300,'wavBase64':generated_preview()}])
   return c.diarize_from_checkpoint(diarize_request,source,request['identity'],lambda cp,options:result)
 print(c.serialize({'recognition':recognition,'diarization':diarize(False),'rediarization':diarize(True),'native':native}))
-`],{cwd:fileURLToPath(new URL('../../../scripts/',import.meta.url)),encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
+`],{cwd:fileURLToPath(new URL('../../../workers/',import.meta.url)),encoding:'utf8',timeout:30_000,maxBuffer:4*1024*1024});
 assert.equal(producer.status,0,producer.stderr||String(producer.error));
 const generated=JSON.parse(producer.stdout) as {recognition:unknown;diarization:unknown;rediarization:unknown;native:{sentence_info:{text:string}[]}};
 const wave=Buffer.alloc(32044);

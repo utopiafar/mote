@@ -5,7 +5,7 @@ installed `dialogue` directory. It persists the recognize response before callin
 again with operation=diarize. Errors carry domain codes; only the worker may
 claim termination after reaping its child. No HTTP server, cache or process pool.
 
-`python3 scripts/mote_funasr.py --manifest` exports CORE-01's exact asset input.
+`python3 workers/mote_funasr.py --manifest` exports CORE-01's exact asset input.
 ModelScope metadata supplies sizes/SHA256; no weights are fetched by this module.
 """
 from contextlib import contextmanager

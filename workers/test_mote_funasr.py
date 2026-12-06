@@ -450,7 +450,7 @@ class FunasrEngine(unittest.TestCase):
             self.assertEqual(runtime.closed, 1)
 
     def test_recognized_text_is_inert_at_the_punctuation_url_and_file_boundary(self):
-        for raw in ('https://example.invalid/generated-transcript', 'scripts/mote_funasr.py'):
+        for raw in ('https://example.invalid/generated-transcript', 'workers/mote_funasr.py'):
             with self.subTest(raw=raw), generated_engine() as f:
                 runtime = GeneratedRuntime([[0, 1000]], [raw], ['合成标点结果。'])
                 response = f.run(runtime)

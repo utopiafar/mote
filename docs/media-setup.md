@@ -11,7 +11,7 @@ Central has separate installation roles for `ocr`, `dialogue`, `speaker-wespeake
 | Speaker WeSpeaker | Retained asset role for explicit bundles; no current built-in processing consumer or managed preparation entry. FunASR uses CAM++ from the dialogue installation. |
 | Local image | InternVL3-14B-4bit, first targeting Native macOS Apple Silicon with MLX; optional plugin, default off. |
 
-Exact required files, revisions, sizes, hashes and licenses live in [media-assets.ts](../apps/server/src/media-assets.ts), [funasr-models.json](../scripts/funasr-models.json) and [qwen-asr-models.json](../scripts/qwen-asr-models.json). Installation validates the complete catalog before atomically publishing a receipt. Old markers, mixed weights or a directory's existence do not establish readiness. On Apple Silicon, prepare **Recording transcription and speakers** in Settings after upgrading to install the selected dialogue assets and dependencies. Installation never grants background processing, starts historical scans or enables the image plugin.
+Exact required files, revisions, sizes, hashes and licenses live in [media-assets.ts](../apps/server/src/media-assets.ts), [funasr-models.json](../workers/funasr-models.json) and [qwen-asr-models.json](../workers/qwen-asr-models.json). Installation validates the complete catalog before atomically publishing a receipt. Old markers, mixed weights or a directory's existence do not establish readiness. On Apple Silicon, prepare **Recording transcription and speakers** in Settings after upgrading to install the selected dialogue assets and dependencies. Installation never grants background processing, starts historical scans or enables the image plugin.
 
 Local image processing does not silently fall back to cloud. Memory, review and Ask retain their selected models and image-disclosure controls. Native and Linux/container audio paths need their own installation and inference evidence; module or generated-fixture success does not establish all-platform quality.
 
@@ -50,7 +50,7 @@ Native workers use role-specific environments and owned child processes. Ordinar
 The local audio worker can be started explicitly with its prepared interpreter:
 
 ```sh
-"$DIALOGUE_PYTHON" scripts/transcription-server.py \
+"$DIALOGUE_PYTHON" workers/transcription-server.py \
   --model-root "$MODEL_DIRECTORY/dialogue" \
   --backend cpu --threads 4 --timeout 3600 --port 9009
 ```

@@ -19,7 +19,7 @@ class AudioPreparationTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.base = self.root / 'baseline'; self.base.mkdir()
         self.extra = self.root / 'extra'; self.extra.mkdir()
-        fixture = Path(__file__).with_name('fixtures') / 'audio-two-voices.json'
+        fixture = Path(__file__).resolve().parent.parent / 'scripts/fixtures/audio-two-voices.json'
         reference = json.loads(fixture.read_text()); self.clips = []
         for index, turn in enumerate(reference['turns']):
             # Generated non-speech PCM tests preparation, never ASR quality.

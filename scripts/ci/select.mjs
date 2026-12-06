@@ -55,7 +55,7 @@ export function selectScopes(paths) {
     }
     if (path.startsWith('scripts/ci/') || /^scripts\/release\/(?:check-affected|affected-components)(?:\.test)?\.mjs$/.test(path)) { add('tooling'); continue; }
     if (path.startsWith('.github/workflows/') || path.startsWith('scripts/release/') || path.startsWith('release/')) { add('tooling'); continue; }
-    if (path.startsWith('plugins/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { add('server', 'tooling'); broadServer = true; continue; }
+    if (path.startsWith('plugins/') || path.startsWith('workers/') || path.startsWith('deploy/') || path.startsWith('Dockerfile') || path.startsWith('compose.')) { add('server', 'tooling'); broadServer = true; continue; }
     if (path.startsWith('licenses/')) { add('desktop', 'android'); continue; }
     // Unknown code, root config and lock changes run every LIGHT scope, never a heavy suite.
     add(...scopes); broadServer = true; androidContract = true; fallback.push(path);

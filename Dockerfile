@@ -46,35 +46,37 @@ COPY \
   scripts/docker-media.mjs \
   scripts/docker-runtime-probe.mjs \
   scripts/extract-fact-archive.py \
-  scripts/funasr-models.json \
   scripts/media-import.mjs \
   scripts/media-worker-entry.mjs \
   scripts/media-worker-health.mjs \
   scripts/media-workers.mjs \
   scripts/mote.mjs \
   scripts/mote-options.mjs \
-  scripts/mote_asr_contract.py \
-  scripts/mote_audio.py \
-  scripts/mote_execution_facts.py \
-  scripts/mote_funasr.py \
-  scripts/mote_ocr.py \
-  scripts/mote_qwen_asr.py \
-  scripts/mote_vlm.py \
-  scripts/ocr-server.py \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
-  scripts/qwen-asr-models.json \
-  scripts/requirements-audio.txt \
-  scripts/requirements-ocr.txt \
   scripts/storage-owner-entry.mjs \
-  scripts/transcription-server.py \
   scripts/tunnel-lib.mjs \
   scripts/update-archive.mjs \
   scripts/update-deploy.mjs \
   scripts/update-private.mjs \
   scripts/update-release.mjs \
-  scripts/vlm-server.py \
   ./scripts/
+COPY \
+  workers/funasr-models.json \
+  workers/mote_asr_contract.py \
+  workers/mote_audio.py \
+  workers/mote_execution_facts.py \
+  workers/mote_funasr.py \
+  workers/mote_ocr.py \
+  workers/mote_qwen_asr.py \
+  workers/mote_vlm.py \
+  workers/ocr-server.py \
+  workers/qwen-asr-models.json \
+  workers/requirements-audio.txt \
+  workers/requirements-ocr.txt \
+  workers/transcription-server.py \
+  workers/vlm-server.py \
+  ./workers/
 COPY package.json package-lock.json ./
 COPY packages/plugin-api/package.json ./packages/plugin-api/package.json
 COPY packages/plugin-host/package.json ./packages/plugin-host/package.json
@@ -118,8 +120,8 @@ CMD ["env", "HOME=/data", "node", "apps/server/dist/index.js"]
 FROM core AS full
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/*
-RUN python3 -m venv /opt/mote-media/ocr && /opt/mote-media/ocr/bin/pip install --no-cache-dir -r scripts/requirements-ocr.txt
-RUN python3 -m venv /opt/mote-media/dialogue && /opt/mote-media/dialogue/bin/pip install --no-cache-dir -r scripts/requirements-audio.txt
+RUN python3 -m venv /opt/mote-media/ocr && /opt/mote-media/ocr/bin/pip install --no-cache-dir -r workers/requirements-ocr.txt
+RUN python3 -m venv /opt/mote-media/dialogue && /opt/mote-media/dialogue/bin/pip install --no-cache-dir -r workers/requirements-audio.txt
 RUN node scripts/connector-runtime.mjs && chmod a+rx .mote && chmod -R a+rX .mote/connectors
 USER node
 

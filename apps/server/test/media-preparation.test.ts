@@ -10,17 +10,17 @@ import {fileURLToPath} from 'node:url';
 import {MediaPreparation} from '../src/media-preparation.js';
 import {MEDIA_CATALOG,MediaAssets,type MediaRole} from '../src/media-assets.js';
 
-const asrProducer=execFileSync('python3',[fileURLToPath(new URL('../../../scripts/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8'});
+const asrProducer=execFileSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8'});
 const asrIdentity=JSON.parse(asrProducer).request.identity;
 const asrHealth={protocol:'mote.funasr/1',execution:'local',asr:true,diarization:true,identity:asrIdentity};
 
 test('ASR shutdown reaps its actual normalization subprocess after recognizer exit',()=>{
  execFileSync('ffmpeg',['-version'],{stdio:'pipe'});
- execFileSync('python3',[fileURLToPath(new URL('../../../scripts/test_media_worker_shutdown.py',import.meta.url))],{stdio:'pipe'});
+ execFileSync('python3',[fileURLToPath(new URL('../../../workers/test_media_worker_shutdown.py',import.meta.url))],{stdio:'pipe'});
 });
 
 async function fixture(t:Parameters<Parameters<typeof test>[1]>[0]){
- const directory=await mkdtemp(join(tmpdir(),'mote-prepare-'));t.after(()=>rm(directory,{recursive:true,force:true}));await mkdir(join(directory,'scripts'));
+ const directory=await mkdtemp(join(tmpdir(),'mote-prepare-'));t.after(()=>rm(directory,{recursive:true,force:true}));await mkdir(join(directory,'workers'));
  const reservation=createServer();reservation.listen(0,'127.0.0.1');await once(reservation,'listening');const port=(reservation.address() as {port:number}).port;await new Promise<void>(resolve=>reservation.close(()=>resolve()));
  class Assets extends MediaAssets { installed=new Set<MediaRole>();installs=0;sources:(('auto'|'official'|'mirror')|undefined)[]=[];override ready(role:MediaRole){return this.installed.has(role);}override async installAsync(role:MediaRole,source?:'auto'|'official'|'mirror',signal?:AbortSignal){signal?.throwIfAborted();this.installs++;this.sources.push(source);this.installed.add(role);}}
  const assets=new Assets(join(directory,'models'));
@@ -52,7 +52,7 @@ test('native model installation remains a preparation wait until cancellation fe
  const cancelled=preparation.cancel('dialogue');assert.equal(preparation.preparing('dialogue',f.media.asrEndpoint),false);release();await cancelled;assert.equal(f.assets.installs,0);assert.equal((await preparation.status('dialogue')).state,'cancelled');
 });
 test('native start failure is not ready, retry runs an owned authenticated HTTP worker, and close frees its port',async t=>{
- const f=await fixture(t),script=join(f.directory,'scripts','ocr-server.py');await writeFile(script,'process.exit(1)');
+ const f=await fixture(t),script=join(f.directory,'workers','ocr-server.py');await writeFile(script,'process.exit(1)');
  const preparation=new MediaPreparation({runtime:'native',...f,repository:f.directory,prepare:async()=>({python:process.execPath}),startupTimeoutMs:2000});t.after(()=>preparation.close());
  await preparation.start('ocr');assert.equal((await settled(preparation,'ocr')).state,'failed');
  await writeFile(script,"const http=require('node:http');http.createServer((req,res)=>{if(req.headers.authorization!=='Bearer '+process.env.MOTE_MEDIA_WORKER_TOKEN){res.writeHead(401);res.end();return;}res.setHeader('content-type','application/json');res.end(JSON.stringify({version:1,execution:'local',ocr:true}));}).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');");
@@ -68,7 +68,7 @@ test('preparation uses the automatic model source so an unreachable official hos
  await preparation.start('dialogue');assert.equal((await settled(preparation,'dialogue')).state,'ready');assert.deepEqual(f.assets.sources,['auto']);
 });
 test('cancelling startup waits for its owned unready worker to exit before reporting cancelled',async t=>{
- const f=await fixture(t);await writeFile(join(f.directory,'scripts','ocr-server.py'),"const http=require('node:http');http.createServer((req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({version:1,execution:'local',ocr:false}));}).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');");
+ const f=await fixture(t);await writeFile(join(f.directory,'workers','ocr-server.py'),"const http=require('node:http');http.createServer((req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({version:1,execution:'local',ocr:false}));}).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');");
  const preparation=new MediaPreparation({runtime:'native',...f,repository:f.directory,prepare:async()=>({python:process.execPath}),startupTimeoutMs:5000});t.after(()=>preparation.close());
  await preparation.start('ocr');let listening=false;for(let index=0;index<100;index++){try{await fetch(f.media.ocrEndpoint);listening=true;break;}catch{await new Promise(resolve=>setTimeout(resolve,10));}}
  assert.equal(listening,true);assert.equal((await preparation.status('ocr')).state,'starting');const result=await preparation.cancel('ocr');assert.equal(result.state,'cancelled');assert.equal(result.runtimeReady,false);await assert.rejects(fetch(f.media.ocrEndpoint));
@@ -80,7 +80,7 @@ test('custom native endpoints remain explicit and are never installed over or cl
 
 for(const failure of ['timeout','EACCES','EMFILE','ECONNRESET'] as const)test(`native ${failure} port probes report uncertainty without spawning, and explicit preparation can recover`,async t=>{
  const {readFile}=await import('node:fs/promises'),f=await fixture(t),marker=join(f.directory,'worker-started');
- await writeFile(join(f.directory,'scripts','transcription-server.py'),`const http=require('node:http'),fs=require('node:fs');fs.writeFileSync(${JSON.stringify(marker)},'generated');http.createServer((req,res)=>{if(req.headers.authorization!=='Bearer '+process.env.MOTE_MEDIA_WORKER_TOKEN){res.writeHead(401);res.end();return;}res.setHeader('content-type','application/json');res.end(${JSON.stringify(JSON.stringify(asrHealth))});}).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');`);
+ await writeFile(join(f.directory,'workers','transcription-server.py'),`const http=require('node:http'),fs=require('node:fs');fs.writeFileSync(${JSON.stringify(marker)},'generated');http.createServer((req,res)=>{if(req.headers.authorization!=='Bearer '+process.env.MOTE_MEDIA_WORKER_TOKEN){res.writeHead(401);res.end();return;}res.setHeader('content-type','application/json');res.end(${JSON.stringify(JSON.stringify(asrHealth))});}).listen(Number(process.argv[process.argv.indexOf('--port')+1]),'127.0.0.1');`);
  const preparation=new MediaPreparation({runtime:'native',...f,repository:f.directory,prepare:async()=>({python:process.execPath}),startupTimeoutMs:2000});t.after(()=>preparation.close());
  // Only the unavailable OS socket result is controlled. Keep the real
  // preparation, assets, process owner, HTTP worker and retry entrypoint.
@@ -119,14 +119,14 @@ async function lifecycle(t:import('node:test').TestContext){
  const {readFile,symlink}=await import('node:fs/promises');
  const {prepareNativeMediaRuntime,nativeMediaPlatform,MEDIA_UV_VERSION,mediaRoleSupported}=await import('../src/media-native-runtime.mjs');
  const {createHash}=await import('node:crypto');
- const root=await mkdtemp(join(tmpdir(),'mote-role-lifecycle-')),repository=join(root,'repository'),scripts=join(repository,'scripts'),runtime=join(root,'models/runtime');
+ const root=await mkdtemp(join(tmpdir(),'mote-role-lifecycle-')),repository=join(root,'repository'),scripts=join(repository,'workers'),runtime=join(root,'models/runtime');
  await mkdir(scripts,{recursive:true});
  const preparations:MediaPreparation[]=[];
  t.after(async()=>{try{await Promise.all(preparations.map(preparation=>preparation.close()));}finally{await rm(root,{recursive:true,force:true});}});
  const reservations=await Promise.all(Array.from({length:3},async()=>{const server=createServer();server.listen(0,'127.0.0.1');await once(server,'listening');return server;}));
  const ports=reservations.map(server=>(server.address() as {port:number}).port);await Promise.all(reservations.map(server=>new Promise<void>(resolve=>server.close(()=>resolve()))));
  const python=execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim();
- await writeFile(join(scripts,'mote_asr_contract.py'),await readFile(new URL('../../../scripts/mote_asr_contract.py',import.meta.url)));
+ await writeFile(join(scripts,'mote_asr_contract.py'),await readFile(new URL('../../../workers/mote_asr_contract.py',import.meta.url)));
  await writeFile(join(scripts,'identity.json'),JSON.stringify(asrIdentity));
  const {LOCAL_IMAGE_MODEL,LOCAL_IMAGE_PROMPT_VERSION}=await import('../src/local-image-contract.js');
  await writeFile(join(scripts,'image-model.json'),JSON.stringify({...LOCAL_IMAGE_MODEL,revision:'generated-model-revision',engine:'mlx',engineVersion:'generated-engine',promptVersion:LOCAL_IMAGE_PROMPT_VERSION}));
@@ -258,7 +258,7 @@ test('local-image asset repair leaves selection unchanged and the existing plugi
  const installed=await installedAssets(t,f,'local-image'),preparation=f.make({assets:installed.assets}),script=join(f.scripts,'vlm-server.py');
  // Only inference/dependency loading is generated. The physical child runs the
  // actual loader's pinned-byte verifier before publishing its real HTTP health.
- const original=await readFile(script,'utf8'),scripts=fileURLToPath(new URL('../../../scripts/',import.meta.url));
+ const original=await readFile(script,'utf8'),scripts=fileURLToPath(new URL('../../../workers/',import.meta.url));
  await writeFile(script,`import sys\nsys.path.insert(0,${JSON.stringify(scripts)})\nfrom mote_vlm import verify_assets\nverify_assets(sys.argv[sys.argv.index('--model-root')+1],${JSON.stringify([[installed.file.name,installed.file.size,installed.file.sha256]])})\n`+original);
  await f.prepare({repository:f.repository,directory:f.runtimeRoot,role:'local-image',signal:new AbortController().signal});
  await writeFile(installed.path,Buffer.alloc(installed.bytes.length,1));assert.equal(installed.assets.ready('local-image'),true);

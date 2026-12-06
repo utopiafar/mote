@@ -26,7 +26,7 @@ import {setFixtureModelProcessing} from './fixtures/model-authorization.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
 type Central=Awaited<ReturnType<typeof buildApp>>;
-const scripts=fileURLToPath(new URL('../../../scripts/',import.meta.url));
+const scripts=fileURLToPath(new URL('../../../workers/',import.meta.url));
 const driver=fileURLToPath(new URL('./fixtures/funasr-journey.py',import.meta.url));
 const sourceId='generated-asr07',ownerToken='generated-asr07-owner',workerToken='generated-asr07-private-worker-token';
 const headers={authorization:'Bearer '+ownerToken};

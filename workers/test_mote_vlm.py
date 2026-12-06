@@ -36,7 +36,7 @@ TOKEN = 'generated-vlm-test-token-with-32-characters'
 
 
 def server_module():
-    spec = importlib.util.spec_from_file_location('mote_vlm_http', ROOT/'scripts/vlm-server.py')
+    spec = importlib.util.spec_from_file_location('mote_vlm_http', ROOT/'workers/vlm-server.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

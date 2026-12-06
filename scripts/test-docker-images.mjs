@@ -133,7 +133,7 @@ try{
   if(variant==='full'){
     const offline=['--env','HF_HUB_OFFLINE=1','--env','TRANSFORMERS_OFFLINE=1','--env','HF_HUB_DISABLE_TELEMETRY=1','--env','PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True'];
     await docker(['run','--rm','--pull','never','--network','none',...offline,'--entrypoint','/opt/mote-media/ocr/bin/python',image,'-c','import paddlex,onnxruntime,PIL; print("generated-ocr-dependencies-loaded")']);
-    await docker(['run','--rm','--pull','never','--network','none',...offline,'--entrypoint','/opt/mote-media/dialogue/bin/python',image,'-c','import sys; sys.path.insert(0,"scripts"); from mote_asr_contract import SDK_VERSION; import importlib.metadata,funasr,torch,numpy,imageio_ffmpeg; assert importlib.metadata.version("funasr")==SDK_VERSION; assert not torch.cuda.is_available(); print("generated-audio-dependencies-loaded")']);
+    await docker(['run','--rm','--pull','never','--network','none',...offline,'--entrypoint','/opt/mote-media/dialogue/bin/python',image,'-c','import sys; sys.path.insert(0,"workers"); from mote_asr_contract import SDK_VERSION; import importlib.metadata,funasr,torch,numpy,imageio_ffmpeg; assert importlib.metadata.version("funasr")==SDK_VERSION; assert not torch.cuda.is_available(); print("generated-audio-dependencies-loaded")']);
     await docker(['run','--rm','--pull','never','--network','none','--entrypoint','/usr/bin/ffmpeg',image,'-version']);
     progress('Fixed OCR/FunASR/CPU Torch/FFmpeg dependencies loaded; no weights were downloaded');
   }

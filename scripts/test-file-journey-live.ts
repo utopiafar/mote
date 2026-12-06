@@ -47,7 +47,7 @@ async function worker(script:string,args:string[],capability:'ocr'|'asr'){
   const resumePort=capability==='asr'&&priorSettings?Number(new URL(priorSettings.localEndpoint).port):0;
   const socket=createServer();await new Promise<void>((done,reject)=>{socket.once('error',reject);socket.listen(resumePort,'127.0.0.1',done);});
   const address=socket.address();assert.ok(address&&typeof address==='object');const port=address.port;await new Promise<void>(done=>socket.close(()=>done()));
-  const child=spawn(values.python!,[join(repositoryRoot,'scripts',script),...args,'--port',String(port)],{
+  const child=spawn(values.python!,[join(repositoryRoot,'workers',script),...args,'--port',String(port)],{
     env:{PATH:process.env.PATH,HOME:directory,MOTE_MEDIA_WORKER_TOKEN:workerToken},stdio:'ignore'});
   let startupError:Error|undefined;child.on('error',error=>{startupError=error;});
   children.push({child,closed:new Promise(done=>child.once('close',done))});
@@ -69,7 +69,7 @@ try{
   await save();
   report.processorModule=values['processor-module']?{path:resolve(values['processor-module']),sha256:sha256(await readFile(resolve(values['processor-module'])))}:null;
   report.processingCodeHashes=Object.fromEntries(await Promise.all(['apps/server/src/file-processors.ts','apps/server/src/file-processing.ts','apps/server/src/file-policy.ts','apps/server/src/file-configuration.ts','apps/server/src/file-transcript-chunks.ts','apps/server/src/material-organizers.ts','apps/server/src/source-material-view.ts','packages/shared/dist/files.js'].map(async path=>[path,sha256(await readFile(join(repositoryRoot,path)))])));
-  report.workerCodeHashes=Object.fromEntries(await Promise.all(['scripts/mote_audio.py','scripts/transcription-server.py','scripts/mote_ocr.py','scripts/ocr-server.py','scripts/requirements-audio.txt','scripts/test-file-journey-live.ts'].map(async path=>[path,sha256(await readFile(join(repositoryRoot,path)))])));
+  report.workerCodeHashes=Object.fromEntries(await Promise.all(['workers/mote_audio.py','workers/transcription-server.py','workers/mote_ocr.py','workers/ocr-server.py','workers/requirements-audio.txt','scripts/test-file-journey-live.ts'].map(async path=>[path,sha256(await readFile(join(repositoryRoot,path)))])));
   const hasImage=manifest.files.some(file=>file.mimeType.startsWith('image/')),hasAudio=manifest.files.some(file=>file.mimeType.startsWith('audio/'));
   assert.ok(manifest.files.every(file=>file.mimeType.startsWith('image/')||file.mimeType.startsWith('audio/')),'Choose image/audio files');
   if(hasImage)assert.ok(values['ocr-model-root'],'OCR model root required');if(hasAudio)assert.ok(values['asr-model-root'],'ASR model root required');

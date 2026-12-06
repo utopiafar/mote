@@ -54,7 +54,7 @@ def recognize_image(image, predict):
     if mode=='fail' or (mode=='fail2' and count<=2): raise RuntimeError('generated transient recognizer failure')
     return {'durationMs':0,'segments':[{'startMs':0,'endMs':0,'text':'Generated retained OCR proof'}]}
 `);
- for(const file of ['ocr-server.py','mote_execution_facts.py'])await writeFile(join(root,file),await readFile(new URL('../../../scripts/'+file,import.meta.url)));
+ for(const file of ['ocr-server.py','mote_execution_facts.py'])await writeFile(join(root,file),await readFile(new URL('../../../workers/'+file,import.meta.url)));
  await writeFile(join(root,'mode'),mode);if(hold)await writeFile(join(root,'hold'),'');
  let child:ChildProcess|undefined,workerUrl='',closed:Promise<unknown>|undefined;
  const stopWorker=async()=>{if(child){child.kill('SIGKILL');await closed;child=undefined;}};

@@ -36,7 +36,7 @@ test('the assembled media API uses the same loaded identity and lifecycle status
  const authority=central.modelAuthorization.view(),perception=central.perception.settings(),processing=central.processing.currentSettings();
  const view=async()=>{const response=await central.app.inject({url:'/api/media-models',headers});assert.equal(response.statusCode,200,response.body);return mediaModelsViewSchema.parse(JSON.parse(response.body));};
  assert.equal((await view()).dialogue!.runtimeReady,false,'boolean availability without the loaded identity cannot certify FunASR');
- const producer=spawnSync('python3',[fileURLToPath(new URL('../../../scripts/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8',timeout:30_000});assert.equal(producer.status,0,producer.stderr);
+ const producer=spawnSync('python3',[fileURLToPath(new URL('../../../workers/test_mote_asr_contract.py',import.meta.url)),'--emit'],{encoding:'utf8',timeout:30_000});assert.equal(producer.status,0,producer.stderr);
  const identity=parseFunasrRequest(JSON.parse(producer.stdout).request).identity;
  body={protocol:FUNASR_PROTOCOL,execution:'local',asr:true,diarization:true,identity,missingDependencies:[]};
  const ready=await view();assert.equal(ready.dialogue!.state,'ready');assert.equal(ready.dialogue!.runtimeReady,true);

@@ -12,7 +12,7 @@ import {MEDIA_MODEL_PATHS,MEDIA_MODEL_COMPONENT_PATHS,mediaAssetStatusSchema} fr
 import {FUNASR_MODEL_IDS,FUNASR_SDK_WHEEL_SHA256,QWEN_DIALOGUE_MODEL_IDS} from '../src/funasr-contract.js';
 import {MEDIA_CATALOG,MediaAssets,dialogueCatalog,mediaModelIdentities} from '../src/media-assets.js';
 
-const scripts=fileURLToPath(new URL('../../../scripts/',import.meta.url));
+const scripts=fileURLToPath(new URL('../../../workers/',import.meta.url));
 const engineManifest=(qwen=false)=>JSON.parse(execFileSync('python3',['-c',
  `import json,mote_funasr as engine; print(json.dumps(engine.asset_manifest(${qwen?'True':'False'})))`,
 ],{cwd:scripts,encoding:'utf8',timeout:30000}));

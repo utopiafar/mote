@@ -32,7 +32,7 @@ result=c.speakers_from_sdk(c.read_checkpoint(diarize['checkpoint']),diarize['spe
                          [[s['startMs']/1000,s['endMs']/1000,s['speaker']] for s in data['segments']],[])
 diarization=c.diarize_from_checkpoint(diarize,source,identity,lambda cp,options:result)
 print(c.serialize({'identity':identity,'recognition':recognition,'diarization':diarization}))
-`],{cwd:fileURLToPath(new URL('../../../../scripts/',import.meta.url)),encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,
+`],{cwd:fileURLToPath(new URL('../../../../workers/',import.meta.url)),encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,
     input:JSON.stringify({...input,audio:undefined,audioSha256:sha256(input.audio),models:mediaModelIdentities('dialogue'),speakers:input.speakers??{mode:'unknown'}})});
   assert.equal(producer.status,0,producer.stderr||String(producer.error));
   const generated=JSON.parse(producer.stdout);

@@ -19,6 +19,7 @@ test('individual clients and central plugins select only their build consumers',
   assert.deepEqual(groups(changed('apps/desktop/src/queue.ts')), ['desktop']);
   assert.deepEqual(groups(changed('apps/web/src/App.tsx')), ['central']);
   assert.deepEqual(groups(changed('plugins/source-packs/recorder/plugin.mjs')), ['central']);
+  assert.deepEqual(groups(changed('workers/ocr-server.py')), ['central']);
 });
 test('shared workspace changes traverse actual npm dependencies', () => {
   assert.deepEqual(groups(changed('packages/agent/src/index.ts')), ['central']);
