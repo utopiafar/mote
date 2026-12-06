@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCentral
 import MoteDesign
 import SwiftUI
@@ -54,3 +55,4 @@ struct MemoryDetailPreview: View {
         )
     }
 }
+#endif

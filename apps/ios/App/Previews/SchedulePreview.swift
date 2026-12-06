@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCentral
 import MoteCore
 import SwiftUI
@@ -29,3 +30,4 @@ struct SchedulePreview: View {
                                 highlights: CalendarActionPolicy.homeHighlights(actions), originals: [original])
     }
 }
+#endif

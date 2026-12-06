@@ -29,10 +29,11 @@ final class EditorModel: ObservableObject {
             || !session.draft.attachments.isEmpty
     }
 
-    func load(fixtureName: String?, descriptionExpanded: Bool) {
+    func load(fixtureName: String? = nil, descriptionExpanded: Bool = false) {
         guard !didLoad else { return }
         didLoad = true
         do {
+            #if DEBUG
             if let fixtureName {
                 session = EditorDraftSession(draft: try EditorFixture.makeDraft(name: fixtureName, store: store))
                 if fixtureName == "cleared" {
@@ -43,6 +44,12 @@ final class EditorModel: ObservableObject {
                 session = EditorDraftSession(draft: try store.load())
             }
             isDescriptionExpanded = descriptionExpanded
+            #else
+            _ = fixtureName
+            _ = descriptionExpanded
+            session = EditorDraftSession(draft: try store.load())
+            isDescriptionExpanded = false
+            #endif
         } catch {
             errorMessage = "草稿未能打开"
         }

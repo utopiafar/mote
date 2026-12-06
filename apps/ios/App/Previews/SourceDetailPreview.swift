@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCore
 import SwiftUI
 
@@ -127,3 +128,4 @@ struct ShortcutSetupPreview: View {
         .statusBarHidden()
     }
 }
+#endif

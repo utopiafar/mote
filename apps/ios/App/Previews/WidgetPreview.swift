@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteDesign
 import MoteWidgetUI
 import SwiftUI
@@ -32,3 +33,4 @@ struct WidgetPreview: View {
             }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCore
 import MoteStorage
 import SwiftUI
@@ -70,3 +71,4 @@ struct RecordingPreview: View {
         return arguments[index + 1]
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCentral
 import MoteDesign
 import SwiftUI
@@ -37,3 +38,4 @@ struct DiscoveryPreview: View {
         .statusBarHidden()
     }
 }
+#endif

@@ -31,8 +31,10 @@ final class ConversationModel {
     private(set) var session = ConversationSession()
     private(set) var scopeTitle: String?
     private(set) var latestEventMessage: String?
+    #if DEBUG
     /// Preview hook: the streamed partial answer shown while a run resolves.
     var previewPartialAnswer: String?
+    #endif
     private(set) var citationUnavailable = false
     private(set) var turnFailure: String?
     private(set) var detailTurn: ConversationTurn?
@@ -98,9 +100,21 @@ final class ConversationModel {
     }
     /// The text shown while a run is unresolved: a streamed partial in
     /// previews, otherwise the latest run progress message.
-    var runningText: String { previewPartialAnswer ?? latestEventMessage ?? "中央正在回答…" }
+    var runningText: String {
+        #if DEBUG
+        previewPartialAnswer ?? latestEventMessage ?? "中央正在回答…"
+        #else
+        latestEventMessage ?? "中央正在回答…"
+        #endif
+    }
     /// True when `runningText` is a progress note rather than partial answer.
-    var runningTextIsStatusOnly: Bool { previewPartialAnswer == nil }
+    var runningTextIsStatusOnly: Bool {
+        #if DEBUG
+        previewPartialAnswer == nil
+        #else
+        true
+        #endif
+    }
 
     func open() async {
         generation += 1
@@ -285,6 +299,7 @@ final class ConversationModel {
         scopeTitle = await transport.materialTitle(ref)
     }
 
+    #if DEBUG
     /// Preview/screenshot fixtures place the model straight into one state.
     func applyFixture(conversation: Conversation?, session: ConversationSession,
                       offline: Bool = false, scopeTitle: String? = nil,
@@ -297,6 +312,7 @@ final class ConversationModel {
         self.latestEventMessage = eventMessage
         loading = false
     }
+    #endif
 }
 
 private enum ConversationError: Error {

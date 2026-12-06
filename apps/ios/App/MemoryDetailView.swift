@@ -185,7 +185,13 @@ struct MemoryDetailView: View {
                     initial: model.correctionInitial,
                     saving: model.saving,
                     error: model.saveError,
-                    previewStatementFocused: model.previewStatementFocused,
+                    previewStatementFocused: {
+                        #if DEBUG
+                        model.previewStatementFocused
+                        #else
+                        false
+                        #endif
+                    }(),
                     onCancel: {
                         guard !model.saving else { return }
                         model.panel = nil

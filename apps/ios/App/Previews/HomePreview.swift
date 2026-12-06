@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCore
 import SwiftUI
 import UIKit
@@ -121,3 +122,4 @@ struct HomePreview: View {
         }
     }
 }
+#endif

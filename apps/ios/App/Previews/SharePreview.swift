@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import UIKit
 import MoteCentral
@@ -191,3 +192,4 @@ final class SharePreviewModel: ObservableObject {
         }
     }
 }
+#endif

@@ -17,21 +17,27 @@ final class RecordingController: ObservableObject {
     private(set) var activityRecordingID: UUID?
 
     let model: EditorModel?
+    #if DEBUG
     private let syntheticInput: Bool
     private let requestSyntheticPermission: Bool
     private let visualFixture: Bool
+    private var fixtureTask: Task<Void, Never>?
+    #endif
     private var engine: AVAudioEngine?
     private var writer: RecordingWriter?
     private var generation: UUID?
     private var observer: NSObjectProtocol?
-    private var fixtureTask: Task<Void, Never>?
     private var currentSampleRate: Double = 0
 
     init(store: EditorDraftStore?, arguments: [String]) {
         model = store.map(EditorModel.init(store:))
+        #if DEBUG
         syntheticInput = arguments.contains("-MoteRecordingTestInput")
         requestSyntheticPermission = arguments.contains("-MoteRecordingTestPermission")
         visualFixture = arguments.contains("-MoteRecordingPreview")
+        #else
+        _ = arguments
+        #endif
         observer = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
         ) { [weak self] notification in
@@ -52,7 +58,12 @@ final class RecordingController: ObservableObject {
     func start() async {
         guard !isActive, let model, model.isEditorVisible,
               UIApplication.shared.applicationState == .active else { return }
-        if !syntheticInput || requestSyntheticPermission {
+        #if DEBUG
+        let shouldRequestPermission = !syntheticInput || requestSyntheticPermission
+        #else
+        let shouldRequestPermission = true
+        #endif
+        if shouldRequestPermission {
             let granted = await AVAudioApplication.requestRecordPermission()
             guard granted else {
                 errorMessage = "麦克风权限未开启"
@@ -108,6 +119,7 @@ final class RecordingController: ObservableObject {
         activityRecordingID = nil
     }
 
+    #if DEBUG
     func preparePreview(interrupted: Bool, elapsed previewElapsed: TimeInterval = 134) async {
         guard syntheticInput else { return }
         await start()
@@ -118,11 +130,13 @@ final class RecordingController: ObservableObject {
             interruptionCause = "来电"
         }
     }
+    #endif
 
     private func startInput() throws {
         guard let model else { return }
         let inputEngine: AVAudioEngine?
         let sampleRate: Double
+        #if DEBUG
         if syntheticInput {
             inputEngine = nil
             sampleRate = 16_000
@@ -136,6 +150,16 @@ final class RecordingController: ObservableObject {
             inputEngine = engine
             sampleRate = format.sampleRate
         }
+        #else
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        try session.setActive(true)
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecordingWriter.WriterError.invalidFormat }
+        inputEngine = engine
+        sampleRate = format.sampleRate
+        #endif
         if writer == nil || currentSampleRate != sampleRate {
             try writer?.close()
             writer = try RecordingWriter(sampleRate: UInt32(sampleRate)) { [weak model] in
@@ -156,9 +180,10 @@ final class RecordingController: ObservableObject {
                 let data = Self.pcm16(buffer)
                 Task { @MainActor [weak self] in self?.consume(data, generation: id) }
             }
-            engine = inputEngine
+            self.engine = inputEngine
             try inputEngine.start()
         } else {
+            #if DEBUG
             fixtureTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(250))
@@ -166,6 +191,7 @@ final class RecordingController: ObservableObject {
                     self?.consume(Data(count: 8_000), generation: id)
                 }
             }
+            #endif
         }
     }
 
@@ -173,7 +199,12 @@ final class RecordingController: ObservableObject {
         guard generation == id, state.phase == .recording, !data.isEmpty else { return }
         do {
             try writer?.appendPCM16(data)
-            if !visualFixture {
+            #if DEBUG
+            let advanceElapsed = !visualFixture
+            #else
+            let advanceElapsed = true
+            #endif
+            if advanceElapsed {
                 elapsed += Double(data.count / 2) / currentSampleRate
                 RecordingLiveActivity.tick(self)
             }
@@ -185,8 +216,10 @@ final class RecordingController: ObservableObject {
 
     private func tearDownInput(closeWriter: Bool) {
         generation = nil
+        #if DEBUG
         fixtureTask?.cancel()
         fixtureTask = nil
+        #endif
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -196,9 +229,13 @@ final class RecordingController: ObservableObject {
             do { try writer?.close() } catch { errorMessage = "录音未能保存" }
             writer = nil
         }
+        #if DEBUG
         if !syntheticInput {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+        #else
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     private nonisolated static func pcm16(_ buffer: AVAudioPCMBuffer) -> Data {

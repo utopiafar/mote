@@ -1,3 +1,4 @@
+#if DEBUG
 import MoteCentral
 import SwiftUI
 import UIKit
@@ -149,3 +150,4 @@ struct OriginalPreview: View {
                 blue: CGFloat(hex & 255) / 255, alpha: 1).cgColor
     }
 }
+#endif

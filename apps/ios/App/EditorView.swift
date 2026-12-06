@@ -10,8 +10,10 @@ struct EditorFlowView: View {
     @StateObject private var model: EditorModel
     @StateObject private var recording: RecordingController
     @State private var didLoad = false
+    #if DEBUG
     private let fixtureName: String?
     private let descriptionExpanded: Bool
+    #endif
     private let intent: HomeDestination.EditorIntent
     private let onClose: (() -> Void)?
 
@@ -25,8 +27,10 @@ struct EditorFlowView: View {
         let controller = recording ?? RecordingController(store: store, arguments: arguments)
         _recording = StateObject(wrappedValue: controller)
         _model = StateObject(wrappedValue: controller.model ?? EditorModel(store: store))
+        #if DEBUG
         fixtureName = Self.argument("-MoteEditorFixture", in: arguments)
         descriptionExpanded = Self.argument("-MoteEditorDescribe", in: arguments) == "true"
+        #endif
         self.intent = intent
         self.onClose = onClose
     }
@@ -43,17 +47,23 @@ struct EditorFlowView: View {
         .onAppear {
             guard !didLoad else { return }
             didLoad = true
+            #if DEBUG
             model.load(fixtureName: fixtureName, descriptionExpanded: descriptionExpanded)
+            #else
+            model.load()
+            #endif
             model.isEditorVisible = true
         }
     }
 
+    #if DEBUG
     private static func argument(_ name: String, in arguments: [String]) -> String? {
         guard let index = arguments.firstIndex(of: name), arguments.indices.contains(index + 1) else {
             return nil
         }
         return arguments[index + 1]
     }
+    #endif
 }
 
 private struct EditorHomeView: View {

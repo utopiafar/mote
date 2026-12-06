@@ -72,15 +72,18 @@ final class LibraryMemoriesModel {
     private var libraryLoader: LibraryLoader?
     private var memoryLoader: MemoryLoader?
     private var catalogLoader: CatalogLoader?
+    #if DEBUG
     private var isPreview = false
     private var previewLibraryRows: [LibraryBrowseRow] = []
     private var previewMemoryRows: [MemoryBrowseRow] = []
     private var previewHistoricalRows: [MemoryBrowseRow] = []
 
     var previewMode: Bool { isPreview }
+    #endif
 
     init() {}
 
+    #if DEBUG
     init(
         previewLibrary: [LibraryBrowseRow],
         previewMemories: [MemoryBrowseRow],
@@ -106,6 +109,7 @@ final class LibraryMemoriesModel {
         previewHistoricalRows = previewHistorical
         applyPreviewFilters()
     }
+    #endif
 
     static func live() -> LibraryMemoriesModel {
         let model = LibraryMemoriesModel()
@@ -221,20 +225,28 @@ final class LibraryMemoriesModel {
     }
 
     func loadMoreLibraryIfNeeded(after id: String) async {
-        guard !isPreview, libraryRows.last?.id == id, libraryNextCursor != nil else { return }
+        #if DEBUG
+        guard !isPreview else { return }
+        #endif
+        guard libraryRows.last?.id == id, libraryNextCursor != nil else { return }
         await loadLibrary(reset: false)
     }
 
     func loadMoreMemoriesIfNeeded(after id: String) async {
-        guard !isPreview, memoryRows.last?.id == id, memoryNextCursor != nil else { return }
+        #if DEBUG
+        guard !isPreview else { return }
+        #endif
+        guard memoryRows.last?.id == id, memoryNextCursor != nil else { return }
         await loadMemories(reset: false)
     }
 
     private func loadLibrary(reset: Bool) async {
+        #if DEBUG
         if isPreview {
             applyPreviewFilters()
             return
         }
+        #endif
         if reset {
             libraryGeneration += 1
             libraryNextCursor = nil
@@ -286,10 +298,12 @@ final class LibraryMemoriesModel {
     }
 
     private func loadMemories(reset: Bool) async {
+        #if DEBUG
         if isPreview {
             applyPreviewFilters()
             return
         }
+        #endif
         if reset {
             memoryGeneration += 1
             memoryNextCursor = nil
@@ -341,6 +355,7 @@ final class LibraryMemoriesModel {
         catalogLoaded = true
     }
 
+    #if DEBUG
     private func applyPreviewFilters() {
         let libraryTerm = libraryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         libraryRows = previewLibraryRows.filter { row in
@@ -360,6 +375,7 @@ final class LibraryMemoriesModel {
                 || row.statement.localizedCaseInsensitiveContains(memoryTerm)
         }
     }
+    #endif
 
     private var reviewRange: (after: String, before: String)? {
         guard let reviewDay else { return nil }
