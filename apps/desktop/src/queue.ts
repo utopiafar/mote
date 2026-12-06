@@ -14,7 +14,15 @@ import type { CaptureEvent, Config } from './contracts';
 import { MAX_IMAGE_BYTES, validateServerUrl } from './config';
 import { encodeLocalContent, readLocalContent } from './local-content';
 import { builtInCaptureStages, type CapturePacket, type CapturePipelineCheckpoint, type CaptureStageRegistry } from './capture-stages';
-import { QUEUE_DB_FILENAME, QueueDb, type SyncCheckpointData } from './queue-db';
+import {
+  QUEUE_DB_FILENAME,
+  QueueDb,
+  type QueueContentSearchOptions,
+  type QueueContentSearchResult,
+  type QueueContentSummaryRow,
+  type SyncCheckpointData,
+} from './queue-db';
+export type { QueueContentSearchOptions, QueueContentSearchResult, QueueContentSummaryRow };
 import type { QueueStorage } from './queue-storage';
 
 function readFile(path: string): Promise<Buffer>;
@@ -750,6 +758,47 @@ export class DurableQueue {
   /** Detached content and receipt fields; originals and mutable event metadata stay in the queue. */
   contentSummaries(): readonly ContentSummary[] {
     return Array.from(this.records.values(),({event,syncError,archiveAcknowledgment,localContentRelease})=>({localContentRelease:localContentRelease?{at:localContentRelease.at,...(localContentRelease.pending?{pending:true as const}:{})}:undefined,archiveAcknowledgment:archiveAcknowledgment?{...archiveAcknowledgment}:undefined,id:event.id,source:event.source,appName:event.appName,ocrText:event.ocrText,capturedAt:event.capturedAt,deviceName:event.deviceName,syncError}));
+  }
+  /** Indexed SQLite FTS5 + covering-index search for content summaries (falls back to memory if uninitialized/closed). */
+  searchContentSummaries(options: QueueContentSearchOptions): QueueContentSearchResult {
+    if (this.db?.isOpen) return this.db.searchContentSummaries(options);
+    const { offset, limit } = options;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 0) {
+      throw new Error('Invalid content search pagination');
+    }
+    const needle = (options.query ?? '').trim().toLocaleLowerCase();
+    const pendingOnly = Boolean(options.pendingOnly);
+    const includeWindowTitle = Boolean(options.includeWindowTitle);
+    const matched = [...this.records.values()]
+      .filter(record => {
+        if (pendingOnly && record.archiveAcknowledgment) return false;
+        if (!needle) return true;
+        const windowTitle = includeWindowTitle ? (record.event as { windowTitle?: unknown }).windowTitle : undefined;
+        return (
+          record.event.appName.toLocaleLowerCase().includes(needle) ||
+          (typeof windowTitle === 'string' && windowTitle.toLocaleLowerCase().includes(needle)) ||
+          (record.event.ocrText ?? '').toLocaleLowerCase().includes(needle)
+        );
+      })
+      .sort((a, b) => b.event.capturedAt.localeCompare(a.event.capturedAt) || a.event.id.localeCompare(b.event.id));
+    const total = matched.length;
+    if (limit === 0 || offset >= total) return { rows: [], total };
+    return {
+      total,
+      rows: matched.slice(offset, offset + limit).map(({ event, syncError, archiveAcknowledgment, localContentRelease }) => ({
+        id: event.id,
+        source: event.source,
+        appName: event.appName,
+        ocrText: event.ocrText ?? '',
+        capturedAt: event.capturedAt,
+        deviceName: event.deviceName,
+        ...(syncError !== undefined ? { syncError } : {}),
+        ...(archiveAcknowledgment ? { archiveAcknowledgment: { ...archiveAcknowledgment } } : {}),
+        ...(localContentRelease
+          ? { localContentRelease: { at: localContentRelease.at, ...(localContentRelease.pending ? { pending: true as const } : {}) } }
+          : {}),
+      })),
+    };
   }
   historyPending(): {source: CaptureEvent['source']; pending: number; review: number; blocked: number; retrying: number}[] { return ['screen','ui_page','note','activity','notification'].map(source => {const records=[...this.records.values()].filter(record=>!record.archiveAcknowledgment&&record.event.source===source);return {source:source as CaptureEvent['source'],pending:records.length,review:records.filter(r=>r.syncError==='upload_review_pending').length,blocked:records.filter(r=>r.syncBlocked&&r.syncError!=='upload_review_pending').length,retrying:records.filter(r=>!r.syncBlocked&&r.attempts>0).length};}); }
   recordsForBrowser(): QueueRecord[] { return structuredClone([...this.records.values()].filter(r => r.event.source === 'screen')); }

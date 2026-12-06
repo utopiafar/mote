@@ -4,12 +4,37 @@ import type { CapturePipelineCheckpoint } from './capture-stages';
 import type { QueueRecord } from './queue';
 
 export const QUEUE_DB_FILENAME = 'queue.sqlite';
-export const QUEUE_DB_SCHEMA_VERSION = 1;
+export const QUEUE_DB_SCHEMA_VERSION = 2;
 
 export interface SyncCheckpointData {
   readonly lastUploadAt?: string;
   readonly nextRetryAt?: string;
   readonly archiveAcknowledgment?: { readonly at: string; readonly origin: string };
+}
+
+export interface QueueContentSummaryRow {
+  readonly id: string;
+  readonly source: QueueRecord['event']['source'];
+  readonly appName: string;
+  readonly ocrText: string;
+  readonly capturedAt: string;
+  readonly deviceName: string;
+  readonly syncError?: string;
+  readonly archiveAcknowledgment?: { readonly at: string; readonly origin: string };
+  readonly localContentRelease?: { readonly at: string; readonly pending?: true };
+}
+
+export interface QueueContentSearchOptions {
+  readonly query?: string;
+  readonly pendingOnly?: boolean;
+  readonly includeWindowTitle?: boolean;
+  readonly offset: number;
+  readonly limit: number;
+}
+
+export interface QueueContentSearchResult {
+  readonly rows: readonly QueueContentSummaryRow[];
+  readonly total: number;
 }
 
 interface RecordRow {
@@ -19,7 +44,7 @@ interface RecordRow {
   readonly record_bytes: number;
 }
 
-const SCHEMA_SQL = `
+const SCHEMA_V1_SQL = `
 CREATE TABLE IF NOT EXISTS queue_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -65,6 +90,47 @@ CREATE INDEX IF NOT EXISTS idx_records_blob_hash
 CREATE INDEX IF NOT EXISTS idx_records_sync_error
   ON records(sync_error) WHERE sync_error IS NOT NULL;
 `;
+
+const IDX_CONTENT_PAGE_SQL = `CREATE INDEX idx_records_content_page
+  ON records(captured_at DESC, id COLLATE NOCASE ASC, id DESC)`;
+
+const IDX_PENDING_CONTENT_PAGE_SQL = `CREATE INDEX idx_records_pending_content_page
+  ON records(ack_at, captured_at DESC, id COLLATE NOCASE ASC, id DESC) WHERE ack_at IS NULL`;
+
+const RECORDS_FTS_SQL = `CREATE VIRTUAL TABLE records_fts USING fts5(
+  app_name,
+  window_title,
+  ocr_text,
+  content='records',
+  content_rowid='rowid',
+  tokenize='trigram'
+)`;
+
+const TRIGGER_RECORDS_AI_SQL = `CREATE TRIGGER records_ai AFTER INSERT ON records BEGIN
+  INSERT INTO records_fts(rowid, app_name, window_title, ocr_text)
+  VALUES (new.rowid, new.app_name, new.window_title, new.ocr_text);
+END`;
+
+const TRIGGER_RECORDS_AD_SQL = `CREATE TRIGGER records_ad AFTER DELETE ON records BEGIN
+  INSERT INTO records_fts(records_fts, rowid, app_name, window_title, ocr_text)
+  VALUES ('delete', old.rowid, old.app_name, old.window_title, old.ocr_text);
+END`;
+
+const TRIGGER_RECORDS_AU_SQL = `CREATE TRIGGER records_au AFTER UPDATE OF app_name, window_title, ocr_text ON records BEGIN
+  INSERT INTO records_fts(records_fts, rowid, app_name, window_title, ocr_text)
+  VALUES ('delete', old.rowid, old.app_name, old.window_title, old.ocr_text);
+  INSERT INTO records_fts(rowid, app_name, window_title, ocr_text)
+  VALUES (new.rowid, new.app_name, new.window_title, new.ocr_text);
+END`;
+
+const SCHEMA_V2_UPGRADE_SQL = [
+  IDX_CONTENT_PAGE_SQL,
+  IDX_PENDING_CONTENT_PAGE_SQL,
+  RECORDS_FTS_SQL,
+  TRIGGER_RECORDS_AI_SQL,
+  TRIGGER_RECORDS_AD_SQL,
+  TRIGGER_RECORDS_AU_SQL,
+].join(';\n') + ';';
 
 function recordWindowTitle(record: QueueRecord): string | null {
   const value = (record.event as { windowTitle?: unknown }).windowTitle;
@@ -117,20 +183,90 @@ const REQUIRED_RECORDS_COLUMNS = [
   'record_json',
   'record_bytes',
 ] as const;
-const REQUIRED_INDEXES = [
+const REQUIRED_V1_INDEXES = [
   'idx_records_pending',
   'idx_records_source_time',
   'idx_records_captured_at',
   'idx_records_blob_hash',
   'idx_records_sync_error',
 ] as const;
+const EXPECTED_V2_INDEX_SQL: ReadonlyMap<string, string> = new Map([
+  ['idx_records_content_page', IDX_CONTENT_PAGE_SQL],
+  ['idx_records_pending_content_page', IDX_PENDING_CONTENT_PAGE_SQL],
+]);
+const EXPECTED_V2_TRIGGER_SQL: ReadonlyMap<string, string> = new Map([
+  ['records_ai', TRIGGER_RECORDS_AI_SQL],
+  ['records_ad', TRIGGER_RECORDS_AD_SQL],
+  ['records_au', TRIGGER_RECORDS_AU_SQL],
+]);
 
-function assertValidSchemaStructure(db: DatabaseSync): void {
+function normalizeSql(sql: string): string {
+  return sql
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)\s*/g, ')')
+    .replace(/\s*,\s*/g, ',')
+    .replace(/;\s*$/, '')
+    .trim();
+}
+
+function isWellFormedUtf16(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+      else return false;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canUseTrigramFts(needle: string): boolean {
+  if (!isWellFormedUtf16(needle) || needle.includes('\0') || /\p{M}/u.test(needle)) return false;
+  const chars = Array.from(needle);
+  if (chars.length < 3) return false;
+  for (const ch of chars) {
+    if (ch.charCodeAt(0) > 0x7f) {
+      const lo = ch.toLocaleLowerCase();
+      const hi = ch.toLocaleUpperCase();
+      if (lo !== hi && (Array.from(lo).length !== 1 || Array.from(hi).length !== 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function buildTrigramFtsMatch(needle: string, includeWindowTitle: boolean): string {
+  const escaped = needle.replace(/"/g, '""');
+  return includeWindowTitle ? `"${escaped}"` : `{app_name ocr_text} : "${escaped}"`;
+}
+
+function registerSearchFunctions(db: DatabaseSync): void {
+  db.function('mote_contains', { deterministic: true }, (col, recordJson, field, rawNeedle, encoded) => {
+    if (typeof col !== 'string' || typeof rawNeedle !== 'string') return 0;
+    const needle = Number(encoded) ? (JSON.parse(rawNeedle) as string) : rawNeedle;
+    // Fast path: SQLite UTF-8 binding only alters strings by converting unpaired UTF-16
+    // surrogates into U+FFFD. Any column free of U+FFFD is bit-for-bit lossless.
+    if (!col.includes('\uFFFD')) {
+      return col.toLocaleLowerCase().includes(needle) ? 1 : 0;
+    }
+    if (typeof recordJson !== 'string') return col.toLocaleLowerCase().includes(needle) ? 1 : 0;
+    const parsed = JSON.parse(recordJson) as { event?: Record<string, unknown> };
+    const original = parsed.event?.[String(field)];
+    return typeof original === 'string' && original.toLocaleLowerCase().includes(needle) ? 1 : 0;
+  });
+}
+
+function assertValidSchemaStructure(db: DatabaseSync): number {
   const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-    .all() as { name: string }[];
-  const tableNames = new Set(tables.map(t => t.name));
-  if (!tableNames.has('queue_meta')) {
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .all() as { name: string; sql: string | null }[];
+  const tableMap = new Map(tables.map(t => [t.name, t.sql ?? '']));
+  if (!tableMap.has('queue_meta')) {
     throw new Error('Unsupported queue database schema: missing queue_meta');
   }
   const metaCols = new Set(
@@ -145,9 +281,9 @@ function assertValidSchemaStructure(db: DatabaseSync): void {
   if (!versionRow) {
     throw new Error('Unsupported queue database schema: missing schema_version');
   }
-  parseStrictSchemaVersion(versionRow.value);
+  const version = parseStrictSchemaVersion(versionRow.value);
 
-  if (!tableNames.has('records')) {
+  if (!tableMap.has('records')) {
     throw new Error('Unsupported queue database schema: missing records');
   }
   const recordCols = new Set(
@@ -158,16 +294,56 @@ function assertValidSchemaStructure(db: DatabaseSync): void {
       throw new Error(`Unsupported queue database schema: missing records column ${required}`);
     }
   }
-  const indexes = new Set(
-    (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'records'").all() as { name: string }[]).map(
-      idx => idx.name,
-    ),
-  );
-  for (const required of REQUIRED_INDEXES) {
-    if (!indexes.has(required)) {
+  const indexRows = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'records'")
+    .all() as { name: string; sql: string | null }[];
+  const indexMap = new Map(indexRows.map(idx => [idx.name, idx.sql ?? '']));
+  for (const required of REQUIRED_V1_INDEXES) {
+    if (!indexMap.has(required)) {
       throw new Error(`Unsupported queue database schema: missing index ${required}`);
     }
   }
+
+  const triggerRows = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'records'")
+    .all() as { name: string; sql: string | null }[];
+  const triggerMap = new Map(triggerRows.map(trg => [trg.name, trg.sql ?? '']));
+
+  if (version === 1) {
+    // Reject forged/partially-mutated v1 databases that already carry v2 objects.
+    if (tableMap.has('records_fts')) {
+      throw new Error('Unsupported queue database schema: unexpected records_fts on v1 database');
+    }
+    for (const name of EXPECTED_V2_INDEX_SQL.keys()) {
+      if (indexMap.has(name)) {
+        throw new Error(`Unsupported queue database schema: unexpected index ${name} on v1 database`);
+      }
+    }
+    for (const name of EXPECTED_V2_TRIGGER_SQL.keys()) {
+      if (triggerMap.has(name)) {
+        throw new Error(`Unsupported queue database schema: unexpected trigger ${name} on v1 database`);
+      }
+    }
+  } else if (version >= 2) {
+    for (const [name, expectedSql] of EXPECTED_V2_INDEX_SQL) {
+      const actualSql = indexMap.get(name);
+      if (!actualSql || normalizeSql(actualSql) !== normalizeSql(expectedSql)) {
+        throw new Error(`Unsupported queue database schema: missing or invalid index ${name}`);
+      }
+    }
+    const ftsSql = tableMap.get('records_fts');
+    if (!ftsSql || normalizeSql(ftsSql) !== normalizeSql(RECORDS_FTS_SQL)) {
+      throw new Error('Unsupported queue database schema: missing or invalid records_fts');
+    }
+    for (const [name, expectedSql] of EXPECTED_V2_TRIGGER_SQL) {
+      const actualSql = triggerMap.get(name);
+      if (!actualSql || normalizeSql(actualSql) !== normalizeSql(expectedSql)) {
+        throw new Error(`Unsupported queue database schema: missing or invalid trigger ${name}`);
+      }
+    }
+  }
+
+  return version;
 }
 
 /**
@@ -175,15 +351,14 @@ function assertValidSchemaStructure(db: DatabaseSync): void {
  * read-write or running any DDL/PRAGMA mutations, guaranteeing fail-closed
  * byte-unchanged rejection on unsupported, foreign, or malformed databases.
  */
-function inspectExistingSchemaReadOnly(path: string): { isBrandNew: boolean } {
+function inspectExistingSchemaReadOnly(path: string): { isBrandNew: boolean; schemaVersion?: number } {
   const probe = new DatabaseSync(path, { readOnly: true });
   try {
     const tables = probe
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
       .all() as { name: string }[];
     if (tables.length === 0) return { isBrandNew: true };
-    assertValidSchemaStructure(probe);
-    return { isBrandNew: false };
+    return { isBrandNew: false, schemaVersion: assertValidSchemaStructure(probe) };
   } finally {
     probe.close();
   }
@@ -226,6 +401,7 @@ export class QueueDb {
     }
 
     const db = new DatabaseSync(path);
+    registerSearchFunctions(db);
     const instance = new QueueDb(path, db);
     try {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
@@ -236,14 +412,25 @@ export class QueueDb {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .all() as { name: string }[];
       if (tables.length === 0) {
-        // Atomic schema bootstrap: DDL + schema_version commit together so a mid-init
-        // crash or disk-full error never leaves a half-initialized self-rejecting DB.
+        // Atomic schema bootstrap: DDL + FTS5 + triggers + schema_version commit together so a
+        // mid-init crash or disk-full error never leaves a half-initialized self-rejecting DB.
         instance.transaction(() => {
-          db.exec(SCHEMA_SQL);
+          db.exec(SCHEMA_V1_SQL);
+          db.exec(SCHEMA_V2_UPGRADE_SQL);
           db.prepare("INSERT INTO queue_meta(key, value) VALUES('schema_version', ?)").run(String(QUEUE_DB_SCHEMA_VERSION));
         });
       } else {
-        assertValidSchemaStructure(db);
+        const version = assertValidSchemaStructure(db);
+        if (version === 1) {
+          // Atomic v1 -> v2 upgrade: add covering content-page indexes, trigram FTS5 table + sync triggers,
+          // backfill all existing records, and advance schema_version in one transaction.
+          instance.transaction(() => {
+            db.exec(SCHEMA_V2_UPGRADE_SQL);
+            db.exec("INSERT INTO records_fts(records_fts) VALUES('rebuild')");
+            db.prepare("UPDATE queue_meta SET value = ? WHERE key = 'schema_version'").run(String(QUEUE_DB_SCHEMA_VERSION));
+          });
+          assertValidSchemaStructure(db);
+        }
       }
 
       const seqRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM records').get() as { max_seq: number };
@@ -337,6 +524,161 @@ export class QueueDb {
       )
       .all(source, after, before, limit, offset) as { id: string }[];
     return rows.map(row => row.id);
+  }
+
+  /**
+   * Indexed search and pagination for local content summaries:
+   * - Empty query: walks `idx_records_content_page` / `idx_records_pending_content_page` directly.
+   * - >= 3 codepoint query (non-combining, single-codepoint case-folding): drives from FTS5 trigram
+   *   index (`records_fts`) with exact `mote_contains` post-filter for zero false positives.
+   * - 1–2 codepoint or special Unicode query: runs exact `mote_contains` substring scan.
+   */
+  searchContentSummaries(options: QueueContentSearchOptions): QueueContentSearchResult {
+    const { offset, limit } = options;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 0) {
+      throw new Error('Invalid content search pagination');
+    }
+    const db = this.requireDb();
+    const needle = (options.query ?? '').trim().toLocaleLowerCase();
+    const pendingOnly = Boolean(options.pendingOnly);
+    const includeWindowTitle = Boolean(options.includeWindowTitle);
+
+    type RawSummaryRow = {
+      id: string;
+      source: QueueRecord['event']['source'];
+      app_name: string;
+      ocr_text: string;
+      captured_at: string;
+      device_name: string;
+      sync_error: string | null;
+      ack_at: string | null;
+      ack_origin: string | null;
+      release_at: string | null;
+      release_pending: number;
+      lossless_json: string | null;
+    };
+
+    const project = (row: RawSummaryRow): QueueContentSummaryRow => {
+      let appName = row.app_name;
+      let ocrText = row.ocr_text;
+      let deviceName = row.device_name;
+      if (row.lossless_json !== null) {
+        // Recover exact lossless JS strings (preserving any unpaired UTF-16 surrogates).
+        const parsed = JSON.parse(row.lossless_json) as { event?: { appName?: string; ocrText?: string; deviceName?: string } };
+        if (typeof parsed.event?.appName === 'string') appName = parsed.event.appName;
+        if (typeof parsed.event?.ocrText === 'string') ocrText = parsed.event.ocrText;
+        if (typeof parsed.event?.deviceName === 'string') deviceName = parsed.event.deviceName;
+      }
+      return {
+        id: row.id,
+        source: row.source,
+        appName,
+        ocrText,
+        capturedAt: row.captured_at,
+        deviceName,
+        ...(row.sync_error !== null ? { syncError: row.sync_error } : {}),
+        ...(row.ack_at !== null && row.ack_origin !== null
+          ? { archiveAcknowledgment: { at: row.ack_at, origin: row.ack_origin } }
+          : {}),
+        ...(row.release_at !== null
+          ? { localContentRelease: { at: row.release_at, ...(row.release_pending ? { pending: true as const } : {}) } }
+          : {}),
+      };
+    };
+
+    const losslessExpr =
+      'CASE WHEN instr(r.app_name, char(65533)) > 0 OR instr(r.ocr_text, char(65533)) > 0 OR instr(r.device_name, char(65533)) > 0 THEN r.record_json ELSE NULL END AS lossless_json';
+    const orderBy = 'ORDER BY r.captured_at DESC, r.id COLLATE NOCASE ASC, r.id DESC';
+
+    if (!needle) {
+      const whereClause = pendingOnly ? 'WHERE r.ack_at IS NULL' : '';
+      const total = Number((db.prepare(`SELECT COUNT(*) AS n FROM records r ${whereClause}`).get() as { n: number }).n);
+      if (limit === 0 || offset >= total) return { rows: [], total };
+      const rawRows = db
+        .prepare(
+          `SELECT r.id, r.source, r.app_name, r.ocr_text, r.captured_at, r.device_name,
+                  r.sync_error, r.ack_at, r.ack_origin, r.release_at, r.release_pending, ${losslessExpr}
+           FROM records r
+           ${whereClause}
+           ${orderBy}
+           LIMIT ? OFFSET ?`,
+        )
+        .all(limit, offset) as RawSummaryRow[];
+      return { rows: rawRows.map(project), total };
+    }
+
+    const needleEncoded = isWellFormedUtf16(needle) ? 0 : 1;
+    const needleParam = needleEncoded ? JSON.stringify(needle) : needle;
+    const containsClause = includeWindowTitle
+      ? "(mote_contains(r.app_name, r.record_json, 'appName', ?, ?) = 1 OR mote_contains(r.window_title, r.record_json, 'windowTitle', ?, ?) = 1 OR mote_contains(r.ocr_text, r.record_json, 'ocrText', ?, ?) = 1)"
+      : "(mote_contains(r.app_name, r.record_json, 'appName', ?, ?) = 1 OR mote_contains(r.ocr_text, r.record_json, 'ocrText', ?, ?) = 1)";
+    const containsParams = includeWindowTitle
+      ? [needleParam, needleEncoded, needleParam, needleEncoded, needleParam, needleEncoded]
+      : [needleParam, needleEncoded, needleParam, needleEncoded];
+    const pendingClause = pendingOnly ? 'AND r.ack_at IS NULL' : '';
+
+    if (canUseTrigramFts(needle)) {
+      const ftsMatch = buildTrigramFtsMatch(needle, includeWindowTitle);
+      const total = Number(
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS n
+               FROM records_fts
+               JOIN records r ON r.rowid = records_fts.rowid
+               WHERE records_fts MATCH ?
+                 AND ${containsClause}
+                 ${pendingClause}`,
+            )
+            .get(ftsMatch, ...containsParams) as { n: number }
+        ).n,
+      );
+      if (limit === 0 || offset >= total) return { rows: [], total };
+      const rawRows = db
+        .prepare(
+          `SELECT r.id, r.source, r.app_name, r.ocr_text, r.captured_at, r.device_name,
+                  r.sync_error, r.ack_at, r.ack_origin, r.release_at, r.release_pending, ${losslessExpr}
+           FROM records_fts
+           JOIN records r ON r.rowid = records_fts.rowid
+           WHERE records_fts MATCH ?
+             AND ${containsClause}
+             ${pendingClause}
+           ${orderBy}
+           LIMIT ? OFFSET ?`,
+        )
+        .all(ftsMatch, ...containsParams, limit, offset) as RawSummaryRow[];
+      return { rows: rawRows.map(project), total };
+    }
+
+    const total = Number(
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n
+             FROM records r
+             WHERE ${containsClause}
+               ${pendingClause}`,
+          )
+          .get(...containsParams) as { n: number }
+      ).n,
+    );
+    if (limit === 0 || offset >= total) return { rows: [], total };
+    const rawRows = db
+      .prepare(
+        `SELECT r.id, r.source, r.app_name, r.ocr_text, r.captured_at, r.device_name,
+                r.sync_error, r.ack_at, r.ack_origin, r.release_at, r.release_pending, ${losslessExpr}
+         FROM records r
+         WHERE ${containsClause}
+           ${pendingClause}
+         ${orderBy}
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...containsParams, limit, offset) as RawSummaryRow[];
+    return { rows: rawRows.map(project), total };
+  }
+
+  verifyFtsIntegrity(): void {
+    this.requireDb().exec("INSERT INTO records_fts(records_fts) VALUES('integrity-check')");
   }
 
   private upsertRecordInTx(record: QueueRecord, serialized = JSON.stringify(record)): void {
