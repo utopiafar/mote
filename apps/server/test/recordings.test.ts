@@ -405,3 +405,48 @@ test('recording media publication rolls back receipt and attachment together; ow
  assert.equal((await f.request('GET')).counts.transcripts,0);
  assert.equal(f.node.sources.getItem(sourceId,'r1'),undefined,'forgotten originals cannot be republished by later discovery');
 });
+
+test('incremental autoSync skips already synced recordings while manual full sync refreshes them and empty exports stay retried',async t=>{
+ let r2Text='2026-09-20 08:00:00 CST|5s\n\nKeywords:\n';
+ const metaCalls:string[]=[],transcriptCalls:string[]=[];let discovers=0;
+ const f=await fixture(t,()=>({
+  id:'feishu',version:'generated@1',
+  account:async()=>({id:'generated-owner',name:'Generated owner'}),
+  discover:async()=>{discovers++;return {ids:['r1','r2']};},
+  metadata:async(_account,id)=>{metaCalls.push(id);return {id,title:'Generated '+id,createdAt:'2026-09-20T10:00:00Z',recordedAt:'2026-09-20T00:00:00Z',durationMs:5000};},
+  transcript:async(_account,metadata)=>{transcriptCalls.push(metadata.id);const text=metadata.id==='r1'?raw:r2Text;return {rawText:text,transcript:feishuTranscript(text,5000)};},
+  media:async()=>({mimeType:'audio/wav',bytes:wav}),
+ }));
+ await f.request('POST','/connect');
+ await f.request('PUT','/selection',{...selection,end:'2026-09-25T00:00:00Z',autoSync:true});
+ await f.flush();
+ let status=await f.request('GET');
+ assert.equal(status.counts.transcripts,1);assert.equal(status.counts.empty,1);assert.equal(status.counts.audio,2);
+ assert.deepEqual(metaCalls,['r1','r2']);assert.deepEqual(transcriptCalls,['r1','r2']);
+
+ // Trigger an incremental autoSync tick: r1 is already synced (skipped), r2 is still empty (retried).
+ metaCalls.length=0;transcriptCalls.length=0;
+ r2Text=raw;
+ const beforeDiscover=discovers;
+ f.node.featureServices.connectors.configureSyncInterval(1000);
+ for(let n=0;n<400&&discovers===beforeDiscover;n++)await new Promise(resolve=>setTimeout(resolve,10));
+ assert.ok(discovers>beforeDiscover,'incremental autoSync ran discovery');
+ await f.flush();
+ assert.deepEqual(metaCalls,['r2'],'already-synced r1 is skipped during incremental autoSync while empty r2 is retried');
+ assert.deepEqual(transcriptCalls,['r2']);
+ status=await f.request('GET');
+ assert.equal(status.counts.transcripts,2);assert.equal(status.counts.empty,0);
+
+ // Once both r1 and r2 are synced, another incremental autoSync tick performs zero redundant metadata/transcript fetches.
+ metaCalls.length=0;transcriptCalls.length=0;
+ const secondDiscover=discovers;
+ for(let n=0;n<400&&discovers===secondDiscover;n++)await new Promise(resolve=>setTimeout(resolve,10));
+ assert.ok(discovers>secondDiscover);
+ await f.flush();
+ assert.deepEqual(metaCalls,[]);assert.deepEqual(transcriptCalls,[]);
+
+ // Explicit manual POST /sync runs a full refresh and re-fetches both r1 and r2.
+ await f.request('POST','/sync');await f.flush();
+ assert.deepEqual(new Set(metaCalls),new Set(['r1','r2']));
+ assert.deepEqual(new Set(transcriptCalls),new Set(['r1','r2']));
+});

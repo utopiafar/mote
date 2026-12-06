@@ -1233,3 +1233,170 @@ test('repeatedly failing automatic follow-up backs off exponentially and immedia
  await f.service.tick(f.node.assistantChanges);
  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
 });
+
+test('published cards and goals bind only their own cited lineage and survive unrelated source updates',async t=>{
+ const f=await fixture(t),cards=f.node.featureServices.assistantCards,matters=f.node.featureServices.assistantMatters;
+ const sourceId='generated-isolated-recordings';
+ t.mock.method(cards as unknown as {now:()=>string},'now',()=>'2026-10-10T12:00:00.000Z');
+ f.node.sources.register({id:sourceId,name:'Generated isolated recordings',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
+ const matter=matters.command({type:'create',requestId:randomUUID(),goal:'Generated release tracker',scope:all},
+  {currentEvidence:()=>[],currentTask:()=>undefined});
+ const unrelatedSource='generated-unrelated-source';
+ f.node.sources.register({id:unrelatedSource,name:'Generated unrelated',kind:'custom',deviceId:'generated-device',platform:'import'});
+ const putUnrelated=async(revision:string,text:string)=>{
+  const capture=await f.node.sources.upsert(unrelatedSource,{externalId:'generated-unrelated-doc',revision,observedAt:at,kind:'message',layer:'original',text});
+  await f.node.materialOrganizer.tick(100);
+  const material=f.node.materials.list({sourceId:unrelatedSource,limit:10}).items.find(item=>item.origin.externalId==='generated-unrelated-doc');
+  assert.ok(material);
+  return {capture,material};
+ };
+ const unrelatedV1=await putUnrelated('1','Generated unrelated coding draft v1.');
+ const unrelatedRun=await f.run([unrelatedV1.material.ref],context=>answer([
+  card(evidence(context,'Generated unrelated coding draft v1.'),{title:'Generated unrelated suggestion'}),
+ ]));
+ const unrelatedCardId=unrelatedRun.cardIds[0]!;
+ assert.equal(cards.get(unrelatedCardId,all).state,'open');
+
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const planQuote='I will ship the generated migration checklist on Friday.';
+ const topicQuote='We still need to decide whether to run a dry run.';
+ const progressQuote='The migration draft is ready for review.';
+ const ack=await f.node.files.transcriptRevision(sourceId,{externalId:'isolated-rec-1',kind:'file',title:'Generated sync recording',observedAt:at,
+  document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}},[planQuote,topicQuote,progressQuote].join('\n'),
+  {durationMs:30000,coverage:'full',engine:'generated',segments:[planQuote,topicQuote,progressQuote].map((text,index)=>({startMs:index*10000,endMs:(index+1)*10000,text,speaker:'Owner'}))},()=>{});
+ await f.node.materialOrganizer.tick(100);
+ await f.node.sourcePipelines.tick(100);
+ await f.node.executor.tick();
+ await until(()=>['blocked','succeeded','failed'].includes(String(f.node.store.db.prepare('SELECT summary_state FROM file_jobs WHERE capture_id=?').get(ack.id)?.summary_state)));
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+ f.programs.push(context=>{
+  assert.ok(context.cards.some(item=>item.id===unrelatedCardId),'prior open card stays visible as deduplication context');
+  const planProof=evidence(context,planQuote),topicProof=evidence(context,topicQuote),progressProof=evidence(context,progressQuote);
+  return {
+   ...answer([],[{commitmentId:null,kind:'commitment',occurredAt:null,summary:'Owner will ship the generated migration checklist.',changes:{title:'Ship migration checklist'},direction:'mine',evidence:[planProof]}]),
+   recordingItems:[
+    {action:'new',kind:'plan',matterId:matter.id,title:'Ship migration checklist',body:'Recorded personal plan to ship the checklist.',dueText:'Friday',evidence:planProof},
+    {action:'new',kind:'topic',matterId:matter.id,title:'Decide on dry run',body:'Open question from the recording.',evidence:topicProof},
+   ],
+   activities:[{cardId:null,title:'Migration draft prepared',body:'The migration draft is ready for review.',
+    feed:{category:'Work',subject:'Migration',action:'Ready',gist:'Migration draft ready for review'},evidence:[progressProof]}],
+  };
+ });
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const analysis=f.node.store.db.prepare(`SELECT f.id FROM assistant_change_work w JOIN task_records b ON b.id=w.started_batch
+  JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'`).get(ack.id) as {id:string}|undefined;
+ assert.ok(analysis);
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ const published=await f.service.finish(analysis!.id);
+ assert.equal(published.cardIds.length,3);
+ assert.equal(published.commitmentIds.length,1);
+ for(const cardId of published.cardIds){
+  const saved=cards.get(cardId,all);
+  assert.ok(saved.evidenceDependencies.ids.includes(ack.id),'recording card binds its own cited original');
+  assert.ok(!saved.evidenceDependencies.ids.includes(unrelatedV1.capture.id),'recording card must not inherit unrelated open card lineage');
+ }
+ const commitment=f.node.featureServices.assistantCommitments.get(published.commitmentIds[0]!,all);
+ assert.ok(commitment.evidenceDependencies.ids.includes(ack.id));
+ assert.ok(!commitment.evidenceDependencies.ids.includes(unrelatedV1.capture.id));
+
+ // Updating the unrelated source invalidates only its own card; recording goals, feed activity, and commitment survive.
+ await putUnrelated('2','Generated unrelated coding draft v2.');
+ assert.equal(cards.get(unrelatedCardId,all).state,'stale');
+ for(const cardId of published.cardIds)assert.equal(cards.get(cardId,all).state,'open');
+ assert.equal(f.node.featureServices.assistantCommitments.get(commitment.id,all).status,'pending_confirmation');
+ const goalsRes=await f.node.app.inject({url:'/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(all)}),headers});
+ assert.equal(goalsRes.statusCode,200,goalsRes.body);
+ const group=goalsRes.json().groups.find((entry:{key:{id?:string}})=>entry.key.id===matter.id);
+ assert.equal(group.recordingItems.length,2);
+ const feedRes=await f.node.app.inject({url:'/api/assistant-cards?'+new URLSearchParams({kinds:'activity,briefing,artifact,discovery',window:'earlier',scope:JSON.stringify(all)}),headers});
+ assert.equal(feedRes.statusCode,200,feedRes.body);
+ assert.ok(feedRes.json().items.some((item:{id:string})=>item.id===published.cardIds[2]));
+});
+
+test('automatic follow-up prioritizes newest content and skips bulk upload imports and historical backfills',async t=>{
+ const f=await fixture(t);
+ const uploadSource='generated-bulk-upload',recSource='generated-priority-recordings';
+ f.node.sources.register({id:uploadSource,name:'Generated upload archive',kind:'upload',deviceId:'generated-upload-device',platform:'import',retention:'archive'});
+ f.node.sources.register({id:recSource,name:'Generated priority recordings',kind:'feishu.recordings',deviceId:recSource,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(recSource,{settleSeconds:0});
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+
+ const ingestAt='2026-10-10T12:00:00.000Z';
+ const uploadCapture=await f.node.sources.upsert(uploadSource,{externalId:'bulk-diary-1',revision:'1',observedAt:ingestAt,kind:'message',layer:'original',text:'Generated bulk imported diary entry.'});
+ const addRec=async(externalId:string,recordedAt:string,text:string)=>{
+  const ack=await f.node.files.transcriptRevision(recSource,{externalId,kind:'file',title:externalId,observedAt:ingestAt,
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.materialOrganizer.tick(100);
+  const material=f.node.materials.list({sourceId:recSource,limit:50}).items.find(item=>item.origin.externalId===externalId);
+  assert.ok(material);
+  return {id:ack.id,ref:material.ref};
+ };
+ // Ingested in worst-case order: >14d historical backfill and oldest recent recordings first, newest recording last.
+ const backfill=await addRec('rec-backfill','2026-09-01T10:00:00.000Z','Generated 39-day-old historical backfill recording.');
+ const oldestRecent=await addRec('rec-1','2026-10-04T10:00:00.000Z','Generated 6-day-old recent recording.');
+ const topFive=[
+  await addRec('rec-2','2026-10-05T10:00:00.000Z','Generated 5-day-old recent recording.'),
+  await addRec('rec-3','2026-10-06T10:00:00.000Z','Generated 4-day-old recent recording.'),
+  await addRec('rec-4','2026-10-07T10:00:00.000Z','Generated 3-day-old recent recording.'),
+  await addRec('rec-5','2026-10-08T10:00:00.000Z','Generated 2-day-old recent recording.'),
+  await addRec('rec-6','2026-10-10T10:00:00.000Z','Generated newest recording from today.'),
+ ];
+ const uploadMaterial=f.node.materials.list({sourceId:uploadSource,limit:10}).items[0];
+ assert.ok(uploadMaterial);
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+
+ let seenRefs:string[]=[],seenChangedRefs:string[]=[],secondChangedRefs:string[]=[];
+ f.programs.push(context=>{
+  seenRefs=context.materials.map(item=>item.ref);
+  seenChangedRefs=context.materials.filter(item=>item.recording==='new').map(item=>item.ref);
+  return answer([],[],'Generated priority review complete.');
+ });
+ f.programs.push(context=>{
+  secondChangedRefs=context.materials.filter(item=>item.recording==='new').map(item=>item.ref);
+  return answer([],[],'Generated second priority review complete.');
+ });
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const newest=topFive.at(-1)!;
+ const newestWork=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(newest.id) as {started_batch:string|null}|undefined;
+ assert.ok(newestWork?.started_batch,'newest recording enters the very first automatic batch');
+ const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(newestWork!.started_batch) as {id:string}|undefined;
+ assert.ok(analysis);
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+
+ // Batch 2 picks up the remaining 6th-oldest recent recording while still skipping upload and >14d backfill.
+ const oldestWork=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(oldestRecent.id) as {started_batch:string|null}|undefined;
+ assert.ok(oldestWork?.started_batch,'6th-oldest recent recording enters the second automatic batch');
+ const secondAnalysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(oldestWork!.started_batch) as {id:string}|undefined;
+ assert.ok(secondAnalysis);
+ await f.wait(f.tasks.get(secondAnalysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+
+ assert.ok(!seenRefs.includes(uploadMaterial.ref),'bulk upload imports are excluded from automatic selection and catalog padding');
+ assert.ok(!seenChangedRefs.includes(backfill.ref),'historical backfills older than 14 days at ingest are skipped automatically');
+ assert.ok(!seenChangedRefs.includes(oldestRecent.ref),'6th-oldest recent recording waits behind the 5 newest recordings');
+ assert.deepEqual(new Set(seenChangedRefs),new Set(topFive.map(item=>item.ref)),'first automatic batch selects exactly the 5 newest eligible items');
+ assert.deepEqual(secondChangedRefs,[oldestRecent.ref],'second automatic batch processes the remaining recent item without pulling backfill or upload');
+ assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(uploadCapture.id)!.started_batch,null);
+ assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(backfill.id)!.started_batch,null);
+
+ // Explicit manual review of a bulk upload import remains supported.
+ const manual=await f.run([uploadMaterial.ref],context=>{
+  assert.ok(context.materials.some(item=>item.ref===uploadMaterial.ref));
+  return answer([card(evidence(context,'Generated bulk imported diary entry.'),{title:'Manual upload review'})]);
+ });
+ assert.equal(manual.cardIds.length,1);
+});

@@ -188,7 +188,11 @@ class RecordingRuntime {
    if(value.empty)this.ctx.state.exportReceipt(this.sourceId()!,value.id,value.fileId,value.metadata,value.observedAt,'empty');
    else this.ctx.state.dropExport(this.sourceId()!,value.id);
   }else if(phase==='discover'){
-   for(const id of new Set<string>(value.ids))this.enqueue('metadata',step.operationId,{id,discovery:step.id});
+   const sourceId=this.sourceId()!;
+   for(const id of new Set<string>(value.ids)){
+    if(!step.input.runFull&&this.ctx.state.synced(sourceId,id,this.saved.selection.backupAudio))continue;
+    this.enqueue('metadata',step.operationId,{id,discovery:step.id});
+   }
    if(value.next)this.enqueue('discover',step.operationId,{start:step.input.start,end:step.input.end,cursor:value.next,page:Number(step.input.page)+1,runEnd:step.input.runEnd,runFull:step.input.runFull});
    else {const others=this.ctx.work.remainingDiscovery(step.operationId,this.kind('discover'),step.id);if(others===0)this.ctx.state.advanceCursor(this.sourceId()!,this.saved.epoch,String(step.input.runEnd),step.input.runFull?Date.now():0);}
   }else if(phase==='metadata'){

@@ -513,3 +513,26 @@ test('upgrading a legacy vault retires dead feedback/review triggers and tables,
  assert.deepEqual(new Set(restarted.ready().map(item=>item.input.captureId)),new Set([stuckId,deferredId]));
  assert.equal(db.prepare("SELECT value FROM settings WHERE key='assistant-change-deferred'").get(),undefined);
 });
+
+test('ready and selectReady order newest content first while keeping deferred work behind waiting work',async t=>{
+ const f=await fixture(t);await f.createSource();f.command('on');
+ const putAt=async(externalId:string,observedAt:string)=>{
+  const res=await f.node.app.inject({method:'PUT',url:'/api/sources/generated-source/items',headers:f.headers,
+   payload:{externalId,revision:'1',observedAt,kind:'message',layer:'original',text:'Generated '+externalId}});
+  assert.equal(res.statusCode,200,res.body);
+  return res.json().id as string;
+ };
+ const oldest=await putAt('item-oldest','2026-10-01T00:00:00Z');
+ const newest=await putAt('item-newest','2026-10-03T08:00:00+08:00');
+ const middle=await putAt('item-middle','2026-10-02T12:00:00.000Z');
+ f.feed.tick();f.advance(11);
+ const initial=f.feed.ready();
+ assert.deepEqual(initial.map(item=>item.input.captureId),[newest,middle,oldest]);
+ assert.deepEqual((await f.feed.selectReady(2,()=>true)).map(item=>item.input.captureId),[newest,middle]);
+ assert.deepEqual((await f.feed.selectReady(5,()=>true)).map(item=>item.input.captureId),[newest,middle,oldest]);
+
+ f.feed.defer(initial[0].task.id);
+ f.feed.defer(initial[2].task.id);
+ assert.deepEqual(f.feed.ready().map(item=>item.input.captureId),[middle,newest,oldest]);
+ assert.deepEqual((await f.feed.selectReady(5,()=>true)).map(item=>item.input.captureId),[middle,newest,oldest]);
+});
