@@ -3081,5 +3081,17 @@
   "重试失败": "Retry failed",
   "个人记忆 · 复核": "Personal memory · Review",
   "日常事件 · 复核": "Daily events · Review",
-  "直接提取，已通过引用校验。": "Direct extraction; citations verified."
+  "直接提取，已通过引用校验。": "Direct extraction; citations verified.",
+  "推理插件": "Runtime plugins",
+  "CLI 插件实例": "CLI plugin instance",
+  "暂无已启用的 CLI 插件": "No enabled CLI plugins",
+  "使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。": "Uses an enabled local CLI instance from Plugin Center; disabling it pauses this connection.",
+  "先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。": "Install, verify, and enable a local CLI plugin in Plugin Center first, then return here to pick its connection and model.",
+  "使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。": "Runs tasks with the signed-in CLI plugin on the Central host; login credentials stay in the local CLI and are never forwarded.",
+  "快捷选择模型": "Quick model selection",
+  "自定义 · 在下方填写模型 ID": "Custom · enter model ID below",
+  "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Choose “Model default” to keep the local CLI default; actual support depends on the selected model.",
+  "本机 CLI 内部管理单次生成请求，此项不适用。": "The local CLI manages individual model generation requests internally; this setting does not apply.",
+  "本机 CLI 管理输出；Agent 总运行超时 {0}": "Managed by local CLI; total Agent timeout {0}",
+  "请先选择已启用的本机 CLI 插件实例。": "Select an enabled local CLI plugin instance first."
 }

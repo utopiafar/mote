@@ -107,6 +107,7 @@ RUN mkdir -p /data /models && chown node:node /data /models
 COPY official-plugins/feishu-session/mote-plugin.json official-plugins/feishu-session/plugin.mjs ./official-plugins/feishu-session/
 COPY official-plugins/markdown-export/mote-plugin.json official-plugins/markdown-export/plugin.mjs ./official-plugins/markdown-export/
 COPY official-plugins/notion/mote-plugin.json official-plugins/notion/plugin.mjs ./official-plugins/notion/
+COPY official-plugins/qoder-cli/mote-plugin.json official-plugins/qoder-cli/plugin.mjs ./official-plugins/qoder-cli/
 COPY official-plugins/slack/mote-plugin.json official-plugins/slack/plugin.mjs ./official-plugins/slack/
 USER node
 VOLUME ["/data"]

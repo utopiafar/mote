@@ -38,6 +38,32 @@ export {createRuntimePatch} from './runtime/dsh/profile-compiler.js';
 export type {NativeDshAssemblyBinding, InstalledDshModule} from './runtime/dsh/profile-compiler.js';
 export {CodexSession} from './codex-session.js';
 export {codexContextCapacity} from './runtime/codex/launch.js';
+export {
+  CLI_RUNTIME_DRIVER_API_VERSION,
+  validateCliRuntimeDriver,
+  type CliCatalogModel,
+  type CliDriverErrorCode,
+  type CliFinalOutput,
+  type CliInvocationRequest,
+  type CliInvocationSpec,
+  type CliMcpBridgeTarget,
+  type CliProbeResult,
+  type CliRuntimeBinding,
+  type CliRuntimeDriver,
+  type CliRuntimeDriverCapabilities,
+  type CliStreamEvent,
+} from './runtime/cli/contracts.js';
+export {
+  CLI_RUNTIME_ID_PREFIX,
+  CliProfileError,
+  cliRuntimeId,
+  cliRuntimePlugin,
+  createCliImportAgent,
+  createCliRuntimeProvider,
+  prepareCliRun,
+  type CliModelAdapter,
+} from './runtime/cli/provider.js';
+export {startEphemeralMcpToolBridge, type EphemeralMcpToolBridge} from './runtime/cli/mcp-bridge.js';
 
 /** The public Agent facade and import capability are exported only through the
  * official composition. It owns runtime/model/output/import selection and

@@ -1189,5 +1189,7 @@
   "更新访问被拒绝。检查网络和发布权限。": "El servidor de actualizaciones denegó el acceso. Comprueba la puerta de enlace de red o los permisos del recurso de publicación.",
   "网页地址未获中央允许。检查公开地址和反向代理。": "El nodo central rechazó el origen de esta página. Comprueba la URL pública y la configuración del proxy inverso.",
   "入口无法连接中央（502）。检查中央和转发配置。": "La puerta de enlace no puede alcanzar el servicio central (502). Comprueba el estado del nodo y la configuración de reenvío de la puerta de enlace.",
-  "入口响应超时（524）。查看节点诊断。": "La puerta de enlace agotó el tiempo de espera del servicio (524). Revisa el diagnóstico del nodo; las solicitudes de modelo lentas pueden superar el tiempo de espera del proxy."
+  "入口响应超时（524）。查看节点诊断。": "La puerta de enlace agotó el tiempo de espera del servicio (524). Revisa el diagnóstico del nodo; las solicitudes de modelo lentas pueden superar el tiempo de espera del proxy.",
+  "本机 CLI 插件": "Complemento CLI local",
+  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Ejecuta la inferencia mediante un complemento CLI de agente de código local habilitado sin reenviar credenciales."
 }

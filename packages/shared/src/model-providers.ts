@@ -1,6 +1,9 @@
 import { moteText } from './i18n.js';
-export const MODEL_PROTOCOLS = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server'] as const;
+export const MODEL_PROTOCOLS = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server', 'cli-plugin'] as const;
 export type ModelProtocol = typeof MODEL_PROTOCOLS[number];
+export function isLocalCliProtocol(protocol: ModelProtocol): boolean {
+  return protocol === 'codex-app-server' || protocol === 'cli-plugin';
+}
 export const MODEL_REASONING_EFFORTS = ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 export type ModelReasoningEffort = typeof MODEL_REASONING_EFFORTS[number];
 export const CODEX_SERVICE_TIERS = ['default', 'fast'] as const;
@@ -51,6 +54,8 @@ export interface ModelSettingsParameters {
   reasoningEffort: ModelReasoningEffort;
   /** Explicit Codex speed selection; never sent to HTTP providers. */
   serviceTier?: CodexServiceTier;
+  /** Enabled CLI runtime plugin instance ID when protocol is cli-plugin. */
+  pluginInstanceId?: string;
   maxTokens: number;
   /** Total context supported by the selected model and endpoint. */
   contextWindow?: number;
@@ -70,6 +75,17 @@ export interface ModelSettingsPublic extends ModelSettingsParameters {
   headersConfigured: boolean;
   extraBodyConfigured: boolean;
 }
+export interface CliRuntimeOption {
+  instanceId: string;
+  packageId: string;
+  driverId: string;
+  name: string;
+  description: string;
+  docsUrl?: string;
+  defaultModel?: string;
+  reasoningEfforts?: ModelReasoningEffort[];
+  capabilities: { tools: boolean; images: boolean; importWorkspace: boolean };
+}
 export interface ModelSettingsView {
   version: 1;
   revision: number;
@@ -82,6 +98,8 @@ export interface ModelSettingsView {
   defaultModels: ModelFeatureModels;
   /** Owner-selected request budget for Memory on the same model connection. */
   memoryBudgetProfileId?: string;
+  /** Enabled local CLI runtime plugin instances available for cli-plugin profiles. */
+  cliRuntimes?: CliRuntimeOption[];
 }
 export const MODEL_FEATURES = ['chat', 'memory', 'insight', 'import', 'file'] as const;
 export type ModelFeature = typeof MODEL_FEATURES[number];
@@ -93,8 +111,9 @@ export const MODEL_FEATURE_LABELS: Record<ModelFeature, string> = {get chat() { 
 export interface ModelProfile {id: string; name: string; settings: ModelSettings}
 export interface ModelProfilePublic {id: string; name: string; settings: ModelSettingsPublic; readOnly?: boolean; source?: 'file'}
 export interface ModelSelection {profileId: string; profileName: string; provider: string; model: string}
-export interface ModelSettingsInput extends Omit<ModelSettingsParameters, 'contextWindow'> {
+export interface ModelSettingsInput extends Omit<ModelSettingsParameters, 'contextWindow' | 'pluginInstanceId'> {
   contextWindow?: number | null;
+  pluginInstanceId?: string | null;
   /** Omitted secrets retain their saved value; null explicitly clears them. */
   apiKey?: string | null;
   headers?: Record<string, string> | null;
@@ -115,6 +134,7 @@ export interface ModelTestResult {
 /** Provider defaults; discover account-specific model IDs from its catalog and retain manual overrides. */
 export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
   {id:'codex',get name() { return moteText("本机 Codex"); },group:'local',protocol:'codex-app-server',baseUrl:'',get description() { return moteText("在中央安装并登录 Codex CLI。推理由 Codex 服务完成。"); },docsUrl:'https://developers.openai.com/codex/app-server',reasoningEffort:'auto'},
+  {id:'cli-plugin',get name() { return moteText("本机 CLI 插件"); },group:'local',protocol:'cli-plugin',baseUrl:'',get description() { return moteText("使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。"); },docsUrl:'',reasoningEffort:'auto'},
   { id: 'custom', get name() { return moteText("自定义接口"); }, group: 'custom', protocol: 'openai-completions', baseUrl: '', get description() { return moteText("选择协议，填写基址和支持工具调用的模型 ID。"); }, docsUrl: '', reasoningEffort: 'auto' },
   { id: 'deepseek', name: 'DeepSeek', group: 'china', protocol: 'deepseek', baseUrl: 'https://api.deepseek.com/anthropic', get description() { return moteText("DeepSeek 官方接口。模型 ID 以控制台为准。"); }, docsUrl: 'https://api-docs.deepseek.com/', reasoningEffort: 'high' },
   { id: 'qwen', get name() { return moteText("阿里云 / 通义千问"); }, group: 'china', protocol: 'openai-completions', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', get description() { return moteText("百炼密钥须对应所选地域。工作空间以控制台为准。"); }, docsUrl: 'https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope', reasoningEffort: 'auto' },

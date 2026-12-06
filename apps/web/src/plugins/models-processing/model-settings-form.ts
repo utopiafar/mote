@@ -1,10 +1,11 @@
 import { moteText } from '@mote/shared/i18n';
-import {MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, type ModelSettingsPublic, type ModelSettingsView, type ModelSettingsUpdate} from '@mote/shared/models';
+import {isLocalCliProtocol, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, type ModelSettingsPublic, type ModelSettingsView, type ModelSettingsUpdate} from '@mote/shared/models';
 /** Only a status is returned for existing credentials; new values stay in page memory. */
 export type CredentialAction = 'keep' | 'replace' | 'clear';
 export interface ModelSettingsDraft {
   provider: string;
   protocol: ModelSettingsPublic['protocol'];
+  pluginInstanceId: string;
   baseUrl: string;
   model: string;
   reasoningEffort: ModelSettingsPublic['reasoningEffort'];
@@ -26,6 +27,7 @@ export function createModelDraft(settings: ModelSettingsPublic): ModelSettingsDr
   return {
     provider: settings.provider,
     protocol: settings.protocol,
+    pluginInstanceId: settings.protocol === 'cli-plugin' ? (settings.pluginInstanceId ?? '') : '',
     baseUrl: settings.baseUrl,
     model: settings.model,
     reasoningEffort: settings.reasoningEffort,
@@ -46,7 +48,7 @@ export function changedCredentialDestination(draft: ModelSettingsDraft, settings
   return draft.provider !== settings.provider || draft.protocol !== settings.protocol || draft.baseUrl.trim() !== settings.baseUrl;
 }
 export function retainedCredentialsNeedConfirmation(draft: ModelSettingsDraft, settings: ModelSettingsPublic): boolean {
-  if(draft.protocol==='codex-app-server')return false; // This transport clears HTTP credentials.
+  if(isLocalCliProtocol(draft.protocol))return false; // Local CLI transports clear HTTP credentials.
   return changedCredentialDestination(draft, settings) &&
     ((settings.apiKeyConfigured && draft.apiKeyAction === 'keep') || (settings.headersConfigured && draft.headersAction === 'keep') || (settings.extraBodyConfigured && draft.extraBodyAction === 'keep'));
 }
@@ -57,7 +59,11 @@ function objectJson(value: string, label: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 export function modelSettingsRequest(snapshot: ModelSettingsView, draft: ModelSettingsDraft): ModelSettingsUpdate {
-  if(draft.protocol!=='codex-app-server'&&(draft.baseUrl.trim()||draft.model.trim())){
+  const localCli = isLocalCliProtocol(draft.protocol);
+  if (draft.protocol === 'cli-plugin' && !draft.pluginInstanceId.trim()) {
+    throw new Error(moteText("请先选择已启用的本机 CLI 插件实例。"));
+  }
+  if(!localCli&&(draft.baseUrl.trim()||draft.model.trim())){
   let address: URL;
   try { address = new URL(draft.baseUrl.trim()); } catch { throw new Error(moteText("模型服务地址须为完整的 HTTP(S) 地址。")); }
   if (!['https:', 'http:'].includes(address.protocol) || address.username || address.password || address.search || address.hash) throw new Error(moteText("模型服务地址不能含凭据、查询参数或片段。"));
@@ -65,12 +71,12 @@ export function modelSettingsRequest(snapshot: ModelSettingsView, draft: ModelSe
   if (address.protocol === 'http:' && !local) throw new Error(moteText("远程模型服务须使用 HTTPS；本机回环地址可使用 HTTP。"));
   if (draft.allowUnauthenticatedLocal && !local) throw new Error(moteText("免密访问仅适用于本机回环地址。"));
   }
-  const maxTokens = draft.protocol==='codex-app-server'?snapshot.settings.maxTokens:Number(draft.maxTokens);
-  const modelRequestTimeoutMs = draft.protocol==='codex-app-server' ? null : Number(draft.modelRequestTimeoutSeconds) * 1000;
+  const maxTokens = localCli?snapshot.settings.maxTokens:Number(draft.maxTokens);
+  const modelRequestTimeoutMs = localCli ? null : Number(draft.modelRequestTimeoutSeconds) * 1000;
   const agentTimeoutMs = draft.agentTimeoutSeconds.trim() ? Number(draft.agentTimeoutSeconds) * 1000 : null;
   const modelRequestTimeoutValid = typeof modelRequestTimeoutMs === 'number' && Number.isSafeInteger(modelRequestTimeoutMs) && modelRequestTimeoutMs >= 5000 && modelRequestTimeoutMs <= MAX_MODEL_REQUEST_TIMEOUT_MS;
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 128000) throw new Error(moteText("输出 token 上限须为 1–128000 之间的整数。"));
-  if (draft.protocol !== 'codex-app-server' && (!draft.modelRequestTimeoutSeconds || !modelRequestTimeoutValid)) throw new Error(moteText("单次模型请求超时须为 5–600 秒。"));
+  if (!localCli && (!draft.modelRequestTimeoutSeconds || !modelRequestTimeoutValid)) throw new Error(moteText("单次模型请求超时须为 5–600 秒。"));
   if (agentTimeoutMs !== null && (!Number.isSafeInteger(agentTimeoutMs) || agentTimeoutMs < 5000 || agentTimeoutMs > MAX_AGENT_TIMEOUT_MS)) throw new Error(moteText("Agent 总运行超时须为空，或为 5–3600 秒。"));
   if (retainedCredentialsNeedConfirmation(draft, snapshot.settings) && !draft.allowCredentialReuse) throw new Error(moteText("连接地址已变。填入、清除或明确复用凭据。"));
   const settings: ModelSettingsUpdate['settings'] = {
@@ -80,10 +86,11 @@ export function modelSettingsRequest(snapshot: ModelSettingsView, draft: ModelSe
     model: draft.model.trim(),
     reasoningEffort: draft.reasoningEffort,
     ...(draft.protocol==='codex-app-server'?{serviceTier:draft.serviceTier}:{}),
+    ...(draft.protocol==='cli-plugin'?{pluginInstanceId:draft.pluginInstanceId.trim()}:{}),
     maxTokens, modelRequestTimeoutMs, agentTimeoutMs,
     allowUnauthenticatedLocal: draft.allowUnauthenticatedLocal,
   };
-  if(draft.protocol==='codex-app-server')return {revision:snapshot.revision,settings:{...settings,baseUrl:'',apiKey:null,headers:null,extraBody:null,allowUnauthenticatedLocal:false}};
+  if(localCli)return {revision:snapshot.revision,settings:{...settings,baseUrl:'',apiKey:null,headers:null,extraBody:null,allowUnauthenticatedLocal:false}};
   if (draft.apiKeyAction === 'replace') {
     if (!draft.apiKey.trim()) throw new Error(moteText("填写新 API key，或清除已有密钥。"));
     if (/[\u0000-\u001f\u007f]/.test(draft.apiKey)) throw new Error(moteText("API key 不能包含换行或控制字符。"));

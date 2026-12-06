@@ -82,6 +82,7 @@ import type {WorkingMemory} from './working-memory.js';
 import {createPluginControlPlatform,pluginControlContribution,pluginControlDeclaration} from './plugin-center.js';
 import {GitHubPluginReleases,type OfficialPluginCatalogEntry} from './plugin-release.js';
 import {OutboundExportHost} from './plugins/outbound-export-host.js';
+import {CliRuntimeHost} from './plugins/cli-runtime-host.js';
 import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
@@ -264,6 +265,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   pluginCenter.outboundHost=new OutboundExportHost({store,materials,repoRoot:repositoryRoot,dataDir:facts.dataDir,
     sourceKind:sourceId=>{try{return sources.getSource(sourceId).kind;}catch{return undefined;}}});
   pluginCenter.resumeOutboundInstances();
+  const cliRuntimeHost=new CliRuntimeHost();
+  pluginCenter.cliRuntimeHost=cliRuntimeHost;
+  await pluginCenter.resumeCliRuntimeInstances();
   resources.beforeClose(()=>pluginControlHandle.close('shutdown'));
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
   // its original slot: released after active queries, connectors and the agent.
@@ -358,7 +362,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     runModelFor,authorizeModelRequest,assertPurpose:assertModelPurpose,assertEvidence:assertModelEvidence,assertEvidenceAsync:assertModelEvidenceAsync,pinEvidence:pinProcessingEvidence,
     agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,providerAdmission,
     insightSettings:()=>lifecycle.settings().insights,maintenanceSnapshot:()=>maintenanceWorker?.snapshot()??null,delegatedSnapshot:()=>executor.poolSnapshot('delegated-agents'),wakeMemory:()=>memoryPipeline.wake(),
-    allowQueryImages:()=>perception.settings().allowQueryImages,agent:dependencies?.agent,toolStatistics:usageStatistics.recorder,
+    allowQueryImages:()=>perception.settings().allowQueryImages,cliRuntimeHost,agent:dependencies?.agent,toolStatistics:usageStatistics.recorder,
   });
   const modelSettings=configurationPlatform.modelSettings;
   late.availableModelConnections=()=>{
@@ -619,7 +623,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
-  const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
+  const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
   const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
@@ -641,7 +645,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   }
   function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
-    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':'DeepSeek Harness',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:store.stats(),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
+    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':current.protocol==='cli-plugin'?(cliRuntimeHost.listActive().find(r=>r.instanceId===current.pluginInstanceId)?.name??'CLI Runtime Plugin'):'DeepSeek Harness',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:store.stats(),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
   }
 
 

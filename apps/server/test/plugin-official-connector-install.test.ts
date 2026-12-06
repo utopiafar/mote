@@ -36,7 +36,7 @@ test('the public official catalog excludes fixtures and unverified upstream reci
   const catalog=officialPluginCatalog();
   assert.equal(catalog.some(entry=>entry.packageId===official.packageId),false);
   assert.equal(catalog.some(entry=>entry.name==='Mem0'||entry.name==='Hindsight'),false);
-  assert.deepEqual(catalog.map(entry=>entry.packageId),['mote.official.notion','mote.official.slack','mote.official.feishu-session','mote.official.markdown-export']);
+  assert.deepEqual(catalog.map(entry=>entry.packageId),['mote.official.notion','mote.official.slack','mote.official.feishu-session','mote.official.markdown-export','mote.official.qoder-cli']);
   assert.equal(catalog.some(entry=>'localDirectory' in entry||'hidden' in entry),false);
   assert.equal(OFFICIAL_PLUGIN_CATALOG.some(entry=>entry.packageId===official.packageId),false,'production catalog must not hardcode test-fixtures');
 });

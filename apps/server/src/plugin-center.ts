@@ -16,7 +16,8 @@ import {type PluginLifecycle,type ServiceBinding,type ScopeIdentity} from '@mote
 import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext,type HostScope} from '@mote/plugin-host';
 import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
-import {assertServicePackageSupported,connectorFromModule,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,outboundExportFromModule,processingPluginFromModule,servicePackageSurfaces,unsupportedServiceContributions,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
+import {assertServicePackageSupported,cliDriverFromModule,connectorFromModule,isAgentRuntimeCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,outboundExportFromModule,processingPluginFromModule,servicePackageSurfaces,unsupportedServiceContributions,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
+import type {PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import type {ProcessingPluginHost} from './plugins/processing-plugin-host.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import type {ConnectorActivation} from './connectors/types.js';
@@ -88,6 +89,8 @@ export class PluginCenter {
   outboundHost?:PluginOutboundHost;
   /** Registration-only bridge into the existing processing owners. */
   processingHost?:ProcessingPluginHost;
+  /** Central-owned local Coding Agent CLI runtime host. */
+  cliRuntimeHost?:PluginCliRuntimeHost;
   private readonly processingInstances=new Map<string,{controller:AbortController;handle?:PluginHandle}>();
   private readonly serviceEpochs=new Map<string,number>();
   /** Bound after built-in connectors start. Selecting or authorizing one never
@@ -166,6 +169,7 @@ export class PluginCenter {
   hostCapabilities(){return {
     connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
     processingService:{runtime:'service',factoryExports:['backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
+    agentRuntimeService:{runtime:'service',factoryExports:['cliRuntime','default'],surfaces:['agent'],supportedCapabilities:['agent.runtime','agent.runtime.query','agent.runtime.import']},
   };}
   private sourceContributions(packages:StoredPackage[],instances:PluginInstanceView[]):PluginSourceContribution[]{
     const result:PluginSourceContribution[]=[];
@@ -202,10 +206,10 @@ export class PluginCenter {
     }
     if(manifest.runtime!=='service')return false;
     const surfaces=servicePackageSurfaces(manifest),unsupported=unsupportedServiceContributions(manifest);
-    if((surfaces.ingress||surfaces.processing)&&!unsupported.length)return false;
+    if((surfaces.ingress||surfaces.processing||surfaces.agent)&&!unsupported.length)return false;
     const unsupportedCaps=new Set<string>(unsupported.flatMap(declaration=>declaration.capabilities??[]));
     const issues=unsupported.length?unsupported.map(declaration=>'unsupported_contribution:'+declaration.id):['This release requires a service runtime that this host does not provide'];
-    const nextCapabilities=instance.view.capabilities.map(value=>!surfaces.ingress&&!surfaces.processing||unsupportedCaps.has(value.id)?{...value,state:'unsupported' as const,reason:'This service surface is no longer supported by this host'}:value);
+    const nextCapabilities=instance.view.capabilities.map(value=>!surfaces.ingress&&!surfaces.processing&&!surfaces.agent||unsupportedCaps.has(value.id)?{...value,state:'unsupported' as const,reason:'This service surface is no longer supported by this host'}:value);
     const alreadyBlocked=!instance.view.desired&&instance.view.observed==='blocked'&&JSON.stringify(instance.view.issues)===JSON.stringify(issues)&&JSON.stringify(instance.view.capabilities)===JSON.stringify(nextCapabilities);
     if(alreadyBlocked)return true;
     instance.view.desired=false;
@@ -358,6 +362,20 @@ export class PluginCenter {
       void this.activateServiceInstance(instance.id).catch(()=>{});
     }
   }
+  /** Trusted startup reattaches enabled local CLI runtime instances before
+   * AgentRuntimeRegistry prepares model profiles that reference them. */
+  async resumeCliRuntimeInstances(){
+    if(this.closed||!this.cliRuntimeHost)return;
+    const tasks:Promise<void>[]=[];
+    for(const instance of this.view().instances){
+      if(!instance.desired)continue;
+      const pkg=this.package(instance.packageId),surfaces=servicePackageSurfaces(pkg.manifest);
+      if(pkg.manifest.runtime!=='service'||!surfaces.agent||!pkg.manifest.capabilities.some(isAgentRuntimeCapability))continue;
+      if(!instance.capabilities.some(value=>isAgentRuntimeCapability(value.id)&&value.state==='verified'))continue;
+      tasks.push(this.activateServiceInstance(instance.id).catch(()=>{}));
+    }
+    await Promise.allSettled(tasks);
+  }
   uninstall(id:string,raw:unknown){const input=memoryControlCommandSchema.parse(raw);let retired:string[]=[];const applied=this.command('uninstall:'+id,input,()=>this.revision(),()=>{
     const instances=this.view().instances.filter(value=>value.packageId===id),records=this.buildRecords(),packageRecord=this.packageBuild(id);
     if(!packageRecord||packageRecord.retired)throw new StoreError('Plugin package not found',404);
@@ -371,7 +389,7 @@ export class PluginCenter {
     assertServicePackageSupported(pkg.manifest);
     const directory=pkg.directory!;this.releases.verifyInstalled(directory,pkg.view.source.digest,pkg.manifest);
     const surfaces=servicePackageSurfaces(pkg.manifest);
-    const module=surfaces.ingress||surfaces.processing?await loadServicePackageModule(directory,pkg.manifest) as Record<string,unknown>:{};
+    const module=surfaces.ingress||surfaces.processing||surfaces.agent?await loadServicePackageModule(directory,pkg.manifest) as Record<string,unknown>:{};
     signal.throwIfAborted();
     const capabilities:PluginCapability[]=[];
     const issues:string[]=[];
@@ -405,7 +423,31 @@ export class PluginCenter {
         catch(error){signal.throwIfAborted();issues.push(error instanceof Error?error.message:'processing_export_invalid');}
       }
     }
-    for(const declaration of pkg.manifest.contributions??[])if(!['ingress','processing'].includes(declaration.surface)||declaration.runtime!=='service'){
+    if(surfaces.agent){
+      const runtimeCaps=pkg.manifest.capabilities.filter(isAgentRuntimeCapability);
+      if(runtimeCaps.length){
+        try{
+          const driver=cliDriverFromModule(module);
+          if(!this.cliRuntimeHost){
+            issues.push('cli_runtime_host_unavailable');
+          }else{
+            const probe=await this.cliRuntimeHost.probe(driver,{...this.instance(instanceId).view.configuration},signal);
+            if(probe.ok&&probe.loggedIn!==false){
+              const detail=probe.version?`CLI runtime verified (${probe.version})`:'CLI runtime verified';
+              capabilities.push(...runtimeCaps.map(id=>{
+                if(id==='agent.runtime.import'&&!driver.capabilities.importWorkspace)return {id,state:'unsupported' as const,reason:'CLI driver does not declare importWorkspace capability'};
+                return {id,state:'verified' as const,reason:detail};
+              }));
+            }else{
+              const reason=probe.reason??(probe.loggedIn===false?'cli_not_logged_in':'cli_probe_failed');
+              issues.push(reason);
+              capabilities.push(...runtimeCaps.map(id=>({id,state:'unknown' as const,reason})));
+            }
+          }
+        }catch(error){issues.push(error instanceof Error?error.message:'cli_runtime_export_invalid');}
+      }
+    }
+    for(const declaration of pkg.manifest.contributions??[])if(!['ingress','processing','agent'].includes(declaration.surface)||declaration.runtime!=='service'){
       issues.push('unsupported_contribution:'+declaration.id);
       for(const id of declaration.capabilities??[])if(!capabilities.some(value=>value.id===id))capabilities.push({id,state:'unsupported',reason:'Unsupported contribution surface: '+declaration.surface});
     }
@@ -476,12 +518,20 @@ export class PluginCenter {
         const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
         await this.installProcessing(instanceId,module,true,new AbortController().signal,epoch);
       }
+      if(surfaces.agent&&pkg.manifest.capabilities.some(isAgentRuntimeCapability)){
+        if(!this.cliRuntimeHost)throw new StoreError('CLI runtime host is unavailable',503);
+        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
+        const driver=cliDriverFromModule(module);
+        const current=this.instance(instanceId);
+        await this.cliRuntimeHost.activate(instanceId,{packageId:pkg.view.id,name:current.view.name||pkg.manifest.name,driver,configuration:{...current.view.configuration}});
+      }
       if(this.admit())throw new PluginHostError('stale_scope');
       const instance=this.instance(instanceId);if(instance.view.desired&&this.serviceEpochs.get(instanceId)===epoch){instance.view.observed='ready';instance.view.issues=[];instance.view.revision++;this.saveInstance(instance);this.bump();}
     }catch(error){
       this.activeConnectors.delete(instanceId);
       if(connectorId&&this.connectorHost)try{await this.connectorHost.stop(connectorId);}catch{/* The blocked state below remains the visible fact. */}
       if(this.outboundHost)try{await this.outboundHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
+      if(this.cliRuntimeHost)try{await this.cliRuntimeHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
       const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);processing?.controller.abort();if(processing?.handle)await processing.handle.close('disabled');
       const instance=this.instance(instanceId);
       // Quiesce/shutdown revokes work, not the persisted owner selection.
@@ -498,6 +548,7 @@ export class PluginCenter {
     const tasks:Promise<unknown>[]=[];
     if(owned&&this.connectorHost)tasks.push(this.connectorHost.stop(owned.connectorId));
     if(this.outboundHost)tasks.push(this.outboundHost.deactivate(instanceId));
+    if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.deactivate(instanceId));
     const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close('disabled'));
     const results=await Promise.allSettled(tasks),errors=results.flatMap(value=>value.status==='rejected'?[value.reason]:[]);
     if(errors.length){const instance=this.instance(instanceId);instance.view.observed='blocked';instance.view.issues=['service_stop_failed'];this.saveInstance(instance);throw new AggregateError(errors,'Service instance disposal failed');}
@@ -741,6 +792,7 @@ export class PluginCenter {
     // interpret this as rollback of an already submitted provider mutation.
     const tasks=[...this.disposeHandlers.map(dispose=>dispose())];
     if(this.outboundHost)tasks.push(this.outboundHost.close());
+    if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.close());
     for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)tasks.push(owned.handle.close('shutdown'));}
     for(const owned of this.buildHandles.values())tasks.push(owned.handle.close('shutdown'));
     return this.closing=Promise.allSettled([...tasks,...this.applying.values()]).then(results=>{

@@ -20,7 +20,8 @@
   },
   "include": [
     "src/**/*.ts",
-    "src/plugin.mjs"
+    "src/plugin.mjs",
+    "src/runtime/cli/mcp-stdio-relay.mjs"
   ],
   "references": [
     {

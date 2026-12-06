@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "mote.official.qoder-cli",
+  "name": "本机 Qoder CLI",
+  "version": "0.1.0",
+  "trust": "official",
+  "runtime": "service",
+  "entry": "plugin.mjs",
+  "archive": {
+    "asset": "mote-official-qoder-cli-0.1.0.zip",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "contributions": [
+    {
+      "id": "mote.official.qoder-cli.runtime",
+      "version": "1",
+      "surface": "agent",
+      "runtime": "service",
+      "entry": "plugin.mjs",
+      "capabilities": [
+        "agent.runtime",
+        "agent.runtime.query",
+        "agent.runtime.import"
+      ]
+    }
+  ],
+  "capabilities": [
+    "agent.runtime",
+    "agent.runtime.query",
+    "agent.runtime.import"
+  ],
+  "configuration": [
+    {
+      "id": "executable",
+      "label": "qodercli 路径",
+      "type": "text",
+      "required": false,
+      "description": "本机 qodercli 可执行文件路径；留空时自动检测 ~/.local/bin/qodercli 或系统 PATH 中的 qodercli。"
+    },
+    {
+      "id": "configDir",
+      "label": "Qoder 配置目录",
+      "type": "text",
+      "required": false,
+      "description": "可选，自定义 --config-dir 路径；留空时使用当前系统用户已登录的默认配置，运行期始终关闭会话持久化与自动记忆写入。"
+    },
+    {
+      "id": "maxConcurrency",
+      "label": "最大并发数",
+      "type": "number",
+      "required": false,
+      "description": "同时运行的 qodercli 任务上限（1–4，默认 2），用于保护订阅配额与限频。"
+    }
+  ],
+  "dependencies": [],
+  "access": [
+    "Spawns the locally installed qodercli binary on the Central host using the existing local login or PAT file without forwarding credentials",
+    "Query runs disable built-in shell/file/web tools and connect only to Mote's ephemeral per-run read-only MCP tool bridge",
+    "Import runs isolate into Mote's private writable import workspace with no personal MCP servers attached",
+    "Disables session persistence and Qoder auto-memory so Mote archive content is not saved into personal CLI history"
+  ]
+}

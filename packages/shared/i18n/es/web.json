@@ -3081,5 +3081,17 @@
   "重试失败": "Reintento fallido",
   "个人记忆 · 复核": "Memoria personal · Revisión",
   "日常事件 · 复核": "Eventos diarios · Revisión",
-  "直接提取，已通过引用校验。": "Extracción directa; citas verificadas."
+  "直接提取，已通过引用校验。": "Extracción directa; citas verificadas.",
+  "推理插件": "Complementos de ejecución",
+  "CLI 插件实例": "Instancia de complemento CLI",
+  "暂无已启用的 CLI 插件": "No hay complementos CLI habilitados",
+  "使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。": "Usa una instancia CLI local habilitada en el Centro de complementos; al deshabilitarla la conexión se pausa.",
+  "先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。": "Instala, verifica y habilita primero un complemento CLI local en el Centro de complementos y luego vuelve a elegir la conexión y el modelo.",
+  "使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。": "Ejecuta tareas con el complemento CLI autenticado en el host de Central; las credenciales permanecen en el CLI local sin reenviarse.",
+  "快捷选择模型": "Selección rápida de modelo",
+  "自定义 · 在下方填写模型 ID": "Personalizado · escribe el ID del modelo abajo",
+  "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Elige «Por defecto del modelo» para conservar el valor predeterminado del CLI local; el soporte depende del modelo.",
+  "本机 CLI 内部管理单次生成请求，此项不适用。": "El CLI local gestiona internamente cada solicitud de generación; esta opción no aplica.",
+  "本机 CLI 管理输出；Agent 总运行超时 {0}": "Gestionado por el CLI local; tiempo total del Agente {0}",
+  "请先选择已启用的本机 CLI 插件实例。": "Selecciona primero una instancia habilitada del complemento CLI local."
 }

@@ -1189,5 +1189,7 @@
   "更新访问被拒绝。检查网络和发布权限。": "Der Updateserver hat den Zugriff verweigert. Prüfen Sie das Netzwerk-Gateway oder die Zugriffsberechtigungen für Veröffentlichungsressourcen.",
   "网页地址未获中央允许。检查公开地址和反向代理。": "Der zentrale Knoten hat diese Seitenherkunft abgelehnt. Prüfen Sie die öffentliche URL und die Reverse-Proxy-Konfiguration.",
   "入口无法连接中央（502）。检查中央和转发配置。": "Das Gateway kann den zentralen Dienst nicht erreichen (502). Prüfen Sie den Knotenstatus und die Gateway-Weiterleitungskonfiguration.",
-  "入口响应超时（524）。查看节点诊断。": "Gateway-Zeitüberschreitung beim Warten auf den Dienst (524). Prüfen Sie die Knotendiagnose; langsame Modellanfragen können das Proxy-Zeitlimit überschreiten."
+  "入口响应超时（524）。查看节点诊断。": "Gateway-Zeitüberschreitung beim Warten auf den Dienst (524). Prüfen Sie die Knotendiagnose; langsame Modellanfragen können das Proxy-Zeitlimit überschreiten.",
+  "本机 CLI 插件": "Lokales CLI-Plugin",
+  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Führt Inferenz über ein aktiviertes lokales Coding-Agent-CLI-Plugin aus, ohne Anmeldedaten weiterzuleiten."
 }

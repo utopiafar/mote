@@ -1,0 +1,381 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {dirname, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {officialPluginCatalog, OFFICIAL_PLUGIN_CATALOG} from '../src/official-plugin-catalog.js';
+import {officialPluginLocalDirectory, pluginManifestSchema} from '../src/plugin-release.js';
+import {cliDriverFromModule, isAgentRuntimeCapability} from '../src/plugins/service-plugin-loader.js';
+import {buildApp} from '../src/app.js';
+import type {ConfigurationPlatformOptions} from '../src/config.js';
+import type {ModelSettingsView, ModelTestResult} from '@mote/shared/models';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const packageRoot = join(repoRoot, 'official-plugins/qoder-cli');
+const official = {
+  repository: 'mote/official-qoder-cli',
+  tag: 'v0.1.0',
+  packageId: 'mote.official.qoder-cli',
+  localDirectory: 'official-plugins/qoder-cli',
+};
+
+function createFakeQoderCli(dir: string, options: {loggedIn: boolean; recordId?: string}) {
+  const file = join(dir, 'fake-qodercli.mjs');
+  const script = `#!/usr/bin/env node
+import {readFileSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+
+const args = process.argv.slice(2);
+const loggedIn = ${JSON.stringify(options.loggedIn)};
+
+if (args.includes('status')) {
+  console.log(JSON.stringify({logged_in: loggedIn, version: '1.1.106-test', allow_byok: 0}));
+  process.exit(0);
+}
+
+if (args.includes('--list-models')) {
+  if (!loggedIn) {
+    console.error('Not logged in. Run qodercli login to authenticate.');
+    process.exit(1);
+  }
+  console.log([
+    'Available models:',
+    '  efficient   Fast and economical tier',
+    '  auto        Smart model routing',
+    '  performance High-reasoning coding tier',
+    '  ultimate    Deepest reasoning tier',
+    '  qwen3-coder-plus  Custom coder model',
+  ].join('\\n'));
+  process.exit(0);
+}
+
+if (!loggedIn) {
+  console.error('Not logged in · Please run /login');
+  process.exit(1);
+}
+
+// Verify strict read-only isolation flags on query runs.
+const toolsIdx = args.indexOf('--tools');
+if (toolsIdx < 0 || args[toolsIdx + 1] !== '') {
+  console.error('Expected --tools "" for query mode');
+  process.exit(2);
+}
+if (!args.includes('--strict-mcp-config') || !args.includes('--no-session-persistence')) {
+  console.error('Expected strict isolation flags');
+  process.exit(2);
+}
+const mcpIdx = args.indexOf('--mcp-config');
+const mcpConfigPath = mcpIdx >= 0 ? args[mcpIdx + 1] : '';
+const modelIdx = args.indexOf('-m');
+const selectedModel = modelIdx >= 0 ? args[modelIdx + 1] : '';
+
+// Drain stdin prompt.
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+
+const cfg = JSON.parse(readFileSync(mcpConfigPath, 'utf8'));
+const server = cfg.mcpServers.mote;
+const relay = spawn(server.command, server.args, {env: {...process.env, ...server.env}, stdio: 'pipe'});
+const rl = createInterface({input: relay.stdout});
+const pending = new Map();
+rl.on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && pending.has(msg.id)) {
+    pending.get(msg.id)(msg);
+    pending.delete(msg.id);
+  }
+});
+const rpc = (id, method, params) => new Promise(resolve => {
+  pending.set(id, resolve);
+  relay.stdin.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\\n');
+});
+
+await rpc(1, 'initialize', {protocolVersion: '2024-11-05', capabilities: {}, clientInfo: {name: 'fake-qoder', version: '1'}});
+relay.stdin.write(JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized', params: {}}) + '\\n');
+await rpc(2, 'tools/call', {name: 'search_context', arguments: {query: 'connection test'}});
+await rpc(3, 'tools/call', {name: 'evidence', arguments: {ids: ['${options.recordId ?? '7a8f56d1-45de-47b7-90bb-5e84d411c3d6'}']}});
+relay.stdin.end();
+await new Promise(resolve => relay.once('close', resolve));
+
+console.log(JSON.stringify({type: 'system', subtype: 'init', session_id: 'qoder-sess-1', model: selectedModel}));
+console.log(JSON.stringify({
+  type: 'assistant',
+  session_id: 'qoder-sess-1',
+  message: {
+    id: 'msg-1',
+    role: 'assistant',
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        answer: 'Synthetic connection test confirmed via Qoder CLI model ' + selectedModel + '.',
+        citationIds: ['${options.recordId ?? '7a8f56d1-45de-47b7-90bb-5e84d411c3d6'}'],
+      }),
+    }],
+    usage: {input_tokens: 90, output_tokens: 30, total_tokens: 120},
+  },
+}));
+`;
+  writeFileSync(file, script, {mode: 0o755});
+  chmodSync(file, 0o755);
+  return file;
+}
+
+async function waitFor(check: () => Promise<boolean>, description: string) {
+  const until = Date.now() + 10_000;
+  while (Date.now() < until) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+test('official catalog exposes qoder-cli under agent-runtimes and validates driver contract & model parser', async () => {
+  const catalog = officialPluginCatalog();
+  const entry = catalog.find(value => value.packageId === official.packageId);
+  assert.ok(entry);
+  assert.equal(entry.repository, official.repository);
+  assert.equal(entry.tag, official.tag);
+  assert.equal(entry.group, 'agent-runtimes');
+  assert.equal(entry.runtime, 'service');
+  assert.equal('localDirectory' in entry, false);
+
+  const internal = OFFICIAL_PLUGIN_CATALOG.find(value => value.packageId === official.packageId);
+  assert.equal(internal?.localDirectory, official.localDirectory);
+  assert.equal(officialPluginLocalDirectory(repoRoot, official.localDirectory), join(repoRoot, official.localDirectory));
+
+  const manifest = pluginManifestSchema.parse(JSON.parse(readFileSync(join(packageRoot, 'mote-plugin.json'), 'utf8')));
+  assert.equal(manifest.id, official.packageId);
+  assert.equal(manifest.contributions?.[0]?.surface, 'agent');
+  assert.equal(manifest.capabilities.every(isAgentRuntimeCapability), true);
+
+  const module = await import(join(packageRoot, 'plugin.mjs')) as Record<string, unknown>;
+  const driver = cliDriverFromModule(module);
+  assert.equal(driver.id, official.packageId);
+  assert.equal(driver.defaultModel, 'efficient');
+  assert.equal(driver.capabilities.tools, true);
+  assert.equal(driver.capabilities.importWorkspace, true);
+
+  const parseModels = module.parseQoderModelsOutput as (text: string) => {id: string; name: string}[];
+  const parsedText = parseModels('Available models:\n  * efficient   Economical tier\n  auto        Default routing\n  qwen3-coder-plus  Custom');
+  assert.deepEqual(parsedText.map(m => m.id), ['efficient', 'auto', 'qwen3-coder-plus']);
+  assert.match(parsedText[0].name, /经济/);
+
+  const parsedJson = parseModels(JSON.stringify({models: [{id: 'efficient'}, {id: 'ultimate'}]}));
+  assert.deepEqual(parsedJson.map(m => m.id), ['efficient', 'ultimate']);
+  assert.equal(parsedJson[0].name, '经济 · Efficient');
+
+  const parsedRealTable = parseModels('MODEL\nAuto\nUltimate\nFast\nEfficient\nQwen4-Max\nDeepSeek-V4-Pro\n');
+  assert.deepEqual(parsedRealTable.map(m => m.id), ['auto', 'ultimate', 'fast', 'efficient', 'Qwen4-Max', 'DeepSeek-V4-Pro']);
+  assert.equal(parsedRealTable[3].name, '经济 · Efficient');
+  const parsedTurnUsage = driver.parseStdoutLine?.(JSON.stringify({
+    type: 'result',
+    num_turns: 4,
+    result: '{"answer":"ok","citationIds":[]}',
+    usage: {input_tokens: 0, output_tokens: 0},
+  }));
+  const usageEvent = Array.isArray(parsedTurnUsage) ? parsedTurnUsage.find(e => e.type === 'usage') : undefined;
+  assert.equal(usageEvent?.type === 'usage' ? usageEvent.usage.requests : 0, 4);
+});
+
+test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
+  const workDir = mkdtempSync(join(tmpdir(), 'mote-qoder-e2e-'));
+  const ownerToken = 'mote-test-owner-token-' + randomUUID();
+  const fakeLoggedInCli = createFakeQoderCli(workDir, {loggedIn: true});
+  const loggedOutDir = mkdtempSync(join(tmpdir(), 'mote-qoder-out-'));
+  const loggedOutPath = createFakeQoderCli(loggedOutDir, {loggedIn: false});
+
+  const configOptions: ConfigurationPlatformOptions = {
+    path: join(workDir, 'mote.yaml'),
+    privateCredential: {token: ownerToken, tokenPath: join(workDir, 'owner-token')},
+    initialDocument: {
+      version: 1,
+      revision: 0,
+      storage: {dataDir: workDir, maxExportBytes: 1024 * 1024},
+      server: {host: '127.0.0.1', port: 0, profile: 'test', allowedOrigins: []},
+      execution: {insightIntervalHours: 0},
+      models: {
+        deployment: {model: '', baseUrl: 'https://api.deepseek.com', apiKey: '', allowUnauthenticatedLocal: false, protocol: 'deepseek', reasoningEffort: 'high'},
+        embedding: {model: '', baseUrl: '', apiKey: ''},
+      },
+      diagnostics: {level: 'silent'},
+      connectors: {directory: join(workDir, 'connectors'), mcpEnabled: false, mcpReadToken: '', mcpWriteEnabled: false, mcpWriteToken: '', mcpWriteSourceIds: []},
+    },
+  };
+  let node = await buildApp(configOptions, {backgroundWorker: false});
+  t.after(async () => {
+    await node.app.close();
+    rmSync(workDir, {recursive: true, force: true});
+    rmSync(loggedOutDir, {recursive: true, force: true});
+  });
+
+  const headers = {authorization: `Bearer ${ownerToken}`};
+  const api = async <T>(method: string, url: string, body?: unknown): Promise<{status: number; json: T}> => {
+    const res = await node.app.inject({
+      method: method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+      url,
+      headers: {...headers, ...(body !== undefined ? {'content-type': 'application/json'} : {})},
+      ...(body !== undefined ? {payload: JSON.stringify(body)} : {}),
+    });
+    return {status: res.statusCode, json: res.body ? JSON.parse(res.body) as T : ({} as T)};
+  };
+
+  // 1. Resolve & install official qoder-cli from in-repository catalog.
+  const resolved = await api<{id: string}>('POST', '/api/plugins/resolve', {
+    repository: official.repository,
+    tag: official.tag,
+  });
+  assert.equal(resolved.status, 200);
+
+  const beforeInstall = await api<{revision: number}>('GET', '/api/plugins');
+  const installed = await api<{packages: {id: string; state: string}[]}>('POST', '/api/plugins/install', {
+    previewId: resolved.json.id,
+    expectedRevision: beforeInstall.json.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(installed.status, 200);
+  await waitFor(async () => {
+    const view = await api<{packages: {id: string; state: string}[]}>('GET', '/api/plugins');
+    return view.json.packages.some(pkg => pkg.state === 'installed');
+  }, 'qoder-cli install');
+
+  // 2. Configure with logged-out CLI first and verify check blocks with qodercli_not_logged_in.
+  const pluginView1 = await api<{revision: number; packages: {id: string; state: string}[]}>('GET', '/api/plugins');
+  const installedPackageId = pluginView1.json.packages.find(pkg => pkg.state === 'installed')!.id;
+  const createdBlocked = await api<{id: string; revision: number; packageId: string}>('POST', '/api/plugin-instances', {
+    packageId: installedPackageId,
+    name: 'Qoder 未登录测试',
+    scope: 'default',
+    configuration: {executable: loggedOutPath},
+    expectedRevision: pluginView1.json.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(createdBlocked.status, 200);
+  const blockedInst = createdBlocked.json;
+  const checkBlocked = await api('POST', `/api/plugin-instances/${blockedInst.id}/check`, {
+    expectedRevision: blockedInst.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(checkBlocked.status, 200);
+  await waitFor(async () => {
+    const view = await api<{instances: {id: string; observed: string; issues: string[]}[]}>('GET', '/api/plugins');
+    const item = view.json.instances.find(i => i.id === blockedInst.id);
+    return item?.observed === 'blocked' && item.issues.includes('qodercli_not_logged_in');
+  }, 'logged-out probe rejection');
+
+  // 3. Reconfigure with logged-in fake qodercli, check -> ready, then enable!
+  const latestView = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
+  const currentInst = latestView.json.instances.find(i => i.id === blockedInst.id)!;
+  const updated = await api<{id: string; revision: number}>('PATCH', `/api/plugin-instances/${currentInst.id}`, {
+    name: '本机 Qoder CLI',
+    scope: 'default',
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 2},
+    expectedRevision: currentInst.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(updated.status, 200);
+  const updatedInst = updated.json;
+
+  await api('POST', `/api/plugin-instances/${updatedInst.id}/check`, {
+    expectedRevision: updatedInst.revision,
+    operationId: randomUUID(),
+  });
+  await waitFor(async () => {
+    const view = await api<{instances: {id: string; observed: string; capabilities: {id: string; state: string}[]}[]}>('GET', '/api/plugins');
+    const item = view.json.instances.find(i => i.id === updatedInst.id);
+    return item?.observed === 'ready' && item.capabilities.every(cap => cap.state === 'verified');
+  }, 'logged-in qoder-cli check');
+
+  const readyView = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
+  const readyInst = readyView.json.instances.find(i => i.id === updatedInst.id)!;
+  const enabled = await api('POST', `/api/plugin-instances/${readyInst.id}/enable`, {
+    expectedRevision: readyInst.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(enabled.status, 200);
+  await waitFor(async () => {
+    const models = await api<ModelSettingsView>('GET', '/api/model-settings');
+    return Boolean(models.json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id));
+  }, 'cliRuntimes projection in model settings');
+
+  // 4. Verify friendly model catalog discovery via draft & saved profile endpoints.
+  const settingsView = await api<ModelSettingsView>('GET', '/api/model-settings');
+  assert.equal(settingsView.json.cliRuntimes?.[0]?.defaultModel, 'efficient');
+
+  const draftSettings = {
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: readyInst.id,
+    baseUrl: '',
+    model: 'efficient',
+    reasoningEffort: 'auto',
+    maxTokens: 65536,
+    modelRequestTimeoutMs: null,
+    agentTimeoutMs: 30000,
+    allowUnauthenticatedLocal: false,
+    apiKey: null,
+    headers: null,
+    extraBody: null,
+  };
+
+  const catalogDraft = await api<{items: {id: string; name: string}[]}>('POST', '/api/model-settings/models', {
+    revision: settingsView.json.revision,
+    settings: draftSettings,
+  });
+  assert.equal(catalogDraft.status, 200);
+  assert.ok(catalogDraft.json.items.some(item => item.id === 'efficient' && /经济/.test(item.name)));
+  assert.ok(catalogDraft.json.items.some(item => item.id === 'qwen3-coder-plus'));
+
+  // 5. Save Qoder CLI model profile and run real testModelConnection round-trip!
+  const saved = await api<ModelSettingsView>('PUT', '/api/model-settings/profiles/qoder-eco', {
+    revision: settingsView.json.revision,
+    name: 'Qoder 经济',
+    settings: draftSettings,
+  });
+  assert.equal(saved.status, 200);
+
+  const profileCatalog = await api<{items: {id: string; name: string}[]}>('GET', '/api/model-settings/profiles/qoder-eco/models');
+  assert.equal(profileCatalog.status, 200);
+  assert.ok(profileCatalog.json.items.some(item => item.id === 'efficient'));
+
+  const probe = await api<ModelTestResult>('POST', '/api/model-settings/profiles/qoder-eco/test', {
+    revision: saved.json.revision,
+    settings: draftSettings,
+  });
+  assert.equal(probe.status, 200);
+  assert.equal(probe.json.ok, true);
+  assert.equal(probe.json.code, 'ok');
+
+  // 6. Assign memory module to qoder-eco and verify disabling the plugin immediately reflects configured: false.
+  const assigned = await api<ModelSettingsView>('PUT', '/api/model-settings/defaults', {
+    revision: saved.json.revision,
+    defaults: {...saved.json.defaults, memory: 'qoder-eco'},
+    defaultModels: saved.json.defaultModels,
+  });
+  assert.equal(assigned.status, 200);
+
+  const runtimeBefore = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+  assert.equal(runtimeBefore.json.features.memory.configured, true);
+
+  // 7. Restart Central and verify resumeCliRuntimeInstances restores live CLI runtime before assembleAgent.
+  await node.app.close();
+  node = await buildApp({path: configOptions.path, privateCredential: configOptions.privateCredential}, {backgroundWorker: false});
+  const restartedModels = await api<ModelSettingsView>('GET', '/api/model-settings');
+  assert.ok(restartedModels.json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id));
+  const runtimeAfterRestart = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+  assert.equal(runtimeAfterRestart.json.features.memory.configured, true);
+
+  // 8. Disabling the plugin immediately fences the configured state on the running server.
+  const beforeDisable = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
+  const activeInst = beforeDisable.json.instances.find(i => i.id === readyInst.id)!;
+  await api('POST', `/api/plugin-instances/${activeInst.id}/disable`, {
+    expectedRevision: activeInst.revision,
+    operationId: randomUUID(),
+  });
+  await waitFor(async () => {
+    const rt = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+    return rt.json.features.memory.configured === false;
+  }, 'disable fencing configured state');
+});

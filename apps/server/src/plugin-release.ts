@@ -69,8 +69,8 @@ function assertSupportedManifest(manifest:PluginManifest){
   if(manifest.runtime==='service'){
     const contributions=manifest.contributions??[];
     const surfaces=new Set(contributions.map(contribution=>contribution.surface));
-    // Central activates ingress and processing service packages only.
-    if((!surfaces.has('ingress')&&!surfaces.has('processing'))||contributions.some(declaration=>!['ingress','processing'].includes(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
+    // Central activates ingress, processing and agent CLI service packages.
+    if((!surfaces.has('ingress')&&!surfaces.has('processing')&&!surfaces.has('agent'))||contributions.some(declaration=>!['ingress','processing','agent'].includes(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
     return;
   }
   if(!manifest.capabilities.length||!manifest.capabilities.every(value=>value==='calendar.manage'))throw new StoreError('This release requires a Memory worker runtime that this host does not provide',422);

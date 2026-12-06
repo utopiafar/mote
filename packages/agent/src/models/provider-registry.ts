@@ -1,10 +1,11 @@
-import {DEFAULT_MODEL_MAX_TOKENS,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
+import {DEFAULT_MODEL_MAX_TOKENS,isLocalCliProtocol,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
 import {IMAGE_MAX_BYTES} from '@mote/shared';
 import {AgentConfigurationError, type AgentOptions} from '../types.js';
 
-const protocols: ModelProtocol[] = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server'];
+const protocols: ModelProtocol[] = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server', 'cli-plugin'];
 const defaults: Record<ModelProtocol, string> = {
   'codex-app-server': '',
+  'cli-plugin': '',
   deepseek: 'https://api.deepseek.com/anthropic',
   'openai-completions': 'https://api.openai.com/v1',
   'openai-responses': 'https://api.openai.com/v1',
@@ -25,7 +26,7 @@ const forbiddenBody = new Set([
   'dshsessionlog', 'dshpluginpackages',
 ]);
 const normalizedKey = (key: string) => key.toLowerCase().replace(/[_-]/g, '');
-type ConnectionOptions = Pick<AgentOptions, 'protocol' | 'provider' | 'model' | 'baseUrl' | 'reasoningEffort' | 'serviceTier' | 'maxTokens' | 'contextWindow' | 'headers' | 'extraBody' | 'requestTimeoutMs'>;
+type ConnectionOptions = Pick<AgentOptions, 'protocol' | 'provider' | 'model' | 'baseUrl' | 'reasoningEffort' | 'serviceTier' | 'pluginInstanceId' | 'maxTokens' | 'contextWindow' | 'headers' | 'extraBody' | 'requestTimeoutMs'>;
 
 /** Minimum explicit, labeled fallback when no owner/provider context capacity
  * is available. This is not a claim about any model and must not be presented
@@ -59,8 +60,10 @@ export function resolveModelCapabilities(options: Pick<ConnectionOptions, 'conte
 
 /** Keep errors value-free: advanced fields can contain credentials. */
 export function validateModelOptions(options: ConnectionOptions): void {
+  const localCli = options.protocol !== undefined && isLocalCliProtocol(options.protocol);
   if(options.serviceTier!==undefined&&(options.protocol!=='codex-app-server'||!['default','fast'].includes(options.serviceTier)))throw new AgentConfigurationError('This service tier requires Codex App Server.');
-  if(options.protocol==='codex-app-server'&&(options.baseUrl||Object.keys(options.headers??{}).length||Object.keys(options.extraBody??{}).length))throw new AgentConfigurationError('Codex uses its local login and does not accept HTTP endpoints or advanced request parameters.');
+  if(options.pluginInstanceId!==undefined&&options.protocol!=='cli-plugin')throw new AgentConfigurationError('Plugin instance selection requires the cli-plugin protocol.');
+  if(localCli&&(options.baseUrl||Object.keys(options.headers??{}).length||Object.keys(options.extraBody??{}).length))throw new AgentConfigurationError('Local CLI runtimes use local login and do not accept HTTP endpoints or advanced request parameters.');
   if (options.protocol !== undefined && !protocols.includes(options.protocol)) throw new AgentConfigurationError('Unsupported model protocol.');
   if (options.provider === OPENCODE_GO_PROVIDER.id &&
     ((options.protocol !== undefined && options.protocol !== OPENCODE_GO_PROVIDER.protocol) ||
@@ -68,10 +71,10 @@ export function validateModelOptions(options: ConnectionOptions): void {
     throw new AgentConfigurationError('The OpenCode Go preset requires its Chat Completions endpoint.');
   }
   if (options.reasoningEffort !== undefined && !MODEL_REASONING_EFFORTS.includes(options.reasoningEffort)) throw new AgentConfigurationError('Unsupported reasoning effort.');
-  if (options.protocol !== 'codex-app-server' && options.reasoningEffort !== undefined && ['minimal', 'medium', 'xhigh', 'ultra'].includes(options.reasoningEffort)) throw new AgentConfigurationError('This reasoning effort requires Codex App Server.');
+  if (!localCli && options.reasoningEffort !== undefined && ['minimal', 'medium', 'xhigh', 'ultra'].includes(options.reasoningEffort)) throw new AgentConfigurationError('This reasoning effort requires a local CLI runtime.');
   if (options.maxTokens !== undefined && (!Number.isInteger(options.maxTokens) || options.maxTokens < 1 || options.maxTokens > 128_000)) throw new AgentConfigurationError('Model output limit must be between 1 and 128000 tokens.');
   if (options.contextWindow !== undefined && (!Number.isInteger(options.contextWindow) || options.contextWindow < 1)) throw new AgentConfigurationError('Model context window must be a positive integer.');
-  if (options.protocol !== 'codex-app-server') resolveModelCapabilities({contextWindow: options.contextWindow, maxTokens: options.maxTokens});
+  if (!localCli) resolveModelCapabilities({contextWindow: options.contextWindow, maxTokens: options.maxTokens});
   const requestTimeoutMs = options.requestTimeoutMs;
   if (requestTimeoutMs !== undefined && requestTimeoutMs !== null && (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 5_000 || requestTimeoutMs > 600_000)) throw new AgentConfigurationError('Model request timeout must be between 5000 and 600000 milliseconds.');
   if (options.baseUrl) {
@@ -124,7 +127,7 @@ export function harnessPrivacyEntries(): unknown[] {
 
 /** Route selection is explicit protocol configuration, never semantic dispatch. */
 export function modelRuntimeEntries(options: ConnectionOptions): unknown[] {
-  if(options.protocol==='codex-app-server')throw new AgentConfigurationError('Codex requires the App Server runtime.');
+  if(options.protocol==='codex-app-server'||options.protocol==='cli-plugin')throw new AgentConfigurationError('Local CLI runtimes do not use the HTTP model runtime.');
   const {protocol, baseUrl, effort, route} = modelConnection(options);
   const capability = resolveModelCapabilities(options);
   const maxTokens = capability.maxOutputTokens;

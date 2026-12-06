@@ -3081,5 +3081,17 @@
   "重试失败": "Wiederholung fehlgeschlagen",
   "个人记忆 · 复核": "Persönliche Erinnerungen · Prüfung",
   "日常事件 · 复核": "Tägliche Ereignisse · Prüfung",
-  "直接提取，已通过引用校验。": "Direkt extrahiert; Zitate geprüft."
+  "直接提取，已通过引用校验。": "Direkt extrahiert; Zitate geprüft.",
+  "推理插件": "Laufzeit-Plugins",
+  "CLI 插件实例": "CLI-Plugin-Instanz",
+  "暂无已启用的 CLI 插件": "Keine aktivierten CLI-Plugins",
+  "使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。": "Verwendet eine aktivierte lokale CLI-Instanz aus dem Plugin-Center; beim Deaktivieren pausiert die Verbindung.",
+  "先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。": "Installieren, prüfen und aktivieren Sie zuerst ein lokales CLI-Plugin im Plugin-Center und wählen Sie hier anschließend Verbindung und Modell.",
+  "使用 Central 所在机器已登录的 CLI 插件执行任务，登录凭据保留在本机 CLI 中不转发。": "Führt Aufgaben mit dem angemeldeten CLI-Plugin auf dem Central-Host aus; Anmeldedaten bleiben im lokalen CLI und werden nicht weitergeleitet.",
+  "快捷选择模型": "Modell schnell auswählen",
+  "自定义 · 在下方填写模型 ID": "Benutzerdefiniert · Modell-ID unten eingeben",
+  "选择“由模型决定”沿用本机 CLI 默认设置；具体能力取决于所选模型。": "Wählen Sie „Vom Modell bestimmt“, um die Standardeinstellung der lokalen CLI zu nutzen; die Unterstützung hängt vom Modell ab.",
+  "本机 CLI 内部管理单次生成请求，此项不适用。": "Die lokale CLI verwaltet einzelne Generierungsanfragen intern; diese Einstellung gilt hier nicht.",
+  "本机 CLI 管理输出；Agent 总运行超时 {0}": "Von lokaler CLI verwaltet; Gesamt-Agent-Zeitlimit {0}",
+  "请先选择已启用的本机 CLI 插件实例。": "Wählen Sie zuerst eine aktivierte lokale CLI-Plugin-Instanz aus."
 }

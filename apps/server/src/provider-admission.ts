@@ -3,7 +3,7 @@ import type {ModelSettings} from '@mote/shared/models';
 import {providerAdmissionSchemaInstallation} from './admission-schema.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-type Identity=Pick<ModelSettings,'protocol'|'provider'|'baseUrl'|'apiKey'|'headers'>;
+type Identity=Pick<ModelSettings,'protocol'|'provider'|'baseUrl'|'apiKey'|'headers'|'pluginInstanceId'>;
 /** Upstream rate limits and explicit Retry-After are shared across features/models
  * using the same endpoint and credentials. Other transient failures remain task-local.
  * Only an opaque digest is persisted, never transport configuration. */
@@ -12,7 +12,7 @@ export class ProviderAdmission {
  close(){this.closed=true;}
  private assertOpen(){if(this.closed)throw new StoreError('Provider admission is closed',503);}
  constructor(private store:Store,private now=Date.now){installSchemaPlan(store.db,[providerAdmissionSchemaInstallation]);}
- private scope(settings:Identity){return sha256(JSON.stringify([settings.protocol,settings.provider,settings.baseUrl.replace(/\/+$/,''),settings.apiKey,Object.entries(settings.headers).sort(([a],[b])=>a.localeCompare(b))]));}
+ private scope(settings:Identity){return sha256(JSON.stringify([settings.protocol,settings.provider,settings.pluginInstanceId??'',settings.baseUrl.replace(/\/+$/,''),settings.apiKey,Object.entries(settings.headers).sort(([a],[b])=>a.localeCompare(b))]));}
  check(settings:Identity){this.assertOpen();const row=this.store.db.prepare('SELECT code,until FROM provider_cooldowns WHERE scope=? AND until>?').get(this.scope(settings),this.now());if(row)throw new ProviderFailure({category:'transient',code:String(row.code),executionStarted:false,admissionWaiting:true,retryAfterMs:Math.max(0,Number(row.until)-this.now())});}
  async run<T>(settings:Identity,task:()=>Promise<T>){this.check(settings);try{return await task();}catch(error){
   if(!this.closed&&error instanceof ProviderFailure&&error.details.category==='transient'&&(error.details.code==='rate_limited'||error.details.retryAfterMs!==undefined)&&['rate_limited','provider_unavailable','provider_timeout','provider_network'].includes(error.details.code)){
