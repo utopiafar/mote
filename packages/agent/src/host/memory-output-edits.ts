@@ -31,8 +31,17 @@ const indexIn = (index: unknown, rows: readonly unknown[]): index is number =>
 function readReply(text: string): Reply | undefined {
   try {
     const value = object(readAnswerEnvelope(text));
-    if (value && Object.keys(value).length === 2 && typeof value.answer === 'string' && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
-      return {answer: value.answer, citationIds: value.citationIds};
+    if (!value) return;
+    const keys = Object.keys(value);
+    if (keys.some(key => key !== 'answer' && key !== 'citationIds' && key !== 'draft')) return;
+    if (Object.hasOwn(value, 'draft') && value.draft !== null) return;
+    const rawAnswer = typeof value.answer === 'string'
+      ? value.answer
+      : value.answer && typeof value.answer === 'object' && !Array.isArray(value.answer)
+        ? JSON.stringify(value.answer)
+        : undefined;
+    if (rawAnswer !== undefined && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
+      return {answer: rawAnswer, citationIds: value.citationIds};
     }
   } catch { /* The regular output validator diagnoses an invalid full reply. */ }
 }
@@ -117,6 +126,78 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
     value[section][index] = replacement;
   }
   return envelope(value,base.reply.citationIds,reply.citationIds);
+}
+
+/** When applyMemoryRepair left a response unchanged, distinguish a deliberate
+ * full-response fallback from a malformed scoped patch so the Host keeps the
+ * original full draft and repair scope instead of misreporting missing memories. */
+export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?: Record<string, unknown>): string | undefined {
+  const isFullProduct = (candidate: Record<string, unknown> | undefined) => {
+    if (!candidate) return false;
+    if (base.scope.section === 'evidence') {
+      return 'summary' in candidate || 'workRecords' in candidate || 'memoryCandidates' in candidate;
+    }
+    return 'memories' in candidate || 'coverage' in candidate;
+  };
+  const reply = readReply(text);
+  if (!reply) {
+    try {
+      const outer = object(readAnswerEnvelope(text));
+      if (isFullProduct(outer)) return undefined;
+    } catch {
+      return 'Scoped repair response was not valid JSON. Return {"answer":..., "citationIds":[...]} with the requested patch object, or return the complete corrected response.';
+    }
+    return 'Scoped repair response must be {"answer":..., "citationIds":[...]} with no extra top-level fields, or return the complete corrected response.';
+  }
+  const patch = json(reply.answer);
+  if (!patch) {
+    return 'Scoped repair answer must contain a JSON object with the requested patch property, or the complete corrected response.';
+  }
+  if (isFullProduct(patch)) return undefined;
+  if (base.scope.section === 'evidence') {
+    if (Object.keys(patch).length !== 1 || !('keepEvidence' in patch)) {
+      return 'Scoped evidence repair answer must contain ONLY {"keepEvidence":[zero-based indices]}, or return the complete corrected product.';
+    }
+    const keep = patch.keepEvidence;
+    const value = json(base.reply.answer)!;
+    const evidence = value.evidence as unknown[];
+    if (!Array.isArray(keep) || !keep.length || keep.length > base.scope.maxItems) {
+      return `Scoped evidence repair requires keepEvidence with 1 to ${base.scope.maxItems} zero-based indices.`;
+    }
+    if (!keep.every(index => indexIn(index, evidence)) || new Set(keep).size !== keep.length) {
+      return 'Scoped evidence repair keepEvidence indices must be distinct valid zero-based indices of the prior evidence array.';
+    }
+    if (reply.citationIds.some(id => !base.reply.citationIds.includes(id))) {
+      return 'Scoped evidence repair cannot introduce new citationIds; keep only citationIds from the prior response or return the complete corrected product.';
+    }
+    return 'Scoped evidence repair patch was invalid. Return ONLY {"keepEvidence":[...]} or the complete corrected product.';
+  }
+  if (Object.keys(patch).length !== 1 || !('replacement' in patch)) {
+    return 'Scoped repair answer must contain ONLY {"replacement": ...} for the requested zero-based index, or return the complete memories and coverage object.';
+  }
+  const replacement = object(patch.replacement);
+  if (!replacement) {
+    return 'Scoped repair replacement must be a JSON object.';
+  }
+  const value = work(base.reply.answer)!;
+  const {section, index, spanIndex} = base.scope;
+  const row = object(value[section][index])!;
+  if (spanIndex !== undefined) {
+    const evidence = row.evidence as unknown[];
+    const prior = object(evidence[spanIndex]);
+    if (replacement.id !== prior?.id) {
+      return 'Scoped quote repair must keep the exact existing evidence id at the given spanIndex, or return the complete memories and coverage object.';
+    }
+    if (typeof replacement.quote !== 'string' || !replacement.quote) {
+      return 'Scoped quote repair requires a non-empty exact quote string from the authorized original.';
+    }
+    if (Object.keys(replacement).some(key => !['id', 'quote', 'offset', 'length'].includes(key))) {
+      return 'Scoped quote repair replacement may contain only id, quote, and optional offset/length.';
+    }
+  } else if (section === 'coverage' && resolveCoverageKey(replacement, task) !== resolveCoverageKey(row, task)) {
+    return 'Scoped coverage repair must preserve the exact target key at the given coverage index.';
+  }
+  return 'Scoped repair patch was invalid. Return ONLY {"replacement": ...} for the specified index, or return the complete memories and coverage object.';
 }
 
 export const memoryReviewEditsInstruction = "After independently inspecting the originals and checking every target, you may return a compact review if the candidate count, order and coverage keys stay the same. In answer use a JSON object with exactly memoryChanges:[{index,candidate}] and coverageChanges:[{index,row}], using zero-based indices of the supplied draft. Supply complete replacement objects only for rows that need changes. Keep every unchanged row. Both arrays may be empty after complete independent assessment of a correct non-empty draft. List any newly used evidence in the outer citationIds. The host carries over citations still used by retained rows and validates them against originals delivered in this review. Read original evidence even for rows you keep. If a candidate must be added, dropped, reordered, or otherwise changes the structure, return the full normal memories and coverage object.";

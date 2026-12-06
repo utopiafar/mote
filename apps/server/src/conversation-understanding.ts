@@ -20,6 +20,18 @@ import {failureContext,retainErrorIdentity,retainFailureContext,type FailureCont
 import {validationLocation,validationProblem} from './memory-validation.js';
 
 export type ConversationEvidenceScope={records:CaptureRecord[];ranges:EvidenceRange[]};
+export type ConversationValidationFailureEvent={
+ readonly jobId?:string;
+ readonly runId?:string;
+ readonly code:string;
+ readonly fieldPath?:string;
+ readonly problem?:string;
+ readonly candidateIndex?:number;
+ readonly spanIndex?:number;
+ readonly quoteLength?:number;
+ readonly sourceLength?:number;
+ readonly authorizedMatches?:number;
+};
 export type ConversationUnderstandingOptions={
  query:(input:QueryInput)=>Promise<QueryResult>;
  selection:(config?:Record<string,unknown>)=>ModelConfiguration&{configured:boolean};
@@ -28,6 +40,7 @@ export type ConversationUnderstandingOptions={
  memories:Pick<MemoryStore,'extract'>;
  /** Host-owned anchor lookup. It has no raw archive or derived-product read surface. */
  resolveEvidence:(page:MaterialReadPage)=>ConversationEvidenceScope;
+ onValidationFailure?:(event:ConversationValidationFailureEvent)=>void;
 };
 
 const conversationProductsSchema=semanticProductsSchema.extend({
@@ -79,6 +92,43 @@ function conversationValidationContext(error:unknown,result:QueryResult):Failure
  else if(error instanceof StoreError){context.causeCode??='conversation_products';context.errorName='StoreError';}
  context.errorDetail=[detail,'responseBytes='+Buffer.byteLength(result.answer),'responseCharacters='+result.answer.length].filter(Boolean).join('; ');
  return context;
+}
+
+function conversationValidationFailureEvent(error:unknown,result:QueryResult,jobId?:string):ConversationValidationFailureEvent {
+ if(error instanceof MemoryOutputValidationError){
+  const d=error.details;
+  const fieldPath=d.fieldPath?conversationMemoryInstruction(d.fieldPath):undefined;
+  return {
+   ...(jobId?{jobId}:{}),runId:result.runId,code:error.code,
+   ...(fieldPath?{fieldPath}:{}),...(d.problem?{problem:d.problem}:{}),
+   ...(d.candidateIndex!==undefined?{candidateIndex:d.candidateIndex}:{}),
+   ...(d.spanIndex!==undefined?{spanIndex:d.spanIndex}:{}),
+   ...(d.quoteLength!==undefined?{quoteLength:d.quoteLength}:{}),
+   ...(d.sourceLength!==undefined?{sourceLength:d.sourceLength}:{}),
+   ...(d.authorizedMatches!==undefined?{authorizedMatches:d.authorizedMatches}:{}),
+  };
+ }
+ if(error instanceof z.ZodError){
+  const issue=error.issues[0];
+  const fieldPath=issue?validationLocation(issue.path):undefined;
+  return {
+   ...(jobId?{jobId}:{}),runId:result.runId,code:'schema',
+   ...(fieldPath&&fieldPath!=='unrecognized_field'?{fieldPath}:{}),
+   ...(issue?{problem:validationProblem(issue)}:{}),
+  };
+ }
+ if(error instanceof SyntaxError){
+  return {...(jobId?{jobId}:{}),runId:result.runId,code:'json',problem:'invalid_json'};
+ }
+ const ctx=failureContext(error);
+ const detail=ctx?.errorDetail??'';
+ const fieldMatch=/(?:^|;\s*)fieldPath=([^;]+)/.exec(detail);
+ const problemMatch=/(?:^|;\s*)problem=([^;]+)/.exec(detail);
+ return {
+  ...(jobId?{jobId}:{}),runId:result.runId,code:ctx?.causeCode??'conversation_products',
+  ...(fieldMatch?{fieldPath:fieldMatch[1]}:{}),
+  ...(problemMatch?{problem:problemMatch[1]}:{}),
+ };
 }
 
 /** The caller supplies complete bounded pages, never an arbitrary slice of raw tool logs. */
@@ -237,6 +287,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
      lastValidation=undefined;
      try{parse(result);}catch(error){
       lastValidation=failureContext(error);
+      options.onValidationFailure?.(conversationValidationFailureEvent(error,result,host.jobId));
       const correction=error instanceof z.ZodError?conversationSchemaCorrection(error):{
        feedback:error instanceof MemoryOutputValidationError?conversationMemoryInstruction(error.repairInstruction):error instanceof StoreError?error.message:'Invalid JSON object',
       };

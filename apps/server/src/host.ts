@@ -480,6 +480,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     // The processor owns one receipt through model, parsing and publication.
     // Keep queryAgent admission/diagnostics without metering the same run twice.
     query:input=>query.queryAgent(input,'query','memories','caller'),
+    onValidationFailure:event=>diagnostics.record('agent.output_validation_failed',{
+      jobId:event.jobId,runId:event.runId,validationPhase:'conversation',validationCode:event.code,
+      ...(event.fieldPath?{fieldPath:event.fieldPath}:{}),
+      ...(event.problem?{problem:event.problem}:{}),
+      ...(event.candidateIndex!==undefined?{candidateIndex:event.candidateIndex}:{}),
+      ...(event.spanIndex!==undefined?{spanIndex:event.spanIndex}:{}),
+      ...(event.quoteLength!==undefined?{quoteLength:event.quoteLength}:{}),
+      ...(event.sourceLength!==undefined?{sourceLength:event.sourceLength}:{}),
+      ...(event.authorizedMatches!==undefined?{authorizedMatches:event.authorizedMatches}:{}),
+    },'warn'),
   }));
   const semanticArtifacts=async(ids:string[],operationId?:string,mode?:'lifecycle')=>{
     const ready:string[]=[];
