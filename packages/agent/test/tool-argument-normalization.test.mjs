@@ -47,6 +47,22 @@ test('required empty values and unknown keys are never dropped', () => {
   assert.deepEqual(unknown, {query: 'generated', unknown: ''});
 });
 
+test('empty array placeholders are dropped only for optional array-typed properties', () => {
+  const arraySchema = {
+    type: 'object',
+    properties: {
+      id: {type: 'string'},
+      ids: {type: 'array', items: {type: 'string'}},
+      requiredIds: {type: 'array', items: {type: 'string'}},
+    },
+    required: ['requiredIds'],
+    additionalProperties: false,
+  };
+  const normalized = normalizeOptionalToolArguments(arraySchema, {id: [], ids: [], requiredIds: []});
+  assert.deepEqual(normalized, {id: [], requiredIds: []});
+  assert.deepEqual(normalizeOptionalToolArguments(arraySchema, {ids: ['m1'], requiredIds: ['r1']}), {ids: ['m1'], requiredIds: ['r1']});
+});
+
 test('non-empty values are preserved for the existing validators', () => {
   const args = {query: 'generated', after: 'not-a-time', source: 'not-a-source', cursor: 'not-a-token', limit: 0};
   assert.deepEqual(normalizeOptionalToolArguments(schema, args), args);
@@ -117,7 +133,7 @@ test('captured OpenAI Responses payloads validate and execute with optional plac
   const captured = {
     search_context: {after: '', before: '', deviceId: '', limit: 50, source: '', appId: '', collection: '', query: 'generated'},
     material_catalog: {query: 'generated', after: '', before: '', deviceId: '', limit: 50, sourceId: '', kind: '', cursor: ''},
-    memories: {after: '', before: '', deviceId: '', limit: 40, cursor: '', includeHistory: false, includeEvidence: false, asOf: '', query: 'generated', layer: 'memory', tier: 'episode', kind: 'episodic', id: ''},
+    memories: {after: '', before: '', deviceId: '', limit: 40, cursor: '', includeHistory: false, includeEvidence: false, asOf: '', query: 'generated', layer: 'memory', tier: 'episode', kind: 'episodic', id: '', ids: []},
     timeline: {after: '', before: '', deviceId: '', limit: 12, source: '', appId: '', collection: '', cursor: ''},
   };
   for (const [tool, args] of Object.entries(captured)) {
@@ -150,6 +166,8 @@ test('required empty and non-empty invalid values still reach their existing val
     ['search_context', {query: 'generated', appId: 'x'.repeat(301)}, 'Invalid appId'],
     ['timeline', {cursor: 'x'.repeat(4097)}, 'cursor must be a pagination token returned by timeline'],
     ['memories', {asOf: 'not-a-time'}, 'Invalid memory validity time'],
+    ['memories', {id: []}, 'Capability arguments must match its discovered schema.'],
+    ['evidence', {ids: []}, 'ids must contain 1–30 record identifiers'],
   ]) {
     const result = await call(tool, args);
     assert.equal(result.status, 400, tool);

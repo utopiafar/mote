@@ -84,7 +84,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
       const runImport=()=>dependencies.providerAdmission.run(settings,()=>runtime!.prepare({...request,language:requestLocale.getStore()??'zh-CN'},
         dependencies.observeImport?event=>dependencies.observeImport!(input.workspace,event):undefined,usage=>meter.update(usage)));
       const result=await meter.run(()=>dependencies.agentGate.run(()=>dependencies.modelOperation.run(operationId,
-        ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId):runImport()),
+        ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()),
       effectiveSignal,input.operationId));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.

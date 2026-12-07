@@ -1,11 +1,11 @@
 import {randomUUID} from 'node:crypto';
 import {setImmediate as yieldEventLoop} from 'node:timers/promises';
-import type {AsyncLocalStorage} from 'node:async_hooks';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {AgentNotConfiguredError,AgentYieldError,type AgentOptions,type ContextReader,type QueryInput} from '@mote/agent';
 import {DEPLOYMENT_MODEL_PROFILE_ID,type ModelProfile,type ModelSettings} from '@mote/shared/models';
 import type {QueryResult} from '@mote/shared';
 import type {BackgroundModelAuthorization,ModelConnection} from './background-model-authorization.js';
-import type {ConcurrencyGate} from './concurrency.js';
+import type {ConcurrencyGate,ExecutionLane} from './concurrency.js';
 import {moteText} from './i18n.js';
 import {createModelAgent,type ModelAgentFactory,type ModelAgentIdentity} from './model-agent.js';
 import {createAgentModelHost} from './agent-model-host.js';
@@ -37,7 +37,7 @@ export interface AgentRuntimeRegistryDependencies {
   readonly archiveImagesEnabled:()=>boolean;
   readonly agentStarted:()=>void;
   readonly toolStatistics?:Pick<UsageStatistics,'observeTool'|'observeRun'>;
-  readonly recordTiming:(input:QueryInput,timing:{lane:'interactive'|'background';queueWaitMs:number;durationMs:number;status:'completed'|'failed'|'yielded'})=>void;
+  readonly recordTiming:(input:QueryInput,timing:{lane:'interactive'|'background';queueWaitMs:number;cliGateWaitMs?:number;durationMs:number;status:'completed'|'failed'|'yielded'})=>void;
 }
 
 type Generation = { id:number; agent: QueryAgent; active: number; retired: boolean; closing?: Promise<void> };
@@ -174,6 +174,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
   private readonly agents=new Set<QueryAgent>();
   private readonly preparing=new Set<Promise<QueryAgent>>();
   private readonly lateCleanupErrors:unknown[]=[];
+  private readonly cliTiming=new AsyncLocalStorage<{cliGateWaitMs:number;observed:boolean}>();
   private closeTask?:Promise<void>;
   constructor(private readonly dependencies:AgentRuntimeRegistryDependencies,onCloseError?:(error?:unknown)=>void){super(onCloseError);}
 
@@ -199,7 +200,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
   }
 
   private createLiveCliPluginAgent(settings:ModelSettings,reader:ContextReader,host:ReturnType<typeof createAgentModelHost>):QueryAgent {
-    const cliHost=this.dependencies.cliRuntimeHost,codex=this.dependencies.codex;
+    const cliHost=this.dependencies.cliRuntimeHost,codex=this.dependencies.codex,cliTiming=this.cliTiming;
     const activeRuns=new Set<QueryAgent>();
     let closed=false;
     const resolveLive=()=>{
@@ -212,14 +213,29 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
         const resolved=resolveLive();
         if(!resolved)throw new AgentNotConfiguredError();
         const opKey=input.traceContext?.operationId??input.traceContext?.jobId;
+        const lane:ExecutionLane=input.executionLane==='interactive'?'interactive':'background';
         const signal=input.signal?AbortSignal.any([input.signal,resolved.binding.signal!]):resolved.binding.signal;
-        return resolved.gate.run(async()=>{
-          resolved.binding.assertCurrent?.();
-          const inner=await createModelAgent(settings,reader,codex,host.runModel,host.authorizeModelRequest,resolved.binding);
-          activeRuns.add(inner);
-          try{return await inner.query({...input,signal},lease);}
-          finally{activeRuns.delete(inner);await inner.close();}
-        },signal,opKey);
+        const cliQueuedAt=performance.now();
+        let recorded=false;
+        const recordWait=()=>{
+          if(recorded)return;
+          recorded=true;
+          const timing=cliTiming.getStore();
+          if(timing){timing.cliGateWaitMs+=performance.now()-cliQueuedAt;timing.observed=true;}
+        };
+        try{
+          return await resolved.gate.run(async()=>{
+            recordWait();
+            resolved.binding.assertCurrent?.();
+            const inner=await createModelAgent(settings,reader,codex,host.runModel,host.authorizeModelRequest,resolved.binding);
+            activeRuns.add(inner);
+            try{return await inner.query({...input,signal},lease);}
+            finally{activeRuns.delete(inner);await inner.close();}
+          },signal,opKey,lane);
+        }catch(error){
+          recordWait();
+          throw error;
+        }
       },
       async close(){
         closed=true;
@@ -292,15 +308,16 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
           input.archiveImagesEnabled=d.archiveImagesEnabled();
           const operationId=input.traceContext?.operationId??(input.traceContext?.jobId?'job:'+input.traceContext.jobId:'query:'+randomUUID());
           const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
+          const cliTiming={cliGateWaitMs:0,observed:false};
           try{
             const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
               assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
-              return d.modelContext.run(input,()=>inner.query(input,lease));
+              return d.modelContext.run(input,()=>this.cliTiming.run(cliTiming,()=>inner.query(input,lease)));
             }));
             assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
           }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
           finally{
-            d.recordTiming(input,{lane,queueWaitMs,durationMs:performance.now()-admittedAt,status});
+            d.recordTiming(input,{lane,queueWaitMs,...(cliTiming.observed?{cliGateWaitMs:cliTiming.cliGateWaitMs}:{}),durationMs:performance.now()-admittedAt,status});
           }
         },input.signal?AbortSignal.any([input.signal,stop.signal]):stop.signal,input.traceContext?.operationId);
     };

@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import type {CliProbeResult, CliRuntimeBinding, CliRuntimeDriver} from '@mote/agent';
 import type {CliRuntimeOption} from '@mote/shared/models';
-import {ConcurrencyGate} from '../concurrency.js';
+import {LaneConcurrencyGate} from '../concurrency.js';
 import {ModelCatalogError, type CatalogModel} from '../model-catalog.js';
 import {StoreError} from '../evidence-store.js';
 
@@ -19,7 +19,7 @@ export interface ActiveCliRuntime {
   readonly driver: CliRuntimeDriver;
   readonly configuration: Readonly<Record<string, string | number | boolean>>;
   readonly binding: CliRuntimeBinding;
-  readonly gate: ConcurrencyGate;
+  readonly gate: LaneConcurrencyGate;
   readonly controller: AbortController;
 }
 
@@ -28,7 +28,7 @@ export type PluginCliRuntimeHost = {
   activate(instanceId: string, input: CliRuntimeActivationInput): Promise<void>;
   deactivate(instanceId: string): Promise<void>;
   listActive(): CliRuntimeOption[];
-  resolve(instanceId: string): {readonly binding: CliRuntimeBinding; readonly gate: ConcurrencyGate} | undefined;
+  resolve(instanceId: string): {readonly binding: CliRuntimeBinding; readonly gate: LaneConcurrencyGate} | undefined;
   listModels(instanceId: string, signal?: AbortSignal): Promise<{items: CatalogModel[]}>;
   onChange(listener: () => void): () => void;
   close(): Promise<void>;
@@ -101,7 +101,7 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
     await this.deactivate(instanceId);
     const controller = new AbortController();
     const frozenConfig = Object.freeze({...input.configuration});
-    const gate = new ConcurrencyGate(parseConcurrency(input.configuration));
+    const gate = new LaneConcurrencyGate(parseConcurrency(input.configuration));
     const entry: ActiveCliRuntime = {
       instanceId,
       packageId: input.packageId,
@@ -157,7 +157,7 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
       }));
   }
 
-  resolve(instanceId: string): {readonly binding: CliRuntimeBinding; readonly gate: ConcurrencyGate} | undefined {
+  resolve(instanceId: string): {readonly binding: CliRuntimeBinding; readonly gate: LaneConcurrencyGate} | undefined {
     if (this.closed) return undefined;
     const entry = this.active.get(instanceId);
     if (!entry || entry.controller.signal.aborted) return undefined;

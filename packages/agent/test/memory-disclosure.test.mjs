@@ -54,3 +54,58 @@ test('disjoint supporting quotes preserve exact offsets in the citation ledger',
   assert.equal((await call({id:'generated-memory',includeEvidence:true})).status,200);
   assert.deepEqual(bridge.records.get(record.id).deliveredRanges.map(r=>[r.start,r.end]),[[offset,offset+quote.length],[second,second+5]]);
 });
+
+test('batch memory ids disclose verified original spans in one tool call and cap total batch spans honestly',async t=>{
+  const secondRecord={...record,id:'6116924c-ecfe-5bf4-813d-0baeb493ceb5',ocrText:'Second record exact support sentence.'};
+  const byId=new Map([
+    ['mem-a',{items:[{id:'mem-a',statement:'Memory A',evidence:[{id:record.id,offset,length:quote.length,quote:'SAVED'}]}],references:[{id:record.id,capturedAt:record.capturedAt,characters:quote.length}],sourceSpans:[{record,offset,length:quote.length}]}],
+    ['mem-b',{items:[{id:'mem-b',statement:'Memory B',evidence:[{id:secondRecord.id,offset:0,length:13,quote:'SAVED'}]}],references:[{id:secondRecord.id,capturedAt:secondRecord.capturedAt,characters:13}],sourceSpans:[{record:secondRecord,offset:0,length:13}]}],
+  ]);
+  const reader={
+    memories:async args=>byId.get(args.id)??{items:[],references:[],sourceSpans:[]},
+    search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),
+    evidence:async({ids})=>[record,secondRecord].filter(r=>ids.includes(r.id)),
+    activity:async()=>({}),devices:async()=>[],
+  };
+  const bridge=await startBridge(reader,{question:'Batch memories check',deviceId:record.deviceId,after:'2026-09-01T00:00:00Z',before:'2026-10-01T00:00:00Z'},20);
+  t.after(()=>bridge.close());
+  const call=async(args)=>{const response=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});return {status:response.status,body:await response.json()};};
+
+  const expanded=await call({ids:['mem-a','mem-b'],includeEvidence:true});
+  assert.equal(expanded.status,200,JSON.stringify(expanded.body));
+  assert.deepEqual(expanded.body.data.items.map(i=>i.id),['mem-a','mem-b']);
+  assert.deepEqual(expanded.body.data.sourceEvidence.map(r=>r.ocrText),[quote,'Second record']);
+  assert.deepEqual(expanded.body.data.sourceCoverage,{references:2,delivered:2,partial:false});
+  assert.ok(bridge.records.has(record.id)&&bridge.records.has(secondRecord.id),'both batch originals enter the citation ledger');
+  assert.equal(bridge.records.has('mem-a'),false);
+  assert.equal((await call({id:'mem-a',ids:['mem-b']})).status,400);
+
+  // Batch span cap (15 total across 6 memories x 3 spans each = 18 spans) delivers 15 and reports partial=true.
+  // The 6th memory points to a distinct withheld original whose spans must never enter the citation ledger.
+  const manyText='0123456789'.repeat(20);
+  const manyRecord={...record,id:'9a111111-1111-4111-8111-111111111111',ocrText:manyText};
+  const withheldRecord={...record,id:'9b222222-2222-4222-8222-222222222222',ocrText:'Withheld distinct original text that must not enter citation ledger.'};
+  const manyReader={
+    ...reader,
+    memories:async args=>{
+      const idx=Number(String(args.id).replace('batch-',''));
+      if(idx===5){
+        const spans=[{record:manyRecord,offset:75,length:5},{record:withheldRecord,offset:0,length:5},{record:withheldRecord,offset:5,length:5}];
+        return {items:[{id:args.id,statement:'Card '+idx,evidence:[{id:manyRecord.id,offset:75,length:5},{id:withheldRecord.id,offset:0,length:5}]}],references:[{id:manyRecord.id,capturedAt:manyRecord.capturedAt,characters:5},{id:withheldRecord.id,capturedAt:withheldRecord.capturedAt,characters:5}],sourceSpans:spans};
+      }
+      const spans=[0,1,2].map(k=>({record:manyRecord,offset:(idx*3+k)*5,length:5}));
+      return {items:[{id:args.id,statement:'Card '+idx,evidence:[{id:manyRecord.id,offset:0,length:5}]}],references:[{id:manyRecord.id,capturedAt:manyRecord.capturedAt,characters:5}],sourceSpans:spans};
+    },
+  };
+  const cappedBridge=await startBridge(manyReader,{question:'Capped batch check',deviceId:record.deviceId,after:'2026-09-01T00:00:00Z',before:'2026-10-01T00:00:00Z'},20);
+  t.after(()=>cappedBridge.close());
+  const capped=await fetch(cappedBridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+cappedBridge.token},body:JSON.stringify({ids:['batch-0','batch-1','batch-2','batch-3','batch-4','batch-5'],includeEvidence:true})});
+  assert.equal(capped.status,200);
+  const cappedBody=await capped.json();
+  assert.equal(cappedBody.data.items.length,6);
+  assert.equal(cappedBody.data.sourceEvidence.length,15);
+  assert.equal(cappedBody.data.sourceCoverage.partial,true);
+  const deliveredRanges=cappedBridge.records.get(manyRecord.id)?.deliveredRanges.map(r=>[r.start,r.end]);
+  assert.deepEqual(deliveredRanges,Array.from({length:15},(_,i)=>[i*5,i*5+5]),'only the 15 delivered spans [0,75) enter the citation ledger');
+  assert.equal(cappedBridge.records.has(withheldRecord.id),false,'a distinct original whose spans were withheld by the batch cap cannot enter the citation ledger');
+});
