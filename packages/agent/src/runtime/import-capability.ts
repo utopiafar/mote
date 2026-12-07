@@ -102,9 +102,33 @@ export function importRequestPayload(input:ImportAgentInput):string{
   return JSON.stringify({...request,language:input.language??'zh-CN',languageInstruction:'Use the selected language for summaries, warnings and generated prose; preserve original quotes and field keys.',requiredSkill:importSkillDescriptor.id,taskId:importTaskDescriptor.id,taskVersion:importTaskDescriptor.version,importedAt:new Date().toISOString(),nodeExecutable:process.execPath});
 }
 
+/** Single shared output schema for Codex and CLI import transports, aligned
+ * with parseImportPreview and importRepairPrompt. */
+export const IMPORT_ANSWER_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: {
+    summary: {type: 'string'},
+    recordsPath: {type: ['string', 'null']},
+    warnings: {type: ['array', 'null'], items: {type: 'string'}},
+    reviewDecision: {
+      type: ['object', 'null'],
+      properties: {
+        confidence: {type: 'string', enum: ['high', 'low', 'unknown']},
+        ambiguous: {type: 'boolean'},
+        requiresConfirmation: {type: 'boolean'},
+        reason: {type: 'string'},
+      },
+      required: ['confidence', 'ambiguous', 'requiresConfirmation'],
+      additionalProperties: false,
+    },
+  },
+  required: ['summary'],
+  additionalProperties: false,
+});
+
 /** Bounded same-session correction shared by every import transport. */
 export function importRepairPrompt(validationError:string):string{
-  return JSON.stringify({instruction:'Your final import response could not be accepted. Using only the analysis already completed in this session, return ONLY one JSON object with summary (a string in the selected language), optional recordsPath (a string), optional warnings (an array of strings), and optional reviewDecision ({confidence:"high"|"low"|"unknown",ambiguous:boolean,requiresConfirmation:boolean,reason:string}). Preserve the completed judgment about whether a material gap requires owner input before publishing; do not infer that decision from confidence or the mere presence of warnings. Do not include Markdown fences or any text outside JSON. Do not repeat analysis, run tools, rewrite files, or claim an artifact exists unless it was actually produced. Preserve any reported limitations. The host independently validates the manifest, authorization and requested processing mode.',validationError});
+  return JSON.stringify({instruction:'Your final import response could not be accepted. Using only the analysis already completed in this session, return ONLY one JSON object with summary (a string in the selected language), optional recordsPath (a string or null), optional warnings (an array of strings or null), and optional reviewDecision (null or {confidence:"high"|"low"|"unknown",ambiguous:boolean,requiresConfirmation:boolean,reason?:string}). Preserve the completed judgment about whether a material gap requires owner input before publishing; do not infer that decision from confidence or the mere presence of warnings. Do not include Markdown fences or any text outside JSON. Do not repeat analysis, run tools, rewrite files, or claim an artifact exists unless it was actually produced. Preserve any reported limitations. The host independently validates the manifest, authorization and requested processing mode.',validationError});
 }
 
 /** Accept exactly the preview shape the Host validates. A candidate outside
@@ -118,12 +142,12 @@ export function parseImportPreview(text:string,workspace:string):ImportAgentResu
   const summary=value.summary,recordsPath=value.recordsPath,warnings=value.warnings,decision=value.reviewDecision;
   if(typeof summary!=='string'||summary.length>20000)throw new AgentResponseError('Import response has an invalid summary');
   if(recordsPath!==undefined&&recordsPath!==null&&(typeof recordsPath!=='string'||recordsPath.length>4000))throw new AgentResponseError('Import response has an invalid records path');
-  if(warnings!==undefined&&(!Array.isArray(warnings)||warnings.length>200||warnings.some(warning=>typeof warning!=='string'||warning.length>2000)))throw new AgentResponseError('Import response has invalid warnings');
+  if(warnings!==undefined&&warnings!==null&&(!Array.isArray(warnings)||warnings.length>200||warnings.some(warning=>typeof warning!=='string'||warning.length>2000)))throw new AgentResponseError('Import response has invalid warnings');
   let reviewDecision:ImportReviewDecision|undefined;
   if(decision!==undefined&&decision!==null){
     if(!plainRecord(decision)||Object.keys(decision).some(key=>!reviewKeys.has(key))||!['high','low','unknown'].includes(decision.confidence as string)||typeof decision.ambiguous!=='boolean'||typeof decision.requiresConfirmation!=='boolean'||(decision.reason!==undefined&&(typeof decision.reason!=='string'||!decision.reason.trim()||decision.reason.length>1000)))throw new AgentResponseError('Import response has an invalid review decision');
     reviewDecision={confidence:decision.confidence as ImportReviewDecision['confidence'],ambiguous:decision.ambiguous,requiresConfirmation:decision.requiresConfirmation,...(decision.reason!==undefined?{reason:decision.reason as string}:{})};
   }
   try{resolveImportRecordsPath(workspace,recordsPath??undefined);}catch(error){if(error instanceof ImportTaskContractError)throw new AgentResponseError(error.message);throw error;}
-  return {summary,...(recordsPath!=null?{recordsPath}:{}),...(warnings!==undefined?{warnings:[...warnings as string[]]}:{}),...(reviewDecision?{reviewDecision}:{})};
+  return {summary,...(recordsPath!=null?{recordsPath}:{}),...(warnings!=null?{warnings:[...warnings as string[]]}:{}),...(reviewDecision?{reviewDecision}:{})};
 }

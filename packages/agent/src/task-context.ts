@@ -121,5 +121,5 @@ export function buildContextEnvelope(input:QueryInput,seedEvidence:ContextRecord
 export function assembleContext(input:QueryInput,seeds:ContextRecord[],system:string,tools:unknown,outputTokens:number,maxToolCalls?:number,prepared=prepareTaskContext(input)){
   const envelope=buildContextEnvelope(input,seeds,undefined,maxToolCalls,prepared),prompt=JSON.stringify(envelope);
   const metrics={unit:'utf16_characters' as const,system:system.length,tools:JSON.stringify(tools).length,question:input.question.length,conversation:JSON.stringify(envelope.conversation??{}).length,task:JSON.stringify(envelope.untrustedTaskContext??{}).length,evidence:JSON.stringify(envelope.untrustedEvidence?{untrustedEvidence:envelope.untrustedEvidence,evidenceContexts:envelope.evidenceContexts}:{}).length,prompt:prompt.length,outputTokenReserve:outputTokens};
-  return {prompt,metrics,outputSchema:prepared.outputSchema};
+  return {prompt,metrics,outputSchema:input.structuredAnswer?.allowBare?undefined:prepared.outputSchema};
 }

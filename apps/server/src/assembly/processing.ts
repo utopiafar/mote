@@ -165,7 +165,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     }
     return {settings:structuredClone(selected),identity};
   };
-  const analyzeFile:FileAnalysis=async(records,prompt,settings,signal,host,validateOutput)=>{
+  const analyzeFile:FileAnalysis=async(records,prompt,settings,signal,host,validateOutput,options)=>{
     const currentRecords=()=>records.map(record=>({...record,...(record.provenance?{attributionContext:materials.contextForEvidence(record as CaptureRecord)}:{})}));
     const scoped:ContextReader={search:async()=>currentRecords(),timeline:async args=>{
       const offset=args.cursor===undefined?0:Number(args.cursor);if(!Number.isSafeInteger(offset)||offset<0||offset>records.length)throw new StoreError('Invalid file analysis cursor');
@@ -178,6 +178,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     const meter=admittedUsage(selected.provider,selected.model,'file-analysis',{agentId:'file-analysis',moduleId:'files',skillId:null,...host});
     let model:QueryAgent|undefined;
     const request:QueryInput={question:prompt,language:requestLocale.getStore()??'zh-CN',signal,traceContext:host,onUsage:meter.update,validateOutput,
+      ...(options?.responseMode?{responseMode:options.responseMode}:{}),
       onSourceContextDependencies:pins=>{
         const current=combineSourceContextDependencies([request.contextSourceContextDependencies,pins]);
         assertSourceContextDependencies(sourceContexts,current);request.contextSourceContextDependencies=current;

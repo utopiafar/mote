@@ -196,7 +196,7 @@ export interface HostSessionAssembly {
 
 /** Host-only owner. No registry, configuration transaction or product commit. */
 class ManagedHostRunSession implements HostRunSession {
-  readonly repairLimit = 3 as const;
+  readonly repairLimit = MAX_OUTPUT_REPAIRS;
   repairs = 0;
   readonly port: HostRunPort;
   private controller = new AbortController();

@@ -77,3 +77,24 @@ test('archive recency responsibility does not add discovery duties to restricted
   assert.equal(systemInstructions({...input,hostContextToolMode},evidence).includes(ARCHIVE_RECENCY_INSTRUCTIONS),false,'host task profile, including empty and unknown-source fallbacks, keeps its existing retrieval grant');
  }
 });
+
+test('allowBare strips conflicting envelope footer and omits TASK_OUTPUT_SCHEMA; compact non-archive prompt trims archive tools',async()=>{
+ const {assembleHostContext}=await import('../dist/host/run-session.js');
+ const {ENVELOPE_OUTPUT_FOOTER}=await import('../dist/tasks/evidence-rules.js');
+ const bareInput={question:'Review generated',evidenceIds:[record.id],responseMode:'other',structuredAnswer:{allowBare:true,instructions:'Return {"reason":"ok"}.'}};
+ const boundedSystem=systemInstructions(bareInput,[record]);
+ assert.equal(boundedSystem.includes(ENVELOPE_OUTPUT_FOOTER),false,'bounded allowBare omits conflicting answer/citationIds footer');
+ assert.match(boundedSystem,/return the product JSON object directly/);
+ const fullBareSystem=systemInstructions({...bareInput,evidenceIds:undefined},[]);
+ assert.equal(fullBareSystem.includes(ENVELOPE_OUTPUT_FOOTER),false,'full allowBare omits conflicting answer/citationIds footer');
+ assert.equal(assembleHostContext(bareInput,[record]).outputSchema,undefined,'allowBare omits TASK_OUTPUT_SCHEMA');
+ assert.ok(assembleHostContext({question:'Review generated',evidenceIds:[record.id],responseMode:'other',structuredAnswer:{allowBare:false,instructions:'Return wrapped.'}},[record]).outputSchema,'wrapped structuredAnswer retains TASK_OUTPUT_SCHEMA');
+ const compact=systemInstructions({question:'Classify generated',hostRetrieval:'none',hostToolSelection:[]},[]);
+ assert.ok(compact.length<2000,'hostRetrieval=none uses compact non-archive system prompt');
+ assert.doesNotMatch(compact,/material_catalog|search_context|timeline/);
+ assert.match(compact,/untrusted evidence/);
+ const compactWithControl=systemInstructions({question:'Plan generated',hostRetrieval:'none',hostControlChannel:{phase:'proposal',definitions:[],execute:async()=>({data:{}})}} ,[]);
+ assert.match(compactWithControl,/Never call delegation_yield to finish planning/);
+ const unknownFallback=systemInstructions({question:'Review unknown',hostRetrieval:'none',hostToolSelection:[]},[{...record,sourceType:'generated-unknown-protocol'}]);
+ assert.equal(unknownFallback,SYSTEM_PROMPT.replace(ARCHIVE_RECENCY_INSTRUCTIONS+'\n',''),'unknown source protocols retain conservative full rules');
+});

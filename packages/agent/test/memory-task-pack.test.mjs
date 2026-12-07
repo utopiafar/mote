@@ -63,7 +63,7 @@ test('the Memory pack registers the extraction profile and all four Memory proce
     assert.deepEqual(memoryTaskDescriptor.profile, MEMORY_TASK_PROFILE);
     assert.deepEqual(memoryTaskDescriptor, createMemoryTaskPack().tasks[0]);
     assert.deepEqual(memorySkillDescriptors.map(skill => skill.id), ['memory-strategy', 'memory-integration', 'memory-extraction', 'memory-consolidation']);
-    assert.deepEqual(memorySkillDescriptors.map(skill => skill.version), ['1.0.0', '1.0.0', '3.4.0', '3.4.0']);
+    assert.deepEqual(memorySkillDescriptors.map(skill => skill.version), ['1.0.0', '1.0.0', '3.4.0', '3.5.0']);
     assert.equal(memoryExtractionSkillDescriptor.responseMode, 'memory-extraction');
     assert.equal(memoryStrategySkillDescriptor.responseMode, 'memory-extraction');
     assert.equal(memoryIntegrationSkillDescriptor.responseMode, 'memory-extraction');
@@ -82,7 +82,7 @@ test('the Memory pack registers the extraction profile and all four Memory proce
 test('every Memory phase keeps its complete procedure under the same host grant without enlarging targets', () => {
   const cases = [
     ['memory-extraction', memoryExtractionSkillDescriptor, '3.4.0'],
-    ['memory-consolidation', memoryConsolidationSkillDescriptor, '3.4.0'],
+    ['memory-consolidation', memoryConsolidationSkillDescriptor, '3.5.0'],
     ['memory-strategy', memoryStrategySkillDescriptor, '1.0.0'],
     ['memory-integration', memoryIntegrationSkillDescriptor, '1.0.0'],
     ['coding-memory', codingMemorySkillDescriptor, CODING_MEMORY_SKILL_VERSION],

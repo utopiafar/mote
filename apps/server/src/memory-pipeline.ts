@@ -1444,7 +1444,7 @@ export class MemoryPipeline {
         }});
         if(!extracted||typeof extracted.result?.answer!=='string'||extracted.draftOrigin!=='mote')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         if(priorModel)this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
-        input.question=reviewQuestion+(extracted.repair?'\n\nHost validation rejected the previous output. '+extracted.repair+' Generate a fresh response from the same supplied evidence. No invalid memories have been saved.':'')+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
+        input.question=reviewQuestion+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
         if(this.options.phases.review&&selected?.review===null){
           reviewReceipt=memoryReviewReceiptSchema.parse(extracted.reviewReceipt);

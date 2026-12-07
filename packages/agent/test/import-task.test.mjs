@@ -70,3 +70,14 @@ test('a query bridge rejects native file and shell calls without touching an ori
  for(const tool of ['read','write','edit','bash','shell','exec','apply_patch'])assert.equal(await call(tool),404,`query bridge accepted ${tool}`);
  assert.equal(await readFile(original,'utf8'),'Generated original stays read-only');
 });
+
+test('import preview schema and parser align on optional nullable fields',async()=>{
+ const {IMPORT_ANSWER_SCHEMA,parseImportPreview}=await import('../dist/runtime/import-capability.js');
+ assert.deepEqual(IMPORT_ANSWER_SCHEMA.required,['summary']);
+ assert.deepEqual(IMPORT_ANSWER_SCHEMA.properties.warnings.type,['array','null']);
+ const root=await mkdtemp(join(tmpdir(),'mote-import-null-'));
+ try{
+  const parsed=parseImportPreview(JSON.stringify({summary:'Generated preview',recordsPath:null,warnings:null,reviewDecision:null}),root);
+  assert.deepEqual(parsed,{summary:'Generated preview'});
+ }finally{await rm(root,{recursive:true,force:true});}
+});

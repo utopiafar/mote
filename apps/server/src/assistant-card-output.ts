@@ -52,8 +52,12 @@ function describeLeafIssue(issue:z.ZodIssue):string {
   const keys=issue.keys.filter(key=>KNOWN_SCHEMA_KEYS.has(key)).slice(0,3);
   return keys.length?`unrecognized_keys: ${keys.join(', ')}`:'unrecognized_keys';
  }
- if(issue.code==='invalid_type'&&issue.received==='undefined')return 'missing_required_field';
+ if(issue.code==='invalid_type')return issue.received==='undefined'?'missing_required_field':`invalid_type; expected ${issue.expected}, received ${issue.received}`;
  if(issue.code==='invalid_enum_value')return `invalid_enum_value; expected ${issue.options.join('|')}`;
+ if(issue.code==='invalid_literal'&&['string','number','boolean'].includes(typeof issue.expected))return `invalid_literal; expected ${JSON.stringify(issue.expected)}`;
+ if(issue.code==='invalid_string'&&typeof issue.validation==='string')return `invalid_string; expected ${issue.validation}`;
+ if(issue.code==='too_big')return `too_big; max ${issue.maximum}`;
+ if(issue.code==='too_small')return `too_small; min ${issue.minimum}`;
  return issue.code;
 }
 
@@ -94,7 +98,7 @@ export function withAssistantCardOutput<T>(
  check?:(value:T,result:AgentAnswer)=>AssistantCheckIssue|undefined,
  onValidationFailure?:(failure:AssistantValidationFailure)=>void,
 ):QueryInput {
- const reject=(detail:string)=>({code:'assistant_output_schema',feedback:`Return the review as a JSON object with no surrounding Markdown or explanation. ${format} Empty arrays are valid. ${detail}`});
+ const reject=(detail:string)=>({code:'assistant_output_schema',feedback:`Return the review as a JSON object with no surrounding Markdown or explanation. ${detail}`});
  return {...input,responseMode:'other',structuredAnswer:{instructions:format,allowBare:true},validateOutput:async result=>{
   const previous=await input.validateOutput?.(result);if(previous)return previous;
   let decoded:unknown;

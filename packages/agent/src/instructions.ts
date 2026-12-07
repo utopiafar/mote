@@ -4,11 +4,14 @@ import {
   ARCHIVE_RECENCY_INSTRUCTIONS,
   ATTRIBUTION_CONTEXT_INSTRUCTIONS,
   BOUNDED_EVIDENCE_PROMPT,
+  COMPACT_NON_ARCHIVE_PROMPT,
+  ENVELOPE_OUTPUT_FOOTER,
   EVIDENCE_SECURITY_INSTRUCTIONS,
   MATERIAL_EVIDENCE_INSTRUCTIONS,
   SOURCE_TIME_INSTRUCTIONS,
   boundedSourceInstructions,
   hasUnknownSourceProtocol,
+  sourceProtocolInstructions,
 } from './tasks/evidence-rules.js';
 import {WORKING_SYSTEM_PROMPT} from './tasks/working.js';
 import {taskProfile} from './task-context.js';
@@ -33,17 +36,26 @@ export function systemInstructions(input:QueryInput,evidence:ContextRecord[]=[])
   const {structuredAnswer:format,...ordinary}=input;
   const shape=format.allowBare?'For this review, return the product JSON object directly. If the transport requires the ordinary answer envelope, serialize it as answer. Its evidence fields supply the citations.':
    'The outer response is {"answer": string, "citationIds": []}. Encode the product JSON object as the answer STRING.';
-  return systemInstructions(ordinary,evidence)+'\nHost output contract: '+shape+' Do not write prose or Markdown around the object. Keep all schema keys and enum values in English. '+format.instructions;
+  const base=systemInstructions(ordinary,evidence);
+  const cleaned=format.allowBare?base.replace(' '+ENVELOPE_OUTPUT_FOOTER,'').replace(ENVELOPE_OUTPUT_FOOTER,''):base;
+  return cleaned+'\nHost output contract: '+shape+' Do not write prose or Markdown around the object. Keep all schema keys and enum values in English. '+format.instructions;
  }
  if(input.skill==='working-memory')return WORKING_SYSTEM_PROMPT+'\n'+SOURCE_TIME_INSTRUCTIONS+ATTRIBUTION_CONTEXT_INSTRUCTIONS;
  // Unknown source protocols retain the existing full rules. A restricted host
  // grant still has no obligation to discover newer archive originals.
- const full=taskProfile(input).retrieval==='archive'?SYSTEM_PROMPT:SYSTEM_PROMPT.replace(ARCHIVE_RECENCY_INSTRUCTIONS+'\n','');
+ const profile=taskProfile(input);
+ const full=profile.retrieval==='archive'?SYSTEM_PROMPT:SYSTEM_PROMPT.replace(ARCHIVE_RECENCY_INSTRUCTIONS+'\n','');
  const withOwnerInstructions=(instructions:string)=>{
   if(input.externalCalendarCandidate)return instructions+'\n'+CURRENT_CALENDAR_INSTRUCTIONS+'\n'+EXTERNAL_CALENDAR_INSTRUCTIONS;
   if(input.assistantDraft)instructions+='\n'+(input.assistantCurrentInstruction?CURRENT_INSTRUCTION_DRAFT_INSTRUCTIONS+'\n'+CURRENT_RECORDING_INSTRUCTIONS+(input.ownerActionTargets?.length?'\n'+CURRENT_CALENDAR_INSTRUCTIONS:''):ASSISTANT_DRAFT_INSTRUCTIONS);
   return input.selectChatMemory?instructions+'\n'+CHAT_MEMORY_SELECTION_INSTRUCTIONS:instructions;
  };
+ const narrowNonArchive=(profile.retrieval==='none'||(input.hostToolSelection!==undefined&&input.hostToolSelection.every(tool=>tool==='read_image')))&&
+  !input.externalCalendarCandidate&&!input.assistantDraft&&!input.selectChatMemory&&!hasUnknownSourceProtocol(evidence);
+ if(narrowNonArchive){
+  const protocols=sourceProtocolInstructions(evidence);
+  return protocols?COMPACT_NON_ARCHIVE_PROMPT+'\n'+protocols:COMPACT_NON_ARCHIVE_PROMPT;
+ }
  // Open archive sessions may retrieve any source later. Unknown source protocols
  // retain every rule rather than assuming the missing metadata means absence.
  if(input.evidenceIds===undefined||!evidence.length)return withOwnerInstructions(input.hostContextToolMode==='all-native'?full.replace('use capability_discover then capability_execute with its exact registered name/version and schema','invoke the supplied typed native capability directly'):full);

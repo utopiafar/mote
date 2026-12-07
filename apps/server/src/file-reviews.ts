@@ -2,7 +2,7 @@ import {modelPrompt} from './model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {transcriptSchema,type Transcript} from '@mote/shared';
-import type {ContextRecord} from '@mote/agent';
+import type {ContextRecord,QueryInput} from '@mote/agent';
 import {FileStore} from './files.js';
 import {FileProcessing} from './file-processing.js';
 import {StoreError} from './evidence-store.js';
@@ -21,11 +21,12 @@ export function latestFileTranscript(files:FileStore,id:string){
   return {artifactId:row.id,kind:row.kind,transcript:transcriptSchema.parse(data.transcript),
     processingVersion:cleanup?.cleanup.processingVersion??(typeof data.inputProcessingVersion==='string'?data.inputProcessingVersion:undefined)};
 }
+const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 const proposalInput=z.object({kind:z.enum(['calendar','terms']),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),offset:z.number().int().min(0).max(50000).default(0)}).strict();
-const correction=z.object({chunkId:z.string().uuid(),start:z.number().int().nonnegative().optional(),end:z.number().int().positive().optional(),original:z.string().min(1).max(2000),replacement:z.string().min(1).max(2000),reason:z.string().max(2000)}).strict();
-const matchSchema=z.object({calendarId:z.string().uuid().nullable(),confidence:z.enum(['low','medium','high']),reason:z.string().max(4000),alternatives:z.array(z.string().uuid()).max(10)}).strict();
+const correction=z.object({chunkId:z.string().uuid(),start:optionalNullish(z.number().int().nonnegative()),end:optionalNullish(z.number().int().positive()),original:z.string().min(1).max(2000),replacement:z.string().min(1).max(2000),reason:z.string().max(2000)}).strict();
+const matchSchema=z.object({calendarId:z.string().uuid().nullable(),confidence:z.enum(['low','medium','high']),reason:z.string().max(4000),alternatives:z.array(z.string().uuid()).max(10).default([])}).strict();
 function structured(answer:string,citations:{id:string}[]){
-  const value=JSON.parse(answer);
+  const value=JSON.parse(answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,''));
   if(value&&typeof value==='object'&&'citationIds' in value){const ids=new Set(citations.map(c=>c.id));if(!Array.isArray(value.citationIds)||new Set(value.citationIds).size!==ids.size||value.citationIds.some((id:unknown)=>!ids.has(String(id))))throw new StoreError('Model citation envelope does not match',502);delete value.citationIds;}
   return value;
 }
@@ -46,24 +47,49 @@ export class FileReviews {
       records.push({...this.files.store.evidence([id])[0],ocrText:JSON.stringify({title:file.item.title,sourceId:file.sourceId,metadata:file.item.metadata,modifiedAt:file.item.modifiedAt,observedAt:file.item.observedAt,calendarRange:{after,before,truncated:!!candidates.nextCursor}})});
       prompt=modelPrompt('fileCalendarReview');
     }else prompt=modelPrompt('fileTermReview');
-    const result=await this.processing.analyze(id,records,prompt);
-    if(latestFileTranscript(this.files,id).artifactId!==snapshot.artifactId)throw new StoreError('Transcript changed during review',409);
-    const allowed=new Set(records.map(r=>r.id)),cited=new Set(result.citations.map(c=>c.id));if([...cited].some(x=>!allowed.has(x)))throw new StoreError('Review cites unavailable evidence',502);
-    let payload:any;
-    if(input.kind==='calendar'){
-      payload=matchSchema.parse(structured(result.answer,result.citations));const known=new Set(calendar.map(e=>e.captureId));
-      if((payload.calendarId&&!known.has(payload.calendarId))||payload.alternatives.some((x:string)=>!known.has(x)))throw new StoreError('Unknown calendar candidate',502);
-      if(payload.calendarId&&(!cited.has(payload.calendarId)||!all.some(r=>cited.has(r.id))))throw new StoreError('Calendar match requires both recording and calendar evidence',502);
-      payload.calendar=calendar.filter(e=>e.captureId===payload.calendarId||payload.alternatives.includes(e.captureId));
-    }else{
+    const allowed=new Set(records.map(r=>r.id));
+    const parseReviewPayload=(result:{answer:string;citations:{id:string}[]})=>{
+      const cited=new Set(result.citations.map(c=>c.id));
+      if([...cited].some(x=>!allowed.has(x)))throw new StoreError('Review cites unavailable evidence',502);
+      if(input.kind==='calendar'){
+        const payload:any=matchSchema.parse(structured(result.answer,result.citations));
+        const known=new Set(calendar.map(e=>e.captureId));
+        if((payload.calendarId&&!known.has(payload.calendarId))||payload.alternatives.some((x:string)=>!known.has(x)))throw new StoreError('Unknown calendar candidate',502);
+        if(payload.calendarId&&(!cited.has(payload.calendarId)||!all.some(r=>cited.has(r.id))))throw new StoreError('Calendar match requires both recording and calendar evidence',502);
+        payload.calendar=calendar.filter(e=>e.captureId===payload.calendarId||payload.alternatives.includes(e.captureId));
+        return payload;
+      }
       const parsed=z.object({suggestions:z.array(correction).max(50)}).strict().parse(structured(result.answer,result.citations));
-      payload={suggestions:parsed.suggestions.map(s=>{
+      return {suggestions:parsed.suggestions.map(s=>{
         const text=this.chunkText(s.chunkId),first=text.indexOf(s.original),unique=first>=0&&text.indexOf(s.original,first+1)<0;
-        const start=s.start??(unique?first:-1),end=s.end??start+s.original.length;
+        let start:number,end:number;
+        if(s.start===undefined&&s.end===undefined){
+          start=unique?first:-1;end=start>=0?start+s.original.length:-1;
+        }else if(s.start!==undefined){
+          const candidateEnd=s.end??s.start+s.original.length;
+          if(candidateEnd-s.start!==s.original.length)throw new StoreError('Correction does not match its exact cited text',502);
+          if(text.slice(s.start,candidateEnd)===s.original){start=s.start;end=candidateEnd;}
+          else if(unique){start=first;end=first+s.original.length;}
+          else{start=-1;end=-1;}
+        }else{
+          throw new StoreError('Correction does not match its exact cited text',502);
+        }
         if(start<0||end<=start||!all.some(r=>r.id===s.chunkId)||!cited.has(s.chunkId)||text.slice(start,end)!==s.original)throw new StoreError('Correction does not match its exact cited text',502);
         return {...s,start,end,id:randomUUID()};
       })};
-    }
+    };
+    const validateOutput:NonNullable<QueryInput['validateOutput']>=candidate=>{
+      try{parseReviewPayload(candidate);return undefined;}
+      catch(error){
+        const detail=error instanceof StoreError?error.message:error instanceof z.ZodError?error.issues.slice(0,3).map(issue=>`${issue.path.join('.')||'root'}: ${issue.code}`).join('; '):'Invalid JSON object';
+        return {code:`file_${input.kind}_review_invalid`,feedback:input.kind==='calendar'
+          ?`${detail}. Return answer as JSON {"calendarId":"UUID or null","confidence":"low|medium|high","reason":"...","alternatives":[]} using only listed calendar IDs, and include both recording and calendar IDs in outer citationIds when calendarId is non-null.`
+          :`${detail}. Return answer as JSON {"suggestions":[{"chunkId":"UUID","original":"exact substring","replacement":"...","reason":"..."}]}. Omit start/end unless original repeats in that chunk, and cite every referenced chunkId in outer citationIds.`};
+      }
+    };
+    const result=await this.processing.analyze(id,records,prompt,{validateOutput,responseMode:'other'});
+    if(latestFileTranscript(this.files,id).artifactId!==snapshot.artifactId)throw new StoreError('Transcript changed during review',409);
+    const payload=parseReviewPayload(result);
     const value={...payload,citations:result.citations.map(c=>c.id),scope:{offset:input.offset,count:all.length,nextOffset:all.length===200?input.offset+200:null}},reviewId=randomUUID(),json=JSON.stringify(value);
     this.files.store.db.prepare("INSERT INTO file_reviews VALUES(?,?,?,?,?,?,?)").run(reviewId,id,snapshot.artifactId,input.kind,'proposed',json,new Date().toISOString());
     return {id:reviewId,status:'proposed',...value};
