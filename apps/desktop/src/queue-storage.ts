@@ -82,13 +82,16 @@ export class QueueStorage {
       const owner = await this.readOwner(selected);
       if (!owner) {if((await readdir(selected)).length)throw Error(RESET_REQUIRED);await writeJson(join(selected, OWNER), this.owner);}
       if (!await exists(this.journalPath)) {
-        await mkdir(join(selected, 'events'), { recursive: true, mode: 0o700 }); await mkdir(join(selected, 'blobs'), { recursive: true, mode: 0o700 });
+        await mkdir(join(selected, 'blobs'), { recursive: true, mode: 0o700 });
       }
     }
     await this.assertOwned(selected);
     // Existing custom queues and migration targets must be complete before initialize can create anything.
     if (configured || await exists(this.journalPath)) {
-      await this.checkDirectory(join(selected, 'events')); await this.checkDirectory(join(selected, 'blobs'));
+      await this.checkDirectory(join(selected, 'blobs'));
+      const hasSqlite = await lstat(join(selected, 'queue.sqlite')).then(info => info.isFile() && !info.isSymbolicLink(), () => false);
+      const hasLegacyEvents = await lstat(join(selected, 'events')).then(info => info.isDirectory() && !info.isSymbolicLink(), () => false);
+      if (!hasSqlite && !hasLegacyEvents) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
       const binding = await lstat(join(selected, 'connection-binding.json'));
       if (!binding.isFile() || binding.isSymbolicLink()) throw new Error(moteText("节点绑定不完整，副本保留。检查原磁盘。"));
       await filesIn(selected); // Reject links before the queue reads any body.
@@ -142,7 +145,7 @@ export class QueueStorage {
     let committed = false;
     try {
       await mkdir(staging, { mode: 0o700 }); await writeJson(join(staging, OWNER), { ...this.owner, migrationId: id });
-      await mkdir(join(staging, 'events'), { mode: 0o700 }); await mkdir(join(staging, 'blobs'), { mode: 0o700 });
+      await mkdir(join(staging, 'blobs'), { mode: 0o700 });
       let completed = 0;
       for (const file of files) {
         await copyVerified(join(source, file.path), join(staging, file.path));

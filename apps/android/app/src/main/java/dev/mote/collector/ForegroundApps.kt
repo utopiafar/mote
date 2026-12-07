@@ -11,7 +11,7 @@ object ForegroundApps {
         .unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName) == AppOpsManager.MODE_ALLOWED
     fun snapshot(context: Context): WindowSnapshot {
         CaptureAccessibilityService.instance?.let { return it.windowSnapshot() }
-        if (!usageAllowed(context)) return WindowSnapshot(emptySet(), null, false)
+        if (!usageAllowed(context)) return WindowSnapshot(emptySet(), null, false, accessibilityEnumerated = false)
         val now = System.currentTimeMillis()
         val events = context.getSystemService(UsageStatsManager::class.java).queryEvents(now - 24 * 60 * 60 * 1000, now)
         var current: String? = null
@@ -24,6 +24,6 @@ object ForegroundApps {
             }
         }
         // UsageStats labels samples but cannot establish all visible windows for privacy filtering.
-        return WindowSnapshot(setOfNotNull(current), current, false)
+        return WindowSnapshot(setOfNotNull(current), current, false, accessibilityEnumerated = false)
     }
 }

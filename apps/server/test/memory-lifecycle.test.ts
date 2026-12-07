@@ -179,10 +179,13 @@ test('startup recovers explicit jobs while lifecycle windows retain their own re
   store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('material',new Date().toISOString(),JSON.stringify({id:'material',status:'queued',originKey:'material:generated@revision',activationRequired:false}));
   for(const activationRequired of [true,undefined])store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('unstarted-'+String(activationRequired),new Date().toISOString(),JSON.stringify({id:'unstarted-'+String(activationRequired),status:'queued',activationRequired}));
   for(const inputPlanVersion of [undefined,1])store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('waiting-'+String(inputPlanVersion),new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion,activationRequired:false}));
+  for(const errorCode of ['memory_owner_input_required','memory_context_required','memory_owner_material_required','image_disclosure_disabled'])store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('parked-'+errorCode,new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode,activationRequired:false}));
+  store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('waiting-future',new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode:'memory_input_pending',availableAt:Date.now()+60000,activationRequired:false}));
+  store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('waiting-due',new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode:'memory_input_pending',availableAt:Date.now()-1000,activationRequired:false}));
   store.db.prepare('UPDATE memory_lifecycle_state SET json=? WHERE id=?').run(JSON.stringify({cursor:0,lastSuccess:0,failures:1,retryAt:Date.now()+60000,active:{id:'generated-window',contextTime:new Date().toISOString(),checkpoint:'active',ids:[]}}),'extraction');
-  assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1']);
+  assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1','waiting-due']);
   const settings=lifecycle.settings();assert.throws(()=>lifecycle.configure({...settings,extraction:{...settings.extraction,enabled:false}}));
-  assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1']);
+  assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1','waiting-due']);
 });
 
 test('shutdown preserves the checkpoint without counting interrupted work as another failure',async t=>{

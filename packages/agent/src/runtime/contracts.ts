@@ -130,6 +130,8 @@ export interface RuntimeRunRequest {
 export interface RuntimeRepairRequest extends RuntimeRunRequest {
   /** Host-authored bounded correction, never a replacement answer. Same handle/session and budget. */
   readonly validation: {readonly reason: string; readonly feedback: string};
+  /** Latest full/materialized candidate text owned by Host for stateless repair fallbacks. */
+  readonly previousCandidate?: string;
 }
 
 export interface RuntimeCandidate { readonly text: string }

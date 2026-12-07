@@ -43,7 +43,8 @@ export type MemoryReadExposure={
   /** Let single contextual reads report a scoped original withdrawal as Gone. */
   reportWithdrawn?:boolean;
 };
-export type MemoryReadQuery=Parameters<MemoryStore['page']>[0] & Range;
+export type MemoryCategoryFilter='standing'|'people'|'matters'|'preference'|'proposed';
+export type MemoryReadQuery=Parameters<MemoryStore['page']>[0] & Range & {category?:MemoryCategoryFilter};
 /** Host-only metadata receipt; it grants neither body disclosure nor extraction. */
 export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[]};
 

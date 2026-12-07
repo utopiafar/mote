@@ -24,12 +24,12 @@ function ruleState(rule:CaptureRuleSummary,selected:boolean):string {
   if(rule.applicability==='version_mismatch')return moteText('规则版本不符');
   if(rule.applicability==='version_unknown')return moteText('安装版本待核对');
   if(!selected)return moteText('未开启结构化');
-  return rule.source==='browser'?moteText('需扩展连接与站点授权'):moteText('待页面匹配');
+  return moteText('待页面匹配');
 }
 /** Local settings draft only. Polling status and application discovery never replace choices. */
 export function createAppCaptureUi(options:AppCaptureUiOptions) {
   let overrides:Record<string,CollectionMode>={},installed:CaptureApplication[]=[],selected='',filter:CaptureAppFilter='all';
-  let platform='macos',screenPermission='unknown',origins:string[]=[],loadError='',loaded=false;
+  let platform='macos',screenPermission='unknown',loadError='',loaded=false;
   let loading:Promise<void>|undefined;
   const toolbar=element('div',undefined,'app-capture-toolbar');
   const search=element('input');search.type='search';search.placeholder=moteText('搜索应用名称或 ID');search.setAttribute('aria-label',moteText('搜索应用名称或 ID'));
@@ -48,7 +48,6 @@ export function createAppCaptureUi(options:AppCaptureUiOptions) {
   function structuredCapability(row:CaptureAppRow):string {
     if(parsedRules()===undefined)return moteText('结构化 · 规则格式有误');
     if(platform!=='macos')return moteText('结构化 · 此平台不可用');
-    if(row.appId==='com.google.Chrome')return moteText('结构化 · 浏览器扩展');
     if(row.rules.some(rule=>rule.applicability==='available'))return row.appVersion?moteText('结构化 · 当前版本有规则'):moteText('结构化 · 有字段规则');
     if(row.rules.some(rule=>rule.applicability==='version_unknown'))return moteText('结构化 · 版本待核对');
     if(row.rules.some(rule=>rule.applicability==='version_mismatch'))return moteText('结构化 · 规则版本不符');
@@ -59,12 +58,12 @@ export function createAppCaptureUi(options:AppCaptureUiOptions) {
     const node=element('button',text,className);node.type='button';node.addEventListener('click',action);return node;
   }
   function renderList(){
-    const all=rows(),shown=captureRowsInFilter(all,filter,search.value,screenPermission,platform,origins);
+    const all=rows(),shown=captureRowsInFilter(all,filter,search.value,screenPermission,platform);
     if(!shown.some(row=>row.appId===selected))selected=shown[0]?.appId??'';
     filters.replaceChildren();
     const labels:Record<CaptureAppFilter,string>={all:moteText('全部应用'),custom:moteText('单独设置'),rules:moteText('字段规则'),attention:moteText('需处理')};
     for(const key of ['all','custom','attention'] as const){
-      const count=captureRowsInFilter(all,key,'',screenPermission,platform,origins).length;
+      const count=captureRowsInFilter(all,key,'',screenPermission,platform).length;
       const control=button(moteText('{0} {1}',labels[key],count),()=>{commitSelected();filter=key;render();},'secondary');control.dataset.appFilter=key;control.setAttribute('aria-pressed',String(key===filter));filters.append(control);
     }
     list.replaceChildren();
@@ -109,14 +108,13 @@ export function createAppCaptureUi(options:AppCaptureUiOptions) {
       title.append(element('strong',kind),badge(ruleState(rule,row.selection.structured),['version_mismatch','unused'].includes(rule.applicability)));item.append(title);
       if(rule.fields.length)item.append(element('p',rule.fields.map(fieldLabel).join('、'),'helper'));
       const details=element('details',undefined,'disclosure');details.append(element('summary',moteText('查看规则与匹配范围')),element('p',rule.id,'helper app-capture-identity'));
-      const source=rule.source==='builtin'?moteText('内置读取器'):rule.source==='browser'?moteText('浏览器扩展'):moteText('已配置规则');
+      const source=rule.source==='builtin'?moteText('内置读取器'):moteText('已配置规则');
       details.append(element('p',moteText('来源：{0} · 规则版本：{1}',source,rule.version),'helper'));
       if(rule.appVersion)details.append(element('p',moteText('限定应用版本：{0}',rule.appVersion),'helper'));
-      if(rule.source==='browser')details.append(element('p',origins.length?moteText('已配置 {0} 个站点来源；仍需扩展连接与站点授权。',origins.length):moteText('尚未配置允许采集的站点来源。'),'helper'));
       details.append(element('p',moteText('字段规则须匹配实际页面。'),'helper'));item.append(details);detail.append(item);
     }
     detail=visibleDetail;detail.append(capabilityDetails);
-    detail.append(button(row.appId==='com.google.Chrome'?moteText('配置站点与扩展'):moteText('查看或编辑页面规则'),()=>options.editRules(row.appId)));
+    detail.append(button(moteText('查看或编辑页面规则'),()=>options.editRules(row.appId)));
     if(row.custom)detail.append(button(moteText('此应用全部不记录'),()=>{overrides[row.appId]={duration:false,screenshots:false,structured:false};options.changed();render();}));
   }
   function render(){renderList();renderDetail();}
@@ -126,10 +124,9 @@ export function createAppCaptureUi(options:AppCaptureUiOptions) {
   options.rulesEditor.addEventListener('input',()=>{commitSelected();render();});
   render();
   return {
-    setConfig(config:PublicConfig){overrides=structuredClone(config.appCollectionRules);origins=[...config.chromeOrigins];render();},
+    setConfig(config:PublicConfig){overrides=structuredClone(config.appCollectionRules);render();},
     setStatus(status:Status){const changed=platform!==status.platform||screenPermission!==status.screenPermission;platform=status.platform;screenPermission=status.screenPermission;if(changed){commitSelected();render();}},
     refreshRules(){commitSelected();render();},
-    setOrigins(value:string[]){commitSelected();origins=value;render();},
     readRules(){commitSelected();return structuredClone(overrides);},
     installedApplications(){return structuredClone(installed);},
     addOverride(appId:string,mode:CollectionMode){commitSelected();overrides[appId]={...mode};selected=appId;filter='all';search.value='';options.changed();render();},

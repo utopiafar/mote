@@ -23,7 +23,7 @@ test('NV1-01 groups and orders all nine official items', () => {
   assert.deepEqual(ids(daily), dailyIds);
   assert.deepEqual(ids(manage), manageIds);
   assert.deepEqual(daily.map(item => item.label), ['聊天', '动态', '点子', '目标', '资料库']);
-  assert.deepEqual(manage.map(item => item.label), ['记忆', '技能', '连接', '设置']);
+  assert.deepEqual(manage.map(item => item.label), ['记忆', '扩展', '连接', '设置']);
 });
 
 test('NV1-02 hides all entries of a disabled package', () => {

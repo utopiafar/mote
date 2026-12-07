@@ -319,7 +319,7 @@ test('shared quote resolver uses only authorized positions and rejects cross-win
  assert.equal(parseSemanticProducts(value(0),[record],[f.anchor]).evidence[0].offset,0);
  assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor]),/evidence\[0\]\.quote.*multiple authorized positions/);
  assert.throws(()=>parseSemanticProducts(value(0),[record],[f.anchor],scope),/evidence\[0\]\.offset.*within one supplied range/);
- assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[range(last,3),range(last+3,6)]),/evidence\[0\]\.quote.*not an exact substring/);
+ assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[range(last,3),range(last+3,6)]),/evidence\[0\]\.offset.*within one supplied range/);
  assert.throws(()=>parseSemanticProducts(value(),[record],[f.anchor],[]),/evidence\[0\]\.id.*supplied original/);
 });
 
@@ -430,4 +430,25 @@ test('conversation metering: an admitted call without a token sample survives a 
  await assert.rejects(metered.processor.process(metered.input as never),metered.admissionWait);
  assert.equal(metered.onTraceWired(),true,'the conversation processor must wire onTrace into the real query surface');
  const usage=metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens,undefined);
+});
+
+test('conversation understanding reports structured validation failure details without leaking private prose',async t=>{
+ const f=await fixture(t);
+ const events:unknown[]=[];
+ const runId=randomUUID();
+ const p=processor(f,async q=>{
+  const bad=products(f.anchor);
+  bad.workRecords[0].results[0].sourceTime='2026-10-01T00:00:00Z';
+  const issue=await q.validateOutput?.({...result(f.anchor,bad),runId});
+  assert.ok(issue);
+  return {...result(f.anchor,products(f.anchor)),runId};
+ },{onValidationFailure:event=>events.push(event)});
+ await p.process(input(f.page()));
+ assert.equal(events.length,1);
+ assert.deepEqual(events[0],{
+  runId,
+  code:'unsupported_source_time',
+  fieldPath:'workRecords[0].results[0].sourceTime',
+  problem:'unsupported_source_time',
+ });
 });

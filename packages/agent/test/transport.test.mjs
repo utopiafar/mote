@@ -214,6 +214,9 @@ test('oversized final JSON is rejected before normalization and Markdown parsing
   const review='{"reason":"Generated review","cards":[],"activities":[]}';
   assert.throws(()=>parseAnswer(review,new Map()),{reason:'invalid_shape'});
   assert.equal(parseAnswer(review,new Map(),{allowBareStructuredAnswer:true}).answer,review);
+  const bareWithUuid='{"reason":"See [11111111-1111-4111-8111-111111111111]","cards":[],"activities":[]}';
+  assert.equal(parseAnswer(bareWithUuid,new Map(),{allowBareStructuredAnswer:true}).answer,bareWithUuid,'bare structured JSON containing [uuid] is validated by product validator, not rejected by inline chat citation check');
+  assert.throws(()=>parseAnswer(JSON.stringify({answer:bareWithUuid,citationIds:[]}),new Map(),{allowBareStructuredAnswer:true}),{reason:'unretrieved_citation'},'wrapped answer envelopes keep inline citation validation');
   assert.throws(()=>parseAnswer('{"cards":[],"citationIds":[]}',new Map(),{allowBareStructuredAnswer:true}),{reason:'invalid_shape'});
 });
 

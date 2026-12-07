@@ -10,9 +10,10 @@ import {claimSchema,MemoryStore,MemoryOutputValidationError} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {retainErrorIdentity,retainFailureContext} from './execution-failures.js';
-import {validationFeedback} from './memory-validation.js';
+import {locateMemoryQuote,validationFeedback} from './memory-validation.js';
 
-const quote=z.object({id:z.string().uuid(),quote:z.string().min(1).max(2000),offset:z.number().int().min(0).max(100000).optional()}).strict();
+const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
+const quote=z.object({id:z.string().uuid(),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}).strict();
 /** Attribution and occurrence are separate from the time at which the source was written. */
 export const conversationClaimContext={
  actor:z.enum(['user','assistant','third_party','unknown']),
@@ -21,20 +22,22 @@ export const conversationClaimContext={
  sourceTime:z.string().datetime({offset:true}).nullable(),
 };
 export const conversationClaimSchema=z.object({statement:z.string().min(1).max(1200),...conversationClaimContext,
- uncertainty:z.string().max(1000),evidence:z.array(quote).min(1).max(10)}).strict();
-const workRecordSchema=z.object({title:z.string().min(1).max(200),
- requirements:z.array(conversationClaimSchema).max(12),constraints:z.array(conversationClaimSchema).max(12),
- decisions:z.array(conversationClaimSchema).max(12),results:z.array(conversationClaimSchema).max(12),
- validation:z.array(conversationClaimSchema).max(12),openItems:z.array(conversationClaimSchema).max(12),
- artifactRefs:z.array(conversationClaimSchema.extend({ref:z.string().min(1).max(2000)}).strict()).max(12),
+ uncertainty:z.string().max(1000).default(''),evidence:z.array(quote).min(1).max(10)}).strict();
+export const workRecordSchema=z.object({title:z.string().min(1).max(200),
+ requirements:z.array(conversationClaimSchema).max(12).default([]),constraints:z.array(conversationClaimSchema).max(12).default([]),
+ decisions:z.array(conversationClaimSchema).max(12).default([]),results:z.array(conversationClaimSchema).max(12).default([]),
+ validation:z.array(conversationClaimSchema).max(12).default([]),openItems:z.array(conversationClaimSchema).max(12).default([]),
+ artifactRefs:z.array(conversationClaimSchema.extend({ref:z.string().min(1).max(2000)}).strict()).max(12).default([]),
 }).strict();
+export const semanticEventSchema=z.object({statement:z.string().min(1).max(1200),occurredAt:optionalNullish(z.string().datetime({offset:true})),uncertainty:z.string().max(1000).default(''),evidence:z.array(quote).min(1).max(10),
+ actor:optionalNullish(conversationClaimContext.actor),status:optionalNullish(conversationClaimContext.status),basis:optionalNullish(conversationClaimContext.basis),sourceTime:conversationClaimContext.sourceTime.optional()}).strict();
+export const actionCueSchema=z.object({kind:z.enum(['calendar.create','calendar.update','calendar.cancel','calendar.complete']),event:calendarDraftSchema,uncertainty:z.string().max(2000).default(''),evidence:z.array(quote).min(1).max(20)}).strict();
 export const semanticProductsSchema=z.object({
  summary:z.string().min(1).max(6000),evidence:z.array(quote).max(20),
- events:z.array(z.object({statement:z.string().min(1).max(1200),occurredAt:z.string().datetime({offset:true}).optional(),uncertainty:z.string().max(1000),evidence:z.array(quote).min(1).max(10),
-  actor:conversationClaimContext.actor.optional(),status:conversationClaimContext.status.optional(),basis:conversationClaimContext.basis.optional(),sourceTime:conversationClaimContext.sourceTime.optional()}).strict()).max(12),
- workRecords:z.array(workRecordSchema).max(8).optional(),
- memoryCandidates:z.array(claimSchema).max(8),
- actionCues:z.array(z.object({kind:z.enum(['calendar.create','calendar.update','calendar.cancel','calendar.complete']),event:calendarDraftSchema,uncertainty:z.string().max(2000),evidence:z.array(quote).min(1).max(20)}).strict()).max(8),
+ events:z.array(semanticEventSchema).max(12).default([]),
+ workRecords:optionalNullish(z.array(workRecordSchema).max(8)),
+ memoryCandidates:z.array(claimSchema).max(8).default([]),
+ actionCues:z.array(actionCueSchema).max(8).default([]),
 }).strict();
 export type SemanticProducts=z.infer<typeof semanticProductsSchema>;
 export const workClaimFields=['requirements','constraints','decisions','results','validation','openItems','artifactRefs'] as const;
@@ -49,24 +52,12 @@ const quoteFeedback={
 } as const;
 type QuoteProblem=keyof typeof quoteFeedback;
 
-function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined):number|QuoteProblem{
+function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined):{offset:number;length:number;quote:string}|QuoteProblem{
  if(!record||authorized?.length===0)return 'quote_evidence_undeclared';
  const text=record.ocrText??'',scope=authorized??[{offset:0,length:text.length}];
- let offset=span.offset;
- if(offset===undefined){
-  for(const range of scope){
-   for(let at=text.indexOf(span.quote,range.offset);at>=0&&at+span.quote.length<=range.offset+range.length;at=text.indexOf(span.quote,at+1)){
-    if(offset!==undefined&&offset!==at)return 'quote_ambiguous';
-    offset=at;
-   }
-  }
-  if(offset===undefined)return 'quote_not_found';
- }else{
-  const at=offset;
-  if(!scope.some(range=>range.offset<=at&&at+span.quote.length<=range.offset+range.length))return 'quote_range';
-  if(text.slice(at,at+span.quote.length)!==span.quote)return 'quote_offset_mismatch';
- }
- return cited&&!cited.has(span.id)?'missing_citation':offset;
+ const matched=locateMemoryQuote(text,span.quote,span.offset,span.quote.length,scope);
+ if('code' in matched)return matched.code==='quote_length_mismatch'?'quote_not_found':matched.code;
+ return cited&&!cited.has(span.id)?'missing_citation':matched;
 }
 
 /** Every consumer reuses these exact L1 ranges. Products never become original evidence. */
@@ -84,13 +75,13 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
   ...claimGroups('actionCues',output.actionCues),...memoryGroups];
  const cited=citationIds&&new Set(citationIds),issues=new Map<QuoteProblem,string[]>(),ranges:{id:string;offset:number;length:number}[]=[];
  for(const {path,spans} of groups)for(const [i,span] of spans.entries()){
-  const offset=quoteOffset(span,records.find(record=>record.id===span.id),authorizedRanges?.filter(range=>range.id===span.id),cited);
-  if(typeof offset==='number'){
-   // Keep the original offset for consumers that open a different window.
-   span.offset=offset;ranges.push({id:span.id,offset,length:span.quote.length});
+  const matched=quoteOffset(span,records.find(record=>record.id===span.id),authorizedRanges?.filter(range=>range.id===span.id),cited);
+  if(typeof matched==='object'){
+   // Keep the verbatim original slice and offset for consumers that open a different window.
+   span.offset=matched.offset;span.quote=matched.quote;ranges.push({id:span.id,offset:matched.offset,length:matched.length});
   }else{
-   const location=path+'['+i+'].'+quoteFeedback[offset].field,locations=issues.get(offset);
-   if(locations)locations.push(location);else issues.set(offset,[location]);
+   const location=path+'['+i+'].'+quoteFeedback[matched].field,locations=issues.get(matched);
+   if(locations)locations.push(location);else issues.set(matched,[location]);
   }
  }
  const [firstIssue]=issues;
@@ -119,7 +110,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
   const host={operationId:input.execution?.operationId??'semantic:'+artifact.id,jobId:input.execution?.jobId,requestId:randomUUID()};
   const meter=options.usage.start(selected.provider,selected.model,'segment-understanding',{moduleId:'memories',agentId:'segment-understanding',skillId:null,...host});
   let sampled=false,started=false;
-  try{const result=await options.query({executionLane:'background',modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,validateOutput:result=>{try{parse(result);}catch(error){const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>i.path.join('.')+': '+i.message).join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must quote exact original text and cite its UUID. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
+  try{const result=await options.query({executionLane:'background',responseMode:'other',modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,evidenceIds:records.map(r=>r.id),evidenceRanges:ranges,question:'The following content guidance applies only to memoryCandidates, not events or actionCues. Its sample memories envelope is subordinate to the final unified response contract.\n'+profile.prompt+'\nFINAL UNIFIED RESPONSE CONTRACT (the only outer shape):\n'+SEMANTIC_EXTRACTION_PROMPT,validateOutput:result=>{try{parse(result);}catch(error){const detail=error instanceof MemoryOutputValidationError?error.repairInstruction:error instanceof z.ZodError?error.issues.slice(0,3).map(i=>i.path.join('.')+': '+i.message).join('; '):error instanceof StoreError?error.message:'Invalid JSON object';return {code:'semantic_products',feedback:detail+' '+'Return all five required fields summary, evidence, events, memoryCandidates and actionCues. Use empty arrays for absent products. Every product must quote exact original text and cite its UUID. Keep original attribution, project scope and explicit dates. Memory candidates must satisfy the supplied memory admission schema.'};}},signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
    const output=parse(result);if(options.selection().fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during semantic extraction',409);
    const usage=meter.finish('completed');return [{kind:'semantic',text:output.summary,metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,productsVersion:1,configuration:selected,events:output.events,memoryCandidates:output.memoryCandidates,actionCues:output.actionCues,evidenceRanges:output.evidenceRanges,citations:[...new Set(output.evidenceRanges.map(e=>e.id))],complete:true,usage,runId:result.runId,model:selected.model,originalCharacters:artifact.metadata.originalCharacters,characters:output.summary.length}}];
   }catch(error){

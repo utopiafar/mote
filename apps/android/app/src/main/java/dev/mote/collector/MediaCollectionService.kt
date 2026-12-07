@@ -177,7 +177,7 @@ class MediaCollectionService : NotificationListenerService() {
         val c = settings.read()
         for (controller in selected) {
             val token = controller.sessionToken
-            if (token in controllers || MediaPrivacy.mode(controller.packageName, c) == AppCollectionMode.OFF) continue
+            if (token in controllers || MediaPrivacy.mediaLevel(controller.packageName, c) == ObservationLevel.OFF) continue
             val callback = object : MediaController.Callback() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) { requestSample() }
                 override fun onMetadataChanged(metadata: MediaMetadata?) { requestSample() }
@@ -223,8 +223,8 @@ class MediaCollectionService : NotificationListenerService() {
     }
     private fun readSession(bound: Bound, c: CollectorConfig, visible: WindowSnapshot, locked: Boolean): JSONObject? {
         val controller = bound.controller; val app = controller.packageName
-        val mode = MediaPrivacy.mode(app, c)
-        if (mode == AppCollectionMode.OFF) return null
+        val level = MediaPrivacy.mediaLevel(app, c)
+        if (level == ObservationLevel.OFF) return null
         val playback = controller.playbackState
         val result = JSONObject().put("sessionId", bound.id).put("appId", app.take(300)).put("appName", CollectorMetadata.appName(this, app))
             .put("playbackState", when (playback?.state) {
@@ -243,8 +243,8 @@ class MediaCollectionService : NotificationListenerService() {
             if (it.position in 0..9_007_199_254_740_991L) result.put("positionMs", it.position)
             if (it.playbackSpeed.isFinite() && it.playbackSpeed in -16f..16f) result.put("playbackSpeed", it.playbackSpeed.toDouble())
         }
-        // In activity mode do not even request the player's textual metadata.
-        if (mode == AppCollectionMode.CONTENT) controller.metadata?.let { metadata ->
+        // In activity-only mode do not even request the player's textual metadata.
+        if (level == ObservationLevel.CONTENT) controller.metadata?.let { metadata ->
             mapOf("title" to MediaMetadata.METADATA_KEY_TITLE, "artist" to MediaMetadata.METADATA_KEY_ARTIST,
                 "album" to MediaMetadata.METADATA_KEY_ALBUM, "displaySubtitle" to MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
                 "mediaId" to MediaMetadata.METADATA_KEY_MEDIA_ID).forEach { (key, field) ->
@@ -259,7 +259,7 @@ class MediaCollectionService : NotificationListenerService() {
         if (captureOwner == null || CapturePlugin.controllers() !== captureOwner || epoch != MediaCollection.epoch.get() || !settings.enabled || !settings.read().sameCaptureConfiguration(c) || ConnectionGuard.changing() ||
             status == "available" && !MediaCollection.permissionAllowed(this)) { timeline.reset(); MediaCollection.clear(); return }
         val one = sessions.singleOrNull()
-        val activityOnly = sessions.all { MediaPrivacy.mode(it.getString("appId"), c) == AppCollectionMode.ACTIVITY }
+        val activityOnly = sessions.isNotEmpty() && sessions.all { MediaPrivacy.mediaLevel(it.getString("appId"), c) == ObservationLevel.ACTIVITY }
         val event = JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", settings.deviceId)
             .put("deviceName", c.deviceName).put("platform", "android").put("capturedAt", Instant.ofEpochMilli(wall).toString())
             .put("durationMs", duration).put("source", "media")
@@ -311,7 +311,14 @@ class MediaCollectionService : NotificationListenerService() {
         private val instances = java.util.concurrent.atomic.AtomicLong()
         @Volatile var instance: MediaCollectionService? = null; private set
         @Volatile var connected = false; private set
-        private val configurationKeys = setOf("enabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "screenCollectionEnabled", "mediaCollectionEnabled", "metadataEnabled", "appCollectionRules", "excluded", "chargingOnly", "batteryPauseBelowPct", "server", "token", "syncMode", "wifiOnly")
+        private val configurationKeys = setOf(
+            "enabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled",
+            "screenCollectionEnabled", "mediaCollectionEnabled", "metadataEnabled",
+            "appCollectionRules", "excluded", "chargingOnly", "batteryPauseBelowPct",
+            "server", "token", "syncMode", "wifiOnly", "policyMigrationVersion",
+            "notificationScopeMode", "notificationPackages", "notificationContentLevel",
+            "mediaScopeMode", "mediaPackages", "mediaContentLevel"
+        )
         fun suspendObservation() { MediaCollection.epoch.incrementAndGet(); MediaCollection.clear(); instance?.let { it.worker.post { it.detach(); it.timeline.reset(); it.events?.reset() } } }
         fun refresh() { instance?.let { it.worker.post { it.refresh() } } }
     }

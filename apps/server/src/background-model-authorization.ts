@@ -352,6 +352,21 @@ export class BackgroundModelAuthorization {
     for(const root of roots)putBounded(this.claims,purpose+'\0'+root,id);
     return id;
   }
+  isAutomaticWorkActive(id:string):boolean{
+    for(const authority of this.active)if(authority.work.id===id)return true;
+    return false;
+  }
+  /** Release an inactive automatic work claim (for example when a failed
+   * multi-item batch is split into single-item retries). Active in-flight
+   * work is never released, and eligibility/exclusion rules still apply. */
+  releaseAutomaticClaim(id:string):boolean{
+    if(this.isAutomaticWorkActive(id))return false;
+    const work=this.works.get(id);
+    if(work&&work.kind!=='automatic')return false;
+    if(work)this.works.delete(id);
+    for(const [key,owner] of this.claims)if(owner===id)this.claims.delete(key);
+    return true;
+  }
   automaticCommand<T>(id:string,identities:readonly string[],purpose:AutomaticModelPurpose,task:()=>T):T{
     return this.transaction(()=>{
       const existed=this.works.has(id);

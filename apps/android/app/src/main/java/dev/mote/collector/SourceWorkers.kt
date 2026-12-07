@@ -20,7 +20,7 @@ class SourceScanWorker(context: Context, params: WorkerParameters) : Worker(cont
                 if (isStopped) return Result.retry()
                 val lease = store.lease(source) ?: continue
                 val adapter = SourceAdapters.default.forKind(source.kind)
-                if (source.kind == "local-files" && source.retention == "snapshot" && !source.centralProcessingConsent) { store.status(source.id, "consent", lease = lease); continue }
+                if ((source.kind == "local-files" || source.kind == MediaAlbumSources.KIND) && source.retention == "snapshot" && !source.centralProcessingConsent) { store.status(source.id, "consent", lease = lease); continue }
                 if (!SourceWork.runnable(applicationContext, source)) { store.status(source.id, "permission", lease = lease); SourceWork.cancel(applicationContext, source.id); Operations.record(applicationContext, OperationKind.SOURCE_FAILED, OperationReason.CONFIGURATION); continue }
                 val last = adapter.lastScan(applicationContext, source)
                 if (!inputData.getBoolean("manual", false) && last.isNotEmpty() && Instant.parse(last).plusSeconds(source.intervalMinutes * 60L).isAfter(Instant.now())) continue
@@ -81,7 +81,7 @@ class SourceUploadWorker(context: Context, params: WorkerParameters) : Worker(co
                 rotation.edit().putString("target", target).putString("after", source.id).apply()
                 if (isStopped) return Result.retry()
                 SyncSchedule.waitingReason(applicationContext, config)?.let { settings.syncStatus("waiting", it); return Result.retry() }
-                if (source.kind == "local-files" && source.retention == "snapshot" && !source.centralProcessingConsent) { store.status(source.id, "consent"); blocked = true; continue }
+                if ((source.kind == "local-files" || source.kind == MediaAlbumSources.KIND) && source.retention == "snapshot" && !source.centralProcessingConsent) { store.status(source.id, "consent"); blocked = true; continue }
                 if (!SourceWork.runnable(applicationContext, source)) { store.status(source.id, "permission"); SourceWork.cancel(applicationContext, source.id); Operations.record(applicationContext, OperationKind.SOURCE_FAILED, OperationReason.CONFIGURATION); continue }
                 fun stillSelected(): Boolean = !isStopped && connectionLease.current() && sourceLease?.let(store::current) == true && SourceWork.runnable(applicationContext, source)
                 fun http() = CollectorHttp(applicationContext) { check(stillSelected()); connectionLease.requireCurrent() }
@@ -120,12 +120,13 @@ class SourceUploadWorker(context: Context, params: WorkerParameters) : Worker(co
                                 applicationContext.fileArchives().requestSnapshotRecovery(source, recovery.getJSONArray("items"))
                             }
                         }
+                        val stabilityMs = if (source.kind == MediaAlbumSources.KIND) MediaAlbumSources.STABILITY_MS else 60000L
                         var finished = false
                         while (submitted < 20 && !slice.exhausted) {
                             finished = FileUpload.sync(applicationContext, source, config, slice, ::stillSelected, itemHistory); submitted++
-                            if (finished || !applicationContext.fileArchives().transportReady(source.id)) break
+                            if (finished || !applicationContext.fileArchives().transportReady(source.id, stabilityMs = stabilityMs)) break
                         }
-                        if (!finished) { more = true; if (applicationContext.fileArchives().transportReady(source.id)) readyMore = true }
+                        if (!finished) { more = true; if (applicationContext.fileArchives().transportReady(source.id, stabilityMs = stabilityMs)) readyMore = true }
                         val scanComplete = applicationContext.fileArchives().state(source.id).optBoolean("scanComplete")
                         store.status(source.id, if (!scanComplete) "partial" else if (finished) "synced" else "scanned")
                         continue
@@ -237,6 +238,7 @@ object SourceWork {
         }
         val periodic = PeriodicWorkRequestBuilder<SourceScanWorker>(15, TimeUnit.MINUTES).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
         manager.enqueueUniquePeriodicWork(SourceWorkNames.PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, periodic)
+        MediaAlbumWork.arm(context)
         if (!syncExplicit) upload(context)
     }
     internal fun continueScan(context: Context, id: String, explicit: Boolean, delaySeconds: Long = 1) {
@@ -254,6 +256,7 @@ object SourceWork {
     internal fun cancelAll(context: Context) {
         val manager = WorkManager.getInstance(context)
         listOf(SourceWorkNames.SCAN, SourceWorkNames.PERIODIC, SourceWorkNames.UPLOAD).forEach { manager.cancelUniqueWork(it) }
+        MediaAlbumWork.cancel(context)
         context.localSources().sources().forEach { SafChanges.stop(context, it.id); manager.cancelUniqueWork(SourceWorkNames.scan(it.id)) }
     }
     /** One-time imports that already captured their immutable bytes do not need

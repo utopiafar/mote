@@ -245,3 +245,108 @@ test('exact reviewed replay deduplicates and an empty model selection is a valid
  const saved=f.memory(id,'Generated saved item');
  const repeated=f.node.memories.extract(fixtureMemoryResult(f.node.memories,saved.raw),'generated');assert.equal(repeated.items[0].id,saved.published.id);assert.equal(f.node.memories.count(),1);
 });
+
+test('GET /api/memories orders by newest evidence event time across timezones and supports offset pagination with total',async t=>{
+ const f=await fixture(t);
+ f.node.sources.register({id:'generated-diary',name:'Generated diary',kind:'custom',deviceId:'generated',platform:'import'});
+ const older=(await f.node.sources.upsert('generated-diary',{externalId:'older',revision:'1',observedAt:'2026-12-06T01:00:00Z',document:{recordedAt:'2026-06-13T13:00:00+08:00'},kind:'message',layer:'original',text:'Generated June diary entry.'})).id;
+ const middle=(await f.node.sources.upsert('generated-diary',{externalId:'middle',revision:'1',observedAt:'2026-12-03T01:00:00Z',document:{recordedAt:'2026-12-02T19:00:00Z'},kind:'message',layer:'original',text:'Generated Dec 2 entry.'})).id;
+ const newest=(await f.node.sources.upsert('generated-diary',{externalId:'newest',revision:'1',observedAt:'2026-12-04T01:00:00Z',document:{recordedAt:'2026-12-03T04:00:00+08:00'},kind:'message',layer:'original',text:'Generated Dec 3 local entry.'})).id;
+ // Extract older record LAST so its created_at is newest; event time must still place newest first.
+ const mNewest=f.memory(newest,'Generated newest event').published;
+ await new Promise(resolve=>setTimeout(resolve,5));
+ const mMiddle=f.memory(middle,'Generated middle event').published;
+ await new Promise(resolve=>setTimeout(resolve,5));
+ const mOlder=f.memory(older,'Generated backfilled June event').published;
+ assert.ok(mOlder.createdAt>mNewest.createdAt,'backfilled memory has newer createdAt');
+
+ const page1=await f.node.app.inject({url:'/api/memories?level=detail&layer=memory&limit=2&offset=0',headers});
+ assert.equal(page1.statusCode,200,page1.body);
+ assert.equal(page1.json().total,3);
+ assert.deepEqual(page1.json().items.map((item:any)=>item.id),[mNewest.id,mMiddle.id]);
+ assert.ok(page1.json().nextCursor);
+
+ const page2=await f.node.app.inject({url:'/api/memories?level=detail&layer=memory&limit=2&offset=2',headers});
+ assert.equal(page2.statusCode,200,page2.body);
+ assert.equal(page2.json().total,3);
+ assert.deepEqual(page2.json().items.map((item:any)=>item.id),[mOlder.id]);
+ assert.equal(page2.json().nextCursor,null);
+
+ const byCursor=await f.node.app.inject({url:'/api/memories?level=detail&layer=memory&limit=2&cursor='+encodeURIComponent(page1.json().nextCursor),headers});
+ assert.equal(byCursor.statusCode,200,byCursor.body);
+ assert.deepEqual(byCursor.json().items.map((item:any)=>item.id),[mOlder.id]);
+
+ const conflict=await f.node.app.inject({url:'/api/memories?limit=2&offset=0&cursor='+encodeURIComponent(page1.json().nextCursor),headers});
+ assert.equal(conflict.statusCode,400,conflict.body);
+});
+
+test('GET /api/memories counts and paginates eligible scoped memories after withdrawn and source exclusions, while agent cursor tie-breaking skips totals',async t=>{
+ const f=await fixture(t);
+ f.node.sources.register({id:'generated-messages',name:'Generated messages',kind:'custom',deviceId:'generated',platform:'import'});
+ const sameAt='2026-12-03T10:00:00Z';
+ const msgA=(await f.node.sources.upsert('generated-messages',{externalId:'msg-a',revision:'1',observedAt:sameAt,document:{recordedAt:sameAt},kind:'message',layer:'original',text:'Generated message A.'})).id;
+ const noteB=await f.add('Generated note B.');
+ const msgC=(await f.node.sources.upsert('generated-messages',{externalId:'msg-c',revision:'1',observedAt:sameAt,document:{recordedAt:sameAt},kind:'message',layer:'original',text:'Generated message C.'})).id;
+ const msgWithdrawn=(await f.node.sources.upsert('generated-messages',{externalId:'msg-w',revision:'1',observedAt:'2026-12-04T10:00:00Z',document:{recordedAt:'2026-12-04T10:00:00Z'},kind:'message',layer:'original',text:'Generated withdrawn message.'})).id;
+
+ const memA=f.memory(msgA,'Generated message A').published;
+ await new Promise(resolve=>setTimeout(resolve,5));
+ const memNote=f.memory(noteB,'Generated note B').published;
+ await new Promise(resolve=>setTimeout(resolve,5));
+ const memC=f.memory(msgC,'Generated message C').published;
+ await new Promise(resolve=>setTimeout(resolve,5));
+ const memWithdrawn=f.memory(msgWithdrawn,'Generated withdrawn memory').published;
+
+ // Release the newest message's original so its memory becomes withdrawn before counting/pagination.
+ const released=await f.node.app.inject({method:'DELETE',url:`/api/captures/${msgWithdrawn}`,headers});
+ assert.equal(released.statusCode,200,released.body);
+
+ const allPage=await f.node.app.inject({url:'/api/memories?layer=memory&limit=10&offset=0',headers});
+ assert.equal(allPage.statusCode,200,allPage.body);
+ assert.equal(allPage.json().total,3,'withdrawn memory is excluded before total count');
+ assert.equal(allPage.json().items.some((item:any)=>item.id===memWithdrawn.id),false);
+
+ // Scoped by source=message (filtered outside MemoryStore SQL) must still paginate without short/empty pages and return exact matching total.
+ const scoped1=await f.node.app.inject({url:'/api/memories?source=message&layer=memory&limit=1&offset=0',headers});
+ assert.equal(scoped1.statusCode,200,scoped1.body);
+ assert.equal(scoped1.json().total,2);
+ assert.equal(scoped1.json().items.length,1);
+ assert.ok(scoped1.json().nextCursor);
+
+ const scoped2=await f.node.app.inject({url:'/api/memories?source=message&layer=memory&limit=1&offset=1',headers});
+ assert.equal(scoped2.statusCode,200,scoped2.body);
+ assert.equal(scoped2.json().total,2);
+ assert.equal(scoped2.json().items.length,1);
+ assert.equal(scoped2.json().nextCursor,null);
+ assert.deepEqual([scoped1.json().items[0].id,scoped2.json().items[0].id],[memC.id,memA.id],'same event time breaks ties by newer createdAt');
+ assert.notEqual(memNote.id,scoped1.json().items[0].id);
+
+ // Agent reads must omit total and walk same-event-time memories cleanly via cursor tie-breaking.
+ const reader=f.node.featureServices.evidenceReader;
+ const agent1=await reader.memoryPageAsync({source:'message',layer:'memory',limit:1},false);
+ assert.equal('total' in agent1,false,'agent reads do not compute totals');
+ assert.equal(agent1.items.length,1);
+ assert.equal(agent1.items[0].id,memC.id);
+ assert.ok(agent1.nextCursor);
+ const agent2=await reader.memoryPageAsync({source:'message',layer:'memory',limit:1,cursor:agent1.nextCursor!},false);
+ assert.equal('total' in agent2,false);
+ assert.deepEqual(agent2.items.map(item=>item.id),[memA.id]);
+ assert.equal(agent2.nextCursor,null);
+
+ // Category filtering paginates and counts matching items server-side in one pass.
+ const notePending=await f.add('Generated pending draft note.');
+ const draftOnly=f.node.memories.extract(fixtureMemoryResult(f.node.memories,{answer:JSON.stringify({memories:[{title:'Generated pending memory',statement:`Generated pending draft note. [${notePending}]`,uncertainty:'Generated fixture',evidenceIds:[notePending]}]}),citations:[{id:notePending,capturedAt:'2026-10-01T00:00:00.000Z',appName:'Generated',excerpt:'Generated pending draft note.'}],trace:[],runId:randomUUID()}),'generated').items[0]!;
+ const standingOnly=f.memory(noteB,'Generated standing memory',{contextPriority:'standing'}).published;
+ f.node.featureServices.evidenceReader.memoryCategoryMembers=()=>({personIds:new Set([memC.id]),matterEvidenceIds:new Set([msgA])});
+ const byCategory=async(category:string)=>(await f.node.app.inject({url:`/api/memories?layer=memory&category=${category}&limit=10&offset=0`,headers})).json();
+ assert.deepEqual((await byCategory('proposed')).items.map((item:any)=>item.id),[draftOnly.id]);
+ assert.equal((await byCategory('proposed')).total,1);
+ assert.deepEqual((await byCategory('standing')).items.map((item:any)=>item.id),[standingOnly.id]);
+ assert.equal((await byCategory('standing')).total,1);
+ assert.deepEqual((await byCategory('people')).items.map((item:any)=>item.id),[memC.id]);
+ assert.equal((await byCategory('people')).total,1);
+ assert.deepEqual((await byCategory('matters')).items.map((item:any)=>item.id),[memA.id]);
+ assert.equal((await byCategory('matters')).total,1);
+ assert.deepEqual((await byCategory('preference')).items.map((item:any)=>item.id),[memNote.id]);
+ assert.equal((await byCategory('preference')).total,1);
+});

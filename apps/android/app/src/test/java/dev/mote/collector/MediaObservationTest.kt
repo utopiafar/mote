@@ -19,17 +19,27 @@ class MediaObservationTest {
         .put("metadata", JSONObject().put("media", MediaPrivacy.snapshot(status, sessions)))
         .apply { sessions.singleOrNull()?.let { put("appId", it.getString("appId")); put("appName", it.getString("appName")) } }
 
-    @Test fun mediaUsesExactPlayerIdentityAndActivityStripsAllTextOnEveryAttachment() {
-        val c = config().copy(appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.CONTENT,
-            "com.example.player=activity\ncom.example.private=off").json(), excludedPackages = "com.example.excluded")
+    @Test fun mediaUsesIndependentPolicyAndActivityStripsAllTextOnEveryAttachment() {
+        // Screen appCollectionRules default=ACTIVITY no longer strips media metadata when mediaContentLevel=content.
+        val c = config().copy(
+            appCollectionRules = AppCollectionRules.DEFAULT,
+            mediaScopeMode = ScopeMode.BLACKLIST.wire,
+            mediaPackages = "com.example.private\ncom.example.excluded",
+            mediaContentLevel = ContentLevel.CONTENT.wire
+        )
         val original = session()
-        val sanitized = MediaPrivacy.session(original, c)!!
-        assertTrue(MediaPrivacy.contentKeys.none(sanitized::has))
+        assertEquals("Generated chapter", MediaPrivacy.session(original, c)!!.getString("title"))
         assertTrue(MediaPrivacy.contentKeys.all(original::has))
-        assertEquals("playing", sanitized.getString("playbackState"))
         assertNull(MediaPrivacy.session(session(app = "com.example.private"), c))
         assertNull(MediaPrivacy.session(session(app = "com.example.excluded"), c))
         assertNull(MediaPrivacy.session(session(app = ""), c))
+
+        // Activity-only media level strips every content key while keeping playback state.
+        val activityOnlyConfig = c.copy(mediaContentLevel = ContentLevel.ACTIVITY_ONLY.wire)
+        val sanitized = MediaPrivacy.session(original, activityOnlyConfig)!!
+        assertTrue(MediaPrivacy.contentKeys.none(sanitized::has))
+        assertEquals("playing", sanitized.getString("playbackState"))
+
         val content = session(app = "com.example.other")
         assertEquals("Generated chapter", MediaPrivacy.session(content, c)!!.getString("title"))
         assertTrue(MediaPrivacy.contentKeys.none(MediaPrivacy.session(content, c, activityOnly = true)!!::has))

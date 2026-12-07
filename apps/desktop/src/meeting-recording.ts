@@ -23,6 +23,9 @@ export const meetingRecordingSessionSchema = z.object({
   noticeAcknowledgedAt: meetingTimestamp,
   platform: z.enum(['macos', 'android']),
   warnings: z.array(z.string().max(500)).max(20).default([]),
+  partial: z.boolean().optional(),
+  audioBackend: z.enum(['process_tap', 'sck']).optional(),
+  trackLayout: z.enum(['dual_mono_aac', 'single_mono_aac']).optional(),
 }).strict().superRefine((value, ctx) => {
   if (Date.parse(value.endedAt) < Date.parse(value.startedAt)) ctx.addIssue({ code: 'custom', message: 'A meeting cannot end before it starts' });
   if (!value.microphone && !value.systemAudio) ctx.addIssue({ code: 'custom', message: 'A meeting recording needs at least one captured audio source' });
@@ -40,22 +43,47 @@ export const meetingRecordingProvenanceSchema = z.object({
   noticeAcknowledgedAt: meetingTimestamp,
   platform: z.enum(['macos', 'android']),
   warnings: z.array(z.string().max(500)).max(20).default([]),
+  partial: z.boolean().optional(),
+  audioBackend: z.enum(['process_tap', 'sck']).optional(),
+  trackLayout: z.enum(['dual_mono_aac', 'single_mono_aac']).optional(),
 }).strict();
 export type MeetingRecordingProvenance = z.infer<typeof meetingRecordingProvenanceSchema>;
 
 export type MeetingPermissionValue = 'granted' | 'denied' | 'not-determined' | 'unsupported';
-export interface MeetingRecordingPermissions { microphone: MeetingPermissionValue; systemAudio: MeetingPermissionValue }
-export interface MeetingCaptureResult { filePath: string; durationMs: number; microphone: boolean; systemAudio: boolean; warnings: string[] }
+export type MeetingSystemAudioMode = 'process_tap' | 'screen_capture';
+export interface MeetingRecordingPermissions { microphone: MeetingPermissionValue; systemAudio: MeetingPermissionValue; systemAudioMode?: MeetingSystemAudioMode }
+export interface MeetingCaptureResult {
+  filePath: string;
+  durationMs: number;
+  microphone: boolean;
+  systemAudio: boolean;
+  warnings: string[];
+  partial?: boolean;
+  audioBackend?: 'process_tap' | 'sck';
+  trackLayout?: 'dual_mono_aac' | 'single_mono_aac';
+}
 export interface MeetingAudioHandle { stop(): Promise<MeetingCaptureResult> }
 export interface MeetingAudioBackend {
-  start(input: { id: string; directory: string; outputFile: string; stopFile: string; maxDurationMs: number }): Promise<MeetingAudioHandle>;
+  start(input: {
+    id: string;
+    directory: string;
+    outputFile: string;
+    stopFile: string;
+    maxDurationMs: number;
+    audioDefaultExcluded?: boolean;
+    audioExcludedAppIds?: readonly string[];
+    audioAllowedAppIds?: readonly string[];
+  }): Promise<MeetingAudioHandle>;
+  recover?(input: { id: string; directory: string; outputFile: string }): Promise<MeetingCaptureResult | undefined>;
 }
 export interface MeetingRecordingConnection { serverUrl?: string; token?: string; deviceId: string; syncPaused?: boolean;generation?:number }
 
 interface StoredSession {
   id: string; startedAt: string; endedAt?: string; state: 'recording' | 'completed' | 'uploaded' | 'failed';
   durationMs: number; microphone: boolean; systemAudio: boolean; noticeAcknowledgedAt: string;
-  platform: 'macos' | 'android'; warnings: string[]; audioFile?: string; mimeType?: string;
+  platform: 'macos' | 'android'; warnings: string[]; partial?: boolean; interrupted?: boolean;
+  audioBackend?: 'process_tap' | 'sck'; trackLayout?: 'dual_mono_aac' | 'single_mono_aac';
+  audioFile?: string; mimeType?: string;
   uploadedAt?: string; captureId?: string; uploadOrigin?:string;deviceId?:string;localContentRelease?:{at:string;pending?:true};archiveReceipt?:{sourceId:string;externalId:string;revision:string;sha256:string;sizeBytes:number};error?: string;
 }
 interface StoredState { version: 1; noticeAcknowledgedAt?: string; sessions: StoredSession[] }
@@ -81,6 +109,8 @@ export interface MeetingRecordingManagerOptions {
   connection: () => MeetingRecordingConnection;
   backend: MeetingAudioBackend;
   permissions: () => MeetingRecordingPermissions;
+  audioExcludedAppIds?: () => readonly string[];
+  audioPolicy?: () => import('./app-collection').AudioCapturePolicy;
   platform?: 'macos' | 'android';
   fetch?: typeof fetch;
   now?: () => Date;
@@ -127,15 +157,92 @@ export class MeetingRecordingManager {
       if ((failure as NodeJS.ErrnoException).code !== 'ENOENT') throw failure;
     }
     // A process can stop while the helper is writing. Never resume a microphone
-    // on launch; keep any finished bytes and mark the interrupted session.
-    for (const session of this.state.sessions) {
-      if (session.state !== 'recording') continue;
-      session.state = 'failed';
-      session.error = moteText('上一次会议录音因应用退出而中断，未自动续录。');
-    }
+    // on launch; recover any finalized segmented ALAC chunks into a partial archive,
+    // keep transient recovery failures retryable, or mark empty sessions failed.
+    await this.recoverInterruptedSessions();
     await this.persist();
     this.initialized = true;
     await this.flushUploads().catch(() => undefined);
+  }
+
+  private async recoverInterruptedSessions(): Promise<boolean> {
+    let changed = false;
+    for (const session of this.state.sessions) {
+      if (session.state !== 'recording' || session === this.active) continue;
+      session.interrupted = true;
+      changed = true;
+      const sessionDir = join(this.options.directory, session.id);
+      const outputFile = join(sessionDir, this.platform === 'macos' ? 'meeting.m4a' : 'meeting.wav');
+      if (!this.options.backend.recover) {
+        session.state = 'failed';
+        session.error = moteText('上一次会议录音因应用退出而中断，未自动续录。');
+        continue;
+      }
+      let recovered: MeetingCaptureResult | undefined;
+      try {
+        recovered = await this.options.backend.recover({ id: session.id, directory: sessionDir, outputFile });
+      } catch (failure) {
+        // Transient helper failure (spawn error / timeout / nonzero exit): leave state='recording'
+        // (never active/mic-open) so a later flushUploads() or launch can retry recovery without
+        // permanently stranding recoverable audio segments on disk.
+        session.error = failure instanceof Error ? failure.message : moteText('会议录音分段恢复暂时失败，稍后将重试。');
+        continue;
+      }
+      if (!recovered) {
+        session.state = 'failed';
+        session.error = moteText('上一次会议录音因应用退出而中断，未自动续录。');
+        continue;
+      }
+      const recoveredStat = await stat(recovered.filePath).catch(() => undefined);
+      if (recoveredStat?.isFile() && recoveredStat.size > 0 && (recovered.microphone || recovered.systemAudio)) {
+        const startedMs = Date.parse(session.startedAt);
+        const durationMs = Math.max(0, Math.min(Math.round(recovered.durationMs), this.maxDurationMs));
+        const endedAt = Number.isFinite(startedMs)
+          ? new Date(startedMs + durationMs).toISOString()
+          : this.now().toISOString();
+        const warnings = [
+          moteText('上一次会议录音因应用退出而中断，已恢复已完成的分段录音，未自动续录。'),
+          ...recovered.warnings,
+        ].slice(0, 20).map(value => value.slice(0, 500));
+        try {
+          meetingRecordingSessionSchema.parse({
+            version: 1,
+            id: session.id,
+            startedAt: session.startedAt,
+            endedAt,
+            durationMs,
+            microphone: recovered.microphone,
+            systemAudio: recovered.systemAudio,
+            noticeAcknowledgedAt: session.noticeAcknowledgedAt,
+            platform: session.platform,
+            warnings,
+            partial: true,
+            ...(recovered.audioBackend ? { audioBackend: recovered.audioBackend } : {}),
+            ...(recovered.trackLayout ? { trackLayout: recovered.trackLayout } : {}),
+          });
+        } catch {
+          session.state = 'failed';
+          session.error = moteText('会议录音的本地记录无效，未上传。');
+          continue;
+        }
+        session.endedAt = endedAt;
+        session.durationMs = durationMs;
+        session.microphone = recovered.microphone;
+        session.systemAudio = recovered.systemAudio;
+        session.partial = true;
+        if (recovered.audioBackend) session.audioBackend = recovered.audioBackend;
+        if (recovered.trackLayout) session.trackLayout = recovered.trackLayout;
+        session.audioFile = basename(recovered.filePath);
+        session.mimeType = this.platform === 'macos' ? 'audio/mp4' : 'audio/wav';
+        session.warnings = warnings;
+        session.state = 'completed';
+        session.error = undefined;
+      } else {
+        session.state = 'failed';
+        session.error = moteText('上一次会议录音因应用退出而中断，未自动续录。');
+      }
+    }
+    return changed;
   }
 
   private validStored(value: unknown): value is StoredSession {
@@ -205,20 +312,36 @@ export class MeetingRecordingManager {
       platform: this.platform,deviceId:this.options.connection().deviceId, warnings: [],
     };
     await mkdir(directory, { recursive: true, mode: 0o700 });
+    // Persist the durable recording session record BEFORE starting the native audio subprocess
+    // so a sudden crash immediately after helper launch is never orphaned from crash recovery.
+    this.state.sessions.push(session);
+    try {
+      await this.persist();
+    } catch (failure) {
+      const idx = this.state.sessions.indexOf(session);
+      if (idx >= 0) this.state.sessions.splice(idx, 1);
+      throw failure;
+    }
+    const policy = this.options.audioPolicy?.();
+    const audioDefaultExcluded = policy?.defaultExcluded ?? false;
+    const audioExcludedAppIds = policy
+      ? [...policy.excludedAppIds]
+      : (this.options.audioExcludedAppIds ? [...this.options.audioExcludedAppIds()] : []);
+    const audioAllowedAppIds = policy ? [...policy.allowedAppIds] : [];
     try {
       this.handle = await this.options.backend.start({
         id, directory, outputFile: join(directory, this.platform === 'macos' ? 'meeting.m4a' : 'meeting.wav'),
         stopFile: join(directory, 'stop.request'), maxDurationMs: this.maxDurationMs,
+        audioDefaultExcluded,
+        audioExcludedAppIds,
+        audioAllowedAppIds,
       });
       this.active = session;
-      this.state.sessions.push(session);
       this.error = undefined;
-      await this.persist();
       return this.status();
     } catch (failure) {
       await this.handle?.stop().catch(()=>undefined);this.handle=undefined;this.active=undefined;
       session.state='failed';session.error=failure instanceof Error?failure.message:String(failure);
-      if(!this.state.sessions.includes(session))this.state.sessions.push(session);
       await this.persist().catch(()=>undefined);
       throw failure;
     }
@@ -238,11 +361,14 @@ export class MeetingRecordingManager {
       session.durationMs = Math.max(0, Math.min(Math.round(result.durationMs), this.maxDurationMs));
       session.microphone = result.microphone;
       session.systemAudio = result.systemAudio;
+      if (result.partial) session.partial = true;
+      if (result.audioBackend) session.audioBackend = result.audioBackend;
+      if (result.trackLayout) session.trackLayout = result.trackLayout;
       session.warnings = result.warnings.slice(0, 20).map(value => value.slice(0, 500));
       session.audioFile = basename(result.filePath);
       session.mimeType = this.platform === 'macos' ? 'audio/mp4' : 'audio/wav';
       session.state = 'completed';
-      try { meetingRecordingSessionSchema.parse({ version: 1, id: session.id, startedAt: session.startedAt, endedAt: session.endedAt, durationMs: session.durationMs, microphone: session.microphone, systemAudio: session.systemAudio, noticeAcknowledgedAt: session.noticeAcknowledgedAt, platform: session.platform, warnings: session.warnings }); }
+      try { meetingRecordingSessionSchema.parse({ version: 1, id: session.id, startedAt: session.startedAt, endedAt: session.endedAt, durationMs: session.durationMs, microphone: session.microphone, systemAudio: session.systemAudio, noticeAcknowledgedAt: session.noticeAcknowledgedAt, platform: session.platform, warnings: session.warnings, ...(session.partial ? { partial: true } : {}), ...(session.audioBackend ? { audioBackend: session.audioBackend } : {}), ...(session.trackLayout ? { trackLayout: session.trackLayout } : {}) }); }
       catch { session.state = 'failed'; session.error = moteText('会议录音的本地记录无效，未上传。'); await this.persist(); throw new Error(session.error); }
       this.error = undefined;
       await this.persist();
@@ -257,6 +383,9 @@ export class MeetingRecordingManager {
   async flushUploads(): Promise<void> {
     await this.ensureInitialized();
     if (this.uploading||this.closed) return;
+    if (this.state.sessions.some(session => session.state === 'recording' && session !== this.active)) {
+      if (await this.recoverInterruptedSessions()) await this.persist().catch(() => undefined);
+    }
     const connection = {...this.options.connection()};
     const pending = this.state.sessions.filter(session => session.state === 'completed');
     if (!pending.length) return;
@@ -338,6 +467,9 @@ export class MeetingRecordingManager {
       version: 1, startedAt: session.startedAt, endedAt: session.endedAt!, durationMs: session.durationMs,
       microphone: session.microphone, systemAudio: session.systemAudio, noticeAcknowledgedAt: session.noticeAcknowledgedAt,
       platform: session.platform, warnings: session.warnings,
+      ...(session.partial ? { partial: true } : {}),
+      ...(session.audioBackend ? { audioBackend: session.audioBackend } : {}),
+      ...(session.trackLayout ? { trackLayout: session.trackLayout } : {}),
     };
   }
 

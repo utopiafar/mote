@@ -116,7 +116,7 @@ test('FE2-03 group view orders groups and rows by time',async t=>{
   ]},requests);
   await act(async()=>root.render(tree(api,()=>{})));
   await settle(w);
-  await act(async()=>button(d,'按组织')!.click());
+  await act(async()=>button(d,'按主题')!.click());
   const groups=Array.from(d.querySelectorAll<HTMLElement>('.feed-group'));
   assert.deepEqual(groups.map(group=>group.getAttribute('data-feed-group')),['甲组','乙组']);
   assert.deepEqual(Array.from(groups[0]!.querySelectorAll('time')).map(time=>time.getAttribute('datetime')),['2026-11-20T11:00:00+08:00','2026-11-20T09:00:00+08:00']);

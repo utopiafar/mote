@@ -1,6 +1,6 @@
 import {formatEvidenceRef,parseEvidenceId,parseEvidenceRef,type FeedItem,type FeedPage as FeedPageData,type FeedWindow} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {ArrowLeft,BookOpen,Briefcase,Building2,CircleDot,House,List as ListIcon,Newspaper,Search,Sparkles} from 'lucide-react';
+import {ArrowLeft,BookOpen,Briefcase,CircleDot,House,Layers3,List as ListIcon,Newspaper,Search,Sparkles} from 'lucide-react';
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {ago,dateTime,errorMessage,type Api} from '../../api';
 import {Loading} from '../../Loading';
@@ -175,8 +175,8 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       <div className="feed-views" role="group" aria-label={moteText('动态')}>
         <button type="button" aria-label={moteText('列表')} title={moteText('列表')} aria-pressed={!grouped}
           className={!grouped?'active':undefined} onClick={()=>setGrouped(false)}><ListIcon size={17} aria-hidden="true"/></button>
-        <button type="button" aria-label={moteText('按组织')} title={moteText('按组织')} aria-pressed={grouped}
-          className={grouped?'active':undefined} onClick={()=>setGrouped(true)}><Building2 size={17} aria-hidden="true"/></button>
+        <button type="button" aria-label={moteText('按主题')} title={moteText('按主题')} aria-pressed={grouped}
+          className={grouped?'active':undefined} onClick={()=>setGrouped(true)}><Layers3 size={17} aria-hidden="true"/></button>
       </div>
     </div>
     {read.error!==undefined&&read.data!==undefined&&<p className="feed-error" role="alert">{errorMessage(read.error)}

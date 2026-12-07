@@ -5,7 +5,7 @@ import {defaultTaskRegistry,type TaskRegistry} from './registry.js';
 export const MEMORY_TASK_ID = 'extraction';
 export const MEMORY_TASK_VERSION = '1';
 export const MEMORY_EXTRACTION_SKILL_VERSION = '3.4.0';
-export const MEMORY_CONSOLIDATION_SKILL_VERSION = '3.4.0';
+export const MEMORY_CONSOLIDATION_SKILL_VERSION = '3.5.0';
 export const MEMORY_STRATEGY_SKILL_VERSION = '1.0.0';
 export const MEMORY_INTEGRATION_SKILL_VERSION = '1.0.0';
 /** Every Memory phase reads only the host-supplied original ranges. */

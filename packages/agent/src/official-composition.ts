@@ -407,7 +407,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
         const pin=toolSnapshot.entries.find(tool=>tool.name===name);
         return pin?toRuntimeToolDefinition(pin):{name,description,inputSchema:toolInputSchema(fields),version:'1',fingerprint:hash([description,fields])};
       });
-      definitions.push(skillTool);
+      if (input.hostToolSelection === undefined) definitions.push(skillTool);
       const {system, prompt, metrics, outputSchema} = assembleHostContext(input, bridge.seedEvidence, options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, options.maxToolCalls, definitions);
       trace({type: 'instructions.assembled', stage: 'starting', payload: {system, tools: definitions}});
       trace({type: 'context.assembled', stage: 'starting', payload: {prompt, metrics, seedEvidence: bridge.seedEvidence}});

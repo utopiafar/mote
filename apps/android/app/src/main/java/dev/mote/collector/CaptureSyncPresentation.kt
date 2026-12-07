@@ -8,11 +8,11 @@ import java.time.format.FormatStyle
 /** Presentation projection for the Android 采集与同步 page: added sources, sending and local storage. */
 internal object CaptureSyncPresentation {
     enum class SourceKind(val titleKey: String) {
-        SCREEN("屏幕与应用活动"), MEETING("本机会议录音"), OBSERVATIONS("通知与设备事件"), MEDIA("媒体"), FILES("同步文件夹"), CALENDAR("本机日历")
+        SCREEN("屏幕与应用活动"), MEETING("本机会议录音"), OBSERVATIONS("通知与设备事件"), MEDIA("媒体"), ALBUMS("截屏与相册"), FILES("同步文件夹"), CALENDAR("本机日历")
     }
 
     enum class AddKind(val titleKey: String, val opensCentral: Boolean = false) {
-        FILE("导入文件"), FOLDER("同步文件夹"), CALENDAR("连接本机日历"), SCREEN("屏幕与应用活动"), CLOUD("云端来源", true)
+        ALBUM("截屏与相册"), FILE("导入文件"), FOLDER("同步文件夹"), CALENDAR("连接本机日历"), SCREEN("屏幕与应用活动"), CLOUD("云端来源", true)
     }
     val addKinds = AddKind.entries.toList()
 
@@ -49,10 +49,74 @@ internal object CaptureSyncPresentation {
     enum class SendState { LOCAL, RECONNECT, PAUSED, PENDING, SYNCED }
     data class SendView(val state: SendState, val host: String, val text: String, val warn: Boolean, val actionLabel: String?)
 
+    /** Level-1 compact summaries for the consolidated 2-level capture configuration rows. */
+    data class ConfigOverview(
+        val engineSummary: String,
+        val scopeSummary: String,
+        val processingSummary: String,
+        val permissionsSummary: String,
+        val permissionsWarn: Boolean,
+    )
+
+    fun configOverview(
+        config: CollectorConfig,
+        oemFamily: OemFamily,
+        missingPermissionCount: Int = 0,
+    ): ConfigOverview {
+        val engine = when {
+            !config.screenCollectionEnabled -> MoteI18n.text("屏幕采集关闭")
+            config.effectiveMode() == "projection" && config.projectionAllowStandaloneFullDisplay ->
+                MoteI18n.text("独立投屏 · {0}s", config.intervalSeconds)
+            config.effectiveMode() == "projection" ->
+                MoteI18n.text("投屏 · {0}s", config.intervalSeconds)
+            else -> MoteI18n.text("无障碍 · {0}s", config.intervalSeconds)
+        }
+        val extraCount = listOf(
+            config.durationCollectionEnabled,
+            config.notificationCollectionEnabled,
+            config.mediaCollectionEnabled && config.metadataEnabled,
+            config.deviceEventCollectionEnabled,
+        ).count { it }
+        val engineSummary = if (extraCount > 0) {
+            MoteI18n.text("{0} · 含 {1} 项独立源", engine, extraCount)
+        } else engine
+
+        val scopeLabel = if (config.screenScopeMode == ScopeMode.WHITELIST.wire) {
+            MoteI18n.text("白名单模式")
+        } else {
+            MoteI18n.text("黑名单模式")
+        }
+        val gateOn = config.uploadGate.enabled && config.uploadGate.rules().isNotEmpty()
+        val scopeSummary = if (gateOn) MoteI18n.text("{0} · 审查已开", scopeLabel) else scopeLabel
+
+        val dedupeLabel = when (config.imageDedupeMode) {
+            "exact" -> MoteI18n.text("精确")
+            "conservative" -> MoteI18n.text("保守")
+            "balanced" -> MoteI18n.text("均衡")
+            "aggressive" -> MoteI18n.text("激进")
+            else -> MoteI18n.text("关闭")
+        }
+        val processingSummary = "JPEG ${config.jpegQuality} · ${config.captureMaxSide}px · $dedupeLabel"
+
+        val oemName = OemKeepAliveGuide.displayName(oemFamily)
+        val permissionsSummary = if (missingPermissionCount > 0) {
+            MoteI18n.text("{0} · 缺 {1} 项权限", oemName, missingPermissionCount)
+        } else oemName
+
+        return ConfigOverview(
+            engineSummary = engineSummary,
+            scopeSummary = scopeSummary,
+            processingSummary = processingSummary,
+            permissionsSummary = permissionsSummary,
+            permissionsWarn = missingPermissionCount > 0,
+        )
+    }
+
     fun sources(
         screen: KindFacts, observations: KindFacts, media: KindFacts,
         files: List<SourceFacts>, calendars: List<SourceFacts>,
         now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(), meeting: KindFacts = KindFacts(false),
+        albums: List<SourceFacts> = emptyList(),
     ): List<SourceRow> = buildList {
         fun kindDetail(facts: KindFacts, now: Instant, zone: ZoneId) = when {
             facts.needsAction -> MoteI18n.text("等待采集权限")
@@ -67,6 +131,7 @@ internal object CaptureSyncPresentation {
             warn = observations.needsAction, actionLabel = if (observations.needsAction) MoteI18n.text("处理") else null, attentionSourceId = null))
         if (media.present) add(SourceRow(SourceKind.MEDIA, MoteI18n.text(SourceKind.MEDIA.titleKey), kindDetail(media, now, zone),
             warn = media.needsAction, actionLabel = if (media.needsAction) MoteI18n.text("处理") else null, attentionSourceId = null))
+        kindRow(SourceKind.ALBUMS, albums, MoteI18n.text("{0} 个", albums.size))?.let(::add)
         kindRow(SourceKind.FILES, files, MoteI18n.text("{0} 个", files.size))?.let(::add)
         kindRow(SourceKind.CALENDAR, calendars,
             calendars.filter { it.enabled }.mapNotNull { it.lastScan.takeIf(String::isNotBlank) }.maxOrNull()

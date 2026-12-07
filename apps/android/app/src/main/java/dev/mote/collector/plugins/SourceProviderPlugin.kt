@@ -6,7 +6,10 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import dev.mote.collector.ByteCipher
+import dev.mote.collector.AndroidMediaAlbumProvider
 import dev.mote.collector.CalendarChoice
+import dev.mote.collector.MediaAlbumBucket
+import dev.mote.collector.MediaAlbumSources
 import dev.mote.collector.CentralAccess
 import dev.mote.collector.CentralFailure
 import dev.mote.collector.FileArchiveQueue
@@ -365,19 +368,22 @@ internal class SourceOwner internal constructor(
     internal fun calendars(): List<CalendarChoice> =
         SourceProviders(checkNotNull(context) { "calendar provider requires an application context" }.contentResolver).calendars()
 
-    /** A revoked SAF grant stops its source and cancels the source-scoped work
+    internal fun mediaAlbums(): List<MediaAlbumBucket> =
+        AndroidMediaAlbumProvider(checkNotNull(context) { "media album provider requires an application context" }).listBuckets()
+
+    /** A revoked SAF or media-library grant stops its source and cancels the source-scoped work
      * that would keep waking to retry it. Other sources remain scheduled. */
     internal fun reconcileAuthorization(): List<SourceRevocation> {
         requireActive()
         val revoked = store.sources().filter {
-            it.enabled && it.kind == "local-files" && !authorization(it) &&
+            it.enabled && it.kind in setOf("local-files", MediaAlbumSources.KIND) && !authorization(it) &&
                 !(!it.syncContinuously && queue.state(it.id).optBoolean("importCaptured"))
         }
         revoked.forEach { source ->
             store.status(source.id, "permission")
             scheduler.cancel(source.id)
         }
-        if (revoked.isNotEmpty() && store.sources().none { it.enabled && (it.kind != "local-files" || authorization(it)) }) scheduler.cancelAll()
+        if (revoked.isNotEmpty() && store.sources().none { it.enabled && (it.kind !in setOf("local-files", MediaAlbumSources.KIND) || authorization(it)) }) scheduler.cancelAll()
         return revoked.map { SourceRevocation(it.id, "permission") }
     }
 

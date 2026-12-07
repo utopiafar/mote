@@ -11,47 +11,195 @@ func output(_ value: [String: Any]) throws {
     FileHandle.standardOutput.write(data)
 }
 
+func helperPermissionSettingsWindow() -> [String: Any] {
+    // Window Server bounds require neither screen capture nor Accessibility trust.
+    // Only return System Settings geometry; never window titles or captured content.
+    guard let settings = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == settings.processIdentifier else {
+        return ["frontmost": false]
+    }
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var result: [String: Any] = ["frontmost": true]
+    for window in windows {
+        guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == settings.processIdentifier,
+              (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let rawBounds = window[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary), bounds.width >= 400, bounds.height >= 300 else { continue }
+        result["bounds"] = ["x": bounds.origin.x, "y": bounds.origin.y, "width": bounds.width, "height": bounds.height]
+        break
+    }
+    return result
+}
+
+func helperInstalledApps() -> [String: Any] {
+    // Explicit settings picker only. Return app identities, never windows or screen content.
+    let manager = FileManager.default
+    let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"), manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+    var applications: [String: [String: String]] = [:]
+    let deadline = Date().addingTimeInterval(3)
+    for root in roots {
+        guard let entries = manager.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+        for case let url as URL in entries {
+            if Date() > deadline || applications.count >= 2048 { break }
+            guard url.pathExtension == "app", let bundle = Bundle(url: url), let id = bundle.bundleIdentifier, !id.isEmpty, id.count <= 256 else { continue }
+            let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
+            var entry = ["appId": id, "appName": String(name.prefix(512))]
+            if let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty, version.count <= 300 { entry["appVersion"] = version }
+            applications[id] = entry
+        }
+    }
+    return ["applications": Array(applications.values)]
+}
+
+func helperNotifications() -> [String: Any] {
+    guard AXIsProcessTrusted() else { return ["available": false, "items": []] }
+    guard let center = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else { return ["available": true, "items": []] }
+    let root = AXUIElementCreateApplication(center.processIdentifier)
+    var nodes = 0
+    func strings(_ element: AXUIElement, _ depth: Int) -> [String] {
+        nodes += 1
+        if depth > 12 || nodes > 1000 { return [] }
+        var values: [String] = []
+        for key in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success, let text = value as? String, !text.isEmpty { values.append(String(text.prefix(2000))) }
+        }
+        var children: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success, let items = children as? [AXUIElement] {
+            for child in items.prefix(100) { values += strings(child, depth + 1) }
+        }
+        return values
+    }
+    var windows: CFTypeRef?
+    var items: [[String: String]] = []
+    if AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &windows) == .success, let views = windows as? [AXUIElement] {
+        for view in views.prefix(20) { let text = strings(view, 0).joined(separator: "\n"); if !text.isEmpty { items.append(["text": String(text.prefix(4000))]) } }
+    }
+    return ["available": true, "items": items]
+}
+
+func helperCalendarStatus() -> [String: Any] {
+    let status = EKEventStore.authorizationStatus(for: .event)
+    var label = "denied"
+    if status == .notDetermined { label = "not-determined" }
+    else if status == .authorized { label = "granted" }
+    if #available(macOS 14.0, *), status == .fullAccess { label = "granted" }
+    return ["status": label]
+}
+
+func helperActivity() -> [String: Any] {
+    // NSWorkspace application identity only: never enumerate windows, titles, or pixels.
+    let application = NSWorkspace.shared.frontmostApplication
+    let identity = foregroundIdentity(bundleID: application?.bundleIdentifier, name: application?.localizedName, pid: application?.processIdentifier)
+    return ["appId": identity.id, "appName": identity.name, "pid": identity.pid]
+}
+
+func helperDeviceInfo() -> [String: Any] {
+    func systemString(_ key: String) -> String? {
+        var size = 0
+        guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 1, size < 1024 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(key, &bytes, &size, nil, 0) == 0 else { return nil }
+        return String(cString: bytes)
+    }
+    let info = ProcessInfo.processInfo
+    let version = info.operatingSystemVersion
+    var device: [String: Any] = ["osVersion": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "manufacturer": "Apple"]
+    if let build = systemString("kern.osversion") { device["osBuild"] = build }
+    if let model = systemString("hw.model") { device["model"] = model }
+    var state: [String: Any] = ["powerSave": info.isLowPowerModeEnabled]
+    switch info.thermalState {
+    case .nominal: state["thermalState"] = "nominal"
+    case .fair: state["thermalState"] = "fair"
+    case .serious: state["thermalState"] = "serious"
+    case .critical: state["thermalState"] = "critical"
+    @unknown default: state["thermalState"] = "unknown"
+    }
+    return ["device": device, "state": state]
+}
+
+func helperActive() throws -> [String: Any] {
+    let application = NSWorkspace.shared.frontmostApplication
+    let identity = foregroundIdentity(bundleID: application?.bundleIdentifier, name: application?.localizedName, pid: application?.processIdentifier)
+    let primaryBounds = CGDisplayBounds(CGMainDisplayID())
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        throw NSError(domain: "Mote", code: 3, userInfo: nil)
+    }
+    let visible = visibleWindowIdentities(windows, within: primaryBounds) { pid in
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+    return [
+        "appId": identity.id,
+        "appName": identity.name,
+        "pid": identity.pid,
+        "visibleAppIds": visible.ids,
+        "unknownVisibleWindows": visible.unknown
+    ]
+}
+
+func helperPowerState() -> [String: Any] {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return [:] }
+    // Desktop Macs have no battery source entries but are externally powered.
+    var result: [String: Any] = sources.isEmpty ? ["onBattery": false, "charging": false] : [:]
+    for source in sources {
+        guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+              let current = description[kIOPSCurrentCapacityKey] as? Int,
+              let maximum = description[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
+        result["batteryPercent"] = min(100, max(0, Double(current) / Double(maximum) * 100))
+        if let charging = description[kIOPSIsChargingKey] as? Bool { result["charging"] = charging }
+        if let state = description[kIOPSPowerSourceStateKey] as? String {
+            if state == kIOPSBatteryPowerValue { result["onBattery"] = true }
+            else if state == kIOPSACPowerValue { result["onBattery"] = false }
+        }
+        break
+    }
+    return result
+}
+
+func helperRecognizeQr(_ data: Data) throws -> [String: Any] {
+    // Only a user-selected invitation image reaches this command. Never use screen capture.
+    guard data.count <= 8 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
+          width > 0, height > 0, width <= 4096, height <= 4096,
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw NSError(domain: "Mote", code: 5) }
+    let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    let payloads = (request.results ?? []).compactMap { $0.payloadStringValue }
+    guard payloads.count == 1, payloads[0].utf8.count <= 8192 else { throw NSError(domain: "Mote", code: 5) }
+    return ["payloads": payloads]
+}
+
+func helperRecognizeOcr(_ data: Data) throws -> [String: Any] {
+    // Input is the final masked JPEG. No temporary screenshots are written.
+    guard data.count <= 8 * 1024 * 1024,
+          let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw NSError(domain: "Mote", code: 2, userInfo: nil)
+    }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.usesLanguageCorrection = true
+    if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
+    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+    try handler.perform([request])
+    let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    return ["text": String(lines.joined(separator: "\n").prefix(100000))]
+}
+
 @main
 struct MoteHelper {
 static func main() {
 do {
     switch CommandLine.arguments.dropFirst().first ?? "" {
+    case "daemon":
+        runNativeDaemon()
     case "permission-settings-window":
-        // Window Server bounds require neither screen capture nor Accessibility trust.
-        // Only return System Settings geometry; never window titles or captured content.
-        guard let settings = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == settings.processIdentifier else {
-            try output(["frontmost": false]); break
-        }
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        var result: [String: Any] = ["frontmost": true]
-        for window in windows {
-            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == settings.processIdentifier,
-                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let rawBounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary), bounds.width >= 400, bounds.height >= 300 else { continue }
-            result["bounds"] = ["x": bounds.origin.x, "y": bounds.origin.y, "width": bounds.width, "height": bounds.height]
-            break
-        }
-        try output(result)
+        try output(helperPermissionSettingsWindow())
     case "installed-apps":
-        // Explicit settings picker only. Return app identities, never windows or screen content.
-        let manager = FileManager.default
-        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"), manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-        var applications: [String: [String: String]] = [:]
-        let deadline = Date().addingTimeInterval(3)
-        for root in roots {
-            guard let entries = manager.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            for case let url as URL in entries {
-                if Date() > deadline || applications.count >= 2048 { break }
-                guard url.pathExtension == "app", let bundle = Bundle(url: url), let id = bundle.bundleIdentifier, !id.isEmpty, id.count <= 256 else { continue }
-                let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
-                var entry = ["appId": id, "appName": String(name.prefix(512))]
-                if let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty, version.count <= 300 { entry["appVersion"] = version }
-                applications[id] = entry
-            }
-        }
-        try output(["applications": Array(applications.values)])
+        try output(helperInstalledApps())
     case "calendar-permission", "calendar-list", "calendar-scan", "calendar-create", "calendar-change":
         let command = CommandLine.arguments[1]
         let store = EKEventStore()
@@ -175,139 +323,32 @@ do {
         // Detect permission revocation during the query; never report an empty successful scan.
         if !fullAccess() { try output(["permission": "required", "calendars": []]); break }
         try output(["permission": "granted", "events": events, "complete": complete])
-    case "browser-context":
-        try output(browserCaptureContext(FileHandle.standardInput.readDataToEndOfFile()))
-    case "ui-page":
-        try output(wechatCaptureSnapshot(FileHandle.standardInput.readDataToEndOfFile()))
+    case "ax-context":
+        let raw = FileHandle.standardInput.readDataToEndOfFile()
+        let params = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] ?? [:]
+        try output(captureAXContext(params))
     case "meeting-audio":
         try meetingAudioCapture()
+    case "meeting-recover":
+        try meetingAudioRecover()
     case "notifications":
-        guard AXIsProcessTrusted() else { try output(["available": false, "items": []]); return }
-        guard let center = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first else { try output(["available": true, "items": []]); return }
-        let root = AXUIElementCreateApplication(center.processIdentifier)
-        var nodes = 0
-        func strings(_ element: AXUIElement, _ depth: Int) -> [String] {
-            nodes += 1
-            if depth > 12 || nodes > 1000 { return [] }
-            var values: [String] = []
-            for key in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-                var value: CFTypeRef?
-                if AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success, let text = value as? String, !text.isEmpty { values.append(String(text.prefix(2000))) }
-            }
-            var children: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success, let items = children as? [AXUIElement] {
-                for child in items.prefix(100) { values += strings(child, depth + 1) }
-            }
-            return values
-        }
-        var windows: CFTypeRef?
-        var items: [[String: String]] = []
-        if AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &windows) == .success, let views = windows as? [AXUIElement] {
-            for view in views.prefix(20) { let text = strings(view, 0).joined(separator: "\n"); if !text.isEmpty { items.append(["text": String(text.prefix(4000))]) } }
-        }
-        try output(["available": true, "items": items])
+        try output(helperNotifications())
     case "calendar-status":
-        let status = EKEventStore.authorizationStatus(for: .event)
-        var label = "denied"
-        if status == .notDetermined { label = "not-determined" }
-        else if status == .authorized { label = "granted" }
-        if #available(macOS 14.0, *), status == .fullAccess { label = "granted" }
-        try output(["status": label])
+        try output(helperCalendarStatus())
     case "activity":
-        // NSWorkspace application identity only: never enumerate windows, titles, or pixels.
-        let application = NSWorkspace.shared.frontmostApplication
-        let identity = foregroundIdentity(bundleID: application?.bundleIdentifier, name: application?.localizedName, pid: application?.processIdentifier)
-        try output(["appId": identity.id, "appName": identity.name, "pid": identity.pid])
+        try output(helperActivity())
     case "device":
-        func systemString(_ key: String) -> String? {
-            var size = 0
-            guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 1, size < 1024 else { return nil }
-            var bytes = [CChar](repeating: 0, count: size)
-            guard sysctlbyname(key, &bytes, &size, nil, 0) == 0 else { return nil }
-            return String(cString: bytes)
-        }
-        let info = ProcessInfo.processInfo
-        let version = info.operatingSystemVersion
-        var device: [String: Any] = ["osVersion": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "manufacturer": "Apple"]
-        if let build = systemString("kern.osversion") { device["osBuild"] = build }
-        if let model = systemString("hw.model") { device["model"] = model }
-        var state: [String: Any] = ["powerSave": info.isLowPowerModeEnabled]
-        switch info.thermalState {
-        case .nominal: state["thermalState"] = "nominal"
-        case .fair: state["thermalState"] = "fair"
-        case .serious: state["thermalState"] = "serious"
-        case .critical: state["thermalState"] = "critical"
-        @unknown default: state["thermalState"] = "unknown"
-        }
-        try output(["device": device, "state": state])
+        try output(helperDeviceInfo())
     case "active":
-        let application = NSWorkspace.shared.frontmostApplication
-        let identity = foregroundIdentity(bundleID: application?.bundleIdentifier, name: application?.localizedName, pid: application?.processIdentifier)
-        let primaryBounds = CGDisplayBounds(CGMainDisplayID())
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            throw NSError(domain: "Mote", code: 3, userInfo: nil)
-        }
-        let visible = visibleWindowIdentities(windows, within: primaryBounds) { pid in
-            NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-        }
-        // Window titles are deliberately never requested or collected.
-        try output([
-            "appId": identity.id,
-            "appName": identity.name,
-            "pid": identity.pid,
-            "visibleAppIds": visible.ids,
-            "unknownVisibleWindows": visible.unknown
-        ])
+        try output(try helperActive())
     case "power":
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { try output([:]); break }
-        // Desktop Macs have no battery source entries but are externally powered.
-        var result: [String: Any] = sources.isEmpty ? ["onBattery": false, "charging": false] : [:]
-        for source in sources {
-            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
-                  let current = description[kIOPSCurrentCapacityKey] as? Int,
-                  let maximum = description[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
-            result["batteryPercent"] = min(100, max(0, Double(current) / Double(maximum) * 100))
-            if let charging = description[kIOPSIsChargingKey] as? Bool { result["charging"] = charging }
-            if let state = description[kIOPSPowerSourceStateKey] as? String {
-                if state == kIOPSBatteryPowerValue { result["onBattery"] = true }
-                else if state == kIOPSACPowerValue { result["onBattery"] = false }
-            }
-            break
-        }
-        try output(result)
+        try output(helperPowerState())
     case "qr":
-        // Only a user-selected invitation image reaches this command. Never use screen capture.
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard data.count <= 8 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 4096, height <= 4096,
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw NSError(domain: "Mote", code: 5) }
-        let request = VNDetectBarcodesRequest(); request.symbologies = [.qr]
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        let payloads = (request.results ?? []).compactMap { $0.payloadStringValue }
-        guard payloads.count == 1, payloads[0].utf8.count <= 8192 else { throw NSError(domain: "Mote", code: 5) }
-        try output(["payloads": payloads])
+        try output(try helperRecognizeQr(FileHandle.standardInput.readDataToEndOfFile()))
     case "ocr":
-        // Input is the final masked JPEG over stdin. No temporary screenshots are written.
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard data.count <= 8 * 1024 * 1024,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw NSError(domain: "Mote", code: 2, userInfo: nil)
-        }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = true
-        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try handler.perform([request])
-        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-        try output(["text": String(lines.joined(separator: "\n").prefix(100000))])
+        try output(try helperRecognizeOcr(FileHandle.standardInput.readDataToEndOfFile()))
     default:
-        try output(["error": "Expected active, power or ocr"])
+        try output(["error": "Expected daemon, active, power or ocr"])
         exit(2)
     }
 } catch {

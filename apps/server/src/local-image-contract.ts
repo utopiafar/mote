@@ -45,6 +45,7 @@ export const localImagePixelsSchema=z.object({
 
 export const localImageRequestSchema=z.object({
  version:z.literal(LOCAL_IMAGE_PROTOCOL.version),operationId:identity,captureId:z.string().uuid(),
+ language:z.enum(['zh-CN','en','de','es','fr','ja','ru']).optional(),
  image:localImagePixelsSchema,
  ocr:transcriptSchema.refine(value=>value.durationMs===0&&value.segments.map(segment=>segment.text).join('\n').length<=100000,'Bounded image OCR required').optional(),
  context:z.object({

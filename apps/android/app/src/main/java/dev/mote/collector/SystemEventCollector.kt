@@ -32,15 +32,15 @@ internal class SystemEventCollector(private val context: Context, private val wo
         if (removed || !isActive()) return
         val c = settings.read()
         if (!c.notificationCollectionEnabled || !allowed(c) || sbn.packageName == context.packageName) return
-        val mode = MediaPrivacy.mode(sbn.packageName, c)
-        if (mode == AppCollectionMode.OFF) return
-        // Never read textual extras for an activity-only app.
+        val level = MediaPrivacy.notificationLevel(sbn.packageName, c)
+        if (level == ObservationLevel.OFF) return
+        // Never read textual extras for an activity-only notification policy.
         val n = sbn.notification
         val payload = JSONObject().put("action", "posted")
             .put("notificationKey", SourceRules.hash(sbn.key)).put("postedAt", Instant.ofEpochMilli(sbn.postTime).toString())
             .put("ongoing", sbn.isOngoing).put("groupSummary", n.flags and Notification.FLAG_GROUP_SUMMARY != 0)
         n.category?.let { payload.put("category", it.take(200)) }
-        if (mode == AppCollectionMode.CONTENT) {
+        if (level == ObservationLevel.CONTENT) {
             n.channelId?.let { payload.put("channelId", it.take(300)) }
             val extras = n.extras
             mapOf("title" to Notification.EXTRA_TITLE, "text" to Notification.EXTRA_TEXT,
@@ -51,10 +51,10 @@ internal class SystemEventCollector(private val context: Context, private val wo
                 payload.put("textLines", JSONArray(lines.map { it.toString().take(2000) }))
             }
         }
-        val event = envelope(c, "notification", mode).put("appId", sbn.packageName.take(300))
+        val event = envelope(c, "notification", activityOnly = level == ObservationLevel.ACTIVITY).put("appId", sbn.packageName.take(300))
             .put("appName", CollectorMetadata.appName(context, sbn.packageName))
         event.getJSONObject("metadata").put("notification", payload)
-        val gate = if (mode == AppCollectionMode.CONTENT) UploadGate.review(c.uploadGate) { NotificationObservations.text(payload) } else "allow"
+        val gate = if (level == ObservationLevel.CONTENT) UploadGate.review(c.uploadGate) { NotificationObservations.text(payload) } else "allow"
         if (gate == "drop") return
         event.getJSONObject("privacy").put("mode", "none").put("reason", if (gate == "hold") "upload review pending" else "explicit notification text rules")
         submit(c, event, reviewHeld = gate == "hold") {
@@ -75,7 +75,7 @@ internal class SystemEventCollector(private val context: Context, private val wo
         val state = "$locked:$interactive"
         if (action == "state_observed" && lastState == state) return
         val payload = JSONObject().put("action", action).put("keyguardLocked", locked).put("screenInteractive", interactive)
-        val event = envelope(c, "device_event", AppCollectionMode.CONTENT)
+        val event = envelope(c, "device_event", activityOnly = false)
         event.getJSONObject("metadata").put("deviceEvent", payload)
         submit(c, event) {
             if (action == "state_observed" && lastState == state) false else { lastState = state; true }
@@ -94,12 +94,12 @@ internal class SystemEventCollector(private val context: Context, private val wo
         ).takeIf { it.isNotEmpty() }?.joinToString(" · "))
     }
     fun reset() { seen.clear(); lastState = null; session = UUID.randomUUID().toString() }
-    private fun envelope(c: CollectorConfig, source: String, mode: AppCollectionMode): JSONObject {
+    private fun envelope(c: CollectorConfig, source: String, activityOnly: Boolean): JSONObject {
         val at = Instant.now().toString()
         return JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", settings.deviceId).put("deviceName", c.deviceName)
             .put("platform", "android").put("capturedAt", at).put("durationMs", 0).put("source", source)
             .put("privacy", JSONObject().put("excluded", false).put("redacted", false).put("mode", "none")
-                .put("collection", if (mode == AppCollectionMode.ACTIVITY) "activity" else "content"))
+                .put("collection", if (activityOnly) "activity" else "content"))
             .put("metadata", JSONObject().put("version", 1).put("observedAt", at)
                 .put("collector", JSONObject().put("method", "notification_listener"))
                 .put("observation", JSONObject().put("sessionId", session).put("elapsedRealtimeMs", SystemClock.elapsedRealtime())))

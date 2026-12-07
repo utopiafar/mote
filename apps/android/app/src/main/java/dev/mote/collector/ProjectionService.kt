@@ -45,6 +45,7 @@ class ProjectionService : Service() {
     private var checking: Long? = null
     private var checkSequence = 0L
     @Volatile private var statusPending = false
+    @Volatile private var capturedContentVisible = true
     private val pixels = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1))
     private val callback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -54,6 +55,10 @@ class ProjectionService : Service() {
         }
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width > 0 && height > 0 && display != null) resize(width, height)
+        }
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            capturedContentVisible = isVisible
+            if (!isVisible) clearPending()
         }
     }
     private val tick = object : Runnable {
@@ -115,7 +120,13 @@ class ProjectionService : Service() {
                     selected !== pipeline || !CapturePipeline.unlocked(this) || ForegroundApps.snapshot(this) != windows) return@post
                 when (mode) {
                     AppCollectionMode.ACTIVITY -> { lastTick = SystemClock.elapsedRealtime(); selected.submitActivity(windows, c) }
-                    AppCollectionMode.CONTENT -> { lastTick = SystemClock.elapsedRealtime(); requestFrame(windows) }
+                    AppCollectionMode.CONTENT -> {
+                        if (capturedContentVisible && CapturePipeline.allows(c, windows, AppCollectionChannel.SCREENSHOT)) {
+                            lastTick = SystemClock.elapsedRealtime(); requestFrame(windows)
+                        } else if (CapturePipeline.allows(c, windows, AppCollectionChannel.DURATION)) {
+                            lastTick = SystemClock.elapsedRealtime(); selected.submitPageActivity(windows, c)
+                        }
+                    }
                     AppCollectionMode.OFF -> Unit
                     else -> Unit
                 }
@@ -162,8 +173,12 @@ class ProjectionService : Service() {
                         captureOwner = ready.owner
                         runCatching {
                             settings = opened; config = current; pipeline = readyPipeline
-                            projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK, data)
-                            projection!!.registerCallback(callback, handler)
+                            capturedContentVisible = true
+                            val createdProjection = checkNotNull(getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK, data)) {
+                                "MediaProjection unavailable"
+                            }
+                            projection = createdProjection
+                            createdProjection.registerCallback(callback, handler)
                             val bounds = if (Build.VERSION.SDK_INT >= 30) getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds else android.graphics.Rect(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
                             createDisplay(bounds.width(), bounds.height())
                             running = true; instance = this
@@ -191,7 +206,8 @@ class ProjectionService : Service() {
     }
     private fun requestFrame(windows: WindowSnapshot) {
         val c = config ?: return
-        if (CapturePipeline.policy(c, windows) != AppCollectionMode.CONTENT || pending != null) return
+        if (!capturedContentVisible || CapturePipeline.policy(c, windows) != AppCollectionMode.CONTENT ||
+            !CapturePipeline.allows(c, windows, AppCollectionChannel.SCREENSHOT) || pending != null) return
         val source = ImageReader.newInstance(displayWidth, displayHeight, PixelFormat.RGBA_8888, 2)
         reader = source
         pending = Pending(windows, Instant.now().toString(), SystemClock.elapsedRealtime())

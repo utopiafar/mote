@@ -568,19 +568,20 @@ const screenGroup:MaterialOrganizer={
  * replace another day's event proof. Semantics remain entirely model-owned. */
 const captureEvent:MaterialOrganizer={
   id:'mote.capture-event',version:'1',slot:'capture-event',
-  select:r=>r.source==='ui_page'&&r.metadata?.uiPage?.version===3||r.source==='screen'&&Boolean(r.blobHash)?{deviceId:r.deviceId,captureId:r.id,sourceId:r.source==='ui_page'?uiPageCaptureSource(r.deviceId):sourceKey('screen',r.deviceId)}:undefined,
+  select:r=>r.source==='ui_page'&&r.metadata?.uiPage?.version===3||r.source==='screen'&&(Boolean(r.blobHash)||Boolean(r.ocrText?.trim()&&r.ocr?.status==='completed'))?{deviceId:r.deviceId,captureId:r.id,sourceId:r.source==='ui_page'?uiPageCaptureSource(r.deviceId):sourceKey('screen',r.deviceId)}:undefined,
   identity:g=>materialId(g.sourceId,JSON.stringify(['daily-event',g.captureId])),
   build(reader,g){
     const r=reader.capture();if(!r)return;
     const page=r.metadata?.uiPage,structured=page?.version===3,sourceId=g.sourceId;
+    const textOnlyScreen=r.source==='screen'&&!r.blobHash&&Boolean(r.ocrText?.trim()&&r.ocr?.status==='completed');
     const image=reader.file(r.id)?.image,body=new MaterialBody();body.addMember(r);
     body.text('observation',JSON.stringify({capture:JSON.parse(captureText(r)),...(structured?{uiPage:page}:{}),
       ...(image?{imageProducts:image.products.filter(product=>product.kind!=='ocr').map(product=>({text:product.text,evidence:product.evidence,role:'model_interpretation'}))}:{})}),r.id,'json',undefined,undefined,evidenceContext(r));
-    const ready=structured||Boolean(image&&image.jobs.length&&image.jobs.every(job=>job.state==='ready'));
+    const ready=structured||textOnlyScreen||Boolean(image&&image.jobs.length&&image.jobs.every(job=>job.state==='ready'));
     const state=ready?'ready' as const:image?.jobs.some(job=>job.state==='failed')?'failed' as const:image?.jobs.some(job=>job.state==='unavailable')?'unavailable' as const:'pending' as const;
     return {id:materialId(sourceId,JSON.stringify(['daily-event',r.id])),kind:'mote.capture-event',schemaVersion:1,title:r.windowTitle||r.appName||'Capture event',
       origin:origin(sourceId,JSON.stringify(['daily-event',r.id]),[r]),blocks:body.blocks,members:body.members,
-      coverage:body.coverage(structured?'partial':ready?'complete':'pending',structured?'visible_window':ready?undefined:'image_processing'),
+      coverage:body.coverage(structured||textOnlyScreen?'partial':ready?'complete':'pending',structured||textOnlyScreen?'visible_window':ready?undefined:'image_processing'),
       artifacts:[{key:'daily-events',state,blockIds:body.blocks.map(block=>block.id)}],fidelity:body.fidelity('derived',['captured_observation']),retention:{original:'retained',policy:'keep'}};
   },
 };
@@ -801,6 +802,11 @@ export class MaterialOrganizerRuntime {
             if(last)this.memoryWork?.observe(input.materialId,this.claimedImageRequirements(input.materialId,last,prepared.draft.artifacts?.some(item=>item.key==='image-original')?['image-original',...(prepared.draft.artifacts?.some(item=>item.key==='image-ocr')?['image-ocr']:[])]:['ocr']),{inputKey:last,change:input.sourceChanged?'source':'rebuild',excludeRecipeIds:DAILY_EVENT_RECIPE_IDS},15000);
           }else if(input.organizerId===captureEvent.id){
             this.memoryWork?.observe(input.materialId,['daily-events'],{inputKey:input.group.captureId,change:input.sourceChanged?'source':'rebuild',recipeIds:DAILY_EVENT_RECIPE_IDS},15000);
+          }else if(input.organizerId===authored.id&&prepared.draft.kind==='mote.note'){
+            const artifacts=prepared.draft.artifacts??[];
+            const required=['authored-record',...artifacts.filter(item=>item.key.startsWith('attachment/')&&(item.key.endsWith('/original-image')||item.key.endsWith('/text')&&(item.state==='pending'||item.state==='ready'&&item.blockIds?.length))).map(item=>item.key)];
+            const last=prepared.draft.members[0]?.id;
+            if(last)this.memoryWork?.observe(input.materialId,this.claimedImageRequirements(input.materialId,last,required),{inputKey:last,change:input.sourceChanged?'source':'rebuild',excludeRecipeIds:DAILY_EVENT_RECIPE_IDS});
           }
         }else if(!other){
           const prior=materials.get(input.materialId);if(prior)materials.retire(input.materialId,{expectedRevision:prior.revision});

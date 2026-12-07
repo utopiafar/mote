@@ -10,9 +10,10 @@ test('a model draft is only a goal and is accepted only when the host opts in',(
   assert.equal(parseAnswer(answer(undefined),new Map(),{draft:true}).draftProposal,undefined);
   assert.equal(parseAnswer(answer(null),new Map(),{draft:true}).draftProposal,undefined);
   assert.equal(parseAnswer(answer(undefined),new Map()).draftProposal,undefined);
+  assert.equal(parseAnswer(answer(null),new Map(),{}).draftProposal,undefined);
+  assert.doesNotMatch(SYSTEM_PROMPT,/plus draft/);
 
-  rejects(answer({goal:'Generated follow-up'}),{});
-  rejects(answer(null),{});
+  for(const unauthorized of [{goal:'Generated follow-up'}, {}, 'text', 42, true, []])rejects(answer(unauthorized),{});
   for(const draft of [{}, {goal:''}, {goal:'   '}, {goal:'Generated',scope:{kind:'all'}},
     {goal:'Generated',requestId:'11111111-1111-4111-8111-111111111111'}, {goal:'Generated',revision:2},
     {goal:'Generated',capability:'assistant.task.start'}, {goal:'Generated',action:'message.send'}])

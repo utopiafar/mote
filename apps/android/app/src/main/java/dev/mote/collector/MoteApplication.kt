@@ -45,8 +45,14 @@ class MoteApplication : Application() {
         HttpJson.onUnauthorized = { url, token -> Settings(this).rejectCredential(url, token) }
         HttpJson.onRequest = { Diagnostics(this).add("httpRequests") }
         HttpJson.onComplete = { Diagnostics(this).timing("httpMs", it) }
+        val usageSyncExecutor = Executors.newSingleThreadExecutor()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityStarted(activity: android.app.Activity) { visibleActivities++; ProjectionService.instance?.onWindowChanged() }
+            override fun onActivityStarted(activity: android.app.Activity) {
+                val returning = visibleActivities == 0
+                visibleActivities++
+                ProjectionService.instance?.onWindowChanged()
+                if (returning) usageSyncExecutor.execute { runCatching { UsageDurationCollector.sync(this@MoteApplication) } }
+            }
             override fun onActivityStopped(activity: android.app.Activity) { visibleActivities = (visibleActivities - 1).coerceAtLeast(0) }
             override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) = Unit
             override fun onActivityResumed(activity: android.app.Activity) = Unit
@@ -67,7 +73,7 @@ class MoteApplication : Application() {
                     // before accepting captures. Library maintenance is independent work.
                     val local = queue()
                     val config = settings.read()
-                    if (settings.enabled && config.screenCollectionEnabled && config.mode == "projection" && !config.observesSystem()) {
+                    if (settings.enabled && config.screenCollectionEnabled && config.mode == "projection" && !config.observesSystem() && !config.durationCollectionEnabled) {
                         settings.enabled = false
                         settings.status("permission_required", MoteI18n.text("投屏会话已结束。点击开始并重新授权；已有记录保留，同步按所选策略运行"))
                     }
@@ -96,6 +102,8 @@ class MoteApplication : Application() {
                     transport.restoreHistory(local, settings)
                     // Acknowledged originals remain local until the owner releases them.
                     RetentionWorker.schedule(this@MoteApplication)
+                    UsageDurationCollector.schedule(this@MoteApplication, settings, current)
+                    runCatching { UsageDurationCollector.sync(this@MoteApplication) }
                     transport.scheduleUpload(current)
                     sources.schedule()
                     MeetingRecordingUploadWorker.scheduleIfPending(this@MoteApplication)

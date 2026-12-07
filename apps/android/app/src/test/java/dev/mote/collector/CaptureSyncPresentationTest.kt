@@ -159,21 +159,21 @@ class CaptureSyncPresentationTest {
         assertEquals("", CaptureSyncPresentation.dayLabel(null, now, zone))
     }
 
-    @Test fun addSourceOffersTheFiveEntriesWithOnlyCloudLeavingTheApp() {
+    @Test fun addSourceOffersTheSixEntriesWithOnlyCloudLeavingTheApp() {
         assertEquals(
-            listOf("导入文件", "同步文件夹", "连接本机日历", "屏幕与应用活动", "云端来源"),
+            listOf("截屏与相册", "导入文件", "同步文件夹", "连接本机日历", "屏幕与应用活动", "云端来源"),
             CaptureSyncPresentation.addKinds.map { it.titleKey })
-        assertEquals(listOf(false, false, false, false, true), CaptureSyncPresentation.addKinds.map { it.opensCentral })
+        assertEquals(listOf(false, false, false, false, false, true), CaptureSyncPresentation.addKinds.map { it.opensCentral })
     }
 
     @Test fun addSourceHidesSingleInstanceKindsThatAreAlreadyAdded() {
-        assertEquals(listOf("导入文件", "同步文件夹", "连接本机日历", "屏幕与应用活动", "云端来源"),
+        assertEquals(listOf("截屏与相册", "导入文件", "同步文件夹", "连接本机日历", "屏幕与应用活动", "云端来源"),
             CaptureSyncPresentation.availableAddKinds(emptySet()).map { it.titleKey })
-        assertEquals(listOf("导入文件", "同步文件夹", "云端来源"),
+        assertEquals(listOf("截屏与相册", "导入文件", "同步文件夹", "云端来源"),
             CaptureSyncPresentation.availableAddKinds(setOf(CaptureSyncPresentation.SourceKind.CALENDAR, CaptureSyncPresentation.SourceKind.SCREEN)).map { it.titleKey })
-        assertEquals(listOf("导入文件", "同步文件夹", "屏幕与应用活动", "云端来源"),
+        assertEquals(listOf("截屏与相册", "导入文件", "同步文件夹", "屏幕与应用活动", "云端来源"),
             CaptureSyncPresentation.availableAddKinds(setOf(CaptureSyncPresentation.SourceKind.CALENDAR)).map { it.titleKey })
-        assertEquals(listOf("导入文件", "同步文件夹", "连接本机日历", "云端来源"),
+        assertEquals(listOf("截屏与相册", "导入文件", "同步文件夹", "连接本机日历", "云端来源"),
             CaptureSyncPresentation.availableAddKinds(setOf(CaptureSyncPresentation.SourceKind.SCREEN)).map { it.titleKey })
     }
 

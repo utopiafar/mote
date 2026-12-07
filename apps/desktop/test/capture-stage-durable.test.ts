@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CaptureStageRegistry, type CaptureStage } from '../src/capture-stages';
-import { DurableQueue } from '../src/queue';
-import { encodeLocalContent, readLocalContent } from '../src/local-content';
+import { DurableQueue, type QueueRecord } from '../src/queue';
+import { QUEUE_DB_FILENAME, QueueDb } from '../src/queue-db';
+import { readLocalContent } from '../src/local-content';
 import type { CaptureEvent } from '../src/contracts';
 import { event, image } from './fixtures';
 
@@ -24,8 +25,11 @@ describe('durable capture stage pipeline',()=>{
     const interrupted=new DurableQueue(directory,limits,stages,()=>{throw Error('synthetic crash after journal fsync');});await interrupted.initialize();
     await expect(interrupted.enqueue(input)).rejects.toThrow('synthetic crash');
     expect(await readdir(directory)).toContain('capture-stage-journal.json');
-    const journal=JSON.parse((await readLocalContent(join(directory,'capture-stage-journal.json'))).toString()) as {outputs:unknown[]};
-    await writeFile(join(directory,'events',`${(journal.outputs[0] as {event:{id:string}}).event.id}.json`),encodeLocalContent(JSON.stringify(journal.outputs[0])));
+    const journal=JSON.parse((await readLocalContent(join(directory,'capture-stage-journal.json'))).toString()) as {outputs:QueueRecord[]};
+    await interrupted.close();
+    // Simulate partial commit already storing one output record before journal cleanup.
+    const db=await QueueDb.open(join(directory,QUEUE_DB_FILENAME));
+    try{db.upsertRecord(journal.outputs[0]);db.checkpointAndClose(true);}catch(err){db.closeQuietly();throw err;}
     const restored=new DurableQueue(directory,limits,stages);await restored.initialize();
     const first=(await restored.nextBatch()).map(row=>row.record.event);
     expect(first).toHaveLength(2);expect(new Set(first.map(row=>row.id)).size).toBe(2);

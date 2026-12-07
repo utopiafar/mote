@@ -14,7 +14,6 @@ import { DesktopIpcHost, electronIpcRouter } from './ipc-host';
 import { deviceSettingsChannels, hostChannels, pushChannels } from './desktop-ipc-channels';
 import { createNotesPlugin } from './plugins/notes';
 import { createLibraryWorkspacePlugin } from './plugins/library-workspace';
-import { createChromePlugin, type ChromePlugin } from './plugins/chrome';
 import { createSourcesPlugin, type SourcesPlugin } from './plugins/sources';
 import { createCapturePlugin, createCaptureStages, type CapturePlugin } from './plugins/capture';
 import { createDeviceSettingsPlugin } from './plugins/device-settings';
@@ -26,6 +25,9 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
 import { readPowerState, recognizeInvitationQr, runHelper, readInstalledApplications } from './native';
+import { NativeDaemonClient } from './native-daemon';
+import { MeetingDetector } from './meeting-detector';
+import { isAppFullyExcluded } from './app-collection';
 import { ConnectionError, testConnection } from './connection';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -114,6 +116,7 @@ let tray: Tray | undefined;
 let quickNoteWindow: BrowserWindow | undefined;
 let openQuickNote: (()=>Promise<void>) | undefined;
 let collector: Collector;
+let activeQueue: DurableQueue | undefined;
 let capturePlugin: CapturePlugin | undefined;
 let sourcesPlugin: SourcesPlugin | undefined;
 let localSources: SourcesPlugin['manager'] | undefined;
@@ -251,7 +254,7 @@ let registerHostIpc: (channel: string, operation: (...args: unknown[]) => unknow
   throw new Error('Host IPC is not ready');
 };
 
-let chromePlugin:ChromePlugin|undefined;
+let nativeDaemon: NativeDaemonClient | undefined;
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
@@ -261,7 +264,7 @@ else {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
     event.preventDefault();
-    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), chromePlugin?.close(), collector?.settleCapture(), ipcHost?.requestQuit()]).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
+    void Promise.allSettled([controlChain, localSources?.close(), systemTools.close(), collector?.settleCapture(), nativeDaemon?.close(), ipcHost?.requestQuit()]).then(() => activeQueue?.close().catch(() => undefined)).then(() => events.read()).finally(() => { notesSettledForQuit = true; app.quit(); });
   });
   app.on('window-all-closed', () => { /* Tray keeps the collector and durable uploader alive. */ });
   app.on('activate', showWindow);
@@ -298,6 +301,7 @@ else {
     void events.record('APP', 'STARTED');
     const storage = localStorageBackup.storage;
     const queue = new DurableQueue(await storage.open(settings.captureStorageDirectory), settings, createCaptureStages());
+    activeQueue = queue;
     queue.setStorageGuard(async () => { if (recoveryRequired) throw new Error(recoveryRequired); await storage.assertOwned(queue.directory); });
     await queue.initialize();
     await storage.recover(queue.directory);
@@ -305,6 +309,7 @@ else {
     let pendingStorageDirectory: string | undefined;
 
     const helperPath = app.isPackaged ? join(process.resourcesPath, 'native', 'mote-helper') : join(__dirname, '..', 'native', 'bin', 'mote-helper');
+    nativeDaemon = process.platform === 'darwin' ? new NativeDaemonClient(helperPath) : undefined;
     const bundlePath = app.isPackaged ? await realpath(resolve(process.resourcesPath, '../..')) : undefined;
     await systemTools.initialize({
       updatesDirectory: join(dataDirectory, 'updates'),
@@ -338,17 +343,102 @@ else {
     });
     localSources = sourcesPlugin.manager;
     await sourcesPlugin.initialize();
+    if (nativeDaemon && process.platform === 'darwin') {
+      const meetingDetector = new MeetingDetector();
+      let lastMicActive = false;
+      let lastMeetingApps: readonly { readonly appId: string; readonly appName: string; readonly pid: number }[] = [];
+      let lastForegroundAppId: string | undefined;
+      let meetingCheckTimer: ReturnType<typeof setInterval> | undefined;
+      const stopMeetingTimer = () => {
+        if (meetingCheckTimer) { clearInterval(meetingCheckTimer); meetingCheckTimer = undefined; }
+      };
+      const evaluateMeetingPrompt = () => {
+        if (quitting || !Notification.isSupported() || !sourcesPlugin) return;
+        if (!collector?.status().running) {
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+          return;
+        }
+        const foregroundExcluded = Boolean(lastForegroundAppId && isAppFullyExcluded(lastForegroundAppId, settings));
+        const visibleMeetingApps = lastMeetingApps.filter(app => !isAppFullyExcluded(app.appId, settings));
+        const foregroundAppId = lastForegroundAppId && !foregroundExcluded ? lastForegroundAppId : undefined;
+        const browserObs = collector.observedBrowserUrl();
+        const browserUrl =
+          browserObs &&
+          !foregroundExcluded &&
+          browserObs.appId === lastForegroundAppId &&
+          Date.now() - browserObs.observedAtMs <= 60_000
+            ? browserObs.url
+            : undefined;
+        const suggestion = meetingDetector.evaluate({
+          micActive: lastMicActive,
+          meetingApps: visibleMeetingApps,
+          foregroundAppId,
+          foregroundExcluded,
+          browserUrl,
+          recordingActive: sourcesPlugin.meetings.status().recording,
+          nowMs: Date.now(),
+        });
+        if (!suggestion) return;
+        const notification = new Notification({ title: suggestion.title, body: suggestion.body });
+        // Privacy invariant: clicking the prompt ONLY opens the meeting page for explicit owner confirmation.
+        notification.on('click', () => showClientPage('meeting'));
+        notification.show();
+      };
+      const unsubMeetingEvents = nativeDaemon.onEvent(event => {
+        if (event.gapDetected) {
+          // Dropped daemon events break continuity of the 10-second sustained-activity guarantee.
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+        }
+        if (event.event === 'app_activated') {
+          lastForegroundAppId = event.payload.appId;
+          if (lastMicActive) evaluateMeetingPrompt();
+          return;
+        }
+        if (event.event === 'mic_activity') {
+          lastMicActive = event.payload.micActive;
+          lastMeetingApps = event.payload.meetingApps;
+          if (lastMicActive) {
+            if (!meetingCheckTimer) {
+              meetingCheckTimer = setInterval(evaluateMeetingPrompt, 2000);
+              meetingCheckTimer.unref?.();
+            }
+          } else {
+            stopMeetingTimer();
+          }
+          evaluateMeetingPrompt();
+          return;
+        }
+        if (event.event === 'system_sleep') {
+          lastMicActive = false;
+          stopMeetingTimer();
+          meetingDetector.reset();
+        }
+      });
+      const unsubMeetingDisconnect = nativeDaemon.onDisconnect(() => {
+        lastMicActive = false;
+        stopMeetingTimer();
+        meetingDetector.reset();
+      });
+      app.once('before-quit', () => {
+        stopMeetingTimer();
+        unsubMeetingEvents();
+        unsubMeetingDisconnect();
+      });
+    }
     const diagnostics = new DiagnosticsRecorder(join(dataDirectory, 'diagnostics'));
     diagnosticsRecorder = diagnostics;
     const configureDiagnostics = async () => diagnostics.configure({ enabled: settings.diagnosticsEnabled, intervalMs: settings.diagnosticIntervalSeconds * 1000 }, async () => ({
-      queueBytes: queue.stats().bytes, modelBytes: 0, ...await readPowerState(helperPath).catch(() => ({})),
+      queueBytes: queue.stats().bytes, modelBytes: 0, ...await readPowerState(helperPath, undefined, nativeDaemon).catch(() => ({})),
     }));
     const syncHistory = new SyncHistory(join(dataDirectory,'sync-history.sqlite')); await syncHistory.initialize();
-    chromePlugin=createChromePlugin({profileDirectory:dataDirectory,helperPath,extensionDirectory:app.isPackaged?join(process.resourcesPath,'chrome-extension'):join(__dirname,'..','chrome-extension'),electronExecutable:process.execPath,platform:process.platform,settings:()=>settings.chromeOrigins,guard:()=>{if(recoveryRequired)throw new Error(recoveryRequired);},openPath:path=>shell.openPath(path),openExtensions:async url=>{await promisify(execFile)('/usr/bin/open',['-a','Google Chrome',url]);}});await chromePlugin.initialize();
     capturePlugin = createCapturePlugin({
       queue, settings: () => settings, helperPath, encryptedStorageAvailable,
       onChange: updateUi, status: clientStatus, diagnostics, events, sources: localSources,
-      history: syncHistory, browserCapture: chromePlugin?.provider, serialize,
+      history: syncHistory, daemon: nativeDaemon, serialize,
       background: (channel, label, operation) => backgroundJobs.run(channel, label, operation),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
       changed: () => { if (!quitting) updateUi(clientStatus()); },
@@ -367,7 +457,7 @@ else {
       queue,
       platform: currentPlatform,
       serialize,
-      metadata: () => collectRecordMetadata(helperPath, dataDirectory, 'manual'),
+      metadata: () => collectRecordMetadata(helperPath, dataDirectory, 'manual', undefined, nativeDaemon),
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
       onSubmitted: () => { updateUi(clientStatus()); if (!quitting) void collector.upload(); },
       event: (stage, code, details) => void events.record(stage, code, details),
@@ -405,7 +495,7 @@ else {
         const selected = await dialog.showOpenDialog(window!, { title: kind === 'qr' ? moteText("选择中央连接二维码图片") : moteText("选择中央连接邀请 JSON"), properties: ['openFile'], filters: [{ name: kind === 'qr' ? 'QR image' : 'Mote connection JSON', extensions: kind === 'qr' ? ['png', 'jpg', 'jpeg'] : ['json', 'txt'] }] });
         return selected.canceled ? undefined : selected.filePaths[0];
       },
-      recognizeQr: bytes => recognizeInvitationQr(helperPath, bytes),
+      recognizeQr: bytes => recognizeInvitationQr(helperPath, bytes, nativeDaemon),
       settleNotes: () => notes.settle(),
       onLanguageChanged: () => { refreshApplicationMenu(); updateUi(clientStatus()); },
       reloadWindows: () => { window?.webContents.reload(); if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.webContents.reload(); },
@@ -456,7 +546,7 @@ else {
     const trusted = (event: IpcMainInvokeEvent) => {
       if (!([window,quickNoteWindow].some(owned=>owned && !owned.isDestroyed() && event.sender===owned.webContents && event.senderFrame===owned.webContents.mainFrame && event.senderFrame?.url===(owned===quickNoteWindow?pageUrl+'#quick-note':pageUrl)))) throw new Error(moteText("请求来源不受信任"));
     };
-    for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, chromePlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
+    for (const mod of [notes, library, deviceSettings, workHistory, sourcesPlugin!, capturePlugin!, localStorageBackup, systemTools, capabilityPublisher]) {
       await mod.register({ host, pageUrl });
     }
     openQuickNote=async()=>{
@@ -504,7 +594,7 @@ else {
       broadcastAppearance();return appearanceState();
     });
     registerHostIpc(hostChannels.getStatus, () => clientStatus());
-    registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath).catch(() => []) : []);
+    registerHostIpc(hostChannels.installedApplications, () => process.platform === 'darwin' ? readInstalledApplications(helperPath, nativeDaemon).catch(() => []) : []);
     registerHostIpc(hostChannels.feedback, () => shell.openExternal(githubFeedbackUrl({
       version: app.getVersion(),
       platform: `${process.platform === 'darwin' ? 'macOS' : currentPlatform} ${process.getSystemVersion()} · ${process.arch}`,

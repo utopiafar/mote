@@ -11,7 +11,7 @@ const duration={duration:true,screenshots:false,structured:false};
 const off={duration:false,screenshots:false,structured:false};
 const generatedRules=()=>uiRulesSchema.parse([{id:'generated.reader.article',version:'1',platform:'macos',appId:'dev.generated.reader',appVersion:'1.2',formatVersion:3,kind:'article',fields:{title:{select:{resourceId:'generated_title'},required:true},body:{select:{resourceId:'generated_body'}}}}]);
 const status=(screenPermission='granted')=>({platform:'macos',screenPermission} as Status);
-const config=()=>({...defaultConfig(),tokenConfigured:false,uiPageRules:generatedRules()});
+const config=()=>({...defaultConfig(),defaultCollection:duration,appCollectionRules:{},tokenConfigured:false,uiPageRules:generatedRules()});
 const el=<T extends HTMLElement=HTMLElement>(selector:string)=>document.querySelector<T>(selector)!;
 const select=(id:string)=>el<HTMLButtonElement>(`[data-capture-app="${id}"]`).click();
 const change=(selector:string,checked:boolean)=>{const input=el<HTMLInputElement>(selector);input.checked=checked;input.dispatchEvent(new dom.window.Event('change',{bubbles:true}));};
@@ -41,13 +41,12 @@ it('lets the owner choose independent channels, keeps drafts through status refr
   expect(el<HTMLInputElement>('.app-capture-detail [data-channel=screenshots]').disabled).toBe(true);
   expect(changed).toHaveBeenCalled();
 });
-it('lists actual configured fields separately from collection choices and surfaces an app version mismatch',async()=>{
+it('marks legacy configured page rules as unused while exposing built-in generic macOS AX reading',async()=>{
   select('dev.generated.reader');expect(el('.app-capture-detail').textContent).toContain('标题、正文');
-  expect(el('.app-capture-detail').textContent).toContain('未开启结构化');expect(ui.readRules()).toEqual({});
+  expect(el('.app-capture-detail').textContent).toContain('当前读取器不使用此规则');expect(ui.readRules()).toEqual({});
   applications.mockResolvedValueOnce([{appId:'dev.generated.reader',appName:'Generated reader',appVersion:'1.3'}]);
   ui.addOverride('dev.generated.reader',{...off,structured:true});await ui.refreshApplications();
-  expect(el('.app-capture-detail').textContent).toContain('规则版本不符');
-  el<HTMLButtonElement>('[data-app-filter=attention]').click();expect(el('.app-capture-list').textContent).toContain('Generated reader');
+  expect(el('.app-capture-detail').textContent).toContain('当前读取器不使用此规则');
   expect(ui.readRules()['dev.generated.reader']).toEqual({...off,structured:true});
   el<HTMLTextAreaElement>('#ui-page-rules').value='[';ui.refreshRules();
   expect(el('#app-collection-rules').textContent).toContain('页面规则格式有误');
@@ -74,24 +73,24 @@ it('search and rule refresh retain edits and render names and IDs as text',async
   applications.mockResolvedValueOnce([{appId:'dev.generated.reader',appName:'<img src=x onerror=alert(1)>',appVersion:'1.2'}]);await ui.refreshApplications();
   expect(el('.app-capture-list').querySelector('img')).toBeNull();expect(el('.app-capture-list').textContent).toContain('<img');await flush();
 });
-it('describes built-in WeChat, browser prerequisites and unused configured mappings using actual collector boundaries',()=>{
+it('describes generic macOS Accessibility reading and configured rule availability accurately',()=>{
   const rules=uiRulesSchema.parse([{formatVersion:3,id:'generated.old',version:'1',platform:'macos',appId:'dev.generated.reader',appVersion:'1.2',activity:'generated.Page',kind:'article',fields:{title:{select:{role:'AXStaticText'},required:true}}}]);
-  const rows=captureAppRows([{appId:'com.tencent.xinWeChat',appName:'Generated WeChat',appVersion:'4.1.15'},{appId:'com.google.Chrome',appName:'Generated Chrome'},{appId:'dev.generated.reader',appName:'Generated reader'}],{'com.tencent.xinWeChat':{...off,structured:true},'com.google.Chrome':{...off,structured:true},'dev.generated.reader':{...off,structured:true}},duration,rules);
-  const wechat=rows.find(row=>row.appId==='com.tencent.xinWeChat')!,chrome=rows.find(row=>row.appId==='com.google.Chrome')!,reader=rows.find(row=>row.appId==='dev.generated.reader')!;
-  expect(wechat.rules[0]).toMatchObject({source:'builtin',appVersion:'4.1.15',applicability:'available'});
-  expect(captureAppNeedsAttention(wechat,'granted','macos',[])).toBe(false);
-  expect(captureAppNeedsAttention(chrome,'granted','macos',[])).toBe(true);
-  expect(reader.rules[0].applicability).toBe('unused');expect(captureAppNeedsAttention(reader,'granted','macos',[])).toBe(true);
+  const rows=captureAppRows([{appId:'com.apple.Notes',appName:'Generated Notes'},{appId:'dev.generated.reader',appName:'Generated reader'}],{'com.apple.Notes':{...off,structured:true},'dev.generated.reader':{...off,structured:true}},duration,rules);
+  const notes=rows.find(row=>row.appId==='com.apple.Notes')!,reader=rows.find(row=>row.appId==='dev.generated.reader')!;
+  expect(notes.rules[0]).toMatchObject({id:'macos.accessibility.generic',source:'builtin',applicability:'available'});
+  expect(captureAppNeedsAttention(notes,'granted','macos')).toBe(false);
+  expect(reader.rules[1].applicability).toBe('unused');expect(captureAppNeedsAttention(reader,'granted','macos')).toBe(false);
 });
-it('keeps the same current-format macOS rule availability set used by the collector',()=>{
+it('keeps the built-in generic macOS AX reader plus current-format configured rules',()=>{
   const rules=uiRulesSchema.parse([
     {formatVersion:3,id:'generated.reader.current',version:'1',platform:'macos',appId:'dev.generated.reader',appVersion:'1.2',kind:'article',fields:{title:{select:{resourceId:'generated_title'},required:true},body:{select:{resourceId:'generated_body'}}}},
     {formatVersion:3,id:'generated.reader.other-version',version:'1',platform:'macos',appId:'dev.generated.reader',appVersion:'9.9',kind:'article',fields:{title:{select:{resourceId:'generated_title'}}}},
     {formatVersion:3,id:'generated.reader.activity',version:'1',platform:'macos',appId:'dev.generated.reader',appVersion:'1.2',activity:'generated.Page',kind:'article',fields:{title:{select:{resourceId:'generated_title'}}}},
   ]);
   expect(captureRulesForApp({appId:'dev.generated.reader',appName:'Generated reader',appVersion:'1.2'},rules)).toEqual([
-    {id:'generated.reader.current',version:'1',appVersion:'1.2',kind:'article',fields:['title','body'],source:'configured',applicability:'available'},
-    {id:'generated.reader.other-version',version:'1',appVersion:'9.9',kind:'article',fields:['title'],source:'configured',applicability:'version_mismatch'},
+    {id:'macos.accessibility.generic',version:'2',kind:'visible_text',fields:['text'],source:'builtin',applicability:'available'},
+    {id:'generated.reader.current',version:'1',appVersion:'1.2',kind:'article',fields:['title','body'],source:'configured',applicability:'unused'},
+    {id:'generated.reader.other-version',version:'1',appVersion:'9.9',kind:'article',fields:['title'],source:'configured',applicability:'unused'},
     {id:'generated.reader.activity',version:'1',appVersion:'1.2',kind:'article',fields:['title'],source:'configured',applicability:'unused'},
   ]);
 });

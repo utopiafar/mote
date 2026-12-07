@@ -12,7 +12,7 @@ import java.util.UUID
 
 data class LocalSource(
     val id: String = "android-${UUID.randomUUID()}", val name: String, val kind: String,
-    val retention: String = if (kind == "local-files") "archive" else "snapshot", val enabled: Boolean = true,
+    val retention: String = if (kind == "local-files" || kind == MediaAlbumSources.KIND) "archive" else "snapshot", val enabled: Boolean = true,
     val calendarId: Long? = null, val uri: String? = null, val tree: Boolean = false,
     val extensions: String = "md,txt,json,csv,ics", val excluded: String = "",
     val daysBefore: Int = 30, val daysAfter: Int = 90, val intervalMinutes: Int = 60, val initialSync: String = "all", val maxFileMiB: Int = 0, val allowRead: Boolean = false,
@@ -34,7 +34,7 @@ data class LocalSource(
         .put("calendarId", calendarId).put("uri", uri).put("tree", tree).put("extensions", extensions).put("excluded", excluded)
         .put("maxFileMiB", maxFileMiB).put("initialSync", initialSync).put("daysBefore", daysBefore).put("daysAfter", daysAfter).put("intervalMinutes", intervalMinutes)
         .put("description", description).put("contextVersion", contextVersion).put("contextDirty", contextDirty).put("contextTarget", contextTarget)
-    fun registration(deviceId: String) = JSONObject().put("id", id).put("name", name).put("kind", kind).put("deviceId", deviceId)
+    fun registration(deviceId: String) = JSONObject().put("id", id).put("name", name).put("kind", if (kind == MediaAlbumSources.KIND) "local-files" else kind).put("deviceId", deviceId)
         .put("platform", "android").put("initialSync", initialSync).put("retention", retention).put("enabled", true)
     companion object {
         private fun fileLimit(value: JSONObject): Int { val limit = FileTransfer.number(value, "maxFileMiB"); require(limit <= Int.MAX_VALUE); return limit.toInt() }
