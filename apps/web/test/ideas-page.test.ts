@@ -42,7 +42,7 @@ async function fixture(t:import('node:test').TestContext){
 }
 
 type Request={path:string;method:string;body?:string};
-function fakeApi(state:{view:IdeasView;card?:{taskScope:unknown}},requests:Request[]){
+function fakeApi(state:{view:IdeasView;card?:{taskScope:unknown};tasks?:Record<string,unknown>},requests:Request[]){
   const remove=(id:string)=>{
     state.view={...state.view,mine:state.view.mine.filter(item=>item.id!==id),yours:state.view.yours.filter(item=>item.id!==id)};
   };
@@ -52,6 +52,11 @@ function fakeApi(state:{view:IdeasView;card?:{taskScope:unknown}},requests:Reque
       const method=init?.method??'GET';
       requests.push({path,method,...(init?.body?{body:init.body}:{})});
       if(method==='GET'&&path.startsWith('/api/assistant/ideas?'))return structuredClone(state.view);
+      if(method==='GET'&&path.startsWith('/api/assistant/tasks/')){
+        const id=decodeURIComponent(path.split('/')[4]!.split('?')[0]!);
+        if(state.tasks&&id in state.tasks)return structuredClone(state.tasks[id]);
+        throw new Error('Unexpected task read: '+id);
+      }
       if(method==='GET'&&path.startsWith('/api/assistant-cards/')){
         const id=decodeURIComponent(path.split('/')[3]!.split('?')[0]!);
         const item=[...state.view.mine,...state.view.yours].find(value=>value.id===id);
@@ -83,7 +88,7 @@ function fakeApi(state:{view:IdeasView;card?:{taskScope:unknown}},requests:Reque
 }
 
 const settle=async(w:JSDOM['window'])=>{await act(async()=>{await new Promise(resolve=>w.setTimeout(resolve,0));await Promise.resolve();});};
-const tree=(api:Api,refresh:()=>void,revision='cards-1')=>React.createElement(NavStateContext.Provider,{value:navState(revision)},React.createElement(IdeasPage,{api,refresh}));
+const tree=(api:Api,refresh:()=>void,revision='cards-1',onOpen?:(ref:string)=>void)=>React.createElement(NavStateContext.Provider,{value:navState(revision)},React.createElement(IdeasPage,{api,refresh,...(onOpen?{onOpen}:{})}));
 const row=(d:Document,id:string)=>d.querySelector<HTMLElement>(`.idea-row[data-card-id="${id}"], .idea-row[data-task-id="${id}"]`)!;
 const button=(scope:ParentNode,label:string)=>Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).find(value=>value.textContent?.trim()===label||value.getAttribute('aria-label')===label);
 const chatHref=(kind:'card'|'question',id:string)=>pageHash('chat',{[CHAT_ABOUT_PARAM]:formatAboutRef({kind,id})});
@@ -125,21 +130,107 @@ test('ID2-02 answering opens chat with this exact question as the reference',asy
   assert.ok(cardLink.getAttribute('href')!.startsWith('#/chat?about='),'the action is a chat link, not a local edit');
 });
 
-test('ID2-03 started rows show a completion mark with the current progress and follow the cards revision',async t=>{
-  const running=started({title:'整理本周发布进展',progress:'读取资料 2/5'});
-  const state={view:view({started:[running]})},api=fakeApi(state,[]);
+test('ID2-03 started rows show honest state marks, follow cards revisions, and expand to show task results',async t=>{
+  const running=started({title:'整理本周发布进展',state:'running',progress:'读取资料 2/5'});
+  const blocked=started({title:'每月房租提醒',state:'blocked',progress:'需要你补充'});
+  const failed=started({title:'同步失败样例',state:'failed',progress:'失败'});
+  const done=started({title:'汇总定价讨论',state:'succeeded',progress:'已完成 1/1'});
+  const citationId=randomUUID();
+  const state={
+    view:view({started:[running,blocked,failed,done]}),
+    tasks:{
+      [done.taskId]:{
+        task:{id:done.taskId,state:'completed',goal:done.title,scope:{kind:'all'}},
+        result:{answer:'生成的完整汇总结果 [1]',citations:[{id:citationId,snippet:'生成原文'}],trace:[],runId:randomUUID()},
+        actionDrafts:[],
+      },
+    },
+  };
+  const requests:Request[]=[],opened:string[]=[],api=fakeApi(state,requests);
   const {root,d,w}=await fixture(t);
-  const render=(revision:string)=>root.render(tree(api,()=>{},revision));
+  const render=(revision:string)=>root.render(tree(api,()=>{},revision,ref=>opened.push(ref)));
   await act(async()=>render('cards-1'));
   await settle(w);
-  const target=row(d,running.taskId);
-  assert.equal(target.dataset.idea,'started');
-  assert.ok(target.querySelector('.idea-check'),'the row ends with a completion mark');
-  assert.match(target.textContent!,/读取资料 2\/5/);
+
+  const runningRow=row(d,running.taskId);
+  assert.equal(runningRow.dataset.idea,'started');
+  assert.equal(runningRow.dataset.taskState,'running');
+  assert.ok(runningRow.querySelector('.idea-running'),'a running task shows an in-progress indicator');
+  assert.equal(runningRow.querySelector('.idea-check'),null,'a running task must not show a green completion mark');
+  assert.match(runningRow.textContent!,/读取资料 2\/5/);
+
+  const blockedRow=row(d,blocked.taskId);
+  assert.ok(blockedRow.querySelector('.idea-blocked'),'a blocked task shows a question indicator');
+  assert.equal(blockedRow.querySelector('.idea-check'),null,'a blocked task must not show a green completion mark');
+
+  const failedRow=row(d,failed.taskId);
+  assert.ok(failedRow.querySelector('.idea-failed'),'a failed task shows an alert indicator');
+  assert.equal(failedRow.querySelector('.idea-check'),null);
+
+  const doneRow=row(d,done.taskId);
+  assert.ok(doneRow.querySelector('.idea-check'),'only a succeeded task shows the green completion mark');
+
+  // Expanding a started row loads and renders its persisted result and chat link.
+  assert.equal(doneRow.querySelector('.idea-started-detail'),null);
+  await act(async()=>doneRow.querySelector<HTMLButtonElement>('.idea-started-toggle')!.click());
+  await settle(w);
+  assert.ok(doneRow.querySelector('.idea-started-detail'),'expanding reveals the task detail');
+  assert.match(doneRow.querySelector('.idea-started-detail')!.textContent!,/生成的完整汇总结果/);
+  assert.equal(doneRow.querySelector<HTMLAnchorElement>('.idea-started-links a')?.getAttribute('href'),'#/chat');
+  assert.ok(requests.some(request=>request.path.startsWith('/api/assistant/tasks/'+done.taskId)));
+  await act(async()=>doneRow.querySelector<HTMLButtonElement>('.idea-started-toggle')!.click());
+  await settle(w);
+  assert.equal(doneRow.querySelector('.idea-started-detail'),null,'clicking again collapses the detail');
+
   state.view=view({started:[{...running,progress:'读取资料 4/9',updatedAt:'2026-11-20T10:00:00+08:00'}]});
   await act(async()=>render('cards-2'));
   await settle(w);
   assert.match(row(d,running.taskId).textContent!,/读取资料 4\/9/);
+});
+
+test('expanding a running started row refreshes its detail when the parent row completes and revalidates citations',async t=>{
+  const citationId=randomUUID();
+  const item=started({title:'整理周报要点',state:'running',progress:'已完成 0/1',updatedAt:'2026-11-20T09:00:00+08:00'});
+  const state:{view:IdeasView;tasks:Record<string,unknown>}={
+    view:view({started:[item]}),
+    tasks:{
+      [item.taskId]:{
+        task:{id:item.taskId,state:'running',goal:item.title,scope:{kind:'all'}},
+      },
+    },
+  };
+  const requests:Request[]=[],opened:string[]=[],api=fakeApi(state,requests);
+  const {root,d,w}=await fixture(t);
+  const render=(revision:string)=>root.render(tree(api,()=>{},revision,ref=>opened.push(ref)));
+  await act(async()=>render('cards-1'));
+  await settle(w);
+
+  // Expand while still running.
+  const target=row(d,item.taskId);
+  await act(async()=>target.querySelector<HTMLButtonElement>('.idea-started-toggle')!.click());
+  await settle(w);
+  assert.equal(target.querySelector('.idea-started-detail')?.getAttribute('data-task-detail-state'),'running');
+
+  // Parent row advances to succeeded; the open detail re-reads automatically and renders the result.
+  state.view=view({started:[{...item,state:'succeeded',progress:'已完成 1/1',updatedAt:'2026-11-20T09:05:00+08:00'}]});
+  state.tasks[item.taskId]={
+    task:{id:item.taskId,state:'completed',goal:item.title,scope:{kind:'all'}},
+    result:{answer:'周报整理已完成 [1]',citations:[{id:citationId,snippet:'周报原文'}],trace:[],runId:randomUUID()},
+    actionDrafts:[],
+  };
+  await act(async()=>render('cards-2'));
+  await settle(w);
+  const updated=row(d,item.taskId);
+  assert.ok(updated.querySelector('.idea-check'));
+  assert.equal(updated.querySelector('.idea-started-detail')?.getAttribute('data-task-detail-state'),'completed');
+  assert.match(updated.querySelector('.idea-started-detail')!.textContent!,/周报整理已完成/);
+
+  // Clicking a citation re-verifies the task before invoking onOpen.
+  const citationButton=updated.querySelector<HTMLButtonElement>('.idea-started-detail button.citation')!;
+  assert.ok(citationButton,'citation button renders in expanded detail');
+  await act(async()=>citationButton.click());
+  await settle(w);
+  assert.deepEqual(opened,['capture:'+citationId]);
 });
 
 test('ID2-04 ignoring everything uses the visible watermarks, clears cards and clarifications and refreshes the badge read',async t=>{

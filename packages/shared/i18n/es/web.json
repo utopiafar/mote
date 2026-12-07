@@ -3097,5 +3097,7 @@
   "记忆分页": "Paginación de memoria",
   "第 {0} / {1} 页 · 共 {2} 条": "Página {0} / {1} · {2} en total",
   "已连接账号": "Cuenta conectada",
-  "{0}（来源标注）": "{0} (etiqueta de la fuente)"
+  "{0}（来源标注）": "{0} (etiqueta de la fuente)",
+  "范围无可用正文，未执行": "Sin texto legible en el ámbito; no ejecutado",
+  "模型预算未就绪，未执行": "Presupuesto del modelo no listo; no ejecutado"
 }

@@ -286,9 +286,9 @@
   box-sizing: border-box;
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr);
-  align-items: center;
+  align-items: start;
   gap: 12px;
-  width: min(100%, 480px);
+  width: min(100%, 560px);
   padding: 12px 14px;
   color: var(--mote-ink);
   background: var(--mote-surface-raised);
@@ -296,10 +296,17 @@
   border-radius: var(--mote-radius-container);
 }
 
-.chat-about-reference > svg { color: var(--mote-muted); }
+.chat-about-reference > svg { color: var(--mote-muted); margin-top: 2px; }
 .chat-about-reference strong { display: block; font-size: var(--mote-font-row); overflow-wrap: anywhere; }
 .chat-about-reference small { color: var(--mote-muted); font-size: var(--mote-font-support); }
 .chat-about-reference[data-state="expired"] strong { color: var(--mote-muted); }
+.chat-about-body { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.chat-about-detail { margin: 2px 0 0; font-size: var(--mote-font-row); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-about-reason { margin: 0; color: var(--mote-muted); font-size: var(--mote-font-support); line-height: 1.5; }
+.chat-about-choices, .chat-about-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.chat-about-evidence { margin-top: 2px; font-size: var(--mote-font-support); color: var(--mote-muted); }
+.chat-about-evidence summary { cursor: pointer; }
+.chat-about-evidence blockquote { margin: 8px 0; padding-left: 10px; border-left: 2px solid var(--mote-hair); color: var(--mote-ink); overflow-wrap: anywhere; }
 
 .chat-about-tag {
   display: inline-flex;

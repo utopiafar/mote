@@ -60,5 +60,5 @@ export function askPlugin(api:Api){let plugin=plugins.get(api);if(!plugin){plugi
 export function AskPage(props:PageProps){
   const plugin=useMemo(()=>askPlugin(props.api),[props.api]);
   useEffect(()=>{plugin.activate();return()=>plugin.deactivate();},[plugin]);
-  return props.status?<Ask api={props.api} devices={props.devices} status={props.status} controller={plugin.controller} onOpen={props.onOpen} onInsights={()=>props.onPage('insights')} onSettings={()=>{window.location.hash=modelSetupHref('providers',window.location.hash);}}/>:null;
+  return props.status?<Ask api={props.api} devices={props.devices} status={props.status} controller={plugin.controller} onOpen={props.onOpen} onRefresh={props.refresh} onInsights={()=>props.onPage('insights')} onSettings={()=>{window.location.hash=modelSetupHref('providers',window.location.hash);}}/>:null;
 }

@@ -506,27 +506,67 @@ export class AssistantTasks implements BatchProductProjection {
   const rows=this.store.db.prepare('SELECT task_id,draft_revision FROM assistant_task_turns WHERE conversation_id=? AND turn_id=? AND scope_hash=? ORDER BY draft_revision').all(conversationId,turnId,hash);
   return {items:rows.map(row=>this.view(this.tasks.get(String(row.task_id)),Number(row.draft_revision)))};
  }
+ private isMainConversation(conversationId:string):boolean{
+  const saved=this.store.db.prepare("SELECT value FROM settings WHERE key='main-conversation-id'").get();
+  return Boolean(saved&&String(saved.value)===conversationId);
+ }
  byConversation(conversationId:string):{items:ConversationTaskStatus[]}{
-  const rows=this.store.db.prepare(`SELECT link.task_id,link.turn_id FROM assistant_task_turns link
-   JOIN task_records task ON task.id=link.task_id WHERE link.conversation_id=?
-   ORDER BY (task.state IN ('waiting','running','blocked')) DESC,task.updated_at DESC,task.id DESC LIMIT 24`).all(conversationId);
-  return {items:rows.reverse().map(row=>{
-   const task=this.tasks.get(String(row.task_id)),turnId=String(row.turn_id);
+  const main=this.isMainConversation(conversationId);
+  const rows=main
+   ?this.store.db.prepare(`SELECT task_id,turn_id,card_id FROM (
+     SELECT link.task_id AS task_id,link.turn_id AS turn_id,NULL AS card_id,task.state AS state,task.updated_at AS updated_at,task.id AS id
+     FROM assistant_task_turns link JOIN task_records task ON task.id=link.task_id WHERE link.conversation_id=?
+     UNION ALL
+     SELECT card.accepted_task_id AS task_id,NULL AS turn_id,card.id AS card_id,task.state AS state,task.updated_at AS updated_at,task.id AS id
+     FROM assistant_cards card JOIN task_records task ON task.id=card.accepted_task_id
+     WHERE card.accepted_task_id IS NOT NULL AND card.state!='stale' AND task.kind='assistant.task' AND task.state!='stale'
+      AND NOT EXISTS(SELECT 1 FROM assistant_task_turns existing WHERE existing.task_id=task.id)
+    ) ORDER BY (state IN ('waiting','running','blocked')) DESC,updated_at DESC,id DESC LIMIT 24`).all(conversationId)
+   :this.store.db.prepare(`SELECT link.task_id,link.turn_id,NULL AS card_id FROM assistant_task_turns link
+    JOIN task_records task ON task.id=link.task_id WHERE link.conversation_id=?
+    ORDER BY (task.state IN ('waiting','running','blocked')) DESC,task.updated_at DESC,task.id DESC LIMIT 24`).all(conversationId);
+  return {items:rows.reverse().flatMap<ConversationTaskStatus>(row=>{
+   const task=this.tasks.get(String(row.task_id));
+   const turnId=row.turn_id===null?undefined:String(row.turn_id);
+   const cardId=row.card_id===null?undefined:String(row.card_id);
    const base={id:task.id,revision:task.revision,state:this.taskState(task)};
-   if(task.state==='cancelled'||task.state==='stale')return {task:base,turnId,resultAvailable:false};
+   if(task.state==='cancelled'||task.state==='stale'){
+    if(cardId)return [];
+    return [{task:base,...(turnId?{turnId}:{}),resultAvailable:false}];
+   }
    try{
+    if(cardId){
+     const visible=this.cards.get(cardId,{kind:'all'});
+     if(visible.state==='stale'||visible.acceptedTaskId!==task.id||!this.current(task))return [];
+    }
     const {goal,scope}=this.draft(task).request;
-    return {task:{...base,goal,scope},turnId,workId:task.operationId,error:this.taskError(task),resultAvailable:task.state==='succeeded'};
-   }catch{ return {task:{...base,state:'stale' as const},turnId,resultAvailable:false}; }
+    return [{task:{...base,goal,scope},...(turnId?{turnId}:{}),workId:task.operationId,error:this.taskError(task),resultAvailable:task.state==='succeeded'}];
+   }catch{
+    return cardId?[]:[{task:{...base,state:'stale' as const},...(turnId?{turnId}:{}),resultAvailable:false}];
+   }
   })};
  }
  stopInConversation(conversationId:string,taskId:string){
   const db=this.store.db;
   db.exec('BEGIN IMMEDIATE');
   try{
-   if(!db.prepare('SELECT 1 FROM assistant_task_turns WHERE conversation_id=? AND task_id=?').get(conversationId,taskId))
-    throw new StoreError('Assistant task not found in this conversation',404);
-   let task=this.tasks.get(taskId);
+   const turnLinked=Boolean(db.prepare('SELECT 1 FROM assistant_task_turns WHERE conversation_id=? AND task_id=?').get(conversationId,taskId));
+   let task:TaskRecord;
+   if(turnLinked){
+    task=this.tasks.get(taskId);
+   }else{
+    const card=this.isMainConversation(conversationId)?db.prepare("SELECT id FROM assistant_cards WHERE accepted_task_id=? AND state!='stale'").get(taskId):undefined;
+    if(!card)throw new StoreError('Assistant task not found in this conversation',404);
+    try{
+     const visible=this.cards.get(String(card.id),{kind:'all'});
+     if(visible.state==='stale'||visible.acceptedTaskId!==taskId)throw new StoreError('Assistant task not found in this conversation',404);
+    }catch(error){
+     if(error instanceof StoreError&&[403,404,409,410].includes(error.statusCode))throw new StoreError('Assistant task not found in this conversation',404);
+     throw error;
+    }
+    task=this.tasks.get(taskId);
+    if(task.state!=='cancelled'&&!this.current(task))throw new StoreError('Assistant task not found in this conversation',404);
+   }
    if(task.state!=='cancelled'){
     if(!['waiting','running','blocked','failed'].includes(task.state))throw new StoreError('Assistant task has already finished',409);
     const batch=this.currentBatch(task.operationId);

@@ -3097,5 +3097,7 @@
   "记忆分页": "Memory pagination",
   "第 {0} / {1} 页 · 共 {2} 条": "Page {0} / {1} · {2} total",
   "已连接账号": "Connected account",
-  "{0}（来源标注）": "{0} (source label)"
+  "{0}（来源标注）": "{0} (source label)",
+  "范围无可用正文，未执行": "No readable text in scope; not run",
+  "模型预算未就绪，未执行": "Model budget not ready; not run"
 }
