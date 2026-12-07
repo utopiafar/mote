@@ -254,6 +254,19 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const assistantMatters=new AssistantMatters(store);
   const assistantCards=new AssistantCards(store,evidenceReader);
   const assistantCommitments=new AssistantCommitments(store,evidenceReader);
+  evidenceReader.memoryCategoryMembers=()=>{
+    const personIds=new Set<string>(),matterEvidenceIds=new Set<string>();
+    let cursor:string|undefined;
+    do{
+      const page=assistantCommitments.page({scope:{kind:'all'},limit:100,...(cursor?{cursor}:{})});
+      for(const item of page.items){
+        if(item.personMemoryId)personIds.add(item.personMemoryId);
+        if(item.matterId)for(const id of item.evidenceDependencies.ids)matterEvidenceIds.add(id);
+      }
+      cursor=page.nextCursor??undefined;
+    }while(cursor);
+    return {personIds,matterEvidenceIds};
+  };
   const pluginControl=createPluginControlPlatform({store,executor,host:foundation.pluginHost,controlForScope:foundation.pluginStorage.controlForScope,releases:new GitHubPluginReleases(join(facts.dataDir,'plugins','packages'),undefined,undefined,dependencies?.officialCatalog)});
   const pluginControlHandle=await foundation.pluginHost.install({
     identity:{host:foundation.pluginHost.identity,packageId:'mote.plugin-control',installationId:'build:plugin-control@1.0.0',instanceId:'control',activationId:randomUUID()},
@@ -480,6 +493,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     // The processor owns one receipt through model, parsing and publication.
     // Keep queryAgent admission/diagnostics without metering the same run twice.
     query:input=>query.queryAgent(input,'query','memories','caller'),
+    onValidationFailure:event=>diagnostics.record('agent.output_validation_failed',{
+      jobId:event.jobId,runId:event.runId,validationPhase:'conversation',validationCode:event.code,
+      ...(event.fieldPath?{fieldPath:event.fieldPath}:{}),
+      ...(event.problem?{problem:event.problem}:{}),
+      ...(event.candidateIndex!==undefined?{candidateIndex:event.candidateIndex}:{}),
+      ...(event.spanIndex!==undefined?{spanIndex:event.spanIndex}:{}),
+      ...(event.quoteLength!==undefined?{quoteLength:event.quoteLength}:{}),
+      ...(event.sourceLength!==undefined?{sourceLength:event.sourceLength}:{}),
+      ...(event.authorizedMatches!==undefined?{authorizedMatches:event.authorizedMatches}:{}),
+    },'warn'),
   }));
   const semanticArtifacts=async(ids:string[],operationId?:string,mode?:'lifecycle')=>{
     const ready:string[]=[];
@@ -724,11 +747,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
-    if(settings.protocol!=='codex-app-server'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
+    if(settings.protocol!=='codex-app-server'&&settings.protocol!=='cli-plugin'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
     const budget=input?.modelBudget??queryModelBudget(settings.maxTokens,configService.current(conversationsConfigDomain).context);
     const capacity=settings.protocol==='codex-app-server'
       ?codexContextCapacity(input?.modelOverride??settings.model,budget.contextWindowSource==='configured'?budget.contextWindow:undefined)
-      :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
+      :settings.protocol==='cli-plugin'
+        ?(()=>{const contextWindow=budget.contextWindowSource==='conservative'?Math.max(budget.contextWindow,131_072):budget.contextWindow;return {contextWindow,maxOutputTokens:budget.maxTokens};})()
+        :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
     return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
   });
   late.assistantFollowup=assistantFollowup;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -63,8 +63,14 @@ if (toolsIdx < 0 || args[toolsIdx + 1] !== '') {
   console.error('Expected --tools "" for query mode');
   process.exit(2);
 }
-if (!args.includes('--strict-mcp-config') || !args.includes('--no-session-persistence')) {
+if (!args.includes('--strict-mcp-config') || !args.includes('--setting-sources')) {
   console.error('Expected strict isolation flags');
+  process.exit(2);
+}
+const sysIdx = args.indexOf('--system-prompt');
+const sysPrompt = sysIdx >= 0 ? args[sysIdx + 1] : '';
+if (!sysPrompt.includes('"citationIds"') || !sysPrompt.includes('"additionalProperties":false')) {
+  console.error('Expected serialized outputSchema in --system-prompt');
   process.exit(2);
 }
 const mcpIdx = args.indexOf('--mcp-config');
@@ -158,6 +164,102 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
   assert.equal(driver.capabilities.tools, true);
   assert.equal(driver.capabilities.images, true);
   assert.equal(driver.capabilities.importWorkspace, true);
+  assert.equal(driver.capabilities.resumeRepair, true);
+  assert.equal(typeof driver.cleanupSession, 'function');
+
+  // Verify buildInvocation embeds serialized outputSchema, passes --resume when requested,
+  // and cleanupSession removes only the targeted session files (leaving sibling sessions intact).
+  const cfgRoot = mkdtempSync(join(tmpdir(), 'mote-qoder-cfg-'));
+  const sessionWs = mkdtempSync(join(tmpdir(), 'mote-qoder-ws-'));
+  try {
+    const schema = {type: 'object', properties: {answer: {type: 'string'}, citationIds: {type: 'array'}}, required: ['answer', 'citationIds'], additionalProperties: false};
+    const initialSpec = await driver.buildInvocation({
+      mode: 'query',
+      model: 'efficient',
+      systemPrompt: 'Base prompt',
+      prompt: 'Initial prompt',
+      outputSchema: schema,
+      cwd: sessionWs,
+      tempRoot: cfgRoot,
+      configDir: cfgRoot,
+      sessionId: 'sess-clean-1',
+      configuration: {executable: 'qodercli', configDir: cfgRoot},
+    });
+    const sidArgIdx = initialSpec.args.indexOf('--session-id');
+    assert.ok(sidArgIdx >= 0);
+    assert.equal(initialSpec.args[sidArgIdx + 1], 'sess-clean-1');
+    assert.equal(initialSpec.args.includes('--resume'), false);
+
+    const spec = await driver.buildInvocation({
+      mode: 'query',
+      model: 'efficient',
+      systemPrompt: 'Base prompt',
+      prompt: 'Repair prompt',
+      outputSchema: schema,
+      cwd: sessionWs,
+      tempRoot: cfgRoot,
+      configDir: cfgRoot,
+      resumeSessionId: 'sess-clean-1',
+      configuration: {executable: 'qodercli', configDir: cfgRoot},
+    });
+    const sysArgIdx = spec.args.indexOf('--system-prompt');
+    assert.ok(sysArgIdx >= 0);
+    assert.ok(spec.args[sysArgIdx + 1].includes(JSON.stringify(schema)));
+    const resumeArgIdx = spec.args.indexOf('--resume');
+    assert.ok(resumeArgIdx >= 0);
+    assert.equal(spec.args[resumeArgIdx + 1], 'sess-clean-1');
+    assert.equal(spec.args.includes('--no-session-persistence'), false);
+
+    const encodeProject = module.encodeQoderProjectDir as (cwd: string) => string;
+    const projectDir = join(cfgRoot, 'projects', encodeProject(sessionWs));
+    mkdirSync(join(projectDir, 'sess-clean-1'), {recursive: true});
+    writeFileSync(join(projectDir, 'sess-clean-1.jsonl'), '{"type":"system"}\n');
+    writeFileSync(join(projectDir, 'sibling-session.jsonl'), '{"keep":true}\n');
+    mkdirSync(join(cfgRoot, 'session-env', 'sess-clean-1'), {recursive: true});
+
+    // Foreign personal Qoder project containing the same sessionId must NEVER be touched.
+    const foreignProject = join(cfgRoot, 'projects', '-Users-owner-personal-repo');
+    mkdirSync(join(foreignProject, 'foreign-only'), {recursive: true});
+    writeFileSync(join(foreignProject, 'foreign-only.jsonl'), '{"foreign":true}\n');
+
+    await driver.cleanupSession?.({sessionId: 'sess-clean-1', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+    assert.equal(existsSync(join(projectDir, 'sess-clean-1.jsonl')), false);
+    assert.equal(existsSync(join(projectDir, 'sess-clean-1')), false);
+    assert.equal(existsSync(join(cfgRoot, 'session-env', 'sess-clean-1')), false);
+    assert.equal(existsSync(join(projectDir, 'sibling-session.jsonl')), true, 'cleanup must never delete sibling sessions');
+
+    await driver.cleanupSession?.({sessionId: 'foreign-only', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+    assert.equal(existsSync(join(foreignProject, 'foreign-only.jsonl')), true, 'cleanup must never scan or delete foreign projects');
+
+    // Path traversal sessionIds must be ignored.
+    const escapeSentinel = join(cfgRoot, 'escape.jsonl');
+    writeFileSync(escapeSentinel, 'keep');
+    await driver.cleanupSession?.({sessionId: '../../escape', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+    assert.equal(existsSync(escapeSentinel), true);
+
+    // Symlinked session directory or symlinked project directory must never be followed.
+    const outsideTarget = mkdtempSync(join(tmpdir(), 'mote-qoder-outside-'));
+    try {
+      const outsideSentinel = join(outsideTarget, 'keep.txt');
+      writeFileSync(outsideSentinel, 'do-not-delete');
+      symlinkSync(outsideTarget, join(projectDir, 'symlink-sess'));
+      await driver.cleanupSession?.({sessionId: 'symlink-sess', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+      assert.equal(existsSync(outsideSentinel), true, 'cleanup must never recursively delete through symlinked session dir');
+      rmSync(join(projectDir, 'symlink-sess'), {force: true});
+
+      await driver.cleanupSession?.({sessionId: 'sibling-session', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+      assert.equal(existsSync(projectDir), false, 'empty project dir is removed once its last session is cleaned');
+
+      symlinkSync(outsideTarget, projectDir);
+      await driver.cleanupSession?.({sessionId: 'keep', cwd: sessionWs, configuration: {configDir: cfgRoot}});
+      assert.equal(existsSync(outsideSentinel), true, 'cleanup must never follow symlinked project directory');
+    } finally {
+      rmSync(outsideTarget, {recursive: true, force: true});
+    }
+  } finally {
+    rmSync(cfgRoot, {recursive: true, force: true});
+    rmSync(sessionWs, {recursive: true, force: true});
+  }
 
   const parseModels = module.parseQoderModelsOutput as (text: string) => {id: string; name: string}[];
   const parsedText = parseModels('Available models:\n  * efficient   Economical tier\n  auto        Default routing\n  qwen3-coder-plus  Custom');

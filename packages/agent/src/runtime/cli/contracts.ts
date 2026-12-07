@@ -38,6 +38,8 @@ export interface CliInvocationRequest {
   readonly configDir: string;
   /** Present in query mode; omitted in import mode (import writes only to workspace). */
   readonly mcp?: CliMcpBridgeTarget;
+  /** Optional Host-assigned session ID for the initial turn when resumeRepair is supported. */
+  readonly sessionId?: string;
   /** Present on repair turns when the driver supports same-session resume. */
   readonly resumeSessionId?: string;
   readonly configuration: Readonly<Record<string, string | number | boolean>>;
@@ -74,6 +76,12 @@ export interface CliFinalOutput {
   readonly error?: Extract<CliStreamEvent, {type: 'error'}>;
 }
 
+export interface CliSessionCleanupContext {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly configuration: Readonly<Record<string, string | number | boolean>>;
+}
+
 export interface CliRuntimeDriverCapabilities {
   readonly tools: boolean;
   readonly images: boolean;
@@ -98,6 +106,8 @@ export interface CliRuntimeDriver {
   buildInvocation(request: CliInvocationRequest): CliInvocationSpec | Promise<CliInvocationSpec>;
   parseStdoutLine?(line: string): readonly CliStreamEvent[] | CliStreamEvent | undefined;
   parseFinalOutput?(stdout: string, stderr: string, exitCode: number | null): CliFinalOutput | undefined;
+  /** Optional cleanup hook invoked when a run closes so persisted repair sessions do not linger on disk. */
+  cleanupSession?(context: CliSessionCleanupContext): void | Promise<void>;
 }
 
 /** Host-owned live activation of one installed CLI runtime plugin instance. */
@@ -131,5 +141,6 @@ export function validateCliRuntimeDriver(input: unknown): CliRuntimeDriver {
   if (value.listModels !== undefined && typeof value.listModels !== 'function') throw new Error('CLI runtime driver listModels must be a function');
   if (value.parseStdoutLine !== undefined && typeof value.parseStdoutLine !== 'function') throw new Error('CLI runtime driver parseStdoutLine must be a function');
   if (value.parseFinalOutput !== undefined && typeof value.parseFinalOutput !== 'function') throw new Error('CLI runtime driver parseFinalOutput must be a function');
+  if (value.cleanupSession !== undefined && typeof value.cleanupSession !== 'function') throw new Error('CLI runtime driver cleanupSession must be a function');
   return value as CliRuntimeDriver;
 }

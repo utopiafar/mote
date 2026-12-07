@@ -2,17 +2,18 @@ import type {CaptureInput} from '@mote/shared';
 import {screenImageSource} from './image-inputs.js';
 import type {MaterialMemoryWork} from './material-memory-work.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
-import {uiPageCaptureSource} from './capture-memory-source.js';
+import {noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
 
-export {uiPageCaptureSource} from './capture-memory-source.js';
+export {noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
 
 /** Capture receipts share the source Memory queue. Only fresh durable intake
  * grants work; retries, portable restore and organizer rebuilds never do. */
 export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,onOriginal?:(input:CaptureInput)=>void){
   const receive=(input:CaptureInput)=>{
     onOriginal?.(input);
-    const sourceId=input.imageBase64?screenImageSource(input.deviceId,sha256):
-      input.source==='ui_page'&&input.metadata?.uiPage?.version===3?uiPageCaptureSource(input.deviceId):undefined;
+    const sourceId=(input.imageBase64||(input.source==='screen'&&Boolean(input.ocrText.trim())))?screenImageSource(input.deviceId,sha256):
+      input.source==='ui_page'&&input.metadata?.uiPage?.version===3?uiPageCaptureSource(input.deviceId):
+      input.source==='note'&&!input.provenance?noteCaptureSource(input.deviceId):undefined;
     if(!sourceId)return;
     const db=store.db,now=new Date().toISOString();
     if(!db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId)){

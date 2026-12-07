@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConfigStore, defaultConfig } from '../src/config';
 import { QueueStorage, StorageCommitUncertainError } from '../src/queue-storage';
 import { DurableQueue } from '../src/queue';
+import { QUEUE_DB_FILENAME } from '../src/queue-db';
 import { event, image } from './fixtures';
 
 let root: string;
@@ -27,16 +29,18 @@ async function fixture() {
 }
 describe('capture storage transactions with generated queue data', () => {
   it('moves complete queue, pending captures/retries/binding/checkpoint and preserves identity across restart/default restore', async () => {
-    const f = await fixture(), before = await f.queue.exportArchive();
-    const binding = await readFile(join(f.source, 'connection-binding.json')), checkpoint = await readFile(join(f.source, 'sync-checkpoint.json'));
+    const f = await fixture(), before = await f.queue.exportArchive(), beforeStats = f.queue.stats();
+    const binding = await readFile(join(f.source, 'connection-binding.json'));
     await f.queue.relocate(f.target, f.storage, f.commit, f.selected);
     expect(await f.selected()).toBe(f.target); expect(f.queue.directory).toBe(f.target); expect(await f.queue.exportArchive()).toEqual(before);
-    expect(await readFile(join(f.target, 'connection-binding.json'))).toEqual(binding); expect(await readFile(join(f.target, 'sync-checkpoint.json'))).toEqual(checkpoint);
+    expect(await readFile(join(f.target, 'connection-binding.json'))).toEqual(binding);
+    expect(f.queue.stats().lastUploadAt).toBe(beforeStats.lastUploadAt);
     await expect(stat(f.source)).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await stat(f.target)).mode & 0o777).toBe(0o700);
-    for (const name of await readdir(join(f.target, 'events'))) expect((await stat(join(f.target, 'events', name))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(f.target, QUEUE_DB_FILENAME))).mode & 0o777).toBe(0o600);
     const reopened = new QueueStorage(f.profile, 'test', f.config.deviceId); const queue = new DurableQueue(await reopened.open(f.target), f.config); await queue.initialize(); await reopened.recover(queue.directory);
     expect(await queue.exportArchive()).toEqual(before);
+    expect(queue.stats().lastUploadAt).toBe(beforeStats.lastUploadAt);
     await queue.relocate(f.source, reopened, () => f.store.save(f.config), f.selected);
     expect(await f.selected()).toBe(f.source); expect(queue.directory).toBe(f.source); expect(await queue.exportArchive()).toEqual(before);
   });
@@ -75,7 +79,11 @@ describe('capture storage transactions with generated queue data', () => {
     const write = f.queue.enqueue(another, image).then(() => { written = true; });
     const read = f.queue.imageForBrowser(event().id); await new Promise(resolve => setTimeout(resolve, 20)); expect(written).toBe(false);
     release(); await moving; await write; expect(await read).toEqual(image);
-    expect(JSON.parse(await readFile(join(f.target, 'events', `${another.id}.json`), 'utf8')).event.id).toBe(another.id);
+    const targetDb = new DatabaseSync(join(f.target, QUEUE_DB_FILENAME), { readOnly: true });
+    try {
+      const row = targetDb.prepare('SELECT id FROM records WHERE id = ?').get(another.id) as { id: string } | undefined;
+      expect(row?.id).toBe(another.id);
+    } finally { targetDb.close(); }
     await expect(stat(f.source)).rejects.toMatchObject({ code: 'ENOENT' });
   });
   it('rejects occupied paths, nested queues, symlinks and other profile ownership', async () => {
@@ -86,7 +94,7 @@ describe('capture storage transactions with generated queue data', () => {
     await expect(f.storage.candidate(link, f.source)).rejects.toThrow('符号链接');
     const foreign = new QueueStorage(join(root, 'other-profile'), 'other', f.config.deviceId);
     await expect(foreign.open(f.source)).rejects.toThrow('不匹配');
-    await symlink(join(f.profile, 'config.json'), join(f.source, 'events', 'unsafe.json'));
+    await symlink(join(f.profile, 'config.json'), join(f.source, 'blobs', 'unsafe.jpg'));
     await expect(f.queue.relocate(join(f.external, 'another'), f.storage, f.commit, f.selected)).rejects.toThrow('符号链接');
   });
   it('does not recreate unavailable external storage during checkpoint, binding or enqueue, and resumes after reconnect', async () => {

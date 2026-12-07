@@ -32,7 +32,7 @@ const { randomUUID } = require('node:crypto');
     const beforeDraft = await readFile(join(directory, 'notes/draft.json'));
     await mkdir(join(directory, 'models')); const modelFixture = Buffer.from('generated untouched model placeholder'); await writeFile(join(directory, 'models/model.fixture'), modelFixture);
     const store = new current.ConfigStore(directory, secrets), migrated = await store.load();
-    assert.deepEqual(migrated.defaultCollection, {duration:true,screenshots:false,structured:false}); assert.deepEqual(migrated.appCollectionRules, config.appCollectionRules); assert.equal(migrated.metadataEnabled, true);
+    assert.deepEqual(migrated.defaultCollection, {duration:true,screenshots:true,structured:true}); assert.deepEqual(migrated.appCollectionRules, config.appCollectionRules); assert.equal(migrated.metadataEnabled, true);
     assert.equal(migrated.deviceId, config.deviceId); assert.equal(migrated.token, config.token); assert.deepEqual(migrated.masks, config.masks); assert.deepEqual(migrated.appCollectionRules, config.appCollectionRules);
     assert.deepEqual(collectionForApp('dev.generated.private', migrated), {duration:false,screenshots:false,structured:false});
     const queue = new DurableQueue(join(directory, 'queue'), migrated); await queue.initialize(); assert.deepEqual(normalize(await queue.exportArchive()), beforeArchive); for (const [id, bytes] of beforeEventBytes) assert.deepEqual(await readFile(join(directory, 'queue/events', id + '.json')), bytes);

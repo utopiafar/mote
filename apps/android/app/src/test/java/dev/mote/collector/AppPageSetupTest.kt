@@ -81,4 +81,17 @@ class AppPageSetupTest {
         assertTrue(AppCapturePresentation.matching(configured, "").isEmpty())
         assertEquals(AppCollectionMode.STRUCTURED, state.collection.defaultMode)
     }
+    @Test fun layer2FallbackCoversUnruledAppsAndWildcardRulesMatchMinorUpgrades() {
+        val appWithoutRules = AppCapturePresentation.App("generated.chat", "Chat", "8.0.51")
+        val state = AppCapturePresentation.Snapshot(AppCollectionRules(AppCollectionMode.STRUCTURED, emptyMap()), emptySet(), "[]", false, false)
+        assertFalse("unruled app uses Layer-2 semantic fallback in accessibility mode",
+            AppCapturePresentation.needsAttention(state, appWithoutRules, emptyList()))
+        assertTrue("projection mode still warns because accessibility structured capture is unavailable",
+            AppCapturePresentation.needsAttention(state.copy(projection = true), appWithoutRules, emptyList()))
+
+        val wildcardRule = article("generated.reader", "1.*")
+        assertEquals(1, AppPageSetup.adapters(wildcardRule, "generated.reader", "1.3").size)
+        assertEquals(1, AppPageSetup.adapters(wildcardRule, "generated.reader", "1.99.2").size)
+        assertTrue(AppPageSetup.adapters(wildcardRule, "generated.reader", "2.0").isEmpty())
+    }
 }

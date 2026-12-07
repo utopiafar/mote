@@ -35,8 +35,14 @@ export function snapshotHostEvidence(source: HostEvidenceSnapshot): HostEvidence
 /** The single parse -> coverage restoration -> domain validation pipeline. */
 async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId: string; includeReadRanges?: boolean}): Promise<AgentAnswer> {
   const evidence = snapshotHostEvidence(input.evidence);
+  const allowObjectStructuredAnswer =
+    Boolean(input.policy.structuredAnswer) ||
+    input.policy.responseMode === 'memory-extraction' ||
+    input.policy.responseMode === 'calendar-extraction' ||
+    (input.policy.responseMode === 'other' && Boolean(input.policy.validateOutput));
   const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),selectChatMemory:input.policy.selectChatMemory===true,
-    allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput)});
+    allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput),
+    allowObjectStructuredAnswer});
   const result: AgentAnswer = {
     ...parsed,
     answer: restoreMemoryCoverageKeys(parsed.answer, input.policy.taskContext),

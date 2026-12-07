@@ -10,7 +10,7 @@
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -b --stopBuildOnErrors && node scripts/build.mjs",
     "typecheck": "tsc -b tsconfig.check.json --stopBuildOnErrors",
     "test": "vitest run --maxWorkers=2 --testTimeout=15000",
-    "test:release": "npm run test -- --exclude test/chrome-central.test.ts && npm run test -- --no-file-parallelism test/chrome-central.test.ts",
+    "test:release": "npm run test",
     "test:fixture": "npm run build && electron scripts/fixture-smoke.cjs",
     "test:profiles": "npm run build && node scripts/test-profiles.mjs",
     "test:ui": "npm run build && electron scripts/ui-smoke.cjs && electron scripts/sync-history-smoke.cjs",
@@ -68,10 +68,6 @@
       {
         "from": "resources/zh_CN.lproj",
         "to": "zh_CN.lproj"
-      },
-      {
-        "from": "chrome-extension",
-        "to": "chrome-extension"
       }
     ],
     "mac": {
@@ -83,7 +79,8 @@
       ],
       "hardenedRuntime": true,
       "extendInfo": {
-        "NSScreenCaptureUsageDescription": "Mote records screenshots only while you enable capture, applies your privacy filters locally, then uploads them to your own central node. The microphone and system-audio permission is also used only while you start a meeting recording.",
+        "NSScreenCaptureUsageDescription": "Mote records screenshots only while you enable capture, applies your privacy filters locally, then uploads them to your own central node. On macOS 13.3–14.1, system-audio meeting capture also uses this permission.",
+        "NSAudioCaptureUsageDescription": "Mote captures system audio locally only while you explicitly start a meeting recording, applies your app exclusion rules dynamically to active audio processes, and uploads the finished meeting audio to your own central node for transcription.",
         "NSMicrophoneUsageDescription": "Mote records the microphone only while you explicitly start a local meeting recording. The audio stays on this Mac until you end the meeting and is then uploaded to your own central node for transcription.",
         "NSCalendarsUsageDescription": "Read selected calendars for personal context. With your explicit authorization, create, update or cancel events only within the authorized device, existing calendars and source scope; mark completion in Mote and retain Mote source references. Actions outside that scope require explicit confirmation.",
         "NSCalendarsFullAccessUsageDescription": "Read selected calendars for personal context. With your explicit authorization, create, update or cancel events only within the authorized device, existing calendars and source scope; mark completion in Mote and retain Mote source references. Actions outside that scope require explicit confirmation.",

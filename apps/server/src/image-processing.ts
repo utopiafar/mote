@@ -2,7 +2,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {ProviderFailure,fileProcessingSchema,transcriptSchema,unknownAttributionContext,type CaptureRecord,type Transcript,type ProcessingService} from '@mote/shared';
+import {ProviderFailure,captureOcrState,fileProcessingSchema,transcriptSchema,unknownAttributionContext,type CaptureRecord,type Transcript,type ProcessingService} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {FileProcessing} from './file-processing.js';
@@ -326,6 +326,52 @@ export class ImageProcessing {
     const understandingFingerprint=this.pinnedUnderstanding(row)??currentUnderstanding;
     for(const obsolete of db.prepare('SELECT kind FROM perception_jobs WHERE capture_id=?').all(row.capture_id))if(!plan.steps.some(s=>s.name===obsolete.kind))db.prepare("UPDATE perception_jobs SET state='cancelled',error='not_scheduled' WHERE capture_id=? AND kind=?").run(row.capture_id,obsolete.kind);
     for(const stage of plan.steps){
+     if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.generation===0){
+      const captureRow=db.prepare('SELECT json FROM captures WHERE id=?').get(row.capture_id);
+      const captureJson=captureRow?JSON.parse(String(captureRow.json)):undefined;
+      if(captureJson&&captureOcrState(captureJson).status==='completed'){
+       const rawText=typeof captureJson.ocrText==='string'?captureJson.ocrText.trim().slice(0,100000):'';
+       const segments:Transcript['segments']=[];
+       if(rawText){
+        const maxSeg=8000;
+        let offset=0;
+        while(offset<rawText.length){
+         let end=Math.min(offset+maxSeg,rawText.length);
+         if(end<rawText.length){
+          const nl=rawText.lastIndexOf('\n',end);
+          if(nl>offset)end=nl;
+         }
+         const chunk=rawText.slice(offset,end).trim();
+         if(chunk)segments.push({startMs:0,endMs:0,text:chunk});
+         offset=end;
+         while(offset<rawText.length&&(rawText[offset]==='\n'||rawText[offset]==='\r'))offset++;
+        }
+       }
+       const transcript=transcriptSchema.parse({durationMs:0,coverage:'full',segments});
+       const canonicalText=transcript.segments.map(s=>s.text).join('\n');
+       const clientFingerprint=sha256(JSON.stringify(['client-ocr',row.hash,row.mime,row.revision,stage.name,canonicalText]));
+       const existing=this.product(row.capture_id,stage.name);
+       const existingInput=existing?(()=>{try{return JSON.parse(String(existing.json)).input;}catch{return undefined;}})():undefined;
+       const productCurrent=Boolean(existing&&existing.fingerprint===clientFingerprint&&existingInput?.captureId===row.capture_id&&existingInput?.hash===row.hash&&existingInput?.revision===row.revision&&existingInput?.mimeType===row.mime);
+       if(!productCurrent){
+        const productId=randomUUID(),generatedAt=captureJson.ocr?.updatedAt??new Date().toISOString();
+        const json=JSON.stringify({payload:transcript,kind:'ocr',source:'client',generatedAt,input:{captureId:row.capture_id,hash:row.hash,mimeType:row.mime,revision:row.revision}});
+        const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
+        try{
+         db.prepare('UPDATE image_products SET current=0 WHERE capture_id=? AND name=?').run(row.capture_id,stage.name);
+         db.prepare('INSERT INTO image_products(id,capture_id,name,kind,fingerprint,json) VALUES(?,?,?,?,?,?)').run(productId,row.capture_id,stage.name,'ocr',clientFingerprint,json);
+         this.store.savePerception(row.capture_id,'ocr',{id:randomUUID(),fingerprint:clientFingerprint,text:canonicalText,transcript,inputHash:row.hash,engine:'client',engineVersion:'2',configRevision:this.settings().providerRevision,generatedAt},false);
+         this.store.invalidateConversationAnswers([row.capture_id]);
+         db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible,error) VALUES(?,?,'succeeded',?,1,NULL) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,stage.name,Date.now());
+         db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(row.capture_id,'upsert',new Date().toISOString());
+         if(own)db.exec('COMMIT');
+        }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+       }else{
+        db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible,error) VALUES(?,?,'succeeded',?,1,NULL) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,stage.name,Date.now());
+       }
+       continue;
+      }
+     }
      if(stage.kind!=='ocr'&&this.semanticWithdrawn(row.capture_id)){db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,?,'cancelled',?,'attribution_context_changed') ON CONFLICT(capture_id,kind) DO UPDATE SET state='cancelled',error='attribution_context_changed'").run(row.capture_id,stage.name,Date.now());continue;}
      db.prepare("INSERT OR IGNORE INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible) VALUES(?,?,'waiting',?,1)").run(row.capture_id,stage.name,Date.now());
      const job=db.prepare('SELECT * FROM perception_jobs WHERE capture_id=? AND kind=?').get(row.capture_id,stage.name) as JobRow;
@@ -385,7 +431,15 @@ export class ImageProcessing {
   signal.throwIfAborted();assertCurrent();const cached=this.cachedOutput(step,row);if(cached)return cached;
   const plan=this.recipe(row),stage=this.processing.runtime.imageRecipes.get(step.input.stage as {id:string;version:string}),rawRecord=this.store.evidence([row.capture_id])[0];
   const record={...rawRecord,attributionContext:this.materials()?.contextForEvidence(rawRecord)??unknownAttributionContext()};
-  const dependencies=Object.fromEntries(plan.steps.find(s=>s.name===step.input.name)!.dependsOn.map(name=>[name,this.product(row.capture_id,name)?JSON.parse(String(this.product(row.capture_id,name)!.json)).payload:undefined]));
+  const dependencies=Object.fromEntries(plan.steps.find(s=>s.name===step.input.name)!.dependsOn.map(name=>{
+   const product=this.product(row.capture_id,name);
+   if(product)return [name,JSON.parse(String(product.json)).payload];
+   if(name==='ocr'&&rawRecord?.ocr?.status==='completed'){
+    const text=rawRecord.ocrText?.trim()??'';
+    return [name,{durationMs:0,coverage:'full',segments:text?[{startMs:0,endMs:0,text}]:[]} satisfies Transcript];
+   }
+   return [name,undefined];
+  }));
   let model:Record<string,unknown>|undefined;
   const guardedOriginal=()=>({async *[Symbol.asyncIterator](){const iterator=original.read()[Symbol.asyncIterator]();try{for(;;){signal.throwIfAborted();assertCurrent();const next=await iterator.next();if(next.done)return;signal.throwIfAborted();assertCurrent();yield next.value;}}finally{await iterator.return?.();}}});
   const readImage=async(input:Omit<import('@mote/shared').ImageReadInput,'id'>)=>{signal.throwIfAborted();assertCurrent();const bytes:Buffer[]=[];for await(const part of guardedOriginal())bytes.push(part);return imageOutput(Buffer.concat(bytes),original.mimeType,{...input,id:row.capture_id},()=>this.valid(step));};

@@ -81,7 +81,7 @@ export const recordMetadataSchema = z.object({
   observedAt: timestamp,
   collector: z.object({
     version: label.optional(),
-    method: z.enum(['accessibility', 'browser_dom', 'media_projection', 'screen_capture', 'media_session', 'notification_listener', 'manual', 'file', 'calendar', 'mcp', 'shortcuts', 'import']).optional(),
+    method: z.enum(['accessibility', 'browser_dom', 'media_projection', 'screen_capture', 'usage_stats', 'media_session', 'notification_listener', 'manual', 'file', 'calendar', 'mcp', 'shortcuts', 'import']).optional(),
   }).strict().optional(),
   device: z.object({
     osVersion: label.optional(), osBuild: label.optional(), manufacturer: label.optional(),
@@ -101,6 +101,10 @@ export const recordMetadataSchema = z.object({
     displayScale: z.number().positive().max(16).optional(), ocrEnabled: z.boolean().optional(),
     deduplication: z.object({mode: z.enum(['exact', 'conservative', 'balanced', 'aggressive']), duplicate: z.literal(true)}).strict().optional(),
     maskCount: z.number().int().min(0).max(200).optional(),
+    displayId: z.string().min(1).max(128).optional(),
+    browserUrl: z.string().max(4000).optional(),
+    trigger: z.enum(['app_activated', 'window_changed', 'fallback', 'manual']).optional(),
+    textSource: z.enum(['ax', 'ocr', 'ax_and_ocr', 'none']).optional(),
   }).strict().optional(),
   media: mediaMetadataSchema.optional(),
   notification: notificationEventSchema.optional(),

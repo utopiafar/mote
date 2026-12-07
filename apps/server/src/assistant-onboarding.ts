@@ -4,8 +4,8 @@ import type {QueryInput} from '@mote/agent';
 import {formatEvidenceRef,onboardingStartInputSchema,parseArtifactRef,parseEvidenceId,queryScopeSchema,
  type FileCoverage,type OnboardingCounts,type OnboardingStartInput,type OnboardingStartResult,type OnboardingState,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import type {AssistantCards} from './assistant-cards.js';
-import {activityUpdate,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,indexedAssistantWorkEvidence,
- isVerifiedCodingNextStepRequest,readAssistantCardOutput,selectAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
+import {activityUpdate,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,containsExactAssistantQuote,indexedAssistantWorkEvidence,
+ isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantOriginalQuote,selectAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
 import {AssistantUnderstandingReader,workEvidenceForProducts} from './assistant-understanding.js';
 import {BackgroundModelAuthorization,type ModelConnection} from './background-model-authorization.js';
 import type {BatchProcessing} from './batch-processing.js';
@@ -284,7 +284,7 @@ export class AssistantOnboarding {
    assistantCardQuoteIssue(activities,input.originals);
   if(quoteIssue)return quoteIssue;
   if(input.workEvidence?.length&&activities.some(proposal=>proposal.evidence.some(proof=>
-   !input.workEvidence!.some(work=>proof.id===work.id&&proof.offset===work.offset&&proof.quote===work.quote))))
+   !containsAssistantQuote(input.workEvidence!,proof))))
    return 'For activities, use evidence:[{"workEvidenceIndex":0}] with the actual index of a supporting workEvidence entry.';
  }
  private cancelAnalysis(id:string,batch:BatchProcessing){
@@ -466,23 +466,24 @@ export class AssistantOnboarding {
      if(related.some(card=>card?.suppressed)||existing?.suppressed)continue;
      if(destination==='feed'&&!existing&&proposal.update==='detail')continue;
      const kind=existing?.kind??(destination==='feed'?'activity':proposal.action==='confirm'?'question':'suggestion');
-     const proofs=proposal.codingNextStep?[...proposal.evidence,proposal.codingNextStep.request]:proposal.evidence;
-     const records=new Map(this.reader.memories.readCurrentEvidence(proofs.map(proof=>proof.id)).map(record=>[record.id,record]));
+     const resolvedEvidence=proposal.evidence.map(proof=>resolveAssistantOriginalQuote(input.originals,proof));
+     const coding=proposal.codingNextStep;
+     const exactCodingRequest=coding&&containsExactAssistantQuote(input.originals,coding.request)?coding.request:undefined;
+     const proofs=coding?[...resolvedEvidence,exactCodingRequest]:resolvedEvidence;
+     const records=new Map(this.reader.memories.readCurrentEvidence(proofs.flatMap(proof=>proof?[proof.id]:[])).map(record=>[record.id,record]));
      for(const proof of proofs){
-      const offered=containsAssistantQuote(input.originals,proof);
-      if(!offered||records.get(proof.id)?.ocrText.slice(proof.offset,proof.offset+proof.quote.length)!==proof.quote)
+      if(!proof||records.get(proof.id)?.ocrText.slice(proof.offset,proof.offset+proof.quote.length)!==proof.quote)
        throw new StoreError('Onboarding quotation is no longer current',409);
      }
-     const coding=proposal.codingNextStep;
-     if(destination==='idea'&&proposal.action!=='resolve'&&proposal.evidence.some(proof=>records.get(proof.id)?.provenance?.document?.coding)){
+     if(destination==='idea'&&proposal.action!=='resolve'&&resolvedEvidence.some(proof=>records.get(proof!.id)?.provenance?.document?.coding)){
       const request=coding&&records.get(coding.request.id),material=this.materials.get(ref);
       if(!coding||!material||!isVerifiedCodingNextStepRequest(request,coding,proposal.action))continue;
       const parent=this.materials.codingContext(material);
-      if(parent?!containsAssistantQuote(parent.requests,coding.request):
+      if(parent?!containsExactAssistantQuote(parent.requests,coding.request):
         this.materials.isCodingChild(material)||request!.provenance?.externalId!==material.origin.externalId)continue;
      }
      const id=existing?.id??randomUUID(),existingCard=existing&&outputs.cards.get(existing.id,input.scope);
-     const {evidence,codingNextStep}=withCodingRequestEvidence(proposal.evidence,coding);
+     const {evidence,codingNextStep}=withCodingRequestEvidence(resolvedEvidence as Original[],coding);
      outputs.cards.publish({id,kind,matterId:existingCard?.matterId??null,version:`onboarding:${taskId}:${destination}:${index}`,
       state:proposal.action==='resolve'?'resolved':'open',title:proposal.title,body:proposal.body+'\n\n'+proposal.reason,evidence,
       ...(destination==='feed'?{activity:activityUpdate(records.get(evidence[0]!.id)!,evidence[0]!,proposal.update??'milestone')}:{}),

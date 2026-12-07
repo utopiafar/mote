@@ -1,8 +1,8 @@
 import {execFile} from 'node:child_process';
-import {existsSync} from 'node:fs';
-import {writeFile} from 'node:fs/promises';
+import {existsSync, realpathSync} from 'node:fs';
+import {lstat, rm, rmdir, unlink, writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {join} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import {promisify} from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -29,6 +29,20 @@ const FALLBACK_TIERS = Object.freeze([
 
 const ANSI_PATTERN = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function encodeQoderProjectDir(cwd) {
+  return String(cwd).replace(/[^A-Za-z0-9-]/g, '-');
+}
+
+function resolveQoderConfigRoot(configuration) {
+  const dir = typeof configuration?.configDir === 'string' ? configuration.configDir.trim() : '';
+  if (dir) {
+    if (/[\0\r\n]/.test(dir)) throw new Error('Invalid qodercli configDir');
+    return dir;
+  }
+  return join(homedir(), '.qoder');
+}
 
 function cleanText(raw) {
   return String(raw ?? '').replace(ANSI_PATTERN, '').trim();
@@ -290,7 +304,7 @@ export const cliRuntimeDriver = Object.freeze({
     tools: true,
     images: true,
     importWorkspace: true,
-    resumeRepair: false,
+    resumeRepair: true,
     reasoningEfforts: Object.freeze(['auto', 'off', 'low', 'medium', 'high']),
   }),
 
@@ -355,7 +369,6 @@ export const cliRuntimeDriver = Object.freeze({
       ...configDirArgs(request.configuration),
       '-p',
       '-o', 'stream-json',
-      '--no-session-persistence',
       '--setting-sources', '',
       '--settings', JSON.stringify({autoMemoryEnabled: false}),
       '--permission-mode', 'bypass_permissions',
@@ -363,6 +376,18 @@ export const cliRuntimeDriver = Object.freeze({
       '-w', request.cwd,
       '-m', request.model,
     ];
+
+    if (request.resumeSessionId !== undefined) {
+      if (typeof request.resumeSessionId !== 'string' || !SESSION_ID_PATTERN.test(request.resumeSessionId)) {
+        throw new Error('Invalid qodercli resumeSessionId');
+      }
+      args.push('--resume', request.resumeSessionId);
+    } else if (request.sessionId !== undefined) {
+      if (typeof request.sessionId !== 'string' || !SESSION_ID_PATTERN.test(request.sessionId)) {
+        throw new Error('Invalid qodercli sessionId');
+      }
+      args.push('--session-id', request.sessionId);
+    }
 
     if (request.reasoningEffort === 'off') {
       args.push('--thinking', 'disabled');
@@ -376,7 +401,7 @@ export const cliRuntimeDriver = Object.freeze({
 
     let systemPrompt = request.systemPrompt;
     if (request.outputSchema) {
-      systemPrompt += '\n\nReturn ONLY one valid JSON object matching the required output schema, with no surrounding Markdown fences or extra prose.';
+      systemPrompt += `\n\nReturn ONLY one valid JSON object matching this exact JSON Schema (with no surrounding Markdown fences or extra prose):\n${JSON.stringify(request.outputSchema)}`;
     }
     if (systemPrompt.trim()) {
       args.push('--system-prompt', systemPrompt);
@@ -447,6 +472,72 @@ export const cliRuntimeDriver = Object.freeze({
       }
     }
     return undefined;
+  },
+
+  async cleanupSession({sessionId, cwd, configuration}) {
+    if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return;
+    if (typeof cwd !== 'string' || !cwd.trim()) return;
+    const qoderRoot = resolveQoderConfigRoot(configuration);
+    const safeLstat = async (targetPath) => {
+      try { return await lstat(targetPath); } catch { return undefined; }
+    };
+    const isRealDir = async (targetPath) => {
+      const st = await safeLstat(targetPath);
+      return Boolean(st && st.isDirectory() && !st.isSymbolicLink());
+    };
+    const isRealFile = async (targetPath) => {
+      const st = await safeLstat(targetPath);
+      return Boolean(st && st.isFile() && !st.isSymbolicLink());
+    };
+
+    // Never follow symlinks when deleting session-env artifacts.
+    const sessionEnvRoot = join(qoderRoot, 'session-env');
+    if (await isRealDir(sessionEnvRoot)) {
+      const envTarget = join(sessionEnvRoot, sessionId);
+      if (dirname(envTarget) === sessionEnvRoot && basename(envTarget) === sessionId) {
+        const st = await safeLstat(envTarget);
+        if (st && !st.isSymbolicLink()) {
+          if (st.isDirectory()) await rm(envTarget, {recursive: true, force: true}).catch(() => {});
+          else if (st.isFile()) await unlink(envTarget).catch(() => {});
+        }
+      }
+    }
+
+    // Strictly confine project session cleanup to this run's own cwd-encoded
+    // project directory. Never scan or touch foreign personal Qoder projects,
+    // and never follow symlinked ancestor or target paths.
+    const projectsRoot = join(qoderRoot, 'projects');
+    if (!(await isRealDir(projectsRoot))) return;
+
+    const encodedCandidates = new Set();
+    try { encodedCandidates.add(encodeQoderProjectDir(realpathSync(cwd))); } catch { /* cwd may already be removed */ }
+    encodedCandidates.add(encodeQoderProjectDir(cwd));
+
+    for (const encoded of encodedCandidates) {
+      if (!encoded || encoded === '.' || encoded === '..' || /[/\\]/.test(encoded)) continue;
+      const projectDir = join(projectsRoot, encoded);
+      if (dirname(projectDir) !== projectsRoot || basename(projectDir) !== encoded) continue;
+      if (!(await isRealDir(projectDir))) continue;
+
+      const jsonlPath = join(projectDir, `${sessionId}.jsonl`);
+      const dirPath = join(projectDir, sessionId);
+      if (dirname(jsonlPath) !== projectDir || dirname(dirPath) !== projectDir) continue;
+
+      let touched = false;
+      if (await isRealFile(jsonlPath)) {
+        await unlink(jsonlPath).catch(() => {});
+        touched = true;
+      }
+      if (await isRealDir(dirPath)) {
+        await rm(dirPath, {recursive: true, force: true}).catch(() => {});
+        touched = true;
+      }
+      if (touched) {
+        // Remove the project folder only when it has no remaining sessions.
+        await rmdir(projectDir).catch(() => {});
+        return;
+      }
+    }
   },
 });
 

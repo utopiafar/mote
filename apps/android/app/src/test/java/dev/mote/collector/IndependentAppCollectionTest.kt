@@ -58,14 +58,15 @@ class IndependentAppCollectionTest {
         assertEquals(AppCollectionMode.STRUCTURED, rules.selection(WindowSnapshot(setOf("generated.new"), "generated.new", true), emptySet()))
     }
 
-    @Test fun localOcrRequiresExplicitSelectionAndPortableConfigurationPreservesIt() {
+    @Test fun retiredLocalContentOcrIsNormalizedOffOnPortableImport() {
         val fresh = CollectorConfig(deviceName = "Generated phone")
         assertFalse(fresh.localContentOcr)
-        val selected = fresh.copy(localContentOcr = true, appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.OFF, "$app=structured").json())
+        val selected = fresh.copy(appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.OFF, "$app=structured").json())
         val exported = JSONObject(ConfigurationArchive.encode(selected))
         assertFalse(exported.getJSONObject("settings").has("enabled"))
+        exported.getJSONObject("settings").put("localContentOcr", true)
         val restored = ConfigurationArchive.decode(exported.toString(), fresh)
-        assertTrue(restored.localContentOcr)
+        assertFalse(restored.localContentOcr)
         assertEquals(AppCollectionMode.STRUCTURED, restored.collectionRules.apps[app])
         val settings = exported.getJSONObject("settings")
         settings.put("localContentOcr", "true")

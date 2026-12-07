@@ -3,8 +3,8 @@ import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,type AssistantRequestCapacity} from './assistant-request-budget.js';
-import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,indexedAssistantWorkEvidence,
- isVerifiedCodingNextStepRequest,readAssistantCardOutput,withAssistantCardOutput,withCodingRequestEvidence} from './assistant-card-output.js';
+import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsExactAssistantQuote,indexedAssistantWorkEvidence,
+ isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantOriginalQuote,resolveAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence,type AssistantCheckIssue} from './assistant-card-output.js';
 import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {AssistantCards,type AssistantCardPublication} from './assistant-cards.js';
 import {AssistantCommitments,commitmentProposalSchema} from './assistant-commitments.js';
@@ -57,21 +57,31 @@ const recordingProof=proof.partial({offset:true});
 const activityProposal=z.object({
  cardId:uuid.nullable(),title:cardProposal.shape.title,body:text,feed:cardProposal.shape.feed,
  update:z.enum(['milestone','detail']).default('milestone'),matterId:uuid.nullable().optional(),
- evidence:z.array(z.union([recordingProof,assistantWorkEvidenceRef,assistantActivityEvidenceRef])).min(1).max(3),
+ evidence:z.array(z.union([recordingProof,assistantWorkEvidenceRef,assistantActivityEvidenceRef])).min(1).max(20),
 }).strict();
 const recordingItemEvidence=z.union([recordingProof,assistantActivityEvidenceRef]);
 const recordingProgress=z.object({summary:z.string().trim().min(1).max(120),evidence:recordingItemEvidence}).strict();
 const recordingItemProposal=z.discriminatedUnion('action',[
- z.object({action:z.literal('new'),kind:z.enum(['plan','topic']),matterId:uuid.nullable(),
+ z.object({action:z.literal('new'),kind:z.enum(['plan','topic']),matterId:uuid.nullable().optional().default(null),
+  cardId:z.null().optional(),
   title:z.string().trim().min(1).max(500),body:text,dueText:z.string().trim().min(1).max(80).nullable().optional(),
   evidence:recordingItemEvidence,progress:recordingProgress.nullable().optional(),
+  reason:z.string().max(8000).nullable().optional(),
  }).strict(),
  z.object({action:z.enum(['update','resolve']),cardId:uuid,progress:recordingProgress,
   dueText:z.string().trim().min(1).max(80).nullable().optional(),
+  // Tolerate read-only fields models often mirror from the `new` or `cards` branch while
+  // still rejecting arbitrary unrecognized keys.
+  kind:z.enum(['plan','topic']).nullable().optional(),
+  matterId:uuid.nullable().optional(),
+  title:z.string().max(500).nullable().optional(),
+  body:z.string().max(8000).nullable().optional(),
+  reason:z.string().max(8000).nullable().optional(),
+  evidence:recordingItemEvidence.nullable().optional(),
  }).strict(),
 ]);
 const outputSchema=z.object({reason:text,cards:z.array(cardProposal).max(20),commitments:z.array(commitmentInterpretation.extend({commitmentId:uuid.nullable()})).max(20),
- recordingItems:z.array(recordingItemProposal).max(20).default([]),activities:z.array(activityProposal).max(6).default([])}).strict();
+ recordingItems:z.array(recordingItemProposal).max(20).default([]),activities:z.array(activityProposal).max(10).default([])}).strict();
 function parseOutput(answer:string){
  return readAssistantCardOutput(outputSchema,answer);
 }
@@ -146,8 +156,10 @@ Leave progress, accepted scope corrections, historical PR and deployment reports
 
 const RECORDING_ITEMS=`Return recordingItems for explicit personal next steps (kind "plan") and deferred open questions (kind "topic") in new recordings. Context recordings help identity only. Check the end if excerpts are incomplete. Use commitments for promises between identified people. With an unverified speaker, preserve uncertainty. For a new item use {action:"new",kind:"plan|topic",matterId:null,title,body,evidence:{evidenceIndex,quote},dueText?,progress?:{summary,evidence}}. Reuse the same Goals item by {action:"update|resolve",cardId,progress:{summary,evidence},dueText?}. Cite activityOriginals from a new recording using an exact substring, or a readable transcript {id,quote}. Preserve timing verbatim. Require a concrete step, decision or change of plan for update. Use resolve only if settled, completed or dropped. Repeated intent and older recorded context cannot replace known progress. Set dueText to null only if withdrawn. Use an offered matterId from topicMatters only when it matches. Keep progress summaries within 120 characters. Empty recordingItems is valid.`;
 
-const ACTIVITIES=`Return activities:[{cardId:null,update:"milestone|detail",matterId:null,title,body,feed:{category,subject,action,gist},evidence:[{evidenceIndex:0,quote:"exact substring"}]}]. Pick at most six decisions, results, important blockers or other meaningful changes worth seeing. Omit routine checks, usage logs, vague plans and repeated reports. Keep attribution and uncertainty; an Agent report proves that it reported the result.
-Group the same concrete work into one proposal. Reuse an offered activity cardId across sources when they establish the same work. Broad topics, same repo or timing alone are insufficient. Use "milestone" for changed status and "detail" for useful additional evidence on an existing card. Use an offered matterId only for the same existing Goals item. Labels and headline in the owner's language; subject, action and gist read as one line.
+const ACTIVITIES=`Return activities:[{cardId:null,update:"milestone|detail",matterId:null,title,body,feed:{category,subject,action,gist},evidence:[{evidenceIndex:0,quote:"exact substring"}]}]. Optimize for a quiet, theme-clustered owner feed — prefer fewer, higher-value cards over fragmented logs.
+For Coding sessions, omit routine checks, usage logs, automated review runs with no actionable defects, child/worker sub-task dispatches, and intermediate rework loops. Keep meaningful shipped outcomes, major product/architecture decisions, or unresolved high-severity blockers (such as P0/P1 findings) by grouping related sessions in the same repository workstream into ONE ongoing theme-level card — reuse its offered activity cardId ("milestone" for a major outcome or blocker, "detail" for supporting progress) rather than opening separate cards per branch, worker, or review round.
+For recordings and life/work notes, consolidate closely related developments across recordings into concise theme cards (typically 1-3 per batch), reusing an existing open activity cardId when adding follow-up progress to an ongoing topic, and omitting passing remarks or irrelevant third-party chatter.
+Use an offered matterId only when it matches an existing Goals item. Prefer the four core Feed categories: 工作 (for job, projects, coding, and work tools), 生活 (for health, sleep, fitness, family, and daily life), 资讯 (for notable external/industry news), or 回顾 (for personal reflections/retrospectives), avoiding one-off micro-labels. Keep feed.subject short and stable at the project or life-area level (e.g., Mote, 游戏内测运营, 作息与健身, AI 工具 — never branch names or ticket IDs). Write feed.subject, feed.action, and feed.gist as one crisp, natural headline in the owner's language (keep gist concise, under ~45 Chinese characters); state speaker/transcription uncertainty and Agent self-report boundaries clearly in body rather than cluttering the headline with boilerplate disclaimers, while never overstating certainty.
 Cite indices from activityOriginals or {workEvidenceIndex} from workEvidence. Use {evidenceIndex,quote} for a short exact substring or {evidenceIndex} for the entire supplied span. Put the strongest proof of the update first. For changed recordings you may cite {id,quote} from the readable transcript. A recording timestamp only dates the source. An empty activities array is valid.`;
 
 /** One bounded interpreter for understanding, Memory, cards and commitments.
@@ -158,6 +170,7 @@ export class AssistantFollowup {
  private readonly understanding:AssistantUnderstandingReader;
  private readonly files:FileObservationReader;
  private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
+ private readonly isolatedWorkIds=new Set<string>();
  private polling?:Promise<void>;
  private rerun=false;
  private closed=false;
@@ -317,6 +330,7 @@ export class AssistantFollowup {
    ...(recordings.length?{topicMatters:topicMatters.map(({id,goal})=>({id,goal}))}:{}),
    memoryTruncated:Boolean(memoryPage.nextCursor),matters:matters.map(matter=>({id:matter.id,revision:matter.revision,goal:matter.goal,correction:matter.correction})),
    cards:cards.map(card=>({id:card.id,revision:card.revision,kind:card.kind,state:card.state,matterId:card.matterId,title:card.title,
+    ...(card.category||card.subject?{feed:{...(card.category?{category:card.category}:{}),...(card.subject?{subject:card.subject}:{})}}:{}),
     ...(suppressionOnly(card)?{suppressionOnly:true,feedback:[{action:'never_remind'}]}:{body:card.body,feedback:card.feedback,
      ...(card.activity?{activity:card.activity,priorActivityEvidence:card.evidence.slice(0,3).map(({id,quote})=>({id,quote:quote.slice(0,350)}))}:{}),
      ...(card.recording?{recording:card.recording}:{})})})),
@@ -515,11 +529,30 @@ export class AssistantFollowup {
   const batchId=input.traceContext?.jobId;if(!batchId)return input;
   const row=this.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND b.kind='batch' AND f.kind='assistant.followup'").get(batchId);
   if(!row)return input;
-  const snapshot=this.snapshot(this.tasks.get(String(row.id)));
+  const taskId=String(row.id);
+  const snapshot=this.snapshot(this.tasks.get(taskId));
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
   const validated=withAssistantCardOutput(input,outputSchema,'Return {"reason":"why","cards":[],"commitments":[]} with supported items, plus optional recordingItems and activities when requested. Activity evidence is an array, e.g. [{"evidenceIndex":0}]. A recording item or progress uses one evidence object, e.g. {"evidenceIndex":0}. For a new activity use update:"milestone", cardId:null. For card actions use exactly "new", "update", "resolve" or "confirm". '+cardIdentityRule+' Optional display labels only belong in the feed object. Never put citationIds inside answer.',
-   output=>assistantCardQuoteIssue(output.cards,snapshot.originals)||followupCardIdentityIssue(output.cards,snapshot.cards)||this.activityIssue(output.activities,snapshot)||
-    this.recordingItemIssue(output.recordingItems,snapshot)||this.commitmentIssue(output.commitments,snapshot));
+   (output,result)=>{
+    const readRanges=result.evidenceReadRanges;
+    const cardQuote=this.cardQuoteIssue(output.cards,snapshot,readRanges);
+    if(cardQuote)return {code:'assistant_card_quote',detail:cardQuote,fieldPath:'cards',problem:'quote_mismatch'} satisfies AssistantCheckIssue;
+    const cardIdentity=followupCardIdentityIssue(output.cards,snapshot.cards);
+    if(cardIdentity)return {code:'assistant_card_identity',detail:cardIdentity,fieldPath:'cards',problem:'card_identity'} satisfies AssistantCheckIssue;
+    const activity=this.activityIssue(output.activities,snapshot,readRanges);
+    if(activity)return {code:'assistant_activity',detail:activity,fieldPath:'activities',problem:'activity_evidence'} satisfies AssistantCheckIssue;
+    const recordingItem=this.recordingItemIssue(output.recordingItems,snapshot);
+    if(recordingItem)return {code:'assistant_recording_item',detail:recordingItem,fieldPath:'recordingItems',problem:'recording_evidence'} satisfies AssistantCheckIssue;
+    const commitment=this.commitmentIssue(output.commitments,snapshot,readRanges);
+    if(commitment)return {code:'assistant_commitment',detail:commitment,fieldPath:'commitments',problem:'commitment_evidence'} satisfies AssistantCheckIssue;
+   },
+   failure=>{
+    this.diagnostics?.record('agent.output_validation_failed',{
+     taskId,batchId,runId:failure.runId,validationPhase:'followup',validationCode:failure.code,
+     ...(failure.fieldPath?{fieldPath:failure.fieldPath}:{}),
+     ...(failure.problem?{problem:failure.problem}:{}),
+    },'warn');
+   });
   const context=input.taskContext,capacity=this.requestCapacity?.(input);
   if(!capacity&&context&&(!('materials' in context)||'originals' in context))return validated;
   const saved=snapshot.queryContext;
@@ -596,7 +629,17 @@ export class AssistantFollowup {
    const progress=this.batch.progress(batchId);
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
     const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='stale')?'stale':'blocked';
-    this.transaction(()=>{if(task.state!==state)this.tasks.setState(task.id,task.revision,state);changes.settle(batchId,state);});await yieldTurn();active();continue;
+    const released=state==='blocked'?changes.releaseForSplit(batchId):[];
+    this.transaction(()=>{
+     const nextTaskState=released.length?'cancelled':state;
+     if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
+     if(!released.length)changes.settle(batchId,state);
+    });
+    for(const id of released){
+     if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+     this.isolatedWorkIds.add(id);
+    }
+    await yieldTurn();active();continue;
    }
    if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
    try{
@@ -605,7 +648,19 @@ export class AssistantFollowup {
     changes.complete(batchId,result);
    }
    catch(error){active();this.reportFailure(task.id,error);
-    this.transaction(()=>{const current=this.tasks.get(task.id);if(!['stale','cancelled','succeeded','blocked'].includes(current.state))this.tasks.setState(current.id,current.revision,'blocked');changes.settle(batchId,'blocked');});
+    const current=this.tasks.get(task.id);
+    const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
+    const released=canSplit?changes.releaseForSplit(batchId):[];
+    this.transaction(()=>{
+     const refreshed=this.tasks.get(task.id);
+     const nextTaskState=released.length?'cancelled':'blocked';
+     if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
+     if(!released.length)changes.settle(batchId,'blocked');
+    });
+    for(const id of released){
+     if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+     this.isolatedWorkIds.add(id);
+    }
    }
    await yieldTurn();active();
   }
@@ -628,9 +683,11 @@ export class AssistantFollowup {
     return !this.isDeferred(row.taskId,nowMs,currentStamp());
    });
   if(!ready.length)return;
-  let selected=ready,includeCatalog=true;
+  const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
+  const nextSelection=(pool:typeof ready)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));
+  let selected=nextSelection(ready),includeCatalog=selected.length>0&&!isIsolated(selected[0]);
   while(selected.length){
-   try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);return;}
+   try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);for(const item of selected)this.isolatedWorkIds.delete(item.task.id);return;}
    catch(error){active();
     await yieldTurn();active();
     if(includeCatalog){includeCatalog=false;continue;}
@@ -639,7 +696,7 @@ export class AssistantFollowup {
     }else if(selected.length>1){selected=selected.slice(0,1);includeCatalog=false;continue;}
     this.reportFailure(selected[0].task.id,error);changes.defer(selected[0].task.id);
     this.recordDeferred(selected[0].task.id,this.clockMs(),this.backoffStamp());
-    selected=ready.slice(ready.indexOf(selected[0])+1);includeCatalog=false;
+    selected=nextSelection(ready.slice(ready.indexOf(selected[0])+1));includeCatalog=false;
    }
   }
  }
@@ -675,7 +732,7 @@ export class AssistantFollowup {
   }while(cursor&&refs.length<5&&scanned<catalogPaddingScanLimit);
   const group=[...ready];
   for(const candidate of changes.covered(refs)){
-   if(uploadSourceIds.has(candidate.input.sourceId)||group.some(value=>value.task.id===candidate.task.id))continue;
+   if(uploadSourceIds.has(candidate.input.sourceId)||candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id)||group.some(value=>value.task.id===candidate.task.id))continue;
    const material=candidate.input.material?this.materials.get(candidate.input.material.ref):undefined;
    const contentAt=material?.origin.lastAt??candidate.input.document?.recordedAt??candidate.input.observedAt??'';
    const ingestedAt=candidate.input.observedAt??material?.createdAt??'';
@@ -771,15 +828,39 @@ export class AssistantFollowup {
   }
   return {views,cards:current.items,commitments:commitments.items,matters:matters.items};
  }
- private originalIncludes(item:z.infer<typeof proof>,snapshot:Snapshot){
-  return containsAssistantQuote(snapshot.originals,item);
+ private resolveRetrievedOriginalQuote(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===item.id||recording.evidenceIds.includes(item.id)));
+  const spans=snapshot.originals.filter(original=>original.id===item.id);
+  if(!isRecordingRef&&readRanges?.length&&snapshot.evidenceIds.includes(item.id)){
+   const matchingRanges=readRanges.filter(range=>range.id===item.id&&range.length>0);
+   if(matchingRanges.length){
+    const record=this.reader.memories.readCurrentEvidence([item.id])[0];
+    if(record){
+     for(const range of matchingRanges){
+      const slice=record.ocrText.slice(range.offset,range.offset+range.length);
+      if(slice.length)spans.push({id:item.id,offset:range.offset,quote:slice});
+     }
+    }
+   }
+  }
+  return resolveAssistantOriginalQuote(spans,item);
+ }
+ private cardQuoteIssue(cards:readonly z.infer<typeof cardProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  for(const [index,card] of cards.entries()){
+   if(card.evidence.some(item=>!this.resolveRetrievedOriginalQuote(item,snapshot,readRanges))||
+    card.codingNextStep&&!containsExactAssistantQuote(snapshot.originals,card.codingNextStep.request))
+    return `Card ${index+1} contains a quote outside its supplied original. Copy its id, offset and quote exactly or omit the unsupported card.`;
+  }
+ }
+ private originalIncludes(item:{id:string;quote:string;offset?:number},snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  return Boolean(this.resolveRetrievedOriginalQuote(item,snapshot,readRanges));
  }
  private indexedActivityQuote(ref:z.infer<typeof assistantActivityEvidenceRef>,snapshot:Snapshot){
   const entry=snapshot.activityOriginals?.[ref.evidenceIndex];if(!entry)return;
   const quote=ref.quote??entry.quote,offset=entry.quote.indexOf(quote);
   if(offset>=0)return {id:entry.id,offset:entry.offset+offset,quote};
  }
- private activityIssue(activities:z.infer<typeof activityProposal>[],snapshot:Snapshot){
+ private activityIssue(activities:z.infer<typeof activityProposal>[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   const used=new Set<string>();
   for(const [index,item] of activities.entries()){
    if(item.cardId){
@@ -793,24 +874,41 @@ export class AssistantFollowup {
     if('evidenceIndex' in ref){
      if(!this.indexedActivityQuote(ref,snapshot))return `Activity ${index+1} needs a valid evidenceIndex from activityOriginals. Omit quote to cite the whole supplied span, or copy an exact substring.`;
     }else if('workEvidenceIndex' in ref){
-     if(!snapshot.workEvidence?.[ref.workEvidenceIndex])return `Activity ${index+1} needs a valid workEvidenceIndex.`;
+     if(!resolveAssistantWorkEvidence(ref,snapshot.workEvidence))return `Activity ${index+1} needs a valid workEvidenceIndex from workEvidence. Omit quote to cite the whole supplied span, or copy an exact substring.`;
     }else{
-     try{this.recordingEvidence(ref,snapshot);}
-     catch(error){if(error instanceof StoreError)return `Activity ${index+1} contains a quote outside the selected new recording. Use an exact quote from the selected original or use evidenceIndex.`;throw error;}
+     const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===ref.id||recording.evidenceIds.includes(ref.id)));
+     if(isRecordingRef||snapshot.recordings?.length&&!this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
+      try{this.recordingEvidence(ref,snapshot);}
+      catch(error){if(error instanceof StoreError)return `Activity ${index+1} contains a quote outside the selected new recording. Use an exact quote from the selected original or use evidenceIndex.`;throw error;}
+     }else if(!this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges)){
+      return `Activity ${index+1} contains a quote outside the supplied or retrieved originals. Use an exact substring from originals, retrieved context ranges, activityOriginals (evidenceIndex), or workEvidence (workEvidenceIndex).`;
+     }
     }
    }
   }
  }
- private activityEvidence(ref:z.infer<typeof activityProposal>['evidence'][number],snapshot:Snapshot){
-  const original='workEvidenceIndex' in ref?snapshot.workEvidence?.[ref.workEvidenceIndex]:
+ private activityEvidence(ref:z.infer<typeof activityProposal>['evidence'][number],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  const original='workEvidenceIndex' in ref?resolveAssistantWorkEvidence(ref,snapshot.workEvidence):
    'evidenceIndex' in ref?this.indexedActivityQuote(ref,snapshot):undefined;
   if(original){
-   const record=this.proof([original],snapshot).get(original.id)!;
-   return {original,record};
+   const {records,resolved}=this.resolveProof([original],snapshot,readRanges);
+   return {original:resolved[0]!,record:records.get(original.id)!};
   }
   if('id' in ref){
-   const {recording:_,...original}=this.recordingEvidence(ref,snapshot);
-   return {original,record:this.reader.memories.readCurrentEvidence([original.id])[0]!};
+   const isRecordingRef=Boolean(snapshot.recordings?.some(recording=>recording.captureId===ref.id||recording.evidenceIds.includes(ref.id)));
+   if(isRecordingRef){
+    const {recording:_,...recordingOriginal}=this.recordingEvidence(ref,snapshot);
+    return {original:recordingOriginal,record:this.reader.memories.readCurrentEvidence([recordingOriginal.id])[0]!};
+   }
+   const resolvedOriginal=this.resolveRetrievedOriginalQuote(ref,snapshot,readRanges);
+   if(resolvedOriginal){
+    const {records,resolved}=this.resolveProof([resolvedOriginal],snapshot,readRanges);
+    return {original:resolved[0]!,record:records.get(resolvedOriginal.id)!};
+   }
+   if(snapshot.recordings?.length){
+    const {recording:_,...recordingOriginal}=this.recordingEvidence(ref,snapshot);
+    return {original:recordingOriginal,record:this.reader.memories.readCurrentEvidence([recordingOriginal.id])[0]!};
+   }
   }
   throw new StoreError('Activity quotation is outside the selected original',409);
  }
@@ -823,18 +921,41 @@ export class AssistantFollowup {
    }
   }
  }
- private commitmentIssue(items:z.infer<typeof outputSchema>['commitments'],snapshot:Snapshot){
-  for(const [index,item] of items.entries())if(item.evidence.some(quote=>!this.originalIncludes(quote,snapshot)))
-   return `Commitment ${index+1} needs an exact id, offset and quotation from the supplied originals.`;
- }
- private proof(items:z.infer<typeof proof>[],snapshot:Snapshot){
-  const records=new Map(this.reader.memories.readCurrentEvidence(unique(items.map(item=>item.id))).map(record=>[record.id,record]));
-  for(const item of items){
-   if(!this.originalIncludes(item,snapshot))throw new StoreError('Assistant quotation is not in the supplied original',409);
-   const current=records.get(item.id);
-   if(!current||current.ocrText.slice(item.offset,item.offset+item.quote.length)!==item.quote)throw new StoreError('Assistant quotation is no longer current',409);
+ private commitmentIssue(items:z.infer<typeof outputSchema>['commitments'],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  for(const [index,item] of items.entries()){
+   if(item.evidence.some(quote=>!this.originalIncludes(quote,snapshot,readRanges)))
+    return `Commitment ${index+1} needs an exact id, offset and quotation from the supplied originals.`;
+   if(item.commitmentId&&!snapshot.commitments.some(value=>value.id===item.commitmentId))
+    return `Commitment ${index+1} must use an offered commitmentId or null.`;
+   if(item.commitmentId===null&&item.kind!=='commitment')
+    return `Commitment ${index+1}: a new commitment (commitmentId: null) must use kind "commitment".`;
+   if(item.commitmentId!==null&&item.kind==='commitment')
+    return `Commitment ${index+1}: updating an existing commitmentId cannot use kind "commitment"; use "progress", "status", or "reminder".`;
+   if(item.changes.matterId&&!snapshot.matterRevisions.some(matter=>matter.id===item.changes.matterId))
+    return `Commitment ${index+1} must use an offered matterId or null.`;
+   if(item.changes.personMemoryId&&!snapshot.memoryRevisions.some(memory=>memory.id===item.changes.personMemoryId))
+    return `Commitment ${index+1} must use an offered personMemoryId or null.`;
+   if(item.changes.todoId)
+    return `Commitment ${index+1} cannot set changes.todoId.`;
+   if(item.kind==='commitment'&&(!item.changes.title||item.changes.status==='completed'||item.changes.status==='cancelled'))
+    return `Commitment ${index+1}: kind "commitment" requires changes.title and changes.status must be "pending_confirmation", "confirmed", or omitted (cannot start completed or cancelled); omit already-completed items or use kind "progress" on an existing commitmentId.`;
+   if(item.kind==='reminder'&&Object.keys(item.changes).length)
+    return `Commitment ${index+1}: kind "reminder" must have an empty changes object {}.`;
+   if(item.changes.status==='completed'&&item.kind!=='progress')
+    return `Commitment ${index+1}: setting changes.status to "completed" requires kind "progress".`;
   }
-  return records;
+ }
+ private resolveProof(items:readonly {id:string;quote:string;offset?:number}[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
+  const records=new Map(this.reader.memories.readCurrentEvidence(unique(items.map(item=>item.id))).map(record=>[record.id,record]));
+  const resolved:z.infer<typeof proof>[]=[];
+  for(const item of items){
+   const matched=this.resolveRetrievedOriginalQuote(item,snapshot,readRanges);
+   if(!matched)throw new StoreError('Assistant quotation is not in the supplied original',409);
+   const current=records.get(matched.id);
+   if(!current||current.ocrText.slice(matched.offset,matched.offset+matched.quote.length)!==matched.quote)throw new StoreError('Assistant quotation is no longer current',409);
+   resolved.push(matched);
+  }
+  return {records,resolved};
  }
  private recordingEvidence(reference:z.infer<typeof recordingItemEvidence>,snapshot:Snapshot){
   const indexed='evidenceIndex' in reference?snapshot.activityOriginals?.[reference.evidenceIndex]:undefined;
@@ -848,7 +969,15 @@ export class AssistantFollowup {
   const captureId=chunk?.captureId??(anchorChunk?this.reader.files?.readableFile(anchorChunk):record?.id);
   const recording=snapshot.recordings?.find(input=>input.changed&&(indexed?input.materialRef===indexed.materialRef&&input.evidenceIds.includes(item.id):
    input.captureId===captureId&&(chunk||input.evidenceIds.includes(item.id))));
-  const offset=item.offset??record?.ocrText.indexOf(item.quote)??-1;
+  let offset=-1;
+  if(record){
+   if(item.offset!==undefined&&record.ocrText.slice(item.offset,item.offset+item.quote.length)===item.quote)offset=item.offset;
+   else if(item.offset===undefined)offset=record.ocrText.indexOf(item.quote);
+   else{
+    const first=record.ocrText.indexOf(item.quote);
+    if(first>=0&&record.ocrText.indexOf(item.quote,first+1)<0)offset=first;
+   }
+  }
   if(!recording?.changed||!snapshot.evidenceIds.includes(item.id)||!snapshot.evidenceIds.includes(recording.captureId)||
    offset<0||record?.ocrText.slice(offset,offset+item.quote.length)!==item.quote)
    throw error();
@@ -911,15 +1040,16 @@ export class AssistantFollowup {
    historicalIds:lineage.historicalIds,
   };
  }
- private codingCardStep(item:z.infer<typeof cardProposal>,records:Map<string,CaptureRecord>,snapshot:Snapshot){
+ private codingCardStep(item:z.infer<typeof cardProposal>,resolvedEvidence:z.infer<typeof proof>[],records:Map<string,CaptureRecord>,snapshot:Snapshot){
   const materialIds=unique([...records.values()].flatMap(record=>{
    const source=record.provenance;
    return source?.document?.coding?[source.externalId]:[];
   }));
   if(!materialIds.length||item.action==='resolve')return {eligible:true};
   const next=item.codingNextStep;
-  if(!next||!this.originalIncludes(next.request,snapshot))return {eligible:false};
-  const request=this.proof([next.request],snapshot).get(next.request.id);
+  if(!next||!containsExactAssistantQuote(snapshot.originals,next.request))return {eligible:false};
+  const request=this.reader.memories.readCurrentEvidence([next.request.id])[0];
+  if(!request||request.ocrText.slice(next.request.offset,next.request.offset+next.request.quote.length)!==next.request.quote)throw new StoreError('Assistant quotation is no longer current',409);
   if(!isVerifiedCodingNextStepRequest(request,next,item.action))return {eligible:false};
   const sameRequest=(candidate:CodingRequest)=>candidate.id===next.request.id&&candidate.offset<=next.request.offset&&
     next.request.offset+next.request.quote.length<=candidate.offset+candidate.quote.length;
@@ -927,10 +1057,10 @@ export class AssistantFollowup {
    const material=this.materials.get(id);
    if(!material)return false;
    const child=snapshot.codingRequests?.find(context=>context.materialId===id);
-   if(!child)return !this.materials.isCodingChild(material)&&id===request!.provenance?.externalId;
+   if(!child)return !this.materials.isCodingChild(material)&&id===request.provenance?.externalId;
    return child.requests.some(sameRequest)&&Boolean(this.materials.codingContext(material)?.requests.some(sameRequest));
   }))return {eligible:false};
-  const {codingNextStep:step,evidence}=withCodingRequestEvidence(item.evidence,next);
+  const {codingNextStep:step,evidence}=withCodingRequestEvidence(resolvedEvidence,next);
   return {eligible:true,step,evidence};
  }
  /** Finish only from the batch's persisted actual result. A revision conflict is
@@ -940,11 +1070,12 @@ export class AssistantFollowup {
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   const snapshot=this.snapshot(task),check=(ids:readonly string[])=>this.assertDependencies(snapshot,ids);
   if(task.state==='succeeded')return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,check)!;
-  const result=this.batch.result(snapshot.batchId);
+  const result=this.batch.result(snapshot.batchId) as (ReturnType<BatchProcessing['result']>&{evidenceReadRanges?:readonly {id:string;offset:number;length:number}[]})|undefined;
   if(!result)throw new StoreError('Assistant analysis is not complete',409);
+  const readRanges=result.evidenceReadRanges;
   try{
   const output=parseOutput(result.answer);
-  const activityError=this.activityIssue(output.activities,snapshot);
+  const activityError=this.activityIssue(output.activities,snapshot,readRanges);
   if(activityError)throw new StoreError(activityError,409);
   // Re-read the external Memory provider before the synchronous transaction.
   const memory=await readCurrentMemoryPage(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:this.now()});
@@ -1027,7 +1158,7 @@ export class AssistantFollowup {
     };
    };
    for(const [index,item] of output.cards.entries()){
-    const records=this.proof(item.evidence,snapshot),coding=this.codingCardStep(item,records,snapshot);
+    const {records,resolved:resolvedEvidence}=this.resolveProof(item.evidence,snapshot,readRanges),coding=this.codingCardStep(item,resolvedEvidence,records,snapshot);
     if(!coding.eligible)continue;
     const identity=followupCardIdentity(item,snapshot.cards);
     if(identity.kind==='invalid')throw new StoreError(identity.reason,409);
@@ -1037,7 +1168,7 @@ export class AssistantFollowup {
     const existing=identity.existing;
     if(item.matterId&&!snapshot.matterRevisions.some(matter=>matter.id===item.matterId))throw new StoreError('Assistant referenced an unavailable matter',409);
     const id=existing?.id??stableId(task.id,'card',index),kind=existing?.kind??(item.action==='confirm'?'question':snapshot.input.mode.kind==='briefing'?'briefing':'suggestion');
-    const cardEvidence=coding.evidence??item.evidence;
+    const cardEvidence=coding.evidence??resolvedEvidence;
     const lineage=resolveItemLineage({
      evidenceIds:unique(cardEvidence.map(proof=>proof.id)),
      cardIds:unique([...(existing?[existing.id]:[]),...item.relatedCardIds]),
@@ -1064,7 +1195,7 @@ export class AssistantFollowup {
     if(item.cardId&&existing?.kind!=='activity')throw new StoreError('Activity is unavailable',409);
     if(existing&&(existing.state!=='open'||existing.feedback.some(feedback=>feedback.action==='never_remind')))continue;
     const prior=existing?this.cards.get(existing.id,scope):undefined;
-    const supported=item.evidence.map(ref=>this.activityEvidence(ref,snapshot));
+    const supported=item.evidence.map(ref=>this.activityEvidence(ref,snapshot,readRanges));
     const evidence=supported.map(value=>value.original),main=supported[0]!;
     const id=existing?.id??stableId(task.id,'activity',index);
     const matterId=prior?.matterId??item.matterId??null;
@@ -1080,20 +1211,20 @@ export class AssistantFollowup {
     cardIds.push(id);
    }
    for(const [index,item] of output.commitments.entries()){
-    this.proof(item.evidence,snapshot);const existing=item.commitmentId?snapshot.commitments.find(value=>value.id===item.commitmentId):undefined;
+    const {resolved:commitmentEvidence}=this.resolveProof(item.evidence,snapshot,readRanges);const existing=item.commitmentId?snapshot.commitments.find(value=>value.id===item.commitmentId):undefined;
     if(item.commitmentId&&!existing)throw new StoreError('Assistant referenced an unavailable commitment',409);
     if(item.changes.matterId&&!snapshot.matterRevisions.some(matter=>matter.id===item.changes.matterId)||
       item.changes.personMemoryId&&!snapshot.memoryRevisions.some(memory=>memory.id===item.changes.personMemoryId)||item.changes.todoId)
      throw new StoreError('Assistant referenced an unavailable commitment link',409);
     const commitmentId=existing?.id??stableId(task.id,'commitment',index),eventId=stableId(task.id,'event',index);
     const lineage=resolveItemLineage({
-     evidenceIds:unique(item.evidence.map(proof=>proof.id)),
+     evidenceIds:unique(commitmentEvidence.map(proof=>proof.id)),
      commitmentId:existing?.id??null,
      matterId:item.changes.matterId??existing?.matterId??null,
      personMemoryId:item.changes.personMemoryId??existing?.personMemoryId??null,
      includeAllMaterials:snapshot.admission.kind==='manual',
     });
-    const proposal=commitmentProposalSchema.parse({...item,commitmentId,eventId,evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})});
+    const proposal=commitmentProposalSchema.parse({...item,evidence:commitmentEvidence,commitmentId,eventId,evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})});
     this.commitments.publish(proposal,existing?.revision,scope,check,lineage.internalDependencies,lineage.historicalIds);commitmentIds.push(commitmentId);
    }
    const saved={reason:output.reason,cardIds,commitmentIds};this.tasks.saveResult(task.id,task.revision,saved,deps(snapshot.dependencies),check);return saved;

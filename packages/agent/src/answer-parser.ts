@@ -39,23 +39,37 @@ export function readAnswerEnvelope(raw: string): unknown {
   }
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean} = {}) {
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean} = {}) {
   const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown;rememberCurrentMessage?:unknown};
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    throw new AgentResponseError(
+      'The model response must be one JSON object with answer and citationIds.', 'invalid_shape',
+    );
+  }
   // The product's validator still owns every field and proof. A bare object
   // cannot acquire ordinary Chat citations or draft authority from this adapter.
-  const bare=options.allowBareStructuredAnswer&&!options.draft&&decoded&&typeof decoded==='object'&&!Array.isArray(decoded)&&
+  const bare=options.allowBareStructuredAnswer&&!options.draft&&
     !['answer','citationIds','draft'].some(key=>Object.hasOwn(decoded,key));
-  const value:typeof decoded=bare?{answer:JSON.stringify(decoded),citationIds:[]}:decoded;
-  if (
-    !value ||
-    typeof value.answer !== "string" ||
-    !value.answer.trim() ||
-    !Array.isArray(value.citationIds) ||
-    value.citationIds.some((id) => typeof id !== "string")
-  )
+  let value:typeof decoded=bare?{answer:JSON.stringify(decoded),citationIds:[]}:decoded;
+  // For structured non-prose tasks, accept a plain JSON object inside answer
+  // and serialize it deterministically so the product validator owns every
+  // field and proof without requiring manual double-escaping of large JSON.
+  if (!bare && options.allowObjectStructuredAnswer && value.answer !== null && typeof value.answer === 'object' && !Array.isArray(value.answer)) {
+    value = {...value, answer: JSON.stringify(value.answer)};
+  }
+  if (typeof value.answer !== 'string' || !value.answer.trim()) {
+    const detail = value.answer === undefined
+      ? 'The model response is missing a non-empty string answer field.'
+      : value.answer !== null && typeof value.answer === 'object'
+        ? 'The model response set answer to a JSON object or array instead of a non-empty string. Return user-facing text or serialized JSON as a string inside answer.'
+        : 'The model response must contain a non-empty string answer field.';
+    throw new AgentResponseError(detail, 'invalid_shape');
+  }
+  if (!Array.isArray(value.citationIds) || value.citationIds.some((id) => typeof id !== 'string')) {
     throw new AgentResponseError(
-      "The model response has an invalid answer or citation list.", 'invalid_shape',
+      'The model response must contain citationIds as an array of retrieved evidence ID strings (use [] when none apply).', 'invalid_shape',
     );
+  }
   const ids = [...new Set(value.citationIds as string[])];
   if (ids.some((id) => !records.has(id)))
     throw new AgentResponseError(
@@ -67,11 +81,15 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     // A draft is a semantic proposal. It never carries scope, identity,
     // revision or capability. A permitted current Action branch is still only
     // proposed content for one opaque Host target, never execution authority.
-    if (!options.draft)
-      throw new AgentResponseError(
-        "The model returned a draft when the host did not request one.", 'invalid_shape',
-      );
-    if (value.draft !== null) {
+    if (!options.draft) {
+      // A null draft carries no proposal or authority; ignore it defensively
+      // while still rejecting any non-null draft when the host did not opt in.
+      if (value.draft !== null) {
+        throw new AgentResponseError(
+          'The model returned a draft when the host did not request one. Omit the draft field.', 'invalid_shape',
+        );
+      }
+    } else if (value.draft !== null) {
       const parsed = assistantDraftProposalSchema.safeParse(value.draft);
       if (!parsed.success || parsed.data.input && !options.currentInstruction || parsed.data.input==='current-action'&&!options.currentAction)
         throw new AgentResponseError(

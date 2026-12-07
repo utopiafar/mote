@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
-  captureChannels, capabilityPublisherChannels, chromeChannels,
+  captureChannels, capabilityPublisherChannels,
   deviceSettingsChannels, hostChannels, libraryWorkspaceChannels,
   localStorageBackupChannels, notesChannels, pushChannels, sourcesChannels,
   systemToolsChannels, workHistoryWorkspaceChannels,
@@ -30,10 +30,6 @@ const api: DesktopApi = {
   browseCaptures: input => ipcRenderer.invoke(libraryWorkspaceChannels.capturesBrowse, input),
   captureDetail: (location, id) => ipcRenderer.invoke(libraryWorkspaceChannels.capturesDetail, location, id),
   captureImage: (location, id, thumbnail) => ipcRenderer.invoke(libraryWorkspaceChannels.capturesImage, location, id, thumbnail),
-  checkChromePermissions:id=>ipcRenderer.invoke(chromeChannels.permissions,id),
-  cancelChromePermissions:id=>ipcRenderer.invoke(chromeChannels.permissionsCancel,id),
-  openChromeExtensions:()=>ipcRenderer.invoke(chromeChannels.extensions),
-  setupChromeCapture: () => ipcRenderer.invoke(chromeChannels.setup),
   installedApplications: () => ipcRenderer.invoke(hostChannels.installedApplications),
   onNavigate: callback => {
     const handler = (_event: Electron.IpcRendererEvent, page: ClientPage) => callback(page);

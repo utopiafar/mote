@@ -51,6 +51,7 @@ export {
   type CliRuntimeBinding,
   type CliRuntimeDriver,
   type CliRuntimeDriverCapabilities,
+  type CliSessionCleanupContext,
   type CliStreamEvent,
 } from './runtime/cli/contracts.js';
 export {

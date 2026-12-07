@@ -1,10 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DurableQueue, imageHash, retryDelay } from '../src/queue';
+import { QUEUE_DB_FILENAME } from '../src/queue-db';
 import {extendState} from '@mote/shared/state-series';
 import { event, image } from './fixtures';
+
+function readSqliteRecord(directory: string, id: string): { event: { id: string; ocrText?: string } } | undefined {
+  const db = new DatabaseSync(join(directory, QUEUE_DB_FILENAME), { readOnly: true });
+  try {
+    const row = db.prepare('SELECT record_json FROM records WHERE id = ?').get(id) as { record_json: string } | undefined;
+    return row ? JSON.parse(row.record_json) : undefined;
+  } finally {
+    db.close();
+  }
+}
 
 let directory: string;
 let queue: DurableQueue;
@@ -15,11 +27,11 @@ afterEach(async () => { await rm(directory, { recursive: true, force: true }); }
 describe('durable capture queue', () => {
   it('rejects an unversioned queue without altering its generated records or originals', async () => {
     await queue.enqueue(event(),image);
-    const original=await readFile(join(directory,'events',event().id+'.json'));
+    const original = readSqliteRecord(directory, event().id);
     await rm(join(directory,'storage-format.json'));
     const reopened=new DurableQueue(directory,limits);
     await expect(reopened.initialize()).rejects.toThrow('Unsupported desktop storage format');
-    expect(await readFile(join(directory,'events',event().id+'.json'))).toEqual(original);
+    expect(readSqliteRecord(directory, event().id)).toEqual(original);
     expect(await readFile(join(directory,'blobs',imageHash(image)+'.jpg'))).toEqual(image);
   });
   it('retains the archive ACK origin separately from retry and last-contact timestamps',async()=>{
@@ -37,15 +49,15 @@ describe('durable capture queue', () => {
     const restarted = new DurableQueue(directory, limits); await restarted.initialize();
     expect((await restarted.next())?.record.event.appName).toBe('生成的应用');
   });
-  it('stores directly readable JSON and original JPEG bytes and reopens them without a content decryption key', async () => {
+  it('stores directly readable SQLite records and original JPEG bytes and reopens them without a content decryption key', async () => {
     const original = { ...event(), ocrText: '合成明文记录\n可直接读取的 OCR' };
     await queue.enqueue(original, image);
-    const eventPath = join(directory, 'events', `${original.id}.json`);
+    const dbPath = join(directory, QUEUE_DB_FILENAME);
     const imagePath = join(directory, 'blobs', `${imageHash(image)}.jpg`);
-    expect(JSON.parse(await readFile(eventPath, 'utf8')).event).toEqual(original);
+    expect(readSqliteRecord(directory, original.id)?.event).toEqual(original);
     expect(await readFile(imagePath)).toEqual(image);
     if (process.platform !== 'win32') {
-      expect((await stat(eventPath)).mode & 0o777).toBe(0o600);
+      expect((await stat(dbPath)).mode & 0o777).toBe(0o600);
       expect((await stat(imagePath)).mode & 0o777).toBe(0o600);
     }
     const reopened = new DurableQueue(directory, limits);
@@ -134,15 +146,14 @@ describe('durable capture queue', () => {
   it('cleans crash leftovers, while failing closed on corrupted durable records', async () => {
     const orphanHash = imageHash(image);
     await writeFile(join(directory, 'blobs', `${orphanHash}.jpg`), image);
-    await writeFile(join(directory, 'events', 'interrupted.tmp'), 'partial');
+    await writeFile(join(directory, 'blobs', 'interrupted.tmp'), 'partial');
     await queue.initialize();
-    expect(await readdir(join(directory, 'events'))).toHaveLength(0);
     expect(await readdir(join(directory, 'blobs'))).toHaveLength(0);
     await queue.enqueue(event(), image);
     await writeFile(join(directory, 'blobs', `${orphanHash}.jpg`), Buffer.from('corrupt'));
     const restored = new DurableQueue(directory, limits);
     await expect(restored.initialize()).rejects.toThrow();
-    expect(JSON.parse(await readFile(join(directory, 'events', `${event().id}.json`), 'utf8')).event.id).toBe(event().id);
+    expect(readSqliteRecord(directory, event().id)?.event.id).toBe(event().id);
   });
 });
 
@@ -207,7 +218,7 @@ it('packs stable snapshots without acknowledging other records when a receipt is
 it('rejects contradictory sampled channel records before durable writes',async()=>{
  const base=event(),selected={duration:true,screenshots:false,structured:false};
  await expect(queue.enqueue({...base,durationMs:0,metadata:{version:1,observedAt:base.capturedAt,captureObservation:{id:base.id,selected}}},image)).rejects.toThrow();
- expect(queue.stats().depth).toBe(0);expect(await readdir(join(directory,'events'))).toEqual([]);expect(await readdir(join(directory,'blobs'))).toEqual([]);
+ expect(queue.stats().depth).toBe(0);expect(readSqliteRecord(directory, base.id)).toBeUndefined();expect(await readdir(join(directory,'blobs'))).toEqual([]);
 });
 
 it('preserves structured media facts and retry state through restart without duration or pixels',async()=>{

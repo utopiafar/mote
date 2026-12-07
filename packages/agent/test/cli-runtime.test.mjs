@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {
   AgentNotConfiguredError,
   AgentProviderError,
+  AgentTimeoutError,
   createAgent,
   createImportAgent,
   validateCliRuntimeDriver,
@@ -387,4 +388,255 @@ test('cli-plugin runtime delivers MCP image blocks and confirms Host imageReadRe
   assert.ok(imgAnswer.trace.some(call => call.tool === 'read_image'));
   assert.ok((imgAnswer.imageReadReceipts?.length ?? 0) >= 1, 'Host must record imageReadReceipts after confirmed MCP delivery');
   assert.equal(imgAnswer.imageReadReceipts?.[0]?.id, recordId);
+});
+
+test('cli-plugin runtime shares per-run cwd for resumeRepair and invokes cleanupSession on run close', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-resume-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const logFile = join(dir, 'invocations.jsonl');
+  const cleaned = [];
+
+  const script = createFakeCliScript(dir, `
+    import {appendFileSync} from 'node:fs';
+    const [, , mode, model, cwd, , sessionId, resumeId] = process.argv;
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    const prompt = Buffer.concat(chunks).toString('utf8');
+    const activeSession = resumeId || sessionId || 'sess-resume-42';
+    appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({mode, model, cwd, sessionId, resumeId, promptLen: prompt.length}) + '\\n');
+    console.log(JSON.stringify({type: 'session', sessionId: activeSession}));
+    if (!resumeId) {
+      console.log(JSON.stringify({type: 'text', text: 'not valid json on turn 1'}));
+    } else {
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Resumed and repaired cleanly.', citationIds: []})}));
+    }
+  `);
+
+  const driver = validateCliRuntimeDriver({
+    apiVersion: 1,
+    id: 'test.fake.resume-cli',
+    name: 'Fake Resume CLI',
+    description: 'Generated CLI driver testing resumeRepair and cleanupSession.',
+    defaultModel: 'efficient',
+    capabilities: {tools: true, images: false, importWorkspace: false, resumeRepair: true},
+    async probe() { return {ok: true, loggedIn: true}; },
+    buildInvocation(req) {
+      return {
+        command: process.execPath,
+        args: [script, req.mode, req.model, req.cwd, req.mcp?.configPath ?? '', req.sessionId ?? '', req.resumeSessionId ?? ''],
+        cwd: req.cwd,
+        stdin: req.prompt,
+      };
+    },
+    parseStdoutLine(line) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) return undefined;
+      const obj = JSON.parse(trimmed);
+      if (obj.type === 'session') return {type: 'session', sessionId: obj.sessionId};
+      if (obj.type === 'text') return {type: 'text', text: obj.text, mode: 'replace'};
+      return undefined;
+    },
+    cleanupSession(ctx) {
+      cleaned.push(ctx);
+    },
+  });
+
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-resume',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-resume', packageId: 'test.fake.resume-cli', driver, configuration: {tag: 'cfg'}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => agent.close());
+
+  const answer = await agent.query({question: 'Verify same-cwd resume and session cleanup.'});
+  assert.equal(answer.answer, 'Resumed and repaired cleanly.');
+  const invocations = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(invocations.length, 2);
+  assert.ok(invocations[0].sessionId, 'initial turn receives pre-assigned Host sessionId');
+  assert.equal(invocations[0].resumeId, '');
+  assert.equal(invocations[1].sessionId, '');
+  assert.equal(invocations[1].resumeId, invocations[0].sessionId);
+  assert.equal(invocations[0].cwd, invocations[1].cwd, 'repair turn must share the same cwd as turn 1');
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].sessionId, invocations[0].sessionId);
+  assert.equal(cleaned[0].cwd, invocations[0].cwd);
+  assert.deepEqual(cleaned[0].configuration, {tag: 'cfg'});
+});
+
+test('cli-plugin awaits actual process exit after SIGTERM before cleanupSession and cleans pre-assigned sessions on early abort', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-sigterm-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const startedFile = join(dir, 'started.txt');
+  const flushFile = join(dir, 'flushed-on-sigterm.txt');
+  const cleaned = [];
+  let sawFlushAtCleanup = false;
+  let assignedSessionId = '';
+
+  const script = createFakeCliScript(dir, `
+    import {writeFileSync} from 'node:fs';
+    // Deliberately emit NO session stdout event to prove Host pre-assigned
+    // sessionId is still cleaned up on early cancellation, and delay exit after
+    // SIGTERM to prove cleanupSession waits for actual process termination.
+    process.on('SIGTERM', () => {
+      setTimeout(() => {
+        writeFileSync(${JSON.stringify(flushFile)}, 'flushed');
+        process.exit(0);
+      }, 150);
+    });
+    writeFileSync(${JSON.stringify(startedFile)}, 'ready');
+    setInterval(() => {}, 1000);
+  `);
+
+  const driver = validateCliRuntimeDriver({
+    apiVersion: 1,
+    id: 'test.fake.sigterm-cli',
+    name: 'Fake Sigterm CLI',
+    description: 'Generated CLI driver testing SIGTERM exit synchronization before cleanup.',
+    defaultModel: 'efficient',
+    capabilities: {tools: true, images: false, importWorkspace: false, resumeRepair: true},
+    async probe() { return {ok: true, loggedIn: true}; },
+    buildInvocation(req) {
+      assignedSessionId = req.sessionId ?? '';
+      return {command: process.execPath, args: [script], cwd: req.cwd, stdin: req.prompt};
+    },
+    cleanupSession(ctx) {
+      sawFlushAtCleanup = (() => {
+        try { return readFileSync(flushFile, 'utf8') === 'flushed'; } catch { return false; }
+      })();
+      cleaned.push(ctx);
+    },
+  });
+
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-sigterm',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-sigterm', packageId: 'test.fake.sigterm-cli', driver, configuration: {}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => agent.close());
+
+  const controller = new AbortController();
+  const running = agent.query({question: 'Abort during startup before session stdout.', signal: controller.signal});
+  // Wait until the child process has installed its SIGTERM handler.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try { if (readFileSync(startedFile, 'utf8') === 'ready') break; } catch { /* wait */ }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  controller.abort();
+  await assert.rejects(running);
+
+  assert.ok(assignedSessionId, 'Host pre-assigned a sessionId before spawning');
+  assert.equal(cleaned.length, 1, 'cleanupSession must run even when cancelled before stdout session event');
+  assert.equal(cleaned[0].sessionId, assignedSessionId);
+  assert.equal(sawFlushAtCleanup, true, 'cleanupSession must not race ahead of child SIGTERM flush/exit');
+});
+
+test('cli-plugin awaits actual child exit after outer active-budget timeout before cleanupSession', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-timeout-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const flushFile = join(dir, 'flushed-on-timeout.txt');
+  const cleaned = [];
+  let sawFlushAtCleanup = false;
+  let assignedSessionId = '';
+
+  const script = createFakeCliScript(dir, `
+    import {writeFileSync} from 'node:fs';
+    process.on('SIGTERM', () => {
+      setTimeout(() => {
+        writeFileSync(${JSON.stringify(flushFile)}, 'flushed-timeout');
+        process.exit(0);
+      }, 150);
+    });
+    setInterval(() => {}, 1000);
+  `);
+
+  const driver = validateCliRuntimeDriver({
+    apiVersion: 1,
+    id: 'test.fake.timeout-cli',
+    name: 'Fake Timeout CLI',
+    description: 'Generated CLI driver testing active-budget timeout exit wait before cleanup.',
+    defaultModel: 'efficient',
+    capabilities: {tools: true, images: false, importWorkspace: false, resumeRepair: true},
+    async probe() { return {ok: true, loggedIn: true}; },
+    buildInvocation(req) {
+      assignedSessionId = req.sessionId ?? '';
+      return {command: process.execPath, args: [script], cwd: req.cwd, stdin: req.prompt};
+    },
+    cleanupSession(ctx) {
+      sawFlushAtCleanup = (() => {
+        try { return readFileSync(flushFile, 'utf8') === 'flushed-timeout'; } catch { return false; }
+      })();
+      cleaned.push(ctx);
+    },
+  });
+
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-timeout',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-timeout', packageId: 'test.fake.timeout-cli', driver, configuration: {}},
+    agentTimeoutMs: 300,
+  });
+  t.after(() => agent.close());
+
+  await assert.rejects(
+    () => agent.query({question: 'Expire via outer active budget while child delays SIGTERM.'}),
+    AgentTimeoutError,
+  );
+
+  assert.ok(assignedSessionId, 'Host pre-assigned sessionId before spawning');
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].sessionId, assignedSessionId);
+  assert.equal(sawFlushAtCleanup, true, 'cleanupSession must wait for child SIGTERM exit even on outer active-budget timeout');
+});
+
+test('cli-plugin stateless repair preserves full previous responses above 32 KB including tail fields', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-large-repair-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const counterFile = join(dir, 'count.txt');
+  const seenRepairPrompt = join(dir, 'repair-prompt.txt');
+  const bigBody = 'A'.repeat(50_000);
+  const tailMarker = 'TAIL_MARKER_PRESERVED_999';
+
+  const script = createFakeCliScript(dir, `
+    import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    const prompt = Buffer.concat(chunks).toString('utf8');
+    const count = existsSync(${JSON.stringify(counterFile)}) ? Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
+    writeFileSync(${JSON.stringify(counterFile)}, String(count + 1));
+    if (count === 0) {
+      // Invalid shape (>50 KB) with a marker near the tail.
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: ${JSON.stringify(bigBody + tailMarker)}, wrongKey: true})}));
+    } else {
+      writeFileSync(${JSON.stringify(seenRepairPrompt)}, prompt);
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Fixed large response.', citationIds: []})}));
+    }
+  `);
+
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-large-repair',
+    model: 'efficient',
+    cliRuntime: {instanceId: 'inst-large-repair', packageId: 'test.fake.cli', driver: makeFakeDriver(script), configuration: {}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => agent.close());
+
+  const answer = await agent.query({question: 'Check large stateless repair prompt preservation.'});
+  assert.equal(answer.answer, 'Fixed large response.');
+  const repairPrompt = readFileSync(seenRepairPrompt, 'utf8');
+  assert.ok(repairPrompt.includes(tailMarker), 'stateless repair prompt must preserve tail beyond 32 KB');
 });

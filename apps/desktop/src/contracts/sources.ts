@@ -53,11 +53,13 @@ export interface CalendarChoice { id: string; title: string }
 export type CodingProvider='claude'|'codex'|'kimi'|'opencode';
 
 export type MeetingPermissionValue='granted'|'denied'|'not-determined'|'unsupported';
-export interface MeetingRecordingPermissions {microphone:MeetingPermissionValue;systemAudio:MeetingPermissionValue}
+export type MeetingSystemAudioMode='process_tap'|'screen_capture';
+export interface MeetingRecordingPermissions {microphone:MeetingPermissionValue;systemAudio:MeetingPermissionValue;systemAudioMode?:MeetingSystemAudioMode}
 export interface MeetingSessionView {
   id:string;startedAt:string;endedAt?:string;state:'recording'|'completed'|'uploaded'|'failed';
   durationMs:number;microphone:boolean;systemAudio:boolean;noticeAcknowledgedAt:string;
-  platform:'macos'|'android';warnings:string[];uploadedAt?:string;captureId?:string;uploadOrigin?:string;deviceId?:string;localContentRelease?:{at:string;pending?:true};error?:string;
+  platform:'macos'|'android';warnings:string[];partial?:boolean;interrupted?:boolean;audioBackend?:'process_tap'|'sck';trackLayout?:'dual_mono_aac'|'single_mono_aac';
+  uploadedAt?:string;captureId?:string;uploadOrigin?:string;deviceId?:string;localContentRelease?:{at:string;pending?:true};error?:string;
 }
 export interface MeetingRecordingStatus {
   noticeAcknowledged:boolean;recording:boolean;startedAt?:string;permissions:MeetingRecordingPermissions;

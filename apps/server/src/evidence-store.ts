@@ -25,6 +25,21 @@ function notificationEvidenceText(record:Pick<CaptureInput,'source'|'ocrText'|'m
   if(record.source!=='notification'||!record.metadata?.notification)return record.ocrText;
   return JSON.stringify({notification:record.metadata.notification,...(record.ocrText?{capturedText:record.ocrText}:{})});
 }
+/** Human-readable notification text for semantic embeddings, excluding
+ * activity-only notifications and raw transport identifiers. */
+export function notificationEmbeddingText(record:Pick<CaptureInput,'source'|'privacy'|'metadata'>){
+  if(record.source!=='notification'||record.privacy?.collection==='activity')return '';
+  const n=record.metadata?.notification;
+  if(!n||n.action==='removed')return '';
+  return [n.title,n.text,n.bigText,n.subText,...(n.textLines??[])]
+    .map(value=>typeof value==='string'?value.trim():'')
+    .filter(Boolean)
+    .join('\n');
+}
+export function hasIndexableCaptureText(record:Pick<CaptureInput,'source'|'ocrText'|'privacy'|'metadata'>){
+  if(record.source==='activity')return false;
+  return Boolean(record.ocrText?.trim()||notificationEmbeddingText(record));
+}
 import {memorySchema} from './memory-schema.js';
 import type { DatabaseSync } from 'node:sqlite';
 import {StoreDatabase} from './sqlite-database.js';
@@ -103,6 +118,7 @@ export class EvidenceStore {
     this.db.function('mote_context_end',{deterministic:true},json=>{const c=JSON.parse(String(json));return new Date(c.stateSeries?.samples?.at(-1)?.at??sourceContentTime(c)).toISOString();});
     this.db.function('mote_context_time',{deterministic:true},json=>new Date(sourceContentTime(JSON.parse(String(json)))).toISOString());
     this.db.function('mote_search_text',{deterministic:true},json=>searchText(JSON.parse(String(json))));
+    this.db.function('mote_indexable_capture_text',{deterministic:true},json=>hasIndexableCaptureText(JSON.parse(String(json)))?1:0);
     installVaultSchema(this.db);
     this.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('backend_epoch','7')").run();
     this.db.exec('PRAGMA user_version=7');
@@ -133,7 +149,7 @@ export class EvidenceStore {
     if(snapshotIndexJson&&original.provenance?.document)original.provenance.document.fileIndex=JSON.parse(snapshotIndexJson);
     const ocrJob=!original.ocrText&&captureOcrState(original).status==='disabled'?jobs.find(j=>j.kind==='ocr'):undefined;
     const {transcript:_,text:ocrText,...ocrMetadata}=ocr??{};
-    return {...original,...(ocr?{ocrText:ocr.text,ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
+    return {...original,...(ocr?{ocrText:ocr.text??'',ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
   }
   private perceptionEnabled():boolean {
     return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;
@@ -291,7 +307,7 @@ export class EvidenceStore {
       this.writeBlob(p.hash,p.bytes);
       this.db.prepare('INSERT OR IGNORE INTO blobs(hash,bytes,mime) VALUES(?,?,?)').run(p.hash,p.bytes.length,imageMime!);
     }
-    const status=this.options.embeddingEnabled&&p.input.source!=='activity'&&p.input.ocrText.trim()?'pending':'text_ready';
+    const status=this.options.embeddingEnabled&&hasIndexableCaptureText(p.input)?'pending':'text_ready';
     const receivedAt=p.receivedAt??new Date().toISOString();
     this.db.prepare('INSERT INTO captures(id,device_id,captured_at,received_at,json,fingerprint,blob_hash,mime,index_status) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(p.input.id,p.input.deviceId,p.input.capturedAt,receivedAt,json,p.fingerprint,p.hash,imageMime??null,status);
@@ -926,7 +942,7 @@ export class EvidenceStore {
   }
   indexed(id:string,embedding:number[],model:string) {this.db.prepare("UPDATE captures SET embedding=?,embedding_model=?,index_status='indexed',index_error=NULL WHERE id=?").run(JSON.stringify(embedding),model,id);}
   indexFailed(id:string,error:string) {this.db.prepare("UPDATE captures SET index_status='failed',index_error=?,attempts=attempts+1 WHERE id=?").run(error.slice(0,500),id);}
-  retryIndex() {this.db.exec('UPDATE file_chunks SET index_error=NULL');return {queued:Number(this.db.prepare("UPDATE captures SET index_status='pending' WHERE json_extract(json,'$.source')!='activity' AND length(trim(json_extract(json,'$.ocrText')))>0").run().changes)};}
+  retryIndex() {this.db.exec('UPDATE file_chunks SET index_error=NULL');return {queued:Number(this.db.prepare("UPDATE captures SET index_status='pending' WHERE mote_indexable_capture_text(json)=1").run().changes)};}
   updates(cursor:number,limit=100) {
     const rows=this.db.prepare('SELECT seq,id,operation,changed_at FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit) as {seq:number;id:string;operation:string;changed_at:string}[];
     return {items:rows.map(r=>({...r,record:r.operation==='upsert'?this.evidence([r.id])[0]??null:null})),nextCursor:rows.at(-1)?.seq??cursor};

@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {assembleHostContext,estimateSerializedTokens,originalEvidenceReceipt,type QueryInput} from '@mote/agent';
+import {AgentResponseError,assembleHostContext,estimateSerializedTokens,originalEvidenceReceipt,type QueryInput} from '@mote/agent';
 import type {AttributionContext,QueryResult,QueryScope} from '@mote/shared';
 import {ProviderFailure} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
@@ -29,7 +29,7 @@ const at='2026-10-01T10:00:00.000Z';
 const headers={authorization:'Bearer generated-followup-owner'};
 type Context={materials:{ref:string;attributionContext?:AttributionContext;products:{summary:string;events:unknown[]}[];body?:{text:string;complete:boolean};recording?:'new'|'context'}[];originals:{id:string;offset:number;quote:string}[];
  topicMatters?:{id:string;goal:string}[];
- cards:{id:string;revision:number;state:string;title:string;body?:string;suppressionOnly?:boolean;feedback:{action:string;note?:string}[]}[];memories:{id:string;statement:string}[];commitments:{id:string;status:string}[];mode:{kind:string}};
+ cards:{id:string;revision:number;state:string;title:string;body?:string;feed?:{category?:string;subject?:string};suppressionOnly?:boolean;feedback:{action:string;note?:string}[]}[];memories:{id:string;statement:string}[];commitments:{id:string;status:string}[];mode:{kind:string}};
 type Program=(context:Context,input:QueryInput)=>unknown|Promise<unknown>;
 const evidence=(context:Context,needle:string)=>{
  const source=context.originals.find(original=>original.quote.includes(needle));assert.ok(source,`Original not supplied: ${needle}; context=${JSON.stringify(context.materials)}; originals=${JSON.stringify(context.originals)}`);
@@ -50,7 +50,13 @@ async function fixture(t:TestContext){
   assert.ok(tokens+4000<=32000,'generated request must fit the declared small fixture window');
   const context=input.taskContext as unknown as Context;assert.ok(context?.materials);seen.push(context);grants.push([...(input.evidenceIds??[])]);
   const program=programs.shift();assert.ok(program,'A generated model response must be explicitly supplied');
-  try{return {answer:JSON.stringify(await program(context,input)),citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??[])]}};}
+  try{
+   const produced=await program(context,input) as Record<string,unknown>;
+   const hasRanges=produced&&typeof produced==='object'&&'__readRanges' in produced&&'payload' in produced;
+   const answerPayload=hasRanges?produced.payload:produced;
+   const evidenceReadRanges=hasRanges?produced.__readRanges as {id:string;offset:number;length:number}[]:undefined;
+   return {answer:JSON.stringify(answerPayload),citations:[],trace:[],runId:randomUUID(),...(evidenceReadRanges?{evidenceReadRanges}:{}),evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??[])]}};
+  }
   catch(error){providerFailure=error;throw error;}
  },close:async()=>{}}});
  const reader=node.featureServices.evidenceReader;
@@ -1399,4 +1405,321 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
   return answer([card(evidence(context,'Generated bulk imported diary entry.'),{title:'Manual upload review'})]);
  });
  assert.equal(manual.cardIds.length,1);
+});
+
+test('assistant-card-output accepts optional exact quote on workEvidenceIndex, expands invalid_union errors, and logs structured diagnostics',async t=>{
+ const {assistantActivityEvidenceRef,assistantOriginalQuote,assistantWorkEvidenceRef,resolveAssistantWorkEvidence,withAssistantCardOutput}=await import('../src/assistant-card-output.js');
+ const {z}=await import('zod');
+ const {ServerDiagnostics}=await import('../src/diagnostics.js');
+ const workId=randomUUID();
+ const workEntries=[{id:workId,offset:10,quote:'Recorded: 2026-12-03T17:59:33.171Z shipped file-thumbnails fix'}];
+ const parsedRef=assistantWorkEvidenceRef.parse({workEvidenceIndex:0,quote:'shipped file-thumbnails fix'});
+ assert.deepEqual(resolveAssistantWorkEvidence(parsedRef,workEntries),{id:workId,offset:45,quote:'shipped file-thumbnails fix'});
+ assert.deepEqual(resolveAssistantWorkEvidence(assistantWorkEvidenceRef.parse({workEvidenceIndex:0}),workEntries),workEntries[0]);
+ assert.equal(resolveAssistantWorkEvidence(assistantWorkEvidenceRef.parse({workEvidenceIndex:0,quote:'not inside span'}),workEntries),undefined);
+
+ const unionSchema=z.object({
+  activities:z.array(z.object({
+   evidence:z.array(z.union([assistantOriginalQuote.partial({offset:true}),assistantWorkEvidenceRef,assistantActivityEvidenceRef])).min(1),
+  }).strict()),
+ }).strict();
+ const failures:unknown[]=[];
+ const dir=mkdtempSync(join(tmpdir(),'mote-followup-diag-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const diagnostics=new ServerDiagnostics({directory:dir,level:'warn'});
+ await diagnostics.init();
+ t.after(()=>diagnostics.close());
+ const query=withAssistantCardOutput({question:'Generated check'},unionSchema,'Format.',undefined,failure=>{
+  failures.push(failure);
+  diagnostics.record('agent.output_validation_failed',{
+   runId:failure.runId,validationPhase:'followup',validationCode:failure.code,
+   ...(failure.fieldPath?{fieldPath:failure.fieldPath}:{}),
+   ...(failure.problem?{problem:failure.problem}:{}),
+  },'warn');
+ });
+ const runId=randomUUID();
+ const issue=await query.validateOutput?.({
+  answer:JSON.stringify({activities:[{evidence:[{workEvidenceIndex:0,citationIds:['ignored'],PRIVATE_SECRET_KEY:'PRIVATE_SECRET_VALUE'}]}]}),
+  citations:[],trace:[],runId,
+ } as never);
+ assert.ok(issue);
+ assert.match(issue.feedback,/unrecognized_keys: citationIds/);
+ assert.doesNotMatch(issue.feedback,/PRIVATE_SECRET_KEY/);
+ assert.doesNotMatch(issue.feedback,/PRIVATE_SECRET_VALUE/);
+ assert.deepEqual(failures,[{runId,code:'assistant_output_schema',fieldPath:'activities[0].evidence[0]',problem:'unrecognized_keys'}]);
+ await diagnostics.flush();
+ const recorded=diagnostics.events().items.find(item=>item.event==='agent.output_validation_failed');
+ assert.ok(recorded);
+ assert.equal(recorded.validationPhase,'followup');
+ assert.equal(recorded.validationCode,'assistant_output_schema');
+ assert.equal(recorded.fieldPath,'activities[0].evidence[0]');
+ assert.equal(recorded.problem,'unrecognized_keys');
+ assert.doesNotMatch(JSON.stringify(recorded),/PRIVATE_SECRET/);
+});
+
+test('assistant-card-output strips markdown fences and resolves unique verbatim offsets while rejecting ambiguous and coding-request mismatches',async()=>{
+ const {assistantCardQuoteIssue,assistantOriginalQuote,containsAssistantQuote,containsExactAssistantQuote,readAssistantCardOutput,resolveAssistantOriginalQuote,withAssistantCardOutput}=await import('../src/assistant-card-output.js');
+ const {z}=await import('zod');
+ const id=randomUUID();
+ const originals=[{id,offset:100,quote:'prefix exact verbatim target suffix repeated_phrase middle repeated_phrase end'}];
+ assert.deepEqual(resolveAssistantOriginalQuote(originals,{id,offset:0,quote:'exact verbatim target'}),{id,offset:107,quote:'exact verbatim target'});
+ assert.deepEqual(resolveAssistantOriginalQuote(originals,{id,quote:'exact verbatim target'}),{id,offset:107,quote:'exact verbatim target'});
+ // Ambiguous repeated substring without exact offset must NOT rebind to first match.
+ assert.equal(resolveAssistantOriginalQuote(originals,{id,offset:0,quote:'repeated_phrase'}),undefined);
+ assert.equal(resolveAssistantOriginalQuote(originals,{id,offset:136,quote:'repeated_phrase'})?.offset,136);
+ assert.equal(resolveAssistantOriginalQuote(originals,{id,offset:159,quote:'repeated_phrase'})?.offset,159);
+ assert.equal(resolveAssistantOriginalQuote(originals,{id,offset:0,quote:'forged quote'}),undefined);
+ assert.equal(containsAssistantQuote(originals,{id,offset:0,quote:'exact verbatim target'}),true);
+ assert.equal(containsAssistantQuote(originals,{id,offset:0,quote:'forged quote'}),false);
+ assert.equal(containsExactAssistantQuote(originals,{id,offset:107,quote:'exact verbatim target'}),true);
+ assert.equal(containsExactAssistantQuote(originals,{id,offset:0,quote:'exact verbatim target'}),false);
+ assert.throws(()=>assistantOriginalQuote.parse({id,quote:'missing offset'}));
+
+ // codingNextStep.request requires strict exact offset and never uses fallback repair.
+ const badCodingCard={
+  action:'new' as const,cardId:null,relatedCardIds:[],title:'Coding',body:'Body',reason:'Reason',matterId:null,
+  evidence:[{id,offset:107,quote:'exact verbatim target'}],
+  codingNextStep:{kind:'prepare' as const,whyNow:'Now',goal:'Do it',request:{id,offset:0,quote:'exact verbatim target'}},
+ };
+ assert.ok(assistantCardQuoteIssue([badCodingCard],originals));
+ const goodCodingCard={...badCodingCard,codingNextStep:{...badCodingCard.codingNextStep,request:{id,offset:107,quote:'exact verbatim target'}}};
+ assert.equal(assistantCardQuoteIssue([goodCodingCard],originals),undefined);
+
+ const schema=z.object({reason:z.string()}).strict();
+ const fenced='```json\n{"reason":"fenced ok"}\n```';
+ assert.deepEqual(readAssistantCardOutput(schema,fenced),{reason:'fenced ok'});
+ const query=withAssistantCardOutput({question:'Generated check'},schema,'Format.');
+ assert.equal(await query.validateOutput?.({answer:fenced,citations:[],trace:[],runId:randomUUID()} as never),undefined);
+});
+
+test('follow-up resolves retrieved tail quotes while rejecting unretrieved ones, validates commitment identity/rules in repair, tolerates mirrored recordingItem keys, and passes feed labels',async t=>{
+ const f=await fixture(t);
+ const tailNeedle='TAIL_VERBATIM_OUTCOME_SENTENCE';
+ const longNote=await f.add('Header context. '+'甲'.repeat(5000)+' '+tailNeedle+' ending.');
+ const tailOffset=longNote.text.indexOf(tailNeedle);
+ assert.ok(tailOffset>4200,'tail needle lies past the initial 4200-char inline excerpt');
+ const tailReadRange={id:longNote.id,offset:tailOffset-20,length:tailNeedle.length+40};
+
+ // 1. Non-recording activity & card can cite a retrieved tail verbatim substring (delivered via evidenceReadRanges) even with an off-by-N offset.
+ let capturedValidate:QueryInput['validateOutput'];
+ const first=await f.run([longNote.material.ref],(context,input)=>{
+  capturedValidate=input.validateOutput;
+  assert.ok(!context.originals.some(o=>o.quote.includes(tailNeedle)),'tail needle is not in the initial inline excerpt');
+  return {
+   __readRanges:[tailReadRange],
+   payload:{
+    reason:'Tail quote test',
+    cards:[card({id:longNote.id,offset:0,quote:tailNeedle},{title:'Tail card'})],
+    commitments:[],
+    activities:[{
+     cardId:null,update:'milestone',matterId:null,
+     title:'Project workstream milestone',body:'Detailed body.',
+     feed:{category:'工作',subject:'Mote',action:'上线',gist:'完成主线发布'},
+     evidence:[{id:longNote.id,offset:0,quote:tailNeedle}],
+    }],
+   },
+  };
+ });
+ assert.equal(first.cardIds.length,2);
+ const publishedCard=f.node.featureServices.assistantCards.get(first.cardIds[0],all);
+ const publishedActivity=f.node.featureServices.assistantCards.get(first.cardIds[1],all);
+ assert.equal(publishedCard.evidence[0].offset,tailOffset);
+ assert.equal(publishedActivity.evidence[0].offset,tailOffset);
+ assert.equal(publishedActivity.category,'工作');
+ assert.equal(publishedActivity.subject,'Mote');
+
+ // 2. validateOutput rejects unretrieved tail quotes, forged quotes, and invalid commitment kind/id/status combinations inside the turn.
+ assert.ok(capturedValidate);
+ const unretrievedTail=await capturedValidate!({
+  answer:JSON.stringify({reason:'unretrieved',cards:[card({id:longNote.id,offset:tailOffset,quote:tailNeedle})],commitments:[]}),
+  citations:[],trace:[],runId:randomUUID(),
+ } as never);
+ assert.ok(unretrievedTail&&/outside its supplied original/.test(unretrievedTail.feedback),'unretrieved tail quote without evidenceReadRanges must fail');
+
+ const badCommitment=await capturedValidate!({
+  answer:JSON.stringify({reason:'bad commitment',cards:[],commitments:[{
+   commitmentId:null,kind:'commitment',occurredAt:null,summary:'Already done',
+   changes:{title:'Done thing',status:'completed'},
+   evidence:[{id:longNote.id,offset:0,quote:tailNeedle}],
+  }]}),citations:[],trace:[],runId:randomUUID(),evidenceReadRanges:[tailReadRange],
+ } as never);
+ assert.ok(badCommitment&&/pending_confirmation/.test(badCommitment.feedback),`Expected repair hint for completed new commitment: ${JSON.stringify(badCommitment)}`);
+
+ const badNewProgress=await capturedValidate!({
+  answer:JSON.stringify({reason:'new progress without id',cards:[],commitments:[{
+   commitmentId:null,kind:'progress',occurredAt:null,summary:'Progress on missing commitment',
+   changes:{status:'confirmed'},
+   evidence:[{id:longNote.id,offset:0,quote:tailNeedle}],
+  }]}),citations:[],trace:[],runId:randomUUID(),evidenceReadRanges:[tailReadRange],
+ } as never);
+ assert.ok(badNewProgress&&/must use kind "commitment"/.test(badNewProgress.feedback));
+
+ const badReminder=await capturedValidate!({
+  answer:JSON.stringify({reason:'bad reminder',cards:[],commitments:[{
+   commitmentId:null,kind:'reminder',occurredAt:null,summary:'Reminder',
+   changes:{title:'Not allowed on reminder'},
+   evidence:[{id:longNote.id,offset:0,quote:tailNeedle}],
+  }]}),citations:[],trace:[],runId:randomUUID(),evidenceReadRanges:[tailReadRange],
+ } as never);
+ assert.ok(badReminder&&/must use kind "commitment"/.test(badReminder.feedback));
+
+ const forgedTail=await capturedValidate!({
+  answer:JSON.stringify({reason:'forged',cards:[card({id:longNote.id,offset:0,quote:'FABRICATED_TAIL_QUOTE'})],commitments:[]}),
+  citations:[],trace:[],runId:randomUUID(),evidenceReadRanges:[tailReadRange],
+ } as never);
+ assert.ok(forgedTail&&/outside its supplied original/.test(forgedTail.feedback));
+
+ // 3. Subsequent review sees existing card's feed category & subject in model context.
+ const secondNote=await f.add('Follow-up progress note.');
+ await f.run([secondNote.material.ref],context=>{
+  const offered=context.cards.find(c=>c.id===publishedActivity.id);
+  assert.deepEqual(offered?.feed,{category:'工作',subject:'Mote'});
+  return answer();
+ });
+
+ // 4. Recording item update tolerates read-only mirrored fields (kind/title/body/matterId/evidence/reason) and new allows cardId:null.
+ const recSource='generated-rec-tolerant';
+ f.node.sources.register({id:recSource,name:'Rec',kind:'feishu.recordings',deviceId:recSource,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(recSource,{settleSeconds:0});
+ const addTranscript=async(externalId:string,recordedAt:string,text:string)=>{
+  await f.node.files.transcriptRevision(recSource,{externalId,kind:'file',title:externalId,observedAt:'2026-10-10T12:00:00.000Z',
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.materialOrganizer.tick(100);
+  return f.node.materials.list({sourceId:recSource,limit:10}).items.find(m=>m.origin.externalId===externalId)!;
+ };
+ const rec1Mat=await addTranscript('rec-1','2026-10-05T10:00:00.000Z','Plan to sleep early tonight.');
+ const createdTopic=await f.run([rec1Mat.ref],()=>({
+  reason:'new plan with cardId null',cards:[],commitments:[],
+  recordingItems:[{action:'new',cardId:null,kind:'plan',title:'Sleep early',body:'Go to bed earlier.',evidence:{evidenceIndex:0,quote:'Plan to sleep early tonight.'}}],
+ }));
+ assert.equal(createdTopic.cardIds.length,1);
+ const topicId=createdTopic.cardIds[0];
+
+ const rec2Mat=await addTranscript('rec-2','2026-10-06T10:00:00.000Z','Went to bed at midnight and felt better.');
+ const updatedTopic=await f.run([rec2Mat.ref],()=>({
+  reason:'update with mirrored keys',cards:[],commitments:[],
+  recordingItems:[{
+   action:'update',cardId:topicId,kind:'plan',matterId:null,title:'Sleep early',body:'Mirrored',reason:'Mirrored',
+   evidence:{evidenceIndex:0,quote:'Went to bed at midnight'},
+   progress:{summary:'Slept at midnight and felt better.',evidence:{evidenceIndex:0,quote:'Went to bed at midnight'}},
+  }],
+ }));
+ assert.deepEqual(updatedTopic.cardIds,[topicId]);
+});
+
+test('blocked multi-item automatic follow-up splits into single-item retries so healthy items publish',async t=>{
+ const f=await fixture(t),sourceId='generated-split-retry';
+ f.node.sources.register({id:sourceId,name:'Split Retry',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+
+ const putRec=async(externalId:string,recordedAt:string,text:string)=>{
+  const ack=await f.node.files.transcriptRevision(sourceId,{externalId,kind:'file',title:externalId,observedAt:'2026-10-10T12:00:00.000Z',
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.materialOrganizer.tick(100);
+  return ack.id;
+ };
+ const goodId=await putRec('good-rec','2026-10-09T10:00:00.000Z','Healthy item should survive split.');
+ const badId=await putRec('bad-rec','2026-10-10T10:00:00.000Z','Bad item causes host validation failure.');
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+
+ const seenBatchSizes:number[]=[];
+ // First combined batch (2 items) fails host validation -> should split into single-item runs.
+ f.programs.push(context=>{
+  seenBatchSizes.push(context.materials.filter(m=>m.recording==='new').length);
+  throw new AgentResponseError('Generated combined batch validation failure','host_validation');
+ });
+ // First isolated item (newest = bad-rec) still fails -> settles as blocked.
+ f.programs.push(context=>{
+  seenBatchSizes.push(context.materials.filter(m=>m.recording==='new').length);
+  throw new AgentResponseError('Generated single item validation failure','host_validation');
+ });
+ // Second isolated item (good-rec) succeeds and publishes!
+ f.programs.push(context=>{
+  seenBatchSizes.push(context.materials.filter(m=>m.recording==='new').length);
+  return {
+   reason:'Healthy split item published',cards:[],commitments:[],
+   activities:[{
+    cardId:null,update:'milestone',matterId:null,title:'Healthy split card',body:'Published after split.',
+    feed:{category:'生活',subject:'测试主题',action:'完成',gist:'拆分后健康条目正常发布'},
+    evidence:[{evidenceIndex:0,quote:'Healthy item should survive split.'}],
+   }],
+  };
+ });
+
+ const waitActiveBatch=async()=>{
+  const row=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='batch' AND state IN ('waiting','running') ORDER BY created_at DESC LIMIT 1").get() as {id:string}|undefined;
+  if(!row)return;
+  await until(()=>['succeeded','failed','stale','cancelled','blocked'].includes(f.batch.progress(row.id).task.state)||f.batch.progress(row.id).items.some(i=>['failed','blocked','stale'].includes(i.state)));
+ };
+
+ paused.mock.restore();
+ // Tick 1: starts 2-item batch -> fails.
+ await f.service.tick(f.node.assistantChanges);
+ await waitActiveBatch();
+ // Simulate a restart clearing in-memory isolatedWorkIds while a fresh waiting item arrives!
+ await f.service.tick(f.node.assistantChanges);
+ await waitActiveBatch();
+ (f.service as unknown as {isolatedWorkIds:Set<string>}).isolatedWorkIds.clear();
+ // Tick 3 settles bad-rec and starts good-rec solo (durable blocked state keeps isolation!) -> Tick 4 publishes.
+ for(let step=0;step<2;step++){
+  await f.service.tick(f.node.assistantChanges);
+  await waitActiveBatch();
+ }
+ assert.deepEqual(seenBatchSizes,[2,1,1],'failed 2-item batch splits into durable isolated 1-item retries');
+ const feed=f.node.featureServices.assistantCards.page({scope:all}).items.filter(c=>c.kind==='activity');
+ assert.equal(feed.length,1);
+ assert.equal(feed[0].title,'Healthy split card');
+ const badWork=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(badId) as {state:string};
+ const goodWork=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(goodId) as {state:string};
+ assert.equal(badWork.state,'blocked');
+ assert.equal(goodWork.state,'succeeded');
+});
+
+test('preparation-error fallback preserves singleton isolation for remaining blocked items',async t=>{
+ const f=await fixture(t),sourceId='generated-prep-fallback';
+ f.node.sources.register({id:sourceId,name:'Prep Fallback',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+
+ const putRec=async(externalId:string,recordedAt:string,text:string)=>{
+  const ack=await f.node.files.transcriptRevision(sourceId,{externalId,kind:'file',title:externalId,observedAt:'2026-10-10T12:00:00.000Z',
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.materialOrganizer.tick(100);
+  return ack.id;
+ };
+ await putRec('iso-b','2026-10-08T10:00:00.000Z','Isolated item B.');
+ await putRec('iso-a','2026-10-09T10:00:00.000Z','Isolated item A.');
+ const prepFailId=await putRec('prep-fail','2026-10-10T10:00:00.000Z','Waiting item whose prep fails.');
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+
+ // Mark iso-a and iso-b as durable blocked unclaimed items (as left by releaseForSplit).
+ const readyAll=f.node.assistantChanges.ready();
+ for(const item of readyAll)if(item.input.captureId!==prepFailId)f.node.assistantChanges.defer(item.task.id);
+
+ // Force consumeGroup to fail during preparation when given prepFailId, and record submitted group sizes.
+ const origConsumeGroup=(f.service as unknown as {consumeGroup:(...args:unknown[])=>Promise<void>}).consumeGroup.bind(f.service);
+ const attemptedSizes:number[]=[];
+ t.mock.method(f.service as unknown as {consumeGroup:(...args:unknown[])=>Promise<void>},'consumeGroup',async(...args:unknown[])=>{
+  const group=args[1] as {input:{captureId?:string}}[];
+  attemptedSizes.push(group.length);
+  if(group.some(item=>item.input.captureId===prepFailId))throw new StoreError('Generated prep failure',413);
+  return origConsumeGroup(...args);
+ });
+ f.programs.push(()=>answer([],[],'Isolated A completed'));
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ // prep-fail is tried with catalog, then without catalog, then deferred; fallback MUST try iso-a alone (1), never [iso-a, iso-b] (2).
+ assert.deepEqual(attemptedSizes,[1,1,1]);
 });

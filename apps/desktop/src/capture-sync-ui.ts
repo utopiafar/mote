@@ -8,7 +8,6 @@ type CaptureSyncActions={
   start():void;
   stop():void;
   addSource():void;
-  openChrome():void;
   openCalendar():void;
   openCodingAgent():void;
   openSources():void;
@@ -49,10 +48,6 @@ export function createCaptureSyncUi(api:Pick<DesktopApi,'permissionSettings'|'st
       delete screenState.dataset.tone;screenSettings.hidden=true;screenToggle.hidden=false;setSwitch(screenToggle,running);
     }
 
-    const chromeConfigured=(status.config.chromeOrigins??[]).length>0;
-    el('capture-sync-chrome-state').textContent=chromeConfigured?(running?moteText('采集中'):moteText('已停止')):moteText('未选择');
-    setSwitch(switches('capture-sync-chrome-toggle'),chromeConfigured&&running);
-
     const calendars=rows.filter(row=>row.source.kind==='local-calendar');
     const calendarEnabled=calendars.some(row=>row.source.enabled);
     el('capture-sync-calendar-state').textContent=!calendars.length?moteText('尚未连接'):calendarEnabled?(running?moteText('采集中'):moteText('已停止')):moteText('已暂停');
@@ -87,7 +82,6 @@ export function createCaptureSyncUi(api:Pick<DesktopApi,'permissionSettings'|'st
 
   el('capture-sync-screen-settings').addEventListener('click',()=>void openSettings('screen'));
   el('capture-sync-screen-toggle').addEventListener('click',()=>{if(!status)return;if(status.running)actions.stop();else actions.start();});
-  el('capture-sync-chrome-toggle').addEventListener('click',()=>{if(!status)return;const configured=(status.config.chromeOrigins??[]).length>0;if(!configured)actions.openChrome();else if(status.running)actions.stop();else actions.start();});
   el('capture-sync-calendar-toggle').addEventListener('click',()=>{if(!status)return;const calendars=rows.filter(row=>row.source.kind==='local-calendar');if(status.running&&calendars.some(row=>row.source.enabled))actions.stop();else if(!calendars.length)actions.openCalendar();else if(calendars.some(row=>row.source.enabled))actions.start();else actions.openSources();});
   el('capture-sync-coding-agent').addEventListener('click', () => actions.openCodingAgent());
   el('capture-sync-add-source').addEventListener('click',()=>actions.addSource());

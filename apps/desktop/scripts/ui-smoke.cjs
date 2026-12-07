@@ -93,7 +93,7 @@ app.on('browser-window-created', (_event, window) => {
           if(['screen'].includes('${page}')){document.querySelector('aside [data-nav=sources]').click();await new Promise(resolve=>requestAnimationFrame(resolve));await click(document.querySelector('[data-page=sources] [data-nav=screen]'));return;}
           if(['sync','privacy'].includes('${page}')){document.querySelector('[data-page=settings] [data-nav=capture-sync]').click();await new Promise(resolve=>requestAnimationFrame(resolve));await click(document.querySelector('[data-page=capture-sync] [data-nav=${page}]'));return;}
           if(['storage','backup','restore'].includes('${page}')){document.querySelector('[data-page=settings] [data-nav=connection]').click();await new Promise(resolve=>requestAnimationFrame(resolve));}
-          if(['capture','developer','about','preferences','chrome','statistics','activity','compression'].includes('${page}')){document.querySelector('[data-page=settings] [data-nav=mac-options]').click();await new Promise(resolve=>requestAnimationFrame(resolve));}
+          if(['capture','developer','about','preferences','statistics','activity','compression'].includes('${page}')){document.querySelector('[data-page=settings] [data-nav=mac-options]').click();await new Promise(resolve=>requestAnimationFrame(resolve));}
           if('${page}'==='compression'){document.querySelector('[data-page=mac-options] [data-nav=capture]').click();await new Promise(resolve=>requestAnimationFrame(resolve));}
           await click(visible());
         })()`);

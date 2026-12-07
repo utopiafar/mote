@@ -431,3 +431,24 @@ test('conversation metering: an admitted call without a token sample survives a 
  assert.equal(metered.onTraceWired(),true,'the conversation processor must wire onTrace into the real query surface');
  const usage=metered.rows();assert.equal(usage.length,1);assert.equal(usage[0].status,'failed');assert.equal(usage[0].tokens,undefined);
 });
+
+test('conversation understanding reports structured validation failure details without leaking private prose',async t=>{
+ const f=await fixture(t);
+ const events:unknown[]=[];
+ const runId=randomUUID();
+ const p=processor(f,async q=>{
+  const bad=products(f.anchor);
+  bad.workRecords[0].results[0].sourceTime='2026-10-01T00:00:00Z';
+  const issue=await q.validateOutput?.({...result(f.anchor,bad),runId});
+  assert.ok(issue);
+  return {...result(f.anchor,products(f.anchor)),runId};
+ },{onValidationFailure:event=>events.push(event)});
+ await p.process(input(f.page()));
+ assert.equal(events.length,1);
+ assert.deepEqual(events[0],{
+  runId,
+  code:'unsupported_source_time',
+  fieldPath:'workRecords[0].results[0].sourceTime',
+  problem:'unsupported_source_time',
+ });
+});

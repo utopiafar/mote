@@ -249,7 +249,7 @@ internal class AppCaptureEditor(
         val rules = current.ruleCatalog[app.id].orEmpty()
         if (rules.isEmpty()) host.addView(label(MoteI18n.text("当前版本未配置字段规则；截图仍按独立选择执行"), NativeFontRole.SUPPORT, NativeColorRole.MUTED))
         rules.forEach { rule ->
-            val matched = app.version.isNotBlank() && app.version == rule.appVersion
+            val matched = app.version.isNotBlank() && UiPageRules.matchesAppVersion(rule.appVersion, app.version)
             val kind = when (rule.kind) { "article" -> MoteI18n.text("文章"); "product" -> MoteI18n.text("商品"); else -> rule.kind }
             host.addView(label(MoteI18n.text("已配置 {0} · {1}；实际页面仍需匹配", kind, rule.fields.joinToString("、") { fieldLabel(it) }), NativeFontRole.SUPPORT))
             host.addView(badge(if (matched) MoteI18n.text("当前版本有规则") else MoteI18n.text("规则版本不符"), !matched))

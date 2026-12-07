@@ -3,6 +3,39 @@ export type { ImageDedupeMode } from './contracts/settings';
 import { createHash } from 'node:crypto';
 
 export interface FrameFeatures { width: number; height: number; exactHash: string; dHash: bigint; thumb: Uint8Array }
+
+export function parseNativeImageFeatures(raw: unknown): FrameFeatures | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  const width = record.width;
+  const height = record.height;
+  const exactHash = record.exactHash;
+  const dHashHex = record.dHashHex;
+  const thumbBase64 = record.thumbBase64;
+  if (
+    typeof width !== 'number' || !Number.isSafeInteger(width) || width < 1 || width > 8192 ||
+    typeof height !== 'number' || !Number.isSafeInteger(height) || height < 1 || height > 8192 ||
+    typeof exactHash !== 'string' || !/^[0-9a-f]{64}$/.test(exactHash) ||
+    typeof dHashHex !== 'string' || !/^[0-9a-f]{16}$/.test(dHashHex) ||
+    typeof thumbBase64 !== 'string' || !thumbBase64
+  ) {
+    return undefined;
+  }
+  const decoded = Buffer.from(thumbBase64, 'base64');
+  if (decoded.length !== 1024) return undefined;
+  return {
+    width,
+    height,
+    exactHash,
+    dHash: BigInt(`0x${dHashHex}`),
+    thumb: new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength),
+  };
+}
+
+/** Deduplication never compares across apps, displays or capture configuration generations. */
+export function dedupeScopeKey(appId: string, displayId: string, configGeneration: number): string {
+  return `${configGeneration}\0${appId}\0${displayId}`;
+}
 // The same grayscale, dHash, 32×32 thumbnail and thresholds as Android ScreenshotDedupeHelper.
 export function imageFeatures(bgra: Buffer, width: number, height: number): FrameFeatures {
   if (width < 1 || height < 1 || bgra.length !== width * height * 4) throw new Error('Invalid bitmap');

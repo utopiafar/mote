@@ -63,12 +63,13 @@ class SourcesActivity : MoteActivity() {
         super.onCreate(savedInstanceState); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         restoringDraft = lastNonConfigurationInstance as? Draft
         detailSourceId = intent.getStringExtra("detailSourceId")
-        sourceKind = intent.getStringExtra("kind")?.takeIf { it in setOf("local-files", "local-calendar") }
+        sourceKind = intent.getStringExtra("kind")?.takeIf { it in setOf("local-files", "local-calendar", MediaAlbumSources.KIND) }
         localOffset = savedInstanceState?.getInt("localOffset") ?: 0
         val overviewPage = detailSourceId == null && sourceKind == null
         val content = moteDetailPage(title = MoteI18n.text(when {
             detailSourceId != null -> "来源详情"
             sourceKind == "local-files" -> "同步文件夹"
+            sourceKind == MediaAlbumSources.KIND -> "截屏与相册"
             sourceKind == "local-calendar" -> "本机日历"
             else -> ""
         }))
@@ -82,6 +83,7 @@ class SourcesActivity : MoteActivity() {
                 startActivity(Intent(this, FileTaskActivity::class.java).putExtra("addAction", action)); finish()
             }
             if (intent.getBooleanExtra("addCalendar", false)) connectCalendar()
+            if (intent.getBooleanExtra("addAlbum", false)) connectAlbums()
             intent.getStringExtra("sourceId")?.let { id ->
                 task.start(MoteI18n.text("正在读取来源…"), statusProgress(), { owner.source(id) }) { result -> result.getOrNull()?.let { edit(it) } }
             }
@@ -91,7 +93,21 @@ class SourcesActivity : MoteActivity() {
         Draft(source, draftControls.mapValues { (_, view) -> when (view) { is CheckBox -> view.isChecked.toString(); is Spinner -> view.selectedItemPosition.toString(); is EditText -> view.text.toString(); else -> "" } }, editingNewSource)
     }
     override fun onSaveInstanceState(state: Bundle) { state.putInt("localOffset", localOffset); super.onSaveInstanceState(state) }
-    override fun onResume() { super.onResume(); handler.post(refresh) }
+    override fun onResume() {
+        super.onResume()
+        handler.post(refresh)
+        if (!worker.isShutdown) worker.execute {
+            runCatching {
+                val access = MediaAlbumPermissions.accessLevel(applicationContext)
+                if (owner.sources().any { it.enabled && it.kind == MediaAlbumSources.KIND } && access != MediaAccessLevel.DENIED) {
+                    if (access == MediaAccessLevel.PARTIAL_USER_SELECTED) {
+                        MediaAlbumSources.requestFullReconciliation(applicationContext)
+                    }
+                    owner.schedule()
+                }
+            }
+        }
+    }
     override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
     override fun onDestroy() {
         worker.shutdown(); super.onDestroy()
@@ -115,7 +131,7 @@ class SourcesActivity : MoteActivity() {
                     val status = if (transferring) MoteI18n.text("正在同步来源记录") else when (state.optString("status")) {
                         "permission" -> MoteI18n.text("权限丢失，重新授权"); "paused" -> MoteI18n.text("中央已暂停，在中央恢复后重试"); "provider" -> MoteI18n.text("提供者不可用或缓存已满；保留旧快照，稍后重试")
                         "context-conflict" -> MoteI18n.text("资料说明与中央版本冲突，打开设置处理，文件保留待发。"); "context-http" -> MoteI18n.text("资料说明尚未获中央确认；检查连接或升级中央，文件保留待发。");
-                        "consent" -> MoteI18n.text("编辑来源并确认完整文件上传到中央处理，处理后不保留中央原件。"); "offline" -> MoteI18n.text("等待网络/节点恢复"); "http", "ack" -> MoteI18n.text("节点未确认，原版本保留待发"); "synced" -> if (source.kind == "local-files" && source.retention != "archive") MoteI18n.text("文件已接收。处理与可搜索状态在资料库查看") else MoteI18n.text("已同步"); "partial" -> MoteI18n.text("扫描不完整"); "scanned" -> MoteI18n.text("已扫描，等待发送"); else -> MoteI18n.text("等待首次扫描")
+                        "consent" -> MoteI18n.text("编辑来源并确认完整文件上传到中央处理，处理后不保留中央原件。"); "offline" -> MoteI18n.text("等待网络/节点恢复"); "http", "ack" -> MoteI18n.text("节点未确认，原版本保留待发"); "synced" -> if (source.kind in setOf("local-files", MediaAlbumSources.KIND) && source.retention != "archive") MoteI18n.text("文件已接收。处理与可搜索状态在资料库查看") else MoteI18n.text("已同步"); "partial" -> MoteI18n.text("扫描不完整"); "scanned" -> MoteI18n.text("已扫描，等待发送"); else -> MoteI18n.text("等待首次扫描")
                     }
                     val syncState = when { !source.enabled -> "paused"; !Settings(this).read().hasSyncConnection() -> "unconfigured"; state.optString("status") in setOf("permission", "consent", "context-conflict") -> "blocked"; state.optString("status") == "paused" -> "paused"; transferring -> "uploading"; state.optString("status") in setOf("offline", "http", "ack", "provider", "context-http") -> "error"; pending > 0 || source.contextDirty -> "waiting"; else -> "idle" }
                     val facts = NativeStatus.project(org.json.JSONObject().put("pending", pending).put("lastAcknowledgedAt", state.opt("lastAcknowledgedAt") ?: org.json.JSONObject.NULL).put("syncState", syncState)
@@ -153,6 +169,21 @@ class SourcesActivity : MoteActivity() {
                     list.removeAllViews()
                     if (rows.isFailure) SecondaryUi.text(list, MoteI18n.text("来源配置不可读；保留应用数据，检查存储状态"))
                     else {
+                        if (sourceKind == MediaAlbumSources.KIND) {
+                            val access = MediaAlbumPermissions.accessLevel(this)
+                            if (access == MediaAccessLevel.PARTIAL_USER_SELECTED) {
+                                val banner = SecondaryUi.column(list, card = true)
+                                SecondaryUi.text(banner, MoteI18n.text("当前仅授权访问部分照片，无法保证自动同步全部新增截屏或相册图片；改授全部照片权限以保持完整同步。"))
+                                SecondaryUi.action(banner, MoteI18n.text("授权全部照片访问")) {
+                                    requestPermissions(MediaAlbumPermissions.requiredPermissions(), 302)
+                                }
+                            }
+                            SecondaryUi.action(list, MoteI18n.text("选择截屏或相册")) { connectAlbums() }
+                            SecondaryUi.text(list, MoteI18n.text("相册同步只读取图片并复用文件同步队列，不删除手机原图；若已启用上传隐私审查，新增图片同步前同样会走审查。"), muted = true)
+                        }
+                        if (sourceKind == "local-files") {
+                            SecondaryUi.text(list, MoteI18n.text("自定义文件夹通过系统 SAF 文件选择器授权，受系统目录限制（部分受保护目录不可选）；普通截屏与相册推荐使用“截屏与相册”同步。"), muted = true)
+                        }
                         if (rows.getOrThrow().isEmpty()) SecondaryUi.text(list, MoteI18n.text(if (detailSourceId == null) "尚未连接来源。权限只在点击连接时申请。" else "所选文件不可用"), muted = true)
                         for (row in rows.getOrThrow()) {
                             val source = row.source
@@ -172,7 +203,8 @@ class SourcesActivity : MoteActivity() {
         val rows: List<CaptureSyncPresentation.SourceRow>, val send: CaptureSyncPresentation.SendView,
         val sendMethod: String, val sendPaused: Boolean, val storageText: String,
         val switches: ManageMenuState,
-    ) { val signature get() = rows.toString() + send.toString() + sendMethod + sendPaused + storageText + switches }
+        val config: CaptureSyncPresentation.ConfigOverview,
+    ) { val signature get() = rows.toString() + send.toString() + sendMethod + sendPaused + storageText + switches + config }
 
     private fun loadOverview(): Overview {
         val settings = Settings(this)
@@ -188,6 +220,15 @@ class SourcesActivity : MoteActivity() {
         val observationSelected = config.notificationCollectionEnabled || config.deviceEventCollectionEnabled
         val mediaSelected = config.mediaCollectionEnabled && config.metadataEnabled
         val notifyPermission = MediaCollection.permissionAllowed(this)
+        val usagePermission = ForegroundApps.usageAllowed(this)
+        val albumSources = snapshots.filter { it.source.kind == MediaAlbumSources.KIND }
+        val albumAccess = MediaAlbumPermissions.accessLevel(this)
+        val missingPermissions = listOf(
+            settings.enabled && config.screenCollectionEnabled && !screenLive,
+            settings.enabled && (observationSelected || mediaSelected) && !notifyPermission,
+            settings.enabled && config.durationCollectionEnabled && !usagePermission,
+            albumSources.any { it.source.enabled } && albumAccess != MediaAccessLevel.FULL,
+        ).count { it }
         val meetingSessions = applicationContext.meetingRecordings().sessions()
         val meetingLast = meetingSessions.maxByOrNull { it.startedAt }?.startedAt
         val rows = CaptureSyncPresentation.sources(
@@ -202,7 +243,8 @@ class SourcesActivity : MoteActivity() {
                 needsAction = settings.enabled && mediaSelected && !notifyPermission,
                 paused = !settings.enabled, lastAt = latest["media"]),
             files = snapshots.filter { it.source.kind == "local-files" }.map(::facts),
-            calendars = snapshots.filter { it.source.kind == "local-calendar" }.map(::facts))
+            calendars = snapshots.filter { it.source.kind == "local-calendar" }.map(::facts),
+            albums = albumSources.map(::facts))
         val sendState = when {
             UploadHistoryRecovery.unavailable -> "error"
             local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"
@@ -211,9 +253,15 @@ class SourcesActivity : MoteActivity() {
         val send = CaptureSyncPresentation.send(config.server, config.hasSyncConnection(), config.syncPaused, sendState,
             local.pending, settings.lastAcknowledgedAt())
         val storageBytes = local.active?.diskBytes?.plus(local.quarantine?.diskBytes ?: 0)
+        val configOverview = CaptureSyncPresentation.configOverview(
+            config = config,
+            oemFamily = OemKeepAliveGuide.detect(),
+            missingPermissionCount = missingPermissions,
+        )
         return Overview(rows, send, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
             config.syncPaused, CaptureSyncPresentation.storageLabel(storageBytes),
-            ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused))
+            ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused),
+            configOverview)
     }
 
     private fun showOverview(overview: Overview) {
@@ -252,7 +300,11 @@ class SourcesActivity : MoteActivity() {
         val sourcesGroup = MoteComponents.group(this)
         overview.rows.forEachIndexed { index, row ->
             val trailing = row.actionLabel?.let { label -> MoteComponents.smallButton(this, label) { handleSourceRow(row) } }
-            val view = MoteComponents.row(this, glyphFor(row.kind), row.title, value = row.detail.takeIf(String::isNotBlank),
+            val subtitle = if (row.kind == CaptureSyncPresentation.SourceKind.MEETING) {
+                MoteI18n.text("麦克风 + 系统内录 · 区分于随手语音")
+            } else null
+            val view = MoteComponents.row(this, glyphFor(row.kind), row.title, subtitle = subtitle,
+                value = row.detail.takeIf(String::isNotBlank),
                 valueFont = NativeFontRole.BODY,
                 valueColor = if (row.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, trailing = trailing, iconSizeDp = 20) {
                 if (row.actionLabel != null) handleSourceRow(row) else openSourceRow(row)
@@ -264,6 +316,22 @@ class SourcesActivity : MoteActivity() {
             showAddSheet(overview.rows.map { it.kind }.toSet())
         }.apply { tag = "sources-add" }, overview.rows.isEmpty())
         list.addView(sourcesGroup, LinearLayout.LayoutParams(-1, -2))
+        val configGroup = MoteComponents.group(this)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.SLIDERS, MoteI18n.text("采集引擎与独立来源"),
+            subtitle = overview.config.engineSummary, iconSizeDp = 20) { openMoteLocalPage("CAPTURE_ENGINE") }
+            .apply { tag = "sources-config-engine" }, true)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.LOCK, MoteI18n.text("按应用范围、规则与遮罩"),
+            subtitle = overview.config.scopeSummary, iconSizeDp = 20) { openMoteLocalPage("PRIVACY") }
+            .apply { tag = "sources-config-scope" }, false)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.PHOTO, MoteI18n.text("图像质量与去重"),
+            subtitle = overview.config.processingSummary, iconSizeDp = 20) { openMoteLocalPage("PROCESSING") }
+            .apply { tag = "sources-config-processing" }, false)
+        addTo(configGroup, MoteComponents.row(this, MoteGlyph.GEAR, MoteI18n.text("权限与分机型保活"),
+            subtitle = overview.config.permissionsSummary,
+            subtitleColor = if (overview.config.permissionsWarn) NativeColorRole.WARNING else NativeColorRole.MUTED,
+            iconSizeDp = 20) { openMoteLocalPage("PERMISSIONS") }
+            .apply { tag = "sources-config-permissions" }, false)
+        list.addView(configGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
         val sendGroup = MoteComponents.group(this)
         sendGroup.addView(MoteComponents.row(this, MoteGlyph.SEND, overview.send.host, subtitle = overview.send.text,
             subtitleColor = if (overview.send.warn) NativeColorRole.WARNING else NativeColorRole.MUTED, iconSizeDp = 20,
@@ -278,6 +346,12 @@ class SourcesActivity : MoteActivity() {
         val storageGroup = MoteComponents.group(this)
         storageGroup.addView(MoteComponents.row(this, MoteGlyph.DISK, MoteI18n.text("本机存储"),
             value = overview.storageText.takeIf(String::isNotBlank), valueFont = NativeFontRole.BODY, iconSizeDp = 20) { openMoteLocalPage("STORAGE") })
+        storageGroup.addView(MoteComponents.divider(this))
+        storageGroup.addView(MoteComponents.row(this, MoteGlyph.GLOBE, MoteI18n.text("中央高级设置"),
+            subtitle = MoteI18n.text("模型、连接器与云端策略在中央设置"), iconSizeDp = 20,
+            trailing = MoteComponents.icon(this, MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 16)) {
+            startActivity(Intent(this, CentralActivity::class.java).putExtra("page", "settings"))
+        }.apply { tag = "sources-central-settings" })
         list.addView(storageGroup, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(24) })
     }
 
@@ -286,6 +360,7 @@ class SourcesActivity : MoteActivity() {
         CaptureSyncPresentation.SourceKind.MEETING -> MoteGlyph.MIC
         CaptureSyncPresentation.SourceKind.OBSERVATIONS -> MoteGlyph.BELL
         CaptureSyncPresentation.SourceKind.MEDIA -> MoteGlyph.PLAY
+        CaptureSyncPresentation.SourceKind.ALBUMS -> MoteGlyph.PHOTO
         CaptureSyncPresentation.SourceKind.FILES -> MoteGlyph.FOLDER
         CaptureSyncPresentation.SourceKind.CALENDAR -> MoteGlyph.CALENDAR
     }
@@ -294,6 +369,7 @@ class SourcesActivity : MoteActivity() {
         CaptureSyncPresentation.SourceKind.SCREEN -> openMoteLocalPage("CAPTURE")
         CaptureSyncPresentation.SourceKind.MEETING -> startActivity(Intent(this, MeetingRecordingActivity::class.java))
         CaptureSyncPresentation.SourceKind.OBSERVATIONS, CaptureSyncPresentation.SourceKind.MEDIA -> openMoteLocalPage("OBSERVATIONS")
+        CaptureSyncPresentation.SourceKind.ALBUMS -> startActivity(Intent(this, SourcesActivity::class.java).putExtra("kind", MediaAlbumSources.KIND))
         CaptureSyncPresentation.SourceKind.FILES -> startActivity(Intent(this, SourcesActivity::class.java).putExtra("kind", "local-files"))
         CaptureSyncPresentation.SourceKind.CALENDAR -> startActivity(Intent(this, SourcesActivity::class.java).putExtra("kind", "local-calendar"))
     }
@@ -476,6 +552,7 @@ class SourcesActivity : MoteActivity() {
     }
 
     private fun glyphFor(kind: CaptureSyncPresentation.AddKind) = when (kind) {
+        CaptureSyncPresentation.AddKind.ALBUM -> MoteGlyph.PHOTO
         CaptureSyncPresentation.AddKind.FILE -> MoteGlyph.FILE
         CaptureSyncPresentation.AddKind.FOLDER -> MoteGlyph.FOLDER
         CaptureSyncPresentation.AddKind.CALENDAR -> MoteGlyph.CALENDAR
@@ -484,6 +561,7 @@ class SourcesActivity : MoteActivity() {
     }
 
     private fun openAddKind(kind: CaptureSyncPresentation.AddKind) = when (kind) {
+        CaptureSyncPresentation.AddKind.ALBUM -> connectAlbums()
         CaptureSyncPresentation.AddKind.FILE -> startActivity(Intent(this, FileTaskActivity::class.java).putExtra("addAction", "FILE"))
         CaptureSyncPresentation.AddKind.FOLDER -> startActivity(Intent(this, FileTaskActivity::class.java).putExtra("addAction", "FOLDER"))
         CaptureSyncPresentation.AddKind.CALENDAR -> connectCalendar()
@@ -496,10 +574,51 @@ class SourcesActivity : MoteActivity() {
         if (checkSelfPermission(Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED) chooseCalendars()
         else requestPermissions(arrayOf(Manifest.permission.READ_CALENDAR), 301)
     }
+    private fun connectAlbums() {
+        when (MediaAlbumPermissions.accessLevel(this)) {
+            MediaAccessLevel.FULL -> chooseAlbums(partialAccess = false)
+            MediaAccessLevel.PARTIAL_USER_SELECTED -> chooseAlbums(partialAccess = true)
+            MediaAccessLevel.DENIED -> requestPermissions(MediaAlbumPermissions.requiredPermissions(), 302)
+        }
+    }
+    private fun chooseAlbums(partialAccess: Boolean) {
+        task.start(MoteI18n.text("正在读取手机相册…"), statusProgress(), {
+            owner.mediaAlbums() to owner.sources()
+        }) { result ->
+            result.onSuccess { (buckets, sources) ->
+                if (partialAccess) toast(MoteI18n.text("当前仅授权访问部分照片，仅显示已授权相册；可在系统权限中改为全部照片"))
+                if (buckets.isEmpty()) { toast(MoteI18n.text("未发现可读相册。检查照片权限或先拍摄/截屏后重试。")); return@onSuccess }
+                val labels = buckets.map { bucket ->
+                    val prefix = if (bucket.isScreenshotAlbum) MoteI18n.text("截屏") + " · " else ""
+                    "$prefix${bucket.displayName} (${bucket.itemCount})"
+                }.toTypedArray()
+                val dialog = MoteDialogBuilder(this).setTitle(MoteI18n.text("选择截屏或相册"))
+                    .setItems(labels) { _, index ->
+                        val bucket = buckets[index]
+                        val concreteUri = MediaAlbumUri.forBucket(bucket.volumeName, bucket.bucketId)
+                        val legacyUri = MediaAlbumUri.forBucket(bucket.bucketId)
+                        val existing = sources.find { it.kind == MediaAlbumSources.KIND && (it.uri == concreteUri || it.uri == legacyUri) }
+                        edit(existing ?: MediaAlbumSources.sourceForBucket(bucket, deviceId = Settings(this).deviceId), newSource = existing == null)
+                    }
+                    .setNegativeButton(MoteI18n.text("取消"), null)
+                if (partialAccess) {
+                    dialog.setNeutralButton(MoteI18n.text("授权全部照片访问")) { _, _ ->
+                        requestPermissions(MediaAlbumPermissions.requiredPermissions(), 302)
+                    }
+                }
+                dialog.show()
+            }.onFailure { operationStatus = MoteI18n.text("无法读取相册列表，检查照片访问权限") }
+        }
+    }
     private fun showSourceDetail(row: SourceRow) {
         val source = row.source
         (window.decorView.findViewWithTag<android.view.View>("detail-title") as? TextView)?.text = source.name
-        SecondaryUi.text(list, MoteI18n.text("这台手机") + " · " + MoteI18n.text(if (source.kind == "local-calendar") "日历来源" else if (source.syncContinuously) "同步文件夹" else "单次导入"), muted = true)
+        SecondaryUi.text(list, MoteI18n.text("这台手机") + " · " + MoteI18n.text(when {
+            source.kind == "local-calendar" -> "日历来源"
+            source.kind == MediaAlbumSources.KIND -> "截屏与相册"
+            source.syncContinuously -> "同步文件夹"
+            else -> "单次导入"
+        }), muted = true)
         SecondaryUi.text(list, source.name, heading = true)
         val state = SecondaryUi.column(list, card = true)
         SecondaryUi.text(state, row.presentationStatus).apply { tag = "source-primary-status"; accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
@@ -597,6 +716,22 @@ class SourcesActivity : MoteActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 301 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) chooseCalendars()
         else if (requestCode == 301) toast(MoteI18n.text("未授权，不读取日历；可在系统应用权限中重新允许"))
+        else if (requestCode == 302) {
+            val access = MediaAlbumPermissions.accessLevel(this)
+            if (access != MediaAccessLevel.DENIED && !worker.isShutdown) {
+                worker.execute {
+                    runCatching {
+                        MediaAlbumSources.requestFullReconciliation(applicationContext)
+                        if (owner.sources().any { it.enabled && it.kind == MediaAlbumSources.KIND }) owner.schedule()
+                    }
+                }
+            }
+            when (access) {
+                MediaAccessLevel.FULL -> chooseAlbums(partialAccess = false)
+                MediaAccessLevel.PARTIAL_USER_SELECTED -> chooseAlbums(partialAccess = true)
+                MediaAccessLevel.DENIED -> toast(MoteI18n.text("未授权，不读取相册；可在系统应用权限中重新允许"))
+            }
+        }
     }
     private fun releaseUnused(uri: String) = owner.releaseUnused(uri)
     private fun edit(source: LocalSource, newSource: Boolean = false) {
@@ -620,12 +755,13 @@ class SourcesActivity : MoteActivity() {
         else if (source.kind != "local-calendar") form.addView(TextView(this).apply { text = MoteI18n.text("这个文件夹将持续同步，后台检查可能由系统推迟。") })
         val enabled = CheckBox(this).apply { text = MoteI18n.text("允许读取并按所选策略发送这个来源"); isChecked = source.enabled }; form.addView(enabled); draftControls["enabled"] = enabled
         form.addView(TextView(this).apply { text = MoteI18n.text("保存方式（中央已有历史不会随设置更改而删除）") })
-        val modes = if (source.kind == "local-files") listOf("snapshot", "reference", "archive") else listOf("snapshot", "reference")
-        val retention = Spinner(this).apply { adapter = ArrayAdapter(this@SourcesActivity, android.R.layout.simple_spinner_dropdown_item, modes.map { when(it) { "archive" -> MoteI18n.text("原件归档 · 中央保留文件"); "reference" -> MoteI18n.text("仅引用 · 不读取正文"); else -> if (source.kind == "local-files") MoteI18n.text("中央提取正文，不保留原件") else MoteI18n.text("内容快照") } }); setSelection(modes.indexOf(source.retention).coerceAtLeast(0)) }; form.addView(retention); draftControls["retention"] = retention
+        val isFileBacked = source.kind == "local-files" || source.kind == MediaAlbumSources.KIND
+        val modes = if (isFileBacked) listOf("archive", "snapshot", "reference") else listOf("snapshot", "reference")
+        val retention = Spinner(this).apply { adapter = ArrayAdapter(this@SourcesActivity, android.R.layout.simple_spinner_dropdown_item, modes.map { when(it) { "archive" -> MoteI18n.text("原件归档 · 中央保留文件"); "reference" -> MoteI18n.text("仅引用 · 不读取正文"); else -> if (isFileBacked) MoteI18n.text("中央提取正文，不保留原件") else MoteI18n.text("内容快照") } }); setSelection(modes.indexOf(source.retention).coerceAtLeast(0)) }; form.addView(retention); draftControls["retention"] = retention
         form.addView(TextView(this).apply { text = MoteI18n.text("首次同步范围") })
-        val allowRead = CheckBox(this).apply { text = MoteI18n.text("中央保留完整提取正文，供离线读取片段"); isChecked = source.allowRead }; draftControls["allowRead"] = allowRead; if (source.kind == "local-files") form.addView(allowRead)
-        if (source.kind == "local-files") form.addView(TextView(this).apply { text = MoteI18n.text("文件快照和原件归档都会上传完整文件，由中央解析或转写。快照处理后删除中央临时原件，保留提取正文；原件归档长期保留文件。仅文件目录不读取正文。") })
-        fun refreshReadOption() { allowRead.visibility = if (source.kind == "local-files" && modes[retention.selectedItemPosition] == "snapshot") android.view.View.VISIBLE else android.view.View.GONE }
+        val allowRead = CheckBox(this).apply { text = MoteI18n.text("中央保留完整提取正文，供离线读取片段"); isChecked = source.allowRead }; draftControls["allowRead"] = allowRead; if (isFileBacked) form.addView(allowRead)
+        if (isFileBacked) form.addView(TextView(this).apply { text = MoteI18n.text("文件快照和原件归档都会上传完整文件，由中央解析或转写。快照处理后删除中央临时原件，保留提取正文；原件归档长期保留文件。仅文件目录不读取正文。") })
+        fun refreshReadOption() { allowRead.visibility = if (isFileBacked && modes[retention.selectedItemPosition] == "snapshot") android.view.View.VISIBLE else android.view.View.GONE }
         retention.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) = refreshReadOption()
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -640,9 +776,9 @@ class SourcesActivity : MoteActivity() {
         advanced.addView(TextView(this).apply { text = MoteI18n.text("扫描间隔 / 分钟（15–1440，系统可能推迟）") }); advanced.addView(interval); draftControls["interval"] = interval
         val before = if (source.kind == "local-calendar") field(MoteI18n.text("过去多少天（0–365）"), source.daysBefore.toString(), true) else null
         val after = if (source.kind == "local-calendar") field(MoteI18n.text("未来多少天（1–365）"), source.daysAfter.toString(), true) else null
-        val maxFileMiB = if (source.kind == "local-files") EditText(this).apply { setText(source.maxFileMiB.toString()); inputType = InputType.TYPE_CLASS_NUMBER }.also { advanced.addView(TextView(this).apply { text = MoteI18n.text("单文件上限（MiB，0 为不限）") }); advanced.addView(it); draftControls["maxFileMiB"] = it } else null
-        val extensions = if (source.kind == "local-files") field(MoteI18n.text("允许扩展名，逗号分隔"), source.extensions) else null
-        val excludes = if (source.kind == "local-files") field(MoteI18n.text("排除相对路径：每行一项，* 表示任意字符；区分大小写"), source.excluded) else null
+        val maxFileMiB = if (isFileBacked) EditText(this).apply { setText(source.maxFileMiB.toString()); inputType = InputType.TYPE_CLASS_NUMBER }.also { advanced.addView(TextView(this).apply { text = MoteI18n.text("单文件上限（MiB，0 为不限）") }); advanced.addView(it); draftControls["maxFileMiB"] = it } else null
+        val extensions = if (isFileBacked) field(MoteI18n.text("允许扩展名，逗号分隔"), source.extensions) else null
+        val excludes = if (isFileBacked) field(MoteI18n.text("排除相对路径：每行一项，* 表示任意字符；区分大小写"), source.excluded) else null
         form.addView(TextView(this).apply { text = MoteI18n.text("更改选择、过滤或保留方式会清除这个来源的本机旧待发缓存，按新设置重新扫描；不会自动删除中央历史。停用仅暂停本机检查与同步，中央的启用状态与历史保持不变。移除只影响本机连接。") })
         restoringDraft?.takeIf { it.source.id == source.id }?.let { draft ->
             draftControls.forEach { (key, view) -> draft.values[key]?.let { value -> when (view) { is CheckBox -> view.isChecked = value.toBoolean(); is Spinner -> view.setSelection(value.toInt()); is EditText -> view.setText(value) } } }
@@ -659,7 +795,7 @@ class SourcesActivity : MoteActivity() {
         dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             try {
                 val descriptionText = description.text.toString()
-                val next = source.copy(description = descriptionText, contextDirty = source.contextDirty || descriptionText != source.description, syncContinuously = if (source.kind == "local-files" && !source.tree) continuous.isChecked else true, centralProcessingConsent = true, allowRead = source.kind == "local-files" && modes[retention.selectedItemPosition] == "snapshot" && allowRead.isChecked, name = name.text.toString(), enabled = enabled.isChecked, retention = modes[retention.selectedItemPosition], initialSync = if (!source.tree && source.kind == "local-files") "all" else if (initial.selectedItemPosition == 1) "new_only" else "all",
+                val next = source.copy(description = descriptionText, contextDirty = source.contextDirty || descriptionText != source.description, syncContinuously = if (source.kind == "local-files" && !source.tree) continuous.isChecked else true, centralProcessingConsent = true, allowRead = isFileBacked && modes[retention.selectedItemPosition] == "snapshot" && allowRead.isChecked, name = name.text.toString(), enabled = enabled.isChecked, retention = modes[retention.selectedItemPosition], initialSync = if (!source.tree && source.kind == "local-files") "all" else if (initial.selectedItemPosition == 1) "new_only" else "all",
                     intervalMinutes = interval.text.toString().toInt(), daysBefore = before?.text?.toString()?.toInt() ?: source.daysBefore,
                     daysAfter = after?.text?.toString()?.toInt() ?: source.daysAfter, maxFileMiB = maxFileMiB?.text?.toString()?.toInt() ?: source.maxFileMiB, extensions = extensions?.text?.toString() ?: source.extensions, excluded = excludes?.text?.toString() ?: source.excluded)
                 if (task.busy) return@setOnClickListener

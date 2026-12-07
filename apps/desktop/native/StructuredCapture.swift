@@ -1,323 +1,783 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 
-// These pure policies are shared with generated-descriptor fixtures. Production
-// reads content only after scope, geometry and editability have been checked.
-struct CaptureAXDescriptor {
-    var role: String
-    var identifier: String
-    var bounds: CGRect?
-    var hidden = false
-    var editable = false
-    var childCount = 0
-    var uncertain = false
+let knownBrowserBundleIDs: Set<String> = [
+    "com.apple.Safari",
+    "com.google.Chrome",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "company.thebrowser.Browser",
+    "com.vivaldi.Vivaldi",
+    "org.mozilla.firefox",
+]
+
+private let privateWindowMarkers: [String] = [
+    "incognito",
+    "inprivate",
+    "private browsing",
+    "private window",
+    "private —",
+    "— private",
+    "(private)",
+    "无痕",
+    "隐私浏览",
+    "隐私窗口",
+    "私密浏览",
+    "私人浏览",
+    "プライベート",
+    "navigation privée",
+    "privates fenster",
+    "navegación privada",
+    "инкогнито",
+]
+
+private let protectedInputRoles: Set<String> = [
+    "AXTextField",
+    "AXTextArea",
+    "AXSecureTextField",
+    "AXSearchField",
+    "AXComboBox",
+]
+
+/// Non-textual numeric/scroll widgets whose settable AXValue is a position scalar,
+/// not user-entered text. They are never in `leafTextRoles` either.
+private let nonTextValueRoles: Set<String> = [
+    "AXScrollBar",
+    "AXSplitter",
+    "AXSlider",
+    "AXValueIndicator",
+    "AXProgressIndicator",
+    "AXBusyIndicator",
+]
+
+private let leafTextRoles: Set<String> = [
+    "AXStaticText",
+    "AXLink",
+    "AXHeading",
+    "AXMenuItem",
+    "AXButton",
+    "AXCell",
+    "AXTabButton",
+    "AXRadioButton",
+    "AXCheckBox",
+]
+
+func isBrowserBundleID(_ bundleID: String) -> Bool {
+    knownBrowserBundleIDs.contains(bundleID)
 }
-struct CaptureAXReader<Element> {
-    var describe: (Element) -> CaptureAXDescriptor
+
+func matchesPrivateWindowMarker(_ text: String) -> Bool {
+    let bounded = boundedUTF8Slice(text, maxBytes: 2048).text
+    let lowered = bounded.lowercased()
+    return privateWindowMarkers.contains { lowered.contains($0) }
+}
+
+/// Bounds string payload in UTF-8 code units BEFORE trimming or grapheme counting
+/// so adversarial combining-mark sequences cannot blow past payload or CPU budgets.
+func boundedUTF8Slice(_ raw: String, maxBytes: Int) -> (text: String, truncated: Bool) {
+    guard maxBytes > 0 else { return ("", !raw.isEmpty) }
+    let utf8 = raw.utf8
+    if utf8.count <= maxBytes {
+        return (raw, false)
+    }
+    var endIndex = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+    while endIndex > utf8.startIndex && endIndex.samePosition(in: raw.unicodeScalars) == nil {
+        endIndex = utf8.index(before: endIndex)
+    }
+    return (String(raw[..<endIndex]), true)
+}
+
+/// Strict fail-closed 3-state browser privacy classification ("normal" | "private" | "unknown"),
+/// or "not_browser" for non-browser apps.
+/// A browser window is classified "normal" ONLY with affirmative evidence:
+/// standard window subrole, non-empty title, inspected AXWebArea, sanitized http(s) URL,
+/// complete inspection (not truncated), and zero private indicators anywhere in window/chrome/webarea.
+func detectBrowserPrivateState(
+    bundleID: String,
+    windowTitle: String,
+    windowDescription: String,
+    windowSubrole: String,
+    observedPrivateMarker: Bool,
+    observedWebArea: Bool,
+    browserUrl: String?,
+    traversalComplete: Bool
+) -> String {
+    guard isBrowserBundleID(bundleID) else { return "not_browser" }
+    if observedPrivateMarker { return "private" }
+    let combined = "\(windowTitle) \(windowDescription) \(windowSubrole)"
+    if matchesPrivateWindowMarker(combined) { return "private" }
+    let trimmedTitle = boundedUTF8Slice(windowTitle, maxBytes: 1024).text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedTitle.isEmpty,
+          windowSubrole == "AXStandardWindow",
+          observedWebArea,
+          browserUrl != nil,
+          traversalComplete else {
+        return "unknown"
+    }
+    return "normal"
+}
+
+/// Sanitizes an extracted browser URL: allows only http/https with non-empty host,
+/// strips user/password credentials unconditionally, and bounds total byte/character length.
+func sanitizeBrowserURL(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    guard raw.utf8.count <= 8192 else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          var components = URLComponents(string: trimmed),
+          let scheme = components.scheme?.lowercased(),
+          (scheme == "http" || scheme == "https"),
+          let host = components.host, !host.isEmpty else {
+        return nil
+    }
+    components.user = nil
+    components.password = nil
+    guard let cleaned = components.string, !cleaned.isEmpty, cleaned.utf8.count <= 4000, cleaned.count <= 4000 else {
+        return nil
+    }
+    return cleaned
+}
+
+/// Pure normalized display mask projection for rejected editable/secure subtrees.
+func normalizeRectOnDisplay(_ rect: CGRect, displayFrame: CGRect) -> CGRect? {
+    guard displayFrame.width > 0, displayFrame.height > 0,
+          rect.origin.x.isFinite, rect.origin.y.isFinite,
+          rect.size.width.isFinite, rect.size.height.isFinite,
+          rect.size.width > 0, rect.size.height > 0 else { return nil }
+    let clipped = rect.intersection(displayFrame)
+    guard !clipped.isNull, !clipped.isEmpty, clipped.width > 0, clipped.height > 0 else { return nil }
+    let x = max(0.0, min(1.0, (clipped.minX - displayFrame.minX) / displayFrame.width))
+    let y = max(0.0, min(1.0, (clipped.minY - displayFrame.minY) / displayFrame.height))
+    let maxW = max(0.0, 1.0 - x)
+    let maxH = max(0.0, 1.0 - y)
+    let w = max(0.0, min(maxW, clipped.width / displayFrame.width))
+    let h = max(0.0, min(maxH, clipped.height / displayFrame.height))
+    guard w > 0.0001, h > 0.0001, x + w <= 1.0, y + h <= 1.0 else { return nil }
+    return CGRect(x: x, y: y, width: w, height: h)
+}
+
+func rectsClose(_ a: CGRect, _ b: CGRect, tolerance: Double = 2.0) -> Bool {
+    abs(a.minX - b.minX) <= tolerance &&
+    abs(a.minY - b.minY) <= tolerance &&
+    abs(a.width - b.width) <= tolerance &&
+    abs(a.height - b.height) <= tolerance
+}
+
+/// Matches an AX focused window (pid + bounds + optional title) to its exact on-screen CGWindowID
+/// using public CGWindowList APIs. Fails closed (returns nil) when multiple equal-sized overlapping
+/// windows of the same PID cannot be uniquely disambiguated.
+func matchFocusedCGWindow(pid: Int32, windowBounds: CGRect, windowTitle: String = "", windows: [[String: Any]]) -> (windowID: UInt32, bounds: CGRect)? {
+    guard pid > 0, windowBounds.width > 0, windowBounds.height > 0 else { return nil }
+    var matches: [(windowID: UInt32, bounds: CGRect, name: String)] = []
+    for window in windows {
+        let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        if (window[kCGWindowAlpha as String] as? Double ?? 1.0) <= 0 { continue }
+        guard let ownerPid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, ownerPid == pid,
+              let num = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value, num > 0,
+              let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: boundsDict),
+              rectsClose(rect, windowBounds, tolerance: 2.0) else { continue }
+        let name = (window[kCGWindowName as String] as? String) ?? ""
+        matches.append((num, rect, name))
+    }
+    if matches.count == 1 {
+        return (matches[0].windowID, matches[0].bounds)
+    }
+    if matches.count > 1 && !windowTitle.isEmpty {
+        let byTitle = matches.filter { $0.name == windowTitle }
+        if byTitle.count == 1 {
+            return (byTitle[0].windowID, byTitle[0].bounds)
+        }
+    }
+    return nil
+}
+
+struct GenericAXDescriptor {
+    var role: String
+    var subrole: String = ""
+    var bounds: CGRect?
+    var hidden: Bool = false
+    var editable: Bool = false
+    var childCount: Int = 0
+    var uncertain: Bool = false
+}
+
+struct GenericAXReader<Element> {
+    var describe: (Element) -> GenericAXDescriptor
     var children: (Element, Int) -> [Element]?
     var text: (Element, String) -> String?
     var valid: () -> Bool = { true }
 }
-struct CaptureWindowProof {
-    var bounds: CGRect
-    var screen: CGRect
-    var occlusions: [CGRect]
-    var windowID: Int
-    var stack: [String] = []
-}
-func captureRectJSON(_ r: CGRect) -> [String: Double] {
-    ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
-}
-func captureRectSafe(_ r: CGRect) -> Bool {
-    [r.minX, r.minY, r.width, r.height].allSatisfy { $0.isFinite } && r.width > 0 && r.height > 0
-}
-func captureTextAllowed(_ d: CaptureAXDescriptor) -> Bool {
-    !d.hidden && !d.editable && !["AXTextField", "AXTextArea", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(d.role)
-}
-func captureWindowProof(_ windows: [[String: Any]], pid: Int32, focused: CGRect, screen: CGRect, focusedTitle: String? = nil, focusedTitleSuffix: String? = nil, transparentSystemWindows: Set<Int> = []) -> CaptureWindowProof? {
-    guard captureRectSafe(focused), screen.contains(focused), windows.count <= 8192 else { return nil }
-    // Match the actual focused window, not the first window owned by its PID:
-    // same-application sheets and floating windows can cover captured content.
-    var matching = windows.enumerated().filter { _, w in
-        guard w[kCGWindowOwnerPID as String] as? Int32 == pid,
-              (w[kCGWindowLayer as String] as? Int ?? 0) == 0,
-              let dictionary = w[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: dictionary) else { return false }
-        return bounds == focused && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
-    }
-    // Geometry is not a window identity when several Chrome windows are
-    // maximized. Refine only with the exact focused AX title, never z-order.
-    if matching.count > 1, let title = focusedTitle, !title.isEmpty {
-        var titles = Set([title])
-        // Chrome's AX title includes its application suffix, while WindowServer
-        // exposes the document title. Both exact spellings remain candidates;
-        // a document imitating the suffix must not resolve an ambiguity.
-        if let suffix = focusedTitleSuffix, !suffix.isEmpty, title.hasSuffix(suffix), title.count > suffix.count { titles.insert(String(title.dropLast(suffix.count))) }
-        matching = matching.filter { ($0.element[kCGWindowName as String] as? String).map(titles.contains) == true }
-    }
-    guard matching.count == 1, let target = matching.first,
-          let number = target.element[kCGWindowNumber as String] as? Int else { return nil }
-    var occlusions: [CGRect] = []
-    for w in windows.prefix(target.offset) {
-        if (w[kCGWindowAlpha as String] as? Double ?? 1) <= 0 { continue }
-        guard let dictionary = w[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: dictionary), captureRectSafe(bounds) else { return nil }
-        if bounds.intersects(focused), !transparentSystemWindows.contains(w[kCGWindowNumber as String] as? Int ?? -1) { occlusions.append(bounds) }
-    }
-    let stack = windows.prefix(target.offset + 1).filter { window in
-        guard let raw = window[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: raw) else { return true }
-        return bounds.intersects(focused) && (window[kCGWindowAlpha as String] as? Double ?? 1) > 0
-    }.map { window -> String in
-        let keys = [kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer, kCGWindowBounds, kCGWindowAlpha, kCGWindowName]
-        let fields = Dictionary(uniqueKeysWithValues: keys.compactMap { key -> (String, Any)? in
-            window[key as String].map { (key as String, $0) }
-        })
-        return (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "invalid"
-    }
-    return CaptureWindowProof(bounds: focused, screen: screen, occlusions: occlusions, windowID: number, stack: stack)
-}
-// Full-display screenshots need a policy for every browser window, including
-// windows behind the foreground one. Native metadata has no tab/site permission
-// for those windows, so more than one (or unidentified relevant window) blocks
-// screenshots without blocking the bound main-frame DOM observation.
-func visibleBrowserWindowCount(_ windows: [[String: Any]], within screen: CGRect, resolveBundle: (Int32) -> String?) -> Int {
-    var count = 0
-    for window in windows {
-        if (window[kCGWindowAlpha as String] as? Double ?? 1) <= 0 { continue }
-        guard let dictionary = window[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: dictionary), captureRectSafe(bounds) else { count += 1; continue }
-        if !bounds.intersects(screen) { continue }
-        guard let pid = window[kCGWindowOwnerPID as String] as? Int32,
-              let bundle = resolveBundle(pid), !bundle.isEmpty else { count += 1; continue }
-        if bundle == "com.google.Chrome" { count += 1 }
-    }
-    return count
-}
-private func captureAttribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
-    var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(e, key as CFString, &value) == .success else { return nil }
-    return value
-}
-private func captureBounds(_ e: AXUIElement, allowEmpty: Bool = false) -> CGRect? {
-    guard let p = captureAttribute(e, kAXPositionAttribute), let s = captureAttribute(e, kAXSizeAttribute),
-          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
-    var point = CGPoint.zero; var size = CGSize.zero
-    guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
-          AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size) else { return nil }
-    let r = CGRect(origin: point, size: size)
-    return captureRectSafe(r) || (allowEmpty && [r.minX, r.minY, r.width, r.height].allSatisfy { $0.isFinite } && r.width >= 0 && r.height >= 0) ? r : nil
-}
-private func captureFocusedWindow(_ root: AXUIElement) -> AXUIElement? {
-    guard let value = captureAttribute(root, kAXFocusedWindowAttribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-    return unsafeBitCast(value, to: AXUIElement.self)
-}
-private func captureLocked() -> Bool {
-    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
-}
-private func captureWindows() -> [[String: Any]]? {
-    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-}
-private func captureProof(_ window: AXUIElement, _ pid: Int32) -> CaptureWindowProof? {
-    guard let bounds = captureBounds(window), let windows = captureWindows() else { return nil }
-    return captureWindowProof(windows, pid: pid, focused: bounds, screen: CGDisplayBounds(CGMainDisplayID()))
-}
-func captureReader() -> CaptureAXReader<AXUIElement> {
-    var failed = false
-    func read(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(e, key as CFString, &value)
-        if status != .success && status != .attributeUnsupported && status != .noValue { failed = true }
-        return status == .success ? value : nil
-    }
-    return CaptureAXReader(describe: { e in
-        let role = read(e, kAXRoleAttribute) as? String ?? ""
-        let subrole = read(e, kAXSubroleAttribute) as? String ?? ""
-        var settable = DarwinBoolean(false)
-        let setter = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable)
-        var count: CFIndex = 0
-        let counted = AXUIElementGetAttributeValueCount(e, kAXChildrenAttribute as CFString, &count)
-        return CaptureAXDescriptor(role: subrole == "AXSecureTextField" ? subrole : role,
-            identifier: String((read(e, kAXIdentifierAttribute) as? String ?? "").prefix(300)), bounds: captureBounds(e, allowEmpty: true),
-            hidden: read(e, "AXHidden") as? Bool == true || read(e, "AXVisible") as? Bool == false,
-            editable: settable.boolValue || ![AXError.success, AXError.attributeUnsupported].contains(setter),
-            childCount: counted == .success ? max(0, count) : counted == .attributeUnsupported ? 0 : -1, uncertain: role.isEmpty)
-    }, children: { e, limit in
-        if limit <= 0 { return [] }
-        var values: CFArray?
-        guard AXUIElementCopyAttributeValues(e, kAXChildrenAttribute as CFString, 0, limit, &values) == .success else { return nil }
-        return values as? [AXUIElement]
-    }, text: { e, attribute in
-        guard let value = read(e, attribute) else { return nil }
-        return attribute == "AXURL" ? ((value as? URL)?.absoluteString ?? value as? String) : value as? String
-    }, valid: { !failed })
-}
-private struct ScannedCaptureNode<E> {
-    var element: E
-    var descriptor: CaptureAXDescriptor
-    var parent: Int?
-    var childIndex: Int
-    var clip: CGRect
-}
-private func scanCaptureTree<E>(_ root: E, reader: CaptureAXReader<E>, window: CGRect, deadline: Date, stopAtWebArea: Bool = false) -> (nodes: [ScannedCaptureNode<E>], rejected: [CGRect], truncated: Bool) {
-    var nodes: [ScannedCaptureNode<E>] = []; var rejected: [CGRect] = []; var truncated = false; var visited = 0
-    func visit(_ e: E, parent: Int?, childIndex: Int, depth: Int, clip: CGRect) {
-        if visited >= 4096 || depth > 24 || Date() > deadline { truncated = true; return }
-        visited += 1
-        let d = reader.describe(e)
-        if d.uncertain { truncated = true }
-        if stopAtWebArea && (d.hidden || ["AXTextField", "AXTextArea", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(d.role)) { return }
-        if stopAtWebArea, d.childCount == 0, let bounds = d.bounds, bounds.isEmpty { return }
-        guard let bounds = d.bounds, captureRectSafe(bounds) else { truncated = true; return }
-        guard clip.intersects(bounds) else { return }
-        // AX-only projection drops protected subtrees. Keep their geometry in
-        // the separate proof so a whole-region OCR query cannot turn omitted
-        // input/draft pixels into captured message text.
-        // Chrome exposes its outer content group as value-settable. Identity
-        // traversal reads only geometry/roles and the selected WebArea URL,
-        // never container values or editable descendants' text.
-        let identityContainer = stopAtWebArea && !d.hidden && ["AXGroup", "AXSplitGroup", "AXToolbar", "AXScrollArea", "AXWebArea"].contains(d.role)
-        guard captureTextAllowed(d) || identityContainer else { rejected.append(bounds.intersection(clip)); return }
-        let clipped = clip.intersection(bounds)
-        let index = nodes.count
-        nodes.append(ScannedCaptureNode(element: e, descriptor: d, parent: parent, childIndex: childIndex, clip: clipped))
-        if stopAtWebArea && d.role == "AXWebArea" { return }
-        guard d.childCount >= 0 else { truncated = true; return }
-        let limit = min(d.childCount, max(0, 4096 - visited))
-        if limit < d.childCount { truncated = true }
-        guard limit > 0 else { return }
-        guard let children = reader.children(e, limit), children.count == limit else { truncated = true; return }
-        for (position, child) in children.enumerated() { visit(child, parent: index, childIndex: position, depth: depth + 1, clip: clipped) }
-    }
-    visit(root, parent: nil, childIndex: 0, depth: 0, clip: window)
-    return (nodes, rejected, truncated || !reader.valid())
+
+struct GenericAXExtraction {
+    var text: String
+    var textNodeCount: Int
+    var rejectedNormalizedMasks: [CGRect]
+    var browserUrl: String?
+    var observedWebArea: Bool
+    var observedPrivateMarker: Bool
+    var truncated: Bool
+    var maskCoverageComplete: Bool
 }
 
-// No platform message ID, sender, direction or full timestamp is inferred here.
-// A leaf bubble's AXDescription is allowed only for the observed exact identifier.
-func sanitizedWechatNodes<E>(_ root: E, reader: CaptureAXReader<E>, proof: CaptureWindowProof, masks: [CGRect], deadline: Date, requireUnoccludedRegion: Bool = false) -> (status: String, nodes: [[String: Any]], truncated: Bool) {
-    let tree = scanCaptureTree(root, reader: reader, window: proof.bounds, deadline: deadline)
-    let lists = tree.nodes.indices.filter { tree.nodes[$0].descriptor.identifier == "chat_message_list" }
-    guard lists.count == 1, let list = lists.first, let listBounds = tree.nodes[list].descriptor.bounds,
-          proof.bounds.contains(listBounds) else { return ("unsupported", [], tree.truncated) }
-    // OCR consumes the entire list rectangle, unlike AX which can withhold
-    // individual covered leaves. A covered list must never authorize pixel OCR.
-    if requireUnoccludedRegion && (tree.truncated || Date() > deadline ||
-        proof.occlusions.contains(where: { $0.intersects(listBounds) }) ||
-        tree.rejected.contains(where: { $0.intersects(listBounds) })) { return ("blocked", [], tree.truncated) }
-    func underList(_ index: Int) -> Bool {
-        var cursor: Int? = index
-        while let current = cursor { if current == list { return true }; cursor = tree.nodes[current].parent }
-        return false
-    }
-    let titles: Set<String> = ["current_chat_name_label", "current_chat_count_label"]
-    var selected = Set(tree.nodes.indices.filter { underList($0) || titles.contains(tree.nodes[$0].descriptor.identifier) })
-    for index in Array(selected) {
-        var cursor = tree.nodes[index].parent
-        while let current = cursor { selected.insert(current); cursor = tree.nodes[current].parent }
-    }
-    var output: [[String: Any]] = []; var chars = 0; var truncated = tree.truncated
-    for index in tree.nodes.indices where selected.contains(index) {
-        if output.count >= 256 || Date() > deadline { truncated = true; break }
-        let n = tree.nodes[index], d = n.descriptor
-        guard let bounds = d.bounds else { continue }
-        let visible = n.clip.contains(bounds) && !masks.contains(where: { $0.intersects(bounds) }) && !proof.occlusions.contains(where: { $0.intersects(bounds) })
-        var result: [String: Any] = ["id": String(index), "role": String(d.role.prefix(300)), "resourceId": d.identifier, "text": "", "bounds": captureRectJSON(bounds)]
-        if let parent = n.parent { result["parentId"] = String(parent); result["childIndex"] = n.childIndex }
-        let scopedLeaf = d.childCount == 0 && visible && (underList(index) || titles.contains(d.identifier))
-        if scopedLeaf && (d.role == "AXStaticText" || d.identifier == "chat_bubble_item_view" || titles.contains(d.identifier)) {
-            let value = reader.text(n.element, kAXValueAttribute) ?? reader.text(n.element, kAXTitleAttribute) ?? ""
-            if value.utf16.count <= 2000 && chars + value.utf16.count <= 32000 {
-                result["text"] = value; chars += value.utf16.count
-            } else { truncated = true }
-            if value.isEmpty && d.identifier == "chat_bubble_item_view", let description = reader.text(n.element, kAXDescriptionAttribute), !description.isEmpty {
-                if description.utf16.count <= 2000 && chars + description.utf16.count <= 32000 { result["description"] = description; chars += description.utf16.count }
-                else { truncated = true }
+func isProtectedInputNode(_ d: GenericAXDescriptor) -> Bool {
+    d.role == "AXSecureTextField" ||
+    d.subrole == "AXSecureTextField" ||
+    d.editable ||
+    protectedInputRoles.contains(d.role) ||
+    protectedInputRoles.contains(d.subrole)
+}
+
+/// Bounded generic AX tree traversal shared with pure Swift unit tests.
+/// - Checks deadline before and after every AX read.
+/// - Enforces UTF-8 byte limits BEFORE trimming/grapheme processing.
+/// - Never reads text from editable/password subtrees and records their display-normalized
+///   rectangles so screenshots mask those exact pixel regions too.
+/// - Sets `maskCoverageComplete = false` on traversal truncation, missing geometry that cannot
+///   be conservatively masked, uncertain descriptors, or mask capacity overflow (>64).
+/// - Never reads container AXValue/AXDescription to bypass child input filtering.
+/// - Skips leaf text when owner masks are active and leaf bounds are unavailable.
+func extractGenericAXText<E>(
+    _ root: E,
+    reader: GenericAXReader<E>,
+    windowBounds: CGRect,
+    displayFrame: CGRect,
+    userDisplayMasks: [CGRect],
+    deadline: Date,
+    includeText: Bool = true,
+    isBrowser: Bool = false,
+    hasOwnerMasks: Bool? = nil,
+    maxNodes: Int = 2048,
+    maxDepth: Int = 24,
+    maxChars: Int = 16_000,
+    maxTotalUtf8Bytes: Int = 32_768,
+    maxMasks: Int = 64
+) -> GenericAXExtraction {
+    let ownerMasksConfigured = hasOwnerMasks ?? !userDisplayMasks.isEmpty
+    var lines: [String] = []
+    var lastLine = ""
+    var totalChars = 0
+    var totalUtf8Bytes = 0
+    var textNodeCount = 0
+    var rejectedMasks: [CGRect] = []
+    var browserUrl: String?
+    var observedWebArea = false
+    var observedPrivateMarker = false
+    var truncated = false
+    var maskCoverageComplete = true
+    var visited = 0
+
+    func visit(_ element: E, depth: Int, clip: CGRect, insideWebArea: Bool) {
+        if visited >= maxNodes || depth > maxDepth || Date() > deadline {
+            truncated = true
+            maskCoverageComplete = false
+            return
+        }
+        visited += 1
+        let d = reader.describe(element)
+        if Date() > deadline {
+            truncated = true
+            maskCoverageComplete = false
+            return
+        }
+        if d.uncertain {
+            truncated = true
+            maskCoverageComplete = false
+        }
+        if d.hidden {
+            return
+        }
+
+        // Strict input & password protection: skip subtree completely and record pixel mask bounds.
+        if isProtectedInputNode(d) {
+            let candidateRect: CGRect? = {
+                if let b = d.bounds {
+                    let inter = b.intersection(clip)
+                    if !inter.isNull && !inter.isEmpty { return inter }
+                    return nil
+                }
+                // Missing geometry on a protected input: conservatively cover its enclosing clipped container.
+                return !clip.isNull && !clip.isEmpty ? clip : nil
+            }()
+            if let rect = candidateRect,
+               let normalized = normalizeRectOnDisplay(rect, displayFrame: displayFrame) {
+                if rejectedMasks.count < maxMasks {
+                    rejectedMasks.append(normalized)
+                } else {
+                    maskCoverageComplete = false
+                }
+            } else if d.bounds == nil {
+                // Protected input without projectable geometry -> cannot guarantee mask coverage.
+                maskCoverageComplete = false
+            }
+            return
+        }
+
+        let nextClip: CGRect
+        if let bounds = d.bounds, bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+           bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 {
+            let intersection = clip.intersection(bounds)
+            if intersection.isNull || intersection.isEmpty {
+                return
+            }
+            nextClip = intersection
+        } else {
+            nextClip = clip
+        }
+
+        let nowInWebArea = insideWebArea || d.role == "AXWebArea"
+
+        // Browser chrome private-mode indicator check (outside AXWebArea so web page prose does not false-positive).
+        if isBrowser && !insideWebArea && !observedPrivateMarker && depth > 0 && Date() <= deadline {
+            if d.role == "AXWebArea" {
+                observedWebArea = true
+                if browserUrl == nil {
+                    let rawUrl = reader.text(element, "AXURL")
+                    if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                    browserUrl = sanitizeBrowserURL(rawUrl)
+                }
+                let desc = reader.text(element, kAXDescriptionAttribute as String) ?? ""
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                if matchesPrivateWindowMarker(desc) { observedPrivateMarker = true }
+            } else if ["AXToolbar", "AXButton", "AXPopUpButton", "AXStaticText", "AXMenuButton", "AXGroup"].contains(d.role) {
+                let desc = reader.text(element, kAXDescriptionAttribute as String) ?? ""
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                let title = reader.text(element, kAXTitleAttribute as String) ?? ""
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                let ident = reader.text(element, "AXIdentifier") ?? ""
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                if matchesPrivateWindowMarker("\(title) \(desc) \(ident)") {
+                    observedPrivateMarker = true
+                }
+            }
+        } else if isBrowser && d.role == "AXWebArea" {
+            observedWebArea = true
+            if browserUrl == nil && Date() <= deadline {
+                let rawUrl = reader.text(element, "AXURL")
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                browserUrl = sanitizeBrowserURL(rawUrl)
+            }
+            if !observedPrivateMarker && Date() <= deadline {
+                let desc = reader.text(element, kAXDescriptionAttribute as String) ?? ""
+                if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+                if matchesPrivateWindowMarker(desc) { observedPrivateMarker = true }
             }
         }
-        output.append(result)
+
+        // Owner mask check: fail closed if owner masks are configured and display projection or leaf geometry is unavailable.
+        let maskedByUser: Bool = {
+            if !ownerMasksConfigured { return false }
+            if userDisplayMasks.isEmpty { return true }
+            guard let bounds = d.bounds else { return true }
+            return userDisplayMasks.contains { $0.intersects(bounds) }
+        }()
+
+        // Container bypass guard: only read text on explicit leaf text roles with zero children.
+        if includeText && !maskedByUser && d.childCount == 0 && leafTextRoles.contains(d.role) && Date() <= deadline {
+            let rawText = reader.text(element, kAXValueAttribute as String) ?? reader.text(element, kAXTitleAttribute as String) ?? ""
+            if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+            let sliced = boundedUTF8Slice(rawText, maxBytes: 4096)
+            if sliced.truncated { truncated = true }
+            let candidate = sliced.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+            if !candidate.isEmpty && candidate != lastLine {
+                let bounded = candidate.count > 2000 ? String(candidate.prefix(2000)) : candidate
+                let boundedBytes = bounded.utf8.count
+                if totalChars + bounded.count + 1 <= maxChars && totalUtf8Bytes + boundedBytes + 1 <= maxTotalUtf8Bytes {
+                    lines.append(bounded)
+                    lastLine = bounded
+                    totalChars += bounded.count + 1
+                    totalUtf8Bytes += boundedBytes + 1
+                    textNodeCount += 1
+                } else {
+                    truncated = true
+                }
+            }
+        }
+
+        if d.childCount < 0 {
+            truncated = true
+            maskCoverageComplete = false
+            return
+        }
+        guard d.childCount > 0 else { return }
+        if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+        let remaining = max(0, maxNodes - visited)
+        let limit = min(d.childCount, remaining)
+        if limit < d.childCount {
+            truncated = true
+            maskCoverageComplete = false
+        }
+        guard limit > 0 else { return }
+        guard let children = reader.children(element, limit) else {
+            truncated = true
+            maskCoverageComplete = false
+            return
+        }
+        if children.count < limit {
+            truncated = true
+            maskCoverageComplete = false
+        }
+        if Date() > deadline { truncated = true; maskCoverageComplete = false; return }
+        for child in children {
+            visit(child, depth: depth + 1, clip: nextClip, insideWebArea: nowInWebArea)
+            if truncated && (visited >= maxNodes || Date() > deadline) { break }
+        }
     }
-    truncated = truncated || !reader.valid() || Date() > deadline
-    if requireUnoccludedRegion && truncated { return ("blocked", [], true) }
-    return ("ok", output, truncated)
-}
-func wechatCaptureSnapshot(_ input: Data) -> [String: Any] {
-    guard input.count <= 32768, let q = try? JSONSerialization.jsonObject(with: input) as? [String: Any],
-          let appId = q["appId"] as? String, appId == "com.tencent.xinWeChat", let pid = q["pid"] as? Int32,
-          let masks = q["masks"] as? [[String: Double]], masks.count <= 100 else { return ["status": "blocked"] }
-    if q["requireUnoccludedRegion"] != nil && !(q["requireUnoccludedRegion"] is Bool) { return ["status": "blocked"] }
-    guard AXIsProcessTrusted() else { return ["status": "permission_required"] }
-    guard !captureLocked(), let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid, app.bundleIdentifier == appId else { return ["status": "blocked"] }
-    let version = app.bundleURL.flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String } ?? ""
-    guard version == "4.1.15", let versions = q["versions"] as? [String], versions.isEmpty || versions.contains(version) else { return ["status": "unsupported"] }
-    let root = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(root, 0.05)
-    guard let window = captureFocusedWindow(root), let proof = captureProof(window, pid) else { return ["status": "unsupported"] }
-    var rectangles: [CGRect] = []
-    for mask in masks {
-        guard let x = mask["x"], let y = mask["y"], let width = mask["width"], let height = mask["height"],
-              [x,y,width,height].allSatisfy({ $0.isFinite }), x >= 0, y >= 0, width > 0, height > 0, x + width <= 1, y + height <= 1 else { return ["status": "blocked"] }
-        rectangles.append(CGRect(x: proof.screen.minX + x * proof.screen.width, y: proof.screen.minY + y * proof.screen.height, width: width * proof.screen.width, height: height * proof.screen.height))
-    }
-    let snapshot = sanitizedWechatNodes(window, reader: captureReader(), proof: proof, masks: rectangles, deadline: Date().addingTimeInterval(1), requireUnoccludedRegion: q["requireUnoccludedRegion"] as? Bool == true)
-    guard snapshot.status == "ok" else { return ["status": snapshot.status] }
-    guard AXIsProcessTrusted(), !captureLocked(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-          let current = captureFocusedWindow(root), CFEqual(window, current), let after = captureProof(current, pid),
-          after.windowID == proof.windowID, after.bounds == proof.bounds, after.screen == proof.screen, after.occlusions == proof.occlusions else { return ["status": "stale"] }
-    return ["status": "ok", "snapshot": ["appId": appId, "appVersion": version, "activity": "", "observedAt": ISO8601DateFormatter().string(from: Date()), "nodes": snapshot.nodes, "truncated": snapshot.truncated]]
+
+    visit(root, depth: 0, clip: windowBounds, insideWebArea: false)
+    let readerValid = reader.valid()
+    let finalTruncated = truncated || !readerValid || Date() > deadline
+    let finalMaskCoverageComplete = maskCoverageComplete && !finalTruncated && readerValid
+    return GenericAXExtraction(
+        text: lines.joined(separator: "\n"),
+        textNodeCount: textNodeCount,
+        rejectedNormalizedMasks: rejectedMasks,
+        browserUrl: browserUrl,
+        observedWebArea: observedWebArea,
+        observedPrivateMarker: observedPrivateMarker,
+        truncated: finalTruncated,
+        maskCoverageComplete: finalMaskCoverageComplete
+    )
 }
 
-struct BrowserCapturePage<E> {
-    var element: E
-    var url: String
-    var viewport: CGRect
+/// Defense-in-depth helper inspecting on-screen CGWindowList for browser windows that are
+/// either private/incognito OR have missing/empty titles (fail-closed).
+func backgroundPrivateBrowserBundleIDs(windows: [[String: Any]], resolveBundle: (Int32) -> String?) -> Set<String> {
+    var privateBrowsers = Set<String>()
+    for window in windows {
+        let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        if (window[kCGWindowAlpha as String] as? Double ?? 1.0) <= 0 { continue }
+        guard let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              let bid = resolveBundle(pid), isBrowserBundleID(bid) else { continue }
+        let name = ((window[kCGWindowName as String] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || matchesPrivateWindowMarker(name) {
+            privateBrowsers.insert(bid)
+        }
+    }
+    return privateBrowsers
 }
-func browserCapturePage<E>(_ window: E, reader: CaptureAXReader<E>, proof: CaptureWindowProof, deadline: Date, failure: ((String) -> Void)? = nil) -> BrowserCapturePage<E>? {
-    guard proof.occlusions.isEmpty else { return nil }
-    let tree = scanCaptureTree(window, reader: reader, window: proof.bounds, deadline: deadline, stopAtWebArea: true)
-    guard !tree.truncated else { failure?("web_tree_incomplete"); return nil }
-    // Traversal stops at each main web area: no page text is read and embedded
-    // frame trees cannot become alternative candidates or exhaust the budget.
-    let areas = tree.nodes.indices.filter { tree.nodes[$0].descriptor.role == "AXWebArea" }
-    guard areas.count == 1, let index = areas.first else { failure?("web_area_ambiguous"); return nil }
-    guard let viewport = tree.nodes[index].descriptor.bounds, tree.nodes[index].clip.contains(viewport), proof.bounds.contains(viewport) else { failure?("web_area_geometry"); return nil }
-    guard let url = reader.text(tree.nodes[index].element, "AXURL"), url.count <= 2000,
-          !url.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
-          let parsed = URLComponents(string: url), ["http", "https"].contains(parsed.scheme?.lowercased() ?? ""),
-          parsed.host?.isEmpty == false, parsed.user == nil, parsed.password == nil, reader.valid(), Date() <= deadline else { failure?("web_url_unavailable"); return nil }
-    return BrowserCapturePage(element: tree.nodes[index].element, url: url, viewport: viewport)
+
+// MARK: - Live macOS Accessibility Runtime
+
+private func axAttr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    AXUIElementSetMessagingTimeout(element, 0.05)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+    return value
 }
-func browserCaptureContext(_ input: Data) -> [String: Any] {
-    guard input.count <= 4096, let q = try? JSONSerialization.jsonObject(with: input) as? [String: Any],
-          q["appId"] as? String == "com.google.Chrome", let pid = q["pid"] as? Int32 else { return ["status": "blocked"] }
+
+private func axBounds(_ element: AXUIElement) -> CGRect? {
+    guard let p = axAttr(element, kAXPositionAttribute),
+          let s = axAttr(element, kAXSizeAttribute),
+          CFGetTypeID(p) == AXValueGetTypeID(),
+          CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
+          AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size) else { return nil }
+    let rect = CGRect(origin: point, size: size)
+    guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+          rect.size.width.isFinite, rect.size.height.isFinite,
+          rect.size.width > 0, rect.size.height > 0 else { return nil }
+    return rect
+}
+
+private func sessionScreenLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+}
+
+private func liveAXReader() -> GenericAXReader<AXUIElement> {
+    var failed = false
+    func read(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(e, 0.05)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(e, key as CFString, &value)
+        if status != .success && status != .attributeUnsupported && status != .noValue {
+            failed = true
+        }
+        return status == .success ? value : nil
+    }
+    return GenericAXReader(
+        describe: { e in
+            let role = read(e, kAXRoleAttribute) as? String ?? ""
+            let subrole = read(e, kAXSubroleAttribute) as? String ?? ""
+            var settable = DarwinBoolean(false)
+            AXUIElementSetMessagingTimeout(e, 0.05)
+            let setter = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable)
+            var count: CFIndex = 0
+            AXUIElementSetMessagingTimeout(e, 0.05)
+            let counted = AXUIElementGetAttributeValueCount(e, kAXChildrenAttribute as CFString, &count)
+            let countUncertain = ![AXError.success, AXError.attributeUnsupported, AXError.noValue].contains(counted)
+            if countUncertain { failed = true }
+            let explicitEditable = (read(e, "AXEditable") as? Bool) == true
+            // Never blanket-exempt container roles: any non-scrollbar element whose AXValue is settable,
+            // whose AXEditable is true, or whose settability query errored is treated as protected/editable.
+            let setterUncertain = ![AXError.success, AXError.attributeUnsupported, AXError.noValue].contains(setter)
+            let editable = protectedInputRoles.contains(role) ||
+                protectedInputRoles.contains(subrole) ||
+                explicitEditable ||
+                (!nonTextValueRoles.contains(role) && (settable.boolValue || setterUncertain))
+            let hidden = (read(e, "AXHidden") as? Bool == true) || (read(e, "AXVisible") as? Bool == false)
+            return GenericAXDescriptor(
+                role: role,
+                subrole: subrole,
+                bounds: axBounds(e),
+                hidden: hidden,
+                editable: editable,
+                childCount: counted == .success ? max(0, count) : ((counted == .attributeUnsupported || counted == .noValue) ? 0 : -1),
+                uncertain: role.isEmpty || countUncertain
+            )
+        },
+        children: { e, limit in
+            guard limit > 0 else { return [] }
+            AXUIElementSetMessagingTimeout(e, 0.05)
+            var values: CFArray?
+            guard AXUIElementCopyAttributeValues(e, kAXChildrenAttribute as CFString, 0, limit, &values) == .success,
+                  let list = values as? [AXUIElement] else { return nil }
+            for child in list { AXUIElementSetMessagingTimeout(child, 0.05) }
+            return list
+        },
+        text: { e, attribute in
+            guard let value = read(e, attribute) else { return nil }
+            if attribute == "AXURL" {
+                return (value as? URL)?.absoluteString ?? (value as? String)
+            }
+            return value as? String
+        },
+        valid: { !failed }
+    )
+}
+
+private func activeDisplays() -> [ScreenDisplayRect] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).map { ScreenDisplayRect(id: $0, frame: CGDisplayBounds($0)) }
+}
+
+private func isFocusedElementAddressBar(_ appElement: AXUIElement) -> Bool {
+    guard let focusedRef = axAttr(appElement, kAXFocusedUIElementAttribute),
+          CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return false }
+    let focused = unsafeBitCast(focusedRef, to: AXUIElement.self)
+    let role = axAttr(focused, kAXRoleAttribute) as? String ?? ""
+    return protectedInputRoles.contains(role)
+}
+
+private func readFrontmostOnMain() -> (pid: pid_t, bundleID: String) {
+    let read = { () -> (pid_t, String) in
+        let app = NSWorkspace.shared.frontmostApplication
+        return (app?.processIdentifier ?? 0, app?.bundleIdentifier ?? "")
+    }
+    return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+}
+
+/// Runs bounded generic macOS AX extraction for the requested foreground app.
+/// Always called on a background queue; never blocks the daemon main RunLoop.
+func captureAXContext(_ params: [String: Any]) -> [String: Any] {
     guard AXIsProcessTrusted() else { return ["status": "permission_required"] }
-    guard !captureLocked(), let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid, app.bundleIdentifier == "com.google.Chrome" else { return ["status": "blocked"] }
-    let root = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(root, 0.05)
-    // Chromium enables its native accessibility tree when an assistive client
-    // queries the application role. This reads identity, never page content.
-    _ = captureAttribute(root, kAXRoleAttribute)
-    guard let window = captureFocusedWindow(root), let bounds = captureBounds(window), let windows = captureWindows() else { return ["status": "unsupported", "reason": "focused_window_unavailable"] }
-    let title = captureAttribute(window, kAXTitleAttribute) as? String
-    let titleSuffix = " - \(app.localizedName ?? "Google Chrome")"
-    let screen = CGDisplayBounds(CGMainDisplayID())
-    guard let initial = captureWindowProof(windows, pid: pid, focused: bounds, screen: screen, focusedTitle: title, focusedTitleSuffix: titleSuffix) else { return ["status": "unsupported", "reason": "window_identity_ambiguous"] }
-    let transparent = captureTransparentDockWindows(windows, before: initial.windowID, within: bounds, screen: screen)
-    guard let proof = captureWindowProof(windows, pid: pid, focused: bounds, screen: screen, focusedTitle: title, focusedTitleSuffix: titleSuffix, transparentSystemWindows: transparent), proof.occlusions.isEmpty else { return ["status": "unsupported", "reason": "window_occluded"] }
-    let browserWindows = visibleBrowserWindowCount(windows, within: proof.screen, resolveBundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
-    let reader = captureReader()
-    var reason = "web_area_unavailable"
-    guard let page = browserCapturePage(window, reader: reader, proof: proof, deadline: Date().addingTimeInterval(1), failure: { reason = $0 }) else { return ["status": "unsupported", "reason": reason] }
-    guard let current = captureFocusedWindow(root), let currentBounds = captureBounds(current), let currentWindows = captureWindows() else { return ["status": "stale"] }
-    let afterTransparent = captureTransparentDockWindows(currentWindows, before: proof.windowID, within: currentBounds, screen: screen)
-    // Alpha acquisition is asynchronous. Re-read focus and the entire relevant
-    // stack after it; a new/changed overlay must not escape through an old list.
-    guard AXIsProcessTrusted(), !captureLocked(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-          let finalWindow = captureFocusedWindow(root), CFEqual(window, finalWindow), let finalBounds = captureBounds(finalWindow), finalBounds == currentBounds,
-          captureAttribute(finalWindow, kAXTitleAttribute) as? String == title, let finalWindows = captureWindows(),
-          let requested = captureWindowProof(currentWindows, pid: pid, focused: currentBounds, screen: screen, focusedTitle: title, focusedTitleSuffix: titleSuffix, transparentSystemWindows: afterTransparent),
-          let after = captureWindowProof(finalWindows, pid: pid, focused: finalBounds, screen: CGDisplayBounds(CGMainDisplayID()), focusedTitle: title, focusedTitleSuffix: titleSuffix, transparentSystemWindows: afterTransparent),
-          requested.stack == after.stack,
-          after.windowID == proof.windowID, after.bounds == proof.bounds, after.screen == proof.screen, after.occlusions.isEmpty,
-          after.stack == proof.stack,
-          visibleBrowserWindowCount(finalWindows, within: after.screen, resolveBundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }) == browserWindows,
-          captureBounds(page.element) == page.viewport, reader.text(page.element, "AXURL") == page.url else { return ["status": "stale"] }
-    return ["status": "ok", "appId": "com.google.Chrome", "pid": Int(pid), "url": page.url, "window": captureRectJSON(proof.bounds), "viewport": captureRectJSON(page.viewport), "screen": captureRectJSON(proof.screen), "windowId": proof.windowID, "visibleBrowserWindows": browserWindows]
+    guard !sessionScreenLocked() else { return ["status": "locked"] }
+    guard let pid = (params["pid"] as? NSNumber)?.int32Value, pid > 0 else {
+        return ["status": "failed", "error": "invalid_pid"]
+    }
+    let expectedAppId = (params["appId"] as? String) ?? ""
+    let includeText = (params["includeText"] as? Bool) ?? true
+    let budgetMs = max(50, min(1000, (params["budgetMs"] as? NSNumber)?.intValue ?? 250))
+    let rawMasks = (params["masks"] as? [[String: Any]]) ?? []
+    var normalizedUserMasks: [CGRect] = []
+    for item in rawMasks.prefix(100) {
+        if let x = (item["x"] as? NSNumber)?.doubleValue,
+           let y = (item["y"] as? NSNumber)?.doubleValue,
+           let w = (item["width"] as? NSNumber)?.doubleValue,
+           let h = (item["height"] as? NSNumber)?.doubleValue,
+           [x, y, w, h].allSatisfy({ $0.isFinite }), x >= 0, y >= 0, w > 0, h > 0, x + w <= 1, y + h <= 1 {
+            normalizedUserMasks.append(CGRect(x: x, y: y, width: w, height: h))
+        }
+    }
+
+    let focusEpochBefore = currentNativeFocusTransitionEpoch()
+    let (frontPid, frontBundleID) = readFrontmostOnMain()
+    guard frontPid == pid, (expectedAppId.isEmpty || frontBundleID == expectedAppId) else {
+        return ["status": "stale_app"]
+    }
+
+    let deadline = Date().addingTimeInterval(Double(budgetMs) / 1000.0)
+    let appElement = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appElement, 0.05)
+
+    guard let winRef = axAttr(appElement, kAXFocusedWindowAttribute),
+          CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+        let browserState = isBrowserBundleID(frontBundleID) ? "unknown" : "not_browser"
+        return [
+            "status": "ok",
+            "appId": frontBundleID,
+            "pid": Int(pid),
+            "windowTitle": "",
+            "browserPrivateState": browserState,
+            "text": "",
+            "textNodeCount": 0,
+            "truncated": true,
+            "maskCoverageComplete": false,
+            "rejectedMasks": [],
+        ]
+    }
+    let window = unsafeBitCast(winRef, to: AXUIElement.self)
+    AXUIElementSetMessagingTimeout(window, 0.05)
+
+    let rawTitle = (axAttr(window, kAXTitleAttribute) as? String) ?? ""
+    let windowTitle = String(boundedUTF8Slice(rawTitle, maxBytes: 4000).text.prefix(1000))
+    let rawDesc = (axAttr(window, kAXDescriptionAttribute) as? String) ?? ""
+    let windowDescription = String(boundedUTF8Slice(rawDesc, maxBytes: 2000).text.prefix(500))
+    let windowSubrole = (axAttr(window, kAXSubroleAttribute) as? String) ?? ""
+    let windowBounds = axBounds(window)
+
+    let displays = activeDisplays()
+    let targetDisplayID = selectFocusedDisplay(windowBounds: windowBounds, displays: displays, mainDisplayID: CGMainDisplayID())
+    let displayFrame = displays.first(where: { $0.id == targetDisplayID })?.frame ?? CGRect.zero
+    let cgWindows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    let matchedWindow = windowBounds.flatMap { matchFocusedCGWindow(pid: pid, windowBounds: $0, windowTitle: windowTitle, windows: cgWindows) }
+
+    let userDisplayMasks = displayFrame.width > 0 && displayFrame.height > 0 ? normalizedUserMasks.map { m in
+        CGRect(
+            x: displayFrame.minX + m.minX * displayFrame.width,
+            y: displayFrame.minY + m.minY * displayFrame.height,
+            width: m.width * displayFrame.width,
+            height: m.height * displayFrame.height
+        )
+    } : []
+
+    let isBrowser = isBrowserBundleID(frontBundleID)
+    if isBrowser && matchesPrivateWindowMarker("\(windowTitle) \(windowDescription) \(windowSubrole)") {
+        var blocked: [String: Any] = [
+            "status": "ok",
+            "appId": frontBundleID,
+            "pid": Int(pid),
+            "windowTitle": "",
+            "browserPrivateState": "private",
+            "text": "",
+            "textNodeCount": 0,
+            "truncated": false,
+            "maskCoverageComplete": false,
+            "rejectedMasks": [],
+        ]
+        if let tid = targetDisplayID { blocked["displayId"] = String(tid) }
+        return blocked
+    }
+
+    let extracted = extractGenericAXText(
+        window,
+        reader: liveAXReader(),
+        windowBounds: windowBounds ?? displayFrame,
+        displayFrame: displayFrame,
+        userDisplayMasks: userDisplayMasks,
+        deadline: deadline,
+        includeText: includeText,
+        isBrowser: isBrowser,
+        hasOwnerMasks: !normalizedUserMasks.isEmpty
+    )
+
+    // Fallback URL via AXDocument only when the user is NOT actively typing in an address bar.
+    var browserUrl = extracted.browserUrl
+    if isBrowser && browserUrl == nil && Date() <= deadline && !isFocusedElementAddressBar(appElement) {
+        if let docUrl = axAttr(window, kAXDocumentAttribute) as? String {
+            browserUrl = sanitizeBrowserURL(docUrl)
+        }
+    }
+
+    let finalBrowserState = detectBrowserPrivateState(
+        bundleID: frontBundleID,
+        windowTitle: windowTitle,
+        windowDescription: windowDescription,
+        windowSubrole: windowSubrole,
+        observedPrivateMarker: extracted.observedPrivateMarker,
+        observedWebArea: extracted.observedWebArea,
+        browserUrl: browserUrl,
+        traversalComplete: extracted.maskCoverageComplete
+    )
+    if finalBrowserState == "private" || finalBrowserState == "unknown" {
+        return [
+            "status": "ok",
+            "appId": frontBundleID,
+            "pid": Int(pid),
+            "windowTitle": "",
+            "browserPrivateState": finalBrowserState,
+            "text": "",
+            "textNodeCount": 0,
+            "truncated": extracted.truncated,
+            "maskCoverageComplete": false,
+            "rejectedMasks": [],
+        ]
+    }
+
+    // Revalidate frontmost PID, focus transition epoch, and focused window identity/bounds after AX traversal
+    // so same-app window switches or drags during traversal cannot bind stale masks to a new window.
+    let (postPid, _) = readFrontmostOnMain()
+    guard postPid == pid, currentNativeFocusTransitionEpoch() == focusEpochBefore else {
+        return ["status": "stale_app"]
+    }
+    if let postWinRef = axAttr(appElement, kAXFocusedWindowAttribute),
+       CFGetTypeID(postWinRef) == AXUIElementGetTypeID() {
+        let postWin = unsafeBitCast(postWinRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(postWin, 0.05)
+        let postRawTitle = (axAttr(postWin, kAXTitleAttribute) as? String) ?? ""
+        let postTitle = String(boundedUTF8Slice(postRawTitle, maxBytes: 4000).text.prefix(1000))
+        let postBounds = axBounds(postWin)
+        if postTitle != windowTitle {
+            return ["status": "stale_app"]
+        }
+        if let b1 = windowBounds, let b2 = postBounds, !rectsClose(b1, b2, tolerance: 1.5) {
+            return ["status": "stale_app"]
+        }
+        if (windowBounds == nil) != (postBounds == nil) {
+            return ["status": "stale_app"]
+        }
+    } else {
+        return ["status": "stale_app"]
+    }
+
+    let geometryBound = targetDisplayID != nil && matchedWindow != nil && displayFrame.width > 0 && displayFrame.height > 0
+    let maskCoverageComplete = extracted.maskCoverageComplete && geometryBound
+    let maskDicts: [[String: Double]] = extracted.rejectedNormalizedMasks.map { r in
+        ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
+    }
+    var result: [String: Any] = [
+        "status": "ok",
+        "appId": frontBundleID,
+        "pid": Int(pid),
+        "windowTitle": windowTitle,
+        "browserPrivateState": finalBrowserState,
+        "text": includeText ? extracted.text : "",
+        "textNodeCount": includeText ? extracted.textNodeCount : 0,
+        "truncated": extracted.truncated,
+        "maskCoverageComplete": maskCoverageComplete,
+        "focusEpoch": focusEpochBefore,
+        "rejectedMasks": maskDicts,
+    ]
+    if let tid = targetDisplayID {
+        result["displayId"] = String(tid)
+        if displayFrame.width > 0 && displayFrame.height > 0 {
+            result["displayBounds"] = [
+                "x": displayFrame.minX,
+                "y": displayFrame.minY,
+                "width": displayFrame.width,
+                "height": displayFrame.height,
+            ]
+        }
+    }
+    if let url = browserUrl { result["browserUrl"] = url }
+    if let mw = matchedWindow {
+        result["windowId"] = Int(mw.windowID)
+        result["windowBounds"] = [
+            "x": mw.bounds.minX,
+            "y": mw.bounds.minY,
+            "width": mw.bounds.width,
+            "height": mw.bounds.height,
+        ]
+    }
+    return result
 }

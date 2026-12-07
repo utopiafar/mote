@@ -79,4 +79,16 @@ object SourceAdapters {
             override fun scan(context: Context, source: LocalSource, cancellation: CancellationSignal): SourceEmission =
                 SourceEmission.Archived(FileSources(context, cancellation).scan(source))
         })
+        .register(object : SourceAdapter {
+            override val kind = MediaAlbumSources.KIND
+            override val version = 1
+            override val queueKind = SourceQueueKind.FILE_ARCHIVE
+            override fun validateConfiguration(source: LocalSource) {
+                require(MediaAlbumUri.isValid(source.uri) && source.tree) { MoteI18n.text("选择有效的手机相册") }
+            }
+            override fun available(context: Context, source: LocalSource) = MediaAlbumPermissions.hasAnyAccess(context)
+            override fun lastScan(context: Context, source: LocalSource) = context.fileArchives().state(source.id).optString("lastScan")
+            override fun scan(context: Context, source: LocalSource, cancellation: CancellationSignal): SourceEmission =
+                SourceEmission.Archived(MediaAlbumSources(context, cancellation).scan(source))
+        })
 }

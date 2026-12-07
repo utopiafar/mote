@@ -28,8 +28,17 @@ async function fixture(t:import('node:test').TestContext){
  Object.assign(dom.window.HTMLElement.prototype,{scrollIntoView:()=>{},attachEvent:()=>{},detachEvent:()=>{}});dom.window.scrollTo=()=>{};
  const root=createRoot(dom.window.document.getElementById('root')!);t.after(async()=>{await act(async()=>root.unmount());configureLocale(()=>locale);for(const[key,value]of prior)if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);dom.window.close();});return{root,d:dom.window.document,w:dom.window};
 }
+function filterMockMemories(items:unknown,path:string){
+ const list=Array.isArray(items)?items as Record<string,any>[]:[];
+ const category=new URL('http://localhost'+path).searchParams.get('category');
+ if(!category)return list;
+ return list.filter(item=>{
+  const resolved=item.status==='proposed'?'proposed':item.contextPriority==='standing'?'standing':item.coding?.kind==='preference'?'preference':item.domain==='personal'?'preference':'all';
+  return resolved===category;
+ });
+}
 function api(handler:(path:string,init?:RequestInit)=>unknown,owner:()=>unknown=()=>undefined):Api{
- return {request:async(path:string,init?:RequestInit)=>{const value=handler(path,init);if(value!==undefined)return value;if(path.startsWith('/api/operations/changes'))return{ids:[],cursor:0,hasMore:false,reset:false};if(path==='/api/memory-jobs')return{items:[],nextCursor:null};if(path==='/api/context-trees')return{items:[]};if(path==='/api/execution-settings')return{queues:{agents:{active:0,waiting:0,limit:1},llm:{active:0,waiting:0,limit:1}}};if(path==='/api/model-settings')return modelView();if(path==='/api/memory-settings')return{settings:{consolidation:{enabled:false,maxItems:5}},extensions:[]};if(path.startsWith('/api/memories?'))return{items:owner(),nextCursor:null};if(path.startsWith('/api/assistant/commitments'))return{items:[],nextCursor:null};return{items:[],nextCursor:null};},setAgentTimeout:()=>{}} as Api;
+ return {request:async(path:string,init?:RequestInit)=>{const value=handler(path,init);if(value!==undefined)return value;if(path.startsWith('/api/operations/changes'))return{ids:[],cursor:0,hasMore:false,reset:false};if(path==='/api/memory-jobs')return{items:[],nextCursor:null};if(path==='/api/context-trees')return{items:[]};if(path==='/api/execution-settings')return{queues:{agents:{active:0,waiting:0,limit:1},llm:{active:0,waiting:0,limit:1}}};if(path==='/api/model-settings')return modelView();if(path==='/api/memory-settings')return{settings:{consolidation:{enabled:false,maxItems:5}},extensions:[]};if(path.startsWith('/api/memories?')){const items=filterMockMemories(owner(),path);return{items,nextCursor:null,total:items.length};}if(path.startsWith('/api/assistant/commitments'))return{items:[],nextCursor:null};return{items:[],nextCursor:null};},setAgentTimeout:()=>{}} as Api;
 }
 const click=async(d:Document,label:string)=>act(async()=>{const buttons=[...d.querySelectorAll('button')];const button=buttons.find(button=>button.textContent?.trim()===label)??buttons.find(button=>button.textContent?.includes(label));assert.ok(button,label);button.click();});
 const fill=async(d:Document,input:HTMLInputElement|HTMLTextAreaElement,value:string)=>act(async()=>{
@@ -213,4 +222,113 @@ test('assistant memory route honors ?memory= and ?memorySource= parameters',asyn
   w.dispatchEvent(new w.HashChangeEvent('hashchange'));
  });
  assert.match(d.querySelector('.memory-work-scope-notice')?.textContent??'',/Generated route capture/);
+});
+
+test('MemoryPage displays total page count, paginates via offset, and renders memory event time',async t=>{
+ const{root,d}=await fixture(t);
+ const requested:string[]=[];
+ const page1Items=[memory(ids.standing,'较新的记忆',{evidence:[{id:'30000000-0000-4000-8000-000000000010',capturedAt:'2026-12-06T00:00:00Z',receivedAt:'2026-12-06T00:00:00Z',recordedAt:'2026-12-03T14:00:00+08:00',contentHash:'h1'}]})];
+ const page2Items=[memory(ids.matter,'更早的记忆',{evidence:[{id:'30000000-0000-4000-8000-000000000011',capturedAt:'2026-12-06T00:00:00Z',receivedAt:'2026-12-06T00:00:00Z',recordedAt:'2026-06-13T13:00:00+08:00',contentHash:'h2'}]})];
+ const owner=api(path=>{
+  if(path.startsWith('/api/memories?')){
+   requested.push(path);
+   const params=new URL('http://localhost'+path).searchParams;
+   const offset=Number(params.get('offset')??'0');
+   return offset>=30?{items:page2Items,nextCursor:null,total:65}:{items:page1Items,nextCursor:'next',total:65};
+  }
+  return undefined;
+ },()=>page1Items) as Api;
+ await render(root,owner);
+ assert.match(d.querySelector('.memory-page-filters')!.textContent!,/全部 65/);
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/12月3日|Dec 3|12\/3/);
+ const pagination=d.querySelector('.memory-page-pagination')!;
+ assert.ok(pagination,'pagination bar renders when multiple pages exist');
+ assert.match(pagination.textContent!,/第 1 \/ 3 页 · 共 65 条/);
+ await click(d,'下一页');
+ assert.ok(requested.some(path=>new URL('http://localhost'+path).searchParams.get('offset')==='30'),'clicking Next requests offset=30');
+ assert.match(d.querySelector('.memory-page-pagination')!.textContent!,/第 2 \/ 3 页 · 共 65 条/);
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/更早的记忆/);
+ await click(d,'上一页');
+ assert.match(d.querySelector('.memory-page-pagination')!.textContent!,/第 1 \/ 3 页 · 共 65 条/);
+});
+
+test('MemoryPage paginates search results, filters matching collections before pagination with page reset, handles last-page deletion, caps max offset page, and falls back to createdAt',async t=>{
+ const{root,d}=await fixture(t);
+ const requested:string[]=[];
+ const fallbackMemory=memory(ids.standing,'无依据回退时间',{createdAt:'2026-05-01T08:00:00+08:00',updatedAt:'2026-12-06T08:00:00+08:00',evidence:[]});
+ const page2Proposed=memory(ids.pending,'跨页待确认记忆',{status:'proposed'});
+ let secondPageItems=[page2Proposed];
+ const owner=api((path,init)=>{
+  if(init?.method==='DELETE'&&path===`/api/memories/${ids.pending}`){secondPageItems=[];return{deleted:1};}
+  if(path.startsWith('/api/memories?')){
+   requested.push(path);
+   const params=new URL('http://localhost'+path).searchParams;
+   const query=params.get('query');
+   const category=params.get('category');
+   const offset=Number(params.get('offset')??'0');
+   if(query==='GEN_MANY'){
+    return offset>=30?{items:[memory(ids.matter,'搜索第2页命中')],nextCursor:null,total:35}:{items:[memory(ids.standing,'搜索第1页命中')],nextCursor:'search-next',total:35};
+   }
+   if(query==='GEN_HUGE'){
+    return {items:[fallbackMemory],nextCursor:'huge-next',total:100021};
+   }
+   if(category==='proposed'){
+    return {items:secondPageItems,nextCursor:null,total:secondPageItems.length};
+   }
+   const total=30+secondPageItems.length;
+   return offset>=30?{items:secondPageItems,nextCursor:null,total}:{items:[fallbackMemory],nextCursor:secondPageItems.length?'page-next':null,total};
+  }
+  return undefined;
+ },()=>[fallbackMemory]) as Api;
+ await render(root,owner);
+ // Fallback time agrees with SQL ordering (createdAt, not updatedAt).
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/5月1日|May 1|5\/1/);
+ assert.doesNotMatch(d.querySelector('.memory-page-row')!.textContent!,/12月6日|Dec 6|12\/6/);
+ // Go to page 2 and switch to 待确认 -> resets to page 1 and filters matching collection.
+ await click(d,'下一页');
+ assert.match(d.querySelector('.memory-page-pagination')!.textContent!,/第 2 \/ 2 页 · 共 31 条/);
+ await click(d,'待确认');
+ assert.ok(requested.some(path=>{const p=new URL('http://localhost'+path).searchParams;return p.get('category')==='proposed'&&!p.get('offset');}),'switching filter resets to page 1 and queries matching category');
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/跨页待确认记忆/);
+ // Go back to 全部 -> page 2 -> delete sole item on last page -> steps back to page 1 cleanly.
+ await click(d,'全部');
+ await click(d,'下一页');
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/跨页待确认记忆/);
+ await click(d,'不对');
+ await act(async()=>{await new Promise(resolve=>setTimeout(resolve,20));});
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/无依据回退时间/);
+ assert.equal(d.querySelector('.memory-page-pagination'),null,'returns to page 1 and hides pagination when total drops to single page');
+ // Search pagination works beyond 30 items.
+ const input=d.querySelector<HTMLInputElement>('#memory-page-search-input')!;
+ await fill(d,input,'GEN_MANY');
+ await act(async()=>input.form!.dispatchEvent(new d.defaultView!.Event('submit',{bubbles:true,cancelable:true})));
+ assert.match(d.querySelector('.memory-page-pagination')!.textContent!,/第 1 \/ 2 页 · 共 35 条/);
+ await click(d,'下一页');
+ assert.ok(requested.some(path=>{const p=new URL('http://localhost'+path).searchParams;return p.get('query')==='GEN_MANY'&&p.get('offset')==='30';}));
+ assert.match(d.querySelector('.memory-page-row')!.textContent!,/搜索第2页命中/);
+ // Advertised pages never exceed MAX_MEMORY_OFFSET (100000 -> max page 3334).
+ await fill(d,input,'GEN_HUGE');
+ await act(async()=>input.form!.dispatchEvent(new d.defaultView!.Event('submit',{bubbles:true,cancelable:true})));
+ assert.match(d.querySelector('.memory-page-pagination')!.textContent!,/第 1 \/ 3334 页 · 共 100021 条/);
+ assert.doesNotMatch(d.querySelector('.memory-page-pagination')!.textContent!,/3335/);
+});
+
+test('MemoryPage renders server-filtered people/matters items directly even when linked commitments are beyond the first commitments page',async t=>{
+ const{root,d}=await fixture(t);
+ const beyondPagePerson=memory('10000000-0000-4000-8000-000000000099','跨页承诺人物');
+ const owner=api(path=>{
+  if(path.startsWith('/api/assistant/commitments'))return{items:[],nextCursor:'more-commitments'};
+  if(path.startsWith('/api/memories?')){
+   const category=new URL('http://localhost'+path).searchParams.get('category');
+   if(category==='people')return{items:[beyondPagePerson],nextCursor:null,total:1};
+   return{items:[beyondPagePerson],nextCursor:null,total:1};
+  }
+  return undefined;
+ },()=>[beyondPagePerson]) as Api;
+ await render(root,owner);
+ await click(d,'人物');
+ const rows=[...d.querySelectorAll<HTMLElement>('.memory-page-row')];
+ assert.equal(rows.length,1,'server-filtered person memory is not dropped when absent from page 1 of commitments');
+ assert.equal(rows[0].dataset.type,'people');
+ assert.match(rows[0].textContent!,/跨页承诺人物/);
 });

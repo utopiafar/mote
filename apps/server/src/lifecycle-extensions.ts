@@ -85,14 +85,22 @@ export function registerMemoryExtensions({integrationSettings,lifecycle,store,fi
 
 /** Active windows own their retry schedule. Creation alone never activates a
  * manual task; only an explicitly started detached job may recover on startup. */
-export function recoverableMemoryJobs(store:Store,_lifecycle:MemoryLifecycle):string[]{
+export function recoverableMemoryJobs(store:Store,_lifecycle:MemoryLifecycle,now=Date.now()):string[]{
   // Material work and lifecycle windows retain recovery authority over their
-  // children. Poll only the scheduling metadata, without opening job bodies.
+  // children. Poll only the scheduling metadata, without opening job bodies,
+  // and skip parked or future-delayed waiting_for_input jobs until ready.
   return (store.db.prepare(`SELECT id FROM memory_jobs
     WHERE json_extract(json,'$.activationRequired')=0
       AND json_extract(json,'$.status') IN ('queued','running','waiting_for_input')
-      AND (json_extract(json,'$.status')!='waiting_for_input' OR json_extract(json,'$.inputPlanVersion')=1)
+      AND (
+        json_extract(json,'$.status')!='waiting_for_input'
+        OR (
+          json_extract(json,'$.inputPlanVersion')=1
+          AND coalesce(json_extract(json,'$.errorCode'),'') NOT IN ('memory_owner_input_required','memory_context_required','memory_owner_material_required','image_disclosure_disabled')
+          AND coalesce(json_extract(json,'$.availableAt'),0)<=?
+        )
+      )
       AND coalesce(json_extract(json,'$.originKey'),'') NOT GLOB 'material:*'
       AND coalesce(json_extract(json,'$.importJobId'),'') NOT GLOB 'lifecycle:*'
-    ORDER BY rowid`).all() as {id:string}[]).map(row=>row.id);
+    ORDER BY rowid`).all(now) as {id:string}[]).map(row=>row.id);
 }

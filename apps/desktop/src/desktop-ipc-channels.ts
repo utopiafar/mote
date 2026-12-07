@@ -53,13 +53,6 @@ export const captureChannels = {
   reviewApprove: 'mote:review-approve',
 } as const;
 
-export const chromeChannels = {
-  permissions: 'mote:chrome-permissions',
-  permissionsCancel: 'mote:chrome-permissions-cancel',
-  extensions: 'mote:chrome-extensions',
-  setup: 'mote:chrome-setup',
-} as const;
-
 export const deviceSettingsChannels = {
   connectionStatus: 'mote:connection-status',
   connectionPreview: 'mote:connection-preview',

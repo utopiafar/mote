@@ -15,7 +15,7 @@ import {prepareTaskContext} from '../tasks/context-assembly.js';
 import {contextToolDefinitions} from '../tool-contributions.js';
 import type {ContextRecord} from '../context-contracts.js';
 import {hostOutputPolicy, snapshotHostEvidence} from './output.js';
-import {applyMemoryRepair, applyMemoryReviewEdits, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
+import {applyMemoryRepair, applyMemoryReviewEdits, diagnoseMemoryRepairPatch, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
 import {createHostRunLifecycle} from './run-lifecycle.js';
 import {createRuntimeUsageEvents} from './runtime-events.js';
 import {hostOutputService} from './run-contracts.js';
@@ -43,7 +43,7 @@ export function assembleHostContext(input: QueryInput, seeds: ContextRecord[], o
   return {system, tools, ...assembleContext(input, seeds, system, tools, outputTokens, maxToolCalls, prepared)};
 }
 
-export function outputRepairPrompt(input: QueryInput, error: AgentResponseError, maxTokens = DEFAULT_MODEL_MAX_TOKENS, scope?: MemoryRepairScope): string {
+export function outputRepairPrompt(input: QueryInput, error: AgentResponseError, maxTokens = DEFAULT_MODEL_MAX_TOKENS, scope?: MemoryRepairScope, patchError?: string): string {
   const responseMode = prepareTaskContext(input).responseMode;
   // A missing tool result cannot be repaired by rewriting the answer. Tell the
   // model to inspect the listed image first instead of forbidding tool calls.
@@ -52,9 +52,10 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
   const requiresToolUse = error.requiresToolUse || input.repairRequiresToolUse?.() === true;
   if (scope && !requiresToolUse) {
     const {feedback,...location}=scope;
-    if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback,
+    const patchNote = patchError ? {previousPatchError: patchError} : {};
+    if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
       instruction:'Choose the prior top-level evidence entries that support the summary. Return the usual outer answer and citationIds object. In answer put only {"keepEvidence":[zero-based indices]} with one to '+scope.maxItems+' distinct indices from that array. Repeat the full citationIds needed by the retained product, including all nested claims. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product.'});
-    return JSON.stringify({responseMode, location, validationError:feedback,
+    return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
       instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return the usual outer answer and citationIds object. In answer put only one JSON object with a replacement property containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Include any newly used original IDs in citationIds. Keep every other row in place. If the correction affects multiple rows or changes their order, return a complete normal response.'});
   }
   const instruction = requiresToolUse
@@ -85,18 +86,20 @@ export async function resolveHostOutput(options: {
   runId: string;
   maxTokens?: number;
   run(): Promise<RuntimeOutcome>;
-  repair(prompt: string, error: AgentResponseError, index: number): Promise<RuntimeOutcome>;
+  repair(prompt: string, error: AgentResponseError, index: number, previousCandidate?: string): Promise<RuntimeOutcome>;
   assertCurrent(): void;
   toolsReady(): boolean;
   evaluate(text: string): Promise<HostOutputDecision>;
 }): Promise<AgentAnswer> {
   let rejected: AgentResponseError|undefined;
   let repairBase: ReturnType<typeof prepareMemoryRepair>;
+  let patchError: string|undefined;
+  let lastFullCandidate: string|undefined;
   for (let repair = 0;; repair++) {
     let outcome: RuntimeOutcome;
     try {
       const raw = rejected
-        ? await options.repair(outputRepairPrompt(options.input, rejected, options.maxTokens, repairBase?.scope), rejected, repair)
+        ? await options.repair(outputRepairPrompt(options.input, rejected, options.maxTokens, repairBase?.scope, patchError), rejected, repair, lastFullCandidate)
         : await options.run();
       outcome = parseRuntimeOutcome(raw);
       options.assertCurrent();
@@ -123,24 +126,37 @@ export async function resolveHostOutput(options: {
     let error: AgentResponseError;
     if (outcome.terminal.kind === 'output_limit') {
       repairBase = undefined;
+      patchError = undefined;
+      if (outcome.candidate?.text !== undefined) lastFullCandidate = outcome.candidate.text;
       error = new AgentResponseError('The model reached its output token limit before completing the response.', 'output_limit', false, outcome.diagnostic);
     }
     else {
       const candidate = outcome.candidate!.text;
       const scope = options.input.taskContext;
       let text = repairBase ? applyMemoryRepair(candidate,repairBase,scope) : candidate;
+      const appliedScopedRepair = text !== candidate;
       if (text === candidate && options.input.memoryReviewDraft) text = applyMemoryReviewEdits(text,options.input.memoryReviewDraft,scope);
-      if (text !== candidate) reportTrace(options.input,{runId:options.runId,type:'validation.memory_edit',stage:'validating',step:repair + 1,
-        payload:{scopedRepair:Boolean(repairBase),returnedCharacters:candidate.length,materializedCharacters:text.length}});
-      const decision = await options.evaluate(text);
-      options.assertCurrent();
-      if (decision.kind === 'accepted') {
-        reportTrace(options.input, {runId: options.runId, type: 'validation.completed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'accepted', payload: {citations: decision.result.citations.map(citation => citation.id)}});
-        return decision.result;
+      const diagnosedPatch = repairBase && text === candidate ? diagnoseMemoryRepairPatch(candidate, repairBase, scope) : undefined;
+      if (diagnosedPatch) {
+        // Keep repairBase and lastFullCandidate intact so a malformed scoped
+        // patch never wipes the first-attempt full extraction draft.
+        patchError = diagnosedPatch;
+        error = new AgentResponseError(diagnosedPatch, 'host_validation', false);
+      } else {
+        patchError = undefined;
+        if (text !== candidate) reportTrace(options.input,{runId:options.runId,type:'validation.memory_edit',stage:'validating',step:repair + 1,
+          payload:{scopedRepair:appliedScopedRepair,returnedCharacters:candidate.length,materializedCharacters:text.length}});
+        lastFullCandidate = text;
+        const decision = await options.evaluate(text);
+        options.assertCurrent();
+        if (decision.kind === 'accepted') {
+          reportTrace(options.input, {runId: options.runId, type: 'validation.completed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'accepted', payload: {citations: decision.result.citations.map(citation => citation.id)}});
+          return decision.result;
+        }
+        error = new AgentResponseError(decision.feedback, decision.reason, decision.requiresToolUse === true);
+        repairBase = decision.memoryRepair && !error.requiresToolUse && options.input.repairRequiresToolUse?.() !== true
+          ? prepareMemoryRepair(text,decision.memoryRepair) : undefined;
       }
-      error = new AgentResponseError(decision.feedback, decision.reason, decision.requiresToolUse === true);
-      repairBase = decision.memoryRepair && !error.requiresToolUse && options.input.repairRequiresToolUse?.() !== true
-        ? prepareMemoryRepair(text,decision.memoryRepair) : undefined;
     }
     reportTrace(options.input, {runId: options.runId, type: 'validation.failed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'rejected', payload: {reason: error.reason}});
     if (error.reason === 'tools_unverified' || error.reason === 'tool_failure' || repair >= MAX_OUTPUT_REPAIRS) throw error;
@@ -450,7 +466,7 @@ class ManagedHostRunSession implements HostRunSession {
       throw error;
     }
   }
-  private async runAttempt(prompt: string, index: number, error?: AgentResponseError): Promise<RuntimeOutcome> {
+  private async runAttempt(prompt: string, index: number, error?: AgentResponseError, previousCandidate?: string): Promise<RuntimeOutcome> {
     const pause = this.yieldBackgroundTurn();
     if (pause) await pause;
     this.assertCurrent();
@@ -462,7 +478,7 @@ class ManagedHostRunSession implements HostRunSession {
     reportProgress(this.dependencies.input, {stage: 'model'});
     reportTrace(this.dependencies.input, {runId: this.dependencies.identity.runId, type: 'model.started', stage: 'model', phase: 'started', step: index + 1, payload: {prompt, ...repair}});
     try {
-      this.runtimeWork = Promise.resolve().then(() => error ? this.handle.repair({...request, validation: {reason: error.reason, feedback: error.message}} satisfies RuntimeRepairRequest) : this.handle.run(request));
+      this.runtimeWork = Promise.resolve().then(() => error ? this.handle.repair({...request, ...(previousCandidate !== undefined ? {previousCandidate} : {}), validation: {reason: error.reason, feedback: error.message}} satisfies RuntimeRepairRequest) : this.handle.run(request));
       const raw = await this.runtimeWork;
       await Promise.all([...this.steeringPending]);
       const pause = this.yieldBackgroundTurn();
@@ -490,7 +506,7 @@ class ManagedHostRunSession implements HostRunSession {
     let primary = false, result: AgentAnswer | undefined, failure: unknown;
     try {
       result = await resolveHostOutput({input: this.dependencies.input, runId: this.dependencies.identity.runId, maxTokens: this.assembly.maxTokens,
-        run: () => this.runAttempt(this.assembly.prompt, 0), repair: (prompt, error, index) => this.runAttempt(prompt, index, error),
+        run: () => this.runAttempt(this.assembly.prompt, 0), repair: (prompt, error, index, previousCandidate) => this.runAttempt(prompt, index, error, previousCandidate),
         assertCurrent: () => this.assertCurrent(), toolsReady: () => this.ready,
         evaluate: text => this.dependencies.output.value.evaluate({identity: this.dependencies.identity, candidate: {text}, policy: hostOutputPolicy(this.dependencies.input), evidence: this.evidence, contextUsage: this.assembly.contextUsage}),
       });

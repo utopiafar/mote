@@ -270,12 +270,20 @@ internal class Notifications(
             .setContentTitle(title).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open).setAutoCancel(true).setCategory(Notification.CATEGORY_ERROR)
         row.notification?.operation?.let { operation ->
-            val target = when (operation) {
-                CaptureStatusOperation.RESTART_CAPTURE -> Intent(app, MainActivity::class.java)
+            val savedConfig = runCatching { Settings(app).read() }.getOrNull()
+            val projectionResume = operation == CaptureStatusOperation.RESTART_CAPTURE &&
+                savedConfig?.screenCollectionEnabled == true && savedConfig.effectiveMode() == "projection"
+            val target = when {
+                projectionResume -> Intent(app, ProjectionResumeActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                operation == CaptureStatusOperation.RESTART_CAPTURE -> Intent(app, MainActivity::class.java)
                     .putExtra("captureAction", CaptureOverview.Action.RESTART.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 else -> Intent(app, CaptureStatusActivity::class.java)
-            }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            builder.addAction(Notification.Action.Builder(null, SystemEntriesPlugin.attentionLabel(operation),
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val label = if (projectionResume) MoteI18n.text("继续投屏") else SystemEntriesPlugin.attentionLabel(operation)
+            builder.addAction(Notification.Action.Builder(null, label,
                 PendingIntent.getActivity(app, 11, target, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
         }
         if (manager.areNotificationsEnabled()) {
