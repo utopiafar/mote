@@ -281,9 +281,9 @@ test('mixed ordinary and trace eviction reports the actual ring across toggles a
 test('safe fragment timings preserve measured queue/session units without arbitrary model content',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'mote-safe-fragment-timing-')),d=new ServerDiagnostics({directory,traceEnabled:false});
  t.after(async()=>{await d.close();await rm(directory,{recursive:true,force:true});});await d.init();
- d.record('agent.fragment_timing',{lane:'interactive',unit:'agent_fragment',queueWaitMs:12.3456,durationMs:67,status:'yielded',...{prompt:marker,token:marker}} as never);
+ d.record('agent.fragment_timing',{lane:'interactive',unit:'agent_fragment',queueWaitMs:12.3456,cliGateWaitMs:4.5678,durationMs:67,status:'yielded',...{prompt:marker,token:marker}} as never);
  d.record('agent.harness_timing',{lane:marker,unit:marker,status:marker,queueWaitMs:NaN,durationMs:80,body:marker} as never);
- await d.flush();const rows=d.events().items;assert.equal(rows.length,2);assert.equal(rows[0].queueWaitMs,12.346);assert.equal(rows[0].lane,'interactive');assert.equal(rows[0].status,'yielded');assert.equal(rows[0].unit,'agent_fragment');
+ await d.flush();const rows=d.events().items;assert.equal(rows.length,2);assert.equal(rows[0].queueWaitMs,12.346);assert.equal(rows[0].cliGateWaitMs,4.568);assert.equal(rows[0].lane,'interactive');assert.equal(rows[0].status,'yielded');assert.equal(rows[0].unit,'agent_fragment');
  assert.equal(rows[1].lane,undefined);assert.equal(rows[1].unit,undefined);assert.equal(rows[1].status,undefined);assert.equal(rows[1].queueWaitMs,undefined);
  const text=await readFile(filePath(directory),'utf8');assert.ok(!text.includes(marker));await d.close();const reopened=new ServerDiagnostics({directory});await reopened.init();assert.equal(reopened.events().items[0].unit,'agent_fragment');await reopened.close();
 });

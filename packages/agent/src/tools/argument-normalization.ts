@@ -11,7 +11,9 @@ export function normalizeOptionalToolArguments(
   let normalized: Record<string, unknown> | undefined;
   for (const [key, value] of Object.entries(args)) {
     if (required.has(key) || !Object.hasOwn(properties, key)) continue;
-    if (value === null || typeof value === 'string' && value.trim() === '') {
+    const prop = (properties as Record<string, unknown>)[key];
+    const isArraySchema = Boolean(prop && typeof prop === 'object' && !Array.isArray(prop) && (prop as {type?: unknown}).type === 'array');
+    if (value === null || typeof value === 'string' && value.trim() === '' || isArraySchema && Array.isArray(value) && value.length === 0) {
       normalized ??= {...args};
       delete normalized[key];
     }

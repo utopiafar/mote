@@ -132,6 +132,36 @@ test('memories defaults list to durable memory and detail to history without a l
   assert.equal(session.calls.length, 2);
 });
 
+test('memories supports batch ids lookup with deduplication, bounded evidence and validation', async () => {
+  const {snapshot} = assembly();
+  const recA = {id: 'orig-a', capturedAt: '2024-01-02T00:00:00.000Z', appName: 'A', deviceId: 'generated-device', ocrText: 'Alpha quote text'};
+  const recB = {id: 'orig-b', capturedAt: '2024-01-03T00:00:00.000Z', appName: 'B', deviceId: 'generated-device', ocrText: 'Beta quote text'};
+  const store = {
+    'mem-1': {
+      items: [{id: 'mem-1', statement: 'First memory', evidence: [{id: 'orig-a', quote: 'SAVED'}]}],
+      references: [{id: 'orig-a', capturedAt: recA.capturedAt, characters: 10}],
+      sourceSpans: [{record: recA, offset: 0, length: 11}],
+    },
+    'mem-2': {
+      items: [{id: 'mem-2', statement: 'Second memory', evidence: [{id: 'orig-b', quote: 'SAVED'}]}],
+      references: [{id: 'orig-b', capturedAt: recB.capturedAt, characters: 10}],
+      sourceSpans: [{record: recB, offset: 0, length: 10}],
+    },
+  };
+  const session = port({memories: args => store[args.id] ?? {items: [], references: [], sourceSpans: []}});
+  const batch = await execute(snapshot, 'memories', {ids: ['mem-1', 'mem-2', 'mem-1', 'missing'], includeEvidence: true}, session.port);
+  assert.deepEqual(session.calls.map(c => c.args.id), ['mem-1', 'mem-2', 'missing'], 'deduplicates requested ids before reading');
+  assert.deepEqual(batch.data.items.map(item => item.id), ['mem-1', 'mem-2']);
+  assert.equal(batch.data.items[0].evidence[0].quote, undefined);
+  assert.deepEqual(batch.data.sourceEvidence.map(r => r.ocrText), ['Alpha quote', 'Beta quote']);
+  assert.deepEqual(batch.data.sourceCoverage, {references: 2, delivered: 2, partial: false});
+  assert.deepEqual(batch.pagination, {nextCursor: null});
+
+  await assert.rejects(execute(snapshot, 'memories', {id: 'mem-1', ids: ['mem-2']}, session.port), error => error.code === 'invalid_tool_arguments');
+  await assert.rejects(execute(snapshot, 'memories', {ids: []}, session.port), error => error.code === 'invalid_tool_arguments');
+  await assert.rejects(execute(snapshot, 'memories', {ids: Array.from({length: 16}, (_, i) => 'm-' + i)}, session.port), error => error.code === 'invalid_tool_arguments');
+});
+
 test('derived navigation returns untrusted bodies, overview metadata, and scope-bounded pages', async () => {
   const {snapshot} = assembly();
   const records = [

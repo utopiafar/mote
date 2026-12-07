@@ -6,12 +6,13 @@ import * as fs from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {z} from 'zod';
-import type {ContextReader,QueryInput} from '@mote/agent';
+import {validateCliRuntimeDriver,type ContextReader,type QueryInput} from '@mote/agent';
 import type {ModelSettings,ModelSettingsInput,ModelProfile} from '@mote/shared/models';
 import {ConfigService,type ConfigServiceOptions} from '../src/config-service.js';
 import {ConcurrencyGate} from '../src/concurrency.js';
 import {ModelSettingsError,ModelSettingsStore,defaultModelDomain,modelDomainSchema,type PreparedModelSettings} from '../src/model-settings.js';
 import {AgentRuntimeRegistry,type AgentRuntimeRegistryDependencies} from '../src/agent-runtime-registry.js';
+import {CliRuntimeHost} from '../src/plugins/cli-runtime-host.js';
 import type {ModelAgentFactory} from '../src/model-agent.js';
 import type {QueryAgent} from '../src/query-agent.js';
 
@@ -170,4 +171,61 @@ test('repeated close releases the active generation and every candidate exactly 
   assert.equal(f.agent.configured,false);
   await assert.rejects(f.agent.query({question:'Generated closed question'}),/Agent is closed/);
   assert.throws(()=>f.agent.factory(environment,reader,undefined,{kind:'profile',id:'generated'}),{statusCode:503});
+});
+
+test('cli-plugin agent reserves an interactive CLI lane and records cliGateWaitMs in fragment timing',async t=>{
+  const directory=await fs.mkdtemp(join(tmpdir(),'mote-cli-lane-'));
+  const script=join(directory,'fake-cli.mjs');
+  await fs.writeFile(script,`#!/usr/bin/env node
+    let prompt='';
+    for await (const chunk of process.stdin) prompt+=chunk.toString('utf8');
+    const delay=prompt.includes('SLOW_BACKGROUND')?180:5;
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    const answer=prompt.includes('INTERACTIVE_ASK')?'interactive-done':'background-done';
+    console.log(JSON.stringify({type:'text',text:JSON.stringify({answer,citationIds:[]})}));
+  `,{mode:0o755});
+  const cliHost=new CliRuntimeHost();
+  const driver=validateCliRuntimeDriver({
+    apiVersion:1,id:'test.lane.cli',name:'Test Lane CLI',description:'Synthetic CLI lane fixture',defaultModel:'fast',
+    capabilities:{tools:true,images:false,importWorkspace:false,resumeRepair:false},
+    async probe(){return {ok:true,loggedIn:true,version:'1.0.0'};},
+    buildInvocation(req){return {command:process.execPath,args:[script],cwd:req.cwd,stdin:req.prompt};},
+    parseStdoutLine(line){const trimmed=line.trim();if(!trimmed.startsWith('{'))return undefined;const obj=JSON.parse(trimmed);return obj.type==='text'?{type:'text',text:obj.text,mode:'replace'}:undefined;},
+  });
+  await cliHost.activate('inst-cli-1',{packageId:'mote.test.cli',name:'Test Lane CLI',driver,configuration:{maxConcurrency:2}});
+  const timings:{question:string;lane:'interactive'|'background';cliGateWaitMs?:number;status:string}[]=[];
+  const runtime=new AgentRuntimeRegistry({
+    codex:undefined,cliRuntimeHost:cliHost,
+    authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
+    runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:value=>value,
+    agentGate:new ConcurrencyGate(4),interactiveGate:new ConcurrencyGate(2),
+    modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
+    archiveImagesEnabled:()=>false,agentStarted(){},
+    recordTiming:(q,timing)=>{timings.push({question:q.question,lane:timing.lane,cliGateWaitMs:timing.cliGateWaitMs,status:timing.status});},
+  });
+  t.after(async()=>{await runtime.close();await cliHost.close();await fs.rm(directory,{recursive:true,force:true});});
+
+  const cliSettings:ModelSettings={
+    provider:'cli-plugin',protocol:'cli-plugin',pluginInstanceId:'inst-cli-1',model:'fast',
+    reasoningEffort:'auto',maxTokens:8192,modelRequestTimeoutMs:120_000,agentTimeoutMs:120_000,allowUnauthenticatedLocal:false,apiKey:'',
+  };
+  const agent=await runtime.factory(cliSettings,reader,undefined,{kind:'profile',id:'cli-profile'});
+  const order:string[]=[];
+  const bg1=agent.query({question:'SLOW_BACKGROUND_1',executionLane:'background'}).then(r=>{order.push('bg1');return r;});
+  const bg2=agent.query({question:'SLOW_BACKGROUND_2',executionLane:'background'}).then(r=>{order.push('bg2');return r;});
+  // Give bg1 a tick to enter the CLI gate (holding the single background slot; bg2 waits in background queue).
+  await new Promise(resolve=>setTimeout(resolve,30));
+  const ask=agent.query({question:'INTERACTIVE_ASK',executionLane:'interactive'}).then(r=>{order.push('ask');return r;});
+  const [r1,r2,rAsk]=await Promise.all([bg1,bg2,ask]);
+  assert.equal(rAsk.answer,'interactive-done');
+  assert.equal(r1.answer,'background-done');
+  assert.equal(r2.answer,'background-done');
+  assert.equal(order[0],'ask','interactive finishes ahead of slow background jobs via its reserved CLI slot');
+  assert.equal(order[2],'bg2','queued background job waits behind bg1 and interactive');
+  const askTiming=timings.find(t=>t.question==='INTERACTIVE_ASK');
+  const bg2Timing=timings.find(t=>t.question==='SLOW_BACKGROUND_2');
+  assert.equal(typeof askTiming?.cliGateWaitMs,'number');
+  assert.ok(askTiming!.cliGateWaitMs!<80,`expected low interactive cliGateWaitMs, got ${askTiming!.cliGateWaitMs}`);
+  assert.equal(typeof bg2Timing?.cliGateWaitMs,'number');
+  assert.ok(bg2Timing!.cliGateWaitMs!>=100,`expected queued background job to record real cliGateWaitMs, got ${bg2Timing!.cliGateWaitMs}`);
 });
