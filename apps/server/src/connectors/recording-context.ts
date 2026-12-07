@@ -10,7 +10,7 @@ import type {ConnectorContext} from './types.js';
 export interface RecordingContext {
  directory:string;
  syncIntervalMs?:number;
- sources:Pick<SourceStore,'register'|'update'|'getSource'|'getItem'>;
+ sources:Pick<SourceStore,'register'|'update'|'updateOwnerAccount'|'getSource'|'getItem'>;
  files?:Pick<FileStore,'transcriptRevision'>;
  archives:Pick<ArchivedFileStore,'putParts'|'putRecordingMedia'|'attach'|'get'>;
  engine:Pick<ExecutionEngine,'register'|'cancelKind'|'enqueue'|'get'|'retry'|'tick'|'drain'>;
@@ -25,7 +25,7 @@ export function recordingResources(context:Pick<ConnectorContext,'store'|'config
  const archives=new ArchivedFileStore(store),state=recordingState(store,archives),engine=sourcePipelines?.engine??new ExecutionEngine(store);
  const configurePipeline=sourcePipelines?.configure.bind(sourcePipelines),configureMemory=memoryRecipeSettings?.configure.bind(memoryRecipeSettings);
  const runtime:RecordingContext={directory:context.config.connectors!.directory,syncIntervalMs:context.config.connectors?.syncIntervalMs,
-  sources:{register:sources.register.bind(sources),update:sources.update.bind(sources),getSource:sources.getSource.bind(sources),getItem:sources.getItem.bind(sources)},
+  sources:{register:sources.register.bind(sources),update:sources.update.bind(sources),updateOwnerAccount:sources.updateOwnerAccount.bind(sources),getSource:sources.getSource.bind(sources),getItem:sources.getItem.bind(sources)},
   ...(files?{files:{transcriptRevision:files.transcriptRevision.bind(files)}}:{}),
   archives:{putParts:archives.putParts.bind(archives),putRecordingMedia:archives.putRecordingMedia.bind(archives),attach:archives.attach.bind(archives),get:archives.get.bind(archives)},
   engine:{register:engine.register.bind(engine),cancelKind:engine.cancelKind.bind(engine),enqueue:engine.enqueue.bind(engine),get:engine.get.bind(engine),retry:engine.retry.bind(engine),tick:engine.tick.bind(engine),drain:engine.drain.bind(engine)},

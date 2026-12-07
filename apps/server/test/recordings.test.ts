@@ -450,3 +450,42 @@ test('incremental autoSync skips already synced recordings while manual full syn
  assert.deepEqual(new Set(metaCalls),new Set(['r1','r2']));
  assert.deepEqual(new Set(transcriptCalls),new Set(['r1','r2']));
 });
+
+test('connected recording source anchors host-managed ownerAccount, rejects public forgery and exposes ownerRelation in status',async t=>{
+ const f=await fixture(t);
+ await f.connect();await f.flush();
+ const headers={authorization:'Bearer '+f.config.privateCredential!.token};
+ const status=await f.request('GET');
+ const source=f.node.sources.getSource(status.sourceId);
+ assert.deepEqual(source.ownerAccount,{provider:'feishu',name:'Generated owner'});
+ assert.equal(status.ownerRelation,undefined);
+ const material=f.node.materials.list({sourceId:source.id}).items[0];
+ assert.deepEqual(material.attributionContext?.ownerAccount,{provider:'feishu',name:'Generated owner'});
+ assert.equal(material.attributionContext?.ownerRelation,'unknown');
+ assert.equal(material.attributionContext?.basis,'default');
+
+ // Public source registration and update reject ownerAccount.
+ const forgedRegister=await f.node.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:'generated-forged-owner-account',name:'Forged',kind:'custom',deviceId:'generated',platform:'import',retention:'archive',ownerAccount:{provider:'feishu',name:'Forged'}}});
+ assert.equal(forgedRegister.statusCode,403);
+ const forgedPatch=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+encodeURIComponent(source.id),headers,payload:{ownerAccount:{provider:'feishu',name:'Forged'}}});
+ assert.equal(forgedPatch.statusCode,400);
+
+ // Owner sets ownerRelation; RecordingStatus reflects it while retaining host-managed ownerAccount.
+ const updated=await f.node.app.inject({method:'PATCH',url:'/api/sources/'+encodeURIComponent(source.id),headers,payload:{ownerRelation:'owner'}});
+ assert.equal(updated.statusCode,200);
+ assert.equal((await f.request('GET')).ownerRelation,'owner');
+ assert.deepEqual(f.node.sources.getSource(source.id).ownerAccount,{provider:'feishu',name:'Generated owner'});
+
+ // Owner capture detail exposes host-verified ownerAccount; collector reads strip ownerAccount or deny access.
+ const head=f.node.sources.getItem(source.id,'r1')!;
+ const ownerCaptureView=await f.node.app.inject({method:'GET',url:'/api/capture-browser/'+head.captureId,headers});
+ assert.equal(ownerCaptureView.statusCode,200);
+ assert.deepEqual(ownerCaptureView.json().attributionContext?.ownerAccount,{provider:'feishu',name:'Generated owner'});
+ const {invitation}=f.node.connections.invite({label:'Generated collector',serverUrl:'http://127.0.0.1',deviceId:source.deviceId},'collector');
+ const collector=await f.node.connections.redeem({code:invitation.code,deviceId:source.deviceId,deviceName:'Generated',platform:'macos'});
+ const listed=await f.node.app.inject({method:'GET',url:'/api/sources',headers:{authorization:'Bearer '+collector.token}});
+ assert.equal(listed.statusCode,200);
+ assert.equal(listed.json().items[0].ownerAccount,undefined);
+ const collectorCaptureView=await f.node.app.inject({method:'GET',url:'/api/capture-browser/'+head.captureId,headers:{authorization:'Bearer '+collector.token}});
+ assert.ok(collectorCaptureView.statusCode===403||collectorCaptureView.json().attributionContext?.ownerAccount===undefined);
+});

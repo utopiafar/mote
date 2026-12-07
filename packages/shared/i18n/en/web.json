@@ -1746,7 +1746,6 @@
   "历史证据，仅用于核对当时的内容。": "Historical evidence, retained to review what was recorded at the time.",
   "返回阅读视图": "Return to reading view",
   "查看原始结构": "View raw structure",
-  "匿名说话人：{0}": "Anonymous speaker: {0}",
   "接上一页": "Continued from the previous page",
   "本片段未完，下一页继续。": "This passage continues on the next page.",
   "资料仍在整理，先展示当前可读的内容。": "This material is still being processed. Available content is shown below.",
@@ -3096,5 +3095,7 @@
   "请先选择已启用的本机 CLI 插件实例。": "Select an enabled local CLI plugin instance first.",
   "插件与连接器": "Plugins & connectors",
   "记忆分页": "Memory pagination",
-  "第 {0} / {1} 页 · 共 {2} 条": "Page {0} / {1} · {2} total"
+  "第 {0} / {1} 页 · 共 {2} 条": "Page {0} / {1} · {2} total",
+  "已连接账号": "Connected account",
+  "{0}（来源标注）": "{0} (source label)"
 }

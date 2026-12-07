@@ -3,6 +3,9 @@ import {z} from 'zod';
 /** Owner declarations are control-plane metadata, never decoded from source prose. */
 export const ownerRelationSchema=z.enum(['owner','third_party','mixed','unknown']);
 export type OwnerRelation=z.infer<typeof ownerRelationSchema>;
+/** Host-verified connected account identity for a source. Never decoded from captured prose. */
+export const sourceOwnerAccountSchema=z.object({provider:z.string().min(1).max(64),name:z.string().trim().min(1).max(200)}).strict();
+export type SourceOwnerAccount=z.infer<typeof sourceOwnerAccountSchema>;
 /** Source-scoped exact owner prose lives in private storage; persisted evidence
  * carries only its immutable host-owned identity. Empty prose is a versioned clear. */
 export const sourceDescriptionDeclarationSchema=z.object({sourceId:z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/),version:z.number().int().positive(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
@@ -16,6 +19,8 @@ export const sourceContextUpdateSchema=z.object({expectedVersion:z.number().int(
 export const attributionContextSchema=z.object({
   version:z.literal(1),ownerRelation:ownerRelationSchema,
   basis:z.enum(['owner_material','owner_source','connector','default']),
+  /** Host-verified connected account identity for this source, independent of ownerRelation. */
+  ownerAccount:sourceOwnerAccountSchema.optional(),
   sourceDeclaration:z.object({sourceId:z.string().min(1).max(128),version:z.number().int().positive(),ownerRelation:ownerRelationSchema.nullable()}).strict().optional(),
   /** Conflicting current Material declarations; bounded display, complete lineage digest. */
   materialDeclarations:z.object({items:z.array(z.object({materialId:z.string().regex(/^mat_[a-f0-9]{64}$/),revision:z.string().regex(/^[a-f0-9]{64}$/),ownerRelation:ownerRelationSchema}).strict()).max(32),total:z.number().int().nonnegative(),digest:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),

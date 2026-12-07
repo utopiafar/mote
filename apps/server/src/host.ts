@@ -755,7 +755,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         ?(()=>{const contextWindow=budget.contextWindowSource==='conservative'?Math.max(budget.contextWindow,131_072):budget.contextWindow;return {contextWindow,maxOutputTokens:budget.maxTokens};})()
         :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
     return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
-  });
+  },()=>configService.current(notificationsConfigDomain).timeZone);
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
