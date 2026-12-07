@@ -512,7 +512,7 @@ export class AssistantChangeFeed {
   * back to unclaimed deferred state so they can be retried individually without
   * one failing item permanently blocking sibling items. Single-item batches
   * remain claimed and blocked for explicit owner retry. */
- releaseForSplit(batchId:string):string[]{
+ releaseForSplit(batchId:string,onRelease?:()=>void):string[]{
   const workId='batch:'+batchId;
   if(this.control.isAutomaticWorkActive(workId))return [];
   const released=this.transaction(()=>{
@@ -526,10 +526,74 @@ export class AssistantChangeFeed {
     this.store.db.prepare('UPDATE assistant_change_work SET started_batch=NULL WHERE task_id=? AND started_batch=?').run(task.id,batchId);
     ids.push(task.id);
    }
+   if(ids.length)onRelease?.();
    return ids;
   });
   // Release in-memory automatic root claims only after the SQLite transaction commits.
   if(released.length)this.control.releaseAutomaticClaim(workId);
   return released;
+ }
+ /** Explicit owner recovery for a blocked claimed batch (single-item or multi-item).
+  * Detaches every member atomically while superseding the old batch, requeuing
+  * only eligible members into waiting state and keeping ineligible siblings blocked. */
+ releaseBlockedBatch(batchId:string,onRelease?:()=>void,eligibleTaskIds?:ReadonlySet<string>):string[]{
+  const workId='batch:'+batchId;
+  if(this.control.isAutomaticWorkActive(workId))return [];
+  let changed=false;
+  const released=this.transaction(()=>{
+   const rows=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE started_batch=?').all(batchId) as WorkRow[];
+   if(!rows.length)return [];
+   const ids:string[]=[];
+   for(const row of rows){
+    const task=this.tasks.get(row.task_id);
+    if(task.state!=='blocked'&&task.state!=='running')continue;
+    changed=true;
+    this.store.db.prepare('UPDATE assistant_change_work SET started_batch=NULL WHERE task_id=? AND started_batch=?').run(task.id,batchId);
+    if(eligibleTaskIds&&!eligibleTaskIds.has(task.id)){
+     if(task.state==='running')this.tasks.setState(task.id,task.revision,'blocked');
+     continue;
+    }
+    if(this.requeueTask(row,task))ids.push(task.id);
+   }
+   if(changed)onRelease?.();
+   return ids;
+  });
+  if(changed)this.control.releaseAutomaticClaim(workId);
+  return released;
+ }
+ /** Explicit owner recovery for unclaimed deferred blocked work items. */
+ requeueBlockedWork(taskIds:readonly string[]):string[]{
+  if(!taskIds.length)return [];
+  return this.transaction(()=>{
+   const ids:string[]=[];
+   for(const taskId of taskIds){
+    const row=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE task_id=? AND started_batch IS NULL').get(taskId) as WorkRow|undefined;
+    if(!row)continue;
+    const task=this.tasks.get(row.task_id);
+    if(task.state!=='blocked')continue;
+    if(this.requeueTask(row,task))ids.push(task.id);
+   }
+   return ids;
+  });
+ }
+ private requeueTask(row:WorkRow,task:TaskRecord):boolean{
+  const input=this.snapshot(row.root,row.source_id,row.capture_id,row.material_id,row.previous_revision);
+  if(!input){
+   this.tasks.setState(task.id,task.revision,'stale');
+   return false;
+  }
+  try{
+   const waiting=this.tasks.setState(task.id,task.revision,'waiting');
+   this.tasks.replaceWaitingInput(waiting.id,waiting.revision,input,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
+   this.pendingRevision.delete(task.id);
+   return true;
+  }catch(error){
+   if(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)){
+    const current=this.tasks.get(task.id);
+    if(!['stale','cancelled','succeeded','skipped'].includes(current.state))this.tasks.setState(current.id,current.revision,'stale');
+    return false;
+   }
+   throw error;
+  }
  }
 }

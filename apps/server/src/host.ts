@@ -766,7 +766,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{void assistantOnboarding.tick().catch(()=>{});});
-  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,credential,assertRequestActive});
+  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:()=>assistantFollowup.retryBlocked(assistantChanges)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,

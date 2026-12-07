@@ -1749,3 +1749,132 @@ test('assistant followup honors configured timeZone including explicit UTC and f
  await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Explicit scope zone check');},{kind:'change'},{kind:'all',timeZone:'America/New_York'});
  assert.deepEqual(seenZones,[expectedLocal,'UTC','Asia/Tokyo','America/New_York']);
 });
+
+test('legacy multi-item blocked automatic follow-up splits once on tick and publishes healthy siblings newest-first',async t=>{
+ const f=await fixture(t),sourceId='generated-legacy-blocked-split';
+ f.node.sources.register({id:sourceId,name:'Legacy Split',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+
+ const putRec=async(externalId:string,recordedAt:string,text:string)=>{
+  const ack=await f.node.files.transcriptRevision(sourceId,{externalId,kind:'file',title:externalId,observedAt:'2026-10-10T12:00:00.000Z',
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.materialOrganizer.tick(100);
+  return ack.id;
+ };
+ const olderId=await putRec('legacy-older','2026-10-08T10:00:00.000Z','Older healthy recording from legacy batch.');
+ const newerId=await putRec('legacy-newer','2026-10-10T10:00:00.000Z','Newer recording from legacy batch.');
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+
+ // Start a 2-item batch and simulate a pre-split legacy settled blocked state in SQLite.
+ const seenOrder:string[]=[];
+ f.programs.push(()=>{throw new AgentResponseError('Legacy combined batch failure','host_validation');});
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const batchRow=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='batch' ORDER BY created_at DESC LIMIT 1").get() as {id:string};
+ await until(()=>f.batch.progress(batchRow.id).items.some(step=>['failed','blocked'].includes(step.state)));
+ const followupRow=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' ORDER BY created_at DESC LIMIT 1").get() as {id:string};
+ const followupTask=f.tasks.get(followupRow.id);
+ f.tasks.setState(followupTask.id,followupTask.revision,'blocked');
+ f.node.assistantChanges.settle(batchRow.id,'blocked');
+
+ // Next ticks split the legacy multi-item blocked batch ONCE, then run newest-first as isolated singletons.
+ f.programs.push(context=>{
+  const title=context.materials.find(m=>m.recording==='new')?.origin.externalId??'';
+  seenOrder.push(title);
+  return {reason:'Recovered newer',cards:[],commitments:[],activities:[{cardId:null,update:'milestone',matterId:null,title:'Recovered newer',body:'Newer recovered.',feed:{category:'生活',subject:'测试',action:'记录',gist:'较新录音恢复'},evidence:[{evidenceIndex:0,quote:'Newer recording from legacy batch.'}]}]};
+ });
+ f.programs.push(context=>{
+  const title=context.materials.find(m=>m.recording==='new')?.origin.externalId??'';
+  seenOrder.push(title);
+  return {reason:'Recovered older',cards:[],commitments:[],activities:[{cardId:null,update:'milestone',matterId:null,title:'Recovered older',body:'Older recovered.',feed:{category:'生活',subject:'测试',action:'记录',gist:'较早录音恢复'},evidence:[{evidenceIndex:0,quote:'Older healthy recording from legacy batch.'}]}]};
+ });
+
+ const waitBatch=async()=>{
+  const row=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='batch' AND state IN ('waiting','running') ORDER BY created_at DESC LIMIT 1").get() as {id:string}|undefined;
+  if(row)await until(()=>['succeeded','failed','stale','cancelled','blocked'].includes(f.batch.progress(row.id).task.state)||f.batch.progress(row.id).items.some(step=>['failed','blocked','stale'].includes(step.state)));
+ };
+ for(let step=0;step<4;step++){
+  await f.service.tick(f.node.assistantChanges);
+  await waitBatch();
+ }
+ assert.deepEqual(seenOrder,['legacy-newer','legacy-older']);
+ assert.equal(f.tasks.get(followupRow.id).state,'cancelled');
+ for(const id of [olderId,newerId]){
+  const row=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id) as {state:string};
+  assert.equal(row.state,'succeeded');
+ }
+});
+
+test('feed exposes followupStatus for blocked recent work and owner retry-blocked recovers stale blocked batches',async t=>{
+ const f=await fixture(t),sourceId='generated-feed-retry-blocked';
+ f.node.sources.register({id:sourceId,name:'Feed Retry',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
+ let clock=Date.now();
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>clock;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+
+ const nowIso=new Date().toISOString();
+ const ack=await f.node.files.transcriptRevision(sourceId,{externalId:'rec-retry-1',kind:'file',title:'Retry recording',observedAt:nowIso,
+  document:{contentRole:'transcript',recordedAt:nowIso,timeBasis:'recorded'}},'Owner recorded a badminton recap.',
+  {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text:'Owner recorded a badminton recap.',speaker:'Owner'}]},()=>{});
+ await f.node.materialOrganizer.tick(100);
+ f.node.assistantChanges.tick(100);
+ clock+=60001;
+
+ // First attempt fails permanently -> settles as blocked single-item batch.
+ f.programs.push(()=>{throw new AgentResponseError('Transient schema rejection','host_validation');});
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const firstBatch=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='batch' ORDER BY created_at DESC LIMIT 1").get() as {id:string};
+ await until(()=>f.batch.progress(firstBatch.id).items.some(step=>['failed','blocked'].includes(step.state)));
+ await f.service.tick(f.node.assistantChanges);
+
+ // Unrestricted feed exposes followupStatus; scoped feed omits global followupStatus.
+ const feedAll=await f.node.app.inject({url:'/api/assistant-cards?scope='+encodeURIComponent(JSON.stringify({kind:'all'})),headers});
+ assert.equal(feedAll.statusCode,200,feedAll.body);
+ assert.deepEqual(feedAll.json().followupStatus,{pendingCount:0,blockedCount:1,canRetry:true});
+ const feedScoped=await f.node.app.inject({url:'/api/assistant-cards?scope='+encodeURIComponent(JSON.stringify({kind:'all',deviceId:'other-device'})),headers});
+ assert.equal(feedScoped.statusCode,200,feedScoped.body);
+ assert.equal(feedScoped.json().followupStatus,undefined);
+
+ // Collector is forbidden from triggering retry-blocked.
+ const {invitation}=f.node.connections.invite({label:'Generated collector',serverUrl:'http://127.0.0.1',deviceId:sourceId},'collector');
+ const collector=await f.node.connections.redeem({code:invitation.code,deviceId:sourceId,deviceName:'Generated',platform:'macos'});
+ const forbidden=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers:{authorization:'Bearer '+collector.token}});
+ assert.equal(forbidden.statusCode,403);
+
+ // Publish an unrelated card so the blocked batch's frozen snapshot becomes stale!
+ const unrelated=await f.add('Unrelated later note.');
+ f.node.featureServices.assistantCards.publish({
+  id:randomUUID(),kind:'activity',matterId:null,version:'unrelated-v1',state:'open',
+  title:'Unrelated card',body:'Changes card snapshot.',evidence:[{id:unrelated.id,offset:0,quote:unrelated.text}],
+  activity:{kind:'milestone',at:at},evidenceDependencies:{version:1,complete:true,ids:[unrelated.id]},
+ },undefined,all,()=>{});
+
+ // Owner retry-blocked supersedes the stale blocked batch and publishes the recovered card.
+ f.programs.push(()=>({
+  reason:'Recovered after owner retry',cards:[],commitments:[],
+  activities:[{cardId:null,update:'milestone',matterId:null,title:'Badminton recap',body:'Recovered via owner retry.',feed:{category:'生活',subject:'羽毛球',action:'记录',gist:'复盘羽毛球对局'},evidence:[{evidenceIndex:0,quote:'Owner recorded a badminton recap.'}]}],
+ }));
+ const retryRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
+ assert.equal(retryRes.statusCode,200,retryRes.body);
+ assert.equal(retryRes.json().retried,1);
+ await until(()=>f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(ack.id)?.state==='succeeded');
+ const afterFeed=await f.node.app.inject({url:'/api/assistant-cards?scope='+encodeURIComponent(JSON.stringify({kind:'all'})),headers});
+ assert.equal(afterFeed.statusCode,200);
+ // The blocked recording is now succeeded (blockedCount=0); only the newly added unrelated note remains pending.
+ assert.deepEqual(afterFeed.json().followupStatus,{pendingCount:1,blockedCount:0,canRetry:false});
+ assert.ok(afterFeed.json().items.some((card:{title:string})=>card.title==='Badminton recap'));
+
+ // Turning automatic assistant off rejects retry-blocked with 409.
+ f.node.modelAuthorization.command({action:'off',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const offRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
+ assert.equal(offRes.statusCode,409);
+});

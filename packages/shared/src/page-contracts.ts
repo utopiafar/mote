@@ -125,11 +125,24 @@ export type FeedItem=z.infer<typeof feedItemSchema>;
 export const feedCategoryCountSchema=z.object({name:pageText(8),count:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)}).strict();
 export type FeedCategoryCount=z.infer<typeof feedCategoryCountSchema>;
 
+export const feedFollowupStatusSchema=z.object({
+  pendingCount:z.number().int().nonnegative(),
+  blockedCount:z.number().int().nonnegative(),
+  canRetry:z.boolean(),
+}).strict();
+export type FeedFollowupStatus=z.infer<typeof feedFollowupStatusSchema>;
+
+export const feedFollowupRetryResultSchema=feedFollowupStatusSchema.extend({
+  retried:z.number().int().nonnegative(),
+}).strict();
+export type FeedFollowupRetryResult=z.infer<typeof feedFollowupRetryResultSchema>;
+
 export const feedPageSchema=z.object({
   items:z.array(feedItemSchema),
   nextCursor:z.string().max(1000).nullable(),
   categories:z.array(feedCategoryCountSchema).max(100),
   revision:pageRevision,
+  followupStatus:feedFollowupStatusSchema.optional(),
 }).strict();
 export type FeedPage=z.infer<typeof feedPageSchema>;
 

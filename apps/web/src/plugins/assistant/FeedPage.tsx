@@ -61,12 +61,14 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [grouped,setGrouped]=useState(false);
   const [page,setPage]=useState<{filter:string;cursor:string}>();
   const [pending,setPending]=useState<string|null>(null);
+  const [retrying,setRetrying]=useState(false);
   const [commandError,setCommandError]=useState('');
   const pendingGuard=useRef(false);
   const initialWindow=useRef(true);
   const revision=useContext(NavStateContext)?.revisions.cards;
   const can=useAssistantCapabilities(api);
   const canMarkRead=can('http:POST:/api/assistant-cards/:id/feedback');
+  const canRetryFollowup=can('http:POST:/api/assistant/followup/retry-blocked');
 
   useEffect(()=>{
     const timer=setTimeout(()=>setQuery(search.trim()),250);
@@ -79,9 +81,16 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   }),[window,unread,category,query]);
   const cursor=page?.filter===filter?page.cursor:undefined;
   const path=cursor?filter+'&'+new URLSearchParams({cursor}):filter;
-  const read=useResource<FeedPageData>(api,path,undefined,revision);
+  const [pollPending,setPollPending]=useState(false);
+  const read=useResource<FeedPageData>(api,path,pollPending?5000:undefined,revision);
   useForegroundResources(api,[path]);
   const items=read.error===undefined?read.data?.items:undefined;
+  const followupStatus=read.error===undefined?read.data?.followupStatus:undefined;
+  useEffect(()=>{setPollPending(false);},[path]);
+  useEffect(()=>{
+    if(read.error!==undefined)return;
+    setPollPending(Boolean(read.data?.followupStatus&&read.data.followupStatus.pendingCount>0));
+  },[read.error,read.data?.followupStatus?.pendingCount]);
   const loading=read.loading&&read.data===undefined;
   const categories=read.error===undefined?read.data?.categories??[]:[];
 
@@ -138,6 +147,19 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
       .sort((a,b)=>Date.parse(itemTime(b.items[0]))-Date.parse(itemTime(a.items[0])));
   },[items]);
 
+  const retryBlocked=async()=>{
+    if(retrying)return;
+    setRetrying(true);setCommandError('');
+    try{
+      await api.request('/api/assistant/followup/retry-blocked',{method:'POST'});
+      resources(api).invalidate(key=>key.startsWith('/api/assistant-cards?'));
+      read.refresh();
+    }catch(reason){
+      setCommandError(errorMessage(reason));
+    }finally{
+      setRetrying(false);
+    }
+  };
   const resetList=()=>{setCommandError('');setPage(undefined);};
   const rows=(values:FeedItem[])=>values.map(item=><FeedRow key={item.id} item={item} pending={pending===item.id} onOpen={open} canMarkRead={canMarkRead}/>);
 
@@ -182,6 +204,15 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     {read.error!==undefined&&read.data!==undefined&&<p className="feed-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
     {commandError&&<p className="feed-error" role="alert">{commandError}</p>}
+    {followupStatus&&(followupStatus.blockedCount>0||followupStatus.pendingCount>0)&&<div className={followupStatus.blockedCount>0?'feed-followup-status is-blocked':'feed-followup-status'} role="status">
+      <span>{followupStatus.blockedCount>0
+        ?<>
+          {moteText('有 {0} 条近期资料暂未生成动态',followupStatus.blockedCount)}
+          {followupStatus.pendingCount>0&&<> · {moteText('另有 {0} 条正在整理',followupStatus.pendingCount)}</>}
+        </>
+        :moteText('正在整理 {0} 条近期资料…',followupStatus.pendingCount)}</span>
+      {followupStatus.blockedCount>0&&followupStatus.canRetry&&canRetryFollowup&&<button type="button" className="text-button" disabled={retrying} onClick={()=>void retryBlocked()}>{retrying?moteText('正在重新整理…'):moteText('重试未生成项')}</button>}
+    </div>}
     {loading&&<Loading/>}
     {!loading&&read.error!==undefined&&read.data===undefined&&<p className="feed-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
@@ -315,6 +346,8 @@ const feedStyles=`
 .feed-group:first-child { margin-top:8px; }
 .feed-group h2 { margin:0; padding:0 4px 8px; color:var(--mote-muted); font-size:var(--mote-font-section); font-weight:600; }
 .feed-empty { margin:48px 0; color:var(--mote-muted); font-size:var(--mote-font-row); }
+.feed-followup-status { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:8px 0 4px; padding:9px 12px; border-radius:var(--mote-radius-control); background:var(--mote-surface-sunken); color:var(--mote-muted); font-size:var(--mote-font-meta); }
+.feed-followup-status.is-blocked { color:var(--mote-ink); border:1px solid var(--mote-border); }
 .feed-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; color:var(--mote-danger); font-size:var(--mote-font-row); }
 .feed-back { display:inline-flex; align-items:center; gap:6px; margin-bottom:22px; }
 .feed-activity-header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }

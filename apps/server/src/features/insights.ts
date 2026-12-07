@@ -18,7 +18,7 @@ export function insightFeature(service:InsightServices):FeatureRoute {
 
 /** Existing assistant surfaces share the insights HTTP feature. Their resource
  * owners remain separate; assembly contributes these after they are ready. */
-export function insightAssistantFeature(service:InsightServices,cards:{store:AssistantCards;notifications:AssistantNotifications;workbench:AssistantWorkbench;onboarding:AssistantOnboarding;credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void}):FeatureRoute {
+export function insightAssistantFeature(service:InsightServices,cards:{store:AssistantCards;notifications:AssistantNotifications;workbench:AssistantWorkbench;onboarding:AssistantOnboarding;followup?:{status:()=>import('@mote/shared').FeedFollowupStatus;retryBlocked:()=>import('@mote/shared').FeedFollowupRetryResult};credential:(request:FastifyRequest)=>unknown;assertRequestActive:(request:FastifyRequest)=>void}):FeatureRoute {
   const available=()=>{try{return service.available;}catch(error){if(error instanceof PluginHostError)return false;throw error;}};
   return Object.freeze({id:'mote.insights',mount(app:FastifyInstance){app.register(async child=>{
     child.addHook('onRequest',async(_request,reply)=>{if(!available())return reply.code(503).send({error:'feature_unavailable'});});
