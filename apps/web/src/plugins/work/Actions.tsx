@@ -37,7 +37,7 @@ export function Actions({api,onOpen}:{api:ReturnType<typeof createApi>;onOpen:(i
  const data=denied?undefined:read.data,devices=deviceRead.data?.items??[],feedError=useOperationUpdates(api);
  const timeZoneDraft=timeZoneEdit?.api===api?timeZoneEdit:undefined;
  useUnsavedChanges(Boolean(timeZoneDraft&&JSON.stringify(timeZoneDraft.settings)!==JSON.stringify(data?.settings)));
- const refresh=async()=>{read.refresh();focused.refresh();};
+ const refresh=async()=>{setError('');read.refresh();focused.refresh();if(deviceRead.error!==undefined)deviceRead.refresh();};
  useEffect(()=>{
   let foreground=!document.hidden;
   const leave=()=>{foreground=false;};

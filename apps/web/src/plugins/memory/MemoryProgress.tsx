@@ -1,5 +1,6 @@
 import {useResource} from '../../useResource';
 import {useOperationUpdates} from '../../useOperationUpdates';
+import {operationFeed} from '../work/operation-feed';
 import {resources} from '../../resource-cache';
 import {failureMessage} from '../../failure-message';
 import { moteText } from '@mote/shared/i18n';
@@ -47,7 +48,8 @@ export function useMemoryJob(api:Api, id?:string, revision?:unknown) {
   const path=id?'/api/memory-jobs/'+encodeURIComponent(id):null,read=useResource<MemoryJob>(api,path,undefined,revision),feedError=useOperationUpdates(api);
   const polling=read.error?8000:read.data&&(['queued','running','pausing'].includes(read.data.status)||(read.data.runningBatches??0)>0)?2000:read.data?.status==='waiting_for_input'?5000:undefined;
   useEffect(()=>path&&polling?resources(api).get(path).poll(polling):undefined,[api,path,polling]);
-  return {job:read.data??null,error:read.error||feedError?errorMessage(read.error||feedError):'',reload:read.refresh};
+  const reload=()=>{read.refresh();if(feedError!==undefined)operationFeed(api).refresh();};
+  return {job:read.data??null,error:read.error||feedError?errorMessage(read.error||feedError):'',reload};
 }
 
 export function MemoryProgress({job,onRetry,onView,onOpen,busy=false,onAction}:{job:MemoryJob;onRetry?:()=>void;onView?:()=>void;onOpen?:(ref:string)=>void;busy?:boolean;onAction?:(action:'pause'|'resume'|'cancel')=>void}) {

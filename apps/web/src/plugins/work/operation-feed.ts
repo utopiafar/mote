@@ -6,7 +6,8 @@ export class OperationFeed {
  private listeners=new Set<()=>void>();private controller?:AbortController;private timer?:ReturnType<typeof setTimeout>;private cursor=Number.MAX_SAFE_INTEGER;private error:unknown;
  constructor(private api:Api,private interval=1500){}
  getSnapshot=()=>this.error;
- subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.listeners.size===1)void this.poll();return()=>{this.listeners.delete(listener);if(!this.listeners.size){this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;}};};
+ subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.listeners.size===1)void this.poll();return()=>{this.listeners.delete(listener);if(!this.listeners.size){this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;}};};
+ refresh=()=>{if(!this.listeners.size)return;this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;if(this.error!==undefined&&(typeof document==='undefined'||!document.hidden)){this.error=undefined;this.listeners.forEach(listener=>listener());}void this.poll();};
  private async poll(){if(!this.listeners.size)return;const controller=new AbortController();this.controller=controller;let delay=this.interval;
   try{if(typeof document!=='undefined'&&document.hidden)return;const change=await this.api.request<OperationChanges>('/api/operations/changes?since='+this.cursor,{signal:controller.signal});if(controller.signal.aborted)return;
    this.cursor=change.cursor;this.error=undefined;const ids=new Set(change.ids);if(change.reset||ids.size)resources(this.api).invalidate(key=>affectedResource(key,ids,change.reset));
@@ -34,6 +35,7 @@ export function affectedResource(key:string,ids:Set<string>,reset:boolean){
  if(path==='/api/capture-browser/timeline'||path==='/api/capture-browser/timeline/members')return reset;
  if(/^\/api\/(files|capture-browser|captures|source-items|sources)(\/|$)/.test(path))return changed('file','capture','import');
  if(/^\/api\/(materials|agent-view\/materials|agent-view\/material-read)(\/|$)/.test(path))return changed('material-index','workflow','file','capture','import');
+ if(path==='/api/conversations/main')return reset;
  if(/^\/api\/(query-runs|conversations)(\/|$)/.test(path))return changed('query','capture','file','import');
  if(/^\/api\/(assistant-cards|assistant\/tasks)(\/|$)/.test(path))return changed('query','capture','file','import','memory','workflow');
  // The collection contains fixed execution receipts. Details and saved reports

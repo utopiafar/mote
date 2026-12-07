@@ -128,7 +128,7 @@ export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:
   return <section className="conversation-content owner-question-conversation owner-question-final" aria-label={moteText('补充资料对话')} aria-busy={busy||detail.loading}>
     <ConversationHeading plain={standalone} title={question?.title||moteText('需要你补充')} description={moteText(assistantTask?'补充后，继续当前任务，资料范围和行动授权保持不变。':'补充后，仅继续处理这份资料')}/>
     {detail.loading&&!question&&<p role="status">{moteText('正在打开对话…')}</p>}
-    {Boolean(error||detail.error)&&<p className="notice error" role="alert">{error||errorMessage(detail.error)} <button className="text-button" disabled={busy} onClick={detail.refresh}>{moteText('刷新')}</button></p>}
+    {Boolean(error||detail.error)&&<p className="notice error" role="alert">{error||errorMessage(detail.error)} <button className="text-button" disabled={busy} onClick={()=>{setError('');detail.refresh();}}>{moteText('刷新')}</button></p>}
     {question&&<>
       <div className="owner-question-status">{stateLabel(question.state)}{standalone&&question.materialRef&&<> · <QuestionSource api={api} reference={question.materialRef}/></>}</div>
       {question.reason&&!standalone&&<p className="owner-question-reason">{question.reason}</p>}

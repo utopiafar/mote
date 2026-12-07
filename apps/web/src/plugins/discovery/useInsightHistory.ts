@@ -32,5 +32,10 @@ export function useInsightHistory(api:Api,revision?:unknown){
    }
   }}finally{if(pending.current===controller)pending.current=null;}
  }
- return {...first,items,nextCursor,more,moreLoading:current?.loading??false,moreError:current?.error,accessDenied};
+ function refresh(){
+  pending.current?.abort();pending.current=null;
+  setExtra(current=>current.api===api&&current.boundary===boundary&&(current.error!==undefined||current.loading)?{...current,loading:false,error:undefined}:current);
+  first.refresh();
+ }
+ return {...first,refresh,items,nextCursor,more,moreLoading:current?.loading??false,moreError:current?.error,accessDenied};
 }

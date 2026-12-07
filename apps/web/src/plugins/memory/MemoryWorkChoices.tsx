@@ -19,11 +19,12 @@ export function MemoryWorkChoices({api,kind,deviceId,disabled,onMaterial,onMemor
  const path=(kind==='extract'?'/api/library/browse?':'/api/memories?')+params;
  const page=useResource<OwnerBrowsePage|{items:Memory[];nextCursor:string|null}>(api,path);
  const stale=page.error instanceof ApiError&&page.error.status===409,revoked=page.error instanceof ApiError&&[401,403,404,410].includes(page.error.status);
- const [discarded,setDiscarded]=useState<unknown>();
- const data=stale||revoked||page.data===discarded?undefined:page.data;
+ const [discarded,setDiscarded]=useState<{api:Api;identity:string;settled?:number}>();
+ const staleFirst=cursors.length===1&&discarded?.api===api&&discarded.identity===identity&&page.settled===discarded.settled;
+ const data=stale||revoked||staleFirst?undefined:page.data;
  const items=kind==='integrate'?(data?.items as Memory[]|undefined)?.filter(item=>currentIntegrationCandidate(item)):undefined;
  const materialItems=kind==='extract'?(data as OwnerBrowsePage|undefined)?.items:undefined;
- const reset=()=>{const first=new URLSearchParams(params);first.delete('cursor');const resource=resources(api).get((kind==='extract'?'/api/library/browse?':'/api/memories?')+first);setDiscarded(resource.getSnapshot().data);setPaging({api,identity,cursors:[undefined]});resource.refresh();};
+ const reset=()=>{const first=new URLSearchParams(params);first.delete('cursor');const resource=resources(api).get((kind==='extract'?'/api/library/browse?':'/api/memories?')+first);setDiscarded({api,identity,settled:resource.getSnapshot().settled});setPaging({api,identity,cursors:[undefined]});resource.refresh();};
  return <section className="memory-work-choices"><h2>{kind==='extract'?moteText('选择资料'):moteText('选择当前有效的记忆')}</h2>
  {page.error!==undefined&&<div role="alert"><p>{stale?moteText('分页内容已变化或游标无效，返回第一页重新读取。'):errorMessage(page.error)}</p><button className="text-button" onClick={stale?reset:page.refresh}>{moteText('重新读取')}</button></div>}
  {page.loading&&!data&&<Loading/>}

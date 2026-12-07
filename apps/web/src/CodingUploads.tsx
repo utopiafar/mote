@@ -75,12 +75,13 @@ function CodingPublished({api,sourceId,expected,availability,onOpen}:{api:Api;so
  const cursors=paging.owner===api&&paging.source===sourceId?paging.cursors:[undefined];
  const params=new URLSearchParams({sourceId,type:'coding',limit:'5',...(cursors.at(-1)?{cursor:cursors.at(-1)!}:{})});
  const page=useResource<PublishedPage>(api,availability==='available'?'/api/library/browse?'+params:null);
- const [discarded,setDiscarded]=useState<PublishedPage>();
+ const [discarded,setDiscarded]=useState<{api:Api;source:string;settled?:number}>();
  const changed=page.error instanceof ApiError&&page.error.status===409,revoked=page.error instanceof ApiError&&[401,403,404,410].includes(page.error.status);
- const data=changed||revoked||page.data===discarded?undefined:page.data;
+ const staleFirst=cursors.length===1&&discarded?.api===api&&discarded.source===sourceId&&page.settled===discarded.settled;
+ const data=changed||revoked||staleFirst?undefined:page.data;
  const mismatched=data?.items.some(item=>item.entryType!=='material'||item.material?.origin.sourceId!==sourceId||item.material?.ref!==item.ref);
  const items=mismatched?[]:data?.items??[];
- const reset=()=>{const first=resources(api).get<PublishedPage>('/api/library/browse?'+new URLSearchParams({sourceId,type:'coding',limit:'5'}));setDiscarded(first.getSnapshot().data);setPaging({owner:api,source:sourceId,cursors:[undefined]});first.refresh();};
+ const reset=()=>{const first=resources(api).get<PublishedPage>('/api/library/browse?'+new URLSearchParams({sourceId,type:'coding',limit:'5'}));setDiscarded({api,source:sourceId,settled:first.getSnapshot().settled});setPaging({owner:api,source:sourceId,cursors:[undefined]});first.refresh();};
  return <section className="coding-published"><h4>{moteText('已发布正文')}</h4>{availability!=='available'?<p>{discoveryAvailabilityText(availability)}</p>:<>
  {page.error!==undefined||mismatched?<div role="alert"><p>{changed?moteText('当前正文列表已变化，重新读取。'):mismatched?moteText('中央响应格式无效，刷新后重试。'):moteText('正文暂不可读取，重试。')}</p><button className="text-button" onClick={changed||mismatched?reset:page.refresh}>{moteText('重新读取')}</button><details><summary>{moteText('技术详情')}</summary><pre>{errorMessage(page.error??new Error('Published source identity mismatch'))}</pre></details></div>:null}
  {page.loading&&!data&&<Loading/>}{!page.loading&&!page.error&&!mismatched&&!items.length&&<p>{expected===0?moteText('尚无已发布正文'):moteText('正文暂不可读取，重试。')}</p>}

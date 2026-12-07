@@ -171,13 +171,15 @@ test('Resource reuses cached data on 304 via requestConditional, drops ETag on r
  await turn();
  const firstRef=features.getSnapshot().data;
  assert.deepEqual(firstRef,{revision:1});
+ assert.equal(features.getSnapshot().settled,1);
  assert.deepEqual(sentEtags,[undefined,undefined]);
 
- // 304 keeps exact object reference and sends stored ETag.
+ // 304 keeps exact object reference, advances settled, and sends stored ETag.
  mode='304';
  features.refresh();
  await turn();
  assert.equal(features.getSnapshot().data,firstRef,'304 must preserve cached object reference');
+ assert.equal(features.getSnapshot().settled,2,'304 must advance settled so post-invalidation guards unblock');
  assert.equal(sentEtags.at(-1),'W/"e1"');
 
  // Plugins revision change invalidates /api/features and /api/library/descriptor.
@@ -219,4 +221,29 @@ test('Resource reuses cached data on 304 via requestConditional, drops ETag on r
  const r2=await realApi.requestConditional<{ok:boolean}>('/api/features',{etag:r1.etag});
  assert.deepEqual(r2,{status:304,etag:'W/"wire-1"'});
  assert.equal(seenHeaders[1]!['If-None-Match'],'W/"wire-1"');
+});
+
+test('OperationFeed.refresh clears backoff error immediately and /api/conversations/main only invalidates on reset',async t=>{
+ const {affectedResource}=await import('../src/plugins/work/operation-feed.js');
+ for(const kind of ['query','capture','file','import'])assert.equal(affectedResource('/api/conversations/main',new Set([kind+':generated']),false),false,'main identity does not change on '+kind);
+ assert.equal(affectedResource('/api/conversations/main',new Set(),true),true,'main identity still refreshes on reset');
+
+ t.mock.timers.enable({apis:['setTimeout']});
+ const {api,calls}=fake();
+ const feed=new OperationFeed(api,1500);
+ const snapshots:unknown[]=[];
+ const off=feed.subscribe(()=>{snapshots.push(feed.getSnapshot());});
+ assert.equal(calls.length,1);
+ calls[0].reject(new Error('temporary feed error'));
+ await turn();
+ assert.ok(feed.getSnapshot() instanceof Error);
+
+ // Calling refresh before the 3s backoff expires clears error and starts an immediate poll.
+ feed.refresh();
+ assert.equal(feed.getSnapshot(),undefined);
+ assert.equal(calls.length,2);
+ calls[1].resolve({ids:[],cursor:5,hasMore:false,reset:false});
+ await turn();
+ assert.equal(feed.getSnapshot(),undefined);
+ off();
 });

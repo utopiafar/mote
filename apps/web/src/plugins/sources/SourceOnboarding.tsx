@@ -168,7 +168,7 @@ export function SourceOnboarding({api,sources,onAdd,loading=false}:{api:Api;sour
   {!supported?<p className="source-onboarding-unavailable" role="status">{moteText('初次认识暂不可用，仍可继续使用已同步的资料。')}</p>:<>
    <div className="source-onboarding-choice">
     <div className="source-onboarding-filter"><label>{moteText('来源')}<select aria-label={moteText('来源')} value={sourceFilter} disabled={busy||active} onChange={event=>setSourceFilter(event.target.value)}><option value="">{moteText('全部来源')}</option>{sources.map(source=><option key={source.id} value={source.id}>{source.name}</option>)}</select></label>
-     <button className="button subtle" type="button" disabled={busy||materialRead.loading} onClick={()=>{materialRead.refresh();if(storedRun)runRead.refresh();}}>{moteText('刷新资料')}</button></div>
+     <button className="button subtle" type="button" disabled={busy||materialRead.loading} onClick={()=>{setError('');materialRead.refresh();if(storedRun)runRead.refresh();}}>{moteText('刷新资料')}</button></div>
     <p className="fine-print">{moteText('已选资料')} {selectedRefs.length} · {moteText('来源')} {selectedSources.length}{selectedRefs.length>=maxSelection?' · '+moteText('一次最多选择 100 份资料。'):''}</p>
     {selectedRefs.length>0&&<p className="fine-print">{moteText('本次仅处理已选的 {0} 份资料。',selectedRefs.length)}</p>}
     {arrived&&<p className="source-onboarding-arrival" role="status">{moteText('有新资料到达，可选择后再次开始初次认识。')}</p>}

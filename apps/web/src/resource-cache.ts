@@ -1,6 +1,6 @@
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import {ApiError,type Api,type ConditionalReadResult} from './api';
-export type ResourceSnapshot<T>={data?:T;error?:unknown;loading:boolean};
+export type ResourceSnapshot<T>={data?:T;error?:unknown;loading:boolean;settled?:number};
 
 export const FEATURE_INVENTORY_POLL_MS=60_000;
 /** Which cached reads belong to each owner-visible navigation revision. A
@@ -29,7 +29,7 @@ export function isNavManagedCollectionKey(key:string):boolean{
 /** Read resources belong to one authenticated Api instance. Aborted generations
  * cannot publish, even when the underlying transport ignores cancellation. */
 export class Resource<T>{
- private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private dirty=true;private followup=false;private etag?:string;
+ private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private settled=0;private dirty=true;private followup=false;private etag?:string;
  private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;
  constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false){}
  getSnapshot=()=>this.snapshot;
@@ -50,11 +50,11 @@ export class Resource<T>{
   void read.then(result=>{
    if(this.generation!==generation||controller.signal.aborted)return;
    if(result.status===304){
-    if(this.snapshot.data!==undefined){if(result.etag)this.etag=result.etag;this.publish({data:this.snapshot.data,loading:false});}
+    if(this.snapshot.data!==undefined){if(result.etag)this.etag=result.etag;this.publish({data:this.snapshot.data,loading:false,settled:++this.settled});}
     else{this.etag=undefined;this.dirty=true;this.followup=true;}
     return;
    }
-   this.etag=result.etag;this.publish({data:result.data,loading:false});
+   this.etag=result.etag;this.publish({data:result.data,loading:false,settled:++this.settled});
   }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked)this.etag=undefined;this.dirty=true;this.publish({...(revoked?{}:this.snapshot),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
  };
  private publish(value:ResourceSnapshot<T>){this.snapshot=value;this.listeners.forEach(listener=>listener());}
