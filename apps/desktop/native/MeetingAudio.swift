@@ -569,8 +569,9 @@ private func buildTapDescription(policy: AudioCapturePolicyConfig, processes: [A
     tapDesc.muteBehavior = .unmuted
     if #available(macOS 26.0, *) {
         let bundleIDs = policy.defaultExcluded ? Array(policy.allowedBundleIDs).sorted() : Array(policy.excludedBundleIDs).sorted()
-        if !bundleIDs.isEmpty {
-            tapDesc.bundleIDs = bundleIDs
+        let setBundleIDsSelector = NSSelectorFromString("setBundleIDs:")
+        if !bundleIDs.isEmpty, tapDesc.responds(to: setBundleIDsSelector) {
+            tapDesc.setValue(bundleIDs, forKey: "bundleIDs")
         }
     }
     return tapDesc
