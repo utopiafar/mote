@@ -1,4 +1,4 @@
-import {ownerRelationSchema,sourceDescriptionDeclarationSchema} from './material-context.js';
+import {ownerRelationSchema,sourceDescriptionDeclarationSchema,sourceOwnerAccountSchema,type OwnerRelation} from './material-context.js';
 import type {SourceCapabilities} from './source-capabilities.js';
 import {z} from 'zod';
 import {sourceItemKinds} from './source-kinds.js';
@@ -171,6 +171,8 @@ export const sourceConnectionSchema=z.object({
   kind:sourceKindSchema,
   deviceId:sourceIdSchema,platform:platformSchema,
   ownerRelation:ownerRelationSchema.optional(),ownerRelationVersion:z.number().int().positive().optional(),
+  /** Host-managed verified connector account identity. Public registrations and collectors cannot set this. */
+  ownerAccount:sourceOwnerAccountSchema.optional(),
   /** Owner API only. Source manifests and collectors cannot set this identity. */
   sourceContext:sourceDescriptionDeclarationSchema.omit({sourceId:true}).optional(),
   /** Read-only host generation for the effective synchronization range. */
@@ -254,7 +256,7 @@ export type RecordingSelection=z.infer<typeof recordingSelectionSchema>;
 export interface RecordingStatus {
  category?:'recordings';label?:string;setup?:{description?:string;command?:string;documentationUrl?:string};
  authorization?:RecordingAuthorizationStatus;
- provider:string;connected:boolean;accountName?:string;sourceId?:string;selection:RecordingSelection;
+ provider:string;connected:boolean;accountName?:string;sourceId?:string;ownerRelation?:OwnerRelation;selection:RecordingSelection;
  steps:{id:string;phase:string;state:string;attempts:number;title?:string;availableAt?:number;error?:string}[];
  stepsTotal?:number;
  counts:{transcripts:number;audio:number;empty?:number;pending:number;failed:number};error?:string;

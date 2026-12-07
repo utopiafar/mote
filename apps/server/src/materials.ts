@@ -3,7 +3,7 @@ import type {StatementSync} from 'node:sqlite';
 import {MaterialCatalog} from './material-catalog.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation} from './material-schema.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
@@ -220,6 +220,7 @@ export class MaterialStore {
     const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
     const source=row?JSON.parse(String(row.json)):undefined;
     const declaration=source&&(source.ownerRelation!==undefined||source.ownerRelationVersion)?{sourceId,version:source.ownerRelationVersion??1,ownerRelation:source.ownerRelation===undefined?null:ownerRelationSchema.parse(source.ownerRelation)}:undefined;
+    const ownerAccount=source?.ownerAccount!==undefined?sourceOwnerAccountSchema.parse(source.ownerAccount):undefined;
     const previous=this.head(id),manifest=previous&&this.version(id,previous.revision);
     const savedContext=manifest?JSON.parse(manifest.manifest).attributionContext:undefined;
     const saved=savedContext?.correction;
@@ -227,6 +228,7 @@ export class MaterialStore {
     const sourceContext=source?this.sourceContexts.identity(sourceId):undefined;
     return attributionContextSchema.parse({version:1,ownerRelation:effectiveCorrection?.ownerRelation??declaration?.ownerRelation??'unknown',
       basis:effectiveCorrection?.ownerRelation!=null?'owner_material':declaration?.ownerRelation!=null?'owner_source':'default',
+      ...(ownerAccount?{ownerAccount}:{}),
       ...(declaration?{sourceDeclaration:declaration}:{}),...(effectiveCorrection?{correction:effectiveCorrection}:{}),
       ...(sourceContext?{sourceContextDeclarations:[sourceContext]}:{}),
       ...((this.pendingDeclarations?.id===id?this.pendingDeclarations.values:savedContext?.declarations)?.length?{declarations:this.pendingDeclarations?.id===id?this.pendingDeclarations.values:savedContext.declarations}:{})});

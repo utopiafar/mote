@@ -1746,7 +1746,6 @@
   "历史证据，仅用于核对当时的内容。": "Preuve historique, conservée pour vérifier ce qui a été enregistré à l'époque.",
   "返回阅读视图": "Retour à la vue de lecture",
   "查看原始结构": "Voir la structure brute",
-  "匿名说话人：{0}": "Intervenant anonyme : {0}",
   "接上一页": "Suite de la page précédente",
   "本片段未完，下一页继续。": "Ce passage se poursuit à la page suivante.",
   "资料仍在整理，先展示当前可读的内容。": "Ce document est encore en cours de traitement. Le contenu disponible est affiché ci-dessous.",
@@ -3096,5 +3095,7 @@
   "请先选择已启用的本机 CLI 插件实例。": "Sélectionnez d’abord une instance d’extension CLI locale activée.",
   "插件与连接器": "Plugins et connecteurs",
   "记忆分页": "Pagination de la mémoire",
-  "第 {0} / {1} 页 · 共 {2} 条": "Page {0} / {1} · {2} au total"
+  "第 {0} / {1} 页 · 共 {2} 条": "Page {0} / {1} · {2} au total",
+  "已连接账号": "Compte connecté",
+  "{0}（来源标注）": "{0} (libellé de la source)"
 }

@@ -33,7 +33,7 @@ export function registerSourceRoutes(app:FastifyInstance,{layers,sources,fileCat
   if(admission)app.addHook('onRequest',async request=>{admission.assertCurrent(request);});
   const present=(req:FastifyRequest,source:SourceConnection)=>{
     if(!credential(req))return source;
-    const {ownerRelation,ownerRelationVersion,sourceContext,...intake}=source;
+    const {ownerRelation,ownerRelationVersion,ownerAccount,sourceContext,...intake}=source;
     return intake;
   };
   app.get('/api/sources',async(req,reply)=>{const c=credential(req);if(c)connections.assertActive(c);return sendConditionalJson(req,reply,{items:sources.listSources().filter(s=>!c||s.deviceId===c.deviceId).map(s=>present(req,s))});});

@@ -82,3 +82,40 @@ test('imported authored messages retain distinct source times through organizati
   assert.equal(item.recordedAt,recordedAt);assert.equal(Date.parse(item.capturedAt),Date.parse(observedAt));assert.equal(item.occurredAt,undefined);assert.equal(item.confirmedName,undefined);
   const raw=JSON.parse(node.materials.block(material.ref,1)!.block.text);assert.equal(raw.documentTime.contentRole,'authored');assert.equal(raw.text,undefined);assert.equal(node.materials.block(material.ref,0)!.block.text,text);
 });
+
+test('speech view distinguishes confirmed, unconfirmed provider labels (including same-name/relabeled speakers), and diarized speakers',async t=>{
+  const {store,materials}=fixture(t),sourceId='generated-feishu-speaker-view';
+  store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(sourceId,JSON.stringify({
+    id:sourceId,name:'Feishu recordings',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive',enabled:true,
+    ownerAccount:{provider:'feishu',name:'Generated Owner'},createdAt:'2026-09-27T00:00:00.000Z',updatedAt:'2026-09-27T00:00:00.000Z',
+  }));
+  const captureId=randomUUID(),chunks=[randomUUID(),randomUUID(),randomUUID(),randomUUID()];
+  const input:MaterialDraft={
+    id:materialId(sourceId,'recording-3state'),kind:'mote.file',schemaVersion:1,title:'Generated speakers',
+    origin:{sourceId,externalId:'recording-3state'},
+    members:[{id:captureId,kind:'capture',ref:'capture:'+captureId}],
+    blocks:[
+      {id:'chunk:'+chunks[0],kind:'text',format:'speech-text',text:JSON.stringify({speaker:'Generated Owner',uncertain:true})+'\nSame-name provider turn',memberIds:[captureId],locator:{chunkId:chunks[0],startMs:0,endMs:45000}},
+      {id:'chunk:'+chunks[1],kind:'text',format:'speech-text',text:JSON.stringify({speaker:'Other Participant',uncertain:true})+'\nOther turn',memberIds:[captureId],locator:{chunkId:chunks[1],startMs:45000,endMs:60000}},
+      {id:'chunk:'+chunks[2],kind:'text',format:'speech-text',text:JSON.stringify({speaker:'SPEAKER_0'})+'\nDiarized turn',memberIds:[captureId],locator:{chunkId:chunks[2],startMs:60000,endMs:70000}},
+      {id:'chunk:'+chunks[3],kind:'text',format:'speech-text',text:JSON.stringify({speaker:'Generated Owner',speakerAttribution:{name:'Confirmed Colleague',confirmedBy:'owner',confirmationId:randomUUID(),confirmedAt:'2026-09-27T00:00:00.000Z'}})+'\nRelabeled confirmed turn',memberIds:[captureId],locator:{chunkId:chunks[3],startMs:70000,endMs:80000}},
+    ],
+    coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'},
+  };
+  const record=await publish(store,materials,input);
+  const page=sourceMaterialView(materials,record.id,{revision:record.revision});
+  // Display-name equality with ownerAccount must not promote an unconfirmed provider label to confirmed.
+  assert.equal(page.items[0].speakerSource,'provider');
+  assert.equal(page.items[0].confirmedName,undefined);
+  assert.equal(page.items[0].speakerUncertain,true);
+  assert.deepEqual(page.items[0].attributionContext.ownerAccount,{provider:'feishu',name:'Generated Owner'});
+  assert.equal(page.items[1].speakerSource,'provider');
+  assert.equal(page.items[1].confirmedName,undefined);
+  assert.equal(page.items[1].speakerUncertain,true);
+  assert.equal(page.items[2].speakerSource,'diarized');
+  assert.equal(page.items[2].confirmedName,undefined);
+  // Explicit owner speaker confirmation overrides provider display-name equality.
+  assert.equal(page.items[3].speakerSource,'confirmed');
+  assert.equal(page.items[3].confirmedName,'Confirmed Colleague');
+  assert.equal(page.items[3].speakerUncertain,undefined);
+});

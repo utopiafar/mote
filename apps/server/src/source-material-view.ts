@@ -7,7 +7,8 @@ import {StoreError} from './evidence-store.js';
 
 // Presentation of the source-item organizer's declared block formats, never
 // intent inference. Unknown structures remain literal text in the fallback.
-type Display={type:'text'|'source'|'asset'|'raw';text:string;speaker?:string;confirmedName?:string;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
+type Display={type:'text'|'source'|'asset'|'raw';text:string;speaker?:string;confirmedName?:string;speakerSource?:'confirmed'|'provider'|'diarized';speakerUncertain?:boolean;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
+const diarizedSpeakerLabel=/^SPEAKER_(?:\d+|UNKNOWN)$/;
 
 const capturedObservation=z.object({
   captureId:z.string().uuid(),capturedAt:z.string().datetime({offset:true}),source:z.string(),
@@ -84,7 +85,11 @@ function display(block:MaterialStoredBlock):Display {
       const referenceOnly=version!==null&&typeof version==='object'&&'layer' in version&&version.layer==='reference';
       return {type:'source',text:value.text,capturedAt:value.capturedAt,recordedAt:value.documentTime?.recordedAt,occurredAt:value.documentTime?.occurredAt,appName:value.appName,sourceRef:'capture:'+value.captureId,sourceType:value.source,...(referenceOnly?{referenceOnly}: {})};
     }
-    if(value?.kind==='speech')return {type:'text',text:value.text,speaker:value.speaker,...(value.speakerAttribution?{confirmedName:value.speakerAttribution.name}:{}),...timing};
+    if(value?.kind==='speech'){
+      const confirmedName=value.speakerAttribution?.name;
+      const speakerSource:Display['speakerSource']=confirmedName?'confirmed':value.speaker?(diarizedSpeakerLabel.test(value.speaker)?'diarized':'provider'):undefined;
+      return {type:'text',text:value.text,speaker:value.speaker,...(confirmedName?{confirmedName}:{}),...(speakerSource?{speakerSource}:{}),...(!confirmedName&&value.uncertain===true?{speakerUncertain:true}:{}),...timing};
+    }
     return {type:'raw',text:block.text,...timing};
   }
   return {type:'text',text:block.text,...timing};

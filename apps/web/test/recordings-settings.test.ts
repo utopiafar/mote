@@ -154,3 +154,21 @@ for(const [locale,code,expected] of [
  assert.equal(writes.length,0,'reading a failure never changes its source or repeats archival');
  assert.doesNotMatch(element.textContent??'',locale==='en'?/Check the node network and provider read permissions/:/请检查节点网络与厂商读取权限/);
 });
+
+test('recording settings exposes ownerRelation editor without submitting the recording scope form',async t=>{
+ const sourceId='generated-recordings-attr',status:RecordingStatus={provider:'generated',connected:true,sourceId,ownerRelation:undefined,selection:{enabled:false,start:'2026-09-01T00:00:00Z',autoSync:true,backupAudio:true},steps:[],counts:{transcripts:0,audio:0,pending:0,failed:0}};
+ const writes:{path:string;method?:string;body?:any}[]=[];
+ const api={request:async(path:string,init?:RequestInit)=>{
+  if(init?.method){const body=init.body?JSON.parse(String(init.body)):undefined;writes.push({path,method:init.method,body});if(path==='/api/sources/'+sourceId)status.ownerRelation=body.ownerRelation;}
+  if(path.endsWith('/context'))return {sourceId,version:0,description:''};
+  if(path.endsWith('/items?includeExports=true'))return {items:[]};
+  return structuredClone(status);
+ }} as unknown as Api;
+ const element=document.createElement('div');document.body.appendChild(element);const root=createRoot(element);t.after(async()=>{await act(async()=>root.unmount());element.remove();});
+ await act(async()=>{root.render(React.createElement(RecordingConnection,{api,provider:'generated',onOpen:()=>{}}));await tick();});await act(tick);
+ const select=element.querySelector<HTMLSelectElement>('select[aria-label="内容与我的关系"]');assert.ok(select);
+ await act(async()=>{select.value='owner';select.dispatchEvent(new dom.window.Event('change',{bubbles:true}));await tick();});
+ await act(async()=>{button('保存归属声明').click();await tick();});
+ assert.equal(writes.length,1,'saving attribution does not trigger outer scope form submission');
+ assert.deepEqual(writes[0],{path:'/api/sources/'+sourceId,method:'PATCH',body:{ownerRelation:'owner'}});
+});

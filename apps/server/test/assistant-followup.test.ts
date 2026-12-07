@@ -1723,3 +1723,29 @@ test('preparation-error fallback preserves singleton isolation for remaining blo
  // prep-fail is tried with catalog, then without catalog, then deferred; fallback MUST try iso-a alone (1), never [iso-a, iso-b] (2).
  assert.deepEqual(attemptedSizes,[1,1,1]);
 });
+
+test('assistant followup honors configured timeZone including explicit UTC and falls back to local host zone only when unset',async t=>{
+ const f=await fixture(t);
+ const note=await f.add('Generated reminder to review sprint notes.');
+ const seenZones:(string|undefined)[]=[];
+ // Unset notifications.timeZone falls back to the host's resolved local timezone.
+ const expectedLocal=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
+ await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Unset local fallback check');});
+ assert.deepEqual(seenZones,[expectedLocal]);
+
+ // Explicitly configured UTC is honored even on a non-UTC host.
+ let view=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
+ assert.equal(view.statusCode,200,view.body);
+ let updated=await f.node.app.inject({method:'PUT',url:'/api/configuration/notifications',headers,payload:{revision:view.json().revision,value:{enabled:true,timeZone:'UTC',quietHours:null,minIntervalMinutes:60}}});
+ assert.equal(updated.statusCode,200,updated.body);
+ await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Explicit UTC check');});
+ assert.deepEqual(seenZones,[expectedLocal,'UTC']);
+
+ // Non-UTC configured timezone is honored; explicit scope.timeZone still takes precedence.
+ view=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
+ updated=await f.node.app.inject({method:'PUT',url:'/api/configuration/notifications',headers,payload:{revision:view.json().revision,value:{enabled:true,timeZone:'Asia/Tokyo',quietHours:null,minIntervalMinutes:60}}});
+ assert.equal(updated.statusCode,200,updated.body);
+ await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Configured Tokyo check');});
+ await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Explicit scope zone check');},{kind:'change'},{kind:'all',timeZone:'America/New_York'});
+ assert.deepEqual(seenZones,[expectedLocal,'UTC','Asia/Tokyo','America/New_York']);
+});

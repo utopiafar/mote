@@ -83,7 +83,7 @@ class RecordingRuntime {
  private observe(phase:Phase|'decode'|'publish',state:'started'|'completed'|'failed',step:ExecutionStep,extra:{count?:number;bytes?:number;durationMs?:number}={}){
   this.ctx.diagnostics?.record(`source.${state}`,{operation:`recording_${phase}`,attempt:step.attempts,...extra},state==='failed'?'warn':'info');
  }
- private registerSource(enable?:boolean){const id=this.sourceId()!;this.ctx.sources.register({id,name:`${this.provider.id} recordings`,kind:`${this.provider.id}.recordings`,deviceId:id,platform:'import',retention:'archive',enabled:enable??this.saved.selection.enabled});if(enable!==undefined)this.ctx.sources.update(id,{enabled:enable});this.ctx.configureDefaults(id,enable);}
+ private registerSource(enable?:boolean){const id=this.sourceId()!;this.ctx.sources.register({id,name:`${this.provider.id} recordings`,kind:`${this.provider.id}.recordings`,deviceId:id,platform:'import',retention:'archive',enabled:enable??this.saved.selection.enabled});const accountName=this.saved.account?.name?.trim().slice(0,200).trim();this.ctx.sources.updateOwnerAccount(id,accountName?{provider:this.provider.id,name:accountName}:undefined);if(enable!==undefined)this.ctx.sources.update(id,{enabled:enable});this.ctx.configureDefaults(id,enable);}
 
  private serialBinding<T>(work:()=>Promise<T>):Promise<T>{const pending=this.bindingMutations.catch(()=>{}).then(work);this.bindingMutations=pending;return pending;}
  private bindingGrant(external?:RecordingBindingGrant){const revision=this.bindingRevision;return ()=>{if(this.closed||revision!==this.bindingRevision)throw new ConnectorError('recording_binding_changed',409);external?.signal.throwIfAborted();external?.assertCurrent();};}
@@ -207,7 +207,9 @@ class RecordingRuntime {
  status():RecordingStatus {
   const sourceId=this.sourceId(),all=this.steps({limit:100,problemsFirst:true}).items;
   const counts=sourceId?this.ctx.state.counts(sourceId):{transcripts:0,audio:0,empty:0};
-  return {provider:this.provider.id,connected:Boolean(this.saved.account),accountName:this.saved.account?.name,sourceId,selection:this.saved.selection,
+  let ownerRelation:RecordingStatus['ownerRelation'];
+  if(sourceId)try{ownerRelation=this.ctx.sources.getSource(sourceId).ownerRelation;}catch{}
+  return {provider:this.provider.id,connected:Boolean(this.saved.account),accountName:this.saved.account?.name,sourceId,...(ownerRelation?{ownerRelation}:{}),selection:this.saved.selection,
    steps:all,stepsTotal:this.count(['waiting','running','succeeded','failed','blocked','cancelled','stale']),
    counts:{...counts,pending:this.count(['running','waiting']),failed:this.count(['failed','blocked'])},...(this.error?{error:this.error}:{})};
  }

@@ -2,7 +2,7 @@ import {MaterialStore} from './materials.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import {ownerRelationSchema,type OwnerRelation,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
+import {ownerRelationSchema,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryInputAuthorization} from './memory-input-authorization.js';
 import {SourceContextStore} from './source-context.js';
@@ -31,6 +31,7 @@ export class SourceStore {
     const input=sourceConnectionSchema.parse(raw),row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(input.id) as {json:string}|undefined,existing=row?this.present(JSON.parse(row.json)):undefined;
     return this.control(()=>{
     if(input.syncScopeVersion!==undefined||input.syncPolicyVersion!==undefined)throw new StoreError('Source synchronization version is read-only',403);
+    if(input.ownerAccount)throw new StoreError('Source owner account is host-managed metadata',403);
     if(input.sourceContext)throw new StoreError('Source context is owner control plane metadata; use the source context API',403);
     if(!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
     if(existing){if(existing.kind!==input.kind||existing.deviceId!==input.deviceId||existing.platform!==input.platform)throw new StoreError('Source identity cannot be changed',409);return existing;}
@@ -47,6 +48,7 @@ export class SourceStore {
   }
   update(id:string,patch:{name?:string;enabled?:boolean;retention?:SourceConnection['retention'];initialSync?:'all'|'new_only';ownerRelation?:OwnerRelation|null},authorize?:(source:SourceConnection)=>void):SourceConnection {
     if('syncScopeVersion' in patch||'syncPolicyVersion' in patch)throw new StoreError('Source synchronization version is read-only',403);
+    if('ownerAccount' in patch)throw new StoreError('Source owner account is host-managed metadata',403);
     const existing=this.getSource(id),{createdAt:_,updatedAt:__,status:___,capabilities:____,...fields}=existing,input=sourceConnectionSchema.parse({...fields,...patch,...('ownerRelation' in patch?{ownerRelation:patch.ownerRelation??undefined,ownerRelationVersion:(existing.ownerRelationVersion??0)+(patch.ownerRelation!==(existing.ownerRelation??null)?1:0)||undefined}:{})});
     if(input.enabled&&!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
     const value={...existing,...input,updatedAt:new Date().toISOString()};
@@ -58,6 +60,19 @@ export class SourceStore {
       (this.pipelines?.materials??new MaterialStore(this.store)).refreshSourceContext(id);
       authorize?.(value);if(own)db.exec('COMMIT');return this.present(value);
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  }
+  /** Host-only verified connector account identity; never accepted from public source APIs. */
+  updateOwnerAccount(id:string,ownerAccount:SourceOwnerAccount|undefined):SourceConnection {
+    const parsed=ownerAccount===undefined?undefined:sourceOwnerAccountSchema.parse(ownerAccount);
+    return this.control(()=>{
+      const existing=this.getSource(id);
+      if((existing.ownerAccount?.provider??undefined)===parsed?.provider&&(existing.ownerAccount?.name??undefined)===parsed?.name)return existing;
+      const {ownerAccount:_,...rest}=existing;
+      const value:SourceConnection={...rest,...(parsed?{ownerAccount:parsed}:{}),updatedAt:new Date().toISOString()};
+      this.save(value,existing);
+      (this.pipelines?.materials??new MaterialStore(this.store)).refreshSourceContext(id);
+      return this.present(value);
+    });
   }
   private present(value:SourceConnection):SourceConnection{return this.capabilities.has(value.kind)?{...value,capabilities:{...this.capabilities.describe(value),...(value.kind==='coding-agent'?{codingEvidenceFieldsVersion:1 as const}:{})}}:{...value,enabled:false,status:{...value.status,state:'error',code:'source_adapter_unavailable'}};}
   /** Notify consumers with frozen source selections in the source write transaction. */

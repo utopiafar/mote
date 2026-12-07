@@ -110,7 +110,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     const memoryMaterialRef=evidenceReader.currentMemoryMaterialRef(record);
     const detailed=evidenceReader.context([record])[0];
     if(credential(req)&&detailed.attributionContext){
-      const {recordContextDeclarations:_,recordContextStatements:__,sourceContextDeclarations:___,sourceContextStatements:____,...context}=detailed.attributionContext;
+      const {ownerAccount:_account,recordContextDeclarations:_,recordContextStatements:__,sourceContextDeclarations:___,sourceContextStatements:____,...context}=detailed.attributionContext;
       detailed.attributionContext=context;
     }
     return {...detailed,deletion:credential(req)?{available:false,kind:null}:deletion.capability(record.id),libraryVersion:storedCaptureLibraryVersion(store,record.id)??materialEvidenceLibraryVersion(store,detailed),fileArchive:file?{captureId:record.id}:undefined,

@@ -3,12 +3,28 @@ import {createPortal} from 'react-dom';
 import {moteText} from '@mote/shared/i18n';
 import {collectedMaterialVersions,sourceItemKinds} from '@mote/shared';
 import {ApiError,errorMessage,dateTime} from '../api';
+import {recordingClock,recordingSpeaker} from '../recording-presentation';
 import {useResource} from '../useResource';
 import type {ViewEntry,ViewProps} from './types';
 import { Loading } from '../Loading';
 type Position={block:number;offset:number};
-type Item={blockId:string;type:'text'|'source'|'asset'|'raw';text:string;offset:number;total:number;continued:boolean;speaker?:string;confirmedName?:string;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
+type Item={blockId:string;type:'text'|'source'|'asset'|'raw';text:string;offset:number;total:number;continued:boolean;speaker?:string;confirmedName?:string;speakerSource?:'confirmed'|'provider'|'diarized';speakerUncertain?:boolean;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
 type Page={material?:{coverage:{state:string}};items:Item[];next:Position|null};
+const diarizedSpeaker=/^SPEAKER_(?:\d+|UNKNOWN)$/;
+function formatSpeakerMeta(item:Item):string{
+  if(item.confirmedName)return moteText('已确认说话人：{0}',item.confirmedName);
+  if(!item.speaker)return '';
+  if(item.speakerSource==='diarized'||(!item.speakerSource&&diarizedSpeaker.test(item.speaker))){
+    return item.speaker==='SPEAKER_UNKNOWN'?moteText('未标记说话人'):recordingSpeaker(item.speaker,true);
+  }
+  return moteText('{0}（来源标注）',item.speaker);
+}
+function formatTimeMeta(item:Item):string{
+  if(item.startMs===undefined)return '';
+  if(item.endMs!==undefined&&item.endMs>item.startMs)return `${recordingClock(item.startMs)}–${recordingClock(item.endMs)}`;
+  if(item.startMs===0&&item.endMs===0)return '';
+  return recordingClock(item.startMs);
+}
 export const SourceMaterialToolsContext=createContext<{target:HTMLElement|null}|undefined>(undefined);
 export function SourceMaterialView({api,value,fallback,onOpen}:ViewProps){
   const tools=useContext(SourceMaterialToolsContext);
@@ -31,7 +47,7 @@ export function SourceMaterialView({api,value,fallback,onOpen}:ViewProps){
         {item.type==='source'&&<div className="fine-print">{item.appName&&<p>{item.appName}</p>}{item.recordedAt&&<p>{moteText('记录时间：{0}',dateTime(item.recordedAt))}</p>}{item.occurredAt&&<p>{moteText('发生时间：{0}',dateTime(item.occurredAt))}</p>}{item.capturedAt&&<p>{moteText('采集于')} {dateTime(item.capturedAt)}</p>}</div>}
         {item.sourceRef&&<button className="text-button" onClick={()=>onOpen(item.sourceRef!)}>{item.sourceType==='file'?moteText('查看文件详情'):item.sourceType==='screen'?moteText('查看原图'):moteText('查看原始记录')}</button>}
         {item.type==='asset'?<p>{moteText('归档附件')} · {item.mimeType}</p>:<>
-          {(item.confirmedName||item.speaker||item.startMs!==undefined)&&<p className="source-material-speaker">{item.confirmedName?moteText('已确认说话人：{0}',item.confirmedName):item.speaker?moteText('匿名说话人：{0}',item.speaker):''}{item.startMs!==undefined&&<> · {moteText('{0} 秒',Math.floor(item.startMs/1000))}</>}</p>}
+          {(()=>{const meta=[formatSpeakerMeta(item),formatTimeMeta(item)].filter(Boolean).join(' · ');return meta?<p className="source-material-speaker">{meta}</p>:null;})()}
           {item.offset>0&&<p className="fine-print">{moteText('接上一页')}</p>}
           {item.text&&<p className={item.type==='raw'?'file-text feature-json':'file-text'}>{item.text}</p>}
           {item.continued&&<p className="fine-print">{moteText('本片段未完，下一页继续。')}</p>}

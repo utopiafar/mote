@@ -85,6 +85,8 @@ test('owner-facing prompts and skills address the confirmed owner in second pers
   assert.match(prompt,/second person/);
   assert.match(prompt,/third parties.*third person/i);
   assert.match(prompt,/unverified.*neutral/i);
+  assert.match(prompt,/ownerAccount/);
+  assert.match(prompt,/bare display-name match.*does not verify owner identity/i);
  }
  for(const skillId of ['memory-strategy','memory-extraction','memory-consolidation','memory-integration','coding-memory','personal-insight','calendar-extraction']){
   const body=skillContent(skillId);

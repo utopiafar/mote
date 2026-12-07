@@ -14,6 +14,7 @@ import { type Api } from './api';
 import { useResource } from './useResource';
 import { useHashChoice } from './useHashChoice';
 import { SourceContextFields, useSourceContextDraft } from './plugins/sources/SourceContextEditor';
+import { AttributionEditor } from './AttributionContext';
 import { useUnsavedChanges } from './unsaved';
 import { LoadingText } from './Loading';
 import {BundledConnector} from './plugins/sources/BundledConnector';
@@ -149,7 +150,7 @@ function RecordingConnectionContent({ api, provider, onOpen }: {
      void save();
  }}><h2>{moteText('录音同步范围')}</h2><fieldset disabled={busy}><div className="lark-range"><label>{moteText('首次历史导入起点')}<input type="datetime-local" required value={range.start} onChange={e => updateRange('start', e.target.value)}/></label><label>{moteText('导入终点（留空持续同步）')}<input type="datetime-local" value={range.end} onChange={e => updateRange('end', e.target.value)}/></label></div>
  <label className="lark-check"><input type="checkbox" checked={selection.enabled} onChange={e => update({ enabled: e.target.checked })}/>{moteText('启用录音同步')}</label><label className="lark-check"><input type="checkbox" checked={selection.autoSync} onChange={e => update({ autoSync: e.target.checked })}/>{moteText('在后台定期同步选中内容')}</label>
- {status.sourceId && <details className="connector-details connector-context"><summary><ChevronRight aria-hidden="true" className="connector-chevron" size={12}/>{moteText('资料说明与内容归属')}</summary><SourceContextFields draft={context} disabled={busy}/></details>}
+ {status.sourceId && <details className="connector-details connector-context"><summary><ChevronRight aria-hidden="true" className="connector-chevron" size={12}/>{moteText('资料说明与内容归属')}</summary><SourceContextFields draft={context} disabled={busy}/><AttributionEditor api={api} source path={'/api/sources/'+encodeURIComponent(status.sourceId)} value={status.ownerRelation} onSaved={()=>read.refresh()}/></details>}
  <div className="recording-save-bar"><button className="button primary" type="submit" disabled={!changed || context.busy || Boolean(status.sourceId && !context.ready)}>{busy ? moteText('正在保存…') : selectionChanged && selection.enabled ? moteText('保存并开始同步') : moteText('保存设置')}</button>{changed ? <span className="muted">{moteText('有未保存的修改，仅保留在当前页面')}</span> : saved && <span role="status">{moteText('设置已保存。')}</span>}</div>
  </fieldset></form>}
  {status?.connected && selection && <section className="connector-section"><h2>{moteText('同步与归档')}</h2><div className="lark-buttons"><button className="button subtle" type="button" disabled={busy || !selection.enabled || changed} onClick={() => void run('POST', '/sync')}><RefreshCw size={15}/>{moteText('立即同步')}</button><button className="button subtle" type="button" disabled={!status.counts.failed} onClick={() => void run('POST', '/retry')}>{moteText('重试失败步骤')}</button><button className="button subtle" type="button" onClick={() => setDisconnecting(true)}>{moteText('断开连接')}</button></div></section>}
