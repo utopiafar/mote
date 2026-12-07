@@ -3099,5 +3099,10 @@
   "已连接账号": "Cuenta conectada",
   "{0}（来源标注）": "{0} (etiqueta de la fuente)",
   "范围无可用正文，未执行": "Sin texto legible en el ámbito; no ejecutado",
-  "模型预算未就绪，未执行": "Presupuesto del modelo no listo; no ejecutado"
+  "模型预算未就绪，未执行": "Presupuesto del modelo no listo; no ejecutado",
+  "有 {0} 条近期资料暂未生成动态": "{0} elementos recientes aún no han generado novedades",
+  "另有 {0} 条正在整理": "{0} más en proceso",
+  "正在整理 {0} 条近期资料…": "Organizando {0} elementos recientes…",
+  "正在重新整理…": "Reintentando…",
+  "重试未生成项": "Reintentar elementos fallidos"
 }

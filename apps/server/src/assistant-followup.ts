@@ -5,7 +5,7 @@ import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,type AssistantRequestCapacity} from './assistant-request-budget.js';
 import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsExactAssistantQuote,indexedAssistantWorkEvidence,
  isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantOriginalQuote,resolveAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence,type AssistantCheckIssue} from './assistant-card-output.js';
-import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type FeedFollowupRetryResult,type FeedFollowupStatus,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {AssistantCards,type AssistantCardPublication} from './assistant-cards.js';
 import {AssistantCommitments,commitmentProposalSchema} from './assistant-commitments.js';
 import {AssistantMatters,matterScopeContains} from './assistant-matters.js';
@@ -645,7 +645,23 @@ export class AssistantFollowup {
   for(const row of pending){
    const task=this.tasks.get(String(row.id)),batchId=String(row.batch_id);
    // An accepted owner retry returns a blocked analysis to waiting.
-   if(task.state==='blocked'){await yieldTurn();active();continue;}
+   // Legacy multi-item blocked batches (from before split-retry existed) split
+   // once into isolated singleton items while single-item blocked batches wait
+   // for explicit owner retry.
+   if(task.state==='blocked'){
+    if(this.control?.view().state==='on'){
+     const released=changes.releaseForSplit(batchId,()=>{
+      this.batch.supersede(batchId);
+      const refreshed=this.tasks.get(task.id);
+      if(refreshed.state==='blocked')this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+     });
+     for(const id of released){
+      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+      this.isolatedWorkIds.add(id);
+     }
+    }
+    await yieldTurn();active();continue;
+   }
    if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);await yieldTurn();active();continue;}
    const progress=this.batch.progress(batchId);
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
@@ -823,7 +839,7 @@ export class AssistantFollowup {
   // Internal artifact dependencies participate in policy and invalidation.
   // The selected evidence scope only accepts public evidence identities.
   const scope:QueryScope={kind:'selection',evidenceIds:lineage.filter(id=>Boolean(parseEvidenceId(id)))};
-  const requestId='assistant-change:'+group.map(candidate=>candidate.task.id).sort().join(':');
+  const requestId='assistant-change:'+group.map(candidate=>`${candidate.task.id}@${candidate.task.revision}`).sort().join(':');
   await this.analyze({operationId:requestId,requestId,scope,materialRefs:refs,mode:{kind:'change'}},
    {kind:'automatic',purpose:'assistant',roots:group.map(candidate=>candidate.input.root)},active,()=>{},
    request=>changes.submit(group[0].task.id,request,this.batch,{evidenceIds:request.items.flatMap(item=>item.evidenceIds),taskIds:group.slice(1).map(candidate=>candidate.task.id)}),
@@ -1320,5 +1336,103 @@ export class AssistantFollowup {
   const batch=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch'").get(saved.operationId);
   if(batch)this.batch.cancel(String(batch.id));
   const task=this.tasks.get(taskId);return ['succeeded','cancelled','stale'].includes(task.state)?task:this.tasks.setState(task.id,task.revision,'cancelled');
+ }
+ /** Bounded owner-facing count of eligible recent change-feed items still
+  * waiting/running or blocked from publishing Dynamics cards. */
+ feedStatus():FeedFollowupStatus {
+  const excluded=new Set(this.control?.view().excludedSourceIds??[]);
+  const autoOn=this.control?.view().state==='on';
+  const rows=this.store.db.prepare(`SELECT w.task_id,w.source_id,w.capture_id,w.material_id,w.started_batch,t.state task_state,
+   f.state followup_state,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+   COALESCE(c.captured_at,h.created_at,'') ingested_at,
+   json_extract(s.json,'$.kind') source_kind,
+   CASE WHEN h.id IS NOT NULL THEN 1 ELSE 0 END material_exists,
+   COALESCE(h.retired,0) material_retired,
+   CASE WHEN h.id IS NOT NULL AND h.sequence>=h.min_visible_sequence THEN 1 ELSE 0 END material_visible,
+   CASE WHEN w.capture_id IS NOT NULL AND c.id IS NULL THEN 1 ELSE 0 END capture_missing
+   FROM assistant_change_work w
+   JOIN task_records t ON t.id=w.task_id
+   LEFT JOIN material_heads h ON h.id=w.material_id
+   LEFT JOIN captures c ON c.id=w.capture_id
+   LEFT JOIN source_connections s ON s.id=w.source_id
+   LEFT JOIN task_records b ON b.id=w.started_batch
+   LEFT JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
+   WHERE w.needs_review=0 AND t.state IN ('waiting','running','blocked')`).all() as {
+    task_id:string;source_id:string;capture_id:string|null;material_id:string|null;started_batch:string|null;
+    task_state:string;followup_state:string|null;content_at:string;ingested_at:string;source_kind:string|null;
+    material_exists:number;material_retired:number;material_visible:number;capture_missing:number;
+   }[];
+  let pendingCount=0,blockedCount=0;
+  const seen=new Set<string>();
+  for(const row of rows){
+   if(seen.has(row.task_id))continue;
+   seen.add(row.task_id);
+   if(row.capture_missing)continue;
+   if(!row.material_id||!row.material_exists||row.material_retired||!row.material_visible)continue;
+   if(excluded.has(row.source_id))continue;
+   if(row.source_kind==='upload'||isHistoricalBackfill(row.content_at,row.ingested_at))continue;
+   if(row.task_state==='blocked'||row.followup_state==='blocked'){blockedCount++;continue;}
+   if(row.followup_state==='stale'||row.followup_state==='cancelled'||row.followup_state==='succeeded')continue;
+   if(row.task_state==='running'||(row.task_state==='waiting'&&autoOn))pendingCount++;
+  }
+  return {pendingCount,blockedCount,canRetry:Boolean(autoOn&&blockedCount>0)};
+ }
+ /** Explicit owner action: release blocked automatic follow-up batches and
+  * deferred items for isolated single-item re-analysis, newest content first. */
+ retryBlocked(changes:AssistantChangeFeed):FeedFollowupRetryResult {
+  if(this.closed)throw new StoreError('Assistant consumer is closed',409);
+  if(!this.control||this.control.view().state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
+  const excluded=new Set(this.control.view().excludedSourceIds);
+  const addIsolated=(id:string)=>{
+   this.deferredBackoff.delete(id);
+   if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+   this.isolatedWorkIds.add(id);
+  };
+  let retried=0;
+  const blockedBatches=this.store.db.prepare(`SELECT DISTINCT f.id followup_id,b.id batch_id FROM assistant_change_work w
+   JOIN task_records c ON c.id=w.task_id
+   JOIN task_records b ON b.id=w.started_batch
+   JOIN task_records f ON f.operation_id=b.operation_id
+   WHERE w.needs_review=0 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
+  for(const row of blockedBatches){
+   const workItems=this.store.db.prepare(`SELECT w.task_id,w.source_id,
+    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+    COALESCE(c.captured_at,h.created_at,'') ingested_at,
+    json_extract(s.json,'$.kind') source_kind
+    FROM assistant_change_work w
+    LEFT JOIN material_heads h ON h.id=w.material_id
+    LEFT JOIN captures c ON c.id=w.capture_id
+    LEFT JOIN source_connections s ON s.id=w.source_id
+    WHERE w.started_batch=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null}[];
+   const eligibleIds=new Set(workItems
+    .filter(item=>!excluded.has(item.source_id)&&item.source_kind!=='upload'&&!isHistoricalBackfill(item.content_at,item.ingested_at))
+    .map(item=>item.task_id));
+   if(!eligibleIds.size)continue;
+   const released=changes.releaseBlockedBatch(row.batch_id,()=>{
+    this.batch.supersede(row.batch_id);
+    const current=this.tasks.get(row.followup_id);
+    if(!['stale','cancelled','succeeded'].includes(current.state))this.tasks.setState(current.id,current.revision,'cancelled');
+   },eligibleIds);
+   for(const id of released){addIsolated(id);retried++;}
+  }
+  const deferredRows=this.store.db.prepare(`SELECT w.task_id,w.source_id,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+   COALESCE(c.captured_at,h.created_at,'') ingested_at,
+   json_extract(s.json,'$.kind') source_kind
+   FROM assistant_change_work w
+   JOIN task_records t ON t.id=w.task_id
+   LEFT JOIN material_heads h ON h.id=w.material_id
+   LEFT JOIN captures c ON c.id=w.capture_id
+   LEFT JOIN source_connections s ON s.id=w.source_id
+   WHERE w.started_batch IS NULL AND w.needs_review=0 AND t.state='blocked'`).all() as {
+    task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;
+   }[];
+  const eligibleDeferred=deferredRows
+   .filter(row=>!excluded.has(row.source_id)&&row.source_kind!=='upload'&&!isHistoricalBackfill(row.content_at,row.ingested_at))
+   .map(row=>row.task_id);
+  for(const id of changes.requeueBlockedWork(eligibleDeferred)){addIsolated(id);retried++;}
+  if(retried>0)void this.tick(changes).catch(()=>{});
+  return {retried,...this.feedStatus()};
  }
 }

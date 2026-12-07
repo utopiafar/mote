@@ -3099,5 +3099,10 @@
   "已连接账号": "Connected account",
   "{0}（来源标注）": "{0} (source label)",
   "范围无可用正文，未执行": "No readable text in scope; not run",
-  "模型预算未就绪，未执行": "Model budget not ready; not run"
+  "模型预算未就绪，未执行": "Model budget not ready; not run",
+  "有 {0} 条近期资料暂未生成动态": "{0} recent items have not generated feed updates yet",
+  "另有 {0} 条正在整理": "{0} more in progress",
+  "正在整理 {0} 条近期资料…": "Organizing {0} recent items…",
+  "正在重新整理…": "Retrying…",
+  "重试未生成项": "Retry failed items"
 }

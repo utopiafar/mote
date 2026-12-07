@@ -3099,5 +3099,10 @@
   "已连接账号": "Verbundenes Konto",
   "{0}（来源标注）": "{0} (Quellenbezeichnung)",
   "范围无可用正文，未执行": "Kein lesbarer Text im Bereich; nicht ausgeführt",
-  "模型预算未就绪，未执行": "Modellbudget nicht bereit; nicht ausgeführt"
+  "模型预算未就绪，未执行": "Modellbudget nicht bereit; nicht ausgeführt",
+  "有 {0} 条近期资料暂未生成动态": "Für {0} aktuelle Einträge wurden noch keine Feed-Einträge erstellt",
+  "另有 {0} 条正在整理": "{0} weitere werden verarbeitet",
+  "正在整理 {0} 条近期资料…": "{0} aktuelle Einträge werden verarbeitet…",
+  "正在重新整理…": "Wird erneut versucht…",
+  "重试未生成项": "Fehlgeschlagene erneut versuchen"
 }

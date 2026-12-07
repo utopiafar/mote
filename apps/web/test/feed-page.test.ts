@@ -45,13 +45,16 @@ async function fixture(t:import('node:test').TestContext){
   return {root,d:dom.window.document,w:dom.window};
 }
 
-type FeedFixture={items:FeedItem[];categories?:{name:string;count:number}[]};
+type FeedFixture={items:FeedItem[];categories?:{name:string;count:number}[];followupStatus?:{pendingCount:number;blockedCount:number;canRetry:boolean};capabilities?:FeatureInventory['capabilities'];onRetry?:()=>unknown};
 function fakeApi(state:FeedFixture,requests:string[]){
   return {
     request:async(path:string,init?:{method?:string;body?:string})=>{
       requests.push(path);
-      if(path==='/api/features')return inventory;
-      if(path.startsWith('/api/assistant-cards?')||path==='/api/assistant-cards')return {items:state.items,nextCursor:null,categories:state.categories??[],revision:'generated-feed-1'};
+      if(path==='/api/features')return state.capabilities?{...inventory,capabilities:state.capabilities}:inventory;
+      if(path.startsWith('/api/assistant-cards?')||path==='/api/assistant-cards')return {items:state.items,nextCursor:null,categories:state.categories??[],revision:'generated-feed-1',...(state.followupStatus?{followupStatus:state.followupStatus}:{})};
+      if(path==='/api/assistant/followup/retry-blocked'&&init?.method==='POST'){
+        return state.onRetry?state.onRetry():{retried:1,pendingCount:1,blockedCount:0,canRetry:false};
+      }
       const feedback=/^\/api\/assistant-cards\/([^/]+)\/feedback\?/.exec(path);
       if(feedback&&init?.method==='POST'){
         const id=decodeURIComponent(feedback[1]),current=state.items.find(value=>value.id===id);
@@ -178,4 +181,24 @@ test('the feed page owns the feed nav item while discovery keeps only its detail
   assert.equal(discovery.route,'library/insights');
   assert.equal(discovery.navItem,undefined);
   assert.equal(discovery.section,undefined);
+});
+
+test('feed displays honest followup status and triggers owner retry for blocked recent items',async t=>{
+  const requests:string[]=[];
+  const state:FeedFixture={
+    items:[],
+    followupStatus:{pendingCount:0,blockedCount:2,canRetry:true},
+    capabilities:[...inventory.capabilities,{id:'http:POST:/api/assistant/followup/retry-blocked',featureId:'mote.insights',version:'1',surface:'data',state:'active'}],
+    onRetry:()=>{state.followupStatus={pendingCount:2,blockedCount:0,canRetry:false};return {retried:2,pendingCount:2,blockedCount:0,canRetry:false};},
+  };
+  const {root,d,w}=await fixture(t),api=fakeApi(state,requests);
+  await act(async()=>root.render(tree(api,()=>{})));
+  await settle(w);
+  assert.match(d.querySelector('.feed-followup-status')!.textContent!,/有 2 条近期资料暂未生成动态/);
+  const retryBtn=button(d,'重试未生成项');assert.ok(retryBtn);
+  await act(async()=>retryBtn.click());
+  await settle(w);
+  assert.ok(requests.includes('/api/assistant/followup/retry-blocked'));
+  assert.match(d.querySelector('.feed-followup-status')!.textContent!,/正在整理 2 条近期资料/);
+  assert.equal(button(d,'重试未生成项'),undefined);
 });
