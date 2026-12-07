@@ -336,3 +336,58 @@ test('pure attribution correction withdraws claimed and unclaimed work without r
   assert.deepEqual(store.db.prepare('SELECT * FROM memory_input_authorizations ORDER BY input_key').all(),before,'an unclaimed receipt is not reused by correction');
   assert.equal(fake.created.length,1);
 });
+
+test('drainBounded parks owner-question waits, deduplicates runner.state in packed batches, and widens active-job polling without delaying completion',async t=>{
+  const {store,materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner();
+  const one=materials.publish(draft('Generated item one'));receive('pack-1');work.observe(one.id,['source-body'],{inputKey:'pack-1',change:'source'});
+  const two=materials.publish({...draft('Generated item two'),id:materialId('generated-source','generated-item-2'),origin:{sourceId:'generated-source',externalId:'generated-item-2'}});receive('pack-2');work.observe(two.id,['source-body'],{inputKey:'pack-2',change:'source'});
+  let releaseRun!:()=>void,stateReads=0;
+  const inflight=new Promise<void>(resolve=>{releaseRun=resolve;});
+  const runner:MaterialMemoryRunner={
+    ...fake.runner,
+    state:id=>{stateReads++;return fake.runner.state(id);},
+    run:async id=>{fake.ran.push(id);await inflight;},
+  };
+  // Initial drain packs both rows into 1 job and launches it.
+  assert.equal(await work.drainBounded(runner,true),1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(fake.ran,['memory-1']);
+  // While memory-1 is still in-flight, advancing 6s checks state ONCE for both packed rows and extends ready_at to 60s instead of re-launching every 5s.
+  stateReads=0;advance(6000);
+  await work.drainBounded(runner,true);
+  assert.equal(stateReads,1,'packed rows sharing one job_id read runner.state once');
+  assert.deepEqual(fake.ran,['memory-1'],'in-flight job is not relaunched');
+  const rowsAfterActive=store.db.prepare('SELECT ready_at FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number}[];
+  assert.ok(rowsAfterActive.every(row=>row.ready_at>=60000),'in-flight rows extend ready_at to the active poll interval');
+  // Transitioning to waiting_for_input (memory_owner_input_required) and settling resets ready_at immediately so the next tick parks both rows cleanly.
+  fake.jobs.get('memory-1')!.status='waiting_for_input';
+  fake.jobs.get('memory-1')!.errorCode='memory_owner_input_required';
+  releaseRun();
+  await new Promise(resolve=>setImmediate(resolve));
+  await work.drainBounded(runner,true);
+  const parked=store.db.prepare('SELECT ready_at,error FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number;error:string|null}[];
+  assert.ok(parked.every(row=>row.ready_at===Number.MAX_SAFE_INTEGER&&row.error==='memory_job_memory_owner_input_required'));
+  // Repeated drains while still waiting on owner input must not relaunch.
+  advance(120000);await work.drainBounded(runner,true);
+  assert.deepEqual(fake.ran,['memory-1']);
+  // Once the owner resolves the question and the job completes, rejoinResumed clears error so it stops being scanned.
+  fake.jobs.get('memory-1')!.status='completed';
+  delete fake.jobs.get('memory-1')!.errorCode;
+  await work.drainBounded(runner,true);
+  const cleared=store.db.prepare('SELECT ready_at,error FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number;error:string|null}[];
+  assert.ok(cleared.every(row=>row.ready_at===Number.MAX_SAFE_INTEGER&&row.error===null));
+});
+
+test('drainBounded falls back to an eligible sibling row when the first member of a packed job cannot launch',async t=>{
+  const {materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner();
+  const one=materials.publish(draft('Generated packed member A'));receive('fb-1');work.observe(one.id,['source-body'],{inputKey:'fb-1',change:'source'});
+  const two=materials.publish({...draft('Generated packed member B'),id:materialId('generated-source','generated-fb-2'),origin:{sourceId:'generated-source',externalId:'generated-fb-2'}});receive('fb-2');work.observe(two.id,['source-body'],{inputKey:'fb-2',change:'source'});
+  assert.equal(await work.drainBounded(fake.runner,true),1);
+  await new Promise(resolve=>setImmediate(resolve));
+  fake.ran.length=0;
+  advance(6000);
+  // First member is disallowed, second member sharing the same job_id is allowed -> must still launch.
+  await work.drainBounded(fake.runner,true,64,id=>id!==one.id);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(fake.ran,['memory-1'],'fallback sibling row launches the packed job');
+});

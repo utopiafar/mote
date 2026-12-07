@@ -126,3 +126,26 @@ test('mid-prepare failure releases the partial lifecycle and a retry installs on
   assert.equal(f.platform.lifecycle.view().extensions.length,4);
   assert.doesNotThrow(()=>f.platform.start());
 });
+
+test('periodic recovery skips jobs already active in the pipeline',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-memory-lifecycle-active-')),store=new Store(directory);
+  const engine=new ExecutionEngine(store),conversations=new Conversations(store),memories=new MemoryStore(store);
+  const activeId=recoverableJob(store,randomUUID()),inactiveId=recoverableJob(store,randomUUID());
+  const runs:string[]=[],active=new Set([activeId]);
+  const pipeline={
+    isActive:(id:string)=>active.has(id),
+    run:(id:string)=>{runs.push(id);active.add(id);return Promise.resolve();},
+  } as unknown as MemoryPipeline;
+  const integrationSettings={selection:()=>({afterSequence:0}),eligible:()=>[]} as unknown as MemoryIntegrationSettings;
+  const platform=createMemoryLifecycleService({
+    store,executor:engine,configured:()=>true,conversations,files:{} as FileStore,memories,pipeline,integrationSettings,
+    query:async()=>({answer:'Generated fixture',citations:[],trace:[],runId:randomUUID()}),
+    model:()=>'generated-model',pollIntervalMs:60000,recoveryIntervalMs:5000,
+  });
+  t.after(async()=>{await platform.close();await engine.close();if(store.db.isOpen)store.close();rmSync(directory,{recursive:true,force:true});});
+  platform.prepare();platform.start();
+  await flush();await flush();
+  assert.deepEqual(runs,[inactiveId],'already-active queued job is not re-entered by recovery');
+  await platform.tick();await flush();await flush();
+  assert.deepEqual(runs,[inactiveId],'subsequent recovery ticks do not re-enter jobs now tracked active');
+});
