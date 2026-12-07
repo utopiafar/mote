@@ -21,6 +21,11 @@ export function scopeRecord(store:Store,id:string,fullProvenance=false):CaptureR
  const row=store.db.prepare(`SELECT ${selected} AS scope FROM captures WHERE id=?`).get(id);
  return row?JSON.parse(String(row.scope)) as CaptureRecord:undefined;
 }
+export function scopeRecords(store:Store,ids:readonly string[]):CaptureRecord[] {
+ if(!ids.length)return [];
+ const rows=store.db.prepare(`SELECT ${projection} AS scope FROM captures WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify([...new Set(ids)])) as {scope:string}[];
+ return rows.map(row=>JSON.parse(row.scope) as CaptureRecord);
+}
 
 export function withinEvidenceScope(record:CaptureRecord,scope:Range={}) {
   const p=record.provenance,coding=p?.document?.coding,at=sourceContentTime(record);
