@@ -40,7 +40,7 @@ export function Files({api,onOpen}:{api:Api;onOpen:(id:string)=>void}){
  useEffect(()=>{setPages(value=>reconcileArchivePages(value,api,listScope,withdrawn));},[api,listScope,withdrawn]);
  const items=mergeArchivePage(currentPages,page.data?.items??[],withdrawn),nextCursor=page.data?.nextCursor,sources=sourceList.data?.items??[],busy=page.loading;
  const error=page.error?errorMessage(page.error):sourceList.error?errorMessage(sourceList.error):'';
- function load(more=false){if(more){if(busy||!nextCursor)return;setPages({api,scope:listScope,previous:items,cursor:nextCursor});}else{setApplied({query,sourceId,mimePrefix});setPages(undefined);resources(api).invalidate(key=>key.startsWith('/api/files?'));}}
+ function load(more=false){if(more){if(busy||!nextCursor)return;setPages({api,scope:listScope,previous:items,cursor:nextCursor});}else{setApplied({query,sourceId,mimePrefix});setPages(undefined);resources(api).invalidate(key=>key.startsWith('/api/files?'));if(sourceList.error!==undefined)sourceList.refresh();}}
 
  return <section><h2>{moteText("文件归档")}</h2><p>{moteText("中央保留已归档原件，即使手机删除。")}</p><form className="source-toolbar" onSubmit={e=>{e.preventDefault();void load();}}><input aria-label={moteText("文件名")} placeholder={moteText("按文件名或目录查找")} value={query} onChange={e=>setQuery(e.target.value)}/><select aria-label={moteText("文件来源")} value={sourceId} onChange={e=>setSourceId(e.target.value)}><option value="">{moteText("全部来源")}</option>{sources.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select><select aria-label={moteText("文件格式")} value={mimePrefix} onChange={e=>setMimePrefix(e.target.value)}><option value="">{moteText("全部格式")}</option><option value="audio/">{moteText("录音")}</option><option value="text/">{moteText("文本")}</option><option value="image/">{moteText("图片")}</option></select><button className="button" disabled={busy}>{moteText("查找 / 刷新")}</button></form>{error&&<p className="error-banner" role="alert">{error}</p>}{!items.length&&page.data!==undefined&&!error&&<p className="muted">{moteText("暂无匹配文件。")}</p>}<div className="source-list">{items.map(f=><button className="source-item file-card" key={f.captureId} onClick={()=>onOpen(formatEvidenceRef('capture',f.captureId))}><strong>{f.item.title}</strong><span>{bytes(f.sizeBytes)} · {fileAvailability(f)}{f.originMissing?moteText(" · 原位置已不可见"):''}</span><span>{dateTime(f.item.observedAt)} · {f.job?states[f.job.state]??f.job.state:moteText("无需内容处理")}</span></button>)}</div>{nextCursor&&<button disabled={busy} className="button" onClick={()=>void load(true)}>{moteText("继续加载")}</button>}</section>;
 }
@@ -113,7 +113,7 @@ function FileDetailContents({api,id,startMs=0,historical=false,onOpen,detailsTar
  }
  useEffect(()=>{pendingSeek.current=startMs;if(player.current)player.current.currentTime=startMs/1000;},[startMs]);
  const error=mutationError||(readError?errorMessage(readError):'');
- async function load(){refresh();status.refresh();}
+ async function load(){setError('');refresh();status.refresh();}
  useEffect(()=>{const audio=player.current;return()=>{if(audio){audio.pause();audio.removeAttribute('src');audio.load();}};},[url]);
  const actionRequest=useRef<AbortController|null>(null);
  useLayoutEffect(()=>()=>{actionRequest.current?.abort();actionRequest.current=null;},[api,id]);

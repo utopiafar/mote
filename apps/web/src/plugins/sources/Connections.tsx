@@ -181,6 +181,7 @@ export function Connections({ api, serverUrl, devices, mode = 'chatbot', embedde
     } }, [expired]);
     async function refresh(signal: AbortSignal) {
         resources(api).invalidate(key => key === '/api/connections' || key === servicesPath);
+        if (configuration.error !== undefined) configuration.refresh();
         await readResource<Inventory>(api, '/api/connections', signal);
     }
     async function action(name: string, operation: (signal: AbortSignal) => Promise<void>) {

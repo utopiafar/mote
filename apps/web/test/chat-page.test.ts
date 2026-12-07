@@ -190,3 +190,141 @@ test('chat assistant-tasks polls slowly while idle and accelerates while a task 
   await act(async () => { t.mock.timers.tick(10_000); await Promise.resolve(); });
   assert.equal(taskReads, 3, 'completed task returns to 30s idle polling');
 });
+
+test('chat retry refreshes main when a background main read fails with cached data retained', async t => {
+  const f = await chatDom(t);
+  let failMain = false;
+  const reads: string[] = [];
+  const api = generatedApi(path => {
+    reads.push(path);
+    if (path.endsWith('/main')) {
+      if (failMain) throw new ApiError('Generated gateway 502', 502);
+      return {id: chatId};
+    }
+    if (path === chatPath() + '/assistant-tasks') return {items: []};
+    return {id: chatId, scope: {}, revision: 1,
+      turns: [{id: turnId, status: 'completed', question: 'Generated message', createdAt: at}]};
+  });
+  await f.render(api);
+  assert.equal(f.d.querySelector('.chat-error'), null);
+  assert.ok(f.d.querySelector('.chat-message'));
+
+  failMain = true;
+  await act(async () => resources(api).get('/api/conversations/main').refresh());
+  assert.match(f.element('.chat-error').textContent!, /读取失败/);
+  assert.ok(f.d.querySelector('.chat-message'), 'non-revoked main failure keeps existing thread visible');
+
+  failMain = false;
+  reads.length = 0;
+  await f.click('.chat-error button');
+  assert.ok(reads.includes('/api/conversations/main'), 'retry must refresh errored main even when main.data is retained');
+  assert.ok(reads.includes(chatPath()));
+  assert.equal(f.d.querySelector('.chat-error'), null);
+});
+
+test('chat retry immediately refreshes OperationFeed when feedError triggered the error banner', async t => {
+  const f = await chatDom(t);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let failFeed = true;
+  let feedCalls = 0;
+  const api = {request: async (path: string) => {
+    if (path.startsWith('/api/operations/changes?')) {
+      feedCalls++;
+      if (failFeed) throw new ApiError('Generated feed 502', 502);
+      return {cursor: 2, ids: [], hasMore: false, reset: false};
+    }
+    if (path.endsWith('/main')) return {id: chatId};
+    if (path === chatPath() + '/assistant-tasks') return {items: []};
+    return {id: chatId, scope: {}, revision: 1, turns: [{id: turnId, status: 'completed', question: 'Generated', createdAt: at}]};
+  }} as unknown as import('../src/api').Api;
+  await f.render(api);
+  assert.equal(feedCalls, 1);
+  assert.match(f.element('.chat-error').textContent!, /读取失败/);
+
+  // Without advancing the 3s backoff timer, clicking Retry must immediately repoll OperationFeed.
+  failFeed = false;
+  await f.click('.chat-error button');
+  assert.equal(feedCalls, 2);
+  assert.equal(f.d.querySelector('.chat-error'), null);
+});
+
+test('chat invalidation recovers when conditional detail refresh returns 304', async t => {
+  const f = await chatDom(t);
+  let detailCalls = 0;
+  const page = {id: chatId, scope: {}, revision: 1, nextCursor: '5',
+    turns: [{id: turnId, status: 'completed', question: 'Generated history', createdAt: at,
+      result: {answer: 'Generated answer', citations: [], trace: [], runId: 'r1'}}]};
+  const api = {
+    request: async (path: string) => {
+      if (path.startsWith('/api/operations/changes?')) return {cursor: 1, ids: [], hasMore: false, reset: false};
+      if (path.endsWith('/main')) return {id: chatId};
+      if (path === chatPath() + '/assistant-tasks') return {items: []};
+      if (path.includes('cursor=')) return {...page, revision: 2};
+      return page;
+    },
+    requestConditional: async (path: string) => {
+      if (path.endsWith('/main')) return {status: 200 as const, data: {id: chatId}, etag: 'W/"m1"'};
+      if (path === chatPath() + '/assistant-tasks') return {status: 200 as const, data: {items: []}, etag: 'W/"t1"'};
+      if (path === chatPath()) {
+        detailCalls++;
+        if (detailCalls === 1) return {status: 200 as const, data: page, etag: 'W/"d1"'};
+        return {status: 304 as const, etag: 'W/"d1"'};
+      }
+      throw new Error('Unexpected conditional path ' + path);
+    },
+  } as unknown as import('../src/api').Api;
+  await f.render(api);
+  assert.ok(f.d.querySelector('.chat-answer'));
+  await f.click('.chat-search-toggle');
+  await f.field('.chat-search-form input', 'Generated');
+  await f.click('.chat-search-form button');
+  assert.equal(detailCalls, 2);
+  assert.ok(f.d.querySelector('.chat-answer'), '304 revalidation must not leave head permanently revoked');
+});
+
+test('chat invalidation after an intervening 304 still withdraws old thread during revalidation and recovers on 304', async t => {
+  const f = await chatDom(t);
+  let detailCalls = 0;
+  let resolveOlder!: (value: unknown) => void;
+  let resolveRevalidate!: (value: {status: 304; etag: string}) => void;
+  const page = {id: chatId, scope: {}, revision: 1, nextCursor: '5',
+    turns: [{id: turnId, status: 'completed', question: 'Generated history', createdAt: at,
+      result: {answer: 'Generated answer', citations: [], trace: [], runId: 'r1'}}]};
+  const api = {
+    request: async (path: string) => {
+      if (path.startsWith('/api/operations/changes?')) return {cursor: 1, ids: [], hasMore: false, reset: false};
+      if (path.endsWith('/main')) return {id: chatId};
+      if (path === chatPath() + '/assistant-tasks') return {items: []};
+      if (path.includes('cursor=')) return new Promise(resolve => { resolveOlder = resolve; });
+      return page;
+    },
+    requestConditional: async (path: string) => {
+      if (path.endsWith('/main')) return {status: 200 as const, data: {id: chatId}, etag: 'W/"m1"'};
+      if (path === chatPath() + '/assistant-tasks') return {status: 200 as const, data: {items: []}, etag: 'W/"t1"'};
+      if (path === chatPath()) {
+        detailCalls++;
+        if (detailCalls === 1) return {status: 200 as const, data: page, etag: 'W/"d1"'};
+        if (detailCalls === 2) return {status: 304 as const, etag: 'W/"d1"'};
+        return new Promise(resolve => { resolveRevalidate = resolve; });
+      }
+      throw new Error('Unexpected conditional path ' + path);
+    },
+  } as unknown as import('../src/api').Api;
+  await f.render(api);
+  assert.ok(f.d.querySelector('.chat-answer'));
+
+  // Start loadOlder at settled = 1, then advance detail via background 304 to settled = 2.
+  await f.click('.chat-older');
+  await act(async () => { resources(api).get(chatPath()).refresh(); await Promise.resolve(); });
+  assert.equal(detailCalls, 2);
+  assert.ok(f.d.querySelector('.chat-answer'));
+
+  // Now loadOlder detects revision change and calls invalidate(head).
+  await act(async () => { resolveOlder({...page, revision: 2}); await Promise.resolve(); });
+  assert.equal(detailCalls, 3);
+  assert.equal(f.d.querySelector('.chat-answer'), null, 'old thread must be withdrawn during revalidation even after an intervening 304');
+
+  // Revalidation settles with 304 and restores the thread.
+  await act(async () => { resolveRevalidate({status: 304, etag: 'W/"d1"'}); await Promise.resolve(); });
+  assert.ok(f.d.querySelector('.chat-answer'), 'thread recovers once revalidation settles with 304');
+});

@@ -44,7 +44,7 @@ export function MemoryRecipeSelection({api}:{api:Api}){
       <legend>{moteText('选择记忆策略')}</legend>
       {!!sourceId&&<label><input type="checkbox" checked={draft.inherited} onChange={e=>edit({...draft,inherited:e.target.checked})}/>{moteText('跟随默认组合')}</label>}
       {[...choices.values()].map(choice=>{const checked=draft.refs.some(r=>key(r)===key(choice));return <label className="source-toolbar" key={key(choice)}><input type="checkbox" checked={checked} disabled={!!sourceId&&draft.inherited||!choice.available&&!checked||checked&&draft.refs.length===1} onChange={e=>edit({...draft,refs:e.target.checked?[...draft.refs,{id:choice.id,version:choice.version}]:draft.refs.filter(r=>key(r)!==key(choice))})}/>{memoryRecipeLabel(choice)}{!choice.available&&<span className="muted">{moteText('组件暂不可用')}</span>}</label>;})}
-      <button className="button primary" type="submit" disabled={!dirty}>{moteText('保存组合')}</button>{dirty&&<button className="button" type="button" onClick={()=>{edit(active!.baseline);read.refresh();}}>{moteText('放弃修改并重新加载')}</button>}
+      <button className="button primary" type="submit" disabled={!dirty}>{moteText('保存组合')}</button>{dirty&&<button className="button" type="button" onClick={()=>{setError('');edit(active!.baseline);read.refresh();if(catalog.error!==undefined)catalog.refresh();if(sources.error!==undefined)sources.refresh();}}>{moteText('放弃修改并重新加载')}</button>}
     </fieldset></form>}{saved&&<p role="status">{moteText('设置已保存。')}</p>}
   </section>;
 }

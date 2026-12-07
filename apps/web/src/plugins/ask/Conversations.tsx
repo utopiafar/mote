@@ -9,6 +9,7 @@ import {readOwnerQuestion} from '../../owner-question-route';
 import {resources} from '../../resource-cache';
 import {useHashChoice} from '../../useHashChoice';
 import {useOperationUpdates} from '../../useOperationUpdates';
+import {operationFeed} from '../work/operation-feed';
 import {useResource} from '../../useResource';
 import {ConversationSettingsView} from './ConversationSettings';
 import {ConversationDialog} from './ConversationTurnDetails';
@@ -85,8 +86,8 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
   const footerTaskIds = useMemo(() => new Set(taskItems.map(item => item.task.id)), [taskItems]);
   const [supplement, setSupplement] = useState(() => chatTabs.get(api)?.supplement);
   const feedError = useOperationUpdates(api);
-  const [revoked, setRevoked] = useState<ChatPage>();
-  const head = detail.data?.id === main.data?.id && detail.data !== revoked ? detail.data : undefined;
+  const [revoked, setRevoked] = useState<{id: string; settled?: number}>();
+  const head = detail.data && detail.data.id === main.data?.id && !(revoked && revoked.id === detail.data.id && detail.settled === revoked.settled) ? detail.data : undefined;
   const [older, setOlder] = useState<ChatPage>();
   const thread = head && older && samePage(head, older) ? mergeChatPages(older, head) : head;
   const [error, setError] = useState('');
@@ -348,9 +349,10 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
   }, [api, head, target]);
 
   function invalidate(page: ChatPage) {
-    setRevoked(page);
+    const resource = resources(api).get<ChatPage>(chatPath(page.id));
+    setRevoked({id: page.id, settled: resource.getSnapshot().settled});
     setOlder(undefined);
-    detail.refresh();
+    resource.refresh();
   }
 
   async function loadOlder() {
@@ -694,7 +696,8 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
           : readError ? <button type="button" className="text-button" onClick={() => {
             setError('');
             setReceiptError(undefined);
-            if (!main.data || chatRevoked(detail.error)) main.refresh();
+            if (!main.data || main.error || chatRevoked(detail.error)) main.refresh();
+            if (feedError !== undefined) operationFeed(api).refresh();
             detail.refresh();
           }}>{moteText('重试')}</button> : null}
       </div>}

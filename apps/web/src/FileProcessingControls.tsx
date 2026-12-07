@@ -58,7 +58,7 @@ export function FileProcessingControls({api,id,mode='detail',disabled=false,onCh
   }catch(error){if(request.current===controller&&!controller.signal.aborted)setError(errorMessage(error));}
   finally{if(request.current===controller){request.current=null;setBusy(false);}}
  }
- if(!file)return <>{readError&&<p className="error-banner" role="alert">{errorMessage(readError)}<button className="button" onClick={refresh}>{moteText('重新读取')}</button></p>}</>;
+ if(!file)return <>{readError&&<p className="error-banner" role="alert">{errorMessage(readError)}<button className="button" onClick={()=>{setError('');refresh();}}>{moteText('重新读取')}</button></p>}</>;
  if(file.job?.state==='skipped')return null;
  const locked=disabled||busy||loading||!!readError,waiting=file.cancellation?.wait==='running';
  const summaryDisabled=file.processingPolicy?.capabilities?.summary===false||(file.processingPolicy?.applied??file.processingPolicy?.current)?.profile?.summarize===false;
@@ -74,7 +74,7 @@ export function FileProcessingControls({api,id,mode='detail',disabled=false,onCh
    {canRetry&&<button className="button primary" disabled={locked||waiting} onClick={()=>void action('retry')}>{mode==='import'?moteText('重试处理'):moteText('重新转写 / 提取')}</button>}
    {mode==='detail'&&!summaryDisabled&&<button className="button" disabled={locked||waiting} onClick={()=>void action('retry','summary')}>{moteText('重新生成摘要')}</button>}
    {mode==='detail'&&file.processingPolicy?.capabilities?.dialogue&&<button className="button primary" disabled={locked||waiting} onClick={()=>void action('retry','diarize')}>{moteText('重新分离说话人（保留转写）')}</button>}
-   <button className="button" onClick={refresh}>{moteText('刷新处理状态')}</button>
+   <button className="button" onClick={()=>{setError('');refresh();}}>{moteText('刷新处理状态')}</button>
   </div>}
   {mode==='detail'&&file.processingPolicy?.capabilities?.dialogue&&file.artifacts?.some(a=>a.kind==='transcript')&&<details className="source-item file-diarization-settings"><summary>{moteText('单文件分人设置')}</summary><p>{moteText('仅调整此文件的分人与对齐，复用原转写。')}</p><form onSubmit={e=>{e.preventDefault();void action('retry','diarize',false,true);}}><fieldset className="file-diarization-fields" disabled={locked||waiting}><label>{moteText('声纹模型')}<strong className="file-diarization-selection">CAM++</strong></label><label>{moteText('人数信息')}<select value={countMode} onChange={e=>setCountMode(e.target.value)}><option value="unknown">{moteText('未知')}</option><option value="exact">{moteText('准确人数')}</option><option value="range">{moteText('已知范围')}</option></select><span className="file-diarization-selection" aria-hidden="true">{moteText(countMode==='exact'?'准确人数':countMode==='range'?'已知范围':'未知')}</span></label>{countMode==='exact'&&<label>{moteText('准确人数')}<input type="number" min="1" max="16" required value={exact} onChange={e=>setExact(e.target.value)}/></label>}{countMode==='range'&&<><label>{moteText('说话人数下限')}<input type="number" min="1" max="16" required value={minimum} onChange={e=>setMinimum(e.target.value)}/></label><label>{moteText('说话人数上限')}<input type="number" min={minimum||1} max="16" required value={maximum} onChange={e=>setMaximum(e.target.value)}/></label></>}<button className="button primary" type="submit">{moteText('应用并重新分人')}</button></fieldset></form></details>}
   {(error||readError)&&<p role="alert" className="error-banner">{error||errorMessage(readError)}</p>}

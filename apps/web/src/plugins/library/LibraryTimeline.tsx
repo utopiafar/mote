@@ -48,9 +48,10 @@ export function LibraryTimeline({api,devices,onOpen,revision,onBrowseChanged,vie
   setConflict({api,scope,error:page.error});setPaging({api,scope,cursors:[undefined]});resources(api).get<CaptureTimelinePage>(base).refresh();
  },[api,scope,base,page.error,cursors.length]);
  const failure=page.error??(conflict?.api===api&&conflict.scope===scope?conflict.error:undefined);
- const withdrawn=useRef<CaptureTimelinePage|undefined>(undefined);
- if(blocked(page.error))withdrawn.current=page.data;
- const data=!returnReadReady||blocked(page.error)||page.data===withdrawn.current?undefined:page.data,items=data?.items??[];
+ const withdrawn=useRef<{api:Api;path:string|null;settled?:number}|undefined>(undefined);
+ if(blocked(page.error))withdrawn.current={api,path,settled:page.settled};
+ else if(withdrawn.current&&(withdrawn.current.api!==api||withdrawn.current.path!==path||withdrawn.current.settled!==page.settled))withdrawn.current=undefined;
+ const data=!returnReadReady||blocked(page.error)||withdrawn.current!==undefined?undefined:page.data,items=data?.items??[];
  const days=new Map<string,{item:CaptureTimelinePage['items'][number];key:string}[]>(),identities=new Map<string,number>();
  for(const item of items){const identity=stableKey(item);identities.set(identity,(identities.get(identity)??0)+1);}
  const completeQuery=cursors.length===1&&data?.nextCursor===null;
@@ -101,9 +102,10 @@ function TimelineGroup({api,scope,group,revision,refreshVersion,onOpen,onReload}
  const page=useResource<CaptureTimelineMembers>(api,path,undefined,refreshVersion),returnReadReady=useImportReturnRead(api,path);
  const snapshot=useRef({state:current,revision});snapshot.current={state:current,revision};useEffect(()=>captureImportSnapshot(api,'records.group:'+group.id,()=>snapshot.current),[api,group.id]);
  const mismatched=page.data!==undefined&&(page.data.group?.id!==group.id||page.data.revision!==revision||!Array.isArray(page.data.items));
- const withdrawn=useRef<CaptureTimelineMembers|undefined>(undefined);
- if(blocked(page.error)||mismatched)withdrawn.current=page.data;
- const data=!returnReadReady||blocked(page.error)||mismatched||page.data===withdrawn.current?undefined:page.data;
+ const withdrawn=useRef<{api:Api;path:string|null;settled?:number}|undefined>(undefined);
+ if(blocked(page.error)||mismatched)withdrawn.current={api,path,settled:page.settled};
+ else if(withdrawn.current&&(withdrawn.current.api!==api||withdrawn.current.path!==path||withdrawn.current.settled!==page.settled))withdrawn.current=undefined;
+ const data=!returnReadReady||blocked(page.error)||mismatched||withdrawn.current!==undefined?undefined:page.data;
  const title=group.kind==='screen-session'?(group.appName||moteText('应用未知')):sourceName(group.source);
  return <details className="library-time-group" data-group-id={group.id} data-import-return-ready={Boolean(returnReadReady&&(!current.open||page.error!==undefined||mismatched||!page.loading&&data!==undefined))} open={current.open} onToggle={event=>{if(event.currentTarget.open!==current.open)setState({...current,open:event.currentTarget.open});}}>
   <summary><span className="library-time-symbol">{group.kind==='screen-session'?<Monitor size={18}/>:<FileText size={18}/>}</span><span><strong>{title}</strong><small>{group.deviceName} · {interval(group.firstAt,group.lastAt)}</small></span><span className="library-time-count">{counts(group)}{group.kind==='screen-session'&&<small>{moteText('{0} 张图片',group.imageCount)}</small>}{group.sampleCount!==null&&<small>{moteText('{0} 条记录',group.recordCount)}</small>}</span><span className="library-time-toggle" aria-hidden="true">{current.open?<Minus size={14}/>:<Plus size={14}/>}</span></summary>
