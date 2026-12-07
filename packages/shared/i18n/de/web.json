@@ -3097,5 +3097,7 @@
   "记忆分页": "Erinnerungsseiten",
   "第 {0} / {1} 页 · 共 {2} 条": "Seite {0} / {1} · {2} gesamt",
   "已连接账号": "Verbundenes Konto",
-  "{0}（来源标注）": "{0} (Quellenbezeichnung)"
+  "{0}（来源标注）": "{0} (Quellenbezeichnung)",
+  "范围无可用正文，未执行": "Kein lesbarer Text im Bereich; nicht ausgeführt",
+  "模型预算未就绪，未执行": "Modellbudget nicht bereit; nicht ausgeführt"
 }

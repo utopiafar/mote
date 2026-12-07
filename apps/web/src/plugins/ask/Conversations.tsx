@@ -1,11 +1,12 @@
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {conversationSettingsSchema, pageHash, type ConversationTaskStatus, type ServerConfiguration} from '@mote/shared';
+import {conversationSettingsSchema, pageHash, type ConversationTaskStatus, type OwnerQuestion, type ServerConfiguration} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import type {Answer, Api, Device} from '../../api';
+import {ApiError, type Answer, type Api, type Device} from '../../api';
 import {Loading, LoadingText} from '../../Loading';
 import {FeaturePanels} from '../../features/runtime';
 import {useOriginalReference} from '../../ask-original-reference';
 import {readOwnerQuestion} from '../../owner-question-route';
+import {resources} from '../../resource-cache';
 import {useHashChoice} from '../../useHashChoice';
 import {useOperationUpdates} from '../../useOperationUpdates';
 import {useResource} from '../../useResource';
@@ -52,6 +53,7 @@ type Props = {
   renderAnswer: (answer: Answer, openReference: (ref: string) => void) => ReactNode;
   onOpen?: (ref: string) => void;
   onSettings?: () => void;
+  onRefresh?: () => void;
   controller?: AskController;
 };
 const doNothing = () => {};
@@ -69,7 +71,7 @@ export function Conversations({api, onOpen = doNothing, ...props}: Props) {
   return <Chat key={sessions.get(api)} {...props} api={api} onOpen={onOpen}/>;
 }
 
-function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, 'onOpen'> & {onOpen: (ref: string) => void}) {
+function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Omit<Props, 'onOpen'> & {onOpen: (ref: string) => void}) {
   hydrateChatScope(api);
   const main = useResource<{id: string}>(api, '/api/conversations/main');
   const path = main.data ? chatPath(main.data.id) : null;
@@ -106,7 +108,18 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
   const [routeTurn, setRouteTurn] = useHashChoice('turn', readTurn);
   const [routeConversation] = useHashChoice('conversation', readConversation);
   const [aboutValue, setAboutValue] = useHashChoice('about', readChatAbout);
-  const about = useChatAbout(api, aboutValue);
+  const [aboutVersion, setAboutVersion] = useState(0);
+  const [questionNotice, setQuestionNotice] = useState('');
+  const about = useChatAbout(api, aboutValue, aboutVersion);
+  const latestAbout = useRef(aboutValue);
+  latestAbout.current = aboutValue;
+  const pendingAboutQuestion = !supplement && about?.status === 'ready' && about.ref.kind === 'question' && about.question &&
+    (about.question.state === 'open' || about.question.state === 'deferred') ? about.question : undefined;
+  const questionReplyOp = useRef<AbortController | undefined>(undefined);
+  const pendingQuestionReply = useRef<{
+    fingerprint: string;
+    body: {requestId: string; expectedRevision: number; action: 'answer' | 'defer' | 'unknown'; answer?: string; choiceId?: string};
+  } | undefined>(undefined);
   const target = highlight?.id ?? (routeConversation === main.data?.id ? routeTurn ?? undefined : undefined);
   const reference = useOriginalReference(api);
   const referenceKey = useRef(reference.key);
@@ -159,7 +172,16 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
   }
 
   useEffect(() => () => {
+    const active = questionReplyOp.current;
+    if (!active) return;
+    active.abort();
+    if (operation.current === active) operation.current = undefined;
+    questionReplyOp.current = undefined;
+    setBusy(false);
+  }, [aboutValue]);
+  useEffect(() => () => {
     operation.current?.abort();
+    questionReplyOp.current?.abort();
     const retained = queryRecovery.get(api);
     if (retained) queryRecovery.set(api, {...retained, unknown: true});
     clearTimeout(scrollTimer.current);
@@ -421,9 +443,78 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
     }
   }
 
+  async function replyAboutQuestion(action: 'answer' | 'defer' | 'unknown', options?: {answer?: string; choiceId?: string}) {
+    if (!pendingAboutQuestion || busy || operation.current || queryRecovery.get(api)) return;
+    if (action === 'answer' && !configured) return;
+    const text = options?.answer?.trim() ?? '';
+    if (action === 'answer' && !options?.choiceId && !text) return;
+    const initiatingAbout = aboutValue;
+    const input = {
+      expectedRevision: pendingAboutQuestion.revision,
+      action,
+      ...(action === 'answer' ? (options?.choiceId ? {choiceId: options.choiceId} : {answer: options?.answer}) : {}),
+    };
+    const fingerprint = JSON.stringify([pendingAboutQuestion.id, input]);
+    const body = pendingQuestionReply.current?.fingerprint === fingerprint
+      ? pendingQuestionReply.current.body
+      : {...input, requestId: crypto.randomUUID()};
+    pendingQuestionReply.current = {fingerprint, body};
+    const controller = new AbortController();
+    operation.current = controller;
+    questionReplyOp.current = controller;
+    setBusy(true);
+    setError('');
+    setQuestionNotice('');
+    const sameRoute = () => !controller.signal.aborted && latestAbout.current === initiatingAbout;
+    try {
+      const updated = await api.request<OwnerQuestion>(
+        '/api/owner-questions/' + encodeURIComponent(pendingAboutQuestion.id) + '/reply',
+        {method: 'POST', signal: controller.signal, body: JSON.stringify(body)},
+      );
+      if (pendingQuestionReply.current?.fingerprint === fingerprint) pendingQuestionReply.current = undefined;
+      resources(api).invalidate(key =>
+        key.startsWith('/api/owner-questions') ||
+        key.startsWith('/api/assistant/ideas') ||
+        key.startsWith('/api/nav-state') ||
+        key.startsWith('/api/work-activity') ||
+        key.startsWith('/api/materials') ||
+        key.startsWith('/api/conversations'),
+      );
+      tasks.refresh();
+      onRefresh?.();
+      if (!sameRoute()) return;
+      if (action === 'answer' && !options?.choiceId) draft.set('');
+      if (updated.state === 'open') {
+        setAboutVersion(value => value + 1);
+      } else {
+        clearAbout();
+        setQuestionNotice(updated.state === 'answered' ? moteText('回答已记录')
+          : updated.state === 'deferred' ? moteText('稍后处理') : moteText('已结束'));
+      }
+    } catch (reason) {
+      if (sameRoute()) {
+        if (reason instanceof ApiError && [401, 403, 404, 409, 410].includes(reason.status)) {
+          if (pendingQuestionReply.current?.fingerprint === fingerprint) pendingQuestionReply.current = undefined;
+          setAboutVersion(value => value + 1);
+        }
+        setError(moteText('发送失败'));
+      }
+    } finally {
+      if (operation.current === controller) operation.current = undefined;
+      if (questionReplyOp.current === controller) questionReplyOp.current = undefined;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
   async function submit(original?: ChatTurn) {
     const question = (original?.question ?? draft.read()).trim();
     const target = original ? taskItems.find(item => item.task.id === original.supplementTaskId)?.task : supplement;
+    if (!original && !target && pendingAboutQuestion) {
+      if (!question || !configured || files.uploading || files.pending.length || files.attachments.length ||
+        operation.current || queryRecovery.get(api)) return;
+      await replyAboutQuestion('answer', {answer: draft.read()});
+      return;
+    }
     if (original?.supplementTaskId && !target?.scope) return;
     if (!head || !question || !configured || !target && !reference.ready || files.uploading || files.pending.length ||
       target && files.attachments.length ||
@@ -432,6 +523,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
     operation.current = controller;
     setBusy(true);
     setError('');
+    setQuestionNotice('');
     setHighlight(undefined);
     if (routeTurn) setRouteTurn(null);
     // A new message or a task update must not move a reader off older turns.
@@ -560,7 +652,10 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
       scrollTimer.current = setTimeout(() => persistChatTab(api), 150);
     }}>
       <div className="conversation-messages chat-thread">
-        {about && <ChatAboutReference about={about}/>}
+        {about && <ChatAboutReference about={about} busy={busy} configured={configured} onOpen={onOpen}
+          onChoose={pendingAboutQuestion ? choiceId => void replyAboutQuestion('answer', {choiceId}) : undefined}
+          onQuestionAction={pendingAboutQuestion ? action => void replyAboutQuestion(action) : undefined}/>}
+        {questionNotice && <p className="chat-message-status" role="status">{questionNotice}</p>}
         <OnboardingChatProgress api={api}/>
         {preparing && !readError && <Loading label={moteText('正在打开对话…')}/>}
         {thread?.nextCursor && <button className="text-button chat-older" disabled={loadingOlder} onClick={() => void loadOlder()}>
@@ -608,7 +703,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings}: Omit<Props, '
       </div>}
       <ChatComposer api={api} draft={draft} files={files} busy={busy} preparing={preparing} supplement={Boolean(supplement)}
         blocked={preparing || !configured || (!supplement && (!reference.ready || about?.status === 'loading')) ||
-          Boolean(supplement && files.attachments.length) || Boolean(recovery)} model={model} override={override}
+          Boolean((supplement || pendingAboutQuestion) && files.attachments.length) || Boolean(recovery)} model={model} override={override}
         onModel={changeModel} onOverride={changeOverride}
         onEdit={value => {queryRecovery.draftEdited(api); draft.set(value);}}
         onSend={() => void submit()}

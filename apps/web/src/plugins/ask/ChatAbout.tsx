@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
-import {Link2,X} from 'lucide-react';
-import {formatAboutRef,parseAboutRef,parseEvidenceId,parseEvidenceRef,type AboutRef} from '@mote/shared';
+import {ArrowRight,CircleHelp,Link2,X} from 'lucide-react';
+import {formatAboutRef,parseAboutRef,parseEvidenceId,parseEvidenceRef,type AboutRef,type OwnerQuestion} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
 import type {Api} from '../../api';
 
@@ -9,7 +9,7 @@ import type {Api} from '../../api';
  * scope or anchor identities, never this text. */
 export type ChatAbout =
   | {status:'loading';ref:AboutRef}
-  | {status:'ready';ref:AboutRef;title:string;sourceIds?:string[];anchorEvidenceIds?:string[];anchorMaterialRef?:string}
+  | {status:'ready';ref:AboutRef;title:string;detail?:string;question?:OwnerQuestion;sourceIds?:string[];anchorEvidenceIds?:string[];anchorMaterialRef?:string}
   | {status:'expired';ref:AboutRef};
 
 const allScope = JSON.stringify({kind:'all'});
@@ -54,17 +54,21 @@ async function resolveChatAbout(api:Api,ref:AboutRef,signal:AbortSignal):Promise
         ...evidenceAnchor([...(memory.evidenceIds ?? []),...(memory.evidence ?? []).map(item => item.id)])};
     }
     case 'question': {
-      const question = await api.request<{id:string;title:string;evidence?:{id:string;ref?:string}[]}>(
+      const question = await api.request<OwnerQuestion>(
         '/api/owner-questions/' + encodeURIComponent(ref.id),{signal});
       if (question.id !== ref.id) throw new Error('Question reference changed');
-      return {status:'ready',ref,title:question.title,
+      if (question.state === 'obsolete') return {status:'expired',ref};
+      const prompt = question.prompt?.trim() || undefined;
+      const title = question.title?.trim() || prompt || moteText('需要你补充');
+      return {status:'ready',ref,title,...(prompt ? {detail:prompt} : {}),question,
         ...evidenceAnchor((question.evidence ?? []).flatMap(item => [item.id,item.ref ? parseEvidenceRef(item.ref)?.id : undefined]))};
     }
     case 'card': {
-      const card = await api.request<{id:string;title:string;evidenceDependencies?:{ids?:string[]}}>(
+      const card = await api.request<{id:string;title:string;body?:string;evidenceDependencies?:{ids?:string[]}}>(
         '/api/assistant-cards/' + encodeURIComponent(ref.id) + '?' + scopeQuery(),{signal});
       if (card.id !== ref.id) throw new Error('Card reference changed');
-      return {status:'ready',ref,title:card.title,...evidenceAnchor(card.evidenceDependencies?.ids ?? [])};
+      const detail = card.body?.trim() || undefined;
+      return {status:'ready',ref,title:card.title,...(detail ? {detail} : {}),...evidenceAnchor(card.evidenceDependencies?.ids ?? [])};
     }
     case 'commitment': {
       const commitment = await api.request<{id:string;title:string;evidenceDependencies?:{ids?:string[]};
@@ -94,21 +98,23 @@ async function resolveChatAbout(api:Api,ref:AboutRef,signal:AbortSignal):Promise
 /** Read one address reference and re-read it after scope or revision changes.
  * A withdrawn object keeps its identity in the address but contributes no
  * range, so the next message falls back to the ordinary conversation scope. */
-export function useChatAbout(api:Api,value:string | null):ChatAbout | undefined {
+export function useChatAbout(api:Api,value:string | null,version = 0):ChatAbout | undefined {
   const ref = value ? parseAboutRef(value) : null;
   const key = ref ? formatAboutRef(ref) : '';
-  const [read,setRead] = useState<{owner:Api;key:string;about:ChatAbout}>();
+  const [read,setRead] = useState<{owner:Api;key:string;version:number;about:ChatAbout}>();
   useEffect(() => {
     if (!ref) {setRead(undefined);return;}
     const controller = new AbortController();
-    setRead({owner:api,key,about:{status:'loading',ref}});
+    setRead(prior => prior?.owner === api && prior.key === key && prior.about.status === 'ready'
+      ? {...prior,version}
+      : {owner:api,key,version,about:{status:'loading',ref}});
     void resolveChatAbout(api,ref,controller.signal).then(about => {
-      if (!controller.signal.aborted) setRead({owner:api,key,about});
+      if (!controller.signal.aborted) setRead({owner:api,key,version,about});
     }).catch(() => {
-      if (!controller.signal.aborted) setRead({owner:api,key,about:{status:'expired',ref}});
+      if (!controller.signal.aborted) setRead({owner:api,key,version,about:{status:'expired',ref}});
     });
     return () => controller.abort();
-  },[api,key]);
+  },[api,key,version]);
   const about = read?.owner === api && read.key === key ? read.about : undefined;
   return about ?? (ref ? {status:'loading',ref} : undefined);
 }
@@ -142,18 +148,64 @@ function aboutKindLabel(kind:AboutRef['kind']):string {
     case 'todo': return moteText('待办');
     case 'memory': return moteText('记忆');
     case 'evidence': return moteText('原始记录');
+    case 'question': return moteText('需要你补充');
+    case 'card': return moteText('点子');
     default: return moteText('引用');
   }
 }
 
+const questionStateLabel = (state:OwnerQuestion['state']) => ({
+  open: moteText('待回答'),
+  deferred: moteText('稍后处理'),
+  answered: moteText('已回答'),
+  closed: moteText('已结束'),
+  obsolete: moteText('已失效'),
+}[state]);
+
 /** The reference itself is not a conversation turn; it only appears at the top
  * of this page and never enters the stored thread. */
-export function ChatAboutReference({about}:{about:ChatAbout}) {
+export function ChatAboutReference({about,busy = false,configured = true,onOpen,onChoose,onQuestionAction}:{
+  about:ChatAbout;
+  busy?:boolean;
+  configured?:boolean;
+  onOpen?:(ref:string) => void;
+  onChoose?:(choiceId:string) => void;
+  onQuestionAction?:(action:'defer' | 'unknown') => void;
+}) {
   if (about.status === 'loading') return null;
   const expired = about.status === 'expired';
-  return <aside className="chat-about-reference" data-state={about.status} aria-label={moteText('引用')}>
-    <Link2 size={18} aria-hidden="true"/>
-    <div><strong>{expired ? moteText('已失效') : about.title}</strong><small>{aboutKindLabel(about.ref.kind)}</small></div>
+  const question = about.status === 'ready' ? about.question : undefined;
+  const pendingQuestion = question && (question.state === 'open' || question.state === 'deferred') ? question : undefined;
+  const detail = about.status === 'ready' && about.detail && about.detail !== about.title ? about.detail : undefined;
+  const reason = question?.reason?.trim() && question.reason.trim() !== detail ? question.reason.trim() : undefined;
+  const evidence = question?.evidence ?? [];
+  const Icon = about.ref.kind === 'question' ? CircleHelp : Link2;
+  return <aside className={question ? 'chat-about-reference chat-about-question' : 'chat-about-reference'}
+    data-state={about.status} data-question-state={question?.state} aria-label={moteText('引用')}>
+    <Icon size={18} aria-hidden="true"/>
+    <div className="chat-about-body">
+      <strong>{expired ? moteText('已失效') : about.title}</strong>
+      <small>{aboutKindLabel(about.ref.kind)}{question && question.state !== 'open' ? <> · {questionStateLabel(question.state)}</> : null}</small>
+      {detail && <p className="chat-about-detail">{detail}</p>}
+      {reason && <p className="chat-about-reason">{reason}</p>}
+      {pendingQuestion && pendingQuestion.choices.length > 0 && onChoose && <div className="chat-about-choices">
+        {pendingQuestion.choices.map(choice => <button key={choice.id} type="button" className="button subtle"
+          disabled={busy || !configured} onClick={() => onChoose(choice.id)}>{choice.label}</button>)}
+      </div>}
+      {pendingQuestion && onQuestionAction && <div className="chat-about-actions">
+        <button type="button" className="text-button" disabled={busy} onClick={() => onQuestionAction('defer')}>{moteText('稍后再说')}</button>
+        <button type="button" className="text-button" disabled={busy} onClick={() => onQuestionAction('unknown')}>{moteText('我也不知道')}</button>
+      </div>}
+      {evidence.length > 0 && <details className="chat-about-evidence">
+        <summary>{moteText('相关原文')}</summary>
+        {evidence.map(item => <div key={item.id + ':' + (item.offset ?? '')}>
+          <blockquote>{item.quote}</blockquote>
+          {item.ref && onOpen && <button type="button" className="text-button" onClick={() => onOpen(item.ref!)}>
+            {moteText('查看原始记录')}<ArrowRight size={14} aria-hidden="true"/>
+          </button>}
+        </div>)}
+      </details>}
+    </div>
   </aside>;
 }
 

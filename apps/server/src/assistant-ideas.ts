@@ -67,7 +67,7 @@ export class AssistantIdeas{
   }
  }
 
- private *questionIdeas(scope:QueryScope,seen:{watermark:number;items:Array<{id:string;revision:number}>}):Generator<IdeaItem>{
+ private *questionIdeas(scope:QueryScope,seen:{watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>}):Generator<IdeaItem>{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return;
   const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?');
   const scoped=!unfiltered(scope);
@@ -89,6 +89,7 @@ export class AssistantIdeas{
     const updated=Date.parse(question.updatedAt);
     if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
     seen.items.push({id:question.id,revision:question.revision});
+    seen.operationIds.add(question.operationId);
     yield {id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
      revision:question.revision,seq:0,actions:['answer']};
    }
@@ -96,17 +97,18 @@ export class AssistantIdeas{
   }while(cursor);
  }
 
- private startedIdea(card:IdeaCard,scope:QueryScope):StartedIdea|undefined{
+ private startedIdea(card:IdeaCard,scope:QueryScope,activeQuestionOperations:ReadonlySet<string>):StartedIdea|undefined{
   if(!card.taskId)return;
   try{
    const {task}=this.tasks.get(card.taskId,scope);
    if(task.state==='stale')return;
    const record=this.records.get(card.taskId);
-   if(record.state==='stale')return;
+   if(record.state==='stale'||activeQuestionOperations.has(record.operationId))return;
    const title=displayText('goal' in task?task.goal:card.title,80)||displayText(card.body,80);
    if(!title)return;
    const steps=readOperationProgress(this.store,record.operationId);
-   const progress=steps?moteText('已完成 {0}/{1}',steps.succeeded,steps.total):taskStatus[record.state]();
+   const showStepCount=record.state==='waiting'||record.state==='running'||record.state==='succeeded';
+   const progress=showStepCount&&steps?moteText('已完成 {0}/{1}',steps.succeeded,steps.total):taskStatus[record.state]();
    const updatedAt=steps&&Number(steps.updated_at)>Date.parse(record.updatedAt)
     ?new Date(Number(steps.updated_at)).toISOString():record.updatedAt;
    return {taskId:record.id,title,state:record.state,progress,updatedAt};
@@ -118,11 +120,13 @@ export class AssistantIdeas{
 
  private read(scope:QueryScope,now:number,includeStarted=false){
   const mine:IdeaItem[]=[],yours:IdeaItem[]=[],started:StartedIdea[]=[];
-  const canIgnoreAll=unfiltered(scope),questionSeen={watermark:0,items:[] as Array<{id:string;revision:number}>};
+  const canIgnoreAll=unfiltered(scope);
+  const questionSeen={watermark:0,items:[] as Array<{id:string;revision:number}>,operationIds:new Set<string>()};
+  const clarifications=[...this.questionIdeas(scope,questionSeen)];
   let watermark=0;
   for(const card of this.cards.ideaCandidates(scope,now,{includeStarted})){
    if(card.taskId){
-    const item=this.startedIdea(card,scope);
+    const item=this.startedIdea(card,scope,questionSeen.operationIds);
     if(item)started.push(item);
     continue;
    }
@@ -133,7 +137,7 @@ export class AssistantIdeas{
    // supply a watermark for ignoring cards across the owner's scope.
    if(canIgnoreAll)watermark=Math.max(watermark,item.seq);
   }
-  for(const question of this.questionIdeas(scope,questionSeen))yours.push(question);
+  yours.push(...clarifications);
   return {watermark,questionWatermark:canIgnoreAll?questionSeen.watermark:0,mine,yours,started,questionSeen};
  }
 

@@ -166,7 +166,7 @@ export const assistantTaskRecordSchema=z.object({
 export type AssistantTaskRecord=z.infer<typeof assistantTaskRecordSchema>;
 export type ConversationTaskStatus={
   task:Pick<AssistantTaskRecord,'id'|'state'|'revision'> & Partial<Pick<AssistantTaskRecord,'goal'|'scope'>>;
-  turnId:string;workId?:string;error?:string;resultAvailable:boolean;
+  turnId?:string;workId?:string;error?:string;resultAvailable:boolean;
 };
 
 /** A model may propose a goal, never an identity, scope, permission or effect.

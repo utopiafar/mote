@@ -4,9 +4,10 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test,{type TestContext} from 'node:test';
+import type {QueryInput} from '@mote/agent';
 import {
  ideasIgnoreAllResultSchema,ideasViewSchema,
- type IdeaItem,type NavState,type QueryScope,
+ type ConversationTaskStatus,type IdeaItem,type NavState,type QueryResult,type QueryScope,
 } from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {AssistantCardPublication} from '../src/assistant-cards.js';
@@ -23,17 +24,25 @@ const ignoreAllUrl='/api/assistant/ideas/ignore-all';
 const captureAt='2026-11-20T01:00:00Z';
 type Original={id:string;text:string};
 
-async function fixture(t:TestContext){
+async function until(check:()=>boolean,label:string){
+ const end=Date.now()+10_000;
+ while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}
+ throw Error('Timed out waiting for '+label);
+}
+
+async function fixture(t:TestContext,options:{configured?:boolean;query?:(input:QueryInput)=>Promise<QueryResult>}={}){
  const directory=mkdtempSync(join(tmpdir(),'mote-ideas-'));
  const config:ConfigurationPlatformOptions={
   path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture'},
   initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},
    server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},
-   models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},
+   models:{deployment:{model:options.configured?'generated-model':'',apiKey:options.configured?'generated-key':'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},
     embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}},
  };
  const node=await buildApp(config,{backgroundWorker:false,agent:{
-  configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{},
+  configured:Boolean(options.configured),
+  query:options.query??(async()=>{throw Error('Unexpected model call');}),
+  close:async()=>{},
  }});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const {app,store,featureServices}=node,{assistantCards:cards,ownerQuestions:questions}=featureServices;
@@ -77,7 +86,7 @@ async function fixture(t:TestContext){
   return {cardId:item.id,expectedRevision:item.revision,goal:card.title,scope:card.taskScope,requestId:randomUUID()};
  };
  const start=(input:Awaited<ReturnType<typeof taskInput>>)=>app.inject({method:'POST',url:'/api/assistant/tasks',headers,payload:input});
- return {app,store,cards,capture,publish,question,read,nav,ignoreAll,taskInput,start,connections:node.connections};
+ return {app,store,cards,questions,capture,publish,question,read,nav,ignoreAll,taskInput,start,connections:node.connections};
 }
 
 test('ID1-01 suggestions, question cards and clarifications share the list and badge',async t=>{
@@ -100,7 +109,7 @@ test('ID1-01 suggestions, question cards and clarifications share the list and b
  assert.equal((await f.read()).revision,view.revision);
 });
 
-test('ID1-02 starting a suggestion moves it into started with current task progress',async t=>{
+test('ID1-02 starting a suggestion moves it into started with honest task progress',async t=>{
  const f=await fixture(t),original=await f.capture('Generated accepted suggestion original');
  const card=f.publish('suggestion',original);
  const before=await f.read();
@@ -115,11 +124,191 @@ test('ID1-02 starting a suggestion moves it into started with current task progr
  assert.equal(current.started[0].taskId,taskId);
  assert.equal(current.started[0].title,'Generated edited task goal');
  assert.equal(current.started[0].state,record.state);
- assert.match(current.started[0].progress??'',/0\/1/);
+ assert.equal(current.started[0].progress,record.state==='blocked'?'需要你补充':'已完成 0/1');
  assert.ok(Date.parse(current.started[0].updatedAt)>=Date.parse(record.updatedAt));
  assert.notEqual(current.revision,before.revision);
  assert.equal(f.cards.get(card.id,all).acceptedTaskId,taskId);
  assert.equal((await f.nav()).count,0);
+});
+
+test('a started suggestion waiting on its own owner question is not duplicated and flows back to started and main chat after reply',async t=>{
+ let calls=0;
+ const f=await fixture(t,{
+  configured:true,
+  query:async input=>{
+   calls++;
+   const id=input.evidenceIds?.[0]!;
+   if(calls===1){
+    return {
+     answer:JSON.stringify({state:'needs_owner_input',question:{
+      prompt:'Generated monthly due date question?',reason:'Missing due day',choices:[],
+      evidence:[{id,quote:'Generated rent reminder original',offset:0}],
+     }}),
+     citations:[{id,snippet:'Generated rent reminder original'}],
+     evidenceDependencies:{version:1,complete:true,ids:[id]},
+     trace:[],runId:randomUUID(),
+    };
+   }
+   return {
+    answer:JSON.stringify({answer:'Generated rent reminder prepared for the first of each month.',actions:[]}),
+    citations:[{id,snippet:'Generated rent reminder original'}],
+    evidenceDependencies:{version:1,complete:true,ids:[id]},
+    trace:[],runId:randomUUID(),
+   };
+  },
+ });
+ const original=await f.capture('Generated rent reminder original');
+ f.publish('suggestion',original,{title:'Generated offer: set up monthly rent reminder'});
+ const before=await f.read();
+ const command=await f.taskInput(before.mine[0]);
+ const started=await f.start(command);
+ assert.equal(started.statusCode,200,started.body);
+ const {taskId}=started.json<{taskId:string}>();
+ const records=new TaskRecords(f.store);
+ await until(()=>records.get(taskId).state==='blocked','task blocked on clarification');
+
+ // Only one row appears in Ideas (under yours), never duplicated in started.
+ const waiting=await f.read();
+ assert.deepEqual(waiting.mine,[]);
+ assert.deepEqual(waiting.started,[],'a started task with an active clarification in yours must not appear twice');
+ assert.equal(waiting.yours.length,1);
+ assert.equal(waiting.yours[0].source,'owner-question');
+ assert.equal(waiting.yours[0].detail,'Generated monthly due date question?');
+ assert.equal((await f.nav()).count,1);
+
+ // Answering the clarification resumes the same task and removes it from yours.
+ const reply=await f.app.inject({method:'POST',url:'/api/owner-questions/'+waiting.yours[0].id+'/reply',headers,
+  payload:{requestId:randomUUID(),expectedRevision:waiting.yours[0].revision,action:'answer',answer:'1st of each month, 2 days early'}});
+ assert.equal(reply.statusCode,200,reply.body);
+ await until(()=>records.get(taskId).state==='succeeded','resumed task succeeded');
+
+ const finished=await f.read();
+ assert.deepEqual(finished.yours,[]);
+ assert.equal((await f.nav()).count,0);
+ assert.equal(finished.started.length,1);
+ assert.equal(finished.started[0].taskId,taskId);
+ assert.equal(finished.started[0].state,'succeeded');
+ assert.match(finished.started[0].progress??'',/2\/2/);
+
+ // The completed suggestion task also surfaces in the main conversation task stream.
+ const main=(await f.app.inject({url:'/api/conversations/main',headers})).json<{id:string}>();
+ const chatTasksResponse=await f.app.inject({url:`/api/conversations/${main.id}/assistant-tasks`,headers});
+ assert.equal(chatTasksResponse.statusCode,200,chatTasksResponse.body);
+ const chatTasks=chatTasksResponse.json<{items:ConversationTaskStatus[]}>().items;
+ const match=chatTasks.find(item=>item.task.id===taskId);
+ assert.ok(match,'suggestion task is surfaced in main chat');
+ assert.equal(match.task.state,'completed');
+ assert.equal(match.resultAvailable,true);
+ assert.equal(match.turnId,undefined);
+ assert.equal(match.task.goal,'Generated offer: set up monthly rent reminder');
+});
+
+test('ignoring a blocked suggestion clarification returns the task to started with blocked status instead of 1/1 completed',async t=>{
+ const f=await fixture(t,{
+  configured:true,
+  query:async input=>{
+   const id=input.evidenceIds?.[0]!;
+   return {
+    answer:JSON.stringify({state:'needs_owner_input',question:{
+     prompt:'Generated question to ignore?',reason:'Missing info',choices:[],
+     evidence:[{id,quote:'Generated blocked original',offset:0}],
+    }}),
+    citations:[{id,snippet:'Generated blocked original'}],
+    evidenceDependencies:{version:1,complete:true,ids:[id]},
+    trace:[],runId:randomUUID(),
+   };
+  },
+ });
+ const original=await f.capture('Generated blocked original');
+ f.publish('suggestion',original,{title:'Generated blocked suggestion'});
+ const command=await f.taskInput((await f.read()).mine[0]);
+ const {taskId}=(await f.start(command)).json<{taskId:string}>();
+ const records=new TaskRecords(f.store);
+ await until(()=>records.get(taskId).state==='blocked','task blocked');
+
+ const waiting=await f.read();
+ assert.equal(waiting.yours.length,1);
+ assert.equal(waiting.started.length,0);
+ const ignored=await f.ignoreAll(waiting.watermark,waiting.questionWatermark,waiting.revision);
+ assert.equal(ignored.statusCode,200,ignored.body);
+
+ const after=await f.read();
+ assert.deepEqual(after.yours,[]);
+ assert.equal((await f.nav()).count,0);
+ assert.equal(after.started.length,1);
+ assert.equal(after.started[0].taskId,taskId);
+ assert.equal(after.started[0].state,'blocked');
+ assert.equal(after.started[0].progress,'需要你补充','blocked task must never report Completed 1/1');
+});
+
+test('main chat can stop a suggestion task while another conversation cannot see or stop it',async t=>{
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ t.after(()=>release());
+ const f=await fixture(t,{
+  configured:true,
+  query:async input=>{
+   await gate;
+   const id=input.evidenceIds?.[0]!;
+   return {answer:JSON.stringify({answer:'Generated late result',actions:[]}),citations:[{id,snippet:'Generated stoppable original'}],
+    evidenceDependencies:{version:1,complete:true,ids:[id]},trace:[],runId:randomUUID()};
+  },
+ });
+ const original=await f.capture('Generated stoppable original');
+ f.publish('suggestion',original,{title:'Generated stoppable suggestion'});
+ const command=await f.taskInput((await f.read()).mine[0]);
+ const {taskId}=(await f.start(command)).json<{taskId:string}>();
+
+ const main=(await f.app.inject({url:'/api/conversations/main',headers})).json<{id:string}>();
+ const mainTasks=(await f.app.inject({url:`/api/conversations/${main.id}/assistant-tasks`,headers})).json<{items:ConversationTaskStatus[]}>().items;
+ assert.ok(mainTasks.some(item=>item.task.id===taskId));
+
+ const otherId=randomUUID();
+ const otherTasks=(await f.app.inject({url:`/api/conversations/${otherId}/assistant-tasks`,headers})).json<{items:ConversationTaskStatus[]}>().items;
+ assert.deepEqual(otherTasks,[]);
+ const denied=await f.app.inject({method:'POST',url:`/api/conversations/${otherId}/assistant-tasks/${taskId}/cancel`,headers});
+ assert.equal(denied.statusCode,404);
+
+ const stopped=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${taskId}/cancel`,headers});
+ assert.equal(stopped.statusCode,200,stopped.body);
+ assert.equal(stopped.json().state,'cancelled');
+ const remaining=(await f.app.inject({url:`/api/conversations/${main.id}/assistant-tasks`,headers})).json<{items:ConversationTaskStatus[]}>().items;
+ assert.deepEqual(remaining,[]);
+});
+
+test('main chat cannot cancel a suggestion task after its original is excluded or its card is republished',async t=>{
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ t.after(()=>release());
+ const f=await fixture(t,{
+  configured:true,
+  query:async input=>{
+   await gate;
+   const id=input.evidenceIds?.[0]!;
+   return {answer:JSON.stringify({answer:'Generated late result',actions:[]}),citations:[{id,snippet:'Generated'}],
+    evidenceDependencies:{version:1,complete:true,ids:[id]},trace:[],runId:randomUUID()};
+  },
+ });
+ const main=(await f.app.inject({url:'/api/conversations/main',headers})).json<{id:string}>();
+
+ // Case 1: excluding the original revokes card visibility and blocks main-chat cancellation.
+ const excludedOriginal=await f.capture('Generated excluded cancel original');
+ f.publish('suggestion',excludedOriginal,{title:'Generated excluded task'});
+ const firstCommand=await f.taskInput((await f.read()).mine[0]);
+ const firstTaskId=(await f.start(firstCommand)).json<{taskId:string}>().taskId;
+ f.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(excludedOriginal.id);
+ const deniedExcluded=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${firstTaskId}/cancel`,headers});
+ assert.equal(deniedExcluded.statusCode,404);
+
+ // Case 2: republishing the accepted card supersedes its version and blocks main-chat cancellation.
+ const updatedOriginal=await f.capture('Generated republished cancel original');
+ const card=f.publish('suggestion',updatedOriginal,{title:'Generated versioned task'});
+ const secondCommand=await f.taskInput((await f.read()).mine[0]);
+ const secondTaskId=(await f.start(secondCommand)).json<{taskId:string}>().taskId;
+ const currentCard=f.cards.get(card.id,all);
+ f.publish('suggestion',updatedOriginal,{id:card.id,version:'v2',title:'Generated updated task'},currentCard.revision);
+ const deniedSuperseded=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${secondTaskId}/cancel`,headers});
+ assert.equal(deniedSuperseded.statusCode,404);
 });
 
 test('ID1-03 a stale watermark keeps new cards and newly published versions',async t=>{

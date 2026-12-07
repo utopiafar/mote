@@ -66,6 +66,7 @@ class NativeAskHostTest {
     @Volatile private var dropAdmissions = false
     @Volatile private var calendar: JSONObject? = null
     @Volatile private var tasks = JSONArray()
+    @Volatile private var conversationTasks = JSONArray()
 
     @Before fun generatedCentral() {
         tls = GeneratedCentralTls(16)
@@ -152,7 +153,7 @@ class NativeAskHostTest {
             "/api/capture-browser/$evidence" -> JSONObject().put("id", evidence).put("source", "note").put("libraryVersion", "generated-version")
                 .put("deviceId", "generated-phone").put("capturedAt", "2026-11-20T08:00:00Z").put("ocrText", "Generated original\n$excerpt")
             "/api/conversations/$conversation/messages/$turn/assistant-tasks" -> JSONObject().put("items", tasks)
-            "/api/conversations/$conversation/assistant-tasks" -> JSONObject().put("items", JSONArray())
+            "/api/conversations/$conversation/assistant-tasks" -> JSONObject().put("items", conversationTasks)
             calendar?.let { "/api/actions/" + it.getString("id") } -> requireNotNull(calendar)
             else -> error("Unexpected generated request $method $path")
         }
@@ -419,5 +420,21 @@ class NativeAskHostTest {
         assertTrue(requests.contains("GET" to "/api/actions/$action"))
         assertTrue(requests.contains("GET" to "/api/conversations/$conversation/messages/$turn/assistant-tasks"))
         assertTrue(admissions.isEmpty())
+    }
+
+    @Test fun conversationSuggestionTaskWithoutTurnIdOmitsSupplementAction() {
+        connect()
+        val suggestionTask = UUID.randomUUID().toString()
+        val turnTask = UUID.randomUUID().toString()
+        val scope = JSONObject().put("kind", "all").put("timeZone", "UTC")
+        conversationTasks = JSONArray()
+            .put(JSONObject().put("task", JSONObject().put("id", suggestionTask).put("goal", "Generated suggestion task").put("state", "running").put("scope", scope)))
+            .put(JSONObject().put("turnId", turn).put("task", JSONObject().put("id", turnTask).put("goal", "Generated turn task").put("state", "running").put("scope", scope)))
+        val activity = openChat()
+        await("Both conversation tasks render") {
+            tagged<View>(activity, "chat-task:$suggestionTask") != null && tagged<View>(activity, "chat-task:$turnTask") != null && !activity.isWorking
+        }
+        assertNull("Suggestion-origin task without turnId must not offer supplement", tagged<View>(activity, "chat-task-supplement:$suggestionTask"))
+        assertNotNull("Turn-linked task keeps supplement", tagged<View>(activity, "chat-task-supplement:$turnTask"))
     }
 }

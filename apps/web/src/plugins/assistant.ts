@@ -27,7 +27,7 @@ export const assistant:BuiltinWebPlugin={id:'mote.assistant',pages:[{
   id:'assistantIdeas',route:'ideas',navItem:'ideas',label:moteText('点子'),featureId:'mote.assistant',
   requires:['http:GET:/api/assistant/ideas','http:POST:/api/assistant/ideas/ignore-all'],
   preload:preload(loadIdeasPage),
-  render:({api,refresh})=>createElement(IdeasPage,{api,refresh}),
+  render:({api,refresh,onOpen})=>createElement(IdeasPage,{api,refresh,onOpen}),
 },{
   id:memory.pageId,route:memory.href.slice(2),navItem:'memory',featureId:'mote.assistant',requires:[...memory.requires??[]],
   get label(){return moteText('记忆');},

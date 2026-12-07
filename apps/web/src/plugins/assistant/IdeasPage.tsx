@@ -1,24 +1,26 @@
 import {
-  CHAT_ABOUT_PARAM,formatAboutRef,pageHash,
+  pageHash,
   type AboutRef,type IdeaItem,type IdeasView,type QueryScope,type StartedIdea,
 } from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {CircleCheck,CircleHelp,ClipboardList,Lightbulb,LoaderCircle,Search,X} from 'lucide-react';
-import React,{useContext,useState} from 'react';
+import {ChevronDown,ChevronRight,CircleAlert,CircleCheck,CircleHelp,ClipboardList,Lightbulb,LoaderCircle,Search,X} from 'lucide-react';
+import React,{useContext,useEffect,useRef,useState} from 'react';
 import {ApiError,errorMessage,type Api} from '../../api';
+import {chatHref} from '../../chat-link';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
+import {AnswerView} from '../../shell-components';
 import {NavStateContext} from '../../use-nav-state';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
+import type {AssistantTaskResultItem} from '../ask/AssistantTaskResults';
+import {OwnerQuestionLinks} from '../memory/OwnerQuestions';
+import {AssistantActionResults} from '../work/AssistantActionResults';
 import {all,scoped,taskLabel} from './common';
 
 type Filter='all'|'yours'|'mine'|'started';
 const ideaPath=scoped('/api/assistant/ideas',all);
-
-/** A chat link carries only one typed reference; the chat reads it as scope.
- * CH2 will host this helper once its page exists. */
-const chatHref=(ref:AboutRef)=>pageHash('chat',{[CHAT_ABOUT_PARAM]:formatAboutRef(ref)});
+const doNothing=()=>{};
 const aboutFor=(item:IdeaItem):AboutRef=>item.source==='owner-question'?{kind:'question',id:item.id}:{kind:'card',id:item.id};
 
 function ideaIcon(item:IdeaItem){
@@ -26,17 +28,21 @@ function ideaIcon(item:IdeaItem){
     :item.kind==='needs-info'?CircleHelp:Lightbulb;
 }
 
-export function IdeasPage({api,refresh}:{api:Api;refresh:()=>void}){
+export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>void;onOpen?:(ref:string)=>void}){
   const [filter,setFilter]=useState<Filter>('all');
   const [search,setSearch]=useState('');
   const [busy,setBusy]=useState<string|null>(null);
   const [commandError,setCommandError]=useState('');
-  const revision=useContext(NavStateContext)?.revisions.cards;
-  const read=useResource<IdeasView>(api,ideaPath,undefined,revision);
+  const [pollMs,setPollMs]=useState<number|undefined>(undefined);
+  const nav=useContext(NavStateContext);
+  const revision=nav?`${nav.revisions.cards}:${nav.badges.ideas??''}`:undefined;
+  const read=useResource<IdeasView>(api,ideaPath,pollMs,revision);
   useForegroundResources(api,[ideaPath]);
   const view=read.error===undefined?read.data:undefined;
   const loading=read.loading&&read.data===undefined;
   const mine=view?.mine??[],yours=view?.yours??[],started=view?.started??[],questionWatermark=view?.questionWatermark??0;
+  const hasLiveStarted=started.some(item=>item.state==='waiting'||item.state==='running');
+  useEffect(()=>{setPollMs(hasLiveStarted?3000:undefined);},[hasLiveStarted]);
   const counts={all:mine.length+yours.length+started.length,yours:yours.length,mine:mine.length,started:started.length};
 
   const afterCommand=()=>{
@@ -111,7 +117,7 @@ export function IdeasPage({api,refresh}:{api:Api;refresh:()=>void}){
     {!loading&&view&&shown.length===0&&<p className="ideas-empty">{moteText('没有新点子')}</p>}
     {!loading&&shown.length>0&&<ul className="ideas-list">
       {shown.map(({group,item})=>group==='started'
-        ?<StartedRow key={(item as StartedIdea).taskId} item={item as StartedIdea}/>
+        ?<StartedRow key={(item as StartedIdea).taskId} api={api} item={item as StartedIdea} onOpen={onOpen}/>
         :<IdeaRow key={(item as IdeaItem).id} item={item as IdeaItem} busy={busy!==null} pending={busy===(item as IdeaItem).id}
           onStart={()=>void start(item as IdeaItem)} onLater={()=>void feedback(item as IdeaItem,'later')}
           onIgnore={()=>void feedback(item as IdeaItem,'ignore')}/>)}
@@ -145,15 +151,79 @@ function IdeaRow({item,busy,pending,onStart,onLater,onIgnore}:{item:IdeaItem;bus
   </li>;
 }
 
-function StartedRow({item}:{item:StartedIdea}){
-  return <li className="idea-row" data-idea="started" data-task-id={item.taskId}>
-    <ClipboardList className="idea-icon" size={17} strokeWidth={1.6} aria-hidden="true"/>
-    <span className="idea-text">
-      <span className="idea-title">{item.title}</span>
-      <span className="idea-detail">{moteText('已开始')} · {item.progress??taskLabel(item.state)}</span>
-    </span>
-    <span className="idea-meta"><CircleCheck className="idea-check" size={18} strokeWidth={1.8} aria-hidden="true"/>
-      <span className="visually-hidden">{moteText('已开始')}</span></span>
+function StartedTaskDetail({api,taskId,version,onOpen}:{api:Api;taskId:string;version:string;onOpen:(ref:string)=>void}){
+  const path=scoped('/api/assistant/tasks/'+encodeURIComponent(taskId),all);
+  const read=useResource<AssistantTaskResultItem>(api,path,undefined,version);
+  const [unavailable,setUnavailable]=useState(false);
+  const pending=useRef<AbortController|null>(null);
+  const identity=useRef({api,path});
+  identity.current={api,path};
+  useEffect(()=>()=>{pending.current?.abort();pending.current=null;},[api,path]);
+
+  const openCitation=async(ref:string)=>{
+    pending.current?.abort();
+    const controller=new AbortController();
+    pending.current=controller;
+    const active=()=>!controller.signal.aborted&&pending.current===controller&&identity.current.api===api&&identity.current.path===path;
+    try{
+      const current=await api.request<AssistantTaskResultItem>(path,{signal:controller.signal});
+      if(!active())return;
+      if(current.task.id===taskId&&current.task.state==='completed'&&current.result?.citations.some(citation=>ref==='capture:'+citation.id)){
+        setUnavailable(false);
+        onOpen(ref);
+        return;
+      }
+      setUnavailable(true);
+    }catch{
+      if(active())setUnavailable(true);
+    }finally{
+      if(active()){
+        pending.current=null;
+        read.refresh();
+      }
+    }
+  };
+
+  if(read.loading&&read.data===undefined)return <div className="idea-started-detail"><p role="status">{moteText('正在读取…')}</p></div>;
+  const item=read.error===undefined&&read.data?.task.id===taskId?read.data:undefined;
+  if(!item)return <div className="idea-started-detail"><p role="alert">{read.error?errorMessage(read.error):moteText('已失效')}</p>
+    <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></div>;
+  return <div className="idea-started-detail" data-task-detail-state={item.task.state}>
+    {item.error==='no_usable_evidence'&&<p role="status">{moteText('范围无可用正文，未执行')}</p>}
+    {item.error==='model_context_budget_unavailable'&&<p role="status">{moteText('模型预算未就绪，未执行')}</p>}
+    {item.task.state==='stale'&&<p role="status">{moteText('已失效')}</p>}
+    {item.workId&&<OwnerQuestionLinks api={api} workId={item.workId}/>}
+    {item.task.state==='completed'&&item.result&&<AnswerView answer={item.result} onOpen={ref=>void openCitation(ref)} compact/>}
+    {item.task.state==='completed'&&Boolean(item.actionDrafts?.length)&&<AssistantActionResults api={api} taskId={taskId} scope={item.task.scope??all}/>}
+    {unavailable&&<p role="alert">{moteText('引用不可用')}</p>}
+    <div className="idea-started-links"><a className="text-button" href={pageHash('chat')}>{moteText('去聊')}</a></div>
+  </div>;
+}
+
+function startedStatusIcon(state:StartedIdea['state']){
+  if(state==='succeeded')return <CircleCheck className="idea-check" size={18} strokeWidth={1.8} aria-hidden="true"/>;
+  if(state==='waiting'||state==='running')return <LoaderCircle className="idea-running spin" size={17} strokeWidth={1.8} aria-hidden="true"/>;
+  if(state==='blocked')return <CircleHelp className="idea-blocked" size={18} strokeWidth={1.8} aria-hidden="true"/>;
+  return <CircleAlert className="idea-failed" size={18} strokeWidth={1.8} aria-hidden="true"/>;
+}
+
+function StartedRow({api,item,onOpen}:{api:Api;item:StartedIdea;onOpen:(ref:string)=>void}){
+  const [open,setOpen]=useState(false);
+  const label=item.progress??taskLabel(item.state);
+  return <li className="idea-row idea-row-started" data-idea="started" data-task-id={item.taskId} data-task-state={item.state}>
+    <button type="button" className="idea-started-toggle" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>
+      <ClipboardList className="idea-icon" size={17} strokeWidth={1.6} aria-hidden="true"/>
+      <span className="idea-text">
+        <span className="idea-title">{item.title}</span>
+        <span className="idea-detail">{moteText('已开始')} · {label}</span>
+      </span>
+      <span className="idea-meta">
+        {startedStatusIcon(item.state)}
+        {open?<ChevronDown className="idea-chevron" size={15} aria-hidden="true"/>:<ChevronRight className="idea-chevron" size={15} aria-hidden="true"/>}
+        <span className="visually-hidden">{label}</span>
+      </span>
+    </button>
+    {open&&<StartedTaskDetail api={api} taskId={item.taskId} version={`${item.state}:${item.progress??''}:${item.updatedAt}`} onOpen={onOpen}/>}
   </li>;
 }
 
@@ -171,6 +241,11 @@ const ideaStyles=`
 .ideas-filters button.active { background:var(--mote-ink); color:var(--mote-surface); }
 .ideas-list { margin:0; padding:0; list-style:none; }
 .idea-row { display:grid; grid-template-columns:20px minmax(0,1fr) auto; align-items:center; gap:10px; min-height:52px; padding:10px; border-bottom:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); }
+.idea-row.idea-row-started { display:block; padding:0; }
+.idea-started-toggle { width:100%; display:grid; grid-template-columns:20px minmax(0,1fr) auto; align-items:center; gap:10px; min-height:52px; padding:10px; border:0; border-radius:var(--mote-radius-control); background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
+.idea-started-detail { margin:0 10px 12px 40px; padding:12px 14px; border:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); background:var(--mote-surface-raised); font-size:var(--mote-font-row); line-height:1.55; }
+.idea-started-detail p { margin:0 0 8px; }
+.idea-started-links { display:flex; align-items:center; gap:12px; margin-top:8px; }
 .idea-row:hover,.idea-row:focus-within { background:var(--mote-surface-hover); }
 .idea-icon { color:var(--mote-muted); }
 .idea-text { min-width:0; display:flex; flex-direction:column; gap:3px; }
@@ -180,6 +255,10 @@ const ideaStyles=`
 .idea-answer { color:var(--mote-accent); font-size:var(--mote-font-action); text-decoration:none; white-space:nowrap; }
 .idea-answer:hover { text-decoration:underline; text-underline-offset:3px; }
 .idea-check { color:var(--mote-success); }
+.idea-running { color:var(--mote-muted); }
+.idea-blocked { color:var(--mote-accent); }
+.idea-failed { color:var(--mote-danger); }
+.idea-chevron { color:var(--mote-muted); }
 .idea-actions { display:flex; align-items:center; gap:4px; opacity:0; pointer-events:none; }
 .idea-row[data-actions="visible"] .idea-actions { opacity:1; pointer-events:auto; }
 .idea-actions button { display:inline-flex; align-items:center; justify-content:center; min-height:30px; padding:3px 8px; border:0; border-radius:var(--mote-radius-control); background:transparent; color:var(--mote-ink); font:inherit; font-size:var(--mote-font-action); cursor:pointer; }
@@ -192,7 +271,8 @@ const ideaStyles=`
 .ideas-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; color:var(--mote-danger); font-size:var(--mote-font-row); }
 @media (max-width:640px) {
   .ideas-heading { align-items:flex-start; flex-direction:column; gap:10px; }
-  .idea-row { grid-template-columns:18px minmax(0,1fr); row-gap:4px; }
+  .idea-row,.idea-started-toggle { grid-template-columns:18px minmax(0,1fr); row-gap:4px; }
+  .idea-started-detail { margin:0 10px 12px 10px; }
   .idea-meta { grid-column:2; justify-self:start; }
 }
 `;

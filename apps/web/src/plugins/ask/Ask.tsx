@@ -5,16 +5,17 @@ import type {AskController} from './controller';
 
 const Conversations = React.lazy(() => import('./Conversations').then(module => ({default: module.Conversations})));
 
-export function Ask({api, status, devices, onOpen, onSettings, controller}: {
+export function Ask({api, status, devices, onOpen, onSettings, onRefresh, controller}: {
   api: Api;
   status: Status;
   devices: Device[];
   onOpen: (ref: string) => void;
   onInsights: () => void;
   onSettings: () => void;
+  onRefresh?: () => void;
   controller?: AskController;
 }) {
   return <Conversations api={api} configured={status.agent.configured} devices={devices} onOpen={onOpen}
-    onSettings={onSettings} controller={controller}
+    onSettings={onSettings} onRefresh={onRefresh} controller={controller}
     renderAnswer={(answer, openReference) => <AnswerView answer={answer} onOpen={openReference} compact/>}/>;
 }

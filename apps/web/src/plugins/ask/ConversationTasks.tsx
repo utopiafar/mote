@@ -59,7 +59,7 @@ function TaskProgress({api, conversationId, item, refresh, onOpen, onSupplement}
   const [failed, setFailed] = useState(false);
   const state = task.state;
   const canStop = ['waiting','running','needs_input','failed'].includes(state);
-  const canSupplement = Boolean(task.scope) && state !== 'failed' && canStop && error !== 'no_usable_evidence';
+  const canSupplement = Boolean(turnId) && Boolean(task.scope) && state !== 'failed' && canStop && error !== 'no_usable_evidence';
   const label = {waiting: '排队中', running: '正在进行', needs_input: '待补充', failed: '未完成',
     cancelled: '已停止', stale: '已失效', excluded: '未完成', completed: '已完成'} as const;
 
@@ -84,7 +84,7 @@ function TaskProgress({api, conversationId, item, refresh, onOpen, onSupplement}
       value={{kind:'mote.work.activity',schemaVersion:1,representation:'overview',ref:workId,revision:String(task.revision),title:'',text:''}}/>}
     {canSupplement && <button className="text-button" onClick={() => onSupplement(task)}>{moteText('补充')}</button>}
     {canStop && <button className="text-button" disabled={stopping} onClick={() => void stop()}>{moteText('停止')}</button>}
-    {!task.goal && <a className="text-button" href={pageHash('chat', {conversation: conversationId, turn: turnId})}>{moteText('查看任务')}</a>}
+    {!task.goal && turnId && <a className="text-button" href={pageHash('chat', {conversation: conversationId, turn: turnId})}>{moteText('查看任务')}</a>}
     {failed && <p role="alert">{moteText('停止失败')}</p>}
   </section>;
 }
