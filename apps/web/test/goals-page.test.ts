@@ -7,14 +7,14 @@ import {join} from 'node:path';
 import React,{act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
-import {CHAT_ABOUT_PARAM,pageHash,parseAboutRef,type GoalGroup,type GoalItem,type GoalRecordingItem,type GoalsView,type Matter,type QueryScope,type WorkspaceView} from '@mote/shared';
+import {CHAT_ABOUT_PARAM,pageHash,parseAboutRef,type GoalGroup,type GoalItem,type GoalRecordingItem,type GoalsView,type Matter,type QueryScope,type Routine,type WorkspaceView} from '@mote/shared';
 import {configureLocale} from '@mote/shared/i18n';
 import {fixtureMemoryResult} from '../../server/test/fixtures/memory-result';
 import {ApiError,type Api} from '../src/api';
 import {FeaturePage} from '../src/features/runtime';
 import type {PageProps} from '../src/features/types';
 import {readPage} from '../src/navigation';
-import {GoalsPage} from '../src/plugins/assistant/GoalsPage';
+import {GoalsPage,routineScopeSummary,routinesPath} from '../src/plugins/assistant/GoalsPage';
 import {AssistantWorkbenchPage,workbenchMatterTarget,workbenchTarget} from '../src/plugins/assistant-workbench';
 import {chatDom,injectedApi} from './fixtures/chat-dom';
 
@@ -523,4 +523,60 @@ test('GO3-05 clicking a person row in Memory opens that person’s workbench',as
     {template:'person',personMemoryId:person.id,scope:all});
   assert.equal(calls.some(call=>call.path.startsWith('/api/memories/'+person.id+'?')),false);
   assert.deepEqual(f.opened,[]);
+});
+
+test('GO2 routines appear in Goals with next due, scope summary and revision-checked toggle',async t=>{
+  configureLocale(()=> 'zh-CN');
+  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/#/goals',pretendToBeVisual:true}),prior=new Map<string,PropertyDescriptor|undefined>();
+  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true})){
+    prior.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
+    Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
+  }
+  const d=dom.window.document,root=createRoot(d.getElementById('root')!);
+  t.after(async()=>{await act(async()=>root.unmount());for(const [key,value] of prior)if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);dom.window.close();});
+
+  const routines:Routine[]=[
+    {id:'11111111-1111-4111-8111-111111111111',revision:1,enabled:true,nextDue:'2026-11-27T09:00:00.000Z',goal:'Generated weekly release review',scope:{kind:'all'},schedule:{revision:1,timeZone:'Asia/Shanghai',trigger:{kind:'weekly',weekday:5,localTime:'17:00'}},matterId:null,event:null},
+    {id:'22222222-2222-4222-8222-222222222222',revision:2,enabled:false,nextDue:null,goal:'Generated selected-source review',scope:{kind:'selection',sourceIds:['generated-source']},schedule:{revision:1,timeZone:'Asia/Shanghai',trigger:{kind:'daily',localTime:'09:00'}},matterId:null,event:null},
+  ];
+  const writes:Array<{path:string;body:Record<string,unknown>}>=[];
+  const api={request:async(path:string,init?:RequestInit)=>{
+    const method=init?.method??'GET',body=init?.body?JSON.parse(String(init.body)) as Record<string,unknown>:undefined;
+    if(path==='/api/features')return {schemaVersion:1,revision:1,features:[],capabilities:[
+      {id:'http:GET:/api/assistant/goals',version:'1',surface:'data',state:'active',featureId:'mote.assistant'},
+      {id:'http:GET:/api/assistant/routines',version:'1',surface:'data',state:'active',featureId:'mote.assistant'},
+      {id:'http:POST:/api/assistant/routines/:id',version:'1',surface:'command',state:'active',featureId:'mote.assistant'},
+    ]};
+    if(method==='GET'&&path.startsWith('/api/assistant/goals?'))return {revision:'generated-empty-goals',groups:[]};
+    if(method==='GET'&&path===routinesPath)return {items:structuredClone(routines),nextCursor:null};
+    if(method==='POST'&&path.startsWith('/api/assistant/routines/')){
+      writes.push({path,body:body!});
+      const rule=routines.find(item=>path.endsWith(encodeURIComponent(item.id)))!;
+      assert.equal(body!.expectedRevision,rule.revision);
+      rule.revision++;rule.enabled=Boolean(body!.enabled);rule.nextDue=rule.enabled?'2026-11-27T09:00:00.000Z':null;
+      return structuredClone(rule);
+    }
+    throw new ApiError('Unexpected request '+method+' '+path,404);
+  }} as Api;
+
+  await act(async()=>root.render(React.createElement(GoalsPage,{api,onOpen:()=>{}})));
+  const settle=async(check:()=>boolean)=>{const end=Date.now()+3000;while(!check()&&Date.now()<end)await act(async()=>{await new Promise(r=>setImmediate(r));});assert.ok(check());};
+  await settle(()=>Boolean(d.querySelector('[data-routine-id="11111111-1111-4111-8111-111111111111"]')));
+  assert.equal(d.querySelector('.goals-empty'),null,'routines suppress the empty-goals placeholder');
+  const first=d.querySelector<HTMLElement>('[data-routine-id="11111111-1111-4111-8111-111111111111"]')!;
+  assert.equal(first.getAttribute('data-next-run'),'2026-11-27T09:00:00.000Z');
+  assert.equal(first.getAttribute('data-scope-kind'),'all');
+  assert.match(first.textContent!,/全部来源/);
+  assert.ok(first.querySelector('small')!.textContent!.includes('2026'));
+  assert.equal(routineScopeSummary({kind:'selection',sourceIds:['generated-source']}),'来源 · 1');
+  const second=d.querySelector<HTMLElement>('[data-routine-id="22222222-2222-4222-8222-222222222222"]')!;
+  assert.equal(second.getAttribute('data-next-run'),'');
+  assert.match(second.textContent!,/来源 · 1/);
+
+  const toggle=first.querySelector<HTMLButtonElement>('[role=switch]')!;
+  assert.equal(toggle.getAttribute('aria-checked'),'true');
+  await act(async()=>{toggle.click();});
+  await settle(()=>d.querySelector<HTMLElement>('[data-routine-id="11111111-1111-4111-8111-111111111111"]')?.getAttribute('data-routine-state')==='disabled');
+  assert.deepEqual(writes,[{path:'/api/assistant/routines/11111111-1111-4111-8111-111111111111',body:{expectedRevision:1,enabled:false}}]);
+  assert.equal(d.querySelector('[data-routine-id="11111111-1111-4111-8111-111111111111"] [role=switch]')?.getAttribute('aria-checked'),'false');
 });

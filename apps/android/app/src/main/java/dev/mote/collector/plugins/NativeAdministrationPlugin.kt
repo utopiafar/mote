@@ -236,12 +236,11 @@ internal class AdministrationConnection internal constructor(
     }
 }
 
-/** The four authored "m" destinations. Their pages keep the current bottom tab
+/** The three authored "m" destinations. Their pages keep the current bottom tab
  * and return to it; only the connection destination changes from device
  * pairing to the owner's external services. */
 internal enum class ManageDestination(val navId: String, val page: String) {
     MEMORY("memory", "MEMORY"),
-    SKILLS("skills", "SKILLS"),
     CONNECTIONS("connections", "SERVICES"),
     SETTINGS("settings", "SETTINGS");
 
@@ -251,7 +250,7 @@ internal enum class ManageDestination(val navId: String, val page: String) {
 }
 
 internal object ManageBack {
-    private val pages = setOf("MEMORY", "SKILLS", "SERVICES", "SETTINGS", "CONNECTION")
+    private val pages = setOf("MEMORY", "SERVICES", "SETTINGS", "CONNECTION")
 
     /** The tab a manage page was opened from; null means the page has its own parent. */
     fun target(page: String, lastTab: String): String? = lastTab.takeIf { page in pages }

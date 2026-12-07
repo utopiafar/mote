@@ -13,9 +13,8 @@ class PrimaryNavigationTest {
           {"id":"goals","label":"目标","group":"daily","order":40,"icon":"square-check","packageId":"mote.assistant"},
           {"id":"library","label":"资料库","group":"daily","order":50,"icon":"layout-grid","packageId":"mote.library"},
           {"id":"memory","label":"记忆","group":"manage","order":10,"icon":"brain","packageId":"mote.assistant"},
-          {"id":"skills","label":"扩展","group":"manage","order":20,"icon":"puzzle","packageId":"mote.features"},
-          {"id":"connections","label":"连接","group":"manage","order":30,"icon":"plug","packageId":"mote.connections","badge":"connections"},
-          {"id":"settings","label":"设置","group":"manage","order":40,"icon":"sliders-horizontal","packageId":"mote.system"}
+          {"id":"connections","label":"连接","group":"manage","order":20,"icon":"plug","packageId":"mote.connections","badge":"connections"},
+          {"id":"settings","label":"设置","group":"manage","order":30,"icon":"sliders-horizontal","packageId":"mote.system"}
         ]}
     """.trimIndent()
 
@@ -23,7 +22,7 @@ class PrimaryNavigationTest {
 
     @Test fun theAuthoredTableOrdersTheDailyAndManageGroups() {
         assertEquals(listOf("chat", "feed", "ideas", "goals", "library"), catalog().daily().map { it.id })
-        assertEquals(listOf("memory", "skills", "connections", "settings"), catalog().manage().map { it.id })
+        assertEquals(listOf("memory", "connections", "settings"), catalog().manage().map { it.id })
     }
 
     @Test fun theShippedOrderComesFromTheTableAndIsNeverHardcoded() {
@@ -41,7 +40,7 @@ class PrimaryNavigationTest {
         val catalog = catalog()
         val available = { item: MoteNavItem -> item.packageId != "mote.assistant" }
         assertEquals(listOf("chat", "library"), catalog.daily(available).map { it.id })
-        assertEquals(listOf("skills", "connections", "settings"), catalog.manage(available).map { it.id })
+        assertEquals(listOf("connections", "settings"), catalog.manage(available).map { it.id })
         assertFalse(catalog.manage(available).any { it.id == "memory" })
     }
 
@@ -64,7 +63,7 @@ class PrimaryNavigationTest {
     /** AN1-03: only a live connections badge puts the dot in the manage rows. */
     @Test fun onlyALiveConnectionsFlagDotsTheConnectionsRow() {
         val rows = manageRows(catalog().manage(), NavBadges(connections = true))
-        assertEquals(listOf("memory", "skills", "connections", "settings"), rows.map { it.item.id })
+        assertEquals(listOf("memory", "connections", "settings"), rows.map { it.item.id })
         assertEquals(listOf("connections"), rows.filter { it.dot }.map { it.item.id })
         assertTrue(manageRows(catalog().manage(), NavBadges(connections = false)).none { it.dot })
     }

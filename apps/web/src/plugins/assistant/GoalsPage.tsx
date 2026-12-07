@@ -1,9 +1,9 @@
-import {goalsViewSchema,pageHash,type AboutRef,type GoalGroup,type GoalItem,type GoalsView,type Matter,type MatterTemplate} from '@mote/shared';
+import {goalsViewSchema,pageHash,type AboutRef,type GoalGroup,type GoalItem,type GoalsView,type Matter,type MatterTemplate,type QueryScope,type Routine} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {Ban,Check,FileText,MessageCircle,Plus,X} from 'lucide-react';
+import {Ban,Check,Clock,FileText,MessageCircle,Plus,X} from 'lucide-react';
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {ActionDialog} from '../work/ActionDialog';
-import {ApiError,ago,errorMessage,type Api} from '../../api';
+import {ApiError,ago,dateTime,errorMessage,type Api} from '../../api';
 import {chatHref} from '../../chat-link';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
@@ -12,6 +12,24 @@ import {useResource} from '../../useResource';
 import {NavStateContext} from '../../use-nav-state';
 import {useUnsavedChanges} from '../../unsaved';
 import {all,scoped,useAssistantCapabilities} from './common';
+
+export const routinesPath='/api/assistant/routines?'+new URLSearchParams({scope:JSON.stringify({kind:'all'}),limit:'100'}).toString();
+
+/** Compact owner-readable scope. It summarizes the saved rule scope; it never
+ * widens or reinterprets it. */
+export function routineScopeSummary(scope:QueryScope):string{
+  const empty=scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
+  if(empty)return moteText('未选择资料');
+  const parts:string[]=[];
+  if(scope.kind==='all')parts.push(moteText('全部来源'));
+  else if(scope.sourceIds?.length)parts.push(moteText('来源')+' · '+scope.sourceIds.length);
+  else parts.push(moteText('已选资料'));
+  if(scope.evidenceIds?.length)parts.push(moteText('资料')+' · '+scope.evidenceIds.length);
+  if(scope.deviceId)parts.push(moteText('设备'));
+  if(scope.after)parts.push(moteText('开始时间')+' · '+dateTime(scope.after));
+  if(scope.before)parts.push(moteText('结束时间')+' · '+dateTime(scope.before));
+  return parts.join(' · ');
+}
 
 type Grouping='matter'|'person';
 type Draft={title:string;due:string};
@@ -44,12 +62,15 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const canReadMatters=can('http:GET:/api/assistant/matters');
   const canCreate=can('http:POST:/api/assistant/goals');
   const canEditMatters=can('http:POST:/api/assistant/matter-commands');
+  const canReadRoutines=can('http:GET:/api/assistant/routines');
+  const canEditRoutines=can('http:POST:/api/assistant/routines/:id');
   const revision=nav?nav.revisions.matters+':'+nav.revisions.commitments+':'+nav.revisions.cards:undefined;
   const goalsPath=scoped('/api/assistant/goals',all,{group:grouping,tz:Intl.DateTimeFormat().resolvedOptions().timeZone});
   const mattersPath=scoped('/api/assistant/matters',all,{limit:'100'});
   const read=useResource<unknown>(api,goalsPath,undefined,revision);
   const mattersRead=useResource<MatterPage>(api,canReadMatters?mattersPath:null,undefined,nav?.revisions.matters);
-  useForegroundResources(api,[goalsPath,canReadMatters?mattersPath:null]);
+  const routinesRead=useResource<{items:Routine[];nextCursor:string|null}>(api,canReadRoutines?routinesPath:null,undefined,revision);
+  useForegroundResources(api,[goalsPath,canReadMatters?mattersPath:null,canReadRoutines?routinesPath:null]);
   useEffect(()=>()=>{request.current?.abort();request.current=null;},[api]);
   const parsed=useMemo(()=>{
     if(read.data===undefined||read.error!==undefined)return undefined;
@@ -59,12 +80,13 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const matters=useMemo(()=>new Map((mattersRead.data?.items??[]).map(matter=>[matter.id,matter])),[mattersRead.data]);
   const view:GoalsView|undefined=parsed??undefined;
   const groups=useMemo(()=>view?.groups.filter(group=>itemCount(group)>0)??[],[view]);
+  const routines=routinesRead.data?.items??[];
   const total=groups.reduce((count,group)=>count+itemCount(group),0);
   const loading=read.loading&&read.data===undefined;
   const invalid=parsed===null;
   useUnsavedChanges(Boolean(addOpen&&(draft.title.trim()||draft.due)||edit));
 
-  const refresh=()=>resources(api).invalidate(key=>key.startsWith('/api/assistant/goals?')||key.startsWith('/api/assistant/matters?'));
+  const refresh=()=>resources(api).invalidate(key=>key.startsWith('/api/assistant/goals?')||key.startsWith('/api/assistant/matters?')||key===routinesPath||key.startsWith('/api/assistant/routines?'));
   const run=async(path:string,body:unknown,onSaved?:()=>void)=>{
     if(request.current)return false;
     const controller=new AbortController(),owner=api;
@@ -211,7 +233,7 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     {!loading&&!invalid&&read.error!==undefined&&read.data!==undefined&&<p className="goals-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
     {canReadMatters&&mattersRead.error!==undefined&&<p className="goals-partial" role="status">{moteText('事项状态暂不可用')}</p>}
-    {!loading&&!invalid&&view&&total===0&&<p className="goals-empty">{moteText('没有待办')}</p>}
+    {!loading&&!invalid&&view&&total===0&&routines.length===0&&<p className="goals-empty">{moteText('没有待办')}</p>}
     {!loading&&!invalid&&view&&total>0&&<div className="goals-groups" data-grouping={grouping}>{groups.map(group=><article className="goals-group" data-group={groupId(group)} key={groupId(group)}>
       {head(group)}{body(group)}
       {edit&&group.key.kind==='matter'&&edit.matterId===group.key.id&&<form className="goals-edit" onSubmit={event=>{event.preventDefault();const matter=matters.get(edit.matterId);if(matter)saveMatter(matter);}}>
@@ -222,6 +244,22 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
         </div>
       </form>}
     </article>)}</div>}
+    {canReadRoutines&&(routines.length>0||routinesRead.error!==undefined)&&<section className="goals-group goals-routines" aria-label={moteText('例行')}>
+      <header className="goals-group-head">
+        <h2 className="goals-group-title">{moteText('例行')}</h2>
+        {routines.length>0&&<span className="goals-count">{moteText('{0} 件',routines.length)}</span>}
+      </header>
+      {routinesRead.error!==undefined&&<p className="goals-error" role="alert">{errorMessage(routinesRead.error)}
+        <button type="button" className="text-button" onClick={routinesRead.refresh}>{moteText('重试')}</button></p>}
+      <div className="goals-routines-list">{routines.map(rule=><article className="goals-routine-row" key={rule.id} data-routine-id={rule.id} data-next-run={rule.nextDue??''} data-scope-kind={rule.scope.kind} data-routine-state={rule.enabled?'enabled':'disabled'}>
+        <span className="goals-routine-icon"><Clock size={18} aria-hidden="true"/></span>
+        <div className="goals-routine-main">
+          <strong>{rule.goal}</strong>
+          <small>{rule.nextDue?moteText('下次到期')+' · '+dateTime(rule.nextDue,{timeZone:rule.schedule.timeZone,dateStyle:'medium',timeStyle:'short',hour12:false}):moteText('已暂停')}{' · '}{routineScopeSummary(rule.scope)}</small>
+        </div>
+        {canEditRoutines&&<button type="button" role="switch" className="goals-routine-switch" aria-checked={rule.enabled} aria-label={rule.goal} disabled={busy} onClick={()=>void run('/api/assistant/routines/'+encodeURIComponent(rule.id),{expectedRevision:rule.revision,enabled:!rule.enabled})}/>}
+      </article>)}</div>
+    </section>}
     {addOpen&&<ActionDialog title={moteText('添加目标')} busy={busy} onClose={()=>{if(!busy){setAddOpen(false);setCommandError('');}}}>
       <form onSubmit={event=>{event.preventDefault();void add();}}>
         <label>{moteText('要做什么')}<input autoFocus required maxLength={80} value={draft.title} disabled={busy} onChange={event=>setDraft({...draft,title:event.target.value})}/></label>
@@ -290,6 +328,18 @@ a.goals-group-title:hover { text-decoration:underline; text-underline-offset:4px
 .goals-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; color:var(--mote-danger); font-size:var(--mote-font-row); }
 .goals-partial { margin:8px 0; color:var(--mote-muted); font-size:var(--mote-font-meta); }
 .goals-empty { margin:48px 0; color:var(--mote-muted); font-size:var(--mote-font-row); }
+.goals-routines { margin-top:16px; }
+.goals-routines-list { display:flex; flex-direction:column; margin-top:10px; }
+.goals-routine-row { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--mote-hair); }
+.goals-routine-icon { display:flex; justify-content:center; color:var(--mote-muted); }
+.goals-routine-main { min-width:0; }
+.goals-routine-main strong { display:block; font-size:var(--mote-font-body); overflow-wrap:anywhere; }
+.goals-routine-main small { display:block; margin-top:4px; color:var(--mote-muted); font-size:var(--mote-font-meta); line-height:1.6; }
+.goals-routine-switch { position:relative; flex:none; width:44px; height:26px; padding:0; border:0; border-radius:999px; background:var(--mote-hair); cursor:pointer; }
+.goals-routine-switch[aria-checked=true] { background:var(--mote-accent); }
+.goals-routine-switch::after { content:""; position:absolute; top:3px; left:3px; width:20px; height:20px; border-radius:999px; background:var(--mote-surface); transition:transform var(--mote-motion-feedback) var(--mote-motion-settle); }
+.goals-routine-switch[aria-checked=true]::after { transform:translateX(18px); }
+.goals-routine-switch:disabled { opacity:.5; cursor:default; }
 @media (max-width:640px) {
   .goals-heading { align-items:flex-start; flex-direction:column; gap:12px; }
   .goals-heading-actions { width:100%; justify-content:space-between; }

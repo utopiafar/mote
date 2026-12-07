@@ -152,3 +152,57 @@ test('AI access tokens are projected as removable AI access cards',async t=>{
   assert.deepEqual(item?.actions,['remove']);assert.deepEqual(item?.jobs,[]);assert.deepEqual(item?.tools,[]);
   assert.equal(item?.id,minted.json().credential.id);
 });
+
+test('connected Mac and paired Android devices project with attached local sources and disappear when revoked',async t=>{
+  const {app,sources,store,connections,services}=await fixture(t);
+  const initialRevision=(await services()).revision;
+  const beat=await app.inject({method:'POST',url:'/api/devices/heartbeat',headers,payload:{
+    deviceId:'generated-mac-studio',deviceName:'Generated Mac Studio',platform:'macos',status:'capturing',queueDepth:2,
+    sync:{mode:'realtime',state:'idle',intervalMinutes:15,batchSize:50,pendingRecords:2},
+  }});
+  assert.equal(beat.statusCode,200,beat.body);
+  sources.register({id:'generated-mac-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-mac-studio',platform:'macos',retention:'archive',enabled:true});
+  sources.register({id:'generated-mac-files',name:'Generated Local Files',kind:'local-files',deviceId:'generated-mac-studio',platform:'macos',retention:'reference',enabled:false});
+
+  const invite=connections.invite({serverUrl:'https://synthetic.invalid',label:'Generated Android Phone'},'collector');
+  const redeemed=await connections.redeem({code:invite.invitation.code,deviceId:'generated-phone-1',deviceName:'Generated Phone',platform:'android'});
+  const phoneBeat=await app.inject({method:'POST',url:'/api/devices/heartbeat',headers:{authorization:`Bearer ${redeemed.token}`,'x-mote-ingress-version':'2'},payload:{
+    deviceId:'generated-phone-1',deviceName:'Generated Phone',platform:'android',status:'paused',queueDepth:0,
+    sync:{mode:'interval',state:'idle',intervalMinutes:15,batchSize:50,pendingRecords:0},
+  }});
+  assert.equal(phoneBeat.statusCode,200,phoneBeat.body);
+
+  const view=await services();
+  assert.notEqual(view.revision,initialRevision);
+  assert.equal(view.devices?.length,2);
+  const [mac,phone]=view.devices!;
+  assert.equal(mac!.id,'generated-mac-studio');
+  assert.equal(mac!.platform,'macos');
+  assert.equal(mac!.state,'online');
+  assert.equal(mac!.syncMode,'realtime');
+  assert.equal(mac!.queueDepth,2);
+  assert.ok(mac!.lastSeenAt);
+  assert.deepEqual(mac!.connectionIds,[]);
+  assert.deepEqual(mac!.sources.map(s=>[s.id,s.kind,s.enabled]),[
+    ['generated-mac-coding','coding-agent',true],
+    ['generated-mac-files','local-files',false],
+  ]);
+
+  assert.equal(phone!.id,'generated-phone-1');
+  assert.equal(phone!.platform,'android');
+  assert.equal(phone!.state,'paused');
+  assert.deepEqual(phone!.connectionIds,[redeemed.credentialId]);
+
+  // Simulate stale heartbeat on Mac (>30m old for 15m interval) -> offline.
+  const staleAt=new Date(Date.now()-3*60*60_000).toISOString();
+  const row=store.db.prepare('SELECT json FROM devices WHERE id=?').get('generated-mac-studio') as {json:string};
+  const parsed=JSON.parse(row.json);
+  parsed.lastSeenAt=staleAt;
+  store.db.prepare('UPDATE devices SET json=? WHERE id=?').run(JSON.stringify(parsed),'generated-mac-studio');
+  assert.equal((await services()).devices?.find(d=>d.id==='generated-mac-studio')?.state,'offline');
+
+  // Revoking the paired phone credential removes it from connected devices even though its device row stays in history.
+  const revoked=await app.inject({method:'DELETE',url:'/api/connections/'+encodeURIComponent(redeemed.credentialId),headers});
+  assert.equal(revoked.statusCode,200,revoked.body);
+  assert.deepEqual((await services()).devices?.map(d=>d.id),['generated-mac-studio']);
+});

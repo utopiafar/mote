@@ -1,4 +1,4 @@
-export type NavItemId = 'chat'|'feed'|'ideas'|'goals'|'library'|'memory'|'skills'|'connections'|'settings';
+export type NavItemId = 'chat'|'feed'|'ideas'|'goals'|'library'|'memory'|'connections'|'settings';
 export type NavGroup = 'daily'|'manage';
 export type NavItem = {
   id: NavItemId;
@@ -17,9 +17,8 @@ export const officialNavigation: readonly NavItem[] = [
   {id: 'goals', label: '目标', group: 'daily', order: 40, icon: 'square-check', packageId: 'mote.assistant'},
   {id: 'library', label: '资料库', group: 'daily', order: 50, icon: 'layout-grid', packageId: 'mote.library'},
   {id: 'memory', label: '记忆', group: 'manage', order: 10, icon: 'brain', packageId: 'mote.assistant'},
-  {id: 'skills', label: '扩展', group: 'manage', order: 20, icon: 'puzzle', packageId: 'mote.features'},
-  {id: 'connections', label: '连接', group: 'manage', order: 30, icon: 'plug', packageId: 'mote.connections', badge: 'connections'},
-  {id: 'settings', label: '设置', group: 'manage', order: 40, icon: 'sliders-horizontal', packageId: 'mote.system'},
+  {id: 'connections', label: '连接', group: 'manage', order: 20, icon: 'plug', packageId: 'mote.connections', badge: 'connections'},
+  {id: 'settings', label: '设置', group: 'manage', order: 30, icon: 'sliders-horizontal', packageId: 'mote.system'},
 ];
 
 export type PinnedNavPage = {pageId: string; label: string; packageId: string};

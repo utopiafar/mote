@@ -53,7 +53,7 @@ class NativeAdministrationPluginTest {
 
     /** AN5-01: the "m" pages keep the current bottom tab and return to it. */
     @Test fun manageDestinationsKeepTheCurrentTabAndReturnToIt() {
-        assertEquals(listOf("memory", "skills", "connections", "settings"), ManageDestination.entries.map { it.navId })
+        assertEquals(listOf("memory", "connections", "settings"), ManageDestination.entries.map { it.navId })
         assertEquals("SERVICES", ManageDestination.CONNECTIONS.page)
         for (destination in ManageDestination.entries) {
             assertNull("a manage page never selects a bottom tab", MoteNavigation.tabId(destination.page))

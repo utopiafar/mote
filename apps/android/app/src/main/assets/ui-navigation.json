@@ -51,18 +51,10 @@
       "packageId": "mote.assistant"
     },
     {
-      "id": "skills",
-      "label": "扩展",
-      "group": "manage",
-      "order": 20,
-      "icon": "puzzle",
-      "packageId": "mote.features"
-    },
-    {
       "id": "connections",
       "label": "连接",
       "group": "manage",
-      "order": 30,
+      "order": 20,
       "icon": "plug",
       "packageId": "mote.connections",
       "badge": "connections"
@@ -71,7 +63,7 @@
       "id": "settings",
       "label": "设置",
       "group": "manage",
-      "order": 40,
+      "order": 30,
       "icon": "sliders-horizontal",
       "packageId": "mote.system"
     }

@@ -12,7 +12,7 @@ const bundled = new Map([
   ['google-calendar', {connector: 'google', settings: () => pageHash('connections', {setup: 'google'})}],
   ['lark', {connector: 'lark', settings: () => pageHash('lark')}],
   ...['feishu-recordings', 'dingtalk-recordings'].map(id => [id, {
-    connector: id, settings: () => pageHash('library', {recordings: id}),
+    connector: id, settings: () => pageHash('connections', {recordings: id.slice(0, -'-recordings'.length)}),
   }] as const),
 ]);
 const installed = new Map<string, {connector: string; packageId: string}>(

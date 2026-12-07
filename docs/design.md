@@ -32,7 +32,7 @@ Use the shared timing in [the token generator](../scripts/generate-design-tokens
 
 ### Navigation
 
-Put Chat, Feed, Ideas, Goals and Library in that order among daily entries. Group Memory, Extensions, Connections and Settings together as management entries. Web and the Mac main window use a sidebar. Android keeps the five daily entries along the bottom and puts management in the `m` menu. Start in Chat. Keep search and actions close to the content they affect.
+Put Chat, Feed, Ideas, Goals and Library in that order among daily entries. Group Memory, Connections and Settings together as management entries; keep Connections for devices, external services and AI access, Goals for recurring routines alongside commitments and todos, and Settings for plugins and extensions. Web and the Mac main window use a sidebar. Android keeps the five daily entries along the bottom and puts management in the `m` menu. Start in Chat. Keep search and actions close to the content they affect.
 
 For the MVP, Android keeps common media reading, playback and text correction native. Advanced speaker review, original comparison and model preparation use lightweight entries to the same Central's Web, retaining the selected object and authorization. This is the intended boundary; current entry coverage is in [Architecture](architecture.md).
 

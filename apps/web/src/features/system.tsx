@@ -2,7 +2,7 @@ import {WebPreferences} from './WebPreferences';
 import { moteText, getLanguagePreference } from '@mote/shared/i18n';
 import {pageHash} from '@mote/shared';
 import React, {useSyncExternalStore} from "react";
-import {BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
+import {BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Puzzle, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
 import type {ServerConfiguration} from '@mote/shared';
 import {bytes} from '../api';
 import {webAppearance} from '../appearance';
@@ -37,6 +37,7 @@ export function SettingsDirectory({api,status,onPage}:PageProps) {
     [
       {icon:Settings2,label:moteText('模型'),value:status?status.agent.configured?moteText('已配置'):moteText('未配置'):'',page:'settings'},
       {icon:Play,label:moteText('后台处理'),value:background,hash:pageHash('models',{category:'processing'})},
+      {icon:Puzzle,label:moteText('插件与扩展'),page:'extensions'},
     ],
     [
       {icon:Palette,label:moteText('外观'),value:moteText(appearanceLabels[preference]),page:'localPreferences'},
@@ -52,7 +53,7 @@ export function SettingsDirectory({api,status,onPage}:PageProps) {
       {icon:Info,label:moteText('关于与更新'),value:typeof __MOTE_WEB_VERSION__==='string'?__MOTE_WEB_VERSION__:packageVersion,page:'help'},
     ],
   ];
-  const known=new Set(['about','settings','localPreferences','notifications','vault','usage','usageStatistics','developer','help','ask','actions','activity','processing','search','coding','statistics','agentView']);
+  const known=new Set(['about','settings','extensions','localPreferences','notifications','vault','usage','usageStatistics','developer','help','ask','actions','activity','processing','search','coding','statistics','agentView']);
   const extra=webFeatures.pages().filter(entry=>(entry.section==='system'||!entry.section)&&!known.has(entry.id)&&!assistantEntrypoints.some(value=>value.pageId===entry.id));
   const row=({icon:Icon,label,value,page,hash}:SettingsRow)=><button key={label} type="button" className="processing-entry-row" onClick={()=>{if(hash)window.location.hash=hash;else if(page)onPage(page);}}><span className="model-profile-symbol"><Icon size={18}/></span><span><strong>{label}</strong></span>{value&&<span className="processing-current">{value}</span>}<ChevronRight size={15}/></button>;
   const detailRow=(id:string,label:string,description:string,href?:string)=>{

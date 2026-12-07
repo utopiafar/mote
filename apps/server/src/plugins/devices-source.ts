@@ -55,7 +55,7 @@ const unavailable=()=>new StoreError('Devices source is unavailable',503);
 // Android sends an independent heartbeat every 15 minutes, even when its
 // configured upload interval is shorter. Allow two expected intervals before
 // reporting a lack of contact; upload receipts also advance lastSeenAt.
-function contactLost(device:DeviceRecord,now:number):boolean{
+export function deviceContactLost(device:DeviceRecord,now:number):boolean{
   const sync=device.sync;
   if(!sync||sync.mode==='manual')return false;
   const lastSeen=Date.parse(device.lastSeenAt);
@@ -103,7 +103,7 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
       const requestPin=pin(request);reading();
       const items=devices.devices(),now=Date.now();
       reading();authority.requests.assertCurrent(requestPin);
-      return sendConditionalJson(request,reply,{items,disconnectedDeviceIds:items.filter(device=>contactLost(device,now)).map(device=>device.deviceId)});
+      return sendConditionalJson(request,reply,{items,disconnectedDeviceIds:items.filter(device=>deviceContactLost(device,now)).map(device=>device.deviceId)});
     });
     // Owner-only through the host's default-deny collector allowlist. This module
     // never loosens it: no collector/MCP route is registered for first data.
