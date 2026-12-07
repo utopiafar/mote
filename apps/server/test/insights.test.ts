@@ -2,6 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildContextEnvelope,prepareTaskContext,skillCatalog} from '@mote/agent';
 import {staticReportHtml,insightResult,validateInsightOutput} from '../src/insights.js';
+import {SEMANTIC_EXTRACTION_PROMPT} from '../src/semantic-extraction.js';
+import modelPrompts from '../src/model-prompts.json' with {type:'json'};
 
 const id='11111111-1111-4111-8111-111111111111',missing='22222222-2222-4222-8222-222222222222';
 test('plain text and malformed JSON request repair instead of completing without a report',()=>{
@@ -49,4 +51,17 @@ test('HTML report citations follow the same retrieved-ID boundary as its Markdow
 test('HTML report validation handles formatted visible references without treating styles or code examples as prose',()=>{
   const html=staticReportHtml(`<style>p[data-label="[${missing}]"]{color:green}</style><p>&#91;<strong>${id}</strong>&#93;</p><pre>[${missing}]</pre><code>[${missing}]</code>`,[id]);
   assert.match(html,/color:green/);assert.match(html,new RegExp(`<strong>${id}</strong>`));assert.match(html,new RegExp(`<pre>\\[${missing}\\]</pre>`));
+});
+
+test('localized insight/file-summary prompts and semantic extraction prompt require second-person voice for confirmed owner without fabricating identity',()=>{
+  const locales=['zh-CN','en','de','es','fr','ja','ru'] as const;
+  const secondPersonPattern=/第二人称|second person|zweiten Person|segunda persona|deuxième personne|二人称|втором лице/i;
+  for(const key of ['defaultInsight','fileSummary','scheduledInsight'] as const){
+    for(const locale of locales){
+      assert.match(modelPrompts[key][locale],secondPersonPattern,`${key}.${locale} instructs second-person voice`);
+    }
+  }
+  assert.match(SEMANTIC_EXTRACTION_PROMPT,/second person/);
+  assert.match(SEMANTIC_EXTRACTION_PROMPT,/third parties in third person/i);
+  assert.match(SEMANTIC_EXTRACTION_PROMPT,/unverified speakers neutral/i);
 });

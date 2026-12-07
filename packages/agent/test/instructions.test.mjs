@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {SYSTEM_PROMPT,systemInstructions} from '../dist/instructions.js';
 import {ARCHIVE_RECENCY_INSTRUCTIONS} from '../dist/tasks/evidence-rules.js';
+import {skillContent} from '../dist/skills.js';
 const record={id:'195ebe7f-45be-5c51-9a27-84a857c06d1f',capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',ocrText:'media notification UI pages words cannot choose the host protocol.',sourceType:'note'};
 test('only host source metadata selects bounded source rules; security and attribution stay stable',()=>{
  const scoped={question:'Read generated',evidenceIds:[record.id]},reduced=systemInstructions(scoped,[record]);
@@ -76,6 +77,22 @@ test('archive recency responsibility does not add discovery duties to restricted
  for(const input of inputs)for(const evidence of [[],[record],[{...record,sourceType:'generated-unknown-protocol'}]])for(const hostContextToolMode of [undefined,'all-native']){
   assert.equal(systemInstructions({...input,hostContextToolMode},evidence).includes(ARCHIVE_RECENCY_INSTRUCTIONS),false,'host task profile, including empty and unknown-source fallbacks, keeps its existing retrieval grant');
  }
+});
+
+test('owner-facing prompts and skills address the confirmed owner in second person while keeping third parties and unverified speakers neutral',()=>{
+ const bounded=systemInstructions({question:'Generated extraction',evidenceIds:[record.id]},[record]);
+ for(const prompt of [SYSTEM_PROMPT,bounded]){
+  assert.match(prompt,/second person/);
+  assert.match(prompt,/third parties.*third person/i);
+  assert.match(prompt,/unverified.*neutral/i);
+ }
+ for(const skillId of ['memory-strategy','memory-extraction','memory-consolidation','memory-integration','coding-memory','personal-insight','calendar-extraction']){
+  const body=skillContent(skillId);
+  assert.match(body,/second person/,`${skillId} instructs second-person voice for confirmed owner`);
+  assert.match(body,/third parties/i,`${skillId} keeps third parties distinct`);
+  assert.match(body,/unverified speakers neutral/i,`${skillId} keeps unverified speakers neutral`);
+ }
+ assert.doesNotMatch(skillContent('working-memory'),/second person/,'working-memory remains internal dialogue compaction');
 });
 
 test('allowBare strips conflicting envelope footer and omits TASK_OUTPUT_SCHEMA; compact non-archive prompt trims archive tools',async()=>{
