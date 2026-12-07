@@ -323,9 +323,11 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
     const cardsBefore = overviewCards();
     assert.equal(cardsBefore.includes('official-notion'), false, 'Notion has no connection service card before install');
 
-    // Back to the landing Skills page, then use its Add surface to install Notion.
-    await ui.click(ui.d.querySelector('[data-nav-item="skills"]')!);
-    await ui.until(() => Boolean(ui.d.querySelector('.skills-page')), 'skills landing page again');
+    // Open Settings -> 插件与扩展, then use its Add surface to install Notion.
+    await ui.click(ui.d.querySelector('[data-nav-item="settings"]')!);
+    await ui.until(() => Boolean(ui.d.querySelector('.final-settings-directory')), 'settings landing page');
+    await ui.click(ui.button('插件与扩展', ui.d.querySelector('.final-settings-directory')!));
+    await ui.until(() => Boolean(ui.d.querySelector('.skills-page')), 'plugins and extensions page again');
     await ui.click(ui.button('添加', ui.d.querySelector('.skills-page')!));
     await ui.until(() => Boolean(ui.d.querySelector('.plugin-official-catalog')), 'official plugin catalog');
     const notionEntry = [...ui.d.querySelectorAll('.plugin-official-catalog article')]

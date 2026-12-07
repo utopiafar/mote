@@ -11,9 +11,10 @@ const syncModes = {
     manual: '手动同步',
 } as const;
 
-export function DeviceSettings({ api, report, connectionIds, onRevoked }: {
+export function DeviceSettings({ api, report, syncMode, connectionIds, onRevoked }: {
     api: Api;
     report?: Device;
+    syncMode?: NonNullable<Device['sync']>['mode'];
     connectionIds: readonly string[];
     onRevoked: () => void;
 }) {
@@ -40,7 +41,7 @@ export function DeviceSettings({ api, report, connectionIds, onRevoked }: {
         } catch {
             if (!controller.signal.aborted) setFailed(true);
         } finally {
-            resources(api).invalidate(key => key === '/api/connections');
+            resources(api).invalidate(key => key === '/api/connections' || key === '/api/connections/services');
             request.current = null;
             if (!controller.signal.aborted) {
                 setRemoving(false);
@@ -49,10 +50,11 @@ export function DeviceSettings({ api, report, connectionIds, onRevoked }: {
         }
     }
 
+    const mode = report?.sync?.mode ?? syncMode;
     return <div className="device-settings">
         <dl>
             <dt>{moteText('同步方式')}</dt>
-            <dd>{report?.sync ? moteText(syncModes[report.sync.mode]) : moteText('未上报')}</dd>
+            <dd>{mode ? moteText(syncModes[mode]) : moteText('未上报')}</dd>
         </dl>
         <p className="field-note">{moteText('在设备上暂停采集或更改同步方式。')}</p>
         {failed && <p className="notice error" role="alert">{moteText('操作失败')}</p>}

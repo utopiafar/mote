@@ -125,7 +125,7 @@ class MainActivity : MoteActivity() {
     private var draftGeneration = 0
     private enum class Page(private val titleKey: String, val parent: String? = null) {
         OVERVIEW("首页"), MANAGE("我的 Mote", "OVERVIEW"), LIBRARY("资料库"), ASK("问一问"),
-        FEED("动态"), IDEAS("点子"), GOALS("目标"), MEMORY("记忆"), SKILLS("扩展"),
+        FEED("动态"), IDEAS("点子"), GOALS("目标"), MEMORY("记忆"),
         SERVICES("连接"),
         ACTIVITY("活动", "MANAGE"), NOTES("记录", "LIBRARY"), SOURCES("采集与同步", "MANAGE"), SETTINGS("设置"),
         CONNECTION("连接与设备", "SETTINGS"), CAPTURE("采集与存储", "SETTINGS"),
@@ -138,7 +138,7 @@ class MainActivity : MoteActivity() {
         val title get() = MoteI18n.text(titleKey)
         fun belongsToSettings(): Boolean = this == SETTINGS || parent?.let { valueOf(it).belongsToSettings() } == true
     }
-    private val centralTabPages = listOf(Page.FEED, Page.IDEAS, Page.GOALS, Page.MEMORY, Page.SKILLS)
+    private val centralTabPages = listOf(Page.FEED, Page.IDEAS, Page.GOALS, Page.MEMORY)
     private val dailyTabPages = setOf(Page.ASK, Page.FEED, Page.IDEAS, Page.GOALS, Page.LIBRARY)
     private val placeholderTabs = mutableSetOf<Page>()
     private var logExportHours = 24
@@ -396,7 +396,6 @@ class MainActivity : MoteActivity() {
         MoteManageMenu(this) { item ->
             when (ManageDestination.forNavId(item.id)) {
                 ManageDestination.MEMORY -> showPage(Page.MEMORY)
-                ManageDestination.SKILLS -> showPage(Page.SKILLS)
                 ManageDestination.CONNECTIONS -> showPage(Page.SERVICES)
                 ManageDestination.SETTINGS -> showPage(Page.SETTINGS)
                 null -> Unit
@@ -2228,7 +2227,6 @@ class MainActivity : MoteActivity() {
                 Page.IDEAS -> ensureTabPage(Page.IDEAS, AssistantPlugin.IDEAS_ROUTE)
                 Page.GOALS -> ensureTabPage(Page.GOALS, AssistantPlugin.GOALS_ROUTE)
                 Page.MEMORY -> ensureCentralTab(Page.MEMORY, "memories")
-                Page.SKILLS -> ensureCentralTab(Page.SKILLS, "plugins")
                 Page.SERVICES -> buildConnectionServices()
                 Page.ACTIVITY -> {
                     val central = CentralContent(this, activityState, initialPage = "activity", openLocalPage = { next -> showPage(Page.valueOf(next), connectionEntryOrigin = if (next == "CONNECTION") ConnectionOrigin.LOCAL_ACTIVITY else null) })
@@ -2274,7 +2272,7 @@ class MainActivity : MoteActivity() {
             }
         }
         tabCentrals[page] = central
-        if (page == Page.MEMORY || page == Page.SKILLS) central.rootBack = { showLastTab(); true }
+        if (page == Page.MEMORY) central.rootBack = { showLastTab(); true }
         installManageAction(central)
         central.root.visibility = View.GONE
         central.root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS

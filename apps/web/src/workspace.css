@@ -2201,9 +2201,18 @@
 }
 
 .connection-card h2,
-.connection-ai h2 {
+.connection-ai h2,
+.connection-section-head h2 {
   font-size: var(--mote-font-section);
   font-weight: 600;
+}
+
+.connection-section + .connection-section {
+  margin-top: 22px;
+}
+
+.connection-section-head {
+  margin-bottom: 10px;
 }
 
 .connection-service-name,
@@ -2247,13 +2256,15 @@
   background: var(--mote-surface-sunken);
 }
 
-.connection-status[data-state='connected'] {
+.connection-status[data-state='connected'],
+.connection-status[data-state='online'] {
   background: var(--mote-success-tint);
   color: var(--mote-success);
 }
 
 .connection-status[data-state='reauth'],
-.connection-status[data-state='error'] {
+.connection-status[data-state='error'],
+.connection-status[data-state='offline'] {
   background: var(--mote-warning-tint);
   color: var(--mote-warning);
 }

@@ -13,17 +13,17 @@ const allEnabled = () => ({
 });
 const ids = items => items.map(item => item.id ?? item.pageId);
 const dailyIds = ['chat', 'feed', 'ideas', 'goals', 'library'];
-const manageIds = ['memory', 'skills', 'connections', 'settings'];
+const manageIds = ['memory', 'connections', 'settings'];
 const root = new URL('../../../', import.meta.url);
 const assets = new URL('apps/android/app/src/main/assets/', root);
 const readAsset = name => JSON.parse(readFileSync(new URL(name, assets), 'utf8'));
 
-test('NV1-01 groups and orders all nine official items', () => {
+test('NV1-01 groups and orders all eight official items', () => {
   const {daily, manage} = navigationFor(allEnabled());
   assert.deepEqual(ids(daily), dailyIds);
   assert.deepEqual(ids(manage), manageIds);
   assert.deepEqual(daily.map(item => item.label), ['聊天', '动态', '点子', '目标', '资料库']);
-  assert.deepEqual(manage.map(item => item.label), ['记忆', '扩展', '连接', '设置']);
+  assert.deepEqual(manage.map(item => item.label), ['记忆', '连接', '设置']);
 });
 
 test('NV1-02 hides all entries of a disabled package', () => {
@@ -31,7 +31,7 @@ test('NV1-02 hides all entries of a disabled package', () => {
   input.enabledPackages.delete('mote.assistant');
   const {daily, manage} = navigationFor(input);
   assert.deepEqual(ids(daily), ['chat', 'library']);
-  assert.deepEqual(ids(manage), ['skills', 'connections', 'settings']);
+  assert.deepEqual(ids(manage), ['connections', 'settings']);
 });
 
 test('NV1-03 omits an unregistered page from its group', () => {
@@ -71,7 +71,7 @@ test('NV1-08 the generated Android navigation matches the shared table', () => {
   assert.deepEqual(readAsset('ui-navigation.json'), {schemaVersion: 1, items: officialNavigation});
 });
 
-test('NV1-09 all six catalogs translate the nine official labels', () => {
+test('NV1-09 all six catalogs translate the eight official labels', () => {
   for (const locale of ['en', 'ja', 'fr', 'de', 'es', 'ru']) {
     const catalog = catalogs[locale];
     for (const {label} of officialNavigation) {

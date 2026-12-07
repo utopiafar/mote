@@ -18,6 +18,7 @@ import {ask} from '../src/plugins/ask/plugin';
 import {pluginContributions} from '../src/plugins/default-inventory';
 import {connections, sources} from '../src/plugins/sources/plugin';
 import {ConnectionsPage} from '../src/plugins/sources/ConnectionsPage';
+import {BundledConnector} from '../src/plugins/sources/BundledConnector';
 import {connectionTarget} from '../src/plugins/sources/connection-services';
 import {resources} from '../src/resource-cache';
 import {useHashChoice} from '../src/useHashChoice';
@@ -145,7 +146,7 @@ test('CN3-01 CN1 revision replaces expired authorization actions and NV2 lights 
   assert.equal(badge(), null);
   assert.equal(readPage('#/connections/access/agent'), 'agentView');
   assert.equal(readPage('#/agent?tab=input'), 'agentView');
-  assert.equal(webFeatures.page('deviceConnections')?.section, 'library');
+  assert.equal(webFeatures.page('deviceConnections')?.section, 'connections');
 
   await act(async () => find<HTMLButtonElement>(card(), '[data-action=dry-run]').click());
   await until(() => Boolean(card().querySelector('p[role=status]')));
@@ -362,4 +363,143 @@ test('the empty state offers New, and failures withdraw stale service cards and 
     assert.equal(page.getAttribute('data-state'), state);
     assert.equal(page.querySelector('[data-service-id]'), null);
   }
+});
+
+test('connected devices render under 我的设备 with local Mac shortcut, attached sources, and DeviceSheet revocation', async t => {
+  const {api, node} = await central(t);
+  await installPages(t);
+  const macId = 'generated-mac-studio';
+  await api.request('/api/devices/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId: macId, deviceName: 'Generated Mac Studio', platform: 'macos', status: 'capturing', queueDepth: 3,
+      sync: {mode: 'realtime', state: 'idle', intervalMinutes: 15, batchSize: 50, pendingRecords: 3},
+    }),
+  });
+  node.sources.register({id: 'generated-mac-coding', name: 'Coding Agent', kind: 'coding-agent', deviceId: macId, platform: 'macos', retention: 'archive', enabled: true});
+
+  const invite = node.connections.invite({serverUrl: 'https://generated.invalid', label: 'Generated Android Phone'}, 'collector');
+  const redeemed = await node.connections.redeem({code: invite.invitation.code, deviceId: 'generated-phone', deviceName: 'Generated Phone', platform: 'android'});
+  await api.request('/api/devices/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId: 'generated-phone', deviceName: 'Generated Phone', platform: 'android', status: 'paused', queueDepth: 0,
+      sync: {mode: 'interval', state: 'idle', intervalMinutes: 15, batchSize: 50, pendingRecords: 0},
+    }),
+  });
+
+  const {window, document, render} = await dom(t);
+  let openedLocal = 0;
+  window.moteDesktop = {deviceId: macId, openLocalWindow: () => {openedLocal++;}};
+  t.after(() => {delete window.moteDesktop;});
+
+  await render(React.createElement(ConnectionsPage, {api}));
+  await until(() => Boolean(document.querySelector(`[data-device-id="${macId}"]`)) && Boolean(document.querySelector('[data-device-id="generated-phone"]')));
+  const macCard = find(document, `[data-device-id="${macId}"]`);
+  assert.equal(macCard.getAttribute('data-state'), 'online');
+  assert.equal(macCard.getAttribute('data-local-device'), macId);
+  assert.match(macCard.textContent!, /这台 Mac/);
+  assert.match(macCard.textContent!, /Generated Mac Studio/);
+  assert.match(macCard.textContent!, /待同步 3 条/);
+  assert.match(macCard.textContent!, /编码 Agent 对话/);
+  await act(async () => find<HTMLButtonElement>(macCard, '[data-action="local-window"]').click());
+  assert.equal(openedLocal, 1);
+
+  const phoneCard = find(document, '[data-device-id="generated-phone"]');
+  assert.equal(phoneCard.getAttribute('data-state'), 'paused');
+  assert.ok(document.querySelector('a[href="#/connections/pair"]'));
+  await act(async () => find<HTMLButtonElement>(phoneCard, '[data-action="settings"]').click());
+  const dialog = find(document, '[role=dialog]');
+  assert.match(dialog.textContent!, /定时同步/);
+  await act(async () => button(dialog, '移除设备').click());
+  await act(async () => button(dialog, '确认移除').click());
+  await until(() => document.querySelector('[data-device-id="generated-phone"]') === null);
+  assert.ok(!node.connections.authenticate('Bearer ' + redeemed.token));
+});
+
+test('recording connector settings route stays in Connections with normalized provider id', () => {
+  const service: ServiceItem = {
+    id: 'feishu-recordings', name: 'Feishu Minutes', kind: 'service', state: 'connected',
+    jobs: [], tools: [], actions: ['sync', 'dry-run', 'pause', 'remove'],
+  };
+  const target = connectionTarget(service, []);
+  assert.equal(target?.settings, pageHash('connections', {recordings: 'feishu'}));
+});
+
+test('foreground polling transitions a silent device from online to offline without revision changes, and skips when hidden', async t => {
+  const {document, render} = await dom(t);
+  let hidden = true;
+  Object.defineProperty(document, 'hidden', {get: () => hidden, configurable: true});
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
+  t.after(() => t.mock.timers.reset());
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  let deviceState: 'online' | 'offline' = 'online';
+  let reads = 0;
+  const api = {request: async (path: string) => {
+    if (path === servicesPath) {
+      reads++;
+      return {
+        revision: 'generated-device-' + deviceState,
+        services: [],
+        devices: [{
+          id: 'generated-mac', name: 'Generated Mac', platform: 'macos', state: deviceState,
+          lastSeenAt: '2026-11-20T10:00:00Z', syncMode: 'batch', connectionIds: [], sources: [],
+        }],
+      };
+    }
+    if (path === '/api/sources') return {items: []};
+    if (path === '/api/plugins') return {revision: 1, installation: {supported: false, runtime: 'host', restartRequired: false}, packages: [], instances: [], catalog: [], sourceContributions: []};
+    throw new Error('Unexpected request ' + path);
+  }} as Api;
+
+  await render(React.createElement(ConnectionsPage, {api}));
+  await act(async () => {await flush(); await flush();});
+  assert.equal(find(document, '[data-device-id="generated-mac"]').getAttribute('data-state'), 'online');
+  const initialReads = reads;
+
+  // DeviceSheet displays authoritative batch sync mode without inventing telemetry.
+  await act(async () => find<HTMLButtonElement>(document, '[data-device-id="generated-mac"] [data-action="settings"]').click());
+  assert.match(find(document, '[role=dialog]').textContent!, /批量同步/);
+  await act(async () => find<HTMLButtonElement>(document, '[role=dialog] button[aria-label="关闭"]').click());
+
+  // While hidden, 30s tick must not poll.
+  deviceState = 'offline';
+  await act(async () => {t.mock.timers.tick(30_000); await flush();});
+  assert.equal(reads, initialReads);
+  assert.equal(find(document, '[data-device-id="generated-mac"]').getAttribute('data-state'), 'online');
+
+  // Once visible in foreground, 30s tick revalidates and transitions online -> offline.
+  hidden = false;
+  await act(async () => {t.mock.timers.tick(30_000); await flush(); await flush();});
+  assert.ok(reads > initialReads);
+  assert.equal(find(document, '[data-device-id="generated-mac"]').getAttribute('data-state'), 'offline');
+});
+
+test('BundledConnector inline enable resets busy state when connector identity changes mid-request', async t => {
+  const {document, render} = await dom(t);
+  let rejectBuild!: (error: unknown) => void;
+  const api = {request: async (path: string) => {
+    if (path === '/api/connectors/status') return {pluginStates: {gmail: {enabled: false}, lark: {enabled: false}}};
+    if (path === '/api/plugin-builds/bundled%3Agmail') {
+      // Deliberately ignore signal abort to exercise late settlement from the previous identity.
+      return new Promise((_, reject) => {rejectBuild = reject;});
+    }
+    throw new Error('Unexpected request ' + path);
+  }} as Api;
+
+  await render(React.createElement(BundledConnector, {api, id: 'gmail'}, React.createElement('span', null, 'ok')));
+  await until(() => Boolean(document.querySelector('button.button')));
+  const firstBtn = find<HTMLButtonElement>(document, 'button.button');
+  assert.equal(firstBtn.disabled, false);
+  await act(async () => {firstBtn.click();});
+  assert.equal(find<HTMLButtonElement>(document, 'button.button').disabled, true, 'busy while gmail enable is pending');
+
+  // Switch connector identity while previous request is in flight.
+  await render(React.createElement(BundledConnector, {api, id: 'lark'}, React.createElement('span', null, 'ok')));
+  assert.equal(find<HTMLButtonElement>(document, 'button.button').disabled, false, 'new identity must not inherit stuck busy state');
+  // Late settlement of old promise cannot corrupt new identity state or surface stale error.
+  await act(async () => {rejectBuild(new Error('stale gmail failure'));});
+  assert.equal(find<HTMLButtonElement>(document, 'button.button').disabled, false);
+  assert.equal(document.querySelector('[role=alert]'), null);
 });

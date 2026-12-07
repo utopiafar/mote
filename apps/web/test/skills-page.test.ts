@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {JSDOM} from 'jsdom';
 import {configureLocale} from '@mote/shared/i18n';
-import {navigationFor,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type PluginPackageView,type PluginSourceContribution,type Routine,type ServerConfiguration,type SourceConnection} from '@mote/shared';
+import {navigationFor,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type PluginPackageView,type PluginSourceContribution,type ServerConfiguration,type SourceConnection} from '@mote/shared';
 import type {Api} from '../src/api.js';
 import {resources} from '../src/resource-cache.js';
 
@@ -11,7 +11,7 @@ configureLocale(()=> 'zh-CN');
 const dom=new JSDOM('<html><body></body></html>',{url:'http://localhost/'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true});
 const {createRoot}=await import('react-dom/client');
-const {SkillsPage,routinesPath,routineScopeSummary}=await import('../src/plugins/plugin-center/SkillsPage.js');
+const {SkillsPage}=await import('../src/plugins/plugin-center/SkillsPage.js');
 const {pinnedNavPages}=await import('../src/plugins/plugin-center/pinned-pages.js');
 const {Sources}=await import('../src/plugins/sources/Sources.js');
 const {withPinnedPages}=await import('../src/WorkspaceSidebar.js');
@@ -30,7 +30,6 @@ const readerInstance:PluginInstanceView={id:'generated-reader-instance',packageI
 const brokenPackage:PluginPackageView={id:'mote.generated-broken',name:'Generated broken adapter',version:'1.0.0',source,runtime:'service',state:'failed',desired:false,observed:'blocked',issues:['generated_failure'],instanceIds:[],allowedActions:['uninstall']};
 const notionContribution:PluginSourceContribution={packageId:notionPackage.id,packageName:notionPackage.name,contributionId:'generated-notion',title:'Generated Notion',body:'Generated fixture',note:'',icon:'notion',kinds:['mote.official.notion'],target:{pageId:'sources',href:'#/connections'},state:'enabled',instanceId:notionInstance.id};
 const gmailBuild:PluginBuildView={id:'bundled:gmail',packageId:'mote.connector.gmail',installationId:'bundled:gmail',revision:2,desired:{packageId:'mote.connector.gmail',version:'1',configurationRevision:0},retired:false,observed:'active',blockers:[],operationId:'generated-build-operation',restartRequired:false,name:'Gmail',version:'1',runtime:'host',source:null,configuration:{},configurationSchema:[],capabilities:[],issues:[],allowedActions:['enable','disable'],package:false};
-const routine:Routine={id:'11111111-1111-4111-8111-111111111111',revision:1,enabled:true,nextDue:'2026-11-27T09:00:00.000Z',goal:'Generated weekly release review',scope:{kind:'all'},schedule:{revision:1,timeZone:'Asia/Shanghai',trigger:{kind:'weekly',weekday:5,localTime:'17:00'}},matterId:null,event:null};
 const notionSource:SourceConnection={id:'generated-notion-source',name:'Notion',kind:'mote.official.notion',deviceId:'generated-notion-device',platform:'import',retention:'snapshot',enabled:true,createdAt:'2026-11-01T00:00:00Z',updatedAt:'2026-11-01T00:00:00Z'};
 const fileSource:SourceConnection={id:'generated-file-source',name:'Generated files',kind:'local-files',deviceId:'generated-file-device',platform:'import',retention:'archive',enabled:true,createdAt:'2026-11-01T00:00:00Z',updatedAt:'2026-11-01T00:00:00Z'};
 const readingPageId=readerInstance.id+'/generated-reading-list',settingsPageId=readerInstance.id+'/generated-reader-settings';
@@ -42,7 +41,7 @@ function configuration(pinnedPages:string[]=[]):ServerConfiguration{
 
 function state(pinnedPages:string[]=[]){
  const plugins:PluginCenterView={revision:5,installation:{supported:true,runtime:'worker',restartRequired:false},packages:[structuredClone(notionPackage),structuredClone(readerPackage),structuredClone(brokenPackage)],instances:[structuredClone(notionInstance),structuredClone(readerInstance)],builds:[],catalog:[],sourceContributions:[structuredClone(notionContribution)]};
- return {plugins,builds:[structuredClone(gmailBuild)],config:configuration(pinnedPages),routines:{items:[structuredClone(routine)],nextCursor:null},sources:{items:[structuredClone(notionSource),structuredClone(fileSource)]}};
+ return {plugins,builds:[structuredClone(gmailBuild)],config:configuration(pinnedPages),sources:{items:[structuredClone(notionSource),structuredClone(fileSource)]}};
 }
 
 function generatedApi(initial=state()){
@@ -54,7 +53,6 @@ function generatedApi(initial=state()){
    if(path==='/api/plugins')return structuredClone(initial.plugins);
    if(path==='/api/plugin-builds')return structuredClone(initial.builds);
    if(path==='/api/configuration')return structuredClone(initial.config);
-   if(path===routinesPath)return structuredClone(initial.routines);
    if(path==='/api/sources')return structuredClone(initial.sources);
    if(path==='/api/library/browse?limit=1')return {sources:[],sourcesTruncated:true};
    if(path==='/api/connectors/status')return {};
@@ -82,13 +80,6 @@ function generatedApi(initial=state()){
    assert.equal(body.expectedRevision,build.revision);
    build.revision++;build.desired=body.selection;build.observed=body.selection?'active':'stopped';
    return structuredClone(build);
-  }
-  if(path.startsWith('/api/assistant/routines/')){
-   const rule=initial.routines.items.find(value=>path.endsWith(encodeURIComponent(value.id)))!;
-   assert.equal(body.expectedRevision,rule.revision);
-   assert.equal(Object.keys(body).sort().join(','),'enabled,expectedRevision','routine updates use the existing command envelope only');
-   rule.revision++;rule.enabled=body.enabled;rule.nextDue=rule.enabled?'2026-11-27T09:00:00.000Z':null;
-   return structuredClone(rule);
   }
   throw new Error('Unexpected fixture write '+path);
  }} as Api;
@@ -154,19 +145,6 @@ test('SK1-02 pinning appends one daily sidebar item and unpinning removes it wit
  assert.equal(fixture.writes.some(value=>value.path.includes('/api/plugin-instances/')),false,'pinning never enables or disables a plugin');
 });
 
-test('SK1-03 a routine switch sends the existing command and follows the returned state',async t=>{
- const fixture=generatedApi(),{element}=await mount(t,fixture.api);
- const article=element.querySelector<HTMLElement>(`[data-routine-id="${routine.id}"]`)!;
- const toggle=article.querySelector<HTMLButtonElement>('[role=switch]')!;
- assert.equal(toggle.getAttribute('aria-checked'),'true');
- await act(async()=>{toggle.click();await tick();await tick();});
- const write=fixture.writes.find(value=>value.path==='/api/assistant/routines/'+routine.id)!;
- assert.deepEqual(write.body,{expectedRevision:1,enabled:false});
- assert.equal(element.querySelector<HTMLElement>(`[data-routine-id="${routine.id}"]`)!.getAttribute('data-routine-state'),'disabled');
- assert.equal(element.querySelector<HTMLElement>(`[data-routine-id="${routine.id}"]`)!.querySelector('[role=switch]')!.getAttribute('aria-checked'),'false');
- assert.equal(fixture.writes.some(value=>value.path==='/api/configuration/ui'),false);
-});
-
 test('SK1-04 a failed plugin row keeps the failure and retries the load',async t=>{
  const fixture=generatedApi(),{element}=await mount(t,fixture.api);
  const broken=row(element,'package:'+brokenPackage.id);
@@ -176,20 +154,7 @@ test('SK1-04 a failed plugin row keeps the failure and retries the load',async t
  await act(async()=>{control(broken,'重试').click();await tick();await tick();});
  assert.ok(fixture.count('/api/plugins')>before,'retry reads the plugin inventory again');
  assert.equal(element.querySelector(`[data-skill-id="package:${brokenPackage.id}"]`),null);
-});
-
-test('SK1-06 routines show the next due time and a compact saved scope',async t=>{
- const fixture=generatedApi();fixture.initial.routines.items.push({...structuredClone(routine),id:'22222222-2222-4222-8222-222222222222',goal:'Generated selected-source review',scope:{kind:'selection',sourceIds:['generated-source']},nextDue:null,enabled:false});
- const {element}=await mount(t,fixture.api);
- const first=element.querySelector<HTMLElement>(`[data-routine-id="${routine.id}"]`)!;
- assert.equal(first.getAttribute('data-next-run'),routine.nextDue);
- assert.equal(first.getAttribute('data-scope-kind'),'all');
- assert.match(first.textContent!,/全部来源/);
- assert.ok(first.querySelector('small')!.textContent!.includes('2026'),'next due is formatted from the rule time zone');
- assert.equal(routineScopeSummary({kind:'selection',sourceIds:['generated-source']}),'来源 · 1');
- const second=element.querySelector<HTMLElement>('[data-routine-id="22222222-2222-4222-8222-222222222222"]')!;
- assert.equal(second.getAttribute('data-next-run'),'');
- assert.match(second.textContent!,/来源 · 1/);
+ assert.equal(element.querySelector('[data-routine-id]'),null,'routines live in Goals, not Plugins');
 });
 
 test('SK1-07 a pinned page from an uninstalled package renders nothing and reports no error',async t=>{
@@ -261,8 +226,8 @@ test('superseded disabled digests of the same logical package collapse to the ac
  fixture.initial.plugins.packages=[olderPkg,activePkg];
  fixture.initial.plugins.instances=[olderInst,activeInst];
  const {element}=await mount(t,fixture.api);
- assert.equal(element.querySelector('h1')!.textContent,'扩展');
- assert.equal(element.querySelector('.skills-panel-head h2')!.textContent,'插件与连接器');
+ assert.equal(element.querySelector('h1')!.textContent,'插件与扩展');
+ assert.equal(element.querySelector('.skills-panel-head h2')!.textContent,'插件与能力');
  const qoderRows=[...element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
  assert.equal(qoderRows.length,1,'disabled older digest is collapsed when an active digest of the same package exists');
  assert.equal(qoderRows[0]!.getAttribute('data-skill-id'),'package:'+activePkg.id);

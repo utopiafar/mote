@@ -346,9 +346,39 @@ export const serviceItemSchema=z.object({
 }).strict();
 export type ServiceItem=z.infer<typeof serviceItemSchema>;
 
+export const connectedDevicePlatformSchema=z.enum(['macos','android','ios','windows','linux']);
+export type ConnectedDevicePlatform=z.infer<typeof connectedDevicePlatformSchema>;
+export const connectedDeviceStateSchema=z.enum(['online','paused','offline','error']);
+export type ConnectedDeviceState=z.infer<typeof connectedDeviceStateSchema>;
+export const connectedDeviceSyncModeSchema=z.enum(['realtime','interval','batch','manual']);
+export type ConnectedDeviceSyncMode=z.infer<typeof connectedDeviceSyncModeSchema>;
+
+export const connectedDeviceSourceSchema=z.object({
+  id:sourceIdSchema,
+  name:pageText(120),
+  kind:pageText(40),
+  enabled:z.boolean(),
+}).strict();
+export type ConnectedDeviceSource=z.infer<typeof connectedDeviceSourceSchema>;
+
+export const connectedDeviceSchema=z.object({
+  id:z.string().min(1).max(128),
+  name:pageText(120),
+  platform:connectedDevicePlatformSchema,
+  state:connectedDeviceStateSchema,
+  lastSeenAt:timestamp.optional(),
+  lastCaptureAt:timestamp.optional(),
+  queueDepth:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  syncMode:connectedDeviceSyncModeSchema.optional(),
+  connectionIds:z.array(z.string().min(1).max(128)).max(50),
+  sources:z.array(connectedDeviceSourceSchema).max(50),
+}).strict();
+export type ConnectedDeviceItem=z.infer<typeof connectedDeviceSchema>;
+
 export const servicesViewSchema=z.object({
   revision:pageRevision,
   services:z.array(serviceItemSchema).max(200),
+  devices:z.array(connectedDeviceSchema).max(100).optional(),
 }).strict();
 export type ServicesView=z.infer<typeof servicesViewSchema>;
 

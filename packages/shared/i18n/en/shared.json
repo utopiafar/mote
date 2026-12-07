@@ -1191,5 +1191,7 @@
   "入口无法连接中央（502）。检查中央和转发配置。": "The gateway cannot reach the central service (502). Check the node status and gateway forwarding configuration.",
   "入口响应超时（524）。查看节点诊断。": "Gateway timed out waiting for the service (524). Check node diagnostics; slow model requests may exceed the proxy timeout.",
   "本机 CLI 插件": "Local CLI plugin",
-  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Run inference through an enabled local Coding Agent CLI plugin without forwarding login credentials."
+  "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Run inference through an enabled local Coding Agent CLI plugin without forwarding login credentials.",
+  "设备状态": "Device state",
+  "外部服务": "External services"
 }

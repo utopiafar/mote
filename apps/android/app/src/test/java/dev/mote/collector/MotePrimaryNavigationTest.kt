@@ -38,9 +38,8 @@ class MotePrimaryNavigationTest {
           {"id":"goals","label":"目标","group":"daily","order":40,"icon":"square-check","packageId":"mote.assistant"},
           {"id":"library","label":"资料库","group":"daily","order":50,"icon":"layout-grid","packageId":"mote.library"},
           {"id":"memory","label":"记忆","group":"manage","order":10,"icon":"brain","packageId":"mote.assistant"},
-          {"id":"skills","label":"扩展","group":"manage","order":20,"icon":"puzzle","packageId":"mote.features"},
-          {"id":"connections","label":"连接","group":"manage","order":30,"icon":"plug","packageId":"mote.connections","badge":"connections"},
-          {"id":"settings","label":"设置","group":"manage","order":40,"icon":"sliders-horizontal","packageId":"mote.system"}
+          {"id":"connections","label":"连接","group":"manage","order":20,"icon":"plug","packageId":"mote.connections","badge":"connections"},
+          {"id":"settings","label":"设置","group":"manage","order":30,"icon":"sliders-horizontal","packageId":"mote.system"}
         ]}
     """.trimIndent()
 
@@ -49,7 +48,7 @@ class MotePrimaryNavigationTest {
     @Test fun theShippedAssetIsTheSameAuthoredTable() {
         val shipped = MoteNavCatalog.fromAssets(RuntimeEnvironment.getApplication().assets)
         assertEquals(listOf("chat", "feed", "ideas", "goals", "library"), shipped.daily().map { it.id })
-        assertEquals(listOf("memory", "skills", "connections", "settings"), shipped.manage().map { it.id })
+        assertEquals(listOf("memory", "connections", "settings"), shipped.manage().map { it.id })
         assertEquals("message-circle", shipped.items.first { it.id == "chat" }.icon)
     }
 
@@ -122,10 +121,10 @@ class MotePrimaryNavigationTest {
     }
 
     /** AN1-03: the "m" sheet carries the connection dot only while the server says it needs attention. */
-    @Test fun theManageSheetBuildsFourRowsAndDotsOnlyConnections() {
+    @Test fun theManageSheetBuildsThreeRowsAndDotsOnlyConnections() {
         val rows = manageRows(catalog().manage(), NavBadges(connections = true))
         val sheet = MoteManageMenu.buildView(activity, rows) {}
-        assertEquals(listOf("memory", "skills", "connections", "settings"), rows.map { it.item.id })
+        assertEquals(listOf("memory", "connections", "settings"), rows.map { it.item.id })
         for (row in rows) assertNotNull(sheet.findViewWithTag<View>("menu:" + MoteI18n.text(row.item.label)))
         assertEquals(View.VISIBLE, sheet.findViewWithTag<View>("manage-dot:connections")!!.visibility)
         assertEquals(View.GONE, sheet.findViewWithTag<View>("manage-dot:settings")!!.visibility)
@@ -138,7 +137,7 @@ class MotePrimaryNavigationTest {
         val state = JSONObject("""{"badges":{"ideas":2,"connections":false}}""")
         val badges = NavBadgeRules.read(state, NavBadges())
         val rows = manageRows(catalog().manage(), badges)
-        assertEquals(listOf("memory", "skills", "connections", "settings"), rows.map { it.item.id })
+        assertEquals(listOf("memory", "connections", "settings"), rows.map { it.item.id })
         assertTrue(rows.none { it.dot })
     }
 }

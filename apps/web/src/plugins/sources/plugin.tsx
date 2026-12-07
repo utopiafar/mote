@@ -69,7 +69,7 @@ export const connectionsPages:PageEntry[]=[
     id:'deviceConnections',
     route:pageRoutes.connections+'/pair',
     label:moteText('连接设备'),
-    section:'library',
+    section:'connections',
     order:1,
     featureId:'mote.connections',
     preload:preload(loadDevicePairing),

@@ -1,16 +1,14 @@
 import {useEffect,useState} from 'react';
-import {Clock,Package,Plug,Plus,RefreshCw,Search} from 'lucide-react';
+import {Package,Plug,Plus,RefreshCw,Search} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
-import {pageHash,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type QueryScope,type Routine,type ServerConfiguration} from '@mote/shared';
-import {dateTime,errorMessage,type Api} from '../../api';
+import {pageHash,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type ServerConfiguration} from '@mote/shared';
+import {errorMessage,type Api} from '../../api';
 import {webFeatures} from '../../features/registry';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
 import {pinnedPageIds,savePinnedPages,type PinnablePage} from './pinned-pages';
-
-export const routinesPath='/api/assistant/routines?'+new URLSearchParams({scope:JSON.stringify({kind:'all'}),limit:'100'}).toString();
 
 export type SkillsPageProps={api:Api;pages?:readonly PinnablePage[]};
 
@@ -49,27 +47,11 @@ function contributionLabels(connectors:number,pages:number,capabilities:readonly
   return labels;
 }
 
-/** Compact owner-readable scope. It summarizes the saved rule scope; it never
- * widens or reinterprets it. */
-export function routineScopeSummary(scope:QueryScope):string{
-  const empty=scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0;
-  if(empty)return moteText('未选择资料');
-  const parts:string[]=[];
-  if(scope.kind==='all')parts.push(moteText('全部来源'));
-  else if(scope.sourceIds?.length)parts.push(moteText('来源')+' · '+scope.sourceIds.length);
-  else parts.push(moteText('已选资料'));
-  if(scope.evidenceIds?.length)parts.push(moteText('资料')+' · '+scope.evidenceIds.length);
-  if(scope.deviceId)parts.push(moteText('设备'));
-  if(scope.after)parts.push(moteText('开始时间')+' · '+dateTime(scope.after));
-  if(scope.before)parts.push(moteText('结束时间')+' · '+dateTime(scope.before));
-  return parts.join(' · ');
-}
-
 export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   const [pollMs,setPollMs]=useState(15_000);
   const pluginResource=useResource<PluginCenterView>(api,'/api/plugins',pollMs),buildResource=useResource<PluginBuildView[]>(api,'/api/plugin-builds',pollMs);
-  const configuration=useResource<ServerConfiguration>(api,'/api/configuration'),routineResource=useResource<{items:Routine[];nextCursor:string|null}>(api,routinesPath,pollMs);
-  useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration',routinesPath]);
+  const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
+  useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration']);
   const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState('');
   const view=pluginResource.data,builds=buildResource.data??[],pinned=pinnedPageIds(configuration.data);
   const transitioning=Boolean(
@@ -83,7 +65,6 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);
   const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances'));
-  const refreshRoutines=()=>resources(api).invalidate(key=>key===routinesPath);
 
   async function command(key:string,path:string,init:RequestInit,after:()=>void){
     if(busy)return;
@@ -115,14 +96,6 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
       resources(api).invalidate(entry=>entry==='/api/configuration');
     }catch(cause){setError(errorMessage(cause));resources(api).invalidate(entry=>entry==='/api/configuration');}
     finally{setBusy('');}
-  }
-  async function toggleRoutine(rule:Routine){
-    const key='routine:'+rule.id;
-    if(busy)return;
-    setBusy(key);setError('');
-    try{await api.request('/api/assistant/routines/'+encodeURIComponent(rule.id),{method:'POST',body:JSON.stringify({expectedRevision:rule.revision,enabled:!rule.enabled})});}
-    catch(cause){setError(errorMessage(cause));}
-    finally{refreshRoutines();setBusy('');}
   }
 
   const packageGroups=new Map<string,NonNullable<PluginCenterView['packages']>[number][]>();
@@ -161,21 +134,20 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   const rows=[...buildRows,...packageRows];
   const normalized=query.trim().toLocaleLowerCase();
   const visibleRows=rows.filter(row=>!normalized||row.name.toLocaleLowerCase().includes(normalized)||row.contributions.join(' ').toLocaleLowerCase().includes(normalized)||row.pages.some(page=>(page.label??page.id).toLocaleLowerCase().includes(normalized)));
-  const routines=(routineResource.data?.items??[]).filter(rule=>!normalized||rule.goal.toLocaleLowerCase().includes(normalized)||routineScopeSummary(rule.scope).toLocaleLowerCase().includes(normalized));
   const pluginLoading=pluginResource.loading&&!pluginResource.data&&buildResource.loading&&!buildResource.data;
 
   return <div className="plugin-center skills-page">
     <style>{skillsStyles}</style>
-    <div className="page-heading split-heading"><div><h1>{moteText('扩展')}</h1></div><button className="button subtle" onClick={()=>{window.location.hash=pageHash('skills',{tab:'discover'});}}><Plus size={16}/>{moteText('添加')}</button></div>
-    <label className="skills-search"><Search size={16} aria-hidden="true"/><input aria-label={moteText('搜索扩展')} placeholder={moteText('搜索扩展')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
+    <div className="page-heading split-heading"><div><h1>{moteText('插件与扩展')}</h1></div><button className="button subtle" onClick={()=>{window.location.hash=pageHash('skills',{tab:'discover'});}}><Plus size={16}/>{moteText('添加')}</button></div>
+    <label className="skills-search"><Search size={16} aria-hidden="true"/><input aria-label={moteText('搜索插件与扩展')} placeholder={moteText('搜索插件与扩展')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
     {error&&<p className="notice error" role="alert">{error}</p>}
-    <section className="skills-panel" aria-label={moteText('插件与连接器')}>
-      <div className="skills-panel-head"><h2>{moteText('插件与连接器')}</h2><a className="text-button" href={pageHash('skills',{tab:'installed'})}>{moteText('已安装插件')}</a></div>
+    <section className="skills-panel" aria-label={moteText('插件与能力')}>
+      <div className="skills-panel-head"><h2>{moteText('插件与能力')}</h2><div className="skills-panel-links"><a className="text-button" href={pageHash('connections')}>{moteText('连接')}</a><a className="text-button" href={pageHash('skills',{tab:'installed'})}>{moteText('已安装插件')}</a></div></div>
       {pluginResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(pluginResource.error)}<button className="text-button" onClick={pluginResource.refresh}>{moteText('重试')}</button></p>}
       {buildResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(buildResource.error)}<button className="text-button" onClick={buildResource.refresh}>{moteText('重试')}</button></p>}
       {configuration.error!==undefined&&<p className="notice error" role="alert">{errorMessage(configuration.error)}<button className="text-button" onClick={configuration.refresh}>{moteText('重试')}</button></p>}
       {pluginLoading&&<Loading/>}
-      {!pluginLoading&&!visibleRows.length&&<p className="plugin-empty">{normalized?moteText('没有匹配的扩展。'):moteText('还没有安装外部插件。')}</p>}
+      {!pluginLoading&&!visibleRows.length&&<p className="plugin-empty">{normalized?moteText('没有匹配的插件。'):moteText('还没有安装外部插件。')}</p>}
       <div className="skills-list">{visibleRows.map(row=>{
         const action=row.build?(row.build.desired?'disable':'enable'):row.instance?(row.instance.desired?'disable':'enable'):undefined;
         const allowed=row.build?Boolean(row.build.allowedActions?.includes(action as 'enable'|'disable'))&&!['starting','draining'].includes(row.build.observed):Boolean(row.instance?.allowedActions.includes(action as 'enable'|'disable'));
@@ -194,17 +166,6 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
         </article>;
       })}</div>
     </section>
-    <section className="skills-panel" aria-label={moteText('例行')}>
-      <h2>{moteText('例行')}</h2>
-      {routineResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(routineResource.error)}<button className="text-button" onClick={routineResource.refresh}>{moteText('重试')}</button></p>}
-      {routineResource.loading&&!routineResource.data&&<Loading/>}
-      {!routineResource.loading&&!routines.length&&<p className="plugin-empty">{moteText('还没有例行。')}</p>}
-      <div className="skills-list">{routines.map(rule=><article className="skills-row" key={rule.id} data-routine-id={rule.id} data-next-run={rule.nextDue??''} data-scope-kind={rule.scope.kind} data-routine-state={rule.enabled?'enabled':'disabled'}>
-        <span className="skills-row-icon"><Clock size={18}/></span>
-        <div className="skills-row-main"><strong>{rule.goal}</strong><small>{rule.nextDue?moteText('下次到期')+' · '+dateTime(rule.nextDue,{timeZone:rule.schedule.timeZone,dateStyle:'medium',timeStyle:'short',hour12:false}):moteText('已暂停')}{' · '}{routineScopeSummary(rule.scope)}</small></div>
-        <div className="skills-row-actions"><button type="button" role="switch" className="skills-switch" aria-checked={rule.enabled} aria-label={rule.goal} disabled={busy==='routine:'+rule.id} onClick={()=>void toggleRoutine(rule)}/></div>
-      </article>)}</div>
-    </section>
   </div>;
 }
 
@@ -215,6 +176,7 @@ const skillsStyles=`
 .skills-panel {margin:0;padding:0;border:0;background:transparent;}
 .skills-panel h2 {margin:22px 0 6px;font-size:var(--mote-font-body);}
 .skills-panel-head {display:flex;align-items:baseline;justify-content:space-between;gap:12px;}
+.skills-panel-links {display:flex;align-items:center;gap:14px;}
 .skills-list {display:flex;flex-direction:column;}
 .skills-row {display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:12px;padding:15px 4px;border-bottom:1px solid var(--mote-hair);}
 .skills-row-icon {display:flex;justify-content:center;color:var(--mote-muted);}
