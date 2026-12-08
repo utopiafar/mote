@@ -4,8 +4,20 @@ import {z} from 'zod';
 import {StoreError} from './evidence-store.js';
 
 type Lead=NonNullable<QueryInput['openingMemories']>[number];
-type Scope=Pick<QueryInput,'after'|'before'|'deviceId'|'contextTime'>;
+type Scope=Pick<QueryInput,'after'|'before'|'deviceId'|'contextTime'>&{
+  projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;
+  includeCodingStanding?:boolean;
+};
 const validityTime=z.string().max(64).datetime({offset:true});
+
+function isCodingScopedMemory(memory:Record<string,unknown>):boolean {
+  if(memory.domain==='coding')return true;
+  return Array.isArray(memory.scopeRefs)&&memory.scopeRefs.length>0;
+}
+
+function hasCodingScope(scope:Scope):boolean {
+  return scope.includeCodingStanding===true||Boolean(scope.projectKey||scope.repositoryKey||scope.provider||scope.sessionId);
+}
 
 /** One projection for preparation and transport revalidation. Preserve complete
  * derived claims and limits; the real model budget owns request capacity. */
@@ -31,13 +43,19 @@ export async function openingMemoryContext(reader:Pick<ContextReader,'memories'>
   if(!reader.memories)return {leads:[],evidenceDependencies};
   const bounds={after:scope.after,before:scope.before,deviceId:scope.deviceId,asOf:scope.contextTime,layer:'memory' as const,status:'published' as const};
   const selected:Lead[]=[],seen=new Set<string>();
+  const includeCodingStanding=hasCodingScope(scope);
   const add=async(candidate:unknown,standing=false)=>{
     if(!candidate||typeof candidate!=='object')return false;
-    const id=(candidate as {id?:unknown}).id;
+    const overview=candidate as Record<string,unknown>,id=overview.id;
     if(typeof id!=='string'||seen.has(id))return false;
+    // Project- and coding-scoped standing rules stay available via on-demand
+    // retrieval and coding-scoped sessions instead of crowding general chat.
+    if((standing||overview.contextPriority==='standing')&&!includeCodingStanding&&isCodingScopedMemory(overview)){seen.add(id);return false;}
     const detail=(await reader.memories!({...bounds,id,limit:1})).items[0];
     if(!detail||typeof detail!=='object')return false;
-    const memory=detail as Record<string,unknown>,lead=openingMemoryLead(memory);
+    const memory=detail as Record<string,unknown>;
+    if((standing||memory.contextPriority==='standing')&&!includeCodingStanding&&isCodingScopedMemory(memory)){seen.add(id);return false;}
+    const lead=openingMemoryLead(memory);
     if(!lead||lead.id!==id||standing&&lead.contextPriority!=='standing')return false;
     const ids=memory.evidenceIds;
     if(!Array.isArray(ids)||!ids.length||ids.some(id=>typeof id!=='string'))evidenceDependencies.complete=false;
@@ -53,15 +71,28 @@ export async function openingMemoryContext(reader:Pick<ContextReader,'memories'>
     if(cursor){if(cursors.has(cursor))throw new StoreError('Memory context pagination changed; retry preparation',409);cursors.add(cursor);}
   }while(cursor);
   const search=question.trim().length<=160?question.trim():'';
-  const pages=await Promise.all([
-    reader.memories({...bounds,tier:'consolidated',limit:2}),
-    ...(search?[reader.memories({...bounds,query:search,limit:3})]:[]),
-    reader.memories({...bounds,limit:5}),
+  const [consolidated,searched]=await Promise.all([
+    reader.memories({...bounds,tier:'consolidated',order:'event',limit:2}),
+    search?reader.memories({...bounds,query:search,order:'event',limit:3}):Promise.resolve({items:[]}),
   ]);
   let ordinary=0;
-  for(const candidate of pages.flatMap(page=>page.items)){
+  for(const candidate of [...consolidated.items,...searched.items]){
     if(ordinary===5)break;
     if(await add(candidate))ordinary++;
+  }
+  let recentCursor:string|undefined;
+  const recentCursors=new Set<string>();
+  const recentLimit=Math.min(100,Math.max(20,seen.size+5));
+  while(ordinary<5){
+    const page=await reader.memories({...bounds,order:'event',limit:recentLimit,...(recentCursor?{cursor:recentCursor}:{})});
+    for(const candidate of page.items){
+      if(ordinary===5)break;
+      if(await add(candidate))ordinary++;
+    }
+    recentCursor=page.nextCursor??undefined;
+    if(!recentCursor)break;
+    if(recentCursors.has(recentCursor))throw new StoreError('Memory context pagination changed; retry preparation',409);
+    recentCursors.add(recentCursor);
   }
   evidenceDependencies.ids=[...new Set(evidenceDependencies.ids)];
   return {leads:selected,evidenceDependencies};

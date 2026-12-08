@@ -57,3 +57,44 @@ test('a repeated standing cursor fails explicitly instead of returning a partial
  const scoped={...reader([]),memories:async()=>({items:[],nextCursor:'repeated'})};
  await assert.rejects(openingMemoryContext(scoped,'Generated request',{}),/pagination changed/);
 });
+
+test('coding-scoped standing memories stay out of general chat opening context unless coding scope is requested',async()=>{
+ const personalStanding=card('personal-standing',{domain:'personal',contextPriority:'standing',title:'Personal preference',
+  admission:{layer:'memory',reason:'Durable preference',scope:'General personal chat',attribution:'user'}});
+ const codingDomainStanding=card('coding-domain-standing',{domain:'coding',contextPriority:'standing',title:'Coding rule',
+  admission:{layer:'memory',reason:'Project convention',scope:'Generated project only',attribution:'user'}});
+ const scopedRefStanding=card('scoped-ref-standing',{domain:'personal',scopeRefs:[{projectKey:'generated-repo',provider:'opencode'}],contextPriority:'standing',title:'Repo-scoped rule',
+  admission:{layer:'memory',reason:'Repo convention',scope:'Generated repo',attribution:'user'}});
+ const details=[personalStanding,codingDomainStanding,scopedRefStanding];
+ const scoped:ContextReader={...reader(details),memories:async args=>{
+  if(args.id)return {items:details.filter(item=>item.id===args.id)};
+  // Return all cards on both standing AND ordinary passes to ensure coding
+  // standing cards cannot re-enter general chat via ordinary recent/search pages.
+  return {items:details,nextCursor:null};
+ }};
+ const general=await openingMemoryContext(scoped,'How was my week?',{contextTime:'2026-09-20T00:00:00Z'});
+ assert.deepEqual(general.leads.map(lead=>lead.id),['personal-standing']);
+ const codingExplicit=await openingMemoryContext(scoped,'Check coding rules',{contextTime:'2026-09-20T00:00:00Z',includeCodingStanding:true});
+ assert.deepEqual(codingExplicit.leads.map(lead=>lead.id),['personal-standing','coding-domain-standing','scoped-ref-standing']);
+ const projectScoped=await openingMemoryContext(scoped,'Check repo rules',{contextTime:'2026-09-20T00:00:00Z',projectKey:'generated-repo'});
+ assert.deepEqual(projectScoped.leads.map(lead=>lead.id),['personal-standing','coding-domain-standing','scoped-ref-standing']);
+});
+
+test('large standing sets paginate the ordinary recent pass instead of starving ordinary leads',async()=>{
+ const standing=Array.from({length:105},(_,index)=>card('standing-'+index,{domain:'coding',contextPriority:'standing',title:'Coding rule '+index,
+  admission:{layer:'memory',reason:'Generated coding rule',scope:'Generated project',attribution:'user'}}));
+ const ordinary=Array.from({length:5},(_,index)=>card('ordinary-'+index,{domain:'personal',title:'Personal update '+index}));
+ const all=[...standing,...ordinary];
+ const scoped:ContextReader={...reader(all),memories:async args=>{
+  if(args.id)return {items:all.filter(item=>item.id===args.id)};
+  if(args.contextPriority==='standing'){
+   const offset=Number(args.cursor??0),size=args.limit??100;
+   return {items:standing.slice(offset,offset+size),nextCursor:offset+size<standing.length?String(offset+size):null};
+  }
+  if(args.tier==='consolidated'||args.query)return {items:[],nextCursor:null};
+  const offset=Number(args.cursor??0),size=args.limit??100;
+  return {items:all.slice(offset,offset+size),nextCursor:offset+size<all.length?String(offset+size):null};
+ }};
+ const general=await openingMemoryContext(scoped,'How was my week?',{contextTime:'2026-09-20T00:00:00Z'});
+ assert.deepEqual(general.leads.map(lead=>lead.id),ordinary.map(item=>item.id));
+});

@@ -165,18 +165,20 @@ export class MemoryStore {
     }
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
   }
-  cursorFor(id:string):string|null {
+  cursorFor(id:string,order:'created'|'event'='event'):string|null {
     const row=this.store.db.prepare(`SELECT id,created_at,${memorySortAtSql} AS sort_at FROM memory_catalog WHERE id=?`).get(id) as {id:string;created_at:string;sort_at:number}|undefined;
-    return row?encodeMemoryCursor(row):null;
+    if(!row)return null;
+    return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
-  private buildPageQuery(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}){
+  private buildPageQuery(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}){
     const conditions:string[]=[],values:(string|number)[]=[];
     if(!args.includeStale)conditions.push("status!='stale'");
     if(args.excludeWithdrawn){
       conditions.push(`NOT EXISTS(SELECT 1 FROM memory_dependencies d JOIN memory_provider_evidence_revocations r ON r.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memory_catalog.id)=json_extract(memory_catalog.json,'$.revision'))`);
     }
     if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push("(json_extract(json,'$.supersededBy') IS NULL OR julianday(json_extract(json,'$.supersededAt'))>julianday(?))");values.push(at);conditions.push("(json_extract(json,'$.validFrom') IS NULL OR julianday(json_extract(json,'$.validFrom'))<=julianday(?)) AND (json_extract(json,'$.validUntil') IS NULL OR julianday(json_extract(json,'$.validUntil'))>julianday(?))");values.push(at,at);}
-    for(const key of ['tier','kind','status','layer','id'] as const)if(args[key]){conditions.push(`${key}=?`);values.push(args[key]!);}
+    for(const key of ['tier','kind','status','id'] as const)if(args[key]){conditions.push(`${key}=?`);values.push(args[key]!);}
+    if(args.layer&&args.layer!=='all'){conditions.push('layer=?');values.push(args.layer);}
     if(args.contextPriority){conditions.push("id IN (SELECT id FROM memories WHERE json_extract(json,'$.contextPriority')=?)");values.push(args.contextPriority);}
     if(args.evidenceIds!==undefined){
       conditions.push('EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id AND d.evidence_id NOT IN (SELECT value FROM json_each(?)))');
@@ -192,8 +194,8 @@ export class MemoryStore {
     if(args.sourceId){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
       const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
-      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND ${source}!=?)`);values.push(args.sourceId);
+      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
+      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND ${source}!=?)`);values.push(args.sourceId);
     }
     if(args.query?.trim()){
       const terms=args.query.trim().split(/\s+/u).slice(0,12),long=terms.filter(t=>Array.from(t).length>=3);
@@ -203,8 +205,8 @@ export class MemoryStore {
     if(args.deviceId||args.after||args.before){
       const mismatch:string[]=[];
       if(args.deviceId){mismatch.push('device_id!=?');values.push(args.deviceId);}
-      if(args.after){mismatch.push('at<?');values.push(new Date(args.after).toISOString());}
-      if(args.before){mismatch.push('at>=?');values.push(new Date(args.before).toISOString());}
+      if(args.after){mismatch.push("strftime('%Y-%m-%dT%H:%M:%fZ',at)<?");values.push(new Date(args.after).toISOString());}
+      if(args.before){mismatch.push("strftime('%Y-%m-%dT%H:%M:%fZ',at)>=?");values.push(new Date(args.before).toISOString());}
       conditions.push(`EXISTS(SELECT 1 FROM memory_scopes WHERE memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_scopes WHERE memory_id=memory_catalog.id AND (${mismatch.join(' OR ')}))`);
     }
     const codingFilters=(['projectKey','repositoryKey','provider','sessionId'] as const).filter(key=>args[key]);
@@ -214,30 +216,50 @@ export class MemoryStore {
       values.push(...codingFilters.map(key=>args[key]!));
     }
     const pageConditions=[...conditions],pageValues=[...values];
-    if(args.cursor){let position:z.infer<typeof memoryCursorSchema>;try{position=memoryCursorSchema.parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid memory cursor');}pageConditions.push(`(${memorySortAtSql}<? OR (${memorySortAtSql}=? AND (created_at<? OR (created_at=? AND id<?))))`);pageValues.push(position.sortAt,position.sortAt,position.at,position.at,position.id);}
-    return {conditions,values,pageConditions,pageValues};
+    const byCreated=args.order==='created';
+    if(args.cursor){
+      if(byCreated){
+        let position:{at:string;id:string};
+        try{position=z.object({at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
+        catch{throw new StoreError('Invalid memory cursor');}
+        pageConditions.push('(created_at<? OR (created_at=? AND id<?))');
+        pageValues.push(position.at,position.at,position.id);
+      }else{
+        let position:z.infer<typeof memoryCursorSchema>;
+        try{position=memoryCursorSchema.parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
+        catch{throw new StoreError('Invalid memory cursor');}
+        pageConditions.push(`(${memorySortAtSql}<? OR (${memorySortAtSql}=? AND (created_at<? OR (created_at=? AND id<?))))`);
+        pageValues.push(position.sortAt,position.sortAt,position.at,position.at,position.id);
+      }
+    }
+    return {conditions,values,pageConditions,pageValues,byCreated};
   }
   private projectOverviewRow(row:Record<string,unknown>){
-    return {...JSON.parse(String(row.json)),...(row.context_priority?{contextPriority:row.context_priority}:{}),disclosure:{detail:'/api/memories/'+row.id,evidence:'/api/memories/'+row.id+'/evidence',text:'/api/memories/'+row.id+'/text'}};
+    const sortMs=typeof row.sort_at==='number'&&Number.isFinite(row.sort_at)?row.sort_at:undefined;
+    return {...JSON.parse(String(row.json)),...(sortMs!==undefined?{eventAt:new Date(sortMs).toISOString()}:{}),...(row.context_priority?{contextPriority:row.context_priority}:{}),disclosure:{detail:'/api/memories/'+row.id,evidence:'/api/memories/'+row.id+'/evidence',text:'/api/memories/'+row.id+'/text'}};
   }
   *iterateOverview(args:Parameters<MemoryStore['page']>[0]={},batchSize=200):Generator<{item:any;cursor:string}[]>{
-    const {pageConditions,pageValues}=this.buildPageQuery(args);
-    const statement=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY sort_at DESC,created_at DESC,id DESC`);
+    const {pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
+    const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
+    const statement=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
     let chunk:{item:any;cursor:string}[]=[];
     for(const row of statement.iterate(...pageValues)){
-      chunk.push({item:this.projectOverviewRow(row),cursor:encodeMemoryCursor(row)});
+      const cursor=byCreated?Buffer.from(JSON.stringify({at:String(row.created_at),id:String(row.id)})).toString('base64url'):encodeMemoryCursor(row);
+      chunk.push({item:this.projectOverviewRow(row),cursor});
       if(chunk.length>=batchSize){yield chunk;chunk=[];}
     }
     if(chunk.length)yield chunk;
   }
-  page(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}={}):{items:any[];nextCursor:string|null;total?:number} {
+  page(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}={}):{items:any[];nextCursor:string|null;total?:number} {
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
     const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
-    const {conditions,values,pageConditions,pageValues}=this.buildPageQuery(args);
+    const {conditions,values,pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
     const total=args.includeTotal?Number(this.store.db.prepare(`SELECT COUNT(*) AS n FROM memory_catalog ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).get(...values)!.n):undefined;
-    const rows=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY sort_at DESC,created_at DESC,id DESC LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
+    const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
+    const rows=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
     const page=rows.slice(0,limit),last=page.at(-1);
-    return {items:page.map(row=>args.level==='detail'?this.get(String(row.id)):this.projectOverviewRow(row)),nextCursor:rows.length>limit&&last?encodeMemoryCursor(last):null,...(total===undefined?{}:{total})};
+    const nextCursor=rows.length>limit&&last?(byCreated?Buffer.from(JSON.stringify({at:String(last.created_at),id:String(last.id)})).toString('base64url'):encodeMemoryCursor(last)):null;
+    return {items:page.map(row=>args.level==='detail'?this.get(String(row.id)):this.projectOverviewRow(row)),nextCursor,...(total===undefined?{}:{total})};
   }
   list(args:Parameters<MemoryStore['page']>[0]={}){return this.page(args).items;}
   text(id:string){const m=this.get(id);return `# ${m.title}\n\n${m.statement}\n\n## Uncertainty\n\n${m.uncertainty}\n\n## Provenance\n\nStatus: ${m.status}\nTier: ${m.tier??'episode'}\nKind: ${m.kind??'episodic'}\nModel: ${m.model}\nSkill: ${m.skillVersion??'unknown'}\n\n${(m.evidence??[]).map(e=>`- ${e.id} (${e.occurredAt??e.recordedAt??e.capturedAt})${e.quote?'\n  '+e.quote.replaceAll('\n','\n  '):''}`).join('\n')}\n`;}

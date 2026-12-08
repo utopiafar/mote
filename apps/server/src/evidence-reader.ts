@@ -4,7 +4,7 @@ import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
@@ -29,7 +29,7 @@ import {readEvidenceImage} from './evidence-image.js';
 import {memoryImageOriginal,type MemoryImageGrant} from './memory-image-grants.js';
 import {fileAttachmentAvailable,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
 import {materialSourcePin,materialSourceCurrent,type MaterialSourcePin} from './material-source-pin.js';
-import {authoredRecordProjection} from './material-organizers.js';
+import {authoredRecordProjection,SOURCE_ITEM_ORGANIZER_VERSION} from './material-organizers.js';
 import {memorySchema,type Memory} from './memory-schema.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
@@ -587,16 +587,40 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // The built-in organizer declares these JSON wrappers. Neither raw capture
     // prose nor a custom organizer acquires a presentation type by looking like JSON.
     let evidencePresentation:ReturnType<typeof sourceTextFormat>;
+    let evidencePresentationSpans:{start:number;end:number}[]|undefined;
     const ref=formal&&record.provenance?.uri?.split('#')[0],material=ref?this.materials!.get(ref):undefined;
     if(material&&[1,2].includes(material.schemaVersion)&&sourceItemKinds.some(kind=>material.kind==='mote.'+kind)&&
       this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_organizer_groups'").get()){
       const owners=this.store.db.prepare('SELECT organizer_id,version FROM material_organizer_groups WHERE material_id=? AND active=1').all(material.id);
-      if(owners.length===1&&owners[0].organizer_id==='mote.source-item'&&(String(owners[0].version)==='12'||material.schemaVersion===1&&String(owners[0].version)==='11')){
+      const version=owners.length===1&&owners[0].organizer_id==='mote.source-item'?Number(owners[0].version):NaN;
+      if(Number.isSafeInteger(version)&&(version>=12&&version<=SOURCE_ITEM_ORGANIZER_VERSION||material.schemaVersion===1&&version===11)){
         const block=this.store.db.prepare(`SELECT b.block_id,b.format,b.locator,p.text FROM material_blocks b
           JOIN material_block_payloads p ON p.hash=b.payload_hash WHERE b.material_id=? AND b.revision=? AND b.anchor_id=?`).get(material.id,material.revision,record.id);
         if(block&&block.text===record.ocrText){
           const format=sourceTextFormat({id:String(block.block_id),format:typeof block.format==='string'?block.format:undefined,...(block.locator?{locator:JSON.parse(String(block.locator))}:{} )});
           if(format&&decodeSourceText(format,record.ocrText))evidencePresentation=format;
+        }
+      }
+    }else if(material&&material.kind==='mote.coding-session'){
+      const block=(this.store.db.prepare(`SELECT v.block_id,v.format,v.locator,p.text FROM material_block_versions v
+        JOIN material_heads h ON h.id=v.material_id
+        JOIN material_block_payloads p ON p.hash=v.payload_hash
+        WHERE v.material_id=? AND v.anchor_id=? AND v.from_sequence<=h.sequence AND (v.until_sequence IS NULL OR v.until_sequence>h.sequence) LIMIT 1`).get(material.id,record.id)
+        ??this.store.db.prepare(`SELECT b.block_id,b.format,b.locator,p.text FROM material_blocks b
+          JOIN material_block_payloads p ON p.hash=b.payload_hash WHERE b.material_id=? AND b.revision=? AND b.anchor_id=? LIMIT 1`).get(material.id,material.revision,record.id)) as {block_id?:unknown;format?:unknown;locator?:unknown;text?:unknown}|undefined;
+      if(block&&block.text===record.ocrText){
+        const locator=block.locator?JSON.parse(String(block.locator)) as Record<string,unknown>:undefined;
+        const format=sourceTextFormat({id:String(block.block_id),format:typeof block.format==='string'?block.format:undefined,...(locator?{locator}:{})});
+        if(format==='coding-dialogue-v1'){
+          const rawMessages=Array.isArray(locator?.codingMessages)?locator.codingMessages as {start?:unknown;end?:unknown}[]:undefined;
+          const spans=rawMessages?.every(msg=>typeof msg.start==='number'&&typeof msg.end==='number')
+            ?rawMessages.map(msg=>({start:msg.start as number,end:msg.end as number})):undefined;
+          if(spans&&codingMessageBodySegments(record.ocrText,spans)){
+            evidencePresentation=format;
+            evidencePresentationSpans=spans;
+          }else if(decodeSourceText(format,record.ocrText)){
+            evidencePresentation=format;
+          }
         }
       }
     }
@@ -609,7 +633,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const item=view.item.text?{...view.item,text:'',...(view.item.document?{document:{...view.item.document,fileIndex:undefined}}:{})}:view.item;
       fileView={...view,item};fileViews.set(fileId,fileView);
     }
-    return {...record,...(fileView?{fileView,provenance:{...record.provenance!,originalAvailable:fileView.canOpenOriginal}}:{}),...(contexts?{attributionContext:contexts[index]}:{}),ref:formatEvidenceRef('capture',record.id),sourceType:record.source,...(record.provenance?{revisionState:current?'current':'historical'}:{}),evidencePresentation};
+    return {...record,...(fileView?{fileView,provenance:{...record.provenance!,originalAvailable:fileView.canOpenOriginal}}:{}),...(contexts?{attributionContext:contexts[index]}:{}),ref:formatEvidenceRef('capture',record.id),sourceType:record.source,...(record.provenance?{revisionState:current?'current':'historical'}:{}),evidencePresentation,...(evidencePresentationSpans?{evidencePresentationSpans}:{})};
     });
   }
   records(args:Range&{query?:string},search=false){
@@ -1382,6 +1406,63 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return {items,nextCursor:cursor??null};
   }
+  private codingActivitySummary(sourceId:string,scope:Range,policy:EvidenceExposurePolicy,op:EvidenceOperation){
+    if(!this.materials)return;
+    let totalSessions=0,interactiveSessions=0,singleTurnSessions=0,emptySessions=0,cursor:string|undefined,truncated=false;
+    const refs:string[]=[];
+    for(let pages=0;pages<2;pages++){
+      const page=this.materialCatalog({...scope,sourceId,kind:'mote.coding-session',cursor,limit:100});
+      const visible=page.items.filter(material=>this.materialExposure(material,op,policy));
+      if(visible.length){
+        const ids=visible.map(material=>material.id);
+        const byMaterial=new Map<string,string[]>();
+        const versionRows=this.store.db.prepare(`SELECT v.material_id,v.locator FROM material_block_versions v
+          JOIN material_heads h ON h.id=v.material_id
+          WHERE v.material_id IN (SELECT value FROM json_each(?))
+            AND v.from_sequence<=h.sequence AND (v.until_sequence IS NULL OR v.until_sequence>h.sequence)`).all(JSON.stringify(ids)) as {material_id:string;locator?:unknown}[];
+        for(const row of versionRows){
+          if(typeof row.locator!=='string')continue;
+          const list=byMaterial.get(row.material_id)??[];
+          list.push(row.locator);byMaterial.set(row.material_id,list);
+        }
+        const missing=visible.filter(material=>!byMaterial.has(material.id));
+        if(missing.length){
+          const fallbackRows=this.store.db.prepare(`SELECT b.material_id,b.revision,b.locator FROM material_blocks b
+            WHERE b.material_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(missing.map(m=>m.id))) as {material_id:string;revision:string;locator?:unknown}[];
+          const revMap=new Map(missing.map(m=>[m.id,m.revision]));
+          for(const row of fallbackRows){
+            if(revMap.get(row.material_id)!==row.revision||typeof row.locator!=='string')continue;
+            const list=byMaterial.get(row.material_id)??[];
+            list.push(row.locator);byMaterial.set(row.material_id,list);
+          }
+        }
+        for(const material of visible){
+          totalSessions++;refs.push(material.ref);
+          const locators=byMaterial.get(material.id)??[];
+          const seenUserEvents=new Set<string>();
+          for(let bIndex=0;bIndex<locators.length;bIndex++){
+            try{
+              const parsed=JSON.parse(locators[bIndex]) as {codingMessages?:{speaker?:unknown;eventId?:unknown}[]};
+              const messages=parsed.codingMessages??[];
+              for(let mIndex=0;mIndex<messages.length;mIndex++){
+                const message=messages[mIndex];
+                if(message.speaker!=='user')continue;
+                const key=typeof message.eventId==='string'&&message.eventId.length?`event:${message.eventId}`:`pos:${bIndex}:${mIndex}`;
+                seenUserEvents.add(key);
+              }
+            }catch{}
+          }
+          if(seenUserEvents.size>=2)interactiveSessions++;
+          else if(seenUserEvents.size===1)singleTurnSessions++;
+          else emptySessions++;
+        }
+      }
+      if(!page.nextCursor)break;
+      if(pages===1){truncated=true;break;}
+      cursor=page.nextCursor;
+    }
+    return {summary:{totalSessions,interactiveSessions,singleTurnSessions,...(emptySessions?{emptySessions}:{}),...(truncated?{truncated:true}:{})},refs};
+  }
   private agentMemoryPage(args:MemoryPageArgs,exposure:MemoryExposure){
     const limit=Math.min(100,Math.max(1,args.limit??30));
     const items:ReturnType<EvidenceReader['memoryPage']>['items']=[];
@@ -1395,7 +1476,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         items.push(memory);
         if(items.length===limit){
           const more=index<page.items.length-1||page.nextCursor!==null;
-          return {items,nextCursor:more?this.memories.cursorFor(memory.id):null};
+          return {items,nextCursor:more?this.memories.cursorFor(memory.id,args.order):null};
         }
       }
       cursor=page.nextCursor??undefined;
@@ -1447,14 +1528,36 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const view:ContextReader={
       catalog:async args=>{
-        const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,{policy,operation:operation('discover')})},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover'))),ids=new Set<string>();let complete=true;
-        for(const value of page.entries){const entry=value as {layer?:string;id?:string;revision?:string};
-          if(entry.layer==='source'){if(entry.id)options.assertSources?.([entry.id]);continue;}if(!entry.id)continue;
-          if(entry.layer==='memory'){
-            const dependencies=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(entry.id);if(!dependencies.length){complete=false;continue;}
-            ids.add(entry.id);for(const row of dependencies)for(const id of this.memories.dependencyIds(String(row.evidence_id)))ids.add(id);
-          }else if(entry.revision){const originals=this.artifactMembers(entry.id,entry.revision,args);if(!originals){complete=false;continue;}for(const id of originals.members)for(const dependency of this.memories.dependencyIds(id))ids.add(dependency);
+        const exposure:MemoryExposure={policy,operation:operation('discover')};
+        if(exposure.operation!=='memory'&&options.currentOwnerChat?.())exposure[ownerChatMemory]=true;
+        const overviewMaterialRefs:string[]=[];
+        const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,exposure)},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover')),{codingActivity:(sourceId,scope)=>{
+          const stats=this.codingActivitySummary(sourceId,scope,policy,operation('discover'));
+          if(!stats)return;
+          overviewMaterialRefs.push(...stats.refs);
+          return stats.summary;
+        }}),ids=new Set<string>();let complete=true;
+        const recordMemoryDeps=(memoryId:string)=>{
+          const dependencies=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(memoryId);
+          if(!dependencies.length){complete=false;return;}
+          ids.add(memoryId);for(const row of dependencies)for(const id of this.memories.dependencyIds(String(row.evidence_id)))ids.add(id);
+        };
+        for(const value of page.entries){const entry=value as {layer?:string;id?:string;sourceId?:string;revision?:string;recentItems?:{id?:string}[]};
+          if(entry.layer==='source'){if(entry.id)options.assertSources?.([entry.id]);continue;}
+          if(entry.layer==='source_overview'||entry.layer==='memory_overview'){
+            if(entry.layer==='source_overview'&&entry.sourceId)options.assertSources?.([entry.sourceId]);
+            for(const item of entry.recentItems??[])if(item.id)recordMemoryDeps(item.id);
+            continue;
+          }
+          if(!entry.id)continue;
+          if(entry.layer==='memory'){recordMemoryDeps(entry.id);}
+          else if(entry.revision){const originals=this.artifactMembers(entry.id,entry.revision,args);if(!originals){complete=false;continue;}for(const id of originals.members)for(const dependency of this.memories.dependencyIds(id))ids.add(dependency);
           }else complete=false;
+        }
+        if(overviewMaterialRefs.length){
+          const matDeps=this.materialDisclosureDependencies(overviewMaterialRefs);
+          if(!matDeps.complete)complete=false;
+          for(const id of matDeps.ids)ids.add(id);
         }
         return {...page,disclosureDependencies:{version:1 as const,complete,ids:[...ids]}};
       },
@@ -1543,6 +1646,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         return {...page,totalCount:undefined,items:this.context(visible)};},
       segments:async args=>this.agentSegments(args,policy,operation('discover')) as any,
       memories:async args=>{
+        if(args.sourceId)options.assertSources?.([args.sourceId]);
         const id=args.id===undefined?undefined:formatEvidenceRef('memory',z.string().uuid().parse(args.id));
         const exposure:MemoryExposure={policy,operation:operation('discover')};
         if(exposure.operation!=='memory'&&options.currentOwnerChat?.())exposure[ownerChatMemory]=true;

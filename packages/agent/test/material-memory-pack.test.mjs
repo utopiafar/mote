@@ -119,6 +119,7 @@ test('memories defaults list to durable memory and detail to history without a l
   const session = port({memories: page});
   const list = await execute(snapshot, 'memories', {}, session.port);
   assert.equal(session.calls[0].args.layer, 'memory');
+  assert.equal(session.calls[0].args.order, 'event');
   assert.equal(session.calls[0].args.includeHistory, undefined);
   assert.deepEqual(list.data.items.map(item => item.id), ['memory-1']);
   const detail = await execute(snapshot, 'memories', {id: 'memory-1', includeEvidence: true}, session.port);
@@ -127,9 +128,15 @@ test('memories defaults list to durable memory and detail to history without a l
   assert.deepEqual(detail.data.items.map(item => item.id), ['memory-1']);
   assert.equal(detail.data.items[0].evidence[0].id, 'original-1');
   assert.equal(detail.data.items[0].evidence[0].quote, undefined);
+  const allLayers = await execute(snapshot, 'memories', {layer: 'all', sourceId: 'generated-src', order: 'created'}, session.port);
+  assert.equal(session.calls[2].args.layer, 'all');
+  assert.equal(session.calls[2].args.sourceId, 'generated-src');
+  assert.equal(session.calls[2].args.order, 'created');
+  assert.deepEqual(allLayers.data.items.map(item => item.id), ['observation-1', 'memory-1']);
   await assert.rejects(execute(snapshot, 'memories', {includeEvidence: true}, session.port), error => error.code === 'invalid_tool_arguments');
   await assert.rejects(execute(snapshot, 'memories', {layer: 'unknown'}, session.port), error => error.code === 'invalid_tool_arguments');
-  assert.equal(session.calls.length, 2);
+  await assert.rejects(execute(snapshot, 'memories', {order: 'invalid'}, session.port), error => error.code === 'invalid_tool_arguments');
+  assert.equal(session.calls.length, 3);
 });
 
 test('memories supports batch ids lookup with deduplication, bounded evidence and validation', async () => {

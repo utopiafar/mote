@@ -39,6 +39,7 @@ useRef,
 useState
 } from "react";
 import { AnswerMarkdown } from "./plugins/ask/AnswerMarkdown";
+import { cleanCitationExcerpt, formatCitationTitle, groupCitationSources } from "./plugins/ask/citation-display";
 import { EvidenceState,EvidenceProcessingHelp } from './EvidenceState';
 import { ReferenceDetail } from './plugins/reader';
 import { TurnUsage } from './plugins/maintenance/Usage';
@@ -597,6 +598,9 @@ export function AnswerView({
   onOpen: (id: string) => void;
   compact?:boolean;
 }) {
+  const sourceGroups = answer.citations.length > 0
+    ? groupCitationSources(answer.citations, moteText("上下文记录"))
+    : [];
   return (
     <div className={"answer"+(compact?" answer-compact":"")}>
       {!compact&&<div className="answer-label">
@@ -608,8 +612,28 @@ export function AnswerView({
         <AnswerMarkdown answer={answer} onOpen={onOpen} numericCitations={compact}/>
       </div>
       {answer.citations.length > 0 && (
-        <div className="citations">
-          <span className="eyebrow">{compact?moteText("依据"):moteText("证据来源 ·")+' '+answer.citations.length}</span>
+        <details className="citations" open={!compact || undefined}>
+          <summary className="citations-summary">
+            <span className="citations-summary-main">
+              <span className="eyebrow">
+                {compact
+                  ? `${moteText("依据")} · ${answer.citations.length}`
+                  : `${moteText("证据来源 ·")} ${answer.citations.length}`}
+              </span>
+              <span className="citations-source-groups">
+                {sourceGroups.slice(0, 3).map((group) => (
+                  <span key={group.label} className="citations-source-chip">
+                    {group.label}
+                    {group.count > 1 ? ` ×${group.count}` : ""}
+                  </span>
+                ))}
+                {sourceGroups.length > 3 && (
+                  <span className="citations-source-chip">+{sourceGroups.length - 3}</span>
+                )}
+              </span>
+            </span>
+            <ChevronDown size={14} className="citations-chevron" aria-hidden="true" />
+          </summary>
           <div className="citation-grid">
             {answer.citations.map((cite, index) => (
               <button
@@ -619,15 +643,15 @@ export function AnswerView({
               >
                 <span className="citation-number">{index + 1}</span>
                 <div>
-                  <strong>{cite.appName || moteText("上下文记录")}</strong>
-                  <p>{cite.excerpt || moteText("查看原始记录")}</p>
+                  <strong>{formatCitationTitle(cite.appName) || moteText("上下文记录")}</strong>
+                  <p>{cleanCitationExcerpt(cite.excerpt, 96) || moteText("查看原始记录")}</p>
                   <time>{dateTime(cite.contentAt??cite.capturedAt)}</time>
                 </div>
                 <ArrowUp size={14} />
               </button>
             ))}
           </div>
-        </div>
+        </details>
       )}
       {!compact&&<><TurnUsage usage={answer.usage}/>
       <details className="trace">

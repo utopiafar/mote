@@ -47,7 +47,7 @@ async function run(){if(materialOnly){const hash=path=>require('node:crypto').cr
  assert.deepEqual((await readConversation()).turns.map(turn=>turn.id),[original.turns[0].id]);
  assert.equal(await js(`document.querySelector('textarea[aria-label="向 Mote 提问"]').value`),'Unsent follow-up stays on this device');
  await snap('ask-return-keeps-draft',390);
- await snap('ask-return-wide',1440);const returnHash=await js('location.hash');await js(`document.querySelector('.conversation-turn .answer-compact .citation').click()`);await until(()=>js(`!!document.querySelector('.evidence-reader')`),'real exact citation reader');assert.match(await js(`document.querySelector('.evidence-reader').textContent`),/Generated review/);await snap('ask-original-reader');await js(`document.querySelector('.evidence-back').click()`);await until(()=>js(`!document.querySelector('.evidence-reader')&&!!document.querySelector('.conversation-turn')`),'return from exact original');assert.equal(await js('location.hash'),returnHash);assert.equal(await js(`document.querySelector('textarea[aria-label="向 Mote 提问"]').value`),'Unsent follow-up stays on this device');await snap('ask-original-return');
+ await snap('ask-return-wide',1440);const returnHash=await js('location.hash');assert.equal(await js(`document.querySelector('.conversation-turn .answer-compact details.citations')?.open`),false,'compact chat citations stay collapsed by default');await js(`document.querySelector('.conversation-turn .answer-compact .citations-summary')?.click()`);await js(`document.querySelector('.conversation-turn .answer-compact .citation').click()`);await until(()=>js(`!!document.querySelector('.evidence-reader')`),'real exact citation reader');assert.match(await js(`document.querySelector('.evidence-reader').textContent`),/Generated review/);await snap('ask-original-reader');await js(`document.querySelector('.evidence-back').click()`);await until(()=>js(`!document.querySelector('.evidence-reader')&&!!document.querySelector('.conversation-turn')`),'return from exact original');assert.equal(await js('location.hash'),returnHash);assert.equal(await js(`document.querySelector('textarea[aria-label="向 Mote 提问"]').value`),'Unsent follow-up stays on this device');await snap('ask-original-return');
  const retryQuestion='Generated exact retry question';
  writeFileSync(join(temp,'lose-admission'),'generated');
  await field('textarea[aria-label="向 Mote 提问"]',retryQuestion);
@@ -87,7 +87,7 @@ async function run(){if(materialOnly){const hash=path=>require('node:crypto').cr
  await click('重试');await until(()=>js(`!document.querySelector('.chat-error[role=alert]')`),'online explicit recovery');
 
  writeFileSync(join(temp,'reference-unavailable'),'generated');
- await js(`document.querySelector('.conversation-turn .answer-compact .citation').click()`);
+ await js(`(()=>{const d=document.querySelector('.conversation-turn .answer-compact details.citations');if(d&&!d.open)d.querySelector('summary')?.click();document.querySelector('.conversation-turn .answer-compact .citation').click();})()`);
  await until(()=>js(`document.querySelector('[role=dialog]')?.textContent.includes('引用不可用')`),'unavailable reference does not retarget');
  await snap('ask-original-unavailable');await click('返回原对话');
  assert.equal(await js(`document.querySelector('textarea[aria-label="向 Mote 提问"]').value`),offlineDraft);
