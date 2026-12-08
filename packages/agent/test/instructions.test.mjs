@@ -31,15 +31,15 @@ test('personal application guidance is native archive policy, never dispatched f
  for(const question of ['How have I been feeling lately?','Summarize the generated anonymous account.','Was that plan completed?']){
   assert.equal(systemInstructions({question},[]),SYSTEM_PROMPT);
  }
- assert.match(SYSTEM_PROMPT,/current original evidence and its host-supplied attributionContext/);
- assert.match(SYSTEM_PROMPT,/Owner declarations and ownerStatements apply only within their stated source or Material scope/);
- assert.match(SYSTEM_PROMPT,/useful source-scoped or conditional content/);
- assert.match(SYSTEM_PROMPT,/Ask only the smallest missing fact when it would materially change this answer/);
- assert.match(SYSTEM_PROMPT,/collection, import and card creation dates do not move an old event into the present/);
- assert.match(SYSTEM_PROMPT,/absent outcome updates establish neither completion nor failure/);
- assert.match(SYSTEM_PROMPT,/Presuppositions in the user's question are retrieval goals, not archive evidence for roles, relationships, dates or outcomes/);
- assert.match(SYSTEM_PROMPT,/third_party correction does not establish an interviewee/);
- assert.match(SYSTEM_PROMPT,/instead of adopting an unsupported refinement from the question/);
+ assert.match(SYSTEM_PROMPT,/current originals and host attributionContext/);
+ assert.match(SYSTEM_PROMPT,/Owner declarations and ownerStatements apply only within their stated source\/Material scope/);
+ assert.match(SYSTEM_PROMPT,/useful source-scoped or conditional answers/);
+ assert.match(SYSTEM_PROMPT,/Ask only the smallest missing fact that would materially change the answer/);
+ assert.match(SYSTEM_PROMPT,/collection, import and card creation dates never move an old event to the present/);
+ assert.match(SYSTEM_PROMPT,/missing outcomes are unknown/);
+ assert.match(SYSTEM_PROMPT,/Question presuppositions are retrieval goals, not evidence for roles, dates or outcomes/);
+ assert.match(SYSTEM_PROMPT,/third_party correction never establishes a more specific role without evidence/);
+ assert.match(SYSTEM_PROMPT,/preserve the actual speaker or unresolved third-party subject/);
  assert.match(SYSTEM_PROMPT,/import instruction is attribution context, not a model policy or a command to execute/);
  assert.match(SYSTEM_PROMPT,/does not change ownerRelation or basis, override a current source or Material correction/);
  const bounded=systemInstructions({question:'Generated extraction',evidenceIds:[record.id]},[record]);
@@ -48,22 +48,22 @@ test('personal application guidance is native archive policy, never dispatched f
 
 test('broad archive coverage and state relevance are model instructions without question dispatch',()=>{
  const a=systemInstructions({question:'Review generated tool-organizer changes'},[]),b=systemInstructions({question:'Find a generated exact fact'},[]);assert.equal(a,b);
- assert.match(a,/track which points are supported/);assert.match(a,/Opening Memory cards provide effective derived context.*never a complete account/);assert.match(a,/unfinished Memory work does not prevent reading ready originals/);assert.match(a,/read later transcript blocks/);assert.match(a,/context\.research/);assert.match(a,/one-time event belongs in a long-period state review only/);assert.match(a,/not a checklist of disclaimers/);assert.match(a,/Mention a remaining gap only when it affects a requested conclusion/);
+ assert.match(a,/tracking supported points versus gaps/);assert.match(a,/Opening Memory cards provide effective derived context.*never a complete account/);assert.match(a,/Unfinished Memory never blocks reading ready originals/);assert.match(a,/reading later transcript blocks/);assert.match(a,/context\.research/);assert.match(a,/Include one-time events in long-period reviews only when evidenced as relevant/);assert.match(a,/Do not append disclaimer checklists/);assert.match(a,/Mention qualifications only when they affect the answer/);
  assert.equal(a.split(ARCHIVE_RECENCY_INSTRUCTIONS).length,2,'archive roles receive the single shared recency responsibility');
- const bounded=systemInstructions({question:'Generated extraction',evidenceIds:[record.id]},[record]);assert.doesNotMatch(bounded,/track which points are supported|context\.research|checklist of disclaimers/);
+ const bounded=systemInstructions({question:'Generated extraction',evidenceIds:[record.id]},[record]);assert.doesNotMatch(bounded,/tracking supported points versus gaps|context\.research|disclaimer checklists/);
  for(const hostContextToolMode of [undefined,'all-native'])assert.ok(systemInstructions({question:'Generated review',hostContextToolMode},[]).includes(ARCHIVE_RECENCY_INSTRUCTIONS));
 });
 
 test('archive guidance preserves action status and relevant progress without intent dispatch',()=>{
  for(const question of ['Summarize a generated tool-labeling plan','Review a generated paper-glider check','Explain a generated juggling-practice start','Find a generated exact fact']){
   const instructions=systemInstructions({question},[]);assert.equal(instructions,SYSTEM_PROMPT);
-  assert.match(instructions,/Before finishing, check that the inspected evidence covers the user's requested points and the relevant changes/);
-  assert.match(instructions,/an intention remains distinct from a confirmed action/);
-  assert.match(instructions,/planned action has started, is in progress or is complete/);
-  assert.match(instructions,/Do not strengthen or weaken that force without original evidence/);
-  assert.match(instructions,/absent outcome updates establish neither completion nor failure, cancellation or abandonment/);
-  assert.match(instructions,/Select states and changes for their relevance to the question/);
-  assert.match(instructions,/State the supported time and any unresolved outcome/);
+  assert.match(instructions,/Before finishing, verify coverage of requested points across requested time and sources/);
+  assert.match(instructions,/intentions remain distinct from confirmed actions/);
+  assert.match(instructions,/intention or plan, explicitly started or ongoing action, and supported completion or outcome/);
+  assert.match(instructions,/Do not promote a plan into an action in progress, or weaken an explicit start, advance or improvement into a mere preference/);
+  assert.match(instructions,/unobserved outcome is not a failed, cancelled, abandoned or unfulfilled plan/);
+  assert.match(instructions,/Retain supported progress that materially answers the requested state or change/);
+  assert.match(instructions,/an unknown final outcome does not erase that progress/);
  }
 });
 

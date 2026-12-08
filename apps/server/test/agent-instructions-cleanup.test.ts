@@ -259,9 +259,10 @@ test('assistant follow-up handles mixed coding + recording prompt safely and tol
  assert.match(capturedQuestion,/For Coding transcripts/);
  assert.match(capturedQuestion,/Return recordingItems/);
  assert.match(capturedQuestion,/Return activities:/);
- // Marking the existing card read bumps revision, but must NOT abort the in-flight batch!
+ // Marking the existing card read is local UI state: it must not bump card revision or abort the in-flight batch.
  const readCard=node.featureServices.assistantCards.feedback(cardId,{expectedRevision:existingCard.revision,action:'read'},{kind:'all'});
- assert.equal(readCard.revision,existingCard.revision+1);
+ assert.equal(readCard.revision,existingCard.revision);
+ assert.ok(readCard.readAt);
  allowFinish();
  const batchId=node.featureServices.assistantFollowup.progress(task.id).batch!.task.id;
  for(let i=0;i<100;i++){

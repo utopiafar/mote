@@ -17,7 +17,7 @@ import {memoryRecipeSchema,memoryRecipeBindingSchema,type MemoryStrategyRef} fro
 const ref=(id:string,version='1'):MemoryStrategyRef=>({id:'fixture.'+id,version});
 const contextTime='2026-09-01T12:00:00Z';
 const original='I felt proud of finishing the prototype. I fixed duplicate writes by using an idempotency key and verified the retry.';
-const understanding=(input:QueryInput)=>input.question.includes('FINAL UNIFIED RESPONSE CONTRACT:\nInterpret every supplied part');
+const understanding=(input:QueryInput)=>input.question.includes('FINAL UNIFIED RESPONSE CONTRACT');
 const extraction={...ref('extract'),input:'memory-evidence@1',output:'memory-candidates@1',permissions:['evidence.read'],prompt:'GENERATED_EXTRACTION_1'};
 const review=(id:string,policy:string)=>({...ref(id),input:'memory-candidates@1',output:'memory-candidates@1',permissions:['evidence.read'],policy});
 const recipe=(id:string,extract:string,reviewId:string)=>({...ref(id),workContract:'range-evaluation@1' as const,extract:ref(extract),review:ref(reviewId)});

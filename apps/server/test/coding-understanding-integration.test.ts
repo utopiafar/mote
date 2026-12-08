@@ -62,7 +62,7 @@ function products(id:string,memory:boolean){
   workRecords:[{title:'Generated workspace decisions',requirements:[],constraints:[],decisions:[user],results:[assistant],validation:[],openItems:[],artifactRefs:[]}],events:[user],
   memoryCandidates:memory?[{domain:'personal',title:'Generated workspace decisions',statement:`In the generated workspace the owner prefers concise written decisions [${id}]`,uncertainty:'Scoped to this workspace',admission:{layer:'memory',reason:'Explicit preference for future work in this workspace',scope:'Generated workspace only',attribution:'user'},evidenceIds:[id],evidence:proof}]:[],actionCues:[]};
 }
-function isUnderstanding(input:QueryInput){return input.traceContext?.agentId==='coding-conversation-understanding'||input.question.includes('FINAL UNIFIED RESPONSE CONTRACT:\nInterpret every supplied part');}
+function isUnderstanding(input:QueryInput){return input.traceContext?.agentId==='coding-conversation-understanding'||input.question.includes('FINAL UNIFIED RESPONSE CONTRACT');}
 async function supplied(input:QueryInput,reader:ContextReader){
  assert.equal(input.responseMode,'memory-extraction');assert.ok(input.processingMaterialInputs?.length,'named material authorization must reach the model reader');
  assert.ok(input.evidenceIds?.length);assert.ok(input.evidenceRanges?.length);

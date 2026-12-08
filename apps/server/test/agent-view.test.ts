@@ -14,7 +14,7 @@ test('root catalog avoids corpus scans; source and layer cursors allow complete 
   contexts:{current:(sourceId:string)=>{contextReads++;return {sourceId,version:0,description:''};},identity:()=>undefined,
    metadataIdentity:(sourceId:string)=>({sourceId,version:1,fingerprint:'a'.repeat(64),kind:'metadata'})}} as unknown as SourceStore;
  const memory={page:()=>({items:[],nextCursor:'next-memory'})};
- const root=contextIndex(store,memory,sources);assert.equal(root.entries.length,3);assert.equal(root.nextCursor,null);assert.equal(sourceListings,0);assert.equal(contextReads,0);
+ const root=contextIndex(store,memory,sources);assert.equal(root.entries.length,4);assert.deepEqual(root.entries.map((entry:any)=>entry.path),['/context/overview','/context/memory','/context/episodes','/context/sources']);assert.equal(root.nextCursor,null);assert.equal(sourceListings,0);assert.equal(contextReads,0);
  const ids:string[]=[];let cursor:string|undefined;
  do{const page=contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'fixture',limit:6,cursor});ids.push(...page.entries.map(e=>(e as {id:string}).id));cursor=page.nextCursor??undefined;}while(cursor);
  assert.equal(ids.length,28);assert.equal(new Set(ids).size,28);

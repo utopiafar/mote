@@ -154,7 +154,9 @@ test('the Host joined state commit preserves a real SQLite FULL cause and rolls 
   const pages=Number(store.db.prepare('PRAGMA page_count').get()!.page_count);store.db.exec('PRAGMA max_page_count='+pages);store.db.exec('BEGIN IMMEDIATE');
   store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('generated-app-transaction','pending');
   assert.throws(()=>commit(1,'x'.repeat(60000)),(error:any)=>error.statusCode===507&&(error.cause?.errcode&255)===13);
-  assert.equal(store.db.isTransaction,true,'a joined statement failure leaves the enclosing transaction with its owner');store.db.exec('ROLLBACK');
+  // SQLite 3.54+ automatically rolls back the enclosing transaction on SQLITE_FULL;
+  // older SQLite leaves the transaction open for the owner to roll back.
+  if(store.db.isTransaction)store.db.exec('ROLLBACK');
   assert.equal(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get('generated-app-transaction'),undefined);assert.deepEqual(await a.state.checkpoint(),before);
   store.db.exec('PRAGMA max_page_count=1073741823');store.db.exec('BEGIN IMMEDIATE');commit(1,{step:2});store.db.exec('COMMIT');assert.deepEqual((await a.state.get('control'))!.value,{step:2});
 });

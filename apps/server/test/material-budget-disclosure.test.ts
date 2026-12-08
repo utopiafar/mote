@@ -21,15 +21,21 @@ test('a complete requested Material page preserves bridge disclosure and unread-
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
   t.after(async()=>{await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
   const image=await sharp({create:{width:2,height:2,channels:3,background:'#ddeeff'}}).png().toBuffer();
-  const ids=[randomUUID(),randomUUID(),randomUUID(),randomUUID()],at='2026-09-24T00:00:00.000Z';
-  for(const [index,id] of ids.entries())await store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'macos',source:'screen',capturedAt:at,durationMs:0,ocrText:`Generated original ${index}`,imageMime:'image/png',imageBase64:image.toString('base64')});
+  const ids=[randomUUID(),randomUUID(),randomUUID(),randomUUID()],unlinkedId=randomUUID(),at='2026-09-24T00:00:00.000Z';
+  for(const [index,id] of [...ids,unlinkedId].entries())await store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'macos',source:'screen',capturedAt:at,durationMs:0,ocrText:`Generated original ${index}`,imageMime:'image/png',imageBase64:image.toString('base64')});
+  const archiveReader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
+  const queryContext=new AsyncLocalStorage<object>(),reader=archiveReader.agent({diagnostics,allowQueryImages:()=>true,currentGrantContext:()=>queryContext.getStore()});
+  await queryContext.run({},async()=>{
+    assert.deepEqual(await reader.evidence({ids:[ids[1]]}),[],'unpublished screen capture is unavailable before Material publication');
+    await assert.rejects(reader.readImage!({id:ids[1]}),/Image not found/);
+  });
   const draft:MaterialDraft={id:materialId('screen:generated','budget-page'),kind:'mote.screen-segment',schemaVersion:1,title:'Generated page with original members',origin:{sourceId:'screen:generated',externalId:'budget-page',deviceId:'generated-device',firstAt:at,lastAt:at},
     blocks:[5999,1999,1999,1999].map((length,index)=>({id:`generated-block-${index}`,kind:'text' as const,format:'plain',text:'"'.repeat(length),memberIds:[`member-${index}`]})),
     members:ids.map((id,index)=>({id:`member-${index}`,kind:'capture' as const,ref:`capture:${id}`})),coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}};
-  const material=materials.publish(draft),archiveReader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
-  const queryContext=new AsyncLocalStorage<object>(),reader=archiveReader.agent({diagnostics,allowQueryImages:()=>true,currentGrantContext:()=>queryContext.getStore()});
+  const material=materials.publish(draft);
   await queryContext.run({},async()=>{
-    assert.deepEqual(await reader.evidence({ids:[ids[1]]}),[],'screen is unavailable before a current query source grant');
+    assert.deepEqual(await reader.evidence({ids:[unlinkedId]}),[],'an unlinked screen capture remains unavailable after another Material is published');
+    await assert.rejects(reader.readImage!({id:unlinkedId}),/Image not found/);
     const bridge=await startBridge(reader,{question:'Generated budget disclosure check',deviceId:'generated-device'},40);
     try{
       const call=async(tool:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});return {status:response.status,body:await response.json()};};
@@ -38,7 +44,7 @@ test('a complete requested Material page preserves bridge disclosure and unread-
       assert.equal(page.status,200);assert.equal(page.body.data.text.length,10000);assert.equal(page.body.data.textRange.nextOffset,10000);
       assert.deepEqual(page.body.data.originalRefs,ids.slice(0,3).map(id=>formatEvidenceRef('capture',id)));
       assert.equal(bridge.deliveredCharacters,before+JSON.stringify(page.body).length);
-      assert.deepEqual((await reader.evidence({ids:[ids[1]]})).map(record=>record.id),[ids[1]],'the full requested page establishes the authorized screen grant');
+      assert.deepEqual((await reader.evidence({ids:[ids[1]]})).map(record=>record.id),[ids[1]],'the published Material member is readable on expansion');
       assert.equal((await reader.readImage!({id:ids[1]})).mimeType,'image/png','the internal reader grant remains separate from bridge image expansion');
       for(const id of ids.slice(3)){
         for(const reference of [id,`capture:${id}`]){
@@ -62,7 +68,7 @@ test('a complete requested Material page preserves bridge disclosure and unread-
     }finally{await bridge.close();}
   });
   await queryContext.run({},async()=>{
-    assert.deepEqual(await reader.evidence({ids:[ids[1]]}),[],'a separate query cannot inherit the preparatory grant');
-    await assert.rejects(reader.readImage!({id:ids[1]}),/Image not found/);
+    assert.deepEqual(await reader.evidence({ids:[unlinkedId]}),[],'an unlinked screen capture stays unavailable in subsequent queries');
+    await assert.rejects(reader.readImage!({id:unlinkedId}),/Image not found/);
   });
 });

@@ -59,12 +59,12 @@ test('the real MemoryRecipeSettings constructor installs, seeds defaults and cas
  const settings=new MemoryRecipeSettings(store,strategies);
  assert.equal(table(store.db,'memory_recipe_settings'),true);
  assert.deepEqual(store.db.prepare('SELECT id FROM memory_recipe_settings ORDER BY id').all().map(row=>row.id),['capture-default','default','lark-docs-default']);
- assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory']);
+ assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory-direct']);
  settings.configure({sourceId:'generated-memory-settings',recipes:[RANGE_SELECTION_CODING_RECIPE]});
  assert.deepEqual(settings.selection('generated-memory-settings').map(binding=>binding.recipe.id),['mote.coding-memory']);
- assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory']);
+ assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory-direct']);
  store.db.prepare('DELETE FROM source_connections WHERE id=?').run('generated-memory-settings');
  assert.equal(store.db.prepare("SELECT count(*) n FROM memory_recipe_settings WHERE source_id='generated-memory-settings'").get()?.n,0);
- assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory']);
+ assert.deepEqual(settings.selection().map(binding=>binding.recipe.id),['mote.personal-memory-direct']);
  assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
 });

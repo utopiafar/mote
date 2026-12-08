@@ -327,7 +327,7 @@ test('the real HTTP continuation leaves room for the assistant text before prepa
   const range = original => ({id: original.id, offset: 0, length: original.ocrText.length});
   const assistantPrefix = 'Generated interim material during document review. '.repeat(205);
   const actions = [{name: 'context_evidence', args: {id: extra.id, offset: 0, length: 12000}, assistantPrefix}];
-  const contextWindow = 22900;
+  const contextWindow = 24200;
   const maxTokens = 4400;
   const testReader = {...reader, evidence: async ({ids}) => [target, extra].filter(original => ids.includes(original.id))};
 

@@ -161,7 +161,7 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
   };
   const pinProcessingEvidence=(input:QueryInput):QueryInput=>{
     const supplied=input as QueryInput&{memoryCatalogMetadata?:MemoryCatalogMetadataReceipt};
-    if(!supplied.memoryCatalogMetadata){const receipt=evidenceReader.memoryCatalogMetadata(input.taskContext);if(receipt)input={...input,memoryCatalogMetadata:receipt,contextSourceContextDependencies:combineSourceContextDependencies([input.contextSourceContextDependencies,receipt.sourceContextDependencies])} as QueryInput;}
+    if(!supplied.memoryCatalogMetadata){const receipt=evidenceReader.memoryCatalogMetadata(input.taskContext);if(receipt)input={...input,memoryCatalogMetadata:receipt,contextSourceContextDependencies:combineSourceContextDependencies([input.contextSourceContextDependencies,receipt.liveSourceContextDependencies??[]])} as QueryInput;}
     if(!input.evidenceIds||input.executionLane==='interactive')return input;
     const missing=input.evidenceIds.filter(id=>!input.processingEvidence?.[id]);
     return missing.length?{...input,processingEvidence:{...Object.fromEntries(readEvidence(missing).map(record=>[record.id,memoryEvidenceFingerprint(record)])),...input.processingEvidence}}:input;

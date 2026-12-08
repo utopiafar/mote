@@ -28,7 +28,7 @@ const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STEP_OVERRIDES_KEY='background_model_step_overrides';
 const isMemoryStepKind=(kind:string)=>kind==='memory.batch'||kind==='memory.input'||kind==='memory.topics'||kind.startsWith('memory.phase.');
 const isBatchStepKind=(kind:string)=>kind==='batch.item'||kind==='batch.reduce';
-const isBuiltinManualStep=(step:{kind:string;operationId:string})=>step.operationId.startsWith('query:')||step.kind==='imports.prepare'||step.kind==='imports.commit';
+const isBuiltinManualStep=(step:{kind:string;operationId:string})=>step.operationId.startsWith('query:');
 const sourceIdsSchema=z.array(z.string().min(1).max(256)).max(1000);
 const command=z.object({
   revision:z.number().int().nonnegative(),
@@ -278,7 +278,7 @@ export class BackgroundModelAuthorization {
     if(step.operationId.startsWith('query:')){
       return {id:'owner-query:'+step.operationId.slice('query:'.length),kind:'manual',roots:[step.operationId],connections:this.available()};
     }
-    if(step.kind==='imports.prepare'||step.kind==='imports.commit'){
+    if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&override==='manual'){
       return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
     }
     if(override==='automatic')return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
@@ -480,7 +480,8 @@ export class BackgroundModelAuthorization {
       }
       return;
     }
-    if(work.kind==='automatic')this.saveStepOverride(stepId,'automatic');
+    if(work.kind==='manual'&&(info.kind==='imports.prepare'||info.kind==='imports.commit'))this.saveStepOverride(stepId,'manual');
+    else if(work.kind==='automatic')this.saveStepOverride(stepId,'automatic');
   }
   private bindStep(stepId:string,id:string,step?:Pick<ExecutionStep,'kind'|'operationId'>){
     const prior=this.stepWorks.get(stepId);
@@ -515,10 +516,10 @@ export class BackgroundModelAuthorization {
       importPhase&&['failed','blocked','waiting','cancelled','stale'].includes(step.state);
     if(!this.store.db.isTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||!retryable)throw new StoreError('Owner retry authority is unavailable',409);
     const priorId=this.stepWorks.get(step.id),prior=priorId?this.works.get(priorId):undefined;
-    if(prior?.kind==='manual'&&prior.id===current.id){if(memory)this.saveStepOverride(step.id,'manual');return;}
+    if(prior?.kind==='manual'&&prior.id===current.id){if(memory||importPhase)this.saveStepOverride(step.id,'manual');return;}
     if(prior?.kind==='manual'&&!same(prior.roots,current.roots)&&!(memory&&prior.roots.length===0))return;
     putBounded(this.stepWorks,step.id,current.id);
-    if(memory)this.saveStepOverride(step.id,'manual');
+    if(memory||importPhase)this.saveStepOverride(step.id,'manual');
   }
   captureStep(step:ExecutionStep){const id=this.currentId;if(id)this.bindStep(step.id,id,step);}
   private resolveStepWork(step:ExecutionStep):{work:Work;inMemory:boolean}|undefined{

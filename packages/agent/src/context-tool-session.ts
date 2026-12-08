@@ -204,7 +204,7 @@ export async function createContextToolSession(
         if(sourceId.length>0&&sourceId.length<=128&&Number.isSafeInteger(version)){state().discoveredSourceContexts.add(ref);rememberSourcePin({sourceId,version,fingerprint:match[3]});}}
     }
     const attribution=attributionContextSchema.safeParse(row.attributionContext);
-    if(attribution.success)for(const pin of attribution.data.sourceContextDeclarations??[])rememberSourcePin(pin);
+    if(attribution.success)for(const pin of attribution.data.sourceContextDeclarations??[]){if(!bounds.isLiveSourceContextPin||bounds.isLiveSourceContextPin(pin))rememberSourcePin(pin);}
     for(const [key,item] of Object.entries(row))if(key!=='attributionContext')rememberSourceContexts(item,mayDiscover);
   };
   canonical.disclosedIds=new Set([...(bounds.conversation?.evidenceDependencies?.ids??[]),...(bounds.contextEvidenceDependencies?.ids??[]),...(bounds.derivedContextEvidenceIds??[])]);

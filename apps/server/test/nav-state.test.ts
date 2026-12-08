@@ -60,6 +60,9 @@ test('NV2-02 stopping a plugin removes its badge without touching the others',as
 
 test('NV2-03 adding a library item changes only the library revision',async t=>{
   const {app}=await fixture(t);
+  // Seed the device's note capture source once so subsequent note creation only mutates library state.
+  const seed={id:randomUUID(),deviceId:'generated-device',deviceName:'Generated device',platform:'import',capturedAt:new Date().toISOString(),text:'Generated seed note'};
+  assert.equal((await app.inject({method:'POST',url:'/api/notes',headers,payload:seed})).statusCode,201);
   const before=state(await read(app));
   assert.deepEqual(Object.keys(before.revisions).sort(),[...revisionKeys].sort());
   const note={id:randomUUID(),deviceId:'generated-device',deviceName:'Generated device',platform:'import',capturedAt:new Date().toISOString(),text:'Generated navigation note'};

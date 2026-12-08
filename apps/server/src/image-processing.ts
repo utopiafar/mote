@@ -2,7 +2,8 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {ProviderFailure,captureOcrState,fileProcessingSchema,transcriptSchema,unknownAttributionContext,type CaptureRecord,type Transcript,type ProcessingService} from '@mote/shared';
+import {ProviderFailure,captureOcrState,fileProcessingSchema,transcriptSchema,unknownAttributionContext,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
+import {liveSourceContextPins} from './source-context-lineage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {FileProcessing} from './file-processing.js';
@@ -34,7 +35,7 @@ export type ImageSettings=z.infer<typeof settingsSchema>;
 export type ImageUnderstandingSelection={fingerprint:string;configured:boolean;receipt:Record<string,unknown>;connection?:ModelConnection};
 export type ImageUnderstanding={
  selection(service?:ProcessingService):ImageUnderstandingSelection;
- run(input:{record:CaptureRecord;original:ImageOriginal;ocr?:Transcript;signal:AbortSignal;readImage(input:import('@mote/shared').ImageReadInput):Promise<import('@mote/shared').ImageReadResult>;operationId:string;service?:ProcessingService;selectionFingerprint?:string;onReceipt?:(receipt:Record<string,unknown>)=>void;assertContextAuthority?:()=>void}):Promise<ImageInterpretation>;
+ run(input:{record:CaptureRecord;original:ImageOriginal;ocr?:Transcript;signal:AbortSignal;readImage(input:import('@mote/shared').ImageReadInput):Promise<import('@mote/shared').ImageReadResult>;operationId:string;service?:ProcessingService;selectionFingerprint?:string;sourceContextDependencies?:SourceContextDeclaration[];onReceipt?:(receipt:Record<string,unknown>)=>void;assertContextAuthority?:()=>void}):Promise<ImageInterpretation>;
 };
 type PlanStep={name:string;kind:string;stage:{id:string;version:string};dependsOn:string[]};
 type JobRow={capture_id:string;kind:string;state:string;error:string|null;attempts:number;available_at:number;auto_eligible:number};
@@ -97,7 +98,6 @@ export class ImageProcessing {
   processing.imageControl=this;
   const materials=this.materials();if(materials){
    const previous=materials.onContextChanged;materials.onContextChanged=(id,cause)=>{previous?.(id,cause);if(cause!=='derived')this.invalidateAttribution(id);};
-   const priorSource=materials.onSourceContextChanged;materials.onSourceContextChanged=id=>{priorSource?.(id);for(const row of db.prepare('SELECT capture_id FROM image_inputs WHERE source_id=?').all(id))this.invalidateImageAttribution(String(row.capture_id));};
   }
   for(const kind of ['ocr','understanding','derived'])this.unregister.push(engine.register({kind:'images.'+kind,pool:'images.'+kind,concurrency:()=>this.settings().concurrency,policy:kind==='ocr'?EXECUTION_POLICIES.localProcessing:kind==='understanding'?EXECUTION_POLICIES.modelCall:EXECUTION_POLICIES.deterministic,timeoutMs:()=>kind==='ocr'?this.processing.currentSettings().timeoutMs:kind==='derived'?900000:null,
    resourceKeys:step=>{const endpoint=this.processorEndpoint(step);return ['image-product:'+String(step.input.fingerprint),...(endpoint&&this.processorAdmission.resourceKey(endpoint)===this.processorAdmission.resourceKey(this.media.ocrEndpoint)?[this.processorAdmission.resourceKey(endpoint)]:[])];},validate:step=>this.valid(step),
@@ -445,7 +445,7 @@ export class ImageProcessing {
   const readImage=async(input:Omit<import('@mote/shared').ImageReadInput,'id'>)=>{signal.throwIfAborted();assertCurrent();const bytes:Buffer[]=[];for await(const part of guardedOriginal())bytes.push(part);return imageOutput(Buffer.concat(bytes),original.mimeType,{...input,id:row.capture_id},()=>this.valid(step));};
   const payload=await stage.run({record,hash:original.hash,mimeType:original.mimeType,dependencies,signal,readImage,
    ocr:async()=>{const processor=this.processing.runtime.registry.get(plan.binding.applied.profile.processorId),endpoint=this.processorEndpoint(step),run=()=>this.processing.runImageProcessor(row.capture_id,'image-product:'+String(step.input.fingerprint),signal,request=>processor.process({file:{id:record.id,title:record.windowTitle||record.appName||'Image',mimeType:original.mimeType,sizeBytes:original.sizeBytes},parameters:effectiveProcessorParameters(processor,plan.binding.applied.profile.parameters),settings:plan.binding.settings,maxAudioMs:0,signal,request,authorizeModel:assertCurrent,readOriginal:guardedOriginal}),processor.id==='image.http'?{step,generation:String(step.input.fingerprint),endpoint:plan.binding.settings.imageEndpoint,apiKey:plan.binding.settings.apiKey??'',assert:()=>{signal.throwIfAborted();if(!this.valid(step)||!this.engine.isCurrentGrant(step.id,fence))throw new ExecutionFailure('stale','input_changed');}}:undefined);const raw=await(endpoint?this.processorAdmission.run(endpoint,run):run());return processor.output?this.processing.runtime.outputs.decode(processor.output,raw).transcript:transcriptSchema.parse(raw);},
-   understand:async()=>{if(!this.options.understanding)throw new ExecutionFailure('blocked','model_unconfigured');return this.options.understanding.run({record,original,ocr:dependencies.ocr as Transcript|undefined,signal,readImage:input=>readImage(input),selectionFingerprint:typeof step.input.understandingFingerprint==='string'?step.input.understandingFingerprint:undefined,onReceipt:receipt=>{model=receipt;},assertContextAuthority:()=>{signal.throwIfAborted();assertCurrent();if(!this.valid(step)||!this.engine.isCurrentGrant(step.id,fence))throw new ProviderFailure({category:'permanent',code:'context_evidence_restricted'});},operationId:step.operationId,service:plan.binding.settings.analysisModel});},
+   understand:async()=>{if(!this.options.understanding)throw new ExecutionFailure('blocked','model_unconfigured');const sourceContextDependencies=liveSourceContextPins(this.processing.files.sources.contexts,record.attributionContext?.sourceContextDeclarations);return this.options.understanding.run({record,original,ocr:dependencies.ocr as Transcript|undefined,signal,readImage:input=>readImage(input),selectionFingerprint:typeof step.input.understandingFingerprint==='string'?step.input.understandingFingerprint:undefined,sourceContextDependencies,onReceipt:receipt=>{model=receipt;},assertContextAuthority:()=>{signal.throwIfAborted();assertCurrent();if(!this.valid(step)||!this.engine.isCurrentGrant(step.id,fence))throw new ProviderFailure({category:'permanent',code:'context_evidence_restricted'});},operationId:step.operationId,service:plan.binding.settings.analysisModel});},
   });
   signal.throwIfAborted();assertCurrent();
   if(stage.kind==='ocr'){const transcript=transcriptSchema.parse(payload);if(transcript.durationMs!==0||transcript.segments.map(s=>s.text).join('\n').length>100000)throw new StoreError('Invalid image OCR output',422);return {payload:transcript,kind:'ocr'};}
@@ -482,17 +482,22 @@ export class ImageProcessing {
   if(this.excludeMetadata(row))return {queued:false};
   const wait=this.processing.imageProcessorWait(id);if(wait==='running'||wait==='unknown'&&(!confirmUnknown||!this.processing.ownerCanConfirmUnknown(id,this.options.modelAuthority)))throw new StoreError('Previous image processing has not finished or its completion is unknown',409);if(confirmUnknown)this.processing.clearImageProcessorWait(id);
   const intentChanged=rememberIntent?this.processing.rememberModelIntent(id,'image',this.options.modelAuthority):Boolean(this.processing.modelIntent(id,'image'));
-  const pinned=this.pinnedUnderstanding(row),currentRow={...row,policy_json:null};let changed=false;
+  const pinned=this.pinnedUnderstanding(row),currentRow={...row,policy_json:null};let changed=false;const changedStages:string[]=[];
   try{
    const plan=this.recipe(currentRow),prior=this.engine.list({operationId:'image:'+id,limit:100}).items;
-   changed=pinned!==undefined&&pinned!==(this.options.understanding?.selection(plan.binding.settings.analysisModel).fingerprint??'unconfigured')||plan.steps.some(stage=>stage.kind!=='ocr'&&prior.some(step=>step.input.name===stage.name&&step.input.generation===row.generation&&step.input.fingerprint!==this.fingerprint(currentRow,stage)));
+   const modelChanged=pinned!==undefined&&pinned!==(this.options.understanding?.selection(plan.binding.settings.analysisModel).fingerprint??'unconfigured');
+   for(const stage of plan.steps){
+    if(stage.kind==='ocr')continue;
+    if(modelChanged||prior.some(step=>step.input.name===stage.name&&step.input.generation===row.generation&&step.input.fingerprint!==this.fingerprint(currentRow,stage)))changedStages.push(stage.name);
+   }
+   changed=modelChanged||changedStages.length>0;
   }catch{changed=true;/* Retry may adopt a new policy even when the old service or recipe is unavailable. */}
   if(intentChanged){for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id);}else this.cancel(id,false);
   this.store.db.prepare('UPDATE image_inputs SET semantic_withdrawn=0 WHERE capture_id=?').run(id);this.store.db.prepare('UPDATE image_inputs SET auto_eligible=1,generation=generation+?,reuse_allowed=?,policy_json=NULL,understanding_enabled=? WHERE capture_id=?').run(Number(recompute||intentChanged||changed),Number(!recompute),Number(this.settings().understandingEnabled),id);
   // Explicit completion grants a fresh budget to the unfinished current plan.
   // Successful OCR and superseded generations keep their existing receipts.
   if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT e.id FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND json_extract(e.input,'$.generation')=? AND e.state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);
-  this.store.db.prepare("UPDATE perception_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=? AND (?=1 OR state!='succeeded')").run(id,Number(recompute));return {queued:true};
+  this.store.db.prepare("UPDATE perception_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=? AND (?=1 OR state!='succeeded' OR kind IN (SELECT value FROM json_each(?)))").run(id,Number(recompute),JSON.stringify(changedStages));return {queued:true};
  }
  previewHistoricalOcr(raw:unknown={}){
   const query=historicalSchema.parse(raw),now=Date.now();for(const [token,entry] of this.previews)if(entry.expires<now)this.previews.delete(token);if(this.previews.size>=20)this.previews.delete(this.previews.keys().next().value!);

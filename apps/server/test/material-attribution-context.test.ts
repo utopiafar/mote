@@ -55,17 +55,21 @@ test('unknown stays readable; owner correction changes all projections and fence
   assert.throws(()=>materials.correctContext(first.id,first.revision,'owner'),{statusCode:409});
 });
 
-test('source defaults update existing and future materials; correction wins refresh and null resets inheritance',async t=>{
+test('source defaults apply forward-only to future materials; explicit Material correction wins and null resets inheritance',async t=>{
   const {materials,sources,draft}=await fixture(t),first=materials.publish(draft);
   sources.update('fixture',{ownerRelation:'third_party'});
-  let current=materials.get(first.id)!;assert.equal(current.attributionContext?.ownerRelation,'third_party');assert.equal(current.attributionContext?.basis,'owner_source');
-  const corrected=materials.correctContext(current.id,current.revision,'owner');
-  sources.update('fixture',{ownerRelation:'mixed'});current=materials.get(first.id)!;
-  assert.equal(current.attributionContext?.ownerRelation,'owner');assert.equal(current.attributionContext?.sourceDeclaration?.version,2);
-  current=materials.publish({...draft,title:'Generated new revision'},{expectedRevision:current.revision});assert.equal(current.attributionContext?.correction?.version,corrected.attributionContext?.correction?.version);
+  assert.equal(materials.get(first.id)?.revision,first.revision,'existing Material stays untouched when source ownerRelation changes');
+  assert.equal(materials.get(first.id)?.attributionContext?.ownerRelation,'unknown');
+  let second=materials.publish({...draft,id:materialId('fixture','second'),origin:{sourceId:'fixture',externalId:'second'}});
+  assert.equal(second.attributionContext?.ownerRelation,'third_party');assert.equal(second.attributionContext?.basis,'owner_source');
+  const corrected=materials.correctContext(second.id,second.revision,'owner');
+  sources.update('fixture',{ownerRelation:'mixed'});
+  assert.equal(materials.get(second.id)?.revision,corrected.revision);
+  let current=materials.publish({...draft,id:second.id,origin:second.origin,title:'Generated new revision'},{expectedRevision:corrected.revision});
+  assert.equal(current.attributionContext?.ownerRelation,'owner');assert.equal(current.attributionContext?.sourceDeclaration?.version,2);assert.equal(current.attributionContext?.correction?.version,corrected.attributionContext?.correction?.version);
   current=materials.correctContext(current.id,current.revision,null);assert.equal(current.attributionContext?.ownerRelation,'mixed');assert.equal(current.attributionContext?.basis,'owner_source');
-  sources.update('fixture',{ownerRelation:null});current=materials.get(first.id)!;assert.equal(current.attributionContext?.ownerRelation,'unknown');assert.equal(current.attributionContext?.basis,'default');
-  const future=materials.publish({...draft,id:materialId('fixture','future'),origin:{sourceId:'fixture',externalId:'future'}});assert.equal(future.attributionContext?.ownerRelation,'unknown');
+  sources.update('fixture',{ownerRelation:null});assert.equal(materials.get(current.id)?.attributionContext?.ownerRelation,'mixed');
+  const future=materials.publish({...draft,id:materialId('fixture','future'),origin:{sourceId:'fixture',externalId:'future'}});assert.equal(future.attributionContext?.ownerRelation,'unknown');assert.equal(future.attributionContext?.basis,'default');
 });
 
 test('Agent evidence shares Material exposure within a read and rechecks it after withdrawal',async t=>{
@@ -183,21 +187,21 @@ test('artifact retrieval exposes bounded per-original attribution contexts',asyn
   const segment=reader.segments({}).items.find(value=>value.id===output.id)!;assert.equal(segment.members.length,3);assert.equal(Object.keys(segment.attributionContexts).length,3);assert.equal(segment.membersTruncated,true);
 });
 
-test('source declaration reset retains a version fence against unknown-owner-unknown late results',async t=>{
-  const {materials,store,sources,draft,receipt}=await fixture(t);materials.publish(draft);
+test('source declaration reset retains a version fence against unknown-owner-unknown late results on raw captures',async t=>{
+  const {materials,store,sources,draft,receipt}=await fixture(t);
   const runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));t.after(()=>runtime.close());
   runtime.registry.register({id:'fixture.reset-race',version:'1',lane:'semantic',async process(){sources.update('fixture',{ownerRelation:'owner'});sources.update('fixture',{ownerRelation:null});return [{kind:'generated',text:'Obsolete default-context result',metadata:{}}];}});
   const job=runtime.enqueue([{name:'read',processor:'fixture.reset-race',inputs:[receipt.id]}]).read;await runtime.tick();
-  assert.deepEqual(runtime.view().jobs.find(j=>j.id===job)?.outputs,[]);const context=materials.get(draft.id)!.attributionContext!;
+  assert.deepEqual(runtime.view().jobs.find(j=>j.id===job)?.outputs,[]);const published=materials.publish(draft),context=published.attributionContext!;
   assert.equal(context.ownerRelation,'unknown');assert.equal(context.sourceDeclaration?.ownerRelation,null);assert.equal(context.sourceDeclaration?.version,2);
 });
 
 
 test('shared originals reuse identical context and expose bounded complete lineage for conflicting Material corrections',async t=>{
   const {materials,store,sources,draft,receipt}=await fixture(t),raw=store.evidence([receipt.id])[0];
-  const published=Array.from({length:35},(_,i)=>materials.publish({...draft,id:materialId('fixture','shared-'+i),origin:{sourceId:'fixture',externalId:'shared-'+i}}));
   assert.deepEqual(materials.contextForEvidence(raw),{version:1,ownerRelation:'unknown',basis:'default'});
   sources.update('fixture',{ownerRelation:'third_party'});
+  const published=Array.from({length:35},(_,i)=>materials.publish({...draft,id:materialId('fixture','shared-'+i),origin:{sourceId:'fixture',externalId:'shared-'+i}}));
   const same=materials.contextForEvidence(raw);assert.equal(same.ownerRelation,'third_party');assert.equal(same.basis,'owner_source');assert.equal(same.materialDeclarations,undefined);
   const ordered=published.map(item=>materials.get(item.id)!).sort((a,b)=>a.id.localeCompare(b.id)),first=ordered[0],hidden=ordered.at(-1)!;
   const owner=materials.correctContext(first.id,first.revision,'owner'),conflict=materials.contextForEvidence(raw);
@@ -273,31 +277,35 @@ test('Material correction stales raw, chunk and linked-excerpt semantic claims w
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batchId)!.json)).status,'invalidated');assert.equal(store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,changes);
 });
 
-test('source default correction stales raw semantic claims even before a Material exists',async t=>{
+test('source default change preserves existing raw semantic claims while fencing in-flight extraction',async t=>{
   const {store,materials,sources,receipt,reader}=await fixture(t),raw=reader.memories.readEvidence([receipt.id])[0];
   const claims=[semanticClaim(reader.memories,raw,'unorganized proposed'),semanticClaim(reader.memories,raw,'unorganized published','memory',true),semanticClaim(reader.memories,raw,'unorganized observation','observation',true)];
   const before=store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,oldFingerprint=memoryEvidenceFingerprint(raw);assert.equal(materials.list().items.length,0);
   sources.update('fixture',{ownerRelation:'third_party'});
-  for(const claim of claims)assert.equal(reader.memories.get(claim.id).status,'stale');
+  assert.equal(reader.memories.get(claims[0].id).status,'proposed');
+  assert.equal(reader.memories.get(claims[1].id).status,'published');
+  assert.equal(reader.memories.get(claims[2].id).status,'published');
+  reader.assertMemoryReadable([claims[1]]);
   assert.equal(store.isCurrentEvidence(receipt.id),true);assert.equal(materials.list().items.length,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,before);
   assert.notEqual(memoryEvidenceFingerprint(reader.memories.readEvidence([receipt.id])[0]),oldFingerprint);assert.throws(()=>semanticClaim(reader.memories,raw,'late unorganized result','memory',false,{[raw.id]:oldFingerprint}),{statusCode:409});
 });
 
 
-test('source correction before any Material withdraws generic semantic products and their downstream excerpt results',async t=>{
+test('source ownerRelation change preserves completed raw semantic products while applying to new jobs without automatic rerun',async t=>{
  const {store,materials,sources,receipt}=await fixture(t),reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials),runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));
  t.after(()=>runtime.close());
  const excerpt=await sources.upsert('fixture',{externalId:'generated-transcript-excerpt',revision:'1',observedAt:'2026-10-01T01:00:00Z',kind:'file',layer:'original',text:'Generated verbatim transcript',document:{contentRole:'transcript',timeBasis:'unknown'}});
  store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)').run(receipt.id,excerpt.id);
- runtime.registry.register({id:'fixture.before-material',version:'1',lane:'semantic',async process(){return [{kind:'generated',text:'Generated obsolete interpretation',metadata:{}}];}});
+ runtime.registry.register({id:'fixture.before-material',version:'1',lane:'semantic',async process(){return [{kind:'generated',text:'Generated completed interpretation',metadata:{}}];}});
  const originals=runtime.enqueue([{name:'root',processor:'fixture.before-material',inputs:[receipt.id]},{name:'excerpt',processor:'fixture.before-material',inputs:[excerpt.id]}]);await runtime.tick();
  const output=(jobId:string)=>runtime.view().jobs.find(job=>job.id===jobId)!.outputs[0],root=output(originals.root),excerptResult=output(originals.excerpt);
  const downstream=runtime.enqueue([{name:'downstream',processor:'fixture.before-material',artifactInputs:[{id:root,revision:store.archive.get(root)!.revision}]}]).downstream;await runtime.tick();const descendant=output(downstream);
  assert.equal(materials.list().items.length,0);for(const id of [root,excerptResult,descendant])assert.ok(store.archive.get(id));
  sources.update('fixture',{ownerRelation:'third_party'});
- for(const id of [root,excerptResult,descendant])assert.equal(store.archive.get(id),undefined,'old semantic products cannot be queried under new attribution');
- assert.equal(reader.segments({}).items.length,0);assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts_fts').get()!.n,0);
+ for(const id of [root,excerptResult,descendant])assert.ok(store.archive.get(id),'completed semantic products stay preserved forward-only');
  assert.equal(store.evidence([excerpt.id])[0].ocrText,'Generated verbatim transcript');assert.equal(store.isCurrentEvidence(excerpt.id),true);
  assert.ok(store.db.prepare('SELECT 1 FROM file_evidence_links WHERE parent_id=? AND capture_id=?').get(receipt.id,excerpt.id));
- await runtime.tick();assert.equal(store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,0,'correction does not authorize automatic regeneration');
+ const countBefore=store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n;
+ await runtime.tick();assert.equal(store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,countBefore,'source update does not authorize automatic regeneration');
+ assert.equal(reader.context([store.evidence([receipt.id])[0]])[0].attributionContext?.ownerRelation,'third_party');
 });

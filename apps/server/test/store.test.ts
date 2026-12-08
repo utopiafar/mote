@@ -145,11 +145,15 @@ test('archive import validates checksums and rolls back all entries on a late co
   await assert.rejects(target.importArchive({...archive,captures:[{...f,id:randomUUID()}, {...f,ocrText:'conflict'}]}),/different content/);
   assert.equal((target.stats() as {captures:number}).captures,1);
 });
-test('deletion respects shared blobs and invalidates derived insights',async t=>{
+test('deletion respects shared blobs, preserves insights on ordinary delete, and removes referencing insights on privacy erasure',async t=>{
   const store=vault(t);const a=await fixture(),b={...a,id:randomUUID()};await store.ingest(a);await store.ingest(b);
-  store.saveInsight({answer:'fixture'},randomUUID());store.delete(a.id);
-  assert.equal((store.stats() as {blobs:number}).blobs,1);assert.equal(store.insights().items.length,0);
-  store.delete(b.id);assert.equal((store.stats() as {blobs:number}).blobs,0);assert.equal(readdirSync(store.assets.directory).length,0);assert.equal(store.search({query:'Mote'}).length,0);
+  store.saveInsight({answer:'fixture-a',evidenceDependencies:{version:1,complete:true,ids:[a.id]}},randomUUID());
+  store.saveInsight({answer:'fixture-b',evidenceDependencies:{version:1,complete:true,ids:[b.id]}},randomUUID());
+  store.delete(a.id);
+  assert.equal((store.stats() as {blobs:number}).blobs,1);assert.equal(store.insights().items.length,2,'ordinary deletion preserves historical insights');
+  store.db.exec('BEGIN IMMEDIATE');store.deleteInTransaction(b.id,false,false);store.db.exec('COMMIT');store.collectDeletedEvidence();
+  assert.equal((store.stats() as {blobs:number}).blobs,0);assert.equal(readdirSync(store.assets.directory).length,0);assert.equal(store.search({query:'Mote'}).length,0);
+  assert.deepEqual(store.insights().items.map(item=>item.answer),['fixture-a'],'privacy erasure deletes only insights referencing the erased record');
 });
 test('sampled intervals clip to range, do not overlap within a device, and keep device time separate',async t=>{
   const store=vault(t);

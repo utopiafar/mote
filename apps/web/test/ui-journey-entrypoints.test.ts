@@ -154,7 +154,7 @@ test('Library device pairing and Connections AI access keep their permissions se
     for (let i = 0; i < 40 && !d.querySelector(selector); i++) await tick();
   };
   await renderRoute('.discovery-source-catalog');
-  assert.equal(d.querySelector('a[href="#/connections/pair"]'), null);
+  assert.ok(d.querySelector('a[href="#/connections/pair"]'), 'unified Connections catalog exposes the device pairing card');
   const accessLink = [...d.querySelectorAll<HTMLAnchorElement>('a')].find(link => link.textContent?.trim() === 'AI 接入');
   assert.ok(accessLink);
   assert.equal(accessLink.hash, '#/connections/access');

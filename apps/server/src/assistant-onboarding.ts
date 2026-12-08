@@ -17,7 +17,7 @@ import type {MemoryPipeline,MemoryJobDetail} from './memory-pipeline.js';
 import type {SourceArchive} from './source-archive.js';
 import {scopeContainsHistory} from './query-scope.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
-import {assertSourceContextDependencies,combineSourceContextDependencies} from './source-context-lineage.js';
+import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
 import {addTaskEvidence,retireTaskRecordsSql,taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -415,8 +415,8 @@ export class AssistantOnboarding {
    ...questions.flatMap(question=>question.evidence.map(evidence=>evidence.id)),
   ]));
   const memoryRecords=this.reader.memories.readEvidence(memoryItems.flatMap(value=>value.evidenceIds));
-  const pins=combineSourceContextDependencies([sourceContextDependencies,...cards.map(card=>card.sourcePins),
-   ...this.materials.contextsForEvidence([...memoryRecords,...parents.values()]).map(context=>context.sourceContextDeclarations)]);
+  const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([sourceContextDependencies,...cards.map(card=>card.sourcePins),
+   ...this.materials.contextsForEvidence([...memoryRecords,...parents.values()]).map(context=>context.sourceContextDeclarations)]));
   const taskContext={
    turns:[],
    materials:[{ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,coverage,

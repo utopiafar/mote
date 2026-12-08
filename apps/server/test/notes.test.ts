@@ -62,12 +62,14 @@ test('note deletion invalidates evidence and cannot be resurrected by an offline
   const input = note({ text: '合成文本：焦虑、开心、待办都是本条原文，没有自动分类。' });
   await app.inject({ method: 'POST', url: '/api/notes', headers, payload: input });
   assert.equal(store.evidence([input.id])[0].mood, undefined);
-  store.saveInsight({ answer: 'synthetic derived insight' }, randomUUID());
+  store.saveInsight({ answer: 'synthetic derived insight', evidenceDependencies: { version: 1, complete: true, ids: [input.id] } }, randomUUID());
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/notes/${input.id}`, headers })).json().deleted, 1);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/notes/${input.id}`, headers })).json().deleted, 0);
   assert.equal((await app.inject({ url: `/api/notes/${input.id}`, headers })).statusCode, 404);
   assert.equal((await app.inject({ method: 'POST', url: '/api/notes', headers, payload: input })).statusCode, 410);
-  assert.deepEqual(store.search({ query: '合成文本' }), []); assert.equal(store.insights().items.length, 0);
+  assert.deepEqual(store.search({ query: '合成文本' }), []);
+  // Ordinary single-record deletion preserves historical insight reports (privacy erasure deletes them).
+  assert.deepEqual(store.insights().items.map(item => item.answer), ['synthetic derived insight']);
 });
 
 test('malformed note metadata and blank text reject before storage', async t => {
