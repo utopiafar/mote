@@ -112,8 +112,8 @@ export class CodexSession {
       this.root=launched.root;this.child=launched.child;
       const cwd=launched.cwd;
       if(this.ending)throw this.providerError();
-      this.exited=new Promise(done=>this.child!.once('close',(exitCode,signal)=>{this.fail(this.providerError(undefined,{source:'process',stage:'model',...(exitCode!==null?{exitCode}:{}),...(signal?{signal}:{})}));done();}));
-      this.child.on('error',error=>this.fail(this.providerError(undefined,errorDiagnostics(error))));
+      this.exited=new Promise(done=>this.child!.once('close',(exitCode,signal)=>{this.fail(this.providerError(this.threadId?undefined:{category:'transient',code:'provider_failed',executionStarted:false},{source:'process',stage:this.threadId?'model':'startup',...(exitCode!==null?{exitCode}:{}),...(signal?{signal}:{})}));done();}));
+      this.child.on('error',error=>this.fail(this.providerError(this.threadId?undefined:{category:'permanent',code:'provider_failed',executionStarted:false},{...errorDiagnostics(error),stage:this.threadId?'model':'startup'})));
       this.child.stdin.on('error',error=>this.fail(this.providerError(undefined,errorDiagnostics(error))));
       this.child.stderr.on('data',(chunk:Buffer)=>{this.bytes+=chunk.length;if(this.bytes>MAX_RPC_STREAM_BYTES)this.transportLimit('stream_limit',MAX_RPC_STREAM_BYTES);});
       this.child.stdout.setEncoding('utf8');

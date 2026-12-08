@@ -116,6 +116,7 @@ const unique=(ids:readonly string[])=>[...new Set(ids)].sort();
 const historicalCard=(card:Card)=>card.state==='stale'||card.evidenceStale||card.feedback.some(feedback=>feedback.evidenceStale);
 const suppressionOnly=(card:Card)=>historicalCard(card)&&card.feedback.some(feedback=>feedback.action==='never_remind');
 const cardIdentityRule='Use cardId:null and relatedCardIds:[] for a new suggestion ("new") or independent confirmation question ("confirm"). For an existing issue use "update", "resolve" or "confirm" with its exact cardId included in relatedCardIds, even when the wording changes. Omit a repeated issue when there is no supported change. Omit never-remind issues.';
+const followupOutputFormat='Return {"reason":"why","cards":[],"commitments":[]} with supported items, plus optional recordingItems and activities when requested. Activity evidence is an array, e.g. [{"evidenceIndex":0}]. A recording item or progress uses one evidence object, e.g. {"evidenceIndex":0}. For a new activity use update:"milestone", cardId:null. For card actions use exactly "new", "update", "resolve" or "confirm". '+cardIdentityRule+' Optional display labels only belong in the feed object. Never put citationIds inside answer.';
 function followupCardIdentity(item:z.infer<typeof cardProposal>,cards:readonly CardPin[]){
  const related=item.relatedCardIds.map(id=>cards.find(card=>card.id===id));
  if(related.some(card=>!card))return {kind:'invalid',reason:'Assistant referenced an unavailable card'} as const;
@@ -372,7 +373,7 @@ export class AssistantFollowup {
    ...this.materials.contextsForEvidence(memoryRecords).map(context=>context.sourceContextDeclarations)]));
   const currentRecords=this.reader.memories.readCurrentEvidence(contextDependencies),evidenceIds=unique(currentRecords.map(record=>record.id));
   const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
-  this.prepareRequest({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},originals,capacity,input.materialRefs.length===1,currentRecords);
+  this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
   await yieldTurn();assertActive();
   const completedEarlier=this.prior(input,selectedAdmission);if(completedEarlier)return accept(completedEarlier);
   // The query context and task lineage already retain the relevant evidence.
@@ -553,7 +554,7 @@ export class AssistantFollowup {
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
   const timeZone=this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
   const zonedInput=timeZone&&!input.timeZone?{...input,timeZone}:input;
-  const validated=withAssistantCardOutput(zonedInput,outputSchema,'Return {"reason":"why","cards":[],"commitments":[]} with supported items, plus optional recordingItems and activities when requested. Activity evidence is an array, e.g. [{"evidenceIndex":0}]. A recording item or progress uses one evidence object, e.g. {"evidenceIndex":0}. For a new activity use update:"milestone", cardId:null. For card actions use exactly "new", "update", "resolve" or "confirm". '+cardIdentityRule+' Optional display labels only belong in the feed object. Never put citationIds inside answer.',
+  const validated=withAssistantCardOutput(zonedInput,outputSchema,followupOutputFormat,
    (output,result)=>{
     const readRanges=result.evidenceReadRanges;
     const cardQuote=this.cardQuoteIssue(output.cards,snapshot,readRanges);

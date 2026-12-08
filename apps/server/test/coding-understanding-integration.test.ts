@@ -335,11 +335,10 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
  assert.deepEqual(calls,[{provider:'deepseek',phase:'understanding'},{provider:'custom',phase:'understanding'},{provider:'custom',phase:'review'}]);
 });
 
-test('a failed native startup in a saved Coding tail retains its cause and retries only that original range',async t=>{
- const root=mkdtempSync(join(tmpdir(),'mote-coding-native-startup-')),executable=join(root,'generated-unpatched'),probes=join(root,'probes.ndjson');
+test('a failed Codex startup in a saved Coding tail retains its cause and retries only that original range',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'mote-coding-codex-startup-')),executable=join(root,'missing-generated-codex');
  t.after(()=>rmSync(root,{recursive:true,force:true}));
  writeFileSync(join(root,'auth.json'),JSON.stringify({OPENAI_API_KEY:'generated-unused-credential'}),{mode:0o600});
- writeFileSync(executable,`#!${process.execPath}\nimport {appendFileSync,existsSync} from 'node:fs';\nappendFileSync(${JSON.stringify(probes)},JSON.stringify({capabilityProbe:process.argv[2]==='--mote-context-budget-version',credentialsLinked:existsSync(process.env.CODEX_HOME+'/auth.json')})+'\\n');\nprocess.stdout.write('generated-unpatched');\n`,{mode:0o700});
  let fail=true,tailKey='',nativeRunId:string|undefined;
  const attempts=new Map<string,number>(),reviews:string[]=[];
  const node=await appFixture(t,async(input,reader)=>{
@@ -361,14 +360,13 @@ test('a failed native startup in a saved Coding tail retains its cause and retri
  assert.equal(created.batches.length,2);assert.equal(created.batches[0].evidenceRanges.reduce((n,range)=>n+range.length,0),12000);
  const frozen=created.batches.map(batch=>batch.evidenceRanges);tailKey=JSON.stringify(frozen[1]);
  const failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
- assert.equal(failed.status,'failed');assert.equal(failed.completedBatches,1);assert.equal(failed.batches[1].errorCode,'processing_limit');
+ assert.equal(failed.status,'failed');assert.equal(failed.completedBatches,1);assert.equal(failed.batches[1].errorCode,'provider_failed');
  assert.equal(failed.batches[1].stage,'understanding');
  const child=String(node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(failed.batches[1].id)!.id),receipt=node.executor.failure(child)!;
- assert.equal(receipt.code,'processing_limit');assert.equal(receipt.causeCode,'native_budget_unavailable');assert.equal(receipt.executionStarted,false);
+ assert.equal(receipt.code,'provider_failed');assert.equal(receipt.causeCode,'ENOENT');assert.equal(receipt.executionStarted,false);
  assert.ok(nativeRunId);assert.equal(receipt.runId,nativeRunId);
- assert.equal(failed.failureReceipt!.runId,nativeRunId);assert.equal(failed.failureReceipt!.causeStepId,child);assert.equal(failed.failureReceipt!.causeCode,'native_budget_unavailable');assert.equal(failed.failureReceipt!.causeState,'failed');assert.equal(failed.failureReceipt!.phase,'understanding');
- assert.doesNotMatch(JSON.stringify([receipt,failed.failureReceipt]),/generated-unused-credential|generated-unpatched|Generated complete original/);
- assert.deepEqual(readFileSync(probes,'utf8').trim().split('\n').map(line=>JSON.parse(line)),[{capabilityProbe:true,credentialsLinked:false}]);
+ assert.equal(failed.failureReceipt!.runId,nativeRunId);assert.equal(failed.failureReceipt!.causeStepId,child);assert.equal(failed.failureReceipt!.causeCode,'ENOENT');assert.equal(failed.failureReceipt!.causeState,'failed');assert.equal(failed.failureReceipt!.phase,'understanding');
+ assert.doesNotMatch(JSON.stringify([receipt,failed.failureReceipt]),/generated-unused-credential|missing-generated-codex|Generated complete original/);
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
  await node.workflows.tick();await node.memoryPipeline.run(created.id);
  assert.equal(attempts.get(tailKey),1,'ordinary reentry cannot reopen failed native startup');

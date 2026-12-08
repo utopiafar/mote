@@ -1064,9 +1064,11 @@ export class MemoryPipeline {
         // re-entry and resource waiting alone must never reopen these children.
         if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode))&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_jobs'").get())for(const child of db.prepare("SELECT e.id FROM processing_jobs p JOIN execution_steps e ON e.id=p.id WHERE json_extract(p.json,'$.parentGrant.stepId')=? AND e.state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
         const extractionFailure=quotaOnly?undefined:this.phaseOutputs.retryFailed(batch.id,ownerAction,this.generationContract(job,batch,batch.chunks));
-        // A missing native budget gate fails before any request is sent.
-        // Restoring the gate lets the same planned extraction run unchanged.
-        const keepReadScope=!configurationChanged&&extractionFailure?.executionStarted===false&&extractionFailure.causeCode==='native_budget_unavailable';
+        // A startup failure before any request is sent does not indicate an
+        // oversized input; retrying keeps the existing read scope unchanged.
+        // Capacity rejections (processing_limit) still clear/split on retry even
+        // when Host preflight caught them before provider dispatch.
+        const keepReadScope=!configurationChanged&&extractionFailure?.executionStarted===false&&extractionFailure.code!=='processing_limit';
         const step=this.engine.get(batch.id);
         if(step)this.engine.retry(batch.id,ownerAction);
         // With the same model allowance the previous estimate would repeat the

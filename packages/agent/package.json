@@ -28,7 +28,6 @@
     }
   },
   "scripts": {
-    "native:prepare": "node native/prepare.mjs",
     "build": "tsc -b --stopBuildOnErrors && cp src/plugin.mjs dist/plugin.mjs && cp src/runtime/cli/mcp-stdio-relay.mjs dist/runtime/cli/mcp-stdio-relay.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors"

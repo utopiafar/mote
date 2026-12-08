@@ -5,7 +5,6 @@ import {createServer} from 'node:http';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {zstdDecompressSync} from 'node:zlib';
 import {buildApp} from '../src/app.js';
@@ -15,15 +14,17 @@ import type {ModelDomain} from '@mote/shared/models';
 
 const at='2026-11-01T00:00:00.000Z',headers={authorization:'Bearer generated-budget-owner'};
 async function fixture(t:TestContext,window=272000){
- const root=mkdtempSync(join(tmpdir(),'mote-followup-native-')),requests:any[]=[];
+ const root=mkdtempSync(join(tmpdir(),'mote-followup-codex-')),requests:any[]=[],serverErrors:unknown[]=[];
  let completionGate:Promise<void>|undefined;
  let node!:Awaited<ReturnType<typeof buildApp>>;
  const server=createServer(async(req,res)=>{
+  try{
   if(req.method!=='POST'||!req.url?.endsWith('/responses')){res.writeHead(404).end();return;}
   const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
   const raw=Buffer.concat(chunks),body=JSON.parse((req.headers['content-encoding']==='zstd'?zstdDecompressSync(raw):raw).toString());
+  const send=(type:string,value:unknown)=>res.write(`event: ${type}\ndata: ${JSON.stringify({type,...value as object})}\n\n`);
   requests.push(body);
-  assert.ok(estimateSerializedTokens(body).tokens+128000<=window,'every actual complete provider payload retains the native output reserve');
+  assert.ok(estimateSerializedTokens(body).tokens+128000<=window,`payload tokens ${estimateSerializedTokens(body).tokens} + 128000 must stay within ${window}`);
   assert.equal(body.max_output_tokens,undefined);
   assert.equal(body.service_tier,'priority','the assembled follow-up uses the production Terra Fast selection');
   const previous=body.input.findLast((item:any)=>item.type==='function_call_output');
@@ -36,18 +37,80 @@ async function fixture(t:TestContext,window=272000){
    {id:'generated-read',type:'function_call',call_id:'generated-read',name:'context_evidence',arguments:JSON.stringify({id:grant.id,offset:grant.offset+Math.max(0,grant.length-100),length:100}),status:'completed'},
   ];
   res.writeHead(200,{'content-type':'text/event-stream'});
-  const send=(type:string,value:unknown)=>res.write(`event: ${type}\ndata: ${JSON.stringify({type,...value as object})}\n\n`);
   send('response.created',{response:{id:'generated-response-'+requests.length,status:'in_progress'}});
   for(const [output_index,item] of output.entries()){send('response.output_item.added',{output_index,item});send('response.output_item.done',{output_index,item});}
   send('response.completed',{response:{id:'generated-response-'+requests.length,status:'completed',output,usage:{input_tokens:100,output_tokens:10,total_tokens:110}}});res.end();
+  }catch(error){serverErrors.push(error);if(!res.headersSent)res.writeHead(500);res.end(String(error));}
  });
  server.on('upgrade',(_req,socket)=>socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'));
  await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
- const executable=join(root,'native-wrapper.mjs'),origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
- const catalog=join(root,'generated-models.json');
- writeFileSync(catalog,JSON.stringify({models:[{slug:'gpt-6.1-terra',display_name:'Generated Terra Fast catalog',description:'Generated fixture',model_messages:{instructions_template:'Generated fixture model instructions.'},default_reasoning_level:'medium',supported_reasoning_levels:[{effort:'medium',description:'Generated fixture'}],shell_type:'shell_command',visibility:'list',supported_in_api:true,priority:0,supports_reasoning_summary_parameter:true,support_verbosity:false,truncation_policy:{mode:'tokens',limit:10000},context_window:272000,effective_context_window_percent:95,experimental_supported_tools:[],service_tiers:[{id:'priority',name:'Fast',description:'Generated Fast capability'}],additional_speed_tiers:['fast']}]}),{mode:0o600});
+ const executable=join(root,'codex-protocol-fixture.mjs'),origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
  writeFileSync(join(root,'auth.json'),JSON.stringify({OPENAI_API_KEY:'generated-unused-credential'}),{mode:0o600});
- writeFileSync(executable,`#!${process.execPath}\nimport {spawn} from 'node:child_process';\nconst args=process.argv.slice(2);const child=spawn(${JSON.stringify(fileURLToPath(new URL('../../../packages/agent/native/codex.mjs',import.meta.url)))},args[0]==='--mote-context-budget-version'?args:[...args,'-c',${JSON.stringify('openai_base_url='+JSON.stringify(origin+'/v1'))},'-c',${JSON.stringify('model_catalog_json='+JSON.stringify(catalog))}],{stdio:'inherit'});child.on('exit',code=>process.exit(code??1));process.on('SIGTERM',()=>child.kill('SIGTERM'));\n`,{mode:0o700});
+ writeFileSync(executable,`#!${process.execPath}
+import readline from 'node:readline';
+const send=v=>process.stdout.write(JSON.stringify(v)+'\\n');
+let thread=null,input=[],seq=100,usage={inputTokens:0,outputTokens:0,totalTokens:0};
+const pendingTools=new Map();
+async function callResponses(turnId){
+ for(;;){
+  const res=await fetch(${JSON.stringify(origin+'/v1/responses')},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:thread.model,service_tier:thread.serviceTier,instructions:thread.instructions,tools:thread.tools,input})});
+  const text=await res.text();
+  let completed=null,failed=null;
+  for(const line of text.split('\\n')){
+   if(!line.startsWith('data: '))continue;
+   const ev=JSON.parse(line.slice(6));
+   if(ev.type==='response.completed')completed=ev.response;
+   else if(ev.type==='response.failed')failed=ev.response;
+  }
+  if(failed){
+   const code=failed.error?.code==='context_length_exceeded'?'contextWindowExceeded':'internalServerError';
+   send({method:'turn/completed',params:{threadId:thread.id,turn:{id:turnId,status:'failed',error:{codexErrorInfo:code}}}});
+   return;
+  }
+  if(completed?.usage){
+   usage={inputTokens:usage.inputTokens+completed.usage.input_tokens,outputTokens:usage.outputTokens+completed.usage.output_tokens,totalTokens:usage.totalTokens+completed.usage.total_tokens};
+   send({method:'thread/tokenUsage/updated',params:{threadId:thread.id,tokenUsage:{total:usage}}});
+  }
+  const calls=(completed?.output??[]).filter(item=>item.type==='function_call');
+  if(!calls.length){
+   const msg=(completed?.output??[]).find(item=>item.type==='message');
+   const outText=msg?.content?.find(part=>part.type==='output_text')?.text??'';
+   send({method:'item/completed',params:{threadId:thread.id,turnId,item:{id:msg?.id??'msg',type:'agentMessage',text:outText}}});
+   send({method:'turn/completed',params:{threadId:thread.id,turn:{id:turnId,status:'completed'}}});
+   return;
+  }
+  for(const call of calls){
+   input.push(call);
+   const id=++seq;
+   const result=await new Promise(resolve=>{pendingTools.set(id,resolve);send({id,method:'item/tool/call',params:{threadId:thread.id,turnId,tool:call.name,namespace:null,arguments:JSON.parse(call.arguments)}});});
+   const items=(result?.contentItems??[]).map(item=>item.type==='inputText'?{type:'input_text',text:item.text}:item);
+   input.push({type:'function_call_output',call_id:call.call_id,output:items});
+  }
+ }
+}
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ if(!line.trim())return;
+ const m=JSON.parse(line);
+ if(m.id!==undefined&&!m.method){const resolve=pendingTools.get(m.id);if(resolve){pendingTools.delete(m.id);resolve(m.result);}return;}
+ if(m.method==='initialize')send({id:m.id,result:{}});
+ else if(m.method==='account/read')send({id:m.id,result:{account:{type:'apiKey'}}});
+ else if(m.method==='thread/start'){
+  const tier=m.params.serviceTier==='fast'?'priority':m.params.serviceTier;
+  thread={id:'generated-thread',model:m.params.model,serviceTier:tier,instructions:m.params.baseInstructions,tools:m.params.dynamicTools};
+  send({id:m.id,result:{thread:{id:thread.id,model:thread.model},model:thread.model,serviceTier:tier,approvalPolicy:'never',sandbox:{type:'readOnly'}}});
+ }else if(m.method==='turn/start'){
+  const turnId='generated-turn-'+(++seq);
+  const parts=(m.params.input??[]).map(part=>part.type==='text'?{type:'input_text',text:part.text}:part);
+  input.push({type:'message',role:'user',content:parts});
+  send({id:m.id,result:{turn:{id:turnId}}});
+  void callResponses(turnId);
+ }else if(m.method==='turn/steer'){
+  const parts=(m.params.input??[]).map(part=>part.type==='text'?{type:'input_text',text:part.text}:part);
+  input.push({type:'message',role:'user',content:parts});
+  send({id:m.id,result:{turnId:m.params.expectedTurnId}});
+ }
+});
+`,{mode:0o700});
  const config:ConfigurationPlatformOptions={path:(join(root,'data'))+'/mote.yaml',privateCredential:{token:'generated-budget-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:join(root,'data'),maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{provider:'codex',protocol:'codex-app-server',model:'gpt-6.1-terra',maxTokens:65536,apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'high'},codex:{executable:executable,home:root},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  t.after(async()=>{await node?.app.close();server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));rmSync(root,{recursive:true,force:true});});
  node=await buildApp(config,{backgroundWorker:false});
@@ -63,7 +126,7 @@ async function fixture(t:TestContext,window=272000){
  const material=node.materials.publish({id:initial.id,kind:'mote.note',schemaVersion:1,title:'Generated complete source',origin:initial.origin,members:[{id:'original',kind:'capture',ref:'capture:'+id}],
   blocks:Array.from({length:80},(_,i)=>({id:'generated-'+i,kind:'text' as const,format:'plain',text:`Generated block ${i}. `+'证'.repeat(1000),memberIds:['original']})),
   artifacts:[{key:'body',state:'ready',blockIds:Array.from({length:80},(_,i)=>'generated-'+i)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}},{expectedRevision:initial.revision});
- return {get node(){return node;},requests,material,originalId:id,setExpectedWindow(value:number){window=value;},holdCompletion(){let release!:()=>void;completionGate=new Promise<void>(done=>release=done);return release;},async restart(){
+ return {get node(){return node;},serverErrors,requests,material,originalId:id,setExpectedWindow(value:number){window=value;},holdCompletion(){let release!:()=>void;completionGate=new Promise<void>(done=>release=done);return release;},async restart(){
   const configuration={models:node.featureServices.configService.current(modelsConfigDomain),conversations:node.featureServices.configService.current(conversationsConfigDomain)};
   await node.app.close();node=await buildApp({...config,configuration} as ConfigurationPlatformOptions,{backgroundWorker:false});await node.app.ready();
  }};
@@ -138,7 +201,7 @@ test('full request packing splits automatic work below the transport ceiling and
  const states=()=>notes.map(id=>String(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)?.state));
  for(let i=0;i<8&&!states().every(state=>state==='succeeded');i++){
   await service.tick(f.node.assistantChanges);
-  for(const row of f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").all()){const batch=service.progress(String(row.id)).batch!.task.id;assert.equal((await wait(f,batch)).task.state,'succeeded');}
+  for(const row of f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").all()){const batch=service.progress(String(row.id)).batch!.task.id;const progress=await wait(f,batch);assert.equal(progress.task.state,'succeeded',JSON.stringify({serverErrors:f.serverErrors.map(String),items:progress.items.map(item=>f.node.executor.failure(item.id)??{state:item.state,error:item.error})}));}
   await service.tick(f.node.assistantChanges);
  }
  assert.deepEqual(states(),notes.map(()=> 'succeeded'));
@@ -185,6 +248,8 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  f.setExpectedWindow(272000);
  await service.tick(f.node.assistantChanges);
  const batch=String(state().started_batch);assert.notEqual(batch,'null');assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
+ const origBatch=f.node.store.db.prepare('SELECT w.started_batch FROM assistant_change_work w WHERE w.capture_id=?').get(f.originalId)?.started_batch;
+ if(typeof origBatch==='string'){assert.equal((await wait(f,origBatch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);}
  assert.equal(state().state,'succeeded');
  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(f.originalId)!.state,'succeeded','the blocked new original and the fixture original both complete');
 });
