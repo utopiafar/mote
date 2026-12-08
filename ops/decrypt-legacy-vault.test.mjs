@@ -231,7 +231,7 @@ test('delegation events prefixed with aes: or json:, multi-chunk/empty streaming
   writeFileSync(join(emptyDir, '0.aes'), sealAes(key, Buffer.alloc(0)), { mode: 0o600 });
   writeFileSync(join(largeDir, '0.aes'), sealAes(key, largePayload), { mode: 0o600 });
 
-  // Seed a delegation work plus encrypted, json:-enveloped, and legacy raw delegation_events rows.
+  // Seed a legacy delegation work plus encrypted, json:-enveloped, and legacy raw delegation_events rows.
   const { AgentYieldError } = await import('@mote/agent');
   const { DelegationRuntime } = await import('../apps/server/src/delegation-runtime.js');
   const { ExecutionEngine } = await import('../apps/server/src/execution-engine.js');
@@ -241,7 +241,8 @@ test('delegation events prefixed with aes: or json:, multi-chunk/empty streaming
   seedRuntime.start({ id: 'w-edge', profileId: 'seed-coord', goal: 'edge', input: {}, allowedCapabilities: [] });
   await seedRuntime.close();
   await seedEngine.close();
-  initial.db.prepare('DELETE FROM delegation_events WHERE work_id=?').run('w-edge');
+  initial.db.prepare("UPDATE delegation_works SET events_json='[]' WHERE id=?").run('w-edge');
+  initial.db.exec('CREATE TABLE IF NOT EXISTS delegation_events(id INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT NOT NULL, type TEXT NOT NULL, message TEXT, unit_id TEXT, at TEXT NOT NULL)');
   for (const literal of ['aes:status', 'json:not-json']) {
     const sealed = 'aes:' + sealAes(key, Buffer.from(JSON.stringify(literal))).toString('base64');
     initial.db.prepare('INSERT INTO delegation_events(work_id,type,message,unit_id,at) VALUES(?,?,?,?,?)')
@@ -259,18 +260,18 @@ test('delegation events prefixed with aes: or json:, multi-chunk/empty streaming
   assert.deepEqual(readFileSync(join(emptyDir, '0.plain')), Buffer.alloc(0));
   assert.deepEqual(readFileSync(join(largeDir, '0.plain')), largePayload);
 
-  // Reopening EvidenceStore and reading through DelegationRuntime.get() must decode
-  // migrated `aes:`/`json:` rows, `json:` envelopes, and legacy unencrypted raw text compatibly.
+  // Reopening EvidenceStore and reading through DelegationRuntime.get() must migrate
+  // and decode legacy `aes:`/`json:` rows, `json:` envelopes, and raw text compatibly.
   const reopened = new Store(dir);
   t.after(() => reopened.close());
-  const engine = new ExecutionEngine(reopened);
-  const runtime = new DelegationRuntime(reopened, engine, { autoPump: false });
-  t.after(async () => { await runtime.close(); await engine.close(); });
   const rawMigrated = reopened.db
     .prepare('SELECT message FROM delegation_events WHERE work_id=? ORDER BY id')
     .all('w-edge')
     .map(r => String(r.message));
   assert.deepEqual(rawMigrated.slice(0, 2), ['json:"aes:status"', 'json:"json:not-json"']);
+  const engine = new ExecutionEngine(reopened);
+  const runtime = new DelegationRuntime(reopened, engine, { autoPump: false });
+  t.after(async () => { await runtime.close(); await engine.close(); });
   const edgeWork = runtime.get('w-edge');
   assert.deepEqual(
     edgeWork.events.map(e => e.message),
@@ -311,15 +312,10 @@ test('delegation events prefixed with aes: or json:, multi-chunk/empty streaming
   assert.ok(loaded.events.some(e => e.message === 'aes:status'));
   assert.ok(loaded.events.some(e => e.message === 'json:not-json'));
   assert.ok(loaded.events.some(e => e.message === 'null'));
-  const rawLiveMessages = reopened.db
-    .prepare('SELECT message FROM delegation_events WHERE work_id=? AND message IS NOT NULL ORDER BY id')
-    .all('w-live')
-    .map(r => String(r.message));
-  assert.deepEqual(rawLiveMessages, [
-    `json:${JSON.stringify('json:not-json')}`,
-    `json:${JSON.stringify('null')}`,
-    `json:${JSON.stringify('aes:status')}`,
-  ]);
+  const rawLiveMessages = JSON.parse(String(reopened.db.prepare('SELECT events_json FROM delegation_works WHERE id=?').get('w-live').events_json))
+    .filter(event => event.message !== undefined)
+    .map(event => event.message);
+  assert.deepEqual(rawLiveMessages, ['json:not-json', 'null', 'aes:status']);
   await runtime.close();
   await engine.close();
   reopened.close();

@@ -155,8 +155,8 @@ for(const restart of [false,true])test(`owner HTTP research ${restart?'resumes a
   await until(()=>f.started.some(call=>call.index===0)?true:undefined,f.describe);f.gates[0].release();
   await until(()=>f.started.some(call=>call.index===1)?true:undefined,f.describe);assert.deepEqual(f.calls,[1,1,0]);
   const first=await until(()=>{const [unit]=f.node.delegation.get('query:'+f.id).units;return unit.status==='succeeded'?unit:undefined;},f.describe);
-  const product=f.node.store.db.prepare('SELECT * FROM delegation_artifacts WHERE unit_id=?').get(first.id);assert.ok(product);
-  await f.restart();const run=await f.completed();assert.equal(run.status,'completed');assert.deepEqual(f.calls,[1,2,1]);assert.deepEqual(f.node.store.db.prepare('SELECT * FROM delegation_artifacts WHERE unit_id=?').get(first.id),product,'the completed encrypted product is reused byte for byte');
+  const product=f.node.store.db.prepare('SELECT artifact_json,artifact_metadata FROM delegation_units WHERE id=? AND artifact_json IS NOT NULL').get(first.id);assert.ok(product);
+  await f.restart();const run=await f.completed();assert.equal(run.status,'completed');assert.deepEqual(f.calls,[1,2,1]);assert.deepEqual(f.node.store.db.prepare('SELECT artifact_json,artifact_metadata FROM delegation_units WHERE id=? AND artifact_json IS NOT NULL').get(first.id),product,'the completed encrypted product is reused byte for byte');
  }else{
   await until(()=>f.started.length===2?true:undefined,f.describe);assert.deepEqual(f.calls,[1,1,0]);assert.equal(f.node.delegation.get('query:'+f.id).units[2].status,'waiting');for(const gate of f.gates)gate.release();await f.completed();assert.deepEqual(f.calls,[1,1,1]);
  }

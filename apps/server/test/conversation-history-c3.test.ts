@@ -186,7 +186,7 @@ test('queued history reads retain their original lineage and reject changed hist
   assert.ok(saved.result!.evidenceDependencies!.ids.includes(evidence),'on-demand old evidence remains a dependency of the answer');
   node.store.invalidateConversationAnswers([evidence],true);
   assert.equal(node.conversations.get(id).turns.find(turn=>turn.id===first.messageId)!.evidenceDeleted,true);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM delegation_payloads WHERE work_id=?').get('query:'+first.messageId)!.n,0,'erasure clears the saved workspace as well as the answer');
+  assert.equal(node.store.db.prepare('SELECT count(*) n FROM delegation_works WHERE id=? AND payload_json IS NOT NULL').get('query:'+first.messageId)!.n,0,'erasure clears the saved workspace as well as the answer');
   new Conversations(node.store).delete(id);id=node.conversations.main().id;
   target=append('GENERATED_LATE_NEEDLE');for(let i=0;i<21;i++)append('Generated later filler '+i);mode='delete';
   const late=await run();if(failure)throw failure;

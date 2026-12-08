@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {ContextToolError,AgentYieldError,HOST_DELEGATION_CONTROL_DEFINITIONS,HOST_DELEGATION_MAX_DEPTH,HostDelegationRegistrationError,HostDelegationScopeError,assertHostDelegationCapability,createHostDelegationChannel,narrowHostDelegationScope,type ContextRecord,type HostControlChannel,type HostControlResult,type HostDelegationScope,type QueryInput} from '@mote/agent';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionGrant,type ExecutionLane,type ExecutionState,type ExecutionStep} from './execution-engine.js';
 import type {FailureContext} from './execution-failures.js';
-import {DelegationStore} from './delegation-store.js';
+import {DelegationStore,type StoredDelegationEvent} from './delegation-store.js';
 import {queryWorkspace,type QueryWorkspace} from './delegation-protocol.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {sourceContextDeclarationSchema,type SourceContextDeclaration} from '@mote/shared';
@@ -13,23 +13,14 @@ import {combineSourceContextDependencies} from './source-context-lineage.js';
 export {originalEvidenceReceipt} from '@mote/agent';
 
 export type DelegationScope=HostDelegationScope;
-export type DelegationUnit={id:string;workId:string;capabilityId:string;capabilityVersion:string;title:string;goal:string;input:Record<string,unknown>;scope:DelegationScope;dependencies:string[];stepId:string;status:ExecutionState;attempts:number;artifactId?:string;error?:string;external?:boolean};
-export type DelegationEvent={id:number;type:string;message?:string;unitId?:string;at:string};
-export type DelegationWork={id:string;operationId:string;profileId:string;goal:string;status:ExecutionState;createdAt:string;updatedAt:string;revision:number;requestHash:string;scope:DelegationScope;allowedCapabilities:string[];evidenceRevision:number;planningComplete?:boolean;plannedUnitIds?:string[];wait?:{unitIds:string[];mode:'any'|'all'};error?:string;failureReceipt?:ExecutionFailureReceipt;units:DelegationUnit[];events:DelegationEvent[]};
-/** A terminal planner is different from an accepted semantic stop proposal. */
-export class DelegationPlanningError extends StoreError {
- constructor(readonly workId:string,readonly state:ExecutionState,readonly code:string,readonly receipt?:ExecutionFailureReceipt){super('Delegation planning did not complete',409);}
-}
+export type DelegationUnit={id:string;workId:string;capabilityId:string;capabilityVersion:string;title:string;goal:string;input:Record<string,unknown>;scope:DelegationScope;dependencies:string[];stepId:string;status:ExecutionState;attempts:number;artifactId?:string;error?:string};
+export type DelegationEvent=StoredDelegationEvent;
+export type DelegationWork={id:string;operationId:string;profileId:string;goal:string;status:ExecutionState;createdAt:string;updatedAt:string;revision:number;requestHash:string;scope:DelegationScope;allowedCapabilities:string[];evidenceRevision:number;wait?:{unitIds:string[];mode:'any'|'all'};error?:string;failureReceipt?:ExecutionFailureReceipt;units:DelegationUnit[];events:DelegationEvent[]};
 export type DelegationProduct={value:unknown;summary?:string;coverage?:unknown;evidence?:readonly ContextRecord[];dependencies?:readonly ContextRecord[];dependencyIds?:readonly string[];sourceContextDependencies?:readonly SourceContextDeclaration[]};
 export interface DelegationCapability {
  id:string;version:string;description:string;inputSchema?:Record<string,unknown>;maxInputCharacters?:number;
  /** Only one level is executable; a registered value other than one is refused. */
  maxDepth?:number;
- /** A proposal is handed atomically to a product's existing durable executor. */
- proposal?:boolean;
- /** Host product hooks revoke/retry its own durable grants synchronously. */
- cancel?:(unit:Readonly<DelegationUnit>,work:Readonly<DelegationWork>)=>void;
- retry?:(unit:Readonly<DelegationUnit>,work:Readonly<DelegationWork>)=>void;
  validate?:(unit:Readonly<DelegationUnit>,work:Readonly<DelegationWork>)=>boolean;
  execute:(unit:Readonly<DelegationUnit>,context:{signal:AbortSignal;scope:DelegationScope;grant:ExecutionGrant;work:DelegationWork;step:ExecutionStep})=>Promise<DelegationProduct>;
 }
@@ -40,11 +31,9 @@ export interface DelegationCoordinator {
  lane?:ExecutionLane;
  /** Only this active fragment spends a caller's optional execution budget. */
  timeoutMs?:(work:DelegationWork,input:unknown)=>number|null;
- /** Metadata planning finishes before the product hands its units to existing jobs. */
- awaitExternal?:boolean;
  /** Pure input authority is checked on every resume and commit. */
  validate?:(work:DelegationWork,input:unknown)=>boolean;
- commit?:(work:DelegationWork,result:unknown)=>void|{acceptedUnitIds:readonly string[]};
+ commit?:(work:DelegationWork,result:unknown)=>void;
  classify?:(error:unknown)=>ExecutionFailure;
  failureContext?:(work:DelegationWork,input:unknown)=>FailureContext;
 }
@@ -77,13 +66,26 @@ export class DelegationRuntime {
     return this.coordinators.get(String(profileId))?.lane??'background';}
    catch{return 'background';}
   }});
-  if(options.autoPump!==false){this.timer=setInterval(()=>{void this.tick().catch(()=>{});},500);this.timer.unref();}
+  if(options.autoPump!==false&&this.hasPendingWork())this.ensurePump();
  }
+ private hasPendingWork(){
+  return Boolean(this.store.db.prepare(`SELECT 1 FROM delegation_works w WHERE json_extract(w.json,'$.status') IN ('waiting','running') OR EXISTS(SELECT 1 FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.operation_id=json_extract(w.json,'$.operationId') AND e.state IN ('waiting','running')) OR EXISTS(SELECT 1 FROM delegation_units u JOIN execution_steps e ON e.id=json_extract(u.json,'$.stepId') WHERE u.work_id=w.id AND e.state IN ('waiting','running')) LIMIT 1`).get());
+ }
+ private ensurePump(){
+  if(this.options.autoPump===false||this.closed||this.timer)return;
+  this.timer=setInterval(()=>{void this.tick().catch(()=>{});},500);
+  this.timer.unref();
+ }
+ private stopPumpIfIdle(){
+  if(this.timer&&!this.hasPendingWork()){clearInterval(this.timer);this.timer=undefined;}
+ }
+ /** True while the reconciliation timer is active (only when active work exists). */
+ get pumping(){return this.timer!==undefined;}
  register(capability:DelegationCapability){
   assertHostDelegationCapability(capability);
   if(this.capabilities.has(capability.id))throw new HostDelegationRegistrationError('Duplicate delegation capability');
   const entry=Object.freeze({...capability});this.capabilities.set(entry.id,entry);
-  if(!entry.proposal)this.unregister.push(this.engine.register({kind:`delegation.unit.${entry.id}`,pool:'delegated-agents',concurrency:this.options.concurrency??(()=>4),policy:EXECUTION_POLICIES.orchestration,
+  this.unregister.push(this.engine.register({kind:`delegation.unit.${entry.id}`,pool:'delegated-agents',concurrency:this.options.concurrency??(()=>4),policy:EXECUTION_POLICIES.orchestration,
    validate:step=>this.currentUnit(step,entry),
    execute:(step,signal,grant)=>{const unit=this.unit(String(step.input.unitId));return entry.execute(unit,{signal,scope:unit.scope,grant,work:this.get(unit.workId),step});},
    commit:(step,result)=>this.commitUnit(step,result as DelegationProduct),project:step=>this.projectUnit(step),
@@ -103,9 +105,11 @@ export class DelegationRuntime {
    },
    commit:(step,value)=>{const work=this.raw(String(step.input.workId)),outcome=value as {yielded:boolean;result?:unknown};
     if(outcome.yielded){work.status='waiting';this.save(work);this.wake(work.id);return;}
-    if(work.units.some(unit=>!terminal(unit.status)&&!unit.external))throw new ExecutionFailure('permanent','unfinished_delegation');
-    const receipt=profile.commit?.(this.get(work.id),outcome.result);
-    this.completePlan(work,profile,outcome.result,receipt);
+    if(work.units.some(unit=>!terminal(unit.status)))throw new ExecutionFailure('permanent','unfinished_delegation');
+    profile.commit?.(this.get(work.id),outcome.result);
+    this.journal.saveResult(work.id,outcome.result??null);
+    work.status='succeeded';delete work.wait;delete work.error;this.save(work);this.event(work.id,'completed');
+    this.stopPumpIfIdle();
    },classify:error=>error instanceof DOMException&&error.name==='TimeoutError'?new ExecutionFailure('permanent','timeout'):profile.classify?.(error)??new ExecutionFailure('permanent','coordinator_failed'),failureContext:step=>{const work=this.get(String(step.input.workId));return {workId:work.id,...profile.failureContext?.(work,this.journal.payload(work.id))};},project:step=>this.projectCoordinator(step),
   }));
   return profile;
@@ -143,16 +147,23 @@ export class DelegationRuntime {
   });
  }
  private notifyAllWorks(){for(const id of [...this.workListeners.keys()])this.notifyWork(id);}
- private event(workId:string,type:string,message?:string,unitId?:string){const types:Record<string,string>={started:'work.started',branch_started:'branch.started',branch_completed:'branch.completed',branch_attention:'branch.failed',waiting:'work.waiting',resumed:'work.resumed',completed:'work.completed',cancelled:'work.cancelled',branch_linked:'plan.updated',branch_cancelled:'branch.cancelled',branch_retried:'branch.retried'};this.store.db.prepare('INSERT INTO delegation_events(work_id,type,message,unit_id,at) VALUES(?,?,?,?,?)').run(workId,types[type]??type,message!==undefined?`json:${this.journal.encodePrivate(message)}`:null,unitId??null,new Date().toISOString());}
- get(id:string):DelegationWork {const work=this.raw(id);if(activeWork(work.status)&&this.engine.cancellationAliasRevoked(id))work.status='cancelled';
+ private event(workId:string,type:string,message?:string,unitId?:string){
+  const types:Record<string,string>={started:'work.started',branch_started:'branch.started',branch_completed:'branch.completed',branch_attention:'branch.failed',waiting:'work.waiting',resumed:'work.resumed',completed:'work.completed',cancelled:'work.cancelled',branch_cancelled:'branch.cancelled',branch_retried:'branch.retried'};
+  this.journal.appendEvent(workId,{type:types[type]??type,at:new Date().toISOString(),...(message!==undefined?{message}:{}),...(unitId?{unitId}:{})});
+ }
+ get(id:string):DelegationWork {
+  const work=this.raw(id);
+  if(activeWork(work.status)&&this.engine.cancellationAliasRevoked(id))work.status='cancelled';
   if(work.status!=='cancelled'&&!['source_context_changed','evidence_deleted'].includes(work.error??''))try{this.validateSourceContextDependencies(this.sourceContextDependencies(id));}catch{work.status='stale';work.error='source_context_changed';delete work.wait;this.save(work);}
-  work.events=this.store.db.prepare('SELECT id,type,message,unit_id unitId,at FROM delegation_events WHERE work_id=? ORDER BY id DESC LIMIT 120').all(id).reverse().map(row=>({id:Number(row.id),type:String(row.type),at:String(row.at),...(row.message?{message:String(row.message).startsWith('aes:')||String(row.message).startsWith('json:')?this.journal.decodePrivate<string>(String(row.message)):String(row.message)}:{}),...(row.unitId?{unitId:String(row.unitId)}:{})}));return work;}
+  work.events=this.journal.events(id);
+  return work;
+ }
  page(args:{cursor?:number;limit?:number}={}){const limit=Math.max(1,Math.min(100,args.limit??100)),rows=this.store.db.prepare(`SELECT rowid sequence,id FROM delegation_works ${args.cursor===undefined?'':'WHERE rowid<?'} ORDER BY rowid DESC LIMIT ?`).all(...(args.cursor===undefined?[]:[args.cursor]),limit+1);return {items:rows.slice(0,limit).map(row=>this.get(String(row.id))),nextCursor:rows.length>limit?Number(rows[limit-1].sequence):null};}
  list():DelegationWork[]{return this.page().items;}
  /** Admission scans durable active identities independently from UI history. */
  private activeIds(){return this.store.db.prepare(`SELECT w.id FROM delegation_works w WHERE json_extract(w.json,'$.status') IN ('waiting','running','blocked') OR EXISTS(SELECT 1 FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.operation_id=json_extract(w.json,'$.operationId') AND e.state IN ('waiting','running','blocked')) OR EXISTS(SELECT 1 FROM delegation_units u JOIN execution_steps e ON e.id=json_extract(u.json,'$.stepId') WHERE u.work_id=w.id AND e.state IN ('waiting','running','blocked')) ORDER BY w.rowid`).all().map(row=>String(row.id));}
  result<T=unknown>(id:string):T|undefined {const work=this.get(id);if(work.status==='stale'||work.status==='cancelled')return;return this.journal.result<T>(id);}
- private waitUntil(id:string,predicate:(work:DelegationWork)=>boolean,signal?:AbortSignal,onTerminal?:(work:DelegationWork)=>never):Promise<DelegationWork>{
+ wait(id:string,signal?:AbortSignal):Promise<DelegationWork>{
   return new Promise<DelegationWork>((resolve,reject)=>{
    let settled=false,unsubscribe:(()=>void)|undefined,fallback:ReturnType<typeof setInterval>|undefined;
    const cleanup=()=>{settled=true;unsubscribe?.();if(fallback)clearInterval(fallback);signal?.removeEventListener('abort',onAbort);};
@@ -163,12 +174,7 @@ export class DelegationRuntime {
     if(this.closed||this.engine.closed){cleanup();reject(new StoreError('Delegation execution is stopping',503));return;}
     try{
      const work=this.get(id);
-     if(predicate(work)){cleanup();resolve(work);return;}
-     if(terminal(work.status)){
-      cleanup();
-      if(onTerminal){try{onTerminal(work);}catch(error){reject(error);}}
-      else resolve(work);
-     }
+     if(terminal(work.status)){cleanup();resolve(work);}
     }catch(error){cleanup();reject(error);}
    };
    if(signal)signal.addEventListener('abort',onAbort,{once:true});
@@ -177,18 +183,17 @@ export class DelegationRuntime {
    if(!settled){fallback=setInterval(check,250);fallback.unref();}
   });
  }
- waitForPlan(id:string,signal?:AbortSignal){return this.waitUntil(id,work=>Boolean(work.planningComplete),signal,work=>{throw new DelegationPlanningError(id,work.status,work.error??'planning_failed',work.failureReceipt);});}
- wait(id:string,signal?:AbortSignal){return this.waitUntil(id,work=>terminal(work.status),signal);}
- artifactMetadata(workId:string){return this.store.db.prepare('SELECT metadata FROM delegation_artifacts WHERE work_id=? ORDER BY rowid').all(workId).map(row=>this.journal.decodePrivate(String(row.metadata)) as {id:string;workId:string;unitId:string;summary?:string;coverage?:unknown});}
+ artifactMetadata(workId:string){return this.journal.artifactMetadata(workId);}
  start(request:DelegationStart){
   if(this.closed||!this.admitting)throw new StoreError('Delegation runtime is closed',503);
   if(!request.id||request.id.length>150||!request.goal.trim()||request.goal.length>20000||!this.coordinators.has(request.profileId)||request.allowedCapabilities.some(id=>!this.capabilities.has(id)))throw new StoreError('Invalid delegated work',400);
   const hash=digest(request),prior=this.store.db.prepare('SELECT 1 FROM delegation_works WHERE id=?').get(request.id);
   if(prior){const work=this.get(request.id);if(work.requestHash!==hash)throw new StoreError('Work ID belongs to another request',409);return work;}
   const at=new Date().toISOString(),work:DelegationWork={id:request.id,operationId:request.operationId??request.id,profileId:request.profileId,goal:request.goal,status:'waiting',createdAt:at,updatedAt:at,revision:0,requestHash:hash,scope:structuredClone(request.scope??{}),allowedCapabilities:[...new Set(request.allowedCapabilities)],evidenceRevision:this.store.deletionRevision(),units:[],events:[]};
-  this.transaction(()=>{this.store.db.prepare('INSERT INTO delegation_works VALUES(?,?)').run(work.id,this.serializeWork(work));this.journal.savePayload(work.id,request.input);const input=request.input as QueryInput;this.recordEvidence(work.id,[...(input.evidenceIds??[]),...(input.derivedContextEvidenceIds??[]),...(input.contextEvidenceDependencies?.ids??[]),...(input.conversation?.evidenceDependencies?.ids??[]),...(input.directImages?.map(image=>image.id)??[])]);this.recordSourceContextDependencies(work.id,combineSourceContextDependencies([input.contextSourceContextDependencies,input.conversation?.sourceContextDependencies]));this.event(work.id,'started');this.enqueueCoordinator(work);});
+  this.transaction(()=>{this.store.db.prepare('INSERT INTO delegation_works(id,json) VALUES(?,?)').run(work.id,this.serializeWork(work));this.journal.savePayload(work.id,request.input);const input=request.input as QueryInput;this.recordEvidence(work.id,[...(input.evidenceIds??[]),...(input.derivedContextEvidenceIds??[]),...(input.contextEvidenceDependencies?.ids??[]),...(input.conversation?.evidenceDependencies?.ids??[]),...(input.directImages?.map(image=>image.id)??[])]);this.recordSourceContextDependencies(work.id,combineSourceContextDependencies([input.contextSourceContextDependencies,input.conversation?.sourceContextDependencies]));this.event(work.id,'started');this.enqueueCoordinator(work);});
+  this.ensurePump();
   // This transaction only added a fully enqueued work. Wake admission without
-  // reconciling every older work; the ordinary pump retains that responsibility.
+  // reconciling every older work; the pump reconciles while active work exists.
   queueMicrotask(()=>{if(!this.closed)void this.engine.tick().catch(()=>{});});return this.get(work.id);
  }
  private transaction<T>(write:()=>T):T {const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
@@ -208,23 +213,23 @@ export class DelegationRuntime {
    if(!capability||!work.allowedCapabilities.includes(capability.id)||typeof proposal.title!=='string'||!proposal.title.trim()||proposal.title.length>180||typeof proposal.goal!=='string'||!proposal.goal.trim()||proposal.goal.length>4000||!proposal.input||typeof proposal.input!=='object'||Array.isArray(proposal.input)||JSON.stringify(proposal.input).length>(capability.maxInputCharacters??16000))throw new ContextToolError('invalid_delegation_arguments','Each unit requires an allowed capabilityId, nonempty title (at most 180), goal (at most 4000), and input matching the discovered capability contract','correct_arguments');
    const id=`${workId}:unit:${proposal.id}`,dependencies=proposal.dependencies??[];
    if(!Array.isArray(dependencies)||dependencies.length>16||dependencies.some(dep=>typeof dep!=='string'))throw new ContextToolError('invalid_delegation_arguments','Invalid unit dependencies','correct_arguments');
-   const unit:DelegationUnit={id,workId,capabilityId:capability.id,capabilityVersion:capability.version,title:proposal.title,goal:proposal.goal,input:structuredClone(proposal.input as Record<string,unknown>),scope:this.narrower(work.scope,proposal.scope),dependencies:dependencies.map(dep=>String(dep).startsWith(`${workId}:unit:`)?String(dep):`${workId}:unit:${dep}`),stepId:id,status:'waiting',attempts:0,...(capability.proposal?{external:true}:{})};
+   const unit:DelegationUnit={id,workId,capabilityId:capability.id,capabilityVersion:capability.version,title:proposal.title,goal:proposal.goal,input:structuredClone(proposal.input as Record<string,unknown>),scope:this.narrower(work.scope,proposal.scope),dependencies:dependencies.map(dep=>String(dep).startsWith(`${workId}:unit:`)?String(dep):`${workId}:unit:${dep}`),stepId:id,status:'waiting',attempts:0};
    if(capability.validate&&!capability.validate(unit,work))throw new ContextToolError('invalid_delegation_arguments','Unit input contract rejected','correct_arguments');return unit;
   });
   if(work.units.length+next.filter(unit=>!work.units.some(prior=>prior.id===unit.id)).length>128)throw new ContextToolError('invalid_delegation_arguments','At most 128 branches per work','correct_arguments');
   const graph=new Map([...work.units,...next].map(unit=>[unit.id,unit.dependencies])),visiting=new Set<string>(),visited=new Set<string>();
   const visit=(id:string)=>{if(visiting.has(id)||!graph.has(id))throw new ContextToolError('invalid_delegation_arguments','Dependencies must be an acyclic graph within this work','correct_arguments');if(visited.has(id))return;visiting.add(id);for(const dep of graph.get(id)!)visit(dep);visiting.delete(id);visited.add(id);};for(const id of graph.keys())visit(id);
-  for(const unit of next){const prior=work.units.find(old=>old.id===unit.id);if(prior){const {status:_,attempts:__,artifactId:___,error:____,...a}=prior,{status:_s,attempts:_a,...b}=unit;if(digest(a)!==digest(b))throw new StoreError('Unit ID belongs to another package',409);continue;}const encoded=this.serializeUnit(unit);this.store.db.prepare('INSERT INTO delegation_units VALUES(?,?,?)').run(unit.id,workId,encoded);this.event(workId,'branch_started',unit.title,unit.id);}
+  for(const unit of next){const prior=work.units.find(old=>old.id===unit.id);if(prior){const {status:_,attempts:__,artifactId:___,error:____,...a}=prior,{status:_s,attempts:_a,...b}=unit;if(digest(a)!==digest(b))throw new StoreError('Unit ID belongs to another package',409);continue;}const encoded=this.serializeUnit(unit);this.store.db.prepare('INSERT INTO delegation_units(id,work_id,json) VALUES(?,?,?)').run(unit.id,workId,encoded);this.event(workId,'branch_started',unit.title,unit.id);}
   // Every metadata row exists before dependencies are inserted (including forward refs).
-  for(const unit of next)if(!unit.external)this.engine.enqueue(work.operationId,`delegation.unit.${unit.capabilityId}`,{unitId:unit.id},{id:unit.stepId});
-  for(const unit of next)if(!unit.external)this.engine.enqueue(work.operationId,`delegation.unit.${unit.capabilityId}`,{unitId:unit.id},{id:unit.stepId,dependencies:unit.dependencies.map(id=>this.unit(id).stepId)});
+  for(const unit of next)this.engine.enqueue(work.operationId,`delegation.unit.${unit.capabilityId}`,{unitId:unit.id},{id:unit.stepId});
+  for(const unit of next)this.engine.enqueue(work.operationId,`delegation.unit.${unit.capabilityId}`,{unitId:unit.id},{id:unit.stepId,dependencies:unit.dependencies.map(id=>this.unit(id).stepId)});
   return next.map(unit=>({id:unit.id,title:unit.title,status:this.unit(unit.id).status}));
  }
  controlChannel(workId:string,grant?:ExecutionGrant):HostControlChannel {
   const authorize=()=>{grant?.assert();const work=this.get(workId);if(!this.currentWork(workId,this.coordinators.get(work.profileId)))throw new StoreError('Work authority expired',409);return work;};
   const write=<T>(callback:()=>T)=>grant?grant.commit(callback):this.transaction(callback);
-  const owner=this.get(workId),phase=this.coordinators.get(owner.profileId)?.awaitExternal&&!owner.planningComplete?'proposal':'execution';
-  return createHostDelegationChannel({phase,definitions:owner.profileId==='query'?HOST_DELEGATION_CONTROL_DEFINITIONS:HOST_DELEGATION_CONTROL_DEFINITIONS.filter(tool=>tool.name!=='delegation_workspace'),execute:async(name,args):Promise<HostControlResult>=>{
+  const owner=this.get(workId);
+  return createHostDelegationChannel({phase:'execution',definitions:owner.profileId==='query'?HOST_DELEGATION_CONTROL_DEFINITIONS:HOST_DELEGATION_CONTROL_DEFINITIONS.filter(tool=>tool.name!=='delegation_workspace'),execute:async(name,args):Promise<HostControlResult>=>{
    let work=authorize();
    if(name==='delegation_capabilities')return {data:{capabilities:work.allowedCapabilities.map(id=>this.capabilities.get(id)!).filter(Boolean).map(({id,version,description,inputSchema})=>({id,version,description,inputSchema,maxDepth:HOST_DELEGATION_MAX_DEPTH}))}};
    if(name==='delegation_submit')return {data:{units:write(()=>{authorize();return this.submit(workId,args);})}};
@@ -253,7 +258,6 @@ export class DelegationRuntime {
    if(name==='delegation_yield'){
     const ids=args.unitIds??work.units.filter(unit=>!terminal(unit.status)).map(unit=>unit.id),mode=args.mode??'all';
     if(!Array.isArray(ids)||!ids.length||ids.some(id=>typeof id!=='string'||!work.units.some(unit=>unit.id===id))||!['any','all'].includes(String(mode))||args.message!==undefined&&(typeof args.message!=='string'||args.message.length>600))throw new ContextToolError('invalid_delegation_arguments','Invalid wait condition','correct_arguments');
-    if(ids.some(id=>{const unit=work.units.find(unit=>unit.id===id)!;return unit.external&&!terminal(unit.status)&&!this.engine.get(unit.stepId);}))throw new ContextToolError('proposal_not_executable','These proposal products cannot start until planning finishes. Submit all catalog members exactly once, then return the requested final JSON normally; do not yield on proposals.','correct_arguments');
     write(()=>{authorize();if(args.workspaceJson!==undefined)saveWorkspace();work=this.raw(workId);work.wait={unitIds:ids as string[],mode:mode as 'any'|'all'};this.save(work);this.event(workId,'waiting',typeof args.message==='string'?args.message:undefined);});return {data:{saved:true,waitingFor:ids,mode},yield:true};
    }
    throw new StoreError('Unknown host control tool',404);
@@ -269,37 +273,19 @@ export class DelegationRuntime {
  private projectCoordinator(step:ExecutionStep){let work:DelegationWork;try{work=this.raw(String(step.input.workId));}catch{return;}if(terminal(work.status)||Number(step.input.revision)!==work.revision)return;
   if(step.state==='running')work.status='running';else if(step.state==='waiting')work.status='waiting';else if(['failed','blocked','stale','cancelled'].includes(step.state)){work.status=step.state;work.error=step.error;}work.failureReceipt=this.engine.failure(step.id);this.save(work);
   if(work.status==='failed'||work.status==='blocked')this.failUnfinishedChildren(work);
+  if(terminal(work.status))this.stopPumpIfIdle();
  }
  /** A terminal coordinator cannot leave normal worker models holding slots.
-  * Preserve completed products and retryable branch identities; product-owned
-  * external jobs have their own independent grants and lifecycle. */
- private failUnfinishedChildren(work:DelegationWork){for(const unit of work.units){if(unit.external)continue;const step=this.engine.get(unit.stepId);if(step&&activeWork(step.state))this.engine.fail(unit.stepId,'parent_failed');}}
- private externalCompletionState(work:DelegationWork):ExecutionState {const selected=work.plannedUnitIds??work.units.filter(unit=>unit.external).map(unit=>unit.id),units=selected.map(id=>work.units.find(unit=>unit.id===id));if(units.some(unit=>!unit))return 'failed';if(units.some(unit=>!terminal(unit!.status)))return 'waiting';return units.some(unit=>unit!.status!=='succeeded')?'failed':'succeeded';}
- private completePlan(work:DelegationWork,profile:DelegationCoordinator,result:unknown,receipt:void|{acceptedUnitIds:readonly string[]}){
-  if(work.units.some(unit=>!terminal(unit.status)&&!unit.external))throw new ExecutionFailure('permanent','unfinished_delegation');
-  if(profile.awaitExternal){const accepted=receipt?.acceptedUnitIds??work.units.filter(unit=>unit.external&&unit.status!=='cancelled').map(unit=>unit.id);
-   if(!Array.isArray(accepted)||accepted.length>128||new Set(accepted).size!==accepted.length||accepted.some(id=>typeof id!=='string'||!work.units.some(unit=>unit.id===id&&unit.external&&unit.status!=='cancelled')))throw new ExecutionFailure('permanent','invalid_delegation_plan');
-   work.plannedUnitIds=[...accepted];
-  }
-  this.journal.saveResult(work.id,result??null);work.planningComplete=true;work.status=profile.awaitExternal?this.externalCompletionState(work):'succeeded';delete work.wait;delete work.error;if(work.status==='failed')work.error='delegated_product_failed';this.save(work);this.event(work.id,work.status==='waiting'?'plan.updated':work.status==='succeeded'?'completed':'work.failed');
- }
+  * Preserve completed products and retryable branch identities; retired legacy
+  * memory.feedback-stop rows retain their blocked record. */
+ private failUnfinishedChildren(work:DelegationWork){for(const unit of work.units){if(unit.capabilityId==='memory.feedback-stop')continue;const step=this.engine.get(unit.stepId);if(step&&activeWork(step.state))this.engine.fail(unit.stepId,'parent_failed');}}
  private wake(workId:string){const work=this.raw(workId);if(work.status!=='waiting'||!work.wait||!this.currentWork(workId,this.coordinators.get(work.profileId)))return;const states=work.wait.unitIds.map(id=>this.unit(id).status),ready=work.wait.mode==='all'?states.every(terminal):states.some(terminal);if(ready){delete work.wait;this.enqueueCoordinator(work);this.event(workId,'resumed');}}
- /** A product owner may report its already stopped external job without
-  * issuing another owner cancellation against that job or its continuations. */
- cancelUnit(id:string,options?:{productStopped:true}){
-  const unit=this.unit(id);if(options?.productStopped&&!unit.external)throw new StoreError('Only external products can report stopped work',409);if(unit.status==='succeeded')return;
-  const work=this.raw(unit.workId),unlinkedRequired=unit.external&&work.planningComplete&&work.plannedUnitIds?.includes(unit.id)&&!this.engine.get(unit.stepId),changed=unit.status!=='cancelled';
-  if(!changed&&!unlinkedRequired)return;
-  if(changed&&!options?.productStopped)this.capabilities.get(unit.capabilityId)?.cancel?.(unit,this.get(unit.workId));
-  if(unlinkedRequired){
-   this.transaction(()=>{
-    const step=this.engine.recordCancellation({id:unit.id,operationId:work.operationId,kind:'delegation.unit.'+unit.capabilityId,pool:'delegated-agents',input:{unitId:unit.id}});
-    unit.stepId=step.id;unit.status='cancelled';this.saveUnit(unit);if(changed)this.event(unit.workId,'branch_cancelled',undefined,id);
-   });
-  }else{this.engine.cancel(unit.stepId);unit.status='cancelled';this.saveUnit(unit);this.event(unit.workId,'branch_cancelled',undefined,id);}
+ cancelUnit(id:string){
+  const unit=this.unit(id);if(unit.status==='succeeded'||unit.status==='cancelled')return;
+  this.engine.cancel(unit.stepId);unit.status='cancelled';this.saveUnit(unit);this.event(unit.workId,'branch_cancelled',undefined,id);
  }
- retryUnit(id:string){const unit=this.unit(id);if(!['failed','blocked','stale'].includes(unit.status))throw new StoreError('Only a failed branch can be retried',409);this.capabilities.get(unit.capabilityId)?.retry?.(unit,this.get(unit.workId));if(unit.artifactId)this.store.db.prepare('DELETE FROM delegation_artifacts WHERE id=?').run(unit.artifactId);this.store.db.prepare('DELETE FROM delegation_source_context_dependencies WHERE work_id=? AND unit_id=?').run(unit.workId,unit.id);delete unit.artifactId;delete unit.error;unit.status='waiting';this.saveUnit(unit);this.engine.retry(unit.stepId);this.event(unit.workId,'branch_retried',undefined,id);}
- cancel(id:string){this.transaction(()=>{const work=this.raw(id);if(terminal(work.status))return;work.status='cancelled';delete work.wait;this.save(work);for(const unit of work.units)if(!terminal(unit.status))this.cancelUnit(unit.id);this.engine.cancel(work.id);for(const stepId of this.activeExecutionIds(work.operationId))this.engine.cancel(stepId);this.event(id,'cancelled');});return this.get(id);}
+ retryUnit(id:string){const unit=this.unit(id);if(!['failed','blocked','stale'].includes(unit.status))throw new StoreError('Only a failed branch can be retried',409);if(unit.artifactId)this.journal.clearArtifact(unit.id);this.store.db.prepare('DELETE FROM delegation_source_context_dependencies WHERE work_id=? AND unit_id=?').run(unit.workId,unit.id);delete unit.artifactId;delete unit.error;unit.status='waiting';this.saveUnit(unit);this.engine.retry(unit.stepId);this.event(unit.workId,'branch_retried',undefined,id);}
+ cancel(id:string){this.transaction(()=>{const work=this.raw(id);if(terminal(work.status))return;work.status='cancelled';delete work.wait;this.save(work);for(const unit of work.units)if(!terminal(unit.status))this.cancelUnit(unit.id);this.engine.cancel(work.id);for(const stepId of this.activeExecutionIds(work.operationId))this.engine.cancel(stepId);this.event(id,'cancelled');});this.stopPumpIfIdle();return this.get(id);}
  /** Stop recovered work whose pinned generation is unavailable; this is an
   * explicit block, not a user cancellation or a retryable failure. */
  block(id:string,error:string){this.transaction(()=>{
@@ -307,18 +293,8 @@ export class DelegationRuntime {
   work.status='blocked';work.error=error;delete work.wait;this.save(work);
   for(const stepId of this.activeExecutionIds(work.operationId))this.engine.fail(stepId,error);
   for(const unit of work.units){const step=this.engine.get(unit.stepId);if(step&&activeWork(step.state))this.engine.fail(unit.stepId,error);}
- });return this.get(id);}
- retry(id:string){this.transaction(()=>{const work=this.raw(id);if(!['failed','blocked'].includes(work.status))throw new StoreError('Only failed work can be retried',409);delete work.error;this.enqueueCoordinator(work);});void this.tick().catch(()=>{});return this.get(id);}
- /** Rejoin an independently retried product without rerunning its coordinator. */
- resumeExternalUnit(workId:string,unitId:string){this.transaction(()=>{
-  const work=this.raw(workId),unit=this.unit(unitId),profile=this.coordinators.get(work.profileId);
-  if(unit.workId!==workId||!unit.external||!work.planningComplete||!profile?.awaitExternal||['stale','cancelled','succeeded'].includes(work.status)||this.engine.cancellationAliasRevoked(workId)||profile.validate&&!profile.validate(work,this.journal.payload(workId)))throw new StoreError('External retry authority expired',409);
-  if(!['failed','blocked','stale'].includes(unit.status))return;
-  if(unit.artifactId)this.store.db.prepare('DELETE FROM delegation_artifacts WHERE id=?').run(unit.artifactId);delete unit.artifactId;delete unit.error;unit.status='waiting';this.saveUnit(unit);work.status='waiting';delete work.error;this.save(work);this.engine.retry(unit.stepId);this.event(workId,'branch_retried',undefined,unit.id);
- });return this.unit(unitId);}
- /** A Memory proposal uses its product's existing execution step and commit fence. */
- linkExternalUnit(workId:string,unitId:string,stepId:string){this.transaction(()=>{const unit=this.unit(unitId.startsWith(`${workId}:unit:`)?unitId:`${workId}:unit:${unitId}`);if(unit.workId!==workId||!unit.external||!this.engine.get(stepId)||!this.currentWork(workId,this.coordinators.get(this.raw(workId).profileId)))throw new StoreError('Invalid external execution link',409);unit.stepId=stepId;this.saveUnit(unit);this.event(workId,'branch_linked',unit.title,unit.id);});}
- recordExternalArtifact(workId:string,unitId:string,product:DelegationProduct){if(!this.store.db.isTransaction)throw new StoreError('External artifact needs its product execution commit fence',409);const unit=this.unit(unitId.startsWith(`${workId}:unit:`)?unitId:`${workId}:unit:${unitId}`);if(unit.workId!==workId||!unit.external||!this.currentWork(workId,this.coordinators.get(this.raw(workId).profileId)))throw new StoreError('Invalid external artifact owner',403);this.commitUnit({...this.engine.get(unit.stepId)!,input:{unitId:unit.id}},product);}
+ });this.stopPumpIfIdle();return this.get(id);}
+ retry(id:string){this.transaction(()=>{const work=this.raw(id);if(!['failed','blocked'].includes(work.status))throw new StoreError('Only failed work can be retried',409);delete work.error;this.enqueueCoordinator(work);});this.ensurePump();void this.tick().catch(()=>{});return this.get(id);}
  private activeExecutionIds(operationId:string){return this.store.db.prepare("SELECT e.id FROM execution_steps e WHERE e.operation_id=? AND e.state IN ('waiting','running','blocked')").all(operationId).map(row=>String(row.id));}
  dependencyIds(workId:string){return this.store.db.prepare('SELECT evidence_id FROM delegation_dependencies WHERE work_id=?').all(workId).map(row=>String(row.evidence_id));}
  sourceContextDependencies(workId:string,unitId=''):SourceContextDeclaration[]{return this.store.db.prepare('SELECT source_id sourceId,version,fingerprint,kind FROM delegation_source_context_dependencies WHERE work_id=? AND unit_id=? ORDER BY source_id,kind,version,fingerprint').all(workId,unitId).map(({kind,...row})=>sourceContextDeclarationSchema.parse({...row,...(kind==='metadata'?{kind}: {})}));}
@@ -329,8 +305,25 @@ export class DelegationRuntime {
    this.store.db.prepare('INSERT INTO delegation_source_context_dependencies(work_id,unit_id,source_id,version,fingerprint,kind) VALUES(?,?,?,?,?,?)').run(workId,unitId,pin.sourceId,pin.version,pin.fingerprint,pin.kind??'description');}
  }
  recordEvidence(workId:string,ids:readonly string[]){for(const id of new Set(ids)){if(this.store.db.prepare('SELECT 1 FROM delegation_dependencies WHERE work_id=? AND evidence_id=?').get(workId,id))continue;this.store.db.prepare('INSERT INTO delegation_dependencies VALUES(?,?)').run(workId,id);}}
- async tick(){if(this.closed)return;for(const id of this.activeIds()){const work=this.get(id);if(this.engine.cancellationAliasRevoked(work.id)&&activeWork(this.raw(work.id).status))this.cancel(work.id);if(work.status==='stale'||work.status==='cancelled'){this.engine.cancel(work.id);for(const stepId of this.activeExecutionIds(work.operationId))this.engine.cancel(stepId);for(const unit of work.units)if(this.engine.get(unit.stepId)&&activeWork(this.engine.get(unit.stepId)!.state)){this.capabilities.get(unit.capabilityId)?.cancel?.(unit,work);this.engine.cancel(unit.stepId);}continue;}if(work.status==='failed'||work.status==='blocked')this.failUnfinishedChildren(work);for(const unit of work.units)if(unit.external){const step=this.engine.get(unit.stepId);if(step&&unit.status!==step.state)this.projectUnit({...step,input:{...step.input,unitId:unit.id}});}const current=this.raw(work.id);if(current.status==='waiting'&&current.planningComplete&&!current.wait){const state=this.externalCompletionState(current);if(state!=='waiting'){current.status=state;if(state==='failed')current.error='delegated_product_failed';this.save(current);this.event(current.id,current.status==='succeeded'?'completed':'work.failed');}}else {this.wake(work.id);}}await this.engine.tick();}
+ async tick(){
+  if(this.closed)return;
+  const ids=this.activeIds();
+  for(const id of ids){
+   const work=this.get(id);
+   if(this.engine.cancellationAliasRevoked(work.id)&&activeWork(this.raw(work.id).status))this.cancel(work.id);
+   if(work.status==='stale'||work.status==='cancelled'){
+    this.engine.cancel(work.id);
+    for(const stepId of this.activeExecutionIds(work.operationId))this.engine.cancel(stepId);
+    for(const unit of work.units)if(this.engine.get(unit.stepId)&&activeWork(this.engine.get(unit.stepId)!.state))this.engine.cancel(unit.stepId);
+    continue;
+   }
+   if(work.status==='failed'||work.status==='blocked')this.failUnfinishedChildren(work);
+   this.wake(work.id);
+  }
+  await this.engine.tick();
+  this.stopPumpIfIdle();
+ }
  /** Stop admitting new work while already accepted work may still drain. */
  quiesce(){this.admitting=false;}
- async close(){this.closed=true;this.admitting=false;clearInterval(this.timer);this.notifyAllWorks();await Promise.all(this.unregister.map(unregister=>unregister()));}
+ async close(){this.closed=true;this.admitting=false;if(this.timer){clearInterval(this.timer);this.timer=undefined;}this.notifyAllWorks();await Promise.all(this.unregister.map(unregister=>unregister()));}
 }

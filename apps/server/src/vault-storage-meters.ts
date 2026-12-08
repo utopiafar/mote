@@ -133,14 +133,10 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     processor_cooldowns:'length(CAST(scope AS BLOB))+128',
   }),
   'query-runs':Object.freeze({
-    delegation_artifacts:'length(CAST(json AS BLOB))+length(CAST(metadata AS BLOB))+256',
     delegation_dependencies:'length(CAST(work_id AS BLOB))+length(CAST(evidence_id AS BLOB))+128',
-    delegation_events:'coalesce(length(CAST(message AS BLOB)),0)+length(CAST(work_id AS BLOB))+coalesce(length(CAST(unit_id AS BLOB)),0)+128',
-    delegation_payloads:'length(CAST(json AS BLOB))',
-    delegation_results:'length(CAST(json AS BLOB))',
     delegation_source_context_dependencies:'length(CAST(work_id AS BLOB))+length(CAST(unit_id AS BLOB))+length(CAST(source_id AS BLOB))+256',
-    delegation_units:'length(CAST(json AS BLOB))',
-    delegation_works:'length(CAST(json AS BLOB))',
+    delegation_units:'length(CAST(json AS BLOB))+coalesce(length(CAST(artifact_json AS BLOB)),0)+coalesce(length(CAST(artifact_metadata AS BLOB)),0)',
+    delegation_works:'length(CAST(json AS BLOB))+coalesce(length(CAST(payload_json AS BLOB)),0)+coalesce(length(CAST(result_json AS BLOB)),0)+length(CAST(events_json AS BLOB))',
     query_runs:'length(CAST(json AS BLOB))',
   }),
   'vault-platform':Object.freeze({

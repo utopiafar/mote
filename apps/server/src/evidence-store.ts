@@ -883,9 +883,8 @@ export class EvidenceStore {
           const status=this.db.prepare("SELECT json_extract(json,'$.status') status FROM delegation_works WHERE id=?").get(row.work_id)?.status;
           if(status==='succeeded'||status==='stale'||status==='cancelled')continue;
         }
-        for(const table of ['delegation_artifacts','delegation_payloads','delegation_results','delegation_events'])this.db.prepare(`DELETE FROM ${table} WHERE work_id=?`).run(row.work_id);
-        this.db.prepare("UPDATE delegation_works SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.goal','','$.error','evidence_deleted') WHERE id=?").run(row.work_id);
-        this.db.prepare("UPDATE delegation_units SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.title','','$.goal','','$.input',json('{}'),'$.error','evidence_deleted') WHERE work_id=?").run(row.work_id);
+        this.db.prepare("UPDATE delegation_works SET json=json_set(json_remove(json,'$.private','$.wait'),'$.status','stale','$.goal','','$.error','evidence_deleted'),payload_json=NULL,result_json=NULL,events_json='[]' WHERE id=?").run(row.work_id);
+        this.db.prepare("UPDATE delegation_units SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.title','','$.goal','','$.input',json('{}'),'$.error','evidence_deleted'),artifact_json=NULL,artifact_metadata=NULL WHERE work_id=?").run(row.work_id);
       }
     }
     const affected=(path:string,table:string)=>evidenceIds

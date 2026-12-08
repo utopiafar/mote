@@ -1,24 +1,37 @@
 import {rejectSqliteWrites} from './fixtures/sqlite-writer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
-import {AgentYieldError,HOST_DELEGATION_CONTROL_DEFINITIONS} from '@mote/agent';
+import {AgentYieldError,ContextToolError,HOST_DELEGATION_CONTROL_DEFINITIONS} from '@mote/agent';
+import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
 import {registerQueryDelegation} from '../src/agent-delegation-plugin.js';
-import {DelegationRuntime,DelegationPlanningError,type DelegationCoordinatorContext} from '../src/delegation-runtime.js';
+import {DelegationRuntime,type DelegationCoordinatorContext} from '../src/delegation-runtime.js';
 
 function fixture(t:any,concurrency=2,options:ConstructorParameters<typeof Store>[1]={}){const directory=mkdtempSync(join(tmpdir(),'mote-delegation-')),store=new Store(directory,options),engine=new ExecutionEngine(store),runtime=new DelegationRuntime(store,engine,{concurrency:()=>concurrency,autoPump:false});t.after(async()=>{await runtime.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});return {store,engine,runtime};}
 const proposal=(id:string,capabilityId='fixture',extra:Record<string,unknown>={})=>({id,capabilityId,title:'Generated branch '+id,goal:'Inspect generated evidence',input:{id},...extra});
 async function settle(runtime:DelegationRuntime,id:string){for(let i=0;i<50;i++){await runtime.tick();const work=runtime.get(id);if(['succeeded','failed','cancelled','stale'].includes(work.status))return work;await new Promise(resolve=>setImmediate(resolve));}throw Error('Generated work did not settle');}
 
-for(const state of ['failed','cancelled','stale'] as const)test(`an unplanned terminal ${state} remains typed rather than looking like a context question`,async t=>{
- const {runtime,store}=fixture(t);runtime.registerCoordinator({id:'terminal',execute:async()=>null});runtime.start({id:'generated-terminal',profileId:'terminal',goal:'Generated metadata',input:{},allowedCapabilities:[]});
- store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status',?,'$.error','generated_terminal') WHERE id=?").run(state,'generated-terminal');
- await assert.rejects(runtime.waitForPlan('generated-terminal'),error=>error instanceof DelegationPlanningError&&error.state===state&&error.code==='generated_terminal'&&error.workId==='generated-terminal');
+test('declared bounds compile and invalid arguments survive the real HTTP bridge with corrective errors',async t=>{
+ const {runtime}=fixture(t);let release!:()=>void;const held=new Promise<void>(resolve=>release=resolve);
+ runtime.register({id:'fixture',version:'1',description:'Generated fixture',execute:async()=>({value:'ok'})});
+ runtime.registerCoordinator({id:'generated.plan',execute:async()=>{await held;return null;}});
+ runtime.start({id:'argument-plan',profileId:'generated.plan',goal:'Generated',input:{},allowedCapabilities:['fixture']});
+ const controls=runtime.controlChannel('argument-plan');
+ try{
+  for(const definition of HOST_DELEGATION_CONTROL_DEFINITIONS)assert.doesNotThrow(()=>parameterSchemaSpecToJsonSchema(definition.fields as any));
+  assert.match(HOST_DELEGATION_CONTROL_DEFINITIONS.find(tool=>tool.name==='delegation_submit')!.description,/1–8/);
+  const bridge=await startBridge({search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async()=>[],activity:async()=>({}),devices:async()=>[]},{question:'Generated input',hostRetrieval:'none',hostControlChannel:controls},24);t.after(()=>bridge.close());
+  const call=async(tool:string,body:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{Authorization:'Bearer '+bridge.token,'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json() as any};};
+  for(const [tool,body,message] of [['delegation_submit',{units:Array.from({length:25},(_,i)=>proposal('p'+i))},/1–8/],['delegation_results',{limit:100},/1–30/],['delegation_submit',{units:[{id:'missing',capabilityId:'fixture',title:'Generated',input:{}}]},/goal/]] as const){
+   const response=await call(tool,body);assert.equal(response.status,400);assert.equal(response.body.toolError.code,'invalid_delegation_arguments');assert.equal(response.body.toolError.recovery,'correct_arguments');assert.match(response.body.toolError.message,message);
+  }
+  assert.equal((await call('delegation_submit',{units:[proposal('one')]})).status,200);assert.equal((await call('delegation_results',{limit:30})).status,200);
+ }finally{release();await settle(runtime,'argument-plan');}
 });
 
 test('coordinator submits a batch immediately, releases its only slot, and resumes from private artifacts',async t=>{
@@ -87,7 +100,7 @@ test('durable handles resume on a replacement harness without repeating complete
  const profile={id:'coordinator',execute:async({work,controls}:DelegationCoordinatorContext)=>{if(!work.units.length){await controls.execute('delegation_submit',{units:[proposal('a')]});await controls.execute('delegation_yield',{});throw new AgentYieldError();}return 'resumed';}};
  runtime.register(capability);runtime.registerCoordinator(profile);runtime.start({id:'restart-work',profileId:'coordinator',goal:'Generated task',input:{},allowedCapabilities:['fixture']});await settle(runtime,'restart-work');assert.equal(runs,1);
  // Simulate a crash after the validated child commit and before the resumed fragment.
- store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','waiting','$.revision',2,'$.planningComplete',false) WHERE id='restart-work'").run();
+ store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','waiting','$.revision',2) WHERE id='restart-work'").run();
  store.db.prepare("UPDATE execution_steps SET state='waiting',available_at=0 WHERE id='restart-work:coordinator:2'").run();await runtime.close();
  const replacement=new DelegationRuntime(store,engine,{autoPump:false,concurrency:()=>1});t.after(()=>replacement.close());replacement.register(capability);replacement.registerCoordinator(profile);
  const resumed=await settle(replacement,'restart-work');assert.equal(resumed.status,'succeeded');assert.equal(runs,1);assert.equal(replacement.artifactMetadata(resumed.id).length,1);
@@ -129,43 +142,6 @@ test('query workers receive no controls and independent scoped contexts',async t
  runtime.start({id:'query-work',profileId:'query',goal:'Generated task',input:{question:'Generated question',conversation:{turns:[],omittedTurns:0},taskContext:{turns:[]}},scope:{deviceId:'selected'},allowedCapabilities:['context.research']});await settle(runtime,'query-work');assert.equal(seen.length,3);assert.equal(seen[1].hostControlChannel,undefined);assert.equal(seen[1].conversation,undefined);assert.equal(seen[1].taskContext,undefined);assert.equal(seen[1].deviceId,'selected');assert.equal(seen[1].question,'Generated subquestion');
 });
 
-test('an already stopped external product retires its unit without issuing another product cancellation',async t=>{
- const {runtime,store,engine}=fixture(t);let cancels=0;
- runtime.register({id:'fixture',version:'1',proposal:true,description:'Generated external product',cancel:()=>{cancels++;},execute:async()=>{throw Error('The product owns execution');}});
- runtime.registerCoordinator({id:'coordinator',awaitExternal:true,execute:async({controls})=>{await controls.execute('delegation_submit',{units:[proposal('withdrawn'),proposal('owner-cancelled')]});return 'Generated complete plan';}});
- runtime.start({id:'stopped-external',profileId:'coordinator',goal:'Generated product plan',input:{},allowedCapabilities:['fixture']});
- const planned=await runtime.waitForPlan('stopped-external'),withdrawn=planned.units[0],ownerCancelled=planned.units[1];
- store.db.exec("CREATE TEMP TRIGGER generated_withdrawal_write BEFORE INSERT ON execution_operation_steps BEGIN SELECT RAISE(ABORT,'generated withdrawal projection failure'); END");
- assert.throws(()=>runtime.cancelUnit(withdrawn.id,{productStopped:true}),/generated withdrawal projection failure/);assert.equal(runtime.unit(withdrawn.id).status,'waiting');assert.equal(engine.get(withdrawn.id),undefined);assert.equal(cancels,0);store.db.exec('DROP TRIGGER generated_withdrawal_write');
- runtime.cancelUnit(withdrawn.id,{productStopped:true});runtime.cancelUnit(withdrawn.id,{productStopped:true});
- assert.equal(runtime.unit(withdrawn.id).status,'cancelled');assert.equal(engine.get(withdrawn.id)!.state,'cancelled');assert.equal(engine.get(withdrawn.id)!.attempts,0);assert.equal(cancels,0,'product withdrawal cannot become a new owner cancellation');
- runtime.cancelUnit(ownerCancelled.id);assert.equal(cancels,1,'ordinary owner cancellation retains its product hook');
- await runtime.tick();assert.equal(runtime.get(planned.id).status,'failed');assert.equal(runtime.artifactMetadata(planned.id).length,0);
-});
-
-test('external product handoff remains waiting until its own fenced job writes a private artifact',async t=>{
- const {runtime,engine}=fixture(t);runtime.register({id:'fixture',version:'1',proposal:true,description:'Generated product proposal',execute:async()=>{throw Error('must not create duplicate executor');}});
- runtime.registerCoordinator({id:'coordinator',awaitExternal:true,execute:async({controls})=>{await controls.execute('delegation_submit',{units:[proposal('a')]});return 'plan ready';}});
- runtime.start({id:'external-work',profileId:'coordinator',goal:'Generated task',input:{},allowedCapabilities:['fixture']});const planned=await runtime.waitForPlan('external-work');assert.equal(planned.status,'waiting');
- engine.register({kind:'external-fixture',pool:'external-fixture',concurrency:()=>1,validate:()=>true,execute:async()=>({value:{checked:2},coverage:[{id:'generated-a',status:'no_candidates'}]}),commit:(_step,value)=>runtime.recordExternalArtifact('external-work',planned.units[0].id,value as any)});
- const step=engine.enqueue('product-work','external-fixture',{});runtime.linkExternalUnit('external-work',planned.units[0].id,step);await engine.drain([step]);const finished=await settle(runtime,'external-work');assert.equal(finished.status,'succeeded');assert.equal(runtime.artifactMetadata(finished.id).length,1);
-});
-
-for(const cancelAfterPlan of [false,true])test(`accepted external plans ${cancelAfterPlan?'retain later cancellation as an unfinished obligation':'exclude cancelled draft proposals after a complete replacement'}`,async t=>{
- const {runtime,engine}=fixture(t);runtime.register({id:'fixture',version:'1',proposal:true,description:'Generated product',execute:async()=>{throw Error('Product owns execution');}});
- runtime.registerCoordinator({id:'coordinator',awaitExternal:true,execute:async({controls})=>{if(!cancelAfterPlan){await controls.execute('delegation_submit',{units:[proposal('obsolete')]});await controls.execute('delegation_cancel',{unitId:'accepted-work:unit:obsolete'});}await controls.execute('delegation_submit',{units:[proposal('accepted')]});return 'Validated complete plan';},commit:owner=>({acceptedUnitIds:owner.units.filter(unit=>unit.status!=='cancelled').map(unit=>unit.id)})});
- runtime.start({id:'accepted-work',profileId:'coordinator',goal:'Generated task',input:{},allowedCapabilities:['fixture']});const planned=await runtime.waitForPlan('accepted-work');assert.equal(planned.status,'waiting');assert.deepEqual(planned.plannedUnitIds,['accepted-work:unit:accepted']);
- if(cancelAfterPlan){runtime.cancelUnit('accepted-work:unit:accepted');await runtime.tick();assert.equal(runtime.get('accepted-work').status,'failed');assert.equal(runtime.artifactMetadata('accepted-work').length,0);assert.equal(engine.get('accepted-work:unit:accepted')!.state,'cancelled');}
- else {engine.register({kind:'accepted-product',pool:'accepted-product',concurrency:()=>1,validate:()=>true,execute:async()=>({value:'Generated committed product'}),commit:(_step,product)=>runtime.recordExternalArtifact(planned.id,'accepted-work:unit:accepted',product as any)});const step=engine.enqueue('accepted-product','accepted-product',{});runtime.linkExternalUnit(planned.id,'accepted-work:unit:accepted',step);await engine.drain([step]);assert.equal((await settle(runtime,planned.id)).status,'succeeded');assert.equal(runtime.unit('accepted-work:unit:obsolete').status,'cancelled');assert.equal(engine.get('accepted-work:unit:obsolete'),undefined,'discarded draft proposals create no parent cancellation obligation');assert.equal(runtime.artifactMetadata(planned.id).length,1);}
-});
-
-test('a product already failed before plan acceptance cannot be reported as a completed goal',async t=>{
- const {runtime,engine,store}=fixture(t);runtime.register({id:'fixture',version:'1',proposal:true,description:'Generated product',execute:async()=>({value:null})});
- runtime.registerCoordinator({id:'coordinator',awaitExternal:true,execute:async({controls})=>{await controls.execute('delegation_submit',{units:[proposal('failed')]});store.db.prepare("UPDATE delegation_units SET json=json_set(json,'$.status','failed','$.error','generated_product_failure') WHERE id='failed-at-plan:unit:failed'").run();return 'Plan receipt';},commit:owner=>({acceptedUnitIds:owner.units.map(unit=>unit.id)})});
- runtime.start({id:'failed-at-plan',profileId:'coordinator',goal:'Generated task',input:{},allowedCapabilities:['fixture']});await engine.drain(['failed-at-plan:coordinator:1']);const work=runtime.get('failed-at-plan');assert.equal(work.planningComplete,true);assert.equal(work.status,'failed');assert.deepEqual(work.plannedUnitIds,['failed-at-plan:unit:failed']);assert.equal(runtime.artifactMetadata(work.id).length,0);assert.ok(work.events.some(event=>event.type==='work.failed'));
-});
-
-
 test('private branch prose and replay metadata retire cleanly on conversation invalidation',async t=>{
  const {runtime,store}=fixture(t,1),secret='Generated secret for delegation';
  runtime.register({id:'fixture',version:'1',description:'Generated fixture',execute:async()=>({value:{secret},summary:secret,coverage:{note:secret}})});
@@ -192,14 +168,71 @@ test('artifact summaries stay behind dependency validation even when no original
 test('every durable host control contract compiles for the actual SDK and Codex adapters',()=>{for(const control of HOST_DELEGATION_CONTROL_DEFINITIONS)assert.doesNotThrow(()=>parameterSchemaSpecToJsonSchema(control.fields as any),control.name);});
 
 
-test('older pending external work completes behind more than one history page and remains addressable',async t=>{
- const {runtime,engine,store}=fixture(t);let publish=false;
- runtime.register({id:'fixture',version:'1',proposal:true,description:'Generated package',execute:async()=>({value:null})});runtime.registerCoordinator({id:'external',awaitExternal:true,execute:async({controls})=>{await controls.execute('delegation_submit',{units:[proposal('a')]});return 'planned';}});
- runtime.registerCoordinator({id:'history',execute:async()=>null});runtime.start({id:'older-active',profileId:'external',goal:'Generated older task',input:{},allowedCapabilities:['fixture']});const planned=await runtime.waitForPlan('older-active');
- engine.register({kind:'older-external',pool:'generated-external',concurrency:()=>1,validate:()=>true,admit:()=>publish?undefined:new ExecutionFailure('waiting','generated_wait',1),execute:async()=>({value:'generated complete'}),commit:(_step,result)=>runtime.recordExternalArtifact('older-active',planned.units[0].id,result as any)});const stepId=engine.enqueue('older-product','older-external',{});runtime.linkExternalUnit('older-active',planned.units[0].id,stepId);
+test('older active work settles behind more than one history page and remains addressable',async t=>{
+ const {runtime,engine,store}=fixture(t);let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve);
+ runtime.registerCoordinator({id:'active',execute:async()=>{await gate;return 'generated complete';}});
+ runtime.registerCoordinator({id:'history',execute:async()=>null});
+ runtime.start({id:'older-active',profileId:'active',goal:'Generated older task',input:{},allowedCapabilities:[]});
  for(let i=0;i<105;i++){const id='generated-history-'+i;runtime.start({id,profileId:'history',goal:'Generated history',input:{},allowedCapabilities:[]});store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','succeeded') WHERE id=?").run(id);engine.cancel(id);}
  assert.ok(!runtime.list().some(work=>work.id==='older-active'));const first=runtime.page({limit:100}),second=runtime.page({cursor:first.nextCursor!,limit:100});assert.ok(second.items.some(work=>work.id==='older-active'));
- publish=true;await new Promise(resolve=>setTimeout(resolve,2));await runtime.tick();await runtime.tick();assert.equal(runtime.get('older-active').status,'succeeded');assert.equal(runtime.artifactMetadata('older-active').length,1);
+ release();const settled=await settle(runtime,'older-active');assert.equal(settled.status,'succeeded');assert.equal(runtime.result('older-active'),'generated complete');
+});
+
+test('autoPump stays idle when no active work exists and stops automatically once admitted work settles or blocks',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-delegation-idle-pump-')),store=new Store(directory),engine=new ExecutionEngine(store),runtime=new DelegationRuntime(store,engine,{autoPump:true});
+ t.after(async()=>{await runtime.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ assert.equal(runtime.pumping,false,'no idle polling timer should run without active work');
+ let holdRelease!:()=>void;const held=new Promise<void>(resolve=>holdRelease=resolve);
+ runtime.registerCoordinator({id:'quick',execute:async()=>'done'});
+ runtime.registerCoordinator({id:'blockable',execute:async()=>{await held;return 'done';}});
+ runtime.start({id:'idle-check',profileId:'quick',goal:'Generated quick work',input:{},allowedCapabilities:[]});
+ assert.equal(runtime.pumping,true,'admitting work starts the reconciliation pump');
+ await runtime.wait('idle-check');
+ await runtime.tick();
+ assert.equal(runtime.pumping,false,'settling all active work stops the polling timer');
+ runtime.start({id:'blocked-check',profileId:'blockable',goal:'Generated blocked work',input:{},allowedCapabilities:[]});
+ assert.equal(runtime.pumping,true);
+ runtime.block('blocked-check','model_snapshot_unavailable');
+ holdRelease();
+ await runtime.tick();
+ assert.equal(runtime.pumping,false,'blocked work must not keep the idle-stopping pump alive forever');
+});
+
+test('opening an upgraded 8-table epoch-7 vault migrates payloads, results, artifacts and events into 4 tables and zeroes dropped pages',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-delegation-upgrade-')),store=new Store(directory),db=store.db,engine=new ExecutionEngine(store);
+ t.after(async()=>{await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ db.exec(`CREATE TABLE delegation_works(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+  CREATE TABLE delegation_payloads(work_id TEXT PRIMARY KEY REFERENCES delegation_works(id) ON DELETE CASCADE,json TEXT NOT NULL);
+  CREATE TABLE delegation_results(work_id TEXT PRIMARY KEY REFERENCES delegation_works(id) ON DELETE CASCADE,json TEXT NOT NULL);
+  CREATE TABLE delegation_units(id TEXT PRIMARY KEY,work_id TEXT NOT NULL REFERENCES delegation_works(id) ON DELETE CASCADE,json TEXT NOT NULL);
+  CREATE TABLE delegation_artifacts(id TEXT PRIMARY KEY,work_id TEXT NOT NULL REFERENCES delegation_works(id) ON DELETE CASCADE,unit_id TEXT NOT NULL REFERENCES delegation_units(id) ON DELETE CASCADE,json TEXT NOT NULL,metadata TEXT NOT NULL);
+  CREATE TABLE delegation_events(id INTEGER PRIMARY KEY AUTOINCREMENT,work_id TEXT NOT NULL REFERENCES delegation_works(id) ON DELETE CASCADE,type TEXT NOT NULL,message TEXT,unit_id TEXT,at TEXT NOT NULL);
+  CREATE TABLE delegation_dependencies(work_id TEXT NOT NULL REFERENCES delegation_works(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(work_id,evidence_id));`);
+ const at='2026-10-01T00:00:00Z',discardedSentinel='GENERATED_DISCARDED_LEGACY_EVENT_SENTINEL_9999';
+ db.prepare('INSERT INTO delegation_works VALUES(?,?)').run('w-legacy',JSON.stringify({id:'w-legacy',operationId:'w-legacy',profileId:'query',goal:'',private:JSON.stringify({goal:'Legacy goal'}),status:'succeeded',createdAt:at,updatedAt:at,revision:1,requestHash:'h',scope:{},allowedCapabilities:[],evidenceRevision:0}));
+ db.prepare('INSERT INTO delegation_payloads VALUES(?,?)').run('w-legacy',JSON.stringify({question:'Legacy question'}));
+ db.prepare('INSERT INTO delegation_results VALUES(?,?)').run('w-legacy',JSON.stringify({answer:'Legacy answer'}));
+ db.prepare('INSERT INTO delegation_units VALUES(?,?,?)').run('w-legacy:unit:u1','w-legacy',JSON.stringify({id:'w-legacy:unit:u1',workId:'w-legacy',capabilityId:'context.research',capabilityVersion:'1',title:'',goal:'',input:{},private:JSON.stringify({title:'U1',goal:'G1',input:{q:'1'}}),scope:{},dependencies:[],stepId:'w-legacy:unit:u1',status:'succeeded',attempts:1,artifactId:'w-legacy:unit:u1:artifact'}));
+ db.prepare('INSERT INTO delegation_artifacts VALUES(?,?,?,?,?)').run('w-legacy:unit:u1:artifact','w-legacy','w-legacy:unit:u1',JSON.stringify({value:{answer:'Legacy branch'}}),JSON.stringify({id:'w-legacy:unit:u1:artifact',workId:'w-legacy',unitId:'w-legacy:unit:u1',summary:'Legacy summary'}));
+ // First event falls outside the retained 120-event window and must be zeroed from SQLite pages on drop.
+ db.prepare('INSERT INTO delegation_events(work_id,type,message,unit_id,at) VALUES(?,?,?,?,?)').run('w-legacy','work.waiting',`json:${JSON.stringify(discardedSentinel)}`,null,at);
+ for(let i=0;i<120;i++)db.prepare('INSERT INTO delegation_events(work_id,type,message,unit_id,at) VALUES(?,?,?,?,?)').run('w-legacy','work.started',`json:${JSON.stringify('Legacy event '+i)}`,null,at);
+ const runtime=new DelegationRuntime(store,engine,{autoPump:false});t.after(()=>runtime.close());
+ assert.equal(Number((db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}).secure_delete),0,'secure_delete is restored after migration');
+ db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+ assert.equal(readFileSync(join(directory,'mote.sqlite')).includes(discardedSentinel),false,'dropped legacy table pages are zeroed on disk');
+ for(const dropped of ['delegation_payloads','delegation_results','delegation_artifacts','delegation_events']){
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(dropped),undefined,`${dropped} should be dropped after migration`);
+ }
+ const work=runtime.get('w-legacy');
+ assert.equal(work.goal,'Legacy goal');
+ assert.deepEqual(runtime.journal.payload('w-legacy'),{question:'Legacy question'});
+ assert.deepEqual(runtime.result('w-legacy'),{answer:'Legacy answer'});
+ assert.deepEqual(runtime.journal.artifact('w-legacy:unit:u1:artifact'),{value:{answer:'Legacy branch'}});
+ assert.equal(runtime.artifactMetadata('w-legacy')[0].summary,'Legacy summary');
+ assert.equal(work.events.length,120);
+ assert.equal(work.events.at(-1)?.message,'Legacy event 119');
+ assert.equal(db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()!.value,'7');
 });
 
 test('cancellation revokes every coordinator beyond a hundred-step operation page',async t=>{
@@ -210,7 +243,7 @@ test('cancellation revokes every coordinator beyond a hundred-step operation pag
 
 
 test('private durable payload history is metered and a failed write rolls back a start',async t=>{
- const {runtime,store}=fixture(t,1,{});runtime.registerCoordinator({id:'quota',execute:async()=>null});const initial=store.logicalBytes();runtime.start({id:'quota-one',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(24000)},allowedCapabilities:[]});assert.ok(store.logicalBytes()>=initial+24000);runtime.start({id:'quota-two',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(24000)},allowedCapabilities:[]});const recover=rejectSqliteWrites(store,'delegation_payloads');assert.throws(()=>runtime.start({id:'quota-refused',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(40000)},allowedCapabilities:[]}),/Generated SQLite write failure/);assert.throws(()=>runtime.get('quota-refused'),/not found/);assert.equal(store.db.prepare("SELECT count(*) n FROM delegation_payloads WHERE work_id='quota-refused'").get()?.n,0);recover();
+ const {runtime,store}=fixture(t,1,{});runtime.registerCoordinator({id:'quota',execute:async()=>null});const initial=store.logicalBytes();runtime.start({id:'quota-one',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(24000)},allowedCapabilities:[]});assert.ok(store.logicalBytes()>=initial+24000);runtime.start({id:'quota-two',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(24000)},allowedCapabilities:[]});const recover=rejectSqliteWrites(store,'delegation_works','UPDATE');assert.throws(()=>runtime.start({id:'quota-refused',profileId:'quota',goal:'Generated task',input:{generated:'x'.repeat(40000)},allowedCapabilities:[]}),/Generated SQLite write failure/);assert.throws(()=>runtime.get('quota-refused'),/not found/);assert.equal(store.db.prepare("SELECT count(*) n FROM delegation_works WHERE id='quota-refused'").get()?.n,0);recover();
 });
 
 
