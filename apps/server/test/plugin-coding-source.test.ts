@@ -13,7 +13,7 @@ import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {SourceStore} from '../src/sources.js';
 import {FeatureRoutes,installFeatureRoutes} from '../src/features/index.js';
-import {codingSourceContribution,codingSourceDeclaration,codingSourceReplacement,createCodingSource,createCodingSourceFactory,createCodingSourceRoutes,type CodingSourceOptions} from '../src/coding-source-plugin.js';
+import {createCodingSource,createCodingSourceRoutes,type CodingSourceOptions} from '../src/coding-source-plugin.js';
 
 const identity=()=>({packageId:'generated.coding-source',installationId:randomUUID(),instanceId:'coding',activationId:randomUUID(),host:{kind:'central' as const,id:'generated-coding-host'}});
 const codingEvent=(id:string)=>({externalId:id,revision:'1',observedAt:'2026-11-03T01:00:00.000Z',kind:'message',layer:'snapshot',text:'Generated coding requirement '+id,document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:id,role:'user',attribution:'human',part:0,parts:1}}});
@@ -31,7 +31,11 @@ async function fixture(t:TestContext){
   let current=await open(),owner:Awaited<ReturnType<PluginHost['install']>>|undefined;
   const startCoding=async(options:CodingSourceOptions={})=>{
     const s=current;
-    owner=await s.host.install({identity:identity(),contributions:[codingSourceDeclaration],factory:createCodingSourceFactory({runtime:s.runtime,sources:s.sources,store:s.store},s.routes,options)});
+    owner=await s.host.install({identity:identity(),contributions:[{id:'coding-source',apiVersion:'1'}],factory:context=>{
+      const source=createCodingSource({runtime:s.runtime,sources:s.sources,store:s.store},s.routes,context.scope,options);
+      context.scope.defer(()=>source.close());
+      return {prepare:source.prepare,start:source.start,quiesce:source.quiesce,stop:async()=>{source.quiesce();await s.runtime.drainPipeline('mote.coding');await source.close();},dispose:source.close};
+    }});
   };
   const close=async()=>{
     const s=current;await s.featureRoutes.close();await s.app.close();await s.host.close();await s.runtime.close();await s.materials.index?.close();s.store.close();await s.root.fiber.dispose();owner=undefined;
@@ -75,7 +79,6 @@ test('coding source disable fences only its routes and intake, then hot re-enabl
   const afterRestart=await restarted.app.inject('/api/coding/uploads');assert.equal(afterRestart.statusCode,200,afterRestart.body);assert.equal(afterRestart.json().items[0].received.events,2);
   const text=restarted.materials.read(restarted.materials.list().items[0]!.ref,{length:12000}).text;
   assert.match(text,/Generated coding requirement one/);assert.match(text,/Generated coding requirement two/);
-  assert.deepEqual(codingSourceContribution.provides,[]);assert.equal(codingSourceReplacement,'hot');
 });
 
 test('coding prepare failure releases its recipe scope and an invalid real item cannot enter the archive',async t=>{

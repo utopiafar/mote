@@ -1,8 +1,7 @@
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext,HostScope} from '@mote/plugin-host';
+import type {StopReason} from '@mote/plugin-api/contracts';
+import type {HostScope} from '@mote/plugin-host';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ConfigService} from '../config-service.js';
@@ -19,24 +18,8 @@ import {FileProcessing,type FileAnalysis,type TranscriptionProvider} from '../fi
 import type {FileProcessorContribution} from '../file-processors.js';
 import {funasrDialogueCleanup} from '../file-dialogue.js';
 import {StoreError} from '../evidence-store.js';
-import {centralServices} from './central-contracts.js';
 import {registerProcessingJobRoutes} from '../features/processing/processing-services.js';
 import type {MediaPreparation} from '../media-preparation.js';
-
-/** The durable ProcessingRuntime, its job storage/poll and FileProcessing.
- * Materials source a product consumer from the same activation. */
-export const processingServicesContribution={
-  id:'processing-services',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'host',id:'mote.owner-authorization',version:'1.0.0'},
-    {kind:'service',id:centralServices.execution.id,version:'1.0.0'},
-  ],
-  provides:[{kind:'service',id:centralServices.processing.id,apiVersion:centralServices.processing.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const processingServicesDeclaration={id:processingServicesContribution.id,apiVersion:'1'} as const;
-/** Durable processing jobs and file work survive a stopped activation. */
-export const processingServicesReplacement='hot' as const;
 
 export type ProcessingJobPort=Pick<ProcessingRuntime,'enqueue'|'view'|'retry'|'cancel'|'save'>;
 export type ProcessingServicesPhase='created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed';
@@ -222,21 +205,4 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
     tick(){return phase==='active'?runPoll():Promise.resolve();},
     routes,
   });
-}
-
-export function createProcessingServicesFactory(platform:ProcessingServices,onStarted?:(value:ProcessingServicesStarted)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:()=>platform.prepare(context.scope),
-      start(){
-        platform.start();
-        context.provide(processingServicesContribution.id,centralServices.processing,platform.port);
-        onStarted?.({workflows:platform.workflows,processing:platform.processing});
-      },
-      quiesce:(reason?:StopReason)=>platform.quiesce(reason),
-      stop:(reason?:StopReason)=>platform.stop(reason),
-      dispose:()=>platform.dispose(),
-    };
-  };
 }

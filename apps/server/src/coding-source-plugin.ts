@@ -4,9 +4,7 @@ import {codingMessages,codingSessionRelations} from './coding-session-context.js
 import {z} from 'zod';
 import type {FastifyInstance} from 'fastify';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle} from '@mote/plugin-api/contracts';
-import {PluginResourceScope,type HostPluginContext,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import type {SourceStore} from './sources.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
@@ -236,13 +234,6 @@ export function codingSourcePlugin(ctx:Context,options:{accepting?:boolean}={}){
   ctx.effect(()=>uninstall);
 }
 
-export const codingSourceContribution={
-  id:'coding-source',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.source-runtime',version:'1.0.0'}],provides:[],
-} as const satisfies ManifestContribution;
-export const codingSourceDeclaration={id:codingSourceContribution.id,apiVersion:'1'} as const;
-export const codingSourceReplacement='hot' as const;
-
 interface CodingSourceDependencies {
   readonly runtime:SourcePipelineRuntime;
   readonly sources:SourceStore;
@@ -347,12 +338,4 @@ export function createCodingSource(dependencies:CodingSourceDependencies,routes:
     quiesce,
     close,
   });
-}
-
-export function createCodingSourceFactory(dependencies:CodingSourceDependencies,routes:ReturnType<typeof createCodingSourceRoutes>,options:CodingSourceOptions={}){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const source=createCodingSource(dependencies,routes,context.scope,options);
-    context.scope.defer(()=>source.close());
-    return {prepare:source.prepare,start:source.start,quiesce:source.quiesce,stop:async()=>{source.quiesce();await dependencies.runtime.drainPipeline('mote.coding');await source.close();},dispose:source.close};
-  };
 }

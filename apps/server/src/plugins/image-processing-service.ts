@@ -1,9 +1,7 @@
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import {randomUUID} from 'node:crypto';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,PluginScope,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
 import type {ModelSettings} from '@mote/shared/models';
 import type {TokenUsage,UsageReceipt} from '@mote/shared';
 import type {ConfigService} from '../config-service.js';
@@ -21,21 +19,6 @@ import {imageUnderstanding} from '../image-understanding.js';
 import {localImageUnderstanding,type LocalImageUnderstandingBinding} from '../local-image-understanding.js';
 import {modelConfiguration} from '../model-configuration.js';
 import {StoreError} from '../evidence-store.js';
-import {centralServices} from './central-contracts.js';
-
-/** The image intake, OCR/understanding stages and their model receipts. */
-export const imageProcessingServiceContribution={
-  id:'image-processing-service',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'service',id:centralServices.execution.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.processing.id,version:'1.0.0'},
-  ],
-  provides:[{kind:'service' as const,id:centralServices.imageProcessing.id,apiVersion:centralServices.imageProcessing.apiVersion,cardinality:'single' as const}],
-} as const satisfies ManifestContribution;
-export const imageProcessingServiceDeclaration={id:imageProcessingServiceContribution.id,apiVersion:'1'} as const;
-/** Image recipes, handlers, routes and admitted work are activation-owned. */
-export const imageProcessingServiceReplacement='hot' as const;
 
 export type ImageProcessingPhase='created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed';
 export type ImageProcessingPort=Pick<ImageProcessing,'view'|'detail'|'settings'|'save'|'configure'|'retry'|'cancel'|'cancellation'|'previewHistoricalOcr'|'historicalOcrTargets'|'processHistoricalOcr'>&{readonly phase:ImageProcessingPhase};
@@ -69,7 +52,6 @@ export interface ImageProcessingServiceDependencies {
    * interactive query runtime, so retain their events in the same log. */
   readonly diagnostics?:Pick<ServerDiagnostics,'agentTrace'|'requestId'>;
 }
-export interface ImageProcessingServiceBindings {readonly imageProcessing:ServiceBinding}
 export interface ImageProcessingService extends PluginLifecycle {
   readonly port:ImageProcessingPort;
   /** Trusted assembly bridge for the existing APP/perception handle. */
@@ -250,23 +232,6 @@ export function createImageProcessingRoutes(owner?:{readonly withMediaOwnerBatch
   });
 }
 export type ImageProcessingRoutes=ReturnType<typeof createImageProcessingRoutes>;
-
-export function createImageProcessingServiceFactory(platform:ImageProcessingService,onStarted?:(bindings:ImageProcessingServiceBindings)=>void,onStopped?:()=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:()=>platform.prepare(context.scope),
-      start(){
-        platform.start();
-        const imageProcessing=context.provide(imageProcessingServiceContribution.id,centralServices.imageProcessing,platform.port);
-        onStarted?.({imageProcessing});
-      },
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),
-      stop:async(reason:StopReason)=>{try{await platform.stop(reason);}finally{onStopped?.();}},
-      dispose:async()=>{try{await platform.dispose();}finally{onStopped?.();}},
-    };
-  };
-}
 
 /** Same-domain trusted handoff from the processing assembly to the existing
  * perception return value. The plugin, not the assembly, owns construction. */

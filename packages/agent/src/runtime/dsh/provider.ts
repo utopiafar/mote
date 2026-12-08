@@ -20,18 +20,12 @@ import type {HostRunDependencies} from '../../host/run-contracts.js';
 import {createDshHostChannel} from './context-plugin.js';
 import {AgentYieldError} from '../../host-controls.js';
 import {ContextToolError} from '../../tool-errors.js';
-import {DSH_RUNTIME_ID, compileNativeDshProfile, createRuntimePatch, DshProfileError, type InstalledDshModule} from './profile-compiler.js';
-import type {NativeDshApplication} from './application-contracts.js';
+import {DSH_RUNTIME_ID, createRuntimePatch, DshProfileError} from './profile-compiler.js';
 
 export {DSH_RUNTIME_ID, DshProfileError, createRuntimePatch} from './profile-compiler.js';
-export type {InstalledDshModule, NativeDshAssemblyBinding} from './profile-compiler.js';
-export type {NativeDshApplication, NativeApplicationContext, NativeApplicationExposure} from './application-contracts.js';
-export {readNativeDshManifest, nativeDshEntrySpecifier, planNativeDshAssembly} from './native-assembly.js';
 
 export {dshModelConfigured, type DshModelAdapter} from '../../models/dsh-adapter.js';
 export interface DshProviderOptions {
-  readonly installedModules?: readonly InstalledDshModule[] | (() => readonly InstalledDshModule[] | Promise<readonly InstalledDshModule[]>);
-  readonly applicationForRun?: (runId:string)=>NativeDshApplication|undefined;
   /** Safe lifecycle observation for selected local integration checks. */
   readonly resourceObserver?: (event: {type: 'created' | 'closed'; runId: string; root: string}) => void;
 }
@@ -73,9 +67,7 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
         const modelAdapter = createDshModelAdapter(model, host), adapter = modelAdapter.value;
         if (adapter.model !== model.selection.modelId || (adapter.protocol ?? 'deepseek') !== model.selection.transport || !isDeepStrictEqual(model.selection, host.identity.model) ||
             host.identity.runtime.id !== profile.runtimeId || host.identity.runtime.profileId !== profile.profileId || host.identity.runtime.profileRevision !== profile.profileRevision || host.identity.runtime.assemblyFingerprint !== profile.assemblyFingerprint || !provider.capabilities.taskKinds.includes(profile.taskKind)) throw new DshProfileError('dsh_profile_invalid');
-        const installed = typeof options.installedModules === 'function' ? await options.installedModules() : options.installedModules ?? [];
-        const native = await compileNativeDshProfile(profile, installed);
-        const application=options.applicationForRun?.(host.identity.runId),sessionId=application?.sessionId??host.identity.runId;
+        const sessionId = host.identity.runId;
         host.assertCurrent();
         const root = await mkdtemp(join(tmpdir(), 'mote-dsh-runtime-'));
         observe({type: 'created', runId: host.identity.runId, root});
@@ -103,11 +95,11 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
           observer = await modelAdapter.start(adapter.provider === OPENCODE_GO_PROVIDER.id ? usage => {
             if (active) host.emit({type: 'opencode.request_usage', usage}, active);
           } : undefined);
-          const workspace=application?.workspace??join(root,'workspace'),home=application?.home??join(root,'home');
+          const workspace=join(root,'workspace'),home=join(root,'home');
           await mkdir(workspace,{recursive:true});
           const patch = join(root, 'runtime.patch.json');
           const entry = fileURLToPath(new URL('../../plugin.mjs', import.meta.url));
-          await writeFile(patch, createRuntimePatch(entry, adapter.model!, adapter.baseUrl, adapter.reasoningEffort, adapter.maxTokens, adapter, host.systemPrompt, native,Boolean(application)), {mode: 0o600});
+          await writeFile(patch, createRuntimePatch(entry, adapter.model!, adapter.baseUrl, adapter.reasoningEffort, adapter.maxTokens, adapter, host.systemPrompt), {mode: 0o600});
           host.assertCurrent(); if (stopped) throw new AgentProviderError();
           harness = new DeepSeekHarness({profile: 'sdk-minimal', patches: [patch], dshHome: home, cwd: workspace, processCwd: workspace,
             provider: connection.route, model: adapter.model!, maxTokens: adapter.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, initializeTimeoutMs: 30_000, requestTimeoutMs: adapter.requestTimeoutMs ?? 120_000,

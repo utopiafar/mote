@@ -1,7 +1,5 @@
 import type {FastifyInstance} from 'fastify';
-import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
 import type {AgentOptions} from '@mote/agent';
 import {z} from 'zod';
 import {AgentRuntimeRegistry,type AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';
@@ -20,29 +18,10 @@ import type {LifecycleSettings} from '../memory-lifecycle.js';
 import {ModelSettingsError,type ModelDomain,type ModelSettingsStore} from '../model-settings.js';
 import type {ProviderAdmission} from '../provider-admission.js';
 import {StoreError} from '../evidence-store.js';
-import {centralServices} from './central-contracts.js';
 import {registerAgentRuntimeSettingsRoutes} from './agent-runtime-settings-routes.js';
 import {registerExecutionSettingsRoutes} from './execution-settings-routes.js';
 import {registerModelSettingsRoutes} from './model-settings-routes.js';
 import type {PluginCenter} from '../plugin-center.js';
-
-/** The model runtime registry owns model-agent factories, prepared/retired
- * model generations and the mote.models configuration/model settings route
- * table. Durable settings and model selection/authorization stay with their platform owners. */
-export const agentRuntimeContribution={
-  id:'agent-runtime',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'service',id:centralServices.configuration.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.modelAuthority.id,version:'1.0.0'},
-    {kind:'service',id:centralServices.modelAdmission.id,version:'1.0.0'},
-  ],
-  provides:[],
-} as const satisfies ManifestContribution;
-export const agentRuntimeDeclaration={id:agentRuntimeContribution.id,apiVersion:'1'} as const;
-/** Model generations are in-memory: a stopped activation drains them, and the
- * next process activation re-binds model settings from durable configuration. */
-export const agentRuntimeReplacement='restart' as const;
 
 /** Route-table dependencies outside this domain stay late-bound: config
  * transactions, memory wake-up and lifecycle policy resolve per request. */
@@ -172,16 +151,3 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
   });
 }
 export type AgentRuntimePlatform=ReturnType<typeof createAgentRuntimeServices>;
-
-/** Native host factory reserved for the domain activation. The transitional feature bridge
- * still mounts the assembly's route contribution through `moteDomainRoutes`. */
-export function createAgentRuntimeFactory(dependencies:AgentRuntimeServicesDependencies){
-  return (context:HostPluginContext):PluginLifecycle&{routes:AgentRuntimeServices['routes'];agent:AgentRuntimeRegistry;codex:NonNullable<AgentOptions['codex']>}=>{
-    const services=createAgentRuntimeServices(dependencies);
-    context.scope.defer(()=>services.close());
-    return Object.freeze({
-      prepare:services.prepare,start:services.start,quiesce:services.quiesce,stop:services.stop,dispose:services.dispose,routes:services.routes,
-      get agent(){return services.agent;},get codex(){return services.codex;},
-    });
-  };
-}

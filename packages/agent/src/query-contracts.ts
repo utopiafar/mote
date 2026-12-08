@@ -52,9 +52,6 @@ export interface QueryExecutionContext {
   /** Local Host registration for this exact run; never decoded from an HTTP
    * request, runtime output or captured context. Cleanup withdraws the port. */
   onRuntimeControl?:(control:import('./host/run-contracts.js').HostRunControl)=>(()=>void)|void;
-  /** Host-prepared conversation identity and current privacy proof for an
-   * explicitly selected persistent native application. No paths or grants. */
-  nativeApplicationContext?: () => import('./runtime/dsh/application-contracts.js').NativeApplicationContext|undefined;
   /** Internal adapter selection for the trusted benchmark arm. */
   hostContextToolMode?:'all-native'|'catalog';
   /** Host-only exact runtime tool surface for one bounded task (for example an

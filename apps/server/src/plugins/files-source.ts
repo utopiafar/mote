@@ -1,8 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import {StoreError} from '../evidence-store.js';
 import {SourceStore} from '../sources.js';
 import {FileStore} from '../files.js';
@@ -15,19 +13,7 @@ import type {EvidenceReader} from '../evidence-reader.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileProcessing} from '../file-processing.js';
 import type {IngressService} from '../ingress.js';
-import {centralServices,type FileOriginalRead} from './central-contracts.js';
-
-/** The package Manifest is host-owned; this is the actual data-contribution
- * fragment. HTTP/topology wiring is also host-owned. The vault keeps
- * SQLite/blob/lock ownership behind these borrowed handles. */
-export const filesSourceContribution={
-  id:'files-source',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'}],
-  provides:[centralServices.fileOriginalRead].map(service=>({kind:'service' as const,id:service.id,apiVersion:service.apiVersion,cardinality:'single' as const})),
-} as const satisfies ManifestContribution;
-export const filesSourceDeclaration={id:filesSourceContribution.id,apiVersion:'1'} as const;
-/** The frozen migration contract keeps files hot; no storage format changes. */
-export const filesSourceReplacement='hot' as const;
+import type {FileOriginalRead} from './central-contracts.js';
 
 export interface PlaybackGrant {readonly token:string;readonly until:number;readonly maxAgeSeconds:number}
 /** The trusted route host binds an already admitted request/source check. This
@@ -215,27 +201,4 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
     },
     routes,
   });
-}
-
-/** The selected feature mounts this activation's route contribution once before listen. */
-export interface FilesSourceLifecycle extends PluginLifecycle {
-  routes(app:FastifyInstance,context:FilesSourceRouteContext):void;
-}
-/** Trusted host wiring. Only the read-only original port is published. */
-export function createFilesSourceFactory(source:FilesSource,onOriginalRead?:(binding:ServiceBinding)=>void){
-  return (context:HostPluginContext):FilesSourceLifecycle=>{
-    context.scope.defer(()=>source.close());
-    return {
-      prepare:async()=>{await source.prepare();},
-      start:async()=>{
-        await source.start();
-        const binding=context.provide(filesSourceContribution.id,centralServices.fileOriginalRead,source.assemblyForRoutes().originalRead);
-        onOriginalRead?.(binding);
-      },
-      quiesce:(reason:StopReason)=>source.quiesce(reason),
-      stop:(reason:StopReason)=>source.stop(reason),
-      dispose:()=>source.dispose(),
-      routes:source.routes,
-    };
-  };
 }

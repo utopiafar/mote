@@ -2,33 +2,18 @@ import {gunzipSync} from 'node:zlib';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {captureSchema,rangeSchema,type CaptureInput} from '@mote/shared';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {StopReason} from '@mote/plugin-api/contracts';
 import {StoreError} from '../evidence-store.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import {safeError} from '../diagnostics.js';
 import {CAPTURE_BATCH_MAX_BYTES} from '../capture-limits.js';
-import {centralServices,type CaptureIntake,type CommitAuthority,type RequestAuthority,type SourceIntake,type SourceRepository} from './central-contracts.js';
+import type {CaptureIntake,CommitAuthority,RequestAuthority,SourceIntake,SourceRepository} from './central-contracts.js';
 import type {CaptureC04Port,CapturePort,CapturePageQuery} from '../capture-storage.js';
 
 /** Trusted authorization members the capture transport is allowed to use. They are never
  * published: `withCapture`/`withSource` establish the admission scope that makes
  * `captureCommit()` meaningful, and the trusted owner keeps the single Ingress. */
 export type CaptureIntakeAuthority=CaptureC04Port;
-
-/** The package Manifest is host-owned; this is the actual data-contribution fragment. */
-export const captureIntakeContribution={
-  id:'capture-intake',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'},{kind:'host',id:'mote.owner-authorization',version:'1.0.0'}],
-  // `sources` is deliberately not published: SourceStore.register writes owner
-  // control-plane state and has no commit-authority parameter, so an ordinary
-  // plugin must not receive it. The source-integration parent publishes it with source-route
-  // admission; this slice keeps only the authority-bearing intake facades.
-  provides:[centralServices.captureIntake,centralServices.sourceIntake].map(service=>({kind:'service' as const,id:service.id,apiVersion:service.apiVersion,cardinality:'single' as const})),
-} as const satisfies ManifestContribution;
-export const captureIntakeDeclaration={id:captureIntakeContribution.id,apiVersion:'1'} as const;
-export const captureIntakeReplacement='restart' as const;
 
 export interface CaptureIntakeOptions {
   /** Diagnostics is optional trusted hosting; routes work without metric recording. */
@@ -153,23 +138,3 @@ export type CaptureIntakePlatform=ReturnType<typeof createCaptureIntake>;
 export type CaptureAuthorizationBinding=()=>CaptureIntakeAuthority|Promise<CaptureIntakeAuthority>;
 /** Trusted assembly registers the owned routes on its feature child app. */
 export type CaptureRouteRegistration=(platform:CaptureIntakePlatform)=>void;
-
-/** Compiled trusted host factory. PluginHost runs prepare -> start atomically, so the
- * assembly closure must bind the authorization platform to this ingress inside prepare; the host never
- * infers routes or authority from contributions. */
-export function createCaptureIntakeFactory(options:CaptureIntakeOptions,dependencies:CaptureIntakeDependencies,bind:CaptureAuthorizationBinding,registerRoutes?:CaptureRouteRegistration){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createCaptureIntake(options,dependencies);
-    context.scope.defer(()=>platform.close());
-    return {
-      async prepare(){
-        await platform.prepare();
-        platform.bindAuthorization(await bind());
-        registerRoutes?.(platform);
-      },
-      start(){platform.start();context.provide(captureIntakeContribution.id,centralServices.captureIntake,platform.ports.captureIntake);
-        context.provide(captureIntakeContribution.id,centralServices.sourceIntake,platform.ports.sourceIntake);},
-      quiesce:(reason?:StopReason)=>platform.quiesce(reason),stop:(reason?:StopReason)=>platform.stop(reason),dispose:()=>platform.close(),
-    };
-  };
-}

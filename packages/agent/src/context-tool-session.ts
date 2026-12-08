@@ -22,7 +22,6 @@ import {sourceProtocolInstructions} from './tasks/evidence-rules.js';
 import {extractionSeedScopeValid} from './extraction-seed-scope.js';
 import {randomBytes,createHash} from "node:crypto";
 import type {BridgeToolHandler,PreparedToolDelivery,PrepareToolDelivery} from "./bridge-contracts.js";
-import type {NativeApplicationExposure} from './runtime/dsh/application-contracts.js';
 import { displayTime } from './time.js';
 import {sourceSchema,documentSchema,sourceContentTime,attributionContextSchema,sourceContextDeclarationSchema,type SourceContextDeclaration} from '@mote/shared';
 import type {
@@ -960,10 +959,7 @@ export async function createContextToolSession(
       if(typeof body!=='string')throw new ContextToolError('context_tool_failed','The tool produced no deliverable response','stop');
       const value:unknown=JSON.parse(body);stage.status='pending';
       const current=stage;
-      const originals=[...new Set([...current.evidence.map(record=>record.id),...current.privacyBodies,...[...current.reservations].map(image=>image.selection.id)])];
-      const nativeExposure:NativeApplicationExposure={version:1,evidenceDependencies:{version:1,complete:current.state.completeLineage,ids:[...new Set([...current.privacyIds,...originals])]},originalEvidenceIds:originals,
-        sourceContextDependencies:[...current.privacySources.values()],memoryPins:current.callbacks.filter(event=>event.name==='onMemoryBodies').flatMap(event=>(event.args[0] as NativeApplicationExposure['memoryPins'])??[])};
-      return {value,nativeExposure,
+      return {value,
         confirm(){
           if(settled){if(current.cancelled!==undefined)throw current.cancelled;return;}
           try{
@@ -1008,7 +1004,6 @@ export async function createContextToolSession(
   };
   const session={
     imageDelivery,prepareDelivery,failure,trace:canonical.trace,records:canonical.records,seedEvidence,
-    get nativeExposure():NativeApplicationExposure{return {version:1,evidenceDependencies:{version:1,complete:canonical.completeLineage,ids:[...canonical.disclosedIds]},originalEvidenceIds:seedEvidence.map(record=>record.id),sourceContextDependencies:[...canonical.sourceContextDependencies.values()],memoryPins:[]};},
     get deliveredRanges(){
       // Archive work passages are discrete citations. Restricted extraction
       // keeps its existing coverage union, independent of work claims.

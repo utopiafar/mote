@@ -1,7 +1,5 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
 import {StoreError} from '../evidence-store.js';
 import type {SourceFileCatalogRead} from '../evidence-read-ports.js';
 import {LayersReadModel} from '../layers-read-model.js';
@@ -9,7 +7,7 @@ import type {ConnectionCredential} from '../connections.js';
 import {registerSourceRoutes} from '../source-routes.js';
 import type {CapturePort} from '../capture-storage.js';
 import type {C10AuthorizationPort,SourceControlPort,SourceIdentityPort} from '../source-runtime-storage.js';
-import {centralServices,type RequestAuthority} from './central-contracts.js';
+import type {RequestAuthority} from './central-contracts.js';
 
 export interface C10IntegrationDependencies {
   readonly sources:SourceControlPort;
@@ -27,14 +25,6 @@ export interface C10SourceRouteBindings {
 interface C10BoundSourceRoutes extends C10SourceRouteBindings {
   readonly layers:LayersReadModel;
 }
-/** No ordinary sources service: the shared source repository still includes an unguarded
- * register method. Requests use the existing owner/collector route policy. */
-export const c10IntegrationContribution={id:'source-integration',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'},{kind:'host',id:'mote.owner-authorization',version:'1.0.0'},{kind:'service',id:centralServices.sourceIntake.id,version:'1.0.0'}],provides:[]} as const satisfies ManifestContribution;
-export const c10IntegrationDeclaration={id:c10IntegrationContribution.id,apiVersion:'1'} as const;
-// The authorization, file and capture owners retain this exact repository; replacement restarts
-// the trusted assembly rather than leaving those owners on a detached instance.
-export const c10IntegrationReplacement='restart' as const;
 const unavailable=()=>new StoreError('Source integration is unavailable',503);
 
 interface C10RouteActivation {
@@ -138,20 +128,4 @@ function mountC10SourceRoutes(app:FastifyInstance,current:()=>C10RouteActivation
       },
     });
   });
-}
-
-/** Each activation owns a fresh platform; the route table dispatches to the current one. */
-export function createC10IntegrationFactory(createPlatform:()=>C10Integration,registerRoutes?:(mount:(app:FastifyInstance)=>void)=>void){
-  let current:C10Integration|undefined,mounted=false;
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createPlatform();
-    const close=()=>{if(current===platform)current=undefined;return platform.close();};
-    const abort=()=>{void close().catch(()=>{});};context.scope.signal.addEventListener('abort',abort,{once:true});
-    context.scope.defer(async()=>{try{await close();}finally{context.scope.signal.removeEventListener('abort',abort);}});
-    return {async prepare(){
-      await platform.prepare(context.scope);current=platform;
-      try{if(!mounted){mounted=true;registerRoutes?.(app=>mountC10SourceRoutes(app,()=>{const active=current;if(!active)throw unavailable();return routeActivations.get(active)!;}));}}
-      catch(error){if(current===platform)current=undefined;throw error;}
-    },start:platform.start,quiesce:platform.quiesce,stop:close,dispose:close};
-  };
 }

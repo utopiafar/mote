@@ -9,7 +9,7 @@ import type {PluginLifecycle} from '@mote/plugin-api/contracts';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {UsageLedger} from '../src/usage.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
-import {createObservabilityPlatformFactory,type ObservabilityPlatform} from '../src/plugins/observability-platform.js';
+import {createObservabilityPlatform,type ObservabilityPlatform} from '../src/plugins/observability-platform.js';
 import {buildApp} from '../src/app.js';
 import {} from '../src/config.js';
 
@@ -37,8 +37,11 @@ async function fixture(t:import('node:test').TestContext){
  const observability=async()=>{
   const result:{platform?:ObservabilityPlatform}={};
   const handle=await host.install({identity:identity('observability'),contributions:[{id:'observability-platform',apiVersion:'1'}],
-   factory:createObservabilityPlatformFactory({logDirectory:join(directory,'logs'),update:{currentVersion:'0.4.0',runtime:'native'}},
-    {usageForScope:scope=>vault.usageForAssembly(ownerScope,scope)},platform=>{result.platform=platform;})});
+   factory:context=>{
+    const platform=createObservabilityPlatform({logDirectory:join(directory,'logs'),update:{currentVersion:'0.4.0',runtime:'native'}},{usageForScope:scope=>vault.usageForAssembly(ownerScope,scope)},context.scope);
+    context.scope.defer(()=>platform.close());
+    return {...platform,start:()=>{platform.start();result.platform=platform;}};
+   }});
   if(!result.platform)throw Error('Generated observability did not start');return {platform:result.platform,handle};
  };
  return {directory,store,host,vault,owner,ownerScope,consumer,observability};

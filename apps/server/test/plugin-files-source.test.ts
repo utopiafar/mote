@@ -5,8 +5,6 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Fastify from 'fastify';
 import {FILE_PART_BYTES,type FileRevision} from '@mote/shared';
-import {PluginHost} from '@mote/plugin-host';
-import type {ScopeIdentity,ServiceBinding} from '@mote/plugin-api/contracts';
 import {EvidenceStore as Store,StoreError,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
@@ -18,8 +16,7 @@ import type {FileProcessing} from '../src/file-processing.js';
 import {registerFileRoutes} from '../src/file-routes.js';
 import {ImportUploads} from '../src/import-uploads.js';
 import {fileOriginalRawRef} from '../src/file-raw-reader.js';
-import {centralServices} from '../src/plugins/central-contracts.js';
-import {createFilesSource,createFilesSourceFactory,filesSourceContribution,filesSourceDeclaration,filesSourceReplacement,PlaybackGrants} from '../src/plugins/files-source.js';
+import {createFilesSource,PlaybackGrants} from '../src/plugins/files-source.js';
 
 const sourceId='generated-phone';
 function fixture(t:any,options:{sweepIntervalMs?:number;clock?:()=>number}={}){
@@ -213,35 +210,6 @@ test('a new files-source activation on the same profile reads the previously wri
   second=open();secondSource=createFilesSource({store:second.store,sources:second.sources,archivedFiles:new ArchivedFileStore(second.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
   await secondSource.prepare();secondSource.start();
   assert.deepEqual(Buffer.concat([...secondSource.assemblyForRoutes().files.bytes(ack.id)]),bytes);
-});
-
-test('files-source factory publishes only the read-only original port and closes with its host scope',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-files-port-')),store=new Store(directory),sources=new SourceStore(store);
-  sources.register({id:sourceId,name:'Generated phone',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
-  const archivedFiles=new ArchivedFileStore(store);
-  const seed=new FileStore(store,sources),bytes=Buffer.from('Generated port bytes'),input=manifest(bytes);
-  const upload=seed.begin(input,()=>{});seed.part(upload.uploadId,0,bytes,()=>{});const ack=await seed.commit(upload.uploadId,()=>{});
-  const host=new PluginHost({kind:'central',id:'generated-host'}),identity:ScopeIdentity={packageId:'generated.files',installationId:'generated-install',instanceId:'generated-files',activationId:'generated-activation',host:{kind:'central',id:'generated-host'}};
-  let binding:ServiceBinding|undefined;
-  t.after(async()=>{await host.close();await seed.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  const factory=createFilesSourceFactory(createFilesSource({store,sources,archivedFiles,rawAccess:{mayReadFileVersion:()=>true,mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false}},{sweepIntervalMs:0}));
-  await host.install({identity,restartRequired:false,contributions:[filesSourceDeclaration],factory:(context)=>{
-    return factory({...context,provide:(id,contract,value,revision)=>{
-      const created=context.provide(id,contract,value,revision);
-      if(contract.id===centralServices.fileOriginalRead.id)binding=created;
-      return created;
-    }});
-  }});
-  const lease=await host.acquire(centralServices.fileOriginalRead,binding!),port=lease.value;
-  assert.deepEqual(Object.keys(port),['read']);
-  const page=await port.read(fileOriginalRawRef(ack.id,ack.sha256),{offset:0,length:bytes.length});
-  assert.equal(page.status,'available');if(page.status==='available')assert.deepEqual(Buffer.from(page.bytes),bytes);
-  assert.equal(filesSourceContribution.requires?.[0].id,'mote.vault-platform');
-  assert.deepEqual(filesSourceContribution.provides?.map(service=>service.id),[centralServices.fileOriginalRead.id]);
-  assert.equal(filesSourceReplacement,'hot');
-  await host.close();
-  assert.equal(store.db.isOpen,true,'the plugin borrows C02 storage and must not close it');
-  assert.throws(()=>port.read(fileOriginalRawRef(ack.id,ack.sha256),{offset:0,length:1}));
 });
 
 test('import upload transport refuses a late final after its owner closes without touching ImportStore',async t=>{

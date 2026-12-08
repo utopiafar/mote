@@ -18,12 +18,10 @@ import {DEFAULT_MEMORY_INPUT_SCOPE,automaticMemoryGrantSchema} from '../src/memo
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {MemoryRecipeSettings} from '../src/memory-recipe-settings.js';
 import type {ConnectorConfig} from '../src/connectors/types.js';
-import {PluginHost} from '@mote/plugin-host';
 import {Connections} from '../src/connections.js';
 import {IngressService} from '../src/ingress.js';
 import {testVault} from './fixtures/plugin-runtime-vault.js';
-import {centralServices} from '../src/plugins/central-contracts.js';
-import {createAuthorizationPlatform,createAuthorizationPlatformFactory,authorizationPlatformDeclaration,authorizationPlatformContribution} from '../src/plugins/authorization-platform.js';
+import {createAuthorizationPlatform} from '../src/plugins/authorization-platform.js';
 import type {CommitAuthority,RequestAuthority} from '../src/plugins/central-contracts.js';
 
 const ownerToken='generated-owner-authorization-token';
@@ -85,7 +83,6 @@ test('loopback owner, collector and MCP HTTP boundaries retain the existing rout
   assert.equal((await f.http('/mcp',f.connectorConfig.mcpReadToken!,{sourceId:'generated-source-a',item:item()})).status,403);
   const originalWriteToken=f.connectorConfig.mcpWriteToken;f.connectorConfig.mcpWriteToken=token(read);try{assert.equal((await f.http('/mcp',token(read),{sourceId:'generated-source-a',item:item()})).status,200,'explicit static-write token follows the existing MCP precedence');}finally{f.connectorConfig.mcpWriteToken=originalWriteToken;}
   assert.equal((await f.http('/api/captures','generated-wrong-token',capture())).status,401);
-  assert.deepEqual(authorizationPlatformContribution.provides,[],'ordinary plugins get no issuer or controls');
 });
 
 test('actual Ingress target checks reject mutable, forged, expired and cross-admission commit references',async t=>{
@@ -196,18 +193,6 @@ test('closing a pending real login approval revokes its persisted credential bef
   finally{release();connections.session=session;}
   const reloaded=new Connections(f.store,f.sources);try{await reloaded.init();const records=reloaded.inventory().items;assert.equal(records.length,1);assert.ok(records[0].revokedAt);assert.throws(()=>handoffs.poll({id:request.id,verifier}),{code:'connection_closed'});}finally{await reloaded.close();}
 });
-
-test('H04 owns the actual authorization factory and exposes no ordinary issuer or writer service',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-authorization-host-')),store=new Store(directory),sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store),host=new PluginHost({kind:'central',id:'generated-auth-host'});
-  t.after(async()=>{await host.close();await files.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  const identity={packageId:'generated.authorization',installationId:'generated-install',instanceId:'generated-instance',activationId:'generated-activation',host:{kind:'central' as const,id:'generated-auth-host'}};
-  const vault=await testVault(store,directory);t.after(()=>vault.close());
-  const handle=await host.install({identity,contributions:[authorizationPlatformDeclaration],restartRequired:true,factory:createAuthorizationPlatformFactory({ownerToken},{vault,availableModelConnections:()=>[]},{sources,files,materials})});
-  assert.equal(host.snapshot().contributions[0].restartRequired,true);assert.deepEqual(authorizationPlatformContribution.provides,[]);
-  await assert.rejects(host.acquire(centralServices.commitAuthorization,{service:centralServices.commitAuthorization,provider:{scope:identity,contributionId:authorizationPlatformDeclaration.id},revision:0}),{code:'dependency_unavailable'});
-  await handle.close('disabled');assert.equal(store.db.isOpen,true);assert.ok(store.stats());
-});
-
 
 for(const committed of [false,true])test(`source invalidation after a real transaction ${committed?'commits':'rolls back'} respects the pending target fence`,async t=>{
   const f=await fixture(t),platform=f.platform,raw=item(),request=platform.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),signal=platform.requestSignal(request);

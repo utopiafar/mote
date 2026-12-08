@@ -16,7 +16,7 @@ import {createAuthorizationPlatform} from '../src/plugins/authorization-platform
 import {IngressService} from '../src/ingress.js';
 import {testVault} from './fixtures/plugin-runtime-vault.js';
 import type {RequestAuthority} from '../src/plugins/central-contracts.js';
-import {createDevicesSource,createDevicesSourceFactory,devicesSourceContribution,devicesSourceDeclaration,devicesSourceReplacement} from '../src/plugins/devices-source.js';
+import {createDevicesSource} from '../src/plugins/devices-source.js';
 import {prepareDevicesDomain} from '../src/assembly/sources.js';
 import {ServerRouteRegistry} from '../src/foundation.js';
 import {ServerResources} from '../src/server-resources.js';
@@ -141,19 +141,6 @@ test('real collector heartbeat and original evidence feed the owner-only first-d
   assert.equal(view.candidate?.id,input.id);
   const collectorDenied=await f.get('/api/devices/first-data',{authorization:`Bearer ${paired.token}`});
   assert.equal(collectorDenied.statusCode,403,collectorDenied.body);
-});
-
-test('factory lifecycle and contribution shape stay restart-scoped with no published service',async t=>{
-  const f=await fixture(t);
-  assert.equal(devicesSourceReplacement,'restart');
-  assert.deepEqual(devicesSourceContribution.provides,[]);
-  assert.equal(devicesSourceDeclaration.apiVersion,'1');
-  const factory=createDevicesSourceFactory({}, {devices:{heartbeat:value=>f.store.heartbeat(value),devices:()=>f.store.devices()},firstData:()=>({state:'waiting',originalAvailable:false,checkedAt:new Date().toISOString(),checkedDevices:0,checkedRecords:0,windowLimited:false} as never),authority:f.platform,identity:{assertOwnDevice:()=>{},assertOwnPlatform:()=>{}}});
-  const lifecycle=factory({scope:{defer:()=>{},assertCurrent:()=>{},signal:new AbortController().signal} as never,provide:()=>{throw Error('no published service expected');}} as never);
-  lifecycle.prepare();
-  lifecycle.start();
-  lifecycle.quiesce('shutdown');
-  await lifecycle.stop('shutdown');
 });
 
 test('reads recheck the C04 pin so a pin revoked after admission cannot read devices or first data',async t=>{
