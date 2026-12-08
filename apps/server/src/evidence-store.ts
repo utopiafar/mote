@@ -512,7 +512,7 @@ export class EvidenceStore {
     }
     if(!pending.length)return;
     const retired=pending.map(row=>String(row.id));
-    db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(retired));
+    db.prepare('UPDATE material_evidence SET invalidated=1 WHERE invalidated=0 AND id IN (SELECT value FROM json_each(?))').run(JSON.stringify(retired));
     this.invalidateSemanticEvidence(retired);
   }
   /** Changes interpretation without retiring original bytes, text, quote anchors, or linked excerpts. */
