@@ -506,3 +506,46 @@ test('updating host-managed ownerAccount applies forward-only without staling ex
  assert.equal(turn.evidenceStale,undefined,'updating ownerAccount must not stale historical conversations');
  assert.equal(turn.result?.answer,'Generated historical recording answer');
 });
+
+test('correctContext batches semantic invalidation across chunks and skips redundant stale memory rewrites',async t=>{
+ const f=await fixture(t);
+ await f.connect();await f.flush();
+ const status=await f.request('GET');
+ const sourceId=status.sourceId;
+ const head=f.node.sources.getItem(sourceId,'r1')!;
+ const material=f.node.materials.list({sourceId}).items[0]!;
+ const chunkRows=f.node.store.db.prepare('SELECT id,artifact_id FROM file_chunks WHERE capture_id=?').all(head.captureId) as {id:string;artifact_id:string}[];
+ assert.ok(chunkRows.length>0);
+ const artifactId=chunkRows[0].artifact_id;
+ const insertChunk=f.node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,text,ordinal) VALUES(?,?,?,?,?)');
+ const extraChunkIds:string[]=[];
+ for(let i=0;i<8;i++){
+  const cid=`00000000-0000-4000-8000-00000000000${i}`;
+  extraChunkIds.push(cid);
+  insertChunk.run(cid,artifactId,head.captureId,`chunk ${i}`,100+i);
+ }
+
+ const calls:number[]=[];
+ const originalInvalidate=f.node.store.invalidateSemanticEvidence.bind(f.node.store);
+ f.node.store.invalidateSemanticEvidence=(evidence,...rest)=>{
+  calls.push(typeof evidence==='string'?1:evidence.length);
+  return originalInvalidate(evidence,...rest);
+ };
+ try{
+  f.node.materials.correctContext(material.id,material.revision,'owner');
+ }finally{
+  f.node.store.invalidateSemanticEvidence=originalInvalidate;
+ }
+ assert.ok(calls.length<=3,`expected batched invalidation calls, got ${calls.length}: ${JSON.stringify(calls)}`);
+ assert.ok(calls[0]>=1+chunkRows.length+extraChunkIds.length,`expected first batch to include capture + chunks, got ${calls[0]}`);
+
+ // Re-revoking already-stale evidence must be a no-op on already-stale memories (no trigger churn).
+ const memoryId='11111111-1111-4111-8111-111111111111';
+ const initialUpdatedAt='2026-01-01T00:00:00.000Z';
+ const memJson=JSON.stringify({id:memoryId,title:'Generated stale memory',statement:'Test',uncertainty:'low',status:'stale',staleReason:'evidence_changed',tier:'episode',kind:'episodic',domain:'personal',model:'test',createdAt:initialUpdatedAt,updatedAt:initialUpdatedAt,fingerprint:'fp1',version:1,admission:{layer:'memory'},evidenceIds:[head.captureId],evidence:[]});
+ f.node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,initialUpdatedAt,memJson);
+ f.node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memoryId,head.captureId);
+ f.node.store.invalidateSemanticEvidence([head.captureId]);
+ const afterJson=JSON.parse(String((f.node.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memoryId) as {json:string}).json));
+ assert.equal(afterJson.updatedAt,initialUpdatedAt);
+});

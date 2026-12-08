@@ -26,9 +26,9 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
   if(affectedMemories.size)retireDelegatedMemoryInputs(db,[...affectedMemories],keep);
   // A file can retire thousands of anchors in one commit. Evaluate their
   // shared Memory and checkpoint dependencies once for the whole revision.
-  const selected=JSON.stringify(ids);
+  const selected=JSON.stringify(ids),reason=deleted?'evidence_deleted':'evidence_changed';
   if(deleted)db.prepare('DELETE FROM memories WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?))').run(selected,JSON.stringify(keep));
-  else db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))").run(new Date().toISOString(),selected);
+  else db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed')").run(new Date().toISOString(),selected);
   db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))').run(selected,selected);
-  db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode',?) WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))").run(deleted?'evidence_deleted':'evidence_changed',selected);
+  db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode',?) WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND (json_extract(json,'$.status')!='invalidated' OR coalesce(json_extract(json,'$.errorCode'),'')!=?)").run(reason,selected,reason);
 }

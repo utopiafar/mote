@@ -368,7 +368,10 @@ export class MaterialStore {
   }
   /** Republishes only immutable stored content; never runs a processor or grants paid work. */
   private republishContext(material:MaterialRecord,cause:'attribution'|'derived'='attribution'){
-    if(cause==='attribution')for(const member of this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision))this.invalidateCaptureSemantics(String(member.ref).slice('capture:'.length));
+    if(cause==='attribution'){
+      const captures=this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision).map(member=>String(member.ref).slice('capture:'.length));
+      this.invalidateCaptureSemantics(captures);
+    }
     this.onContextChanged?.(material.id,cause);
     const snapshot=this.store.db.prepare('SELECT archive_checkpoint,append_epoch,head_count FROM material_coding_snapshots WHERE material_id=? AND revision=?').get(material.id,material.revision);
     const invalidatedBlocks=new Set(this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?)) AND invalidated=1').all(JSON.stringify(this.evidenceIds(material.ref))).map(row=>String(row.block_id)));
@@ -383,6 +386,7 @@ export class MaterialStore {
    * that product withdraws every such view without changing their owner declarations. */
   private refreshRetiredImageMaterials(changedId:string){
     if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_products'").get())return;
+    if(!this.store.db.prepare("SELECT 1 FROM image_products WHERE current=0 AND kind!='ocr' LIMIT 1").get())return;
     const ids=this.store.db.prepare(`SELECT DISTINCT h.id FROM material_heads h
       JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision
       JOIN json_each(r.manifest,'$.artifacts') artifact
@@ -429,19 +433,23 @@ export class MaterialStore {
     return {...base,...(recordContextStatements.length?{recordContextStatements}:{}),...(ownerStatements.length?{ownerStatements}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
-  private invalidateCaptureSemantics(captureId:string){
-    const pending=[captureId],visited=new Set<string>();
-    while(pending.length){const id=pending.pop()!;if(visited.has(id))continue;visited.add(id);
-      this.store.invalidateSemanticEvidence(id);
-      // Generic processing products interpret their inputs, including attribution.
-      // Deletion cascades to downstream products; FileStore OCR/ASR remains intact.
-      this.store.db.prepare('DELETE FROM context_artifacts WHERE id IN (SELECT artifact_id FROM artifact_inputs WHERE observation_id=?)').run(id);
-      for(const chunk of this.store.db.prepare('SELECT id FROM file_chunks WHERE capture_id=?').all(id)){
-        this.store.invalidateSemanticEvidence(String(chunk.id));
-        this.store.db.prepare('DELETE FROM context_artifacts WHERE id IN (SELECT artifact_id FROM artifact_inputs WHERE observation_id=?)').run(String(chunk.id));
-      }
-      for(const excerpt of this.store.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?').all(id))pending.push(String(excerpt.capture_id));
+  private invalidateCaptureSemantics(captureIds:string|readonly string[]){
+    const pending=typeof captureIds==='string'?[captureIds]:[...captureIds];
+    const visited=new Set<string>(),semanticIds=new Set<string>();
+    const chunkStmt=this.store.db.prepare('SELECT id FROM file_chunks WHERE capture_id=?');
+    const excerptStmt=this.store.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?');
+    while(pending.length){
+      const id=pending.pop()!;if(visited.has(id))continue;visited.add(id);
+      semanticIds.add(id);
+      for(const chunk of chunkStmt.all(id))semanticIds.add(String(chunk.id));
+      for(const excerpt of excerptStmt.all(id))pending.push(String(excerpt.capture_id));
     }
+    if(!semanticIds.size)return;
+    const batch=[...semanticIds];
+    this.store.invalidateSemanticEvidence(batch);
+    // Generic processing products interpret their inputs, including attribution.
+    // Deletion cascades to downstream products; FileStore OCR/ASR remains intact.
+    this.store.db.prepare('DELETE FROM context_artifacts WHERE id IN (SELECT artifact_id FROM artifact_inputs WHERE observation_id IN (SELECT value FROM json_each(?)))').run(JSON.stringify(batch));
   }
   private codingLayout(id:string,revision:string):boolean {
     return Boolean(this.store.db.prepare('SELECT 1 FROM material_coding_snapshots WHERE material_id=? AND revision=?').get(id,revision));
