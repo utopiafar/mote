@@ -1,7 +1,7 @@
 import {modelPrompt} from './model-prompt.js';
 import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type QueryScope} from '@mote/shared';
 import {installEvidenceDependencies,invalidateRetiredFileEvidence} from './evidence-dependencies.js';
-import {fileSummaryInputFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
+import {fileSummaryInputFingerprint,fileSummaryInputFingerprintCurrent,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import type {ModelSettings} from '@mote/shared/models';
@@ -496,28 +496,6 @@ export class FileProcessing {
       else unknown();if(this.mediaCalls.get(token)&&!signal.aborted)throw new ExecutionFailure('blocked','processor_response_unknown');throw error;
     }finally{signal.removeEventListener('abort',unknown);active?.signal.removeEventListener('abort',forward);this.activeProcessorCalls.delete(token);}
   })());}
-  /** Source descriptions change interpretation, never authorize historical model work. */
-  invalidateSourceContext(sourceId:string){
-    const db=this.files.store.db;
-    for(const row of db.prepare('SELECT capture_id FROM file_versions WHERE source_id=?').all(sourceId)){
-      const id=String(row.capture_id),job=db.prepare('SELECT summary_state FROM file_jobs WHERE capture_id=?').get(id);
-      // Initial work that has not reached a semantic model still consumes the
-      // owner's original intake authorization and can use the new description.
-      // Completed/started historical model work needs an explicit new retry.
-      const started=Boolean(db.prepare('SELECT 1 FROM file_semantic_calls WHERE capture_id=? UNION SELECT 1 FROM file_semantic_withdrawals WHERE capture_id=?').get(id,id)||
-        db.prepare("SELECT 1 FROM file_artifacts WHERE capture_id=? AND (kind='summary' OR json_extract(json,'$.semanticGrouping')=1)").get(id)||
-        db.prepare("SELECT 1 FROM execution_steps WHERE operation_id=? AND kind='files.summary' AND attempts>0 AND state!='blocked'").get('file:'+id)||
-        db.prepare("SELECT 1 FROM file_steps WHERE capture_id=? AND step='turns' AND attempts>0 AND state!='blocked'").get(id));
-      if(started&&!db.prepare('SELECT 1 FROM file_semantic_withdrawals WHERE capture_id=?').get(id)){db.prepare('INSERT INTO file_semantic_withdrawals VALUES(?)').run(id);}
-      db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND (kind='summary' OR kind='dialogue' AND json_extract(json,'$.semanticGrouping')=1)").run(id);
-      const aligned=db.prepare("SELECT id FROM file_artifacts WHERE capture_id=? AND kind='dialogue' AND json_extract(json,'$.semanticGrouping')=0 ORDER BY rowid DESC LIMIT 1").get(id);
-      if(aligned)db.prepare('UPDATE file_artifacts SET current=1 WHERE id=?').run(aligned.id);
-      for(const raw of db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='files.summary' AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id))this.engine.cancel(String(raw.id),false,'attribution_context_changed');
-      if(started)db.prepare("UPDATE file_jobs SET summary_state='cancelled',error=CASE WHEN state='succeeded' THEN 'attribution_context_changed' ELSE error END WHERE capture_id=?").run(id);
-      else if(job&&job.summary_state!=='cancelled')db.prepare("UPDATE file_jobs SET summary_state='waiting' WHERE capture_id=?").run(id);
-      this.invalidate(id);
-    }
-  }
   /** Publish the current definition after an already-authorized evidence edit;
    * enrollment does not execute a model or lift a semantic withdrawal. */
   refreshSummaryReceipt(id:string){
@@ -747,7 +725,11 @@ export class FileProcessing {
       if(this.retiredAudioVersion(String(row.capture_id)))this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
     }
     for(const row of this.files.store.db.prepare("SELECT capture_id,json FROM file_artifacts WHERE kind='summary' AND current=1").all()){
-      const id=String(row.capture_id);if(JSON.parse(String(row.json)).inputFingerprint!==fileSummaryInputFingerprint(this.files,id)){
+      const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
+      const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
+        ?parsed.transcriptFingerprint!==fileSummaryTranscriptFingerprint(this.files,id)
+        :!fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
+      if(transcriptChanged){
         if(this.files.store.db.prepare('SELECT 1 FROM file_semantic_withdrawals WHERE capture_id=?').get(id))this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary'").run(id);
         else invalidateFileSummary(this.files.store,id);
       }
@@ -1024,7 +1006,7 @@ export class FileProcessing {
           });
           if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');summaries.push(page);
         }
-        signal.throwIfAborted();if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');this.log('file.step.completed',id,{operation:'summary',durationMs:performance.now()-summaryStarted});return {sections:summaries,complete:true,inputFingerprint:step.input.inputFingerprint};
+        signal.throwIfAborted();if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');this.log('file.step.completed',id,{operation:'summary',durationMs:performance.now()-summaryStarted});return {sections:summaries,complete:true,inputFingerprint:step.input.inputFingerprint,transcriptFingerprint:fileSummaryTranscriptFingerprint(this.files,id)};
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
   private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}

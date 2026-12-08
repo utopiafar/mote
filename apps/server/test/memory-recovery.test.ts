@@ -46,7 +46,7 @@ async function fixture(t:import('node:test').TestContext){
  const run=async()=>{await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);await Promise.all(node.memoryPipeline.list().filter(job=>['queued','running','waiting_for_model'].includes(job.status)).map(job=>node.memoryPipeline.run(job.id)));};
  const semantic=async(label:string)=>{
   const id=randomUUID(),text='Generated owner finished the prototype: '+label;
-  const response=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:'2026-09-15T01:00:00Z',text}});assert.equal(response.statusCode,201,response.body);
+  const response=await node.app.inject({method:'POST',url:'/api/captures',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:'2026-09-15T01:00:00Z',durationMs:0,appId:'generated',appName:'Generated',ocrText:text}});assert.equal(response.statusCode,201,response.body);
   const artifactId=randomUUID().replaceAll('-','').repeat(2);
   node.store.archive.save(artifactId,artifactId,artifactId,{kind:'semantic',text:'Generated completed interpretation: '+label,metadata:{complete:true,evidenceRanges:[{id,offset:0,length:text.length}]}},[{id,fingerprint:node.store.archive.fingerprint(id)!}],'generated','1','generated');
   return {id,artifactId};

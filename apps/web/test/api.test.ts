@@ -77,16 +77,16 @@ test('model operations preserve resource waiting while ordinary requests keep a 
   t.mock.method(AbortSignal,'timeout',(ms:number)=>{durations.push(ms);return new AbortController().signal;});
   t.mock.method(globalThis,'fetch',async(_url:unknown,init?:RequestInit)=>{signals.push(init!.signal!);return new Response('{}');});
   const api=createApi({token:'synthetic'});
-  for(const path of ['/api/query','/api/insights','/api/memories/extract']) await api.request(path,{method:'POST'});
-  await api.request('/api/insights'); await api.request('/api/captures',{method:'POST',body:'{}'}); await api.request('/api/query-other',{method:'POST'});
+  for(const path of ['/api/insights','/api/memories/extract']) await api.request(path,{method:'POST'});
+  await api.request('/api/insights'); await api.request('/api/captures',{method:'POST',body:'{}'}); await api.request('/api/query',{method:'POST'});
   assert.deepEqual(durations,[180000,180000,180000]);
   const controller=new AbortController();
-  await api.request('/api/query',{method:'POST',signal:controller.signal});
+  await api.request('/api/insights',{method:'POST',signal:controller.signal});
   assert.deepEqual(durations,[180000,180000,180000]);assert.equal(signals.at(-1)!.aborted,false);
   controller.abort();assert.equal(signals.at(-1)!.aborted,true,'User navigation still cancels a long model request');
-  const beforeUnbounded=durations.length;await api.request('/api/query',{method:'POST'});assert.equal(durations.length,beforeUnbounded,'The browser must not charge queue time against model execution');assert.equal(signals.at(-1),undefined);
+  const beforeUnbounded=durations.length;await api.request('/api/insights',{method:'POST'});assert.equal(durations.length,beforeUnbounded,'The browser must not charge queue time against model execution');assert.equal(signals.at(-1),undefined);
   const next=createApi({token:'synthetic-next'});
-  await next.request('/api/query',{method:'POST'});assert.equal(durations.length,beforeUnbounded);
+  await next.request('/api/insights',{method:'POST'});assert.equal(durations.length,beforeUnbounded);
 });
 
 test('management requests stay on the current service and reject external paths before sending credentials', async t => {

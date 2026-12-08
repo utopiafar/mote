@@ -1,4 +1,3 @@
-import {MaterialStore} from './materials.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
@@ -38,11 +37,12 @@ export class SourceStore {
     const now=new Date().toISOString(),value={...input,syncScopeVersion:0,syncPolicyVersion:0,ownerRelationVersion:input.ownerRelation?1:undefined,createdAt:now,updatedAt:now};this.save(value);return this.present(value);
     },()=>authorize?.(input));
   }
+  /** Source descriptions apply forward-only to subsequent Materials and new
+   * processing; existing Materials, published Memories, and derived artifacts stay intact. */
   updateContext(id:string,patch:{expectedVersion:number;description:string},authorize?:()=>void){
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
       authorize?.();const result=this.contexts.set(id,patch);
-      if(result.changed)(this.pipelines?.materials??new MaterialStore(this.store)).refreshSourceContext(id);
       authorize?.();if(own)db.exec('COMMIT');return result.snapshot;
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -56,8 +56,9 @@ export class SourceStore {
     // starts the new range; ordinary pause/resume keeps the current checkpoint.
     if((existing.initialSync??'all')!==(input.initialSync??'all')){value.syncScopeVersion=(existing.syncScopeVersion??0)+1;value.syncPolicyVersion=(existing.syncPolicyVersion??0)+1;if(value.status){const {coverage,...status}=value.status;value.status=status;}}
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-    try{authorize?.(existing);this.save(value,existing);if('ownerRelation' in patch&&patch.ownerRelation!==(existing.ownerRelation??null))
-      (this.pipelines?.materials??new MaterialStore(this.store)).refreshSourceContext(id);
+    // Source ownerRelation updates apply forward-only; existing Materials and
+    // published Memories preserve the attribution under which they were created.
+    try{authorize?.(existing);this.save(value,existing);
       authorize?.(value);if(own)db.exec('COMMIT');return this.present(value);
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }

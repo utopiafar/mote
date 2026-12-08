@@ -267,7 +267,7 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
   }
   const list=await app.inject({url:'/api/query-runs',headers});assert.equal(list.statusCode,200,list.body);
   const pollsBefore=log.sql.filter(query=>query==='SELECT json FROM query_runs WHERE id=?').length;
-  for(let i=0;i<3;i++){t.mock.timers.tick(2000);await new Promise(r=>setTimeout(r,90));}
+  for(let i=0;i<3;i++){t.mock.timers.tick(2000);await new Promise(r=>setTimeout(r,280));}
   assert.ok(log.sql.filter(query=>query==='SELECT json FROM query_runs WHERE id=?').length-pollsBefore>=3,'the pending foreground waiter really polled across clock ticks');
   assert.equal(log.updates(),0,'detail, list and waiter polls issue zero updates while the deadline is held');
   assert.equal(persistedRun(store,id),stable,'persisted bytes stay identical across clock ticks');

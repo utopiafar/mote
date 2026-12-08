@@ -173,7 +173,7 @@ test('A1-30: an excluded source Memory waits durably without invoking a model an
  const memorySteps=node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? OR json_extract(input,'$.jobId')=?").all('memory:'+job.id,job.id);
  // Re-inclusion can already admit this batch while the owner command yields.
  // Join that work without issuing another retry against its active attempt.
- await node.executor.drain(memorySteps.map(row=>String(row.id)));const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(calls,2,'extraction and independent review each run once');assert.equal(node.memories.list().length,0,'the generated fixture submits no memory candidate');
+ await node.executor.drain(memorySteps.map(row=>String(row.id)));const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(calls,1,'default single-pass extraction runs once after re-inclusion');assert.equal(done.batches[0]?.reviewReceipt?.decision,'not_required');assert.equal(node.memories.list().length,0,'the generated fixture submits no memory candidate');
 });
 
 test('an owner retry admits only the selected formerly excluded Memory job with the current model',async t=>{
@@ -215,7 +215,7 @@ test('an owner retry admits only the selected formerly excluded Memory job with 
  await waitUntil(()=>calls.length>0);assert.equal(node.memoryPipeline.get(selected.id).configuration?.model,'generated-new-model');
  assert.equal(node.memoryPipeline.get(sibling.id).errorCode,'configuration_changed');
  await node.app.close();opened=false;hold=false;await open();
- const done=await node.memoryPipeline.run(selected.id);assert.equal(done.status,'completed');assert.equal(done.configuration?.model,'generated-new-model');assert.ok(calls.length>=3,'the restarted extraction and independent review reached the generated model');
+ const done=await node.memoryPipeline.run(selected.id);assert.equal(done.status,'completed');assert.equal(done.configuration?.model,'generated-new-model');assert.ok(calls.length>=2,'the restarted single-pass extraction reached the generated model');
  assert.ok(calls.every(call=>call.jobId===selected.id),'the owner retry must not authorize the sibling');
  assert.equal(node.memoryPipeline.get(sibling.id).errorCode,'configuration_changed');
  assert.equal((await node.app.inject({method:'POST',url:'/api/memory-jobs/'+sibling.id+'/cancel',headers,payload:{}})).statusCode,200);

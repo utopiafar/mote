@@ -19,7 +19,7 @@ import {EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import type {CodingRequest,MaterialStore} from './materials.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
-import {assertSourceContextDependencies,combineSourceContextDependencies} from './source-context-lineage.js';
+import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
@@ -368,8 +368,8 @@ export class AssistantFollowup {
   await yieldTurn();assertActive();
   if(views.some(view=>!view.disclosureDependencies.complete))throw new StoreError('Assistant material lineage is incomplete',409);
   const memoryRecords=this.reader.memories.readEvidence(unique(memoryPage.items.flatMap(memory=>memory.evidenceIds)));
-  const pins=combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
-   ...this.materials.contextsForEvidence(memoryRecords).map(context=>context.sourceContextDeclarations)]);
+  const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
+   ...this.materials.contextsForEvidence(memoryRecords).map(context=>context.sourceContextDeclarations)]));
   const currentRecords=this.reader.memories.readCurrentEvidence(contextDependencies),evidenceIds=unique(currentRecords.map(record=>record.id));
   const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
   this.prepareRequest({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},originals,capacity,input.materialRefs.length===1,currentRecords);

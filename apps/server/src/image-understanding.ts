@@ -58,7 +58,7 @@ export function imageUnderstanding(options:{selection:(service?:ProcessingServic
    const response=await agent.query({signal:input.signal,assertContextAuthority:input.assertContextAuthority,onUsage,traceContext:{operationId:input.operationId,jobId:record.id},responseMode:'other',directImages:[{id:record.id,name:input.record.windowTitle||input.record.appName||'Image',mimeType:input.original.mimeType,hash:input.original.hash,sizeBytes:input.original.sizeBytes}],
     hostToolSelection:['read_image'],
     taskContext:{turns:[],imageEvidence:record},
-    contextEvidenceDependencies:{version:1,complete:true,ids:[record.id]},contextSourceContextDependencies:record.attributionContext?.sourceContextDeclarations,
+    contextEvidenceDependencies:{version:1,complete:true,ids:[record.id]},contextSourceContextDependencies:input.sourceContextDependencies??record.attributionContext?.sourceContextDeclarations,
     onTrace:event=>options.onTrace?.(event,{operationId:input.operationId,jobId:record.id,selection:selected}),
     validateOutput:answer=>{const issue=interpretationIssue(answer.answer,originalBounds);return !readPixels?pixelsNotInspected(record.id,issue):issue;},
     repairRequiresToolUse:()=>!readPixels,

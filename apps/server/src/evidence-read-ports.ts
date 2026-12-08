@@ -46,7 +46,7 @@ export type MemoryReadExposure={
 export type MemoryCategoryFilter='standing'|'people'|'matters'|'preference'|'proposed';
 export type MemoryReadQuery=Parameters<MemoryStore['page']>[0] & Range & {category?:MemoryCategoryFilter};
 /** Host-only metadata receipt; it grants neither body disclosure nor extraction. */
-export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[]};
+export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[];liveSourceContextDependencies?:SourceContextDeclaration[]};
 
 /** The explicit ownerArchive argument preserves owner history access. Query
  * callers retain the current-only defaults and the shared exposure policy. */

@@ -712,22 +712,22 @@ test('corrected input with missing pinned recipe remains semantically withdrawn 
  f.images.retry(id,false);await f.images.tick();assert.equal(f.calls().visual,1);
 });
 
-test('owner source correction before the first image Material withdraws cached and future semantic work through the real API',async t=>{
+test('owner source ownerRelation update preserves completed image understanding without automatic rerun while explicit retry and new images adopt it',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-image-source-context-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
- let visual=0;
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{visual++;await reader.readImage!({id:input.directImages![0].id});return {answer:JSON.stringify({text:'Generated source interpretation',regions:[]}),citations:[],trace:[],runId:randomUUID()};}})});
+ let visual=0;const seenRelations:string[]=[];
+ const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{visual++;seenRelations.push(String((input.taskContext?.imageEvidence as {attributionContext?:{ownerRelation?:string}}|undefined)?.attributionContext?.ownerRelation??'unknown'));await reader.readImage!({id:input.directImages![0].id});return {answer:JSON.stringify({text:'Generated source interpretation',regions:[]}),citations:[],trace:[],runId:randomUUID()};}})});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});await node.app.ready();
  await node.processing.saveImageDefault({endpoint:'http://127.0.0.1:9011/ocr'});node.processing.runtime.registry.get('image.http').process=async()=>({durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated original source text'}]});
  await authorizeFixtureModels(node);
  const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#ddeeff'}}).png().toBuffer(),id=randomUUID();
  await node.store.ingest({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',source:'screen',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
- await node.perception.tick();assert.equal(visual,1);assert.equal(node.materials.list().items.length,0);
+ await node.perception.tick();assert.equal(visual,1);assert.equal(seenRelations[0],'unknown');assert.equal(node.materials.list().items.length,0);
  const sourceId=String(node.store.db.prepare('SELECT source_id FROM image_inputs WHERE capture_id=?').get(id)!.source_id);
  const result=await node.app.inject({method:'PATCH',url:'/api/sources/'+encodeURIComponent(sourceId),headers:{authorization:'Bearer '+config.privateCredential!.token},payload:{ownerRelation:'third_party'}});assert.equal(result.statusCode,200,result.body);
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").get(id)!.n,0);
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").get(id)!.n,1,'completed image interpretation is preserved forward-only');
  assert.equal(node.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.n,1);
  await node.perception.tick();assert.equal(visual,1,'source declaration grants no historical rerun');
- await withFixtureOwnerModelWork(node,async()=>node.perception.retry(id,false),{identities:['capture:'+id]});await node.perception.tick();assert.equal(visual,2,'owner explicit retry remains available');
+ await withFixtureOwnerModelWork(node,async()=>node.perception.retry(id,false),{identities:['capture:'+id]});await node.perception.tick();assert.equal(visual,2,'owner explicit retry remains available');assert.equal(seenRelations[1],'third_party');
 });
 
 test('shared image interpretation retires from every Material without withdrawing unrelated image products',async t=>{

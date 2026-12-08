@@ -321,8 +321,18 @@ test('assistant analysis retains exact scoped import authorship and source dates
  f.node.sources.updateContext(sourceId,{expectedVersion:1,description:changed});
  await assert.rejects(f.service.finish(task.id),error=>error instanceof StoreError&&[404,409].includes(error.statusCode));
  assert.deepEqual(f.node.featureServices.assistantCards.page({scope:all}).items,[],'an old saved interpretation cannot publish after its owner declaration changed');
- const current=f.node.materials.get(material.id)!;assert.notEqual(current.ref,material.ref);
- const result=await f.run([current.ref,unrelated.ref],context=>answer([card(inspect(context,changed,2))]));
+ const retained=f.node.materials.get(material.id)!;assert.equal(retained.ref,material.ref,'source description updates apply forward-only without republishing existing Materials');
+ const oldRun=await f.run([retained.ref,unrelated.ref],context=>answer([card(inspect(context,description,1))]));
+ assert.equal(oldRun.cardIds.length,1,'new analysis on an existing historical Material succeeds without 409 deadlock');
+ const laterCapture=await f.node.sources.upsert(sourceId,{externalId:'journal-later',revision:'1',observedAt:at,kind:'message',layer:'original',text},undefined,ack=>{if(!ack.duplicate)attribution.bind(ack.id,pin);});
+ const laterMaterial=f.node.materials.publish({id:materialId(sourceId,'entry-later'),kind:'mote.message',schemaVersion:1,title:'Generated participant dialogue later',origin:{sourceId,externalId:'entry-later'},
+  members:[{id:'original',kind:'capture',ref:'capture:'+laterCapture.id}],blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:['original']}],
+  artifacts:[{key:'body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+ const result=await f.run([laterMaterial.ref,unrelated.ref],context=>{
+  const selected=context.materials.find(value=>value.ref===laterMaterial.ref)!,current=selected.attributionContext!;
+  assert.deepEqual(current.sourceContextStatements,[{sourceId,version:2,description:changed}]);
+  return answer([card(evidence(context,'Narrator: I plan a walk.'))]);
+ });
  assert.equal(result.cardIds.length,1);assert.ok(f.node.featureServices.assistantCards.get(result.cardIds[0],all).sourceContextDependencies.some(value=>value.sourceId===sourceId&&value.version===2));
 });
 

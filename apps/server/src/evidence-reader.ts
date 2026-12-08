@@ -34,12 +34,29 @@ import {memorySchema,type Memory} from './memory-schema.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
-import {combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
+import {combineSourceContextDependencies,sourceContextDeclarationsIntact,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
 import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
+function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
+  const strip=(value:AttributionContext|undefined)=>{
+    if(!value)return null;
+    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerRelation,basis,...rest}=value;
+    const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations);
+    return {...rest,...(materialOwned?{ownerRelation,basis}:{})};
+  };
+  const a=strip(current),b=strip(recorded);
+  const empty=(v:Record<string,unknown>|null)=>!v||Object.entries(v).every(([k,val])=>k==='version'||val===undefined||(Array.isArray(val)&&!val.length));
+  if(empty(a)&&empty(b))return true;
+  return JSON.stringify(a)===JSON.stringify(b);
+}
+function memoryEvidenceProofMatches(anchor:CaptureRecord&{fileEvidence?:unknown},proof:Pick<Memory['evidence'][number],'id'|'contentHash'|'attributionContext'>):boolean {
+  if(memoryEvidenceFingerprint(anchor)===proof.contentHash)return true;
+  if(!sameNonSourceAttribution(anchor.attributionContext,proof.attributionContext))return false;
+  return memoryEvidenceFingerprint({...anchor,attributionContext:proof.attributionContext})===proof.contentHash;
+}
 const ownerChatMemory=Symbol('owner chat Memory');
 export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range&{category?:MemoryCategoryFilter};
 export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
@@ -432,7 +449,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private memoryLineage(card:Memory){
     const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(card.id).map(row=>String(row.evidence_id));
-    return {dependencyIds,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash})),scopeRefs:card.scopeRefs};
+    return {dependencyIds,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash,attributionContext:value.attributionContext})),scopeRefs:card.scopeRefs};
   }
   private memoryDetailVisible(id:string,scope:Range,ownerArchive:boolean,exposure:MemoryExposure,strictProof:boolean){
     const args={...scope,query:undefined,cursor:undefined,id:formatEvidenceRef('memory',id),includeStale:true,includeHistory:true,level:'overview' as const,limit:1};
@@ -474,7 +491,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
     const anchors=allowPausedSource?this.memories.readEvidence(lineage.evidenceIds):this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
     if(!anchors||lineage.evidenceIds.some(id=>!anchors.some(anchor=>anchor.id===id)&&!retained(id))||anchors.some(anchor=>anchor.privacy.excluded))return false;
-    if(lineage.evidence.some(proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&memoryEvidenceFingerprint(anchor)!==proof.contentHash:!retained(proof.id);}))return false;
+    if(lineage.evidence.some(proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof):!retained(proof.id);}))return false;
     const materialAncestors=new Set<string>();
     for(const id of lineage.evidenceIds){const release=releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
     for(const anchor of anchors){
@@ -503,12 +520,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return true;
   }
   private memoryDeclarationsCurrent(evidence:Memory['evidence']){
-    if(!sourceContextDependenciesCurrent(this.sources.contexts,evidence.flatMap(value=>value.attributionContext?.sourceContextDeclarations??[])))return false;
+    if(!sourceContextDeclarationsIntact(this.sources.contexts,evidence.flatMap(value=>value.attributionContext?.sourceContextDeclarations??[])))return false;
     for(const reference of evidence){
       const declaration=reference.attributionContext?.sourceDeclaration;
       if(!declaration)continue;
-      let source;try{source=this.sources.getSource(declaration.sourceId);}catch{return false;}
-      if((source.ownerRelationVersion??1)!==declaration.version||(source.ownerRelation??null)!==declaration.ownerRelation)return false;
+      try{this.sources.getSource(declaration.sourceId);}catch{return false;}
     }
     return true;
   }
@@ -948,7 +964,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         continue;
       }
       if(!dependencies.some(id=>releasedMemoryOriginal(this.store,id)))continue;
-      if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card.id,{dependencyIds:dependencies,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash})),scopeRefs:card.scopeRefs},{},false,{policy,operation:'expand'}))return false;
+      if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card.id,{dependencyIds:dependencies,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash,attributionContext:value.attributionContext})),scopeRefs:card.scopeRefs},{},false,{policy,operation:'expand'}))return false;
       for(const id of dependencies)if(releasedMemoryOriginal(this.store,id))retainedClaims.add(id);
     }
     for(const id of selected){
@@ -1047,12 +1063,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       members.set(JSON.stringify(member),member);
       if(attribution?.success)pins.push(attribution.data.sourceContextDeclarations??[]);
     }
-    return {complete,members:[...members.values()],sourceContextDependencies:combineSourceContextDependencies(pins)};
+    const sourceContextDependencies=combineSourceContextDependencies(pins);
+    const liveSourceContextDependencies=sourceContextDependencies.filter(pin=>sourceContextDependenciesCurrent(this.sources.contexts,[pin]));
+    return {complete,members:[...members.values()],sourceContextDependencies,liveSourceContextDependencies};
   }
   /** Fresh metadata only: a new unread body revision can retire its old read
    * grant without changing a still-readable source/Material declaration. */
   memoryCatalogMetadataAllowed(receipt:MemoryCatalogMetadataReceipt,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
-    if(!receipt.complete||!sourceContextDependenciesCurrent(this.sources.contexts,receipt.sourceContextDependencies))return false;
+    if(!receipt.complete||!sourceContextDeclarationsIntact(this.sources.contexts,receipt.sourceContextDependencies)||!sourceContextDependenciesCurrent(this.sources.contexts,receipt.liveSourceContextDependencies))return false;
     const ids=[...new Set(receipt.members.map(member=>member.id))],encoded=JSON.stringify(ids),db=this.store.db;
     const anchors=new Map(this.materials?db.prepare('SELECT e.id,e.material_id FROM material_evidence e JOIN json_each(?) wanted ON wanted.value=e.id').all(encoded).map(row=>[String(row.id),String(row.material_id)]):[]);
     const chunks=new Map(this.files?db.prepare('SELECT c.id,c.capture_id FROM file_chunks c JOIN json_each(?) wanted ON wanted.value=c.id').all(encoded).map(row=>[String(row.id),String(row.capture_id)]):[]);
@@ -1666,7 +1684,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const offset=ref.offset,quotedLength=ref.length;
           // Verify the stored locator against the original now, not a saved quote.
           // Historical immutable originals remain labelled historical by context().
-          if(!record||!canonical||!boundedEvidenceAllowed(record)||memoryEvidenceFingerprint(canonical)!==ref.contentHash||canonical.ocrText!==record.ocrText||
+          if(!record||!canonical||!boundedEvidenceAllowed(record)||!memoryEvidenceProofMatches(canonical,ref)||canonical.ocrText!==record.ocrText||
             typeof offset!=='number'||typeof quotedLength!=='number'||!Number.isSafeInteger(offset)||!Number.isSafeInteger(quotedLength)||offset<0||quotedLength<1||
             offset+quotedLength>record.ocrText.length||ref.quote!==record.ocrText.slice(offset,offset+quotedLength)){
             partial=true;continue;

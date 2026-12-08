@@ -15,7 +15,7 @@ import type {ExecutionEngine} from './execution-engine.js';
 import {ImportAttributionStore} from './import-attribution.js';
 import {RecordContextStore} from './record-context.js';
 import {SourceContextStore} from './source-context.js';
-import {captureContextMembers,captureContextOriginals,isCaptureContextSourceId} from './capture-context.js';
+import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
 import {materialTypePredicate} from './material-type-filter.js';
 import {materialDerivationSchema,type MaterialDerivation} from './material-derivation.js';
@@ -169,7 +169,6 @@ export class MaterialStore {
   private codingEvidenceStatement?:StatementSync;
   index?:MaterialIndexRuntime;
   onContextChanged?:(materialId:string,cause?:'attribution'|'derived')=>void;
-  onSourceContextChanged?:(sourceId:string)=>void;
   /** Trusted host event journal hook. It runs inside the publication
    * transaction and must never perform network I/O. */
   onPublished?:(event:MaterialPublicationEvent)=>void;
@@ -283,7 +282,7 @@ export class MaterialStore {
     if(id!==undefined){
       if(contexts&&!contexts.materials.has(id))contexts.materials.set(id,this.get(id)?.attributionContext);
       const context=(contexts?contexts.materials.get(id):this.get(id)?.attributionContext)??unknownAttributionContext();
-      if(!contexts){const inputs=this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(record.id).map(row=>String(row.evidence_id));return this.withImportContext(context,inputs,true);}
+      if(!contexts){const inputs=this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(record.id).map(row=>String(row.evidence_id));return this.withImportContext(context,inputs,true,false);}
       const inputs=contexts.inputs.get(record.id)??[];
       // Sibling transcript anchors have different chunk IDs but the same exact
       // original declarations. Resolve those once in this synchronous read.
@@ -291,7 +290,7 @@ export class MaterialStore {
       // capture-channel context; an unusual explicit link still gets its own key.
       const key=JSON.stringify([id,[...new Set(inputs.filter(row=>row.declaration_seed).map(row=>row.evidence_id))].sort(),[...new Set(inputs.flatMap(row=>row.chunk_capture_id?[row.chunk_capture_id]:[]))].sort()]);
       const cached=contexts.originals.get(key);if(cached)return cached;
-      const scoped=this.withImportContext(context,inputs.map(row=>row.evidence_id),true);
+      const scoped=this.withImportContext(context,inputs.map(row=>row.evidence_id),true,false);
       contexts.originals.set(key,scoped);return scoped;
     }
     const capture=contexts?contexts.chunks.get(record.id):this.contextChunkParents([record.id])[0]?.capture_id;
@@ -315,23 +314,25 @@ export class MaterialStore {
     const digest=createHash('sha256'),items:NonNullable<AttributionContext['materialDeclarations']>['items']=[];
     const sourceContexts=new Map<string,NonNullable<AttributionContext['sourceContextDeclarations']>[number]>();
     for(const parent of parents){
-      const context=this.withImportContext(this.openContext(String(parent.id),attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),[captureId],true);
+      const context=this.withImportContext(this.openContext(String(parent.id),attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),[captureId],true,false);
       for(const pin of context.sourceContextDeclarations??[])sourceContexts.set(JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]),pin);
       const contextJson=JSON.stringify(canonicalContext(context));
       if(firstJson===undefined){first=context;firstJson=contextJson;}else if(firstJson!==contextJson)conflict=true;
       total++;digest.update(JSON.stringify([parent.id,parent.revision,contextJson])+'\n');
       if(items.length<32)items.push({materialId:String(parent.id),revision:String(parent.revision),ownerRelation:context.ownerRelation});
     }
-    if(first)return remember(conflict?this.withImportContext({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContextDeclarations:[...sourceContexts.values()]}:{})},[captureId],true):first);
+    if(first)return remember(conflict?this.withImportContext({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContextDeclarations:[...sourceContexts.values()]}:{})},[captureId],true,false):first);
     const imageSource=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_inputs'").get()?this.store.db.prepare('SELECT source_id FROM image_inputs WHERE capture_id=?').get(captureId):undefined;
     const sourceId=record.provenance?.sourceId??(imageSource?String(imageSource.source_id):undefined);
     return remember(this.withImportContext(sourceId?this.resolveContext('',sourceId):unknownAttributionContext(),[captureId],true));
   }
-  private withImportContext(context:AttributionContext,captureIds:string[],open=false):AttributionContext {
+  private withImportContext(context:AttributionContext,captureIds:string[],open=false,liveCaptureChannels=true):AttributionContext {
     const {importDeclarations:_,importStatements:__,sourceContextStatements:___,recordContextDeclarations:____,recordContextStatements:_____,sourceContextDeclarations:______,...base}=context,importDeclarations=this.importAttribution.identities(captureIds);
     const recordContextDeclarations=this.recordContexts.identities(captureIds),recordContextStatements=open?this.recordContexts.open(recordContextDeclarations):[];
     const channelMembers=captureContextMembers(this.store,captureIds);
-    const sourceContextDeclarations=[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...[...channelMembers.keys()].sort().flatMap(id=>{const pin=this.sourceContexts.identity(id);return pin?[pin]:[];})];
+    const sourceContextDeclarations=liveCaptureChannels
+      ?[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...[...channelMembers.keys()].sort().flatMap(id=>{const pin=this.sourceContexts.identity(id);return pin?[pin]:[];})]
+      :[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];
     const importStatements=open?this.importAttribution.open(importDeclarations):[];
     const sourceContextStatements=open?this.scopedSourceStatements(sourceContextDeclarations,channelMembers):[];
     return {...base,...(sourceContextDeclarations.length?{sourceContextDeclarations}:{}),...(recordContextDeclarations.length?{recordContextDeclarations}:{}),...(recordContextStatements.length?{recordContextStatements}:{}),...(importDeclarations.length?{importDeclarations}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
@@ -346,7 +347,7 @@ export class MaterialStore {
     const context=contextMetadata(material.attributionContext??unknownAttributionContext());if(!context.importDeclarations?.length&&!context.recordContextDeclarations?.length&&!context.sourceContextDeclarations?.some(pin=>isCaptureContextSourceId(pin.sourceId)))return context;
     const captureIds=this.store.db.prepare(`SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'
       AND id IN (SELECT value FROM json_each(?))`).all(material.id,material.revision,JSON.stringify(memberIds)).map(row=>String(row.ref).slice('capture:'.length));
-    return this.withImportContext(context,captureIds);
+    return this.withImportContext(context,captureIds,false,false);
   }
   private contextDraft(material:MaterialRecord):MaterialDraft {
     const {ref:_,revision:__,sequence:___,createdAt:____,updatedAt:_____,blockCount:______,memberCount:_______,textLength:________,assetCount:_________,indexing:__________,...manifest}=material;
@@ -441,16 +442,6 @@ export class MaterialStore {
       }
       for(const excerpt of this.store.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?').all(id))pending.push(String(excerpt.capture_id));
     }
-  }
-  refreshSourceContext(sourceId:string){
-    const hasImages=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_inputs'").get());
-    const originals=[...new Set([...captureContextOriginals(this.store,sourceId),...this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=?'+(hasImages?' UNION SELECT capture_id FROM image_inputs WHERE source_id=?':'')).all(sourceId,...(hasImages?[sourceId]:[])).map(row=>String(row.capture_id))])];
-    for(const id of originals)this.invalidateCaptureSemantics(id);
-    this.onSourceContextChanged?.(sourceId);
-    const ids=this.store.db.prepare(`WITH RECURSIVE affected(id) AS (SELECT value FROM json_each(?) UNION SELECT l.capture_id FROM file_evidence_links l JOIN affected a ON l.parent_id=a.id)
-      SELECT id FROM material_heads WHERE source_id=? AND retired=0 UNION
-      SELECT h.id FROM material_heads h JOIN material_members m ON m.material_id=h.id AND m.revision=h.revision JOIN affected a ON m.ref='capture:'||a.id WHERE h.retired=0`).all(JSON.stringify(originals),sourceId);
-    for(const row of ids){const material=this.get(String(row.id));if(material)this.republishContext(material);}
   }
   private codingLayout(id:string,revision:string):boolean {
     return Boolean(this.store.db.prepare('SELECT 1 FROM material_coding_snapshots WHERE material_id=? AND revision=?').get(id,revision));

@@ -361,7 +361,7 @@ test('conversation coverage repairs keep the unified envelope through invalid co
     assert.match(rejection!.feedback,/Do not return capacity/);
    }
    // Both delivered instructions must describe the same candidate field as the strict producer schema.
-   assert.doesNotMatch(request.question.slice(request.question.indexOf('FINAL UNIFIED RESPONSE CONTRACT:')),/\bmemories\s*:/);
+   assert.doesNotMatch(request.question.slice(request.question.indexOf('FINAL UNIFIED RESPONSE CONTRACT')),/\bmemories\s*:/);
    assert.doesNotMatch((request.taskContext!.memoryWork as {instruction:string}).instruction,/\bmemories\s*:/);
    assert.equal(await request.validateOutput!(result(f.anchor,valid)),undefined);
    return result(f.anchor,valid);

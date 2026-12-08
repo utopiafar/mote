@@ -31,7 +31,7 @@ export function agentDeadline(parent:AbortSignal|undefined,timeoutMs:number|null
   return {signal:control.signal,dispose};
 }
 import {resolveDependencies,combineDependencies} from '../conversation-lineage.js';
-import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
+import {assertSourceContextDeclarationsIntact,assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from '../source-context-lineage.js';
 import {moteText,requestLocale} from '../i18n.js';
 import {insightOutputFormat,insightResult,validateInsightOutput} from '../insights.js';
 import {contextFailure} from '../model-evidence-authority.js';
@@ -223,6 +223,10 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
         assertSourceContextDependencies(sourceContexts,next);
         disclosedSourcePins=next;observed.contextSourceContextDependencies=next;
         input.onSourceContextDependencies?.(pins);
+      },
+      isLiveSourceContextPin:pin=>{
+        assertSourceContextDeclarationsIntact(sourceContexts,[pin]);
+        return sourceContextDependenciesCurrent(sourceContexts,[pin]);
       },
       onProgress:(event:AgentProgress)=>{trace({type:'progress',stage:event.stage,phase:event.phase,step:event.step,tool:event.tool,payload:event});input.onProgress?.(event);},
       onTrace:(event:AgentTraceEvent)=>{

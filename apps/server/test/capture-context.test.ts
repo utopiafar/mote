@@ -76,18 +76,22 @@ test('four explicit channel descriptions cover existing and future originals wit
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
 });
 
-test('source-only descriptions narrow mixed material blocks and invalidate only affected current context on clear',async t=>{
+test('source-only descriptions narrow mixed material blocks and apply clears forward-only without republishing old Materials',async t=>{
   const f=fixture(t),screen=capture('screen'),activity=capture('activity');await f.store.ingest(screen);await f.store.ingest(activity);
-  const material=f.materials.publish(draft([screen.id,activity.id]));
   const first=updateCaptureContext(f.store,f.sources,screen.deviceId,'screen',{expectedVersion:0,description:'Generated screen scope'});
   const second=updateCaptureContext(f.store,f.sources,screen.deviceId,'activity',{expectedVersion:0,description:'Generated activity scope'});
+  const material=f.materials.publish(draft([screen.id,activity.id]));
   let current=f.materials.get(material.id)!;assert.equal(current.attributionContext?.sourceContextStatements?.length,2);
   const spans=f.materials.read(current.ref).spans;assert.deepEqual(spans[0].attributionContext.sourceContextDeclarations?.map(pin=>pin.sourceId),[first.sourceId]);assert.deepEqual(spans[1].attributionContext.sourceContextDeclarations?.map(pin=>pin.sourceId),[second.sourceId]);
   const originalRevision=current.revision;
   updateCaptureContext(f.store,f.sources,screen.deviceId,'screen',{expectedVersion:1,description:''});
-  current=f.materials.get(material.id)!;assert.notEqual(current.revision,originalRevision);assert.equal(f.materials.get(material.ref),undefined);
-  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([screen.id])[0]).sourceContextStatements,[{sourceId:first.sourceId,version:2,description:'',captureIds:[screen.id]}]);
+  current=f.materials.get(material.id)!;assert.equal(current.revision,originalRevision,'clearing channel context does not republish existing Materials');assert.ok(f.materials.get(material.ref));
+  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([screen.id])[0]).sourceContextStatements,[{sourceId:first.sourceId,version:1,description:'Generated screen scope',captureIds:[screen.id]}]);
   assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([activity.id])[0]).sourceContextDeclarations?.map(pin=>[pin.sourceId,pin.version]),[[second.sourceId,1]]);
+  const nextScreen=capture('screen');await f.store.ingest(nextScreen);
+  const nextMaterial=f.materials.publish({...draft([nextScreen.id,activity.id]),id:materialId('generated-mixed-channel','generated-members-next'),origin:{sourceId:'generated-mixed-channel',externalId:'generated-members-next'}});
+  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([nextScreen.id])[0]).sourceContextStatements,[{sourceId:first.sourceId,version:2,description:'',captureIds:[nextScreen.id]}]);
+  assert.ok(nextMaterial.attributionContext?.sourceContextDeclarations?.some(pin=>pin.sourceId===first.sourceId&&pin.version===2));
   assert.equal(f.sources.contexts.getAtVersion(first.sourceId,1,first.fingerprint)?.description,'Generated screen scope','historical owner prose is retained separately from current model context');
 });
 

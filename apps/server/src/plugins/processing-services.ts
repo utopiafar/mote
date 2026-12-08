@@ -95,7 +95,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
   if(!Number.isFinite(pollIntervalMs)||pollIntervalMs<=0)throw new RangeError('Invalid processing poll interval');
   let phase:ProcessingServicesPhase='created',workflows:ProcessingRuntime|undefined,processing:FileProcessing|undefined;
   let stopTimer:(()=>void)|undefined,inflight:Promise<void>|undefined,closing:Promise<void>|undefined;
-  let previousSourceContextChanged:MaterialStore['onSourceContextChanged'];
   let contributionsInstalled=false;
   const mounted=new WeakSet<FastifyInstance>();
   const readable=()=>phase==='prepared'||phase==='active'||phase==='quiescing';
@@ -118,14 +117,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
   const startPoll=()=>{
     if(stopTimer)return;
     stopTimer=schedulePeriodicTask(pollIntervalMs,()=>runPoll());
-  };
-  const relay=(sourceId:string)=>{
-    previousSourceContextChanged?.(sourceId);
-    processing?.invalidateSourceContext(sourceId);
-  };
-  const restoreSourceContext=()=>{
-    if(dependencies.materials.onSourceContextChanged!==relay)return;
-    dependencies.materials.onSourceContextChanged=previousSourceContextChanged;
   };
   const installContributions=()=>{
     if(contributionsInstalled)return;
@@ -159,7 +150,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
     contributionsInstalled=false;
     const runtime=workflows;workflows=undefined;
     try{await runtime?.close();}catch(error){errors.push(error);}
-    restoreSourceContext();
     phase='disposed';
     if(errors.length)throw new AggregateError(errors,'Processing services disposal failed');
   })();
@@ -193,8 +183,6 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
         });
         installContributions();
         scope.defer(removeContributions);
-        previousSourceContextChanged=dependencies.materials.onSourceContextChanged;
-        dependencies.materials.onSourceContextChanged=relay;
         await workflows.ready;
         await processing.initializeConfiguration();
         phase='prepared';

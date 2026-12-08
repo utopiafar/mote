@@ -16,7 +16,7 @@ const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/m
 const original=(id:string,revision='1')=>({externalId:id,revision,observedAt:'2020-01-01T00:00:00Z',text:`Generated original ${id} revision ${revision}`,kind:'message',layer:'original'});
 const coding=(id:string)=>({...original(id),document:{contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'fixture',sessionId:'session',eventId:id,role:'user',attribution:'human',part:0,parts:1}}});
 const empty=(input:QueryInput,node:Awaited<ReturnType<typeof buildApp>>)=>{
-  if(!input.question.includes('FINAL UNIFIED RESPONSE CONTRACT:\nInterpret every supplied part'))return {answer:'{"memories":[]}',citations:[],trace:[],runId:randomUUID()};
+  if(!input.question.includes('FINAL UNIFIED RESPONSE CONTRACT'))return {answer:'{"memories":[]}',citations:[],trace:[],runId:randomUUID()};
   const range=input.evidenceRanges![0],record=node.memories.readEvidence([range.id])[0],quote=record.ocrText.slice(range.offset,range.offset+Math.min(range.length,120));
   return {answer:JSON.stringify({summary:'Generated bounded conversation interpretation',evidence:[{id:range.id,quote,offset:range.offset}],workRecords:[],events:[],memoryCandidates:[],actionCues:[]}),citations:[{id:range.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:''}],trace:[],runId:randomUUID()};
 };

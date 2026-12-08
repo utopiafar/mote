@@ -58,7 +58,7 @@ const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).d
 const interrupted=new Error('Execution interrupted');
 
 const vaultHeldResources=new Map<string,Map<string,string>>();
-const vaultActiveSteps=new Map<string,Map<string,number>>();
+const vaultActiveSteps=new Map<string,Map<string,Set<ActiveExecution>>>();
 const stepRevocationListeners=new Map<string,Set<(stepId:string)=>void>>();
 function vaultKey(store:Store):string{
  try{return realpathSync(store.directory);}catch{return resolve(store.directory);}
@@ -128,11 +128,15 @@ export class ExecutionEngine {
   return Math.max(1,Math.min(lane==='background'?32:Number.MAX_SAFE_INTEGER,Math.floor(configured)));
  }
  private running(pool:string,lane:ExecutionLane){
-  let count=0;for(const entry of this.active.values())if(entry.claimed&&entry.pool===pool&&entry.lane===lane)count++;
+  let count=0;
+  const map=vaultActiveSteps.get(this.vaultId);
+  if(map)for(const entries of map.values())for(const entry of entries)if(entry.claimed&&entry.pool===pool&&entry.lane===lane)count++;
   return count;
  }
  private activeCount(pool:string,lane:ExecutionLane){
-  let count=0;for(const entry of this.active.values())if(entry.pool===pool&&entry.lane===lane)count++;
+  let count=0;
+  const map=vaultActiveSteps.get(this.vaultId);
+  if(map)for(const entries of map.values())for(const entry of entries)if(entry.pool===pool&&entry.lane===lane)count++;
   return count;
  }
  private recordFairnessStart(pool:string,operationId:string){
@@ -147,20 +151,23 @@ export class ExecutionEngine {
    }
   }
  }
- private markVaultActive(stepId:string){
+ private markVaultActive(stepId:string,entry:ActiveExecution){
   let map=vaultActiveSteps.get(this.vaultId);
   if(!map){map=new Map();vaultActiveSteps.set(this.vaultId,map);}
-  map.set(stepId,(map.get(stepId)??0)+1);
+  let entries=map.get(stepId);
+  if(!entries){entries=new Set();map.set(stepId,entries);}
+  entries.add(entry);
  }
- private unmarkVaultActive(stepId:string){
+ private unmarkVaultActive(stepId:string,entry:ActiveExecution){
   const map=vaultActiveSteps.get(this.vaultId);
   if(!map)return;
-  const next=(map.get(stepId)??0)-1;
-  if(next>0)map.set(stepId,next);
-  else{map.delete(stepId);if(!map.size)vaultActiveSteps.delete(this.vaultId);}
+  const entries=map.get(stepId);
+  if(!entries)return;
+  entries.delete(entry);
+  if(!entries.size){map.delete(stepId);if(!map.size)vaultActiveSteps.delete(this.vaultId);}
  }
  private isVaultActiveStep(stepId:string):boolean{
-  return (vaultActiveSteps.get(this.vaultId)?.get(stepId)??0)>0;
+  return (vaultActiveSteps.get(this.vaultId)?.get(stepId)?.size??0)>0;
  }
  private heldResourceMap(create=false):Map<string,string>|undefined{
   let map=vaultHeldResources.get(this.vaultId);
@@ -444,7 +451,7 @@ export class ExecutionEngine {
      const held=this.heldResourceMap();
      for(const candidate of candidates){
       const id=String(candidate.id);
-      if(this.active.has(id))continue;
+      if(this.active.has(id)||this.isVaultActiveStep(id))continue;
       const step=view(candidate as Row);
       if(this.lane(step)!==lane)continue;
       const candidateHandler=this.handlers.get(step.kind);
@@ -461,8 +468,8 @@ export class ExecutionEngine {
      const handler=this.handlers.get(row.kind)!;
      const controller=new AbortController();let completed=true;
      const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
-     this.markVaultActive(row.id);
-     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id);if(completed)this.scheduleTick();});
+     this.markVaultActive(row.id,entry);
+     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);if(completed)this.scheduleTick();});
      entry.task=task;
      // The caller still gets the rejection from the joined admission tasks.
      void task.catch(()=>{});

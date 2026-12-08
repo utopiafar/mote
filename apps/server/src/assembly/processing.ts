@@ -25,7 +25,7 @@ import type {BackgroundModelAuthorization} from '../background-model-authorizati
 import {captureModelIdentity,type ModelAuthorizationHost} from '../model-authorization-host.js';
 import {modelConfiguration} from '../model-configuration.js';
 import {requestLocale} from '../i18n.js';
-import {assertSourceContextDependencies,combineSourceContextDependencies} from '../source-context-lineage.js';
+import {assertSourceContextDeclarationsIntact,assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from '../source-context-lineage.js';
 import type {ModelProcessingAuthority} from '../model-processing-authority.js';
 import {MediaAssets} from '../media-assets.js';
 import {MediaPreparation} from '../media-preparation.js';
@@ -182,6 +182,10 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
       onSourceContextDependencies:pins=>{
         const current=combineSourceContextDependencies([request.contextSourceContextDependencies,pins]);
         assertSourceContextDependencies(sourceContexts,current);request.contextSourceContextDependencies=current;
+      },
+      isLiveSourceContextPin:pin=>{
+        assertSourceContextDeclarationsIntact(sourceContexts,[pin]);
+        return sourceContextDependenciesCurrent(sourceContexts,[pin]);
       },
     };
     try{model=await factory(selected,scoped,undefined,identity);const result=await meter.run(()=>model!.query(request));

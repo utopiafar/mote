@@ -150,6 +150,9 @@ export interface QueryHooks {
   onMemoryBodies?:(cards:readonly {id:string;version?:number;fingerprint:string}[])=>void;
   /** Host receipt of source metadata actually disclosed, including fragments that yield. */
   onSourceContextDependencies?:(pins:readonly import('@mote/shared').SourceContextDeclaration[])=>void;
+  /** Host predicate for record-embedded source declarations. Historical Materials
+   * freeze earlier versions while live sources require current-version fencing. */
+  isLiveSourceContextPin?:(pin:import('@mote/shared').SourceContextDeclaration)=>boolean;
   /** Pure host validation before the session closes. Return only trusted repair guidance; never commit output here.
    * `requiresToolUse` marks a rejection that cannot be repaired by rewriting the answer alone: the model must call
    * the required read-only tool (for example read_image) again before returning the product. */

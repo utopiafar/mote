@@ -36,7 +36,7 @@ test('default unknown keeps legacy evidence fingerprints while explicit correcti
   assert.equal(record.ocrText.slice(saved.evidence[0].offset,saved.evidence[0].offset!+saved.evidence[0].length!),saved.evidence[0].quote);
 });
 
-test('description-only source changes fence raw and ASR Memory extraction and clear answers derived from those memories',async t=>{
+test('description-only source changes fence in-flight raw and ASR Memory extraction while preserving published memories and answers',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-memory-source-description-')),store=new Store(dir),sources=new SourceStore(store),materials=new MaterialStore(store),files=new FileStore(store,sources);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
   const sourceId='generated-recordings';sources.register({id:sourceId,name:'Generated recordings',kind:'local-files',deviceId:'generated',platform:'android',retention:'archive'});
@@ -63,9 +63,10 @@ test('description-only source changes fence raw and ASR Memory extraction and cl
     assert.notEqual(memoryEvidenceFingerprint(record),fingerprints[record.id]);assert.equal(memories.isCurrentEvidence(record.id),true);
   }
   for(let index=0;index<ids.length;index++)assert.throws(()=>memories.extract(pending[index],'fixture',{expectedFingerprints:{[ids[index]]:fingerprints[ids[index]]}}),{statusCode:409,message:'Memory evidence changed during extraction'});
-  for(const memory of saved)assert.equal(memories.get(memory.id).status,'stale');
-  assert.equal(memories.page({layer:'memory'}).items.length,0);
-  for(const answer of answers){const turn=conversations.get(answer.conversationId).turns[0];assert.equal(turn.evidenceDeleted,undefined);assert.equal(turn.evidenceStale,true);assert.equal(turn.result?.answer,'Generated answer from a derived memory');assert.equal(turn.question,'Generated question');}
+  for(const memory of saved)assert.equal(memories.get(memory.id).status,'published');
+  assert.equal(memories.page({layer:'memory'}).items.length,2);
+  reader.assertMemoryReadable(saved);
+  for(const answer of answers){const turn=conversations.get(answer.conversationId).turns[0];assert.equal(turn.evidenceDeleted,undefined);assert.equal(turn.evidenceStale,undefined);assert.equal(turn.result?.answer,'Generated answer from a derived memory');assert.equal(turn.question,'Generated question');}
   const currentFingerprints=Object.fromEntries(current.map(record=>[record.id,memoryEvidenceFingerprint(record)])),pendingRevision=ids.map(id=>resultFor(id)),chunks=store.db.prepare('SELECT * FROM file_chunks').all();
   sources.updateContext(sourceId,{expectedVersion:1,description:'Updated generated phone call description.'});
   for(let index=0;index<ids.length;index++){
