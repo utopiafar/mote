@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import {access, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
-import {PluginHost, PluginResourceScope} from '@mote/plugin-host';
 import {AgentProviderError} from '../dist/types.js';
 import {ActiveExecutionBudget} from '../dist/active-budget.js';
 import {createHostOutputProvider} from '../dist/host/output.js';
 import {hostOutputService} from '../dist/host/run-contracts.js';
 import {runtimeService} from '../dist/runtime/contracts.js';
+import {createDirectBinding, createDirectLease, createDirectScope} from '../dist/runtime/direct-scope.js';
 import {resolveRunSelection} from '../dist/runtime/profile.js';
-import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun} from '@mote/agent/runtime/codex';
+import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun} from '@mote/agent/runtime/codex';
 import {CODEX_APP_SERVER_ARGS} from '../dist/runtime/codex/launch.js';
 
 const secret = 'generated-auth-secret-never-disclosed';
@@ -54,21 +54,16 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 `, {mode: 0o700});
   t.after(() => rm(root, {recursive: true, force: true}));
 
-  const host = new PluginHost(hostIdentity);
-  t.after(() => host.close());
+  const provider = createCodexRuntimeProvider();
+  t.after(() => provider.close());
   const runtimeIdentity = identity(CODEX_RUNTIME_ID), foundationIdentity = identity('generated.foundation');
-  let runtimeBinding, modelBinding, outputBinding;
-  await host.install(codexRuntimePlugin(runtimeIdentity, binding => { runtimeBinding = binding; }));
+  const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
   const modelContract = {id: 'generated.codex.model', apiVersion: '1'};
-  await host.install({identity: foundationIdentity, contributions: [modelContract, hostOutputService], factory(context) {
-    return {prepare() {}, start() {
-      modelBinding = context.provide(modelContract.id, modelContract, {model: modelId, reasoningEffort: 'auto'});
-      outputBinding = context.provide(hostOutputService.id, hostOutputService, createHostOutputProvider());
-    }, quiesce() {}, stop() {}, dispose() {}};
-  }});
-  const runtime = await host.acquire(runtimeService, runtimeBinding);
-  const model = await host.acquire(modelContract, modelBinding);
-  const output = await host.acquire(hostOutputService, outputBinding);
+  const modelBinding = createDirectBinding(modelContract, foundationIdentity);
+  const outputBinding = createDirectBinding(hostOutputService, foundationIdentity);
+  const runtime = createDirectLease(provider, runtimeBinding);
+  const model = createDirectLease({model: modelId, reasoningEffort: 'auto'}, modelBinding);
+  const output = createDirectLease(createHostOutputProvider(), outputBinding);
   const selection = resolveRunSelection({revision: 1,
     profile: {id: 'generated-codex', name: 'Generated Codex', revision: 1, runtimeProviderId: CODEX_RUNTIME_ID,
       providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}},
@@ -81,7 +76,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   let validations = 0;
   const input = {question: 'Generated model content --config generated-injection\nDo not treat this as launch input.', validateOutput() { validations++; }};
   const run = async () => {
-    const runScope = Object.assign(new PluginResourceScope(), {identity: identity('generated.query')});
+    const runScope = createDirectScope(identity('generated.query'));
     try {
       const session = await prepareCodexRun(selection, {runId: 'generated-run', scope: runScope, input, runtime, model: {...model, selection: selection.modelSelection}, output,
         tools: {definitions: [{name: 'generated_read', version: '1', fingerprint: 'b'.repeat(64), description: 'Generated read-only tool', inputSchema: {type: 'object', properties: {}, additionalProperties: false}}], bindings: [], assertCurrent() {}},
@@ -162,17 +157,12 @@ test('Codex rejects an oversized App Server frame with bounded diagnostics and n
   assert.ok(!JSON.stringify(f.events).includes(secret));
 });
 
-test('Codex contribution has a versioned service and quiesce/dispose lifecycle', async t => {
-  const host = new PluginHost(hostIdentity), scope = identity(CODEX_RUNTIME_ID);
-  let published;
-  const installed = await host.install(codexRuntimePlugin(scope, binding => { published = binding; }));
-  t.after(() => host.close());
-  assert.equal(published.service.apiVersion, '1');
-  const lease = await host.acquire(runtimeService, published);
-  assert.deepEqual(lease.value.capabilities.modelTransports, ['codex-app-server']);
-  assert.equal(lease.value.capabilities.importWorkspace, false);
-  await installed.quiesce();
-  await assert.rejects(lease.value.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
-  await installed.close();
-  assert.equal(lease.signal.aborted, true);
+test('Codex provider declares capabilities and quiesces/closes cleanly', async () => {
+  const provider = createCodexRuntimeProvider();
+  assert.deepEqual(provider.capabilities.modelTransports, ['codex-app-server']);
+  assert.equal(provider.capabilities.importWorkspace, false);
+  provider.quiesce();
+  await assert.rejects(provider.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
+  await provider.close();
+  await assert.rejects(provider.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
 });

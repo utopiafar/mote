@@ -54,10 +54,10 @@ const cases = [
     id: 'dsh-provider-host',
     cwd: 'packages/agent',
     file: 'test/dsh-provider.test.mjs',
-    namePattern: 'official DSH plugin publishes through the real Host|selected A05 journey: cancellation releases|Host delegation yield|mandatory Host tool stops',
+    namePattern: 'official DSH provider exposes restartable capabilities|selected A05 journey: cancellation releases|Host delegation yield|mandatory Host tool stops',
     covers: ['dsh-query', 'run', 'revoke', 'host-delegation'],
     tests: [
-      'official DSH plugin publishes through the real Host without an observer and quiesces admissions',
+      'official DSH provider exposes restartable capabilities, quiesces admissions and closes cleanly',
       'mandatory Host tool stops reject the actual channel failure path',
       'a Host delegation yield crosses the real parent channel as a typed stopping cause',
       'selected A05 journey: cancellation releases the Host barrier and closes the real DSH child before a late model response',

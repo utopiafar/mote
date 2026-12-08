@@ -87,7 +87,7 @@ test('an unknown or incomplete selection is unavailable', () => {
   assert.ok(missingRequirement.missing.includes('tasks.official'));
 });
 
-test('runtime selection follows declared model transports rather than a protocol branch', () => {
+test('runtime selection follows declared model transports rather than a protocol branch', async () => {
   const dshOnly = ids.filter(id => id !== 'runtime.codex');
   assert.throws(() => createOfficialAgent({reader, protocol: 'openai-completions', model: 'generated', apiKey: 'generated', baseUrl: 'http://127.0.0.1:9/v1'}, {available: dshOnly}),
     error => error instanceof OfficialCompositionUnavailableError && error.missing.includes('runtime.codex'),
@@ -95,5 +95,38 @@ test('runtime selection follows declared model transports rather than a protocol
 
   const codex = createOfficialAgent({reader, protocol: 'codex-app-server'});
   assert.equal(codex.configured, false);
-  return codex.close();
+  await codex.close();
+  await codex.close();
+});
+
+test('direct scope and lease enforce LIFO cleanup, revocation and idempotent release without PluginHost', async () => {
+  const {createDirectBinding, createDirectLease, createDirectScope} = await import('../dist/runtime/direct-scope.js');
+  const scopeIdentity = {packageId: 'generated.test', installationId: 'install', instanceId: 'instance', activationId: 'act', host: {kind: 'central', id: 'host'}};
+  const scope = createDirectScope(scopeIdentity);
+  const order = [];
+  scope.defer(() => { order.push('first'); });
+  scope.defer(() => { order.push('second'); });
+  scope.assertCurrent();
+
+  const owner = new AbortController();
+  const binding = createDirectBinding({id: 'generated.service', apiVersion: '1'}, scopeIdentity);
+  const lease = createDirectLease({ok: true}, binding, owner.signal);
+  assert.deepEqual(lease.value, {ok: true});
+  await lease.release();
+  await lease.release();
+  assert.equal(lease.signal.aborted, true);
+  assert.throws(() => lease.assertCurrent());
+  assert.throws(() => lease.value);
+
+  const ownerLease = createDirectLease({ok: true}, binding, owner.signal);
+  owner.abort(new Error('owner stopped'));
+  assert.equal(ownerLease.signal.aborted, true);
+  assert.throws(() => ownerLease.assertCurrent(), /owner stopped/);
+
+  await scope.close();
+  await scope.close();
+  assert.deepEqual(order, ['second', 'first']);
+  assert.equal(scope.signal.aborted, true);
+  assert.throws(() => scope.assertCurrent());
+  assert.throws(() => scope.defer(() => {}));
 });

@@ -1,6 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
-import type {PluginDefinition} from '@mote/plugin-host';
-import type {Cancellation, ScopeIdentity, ServiceBinding} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/plugin-api/contracts';
 import {ProviderFailure,errorDiagnostics} from '@mote/shared';
 import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions} from '../../types.js';
 import {AgentYieldError} from '../../host-controls.js';
@@ -191,12 +190,4 @@ export function prepareCodexRun(selection: ResolvedRunSelection, dependencies: O
   if (selection.runtime.runtimeId !== CODEX_RUNTIME_ID || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) throw new CodexProfileError('codex_profile_invalid');
   const {runId, ...ports} = dependencies, profile = selection.runtime;
   return createHostRunSession({...ports, profile, identity: {runId, runtime: {id: profile.runtimeId, revision: profile.binding.revision, profileId: profile.profileId, profileRevision: profile.profileRevision, assemblyFingerprint: profile.assemblyFingerprint}, model: selection.modelSelection}}, assembly);
-}
-
-export function codexRuntimePlugin(identity: ScopeIdentity, published?: (binding: ServiceBinding) => void): PluginDefinition {
-  return {identity, contributions: [runtimeService], restartRequired: true, factory(context) {
-    const provider = createCodexRuntimeProvider();
-    context.scope.defer(() => provider.close());
-    return {prepare() {}, start() { const binding = context.provide(runtimeService.id, runtimeService, provider); published?.(binding); }, quiesce() { provider.quiesce(); }, stop() { return provider.close(); }, dispose() { return provider.close(); }};
-  }};
 }

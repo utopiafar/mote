@@ -1,8 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createAgent, AgentNotConfiguredError} from '../dist/index.js';
-import {PluginHost} from '@mote/plugin-host';
-import {runtimeService} from '../dist/runtime/contracts.js';
 
 const reader = {async search() { return []; }, async timeline() { return {items: [], nextCursor: null}; }, async evidence() { return []; }};
 
@@ -39,36 +37,35 @@ test('each Host query reports its own lease while preserving caller cancellation
   } finally { await agent.close(); }
 });
 
-test('a mutating and throwing public Host observer cannot change the run, finalizer or legacy usage', async t => {
-  // Replace only the external runtime boundary: the public facade still owns
-  // the real PluginHost, leases, HostRunSession, output validation and cleanup.
-  const install = PluginHost.prototype.install;
-  let runtimeRuns = 0, handleCloses = 0, readyToolCount = 0;
-  t.mock.method(PluginHost.prototype, 'install', function(definition) {
-    return install.call(this, {...definition, factory: context => definition.factory({...context,
-      provide(id, contract, value, revision) {
-        if (contract.id === runtimeService.id) value = {...value, async prepare(_profile, _model, host) {
-          readyToolCount = host.tools.definitions.length;
-          host.emit({type: 'tools.ready', tools: host.tools.definitions}, null);
-          return {
-            run: request => host.runModel(request.attempt, async () => {
-              runtimeRuns++;
-              host.emit({type: 'progress', progress: {stage: 'model', message: 'Generated runtime progress'}}, request.attempt);
-              host.emit({type: 'usage', usage: {inputTokens: 900, outputTokens: 100, totalTokens: 1000, requests: 1, reportedRequests: 1}}, request.attempt);
-              host.emit({type: 'usage', usage: {inputTokens: 900, outputTokens: 100, totalTokens: 1000, requests: 1, reportedRequests: 1}}, request.attempt);
-              return {terminal: {kind: 'completed'}, candidate: {text: JSON.stringify({answer: 'Generated accepted answer.', citationIds: []})}};
-            }),
-            async repair() { throw new Error('Unexpected repair'); },
-            async cancel() {},
-            async close() { handleCloses++; },
-          };
-        }};
-        return context.provide(id, contract, value, revision);
+test('a mutating and throwing public Host observer cannot change the run, finalizer or legacy usage', async () => {
+  let runtimeRuns = 0, readyToolCount = 0;
+  const script = [
+    JSON.stringify({type: 'progress', message: 'Generated runtime progress'}),
+    JSON.stringify({type: 'usage', usage: {inputTokens: 900, outputTokens: 100, totalTokens: 1000, requests: 1, reportedRequests: 1}}),
+    JSON.stringify({type: 'usage', usage: {inputTokens: 900, outputTokens: 100, totalTokens: 1000, requests: 1, reportedRequests: 1}}),
+    JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Generated accepted answer.', citationIds: []})}),
+  ].map(line => `process.stdout.write(${JSON.stringify(line + '\n')});`).join('');
+  const cliRuntime = {
+    instanceId: 'generated-observer-cli',
+    packageId: 'generated.cli',
+    configuration: Object.freeze({}),
+    driver: {
+      apiVersion: '1',
+      id: 'generated-observer-driver',
+      name: 'Generated Observer Driver',
+      description: 'Generated CLI driver for observer isolation',
+      capabilities: {tools: true, images: false, importWorkspace: false, resumeRepair: false},
+      probe: async () => ({ok: true, loggedIn: true}),
+      buildInvocation(request) {
+        runtimeRuns++;
+        readyToolCount = request.mcp?.toolNames.length ?? 0;
+        return {command: process.execPath, args: ['-e', script]};
       },
-    })});
-  });
+      parseStdoutLine: line => JSON.parse(line),
+    },
+  };
   const modes = [], envelopes = [], usage = [], progress = [], ready = [];
-  const agent = createAgent({reader, model: 'generated-model', apiKey: 'generated-key', baseUrl: 'http://127.0.0.1:9/v1'});
+  const agent = createAgent({reader, protocol: 'cli-plugin', model: 'generated-model', cliRuntime});
   try {
     const query = agent.query({question: 'Generated public observer fixture',
       onUsage: sample => usage.push(structuredClone(sample)),
@@ -90,7 +87,6 @@ test('a mutating and throwing public Host observer cannot change the run, finali
     assert.equal(answer.answer, 'Generated accepted answer.');
     assert.notEqual(answer.runId, 'observer-forged-run');
     assert.equal(runtimeRuns, 1);
-    assert.equal(handleCloses, 1);
     assert.deepEqual(modes, ['host']);
     assert.equal(usage.length, 1);
     assert.equal(usage[0].totalTokens, 1000);

@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {createRuntimePatch, DSH_RUNTIME_ID} from '../dist/runtime/dsh/profile-compiler.js';
 import {createDshHostChannel, contextToolPayload} from '../dist/runtime/dsh/context-plugin.js';
-import {createDshRuntimeProvider, dshRuntimePlugin} from '@mote/agent/runtime/dsh';
+import {createDshRuntimeProvider} from '@mote/agent/runtime/dsh';
 import {createDshModelAdapter} from '../dist/models/dsh-adapter.js';
-import {PluginHost} from '@mote/plugin-host';
 import {runtimeService} from '../dist/runtime/contracts.js';
-import {PluginResourceScope} from '@mote/plugin-host';
+import {createDirectBinding, createDirectLease, createDirectScope} from '../dist/runtime/direct-scope.js';
 import {mkdtemp, writeFile, readFile, rm, access} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -132,15 +131,14 @@ test('private native calls cannot replace the typed model tool arguments', async
   assert.equal(f.calls.length, 0);
 });
 
-test('official DSH plugin publishes through the real Host without an observer and quiesces admissions', async t => {
-  const host = new PluginHost(scope.host); t.after(() => host.close());
-  const installed = await host.install(dshRuntimePlugin(scope));
-  const binding = {service: runtimeService, provider: {scope, contributionId: runtimeService.id}, revision: 0};
-  const lease = await host.acquire(runtimeService, binding);
-  assert.ok(lease.value.capabilities.modelTransports.includes('deepseek')); assert.equal(lease.value.capabilities.replacement, 'restart');
-  await installed.quiesce(); lease.assertCurrent();
-  await assert.rejects(lease.value.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
-  await installed.close(); assert.equal(lease.signal.aborted, true); await lease.release();
+test('official DSH provider exposes restartable capabilities, quiesces admissions and closes cleanly', async () => {
+  const provider = createDshRuntimeProvider();
+  assert.ok(provider.capabilities.modelTransports.includes('deepseek'));
+  assert.equal(provider.capabilities.replacement, 'restart');
+  provider.quiesce();
+  await assert.rejects(provider.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
+  await provider.close();
+  await assert.rejects(provider.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
 });
 
 test('an unconfigured DSH model fails before private resources or a subprocess are created', async t => {
@@ -239,19 +237,19 @@ async function selectedJourney(t, options = {}) {
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const model = {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: `http://127.0.0.1:${server.address().port}`, maxTokens: 1024, requestTimeoutMs: 10000};
   const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()}, foundationIdentity = {...runtimeIdentity, packageId: 'generated.foundation', activationId: randomUUID()};
-  const host = new PluginHost(hostIdentity); t.after(() => host.close());
-  let runtimeBinding, modelBinding, outputBinding;
-  await host.install(dshRuntimePlugin(runtimeIdentity, {resourceObserver: event => resources.push(event)}, binding => { runtimeBinding = binding; }));
+  const provider = createDshRuntimeProvider({resourceObserver: event => resources.push(event)}); t.after(() => provider.close());
+  const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
   const modelContract = {id: 'generated.model', apiVersion: '1'};
-  await host.install({identity: foundationIdentity, contributions: [modelContract, hostOutputService], factory(ctx) { return {prepare() {}, start() { modelBinding = ctx.provide(modelContract.id, modelContract, model); outputBinding = ctx.provide(hostOutputService.id, hostOutputService, createHostOutputProvider()); }, quiesce() {}, stop() {}, dispose() {}}; }});
-  const runtime = await host.acquire(runtimeService, runtimeBinding), modelLease = await host.acquire(modelContract, modelBinding), output = await host.acquire(hostOutputService, outputBinding);
+  const modelBinding = createDirectBinding(modelContract, foundationIdentity);
+  const outputBinding = createDirectBinding(hostOutputService, foundationIdentity);
+  const runtime = createDirectLease(provider, runtimeBinding), modelLease = createDirectLease(model, modelBinding), output = createDirectLease(createHostOutputProvider(), outputBinding);
   const selection = resolveRunSelection({revision: 1, profile: {id: 'generated-dsh', name: 'Generated DSH', revision: 1, runtimeProviderId: DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images', 'hostDelegation']}, providers: [{id: DSH_RUNTIME_ID, binding: runtimeBinding, capabilities: runtime.value.capabilities, availability: {state: 'active'}}], installedModules: [], model: {profile: {id: 'generated-model', name: 'Generated model', settings: {...model, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}}, requirements: {taskKind: 'query', capabilities: ['tools']}});
   const input = pinContextTools({question: 'Summarize the generated observatory review', skill: 'memory-extraction', ...(options.signal ? {signal: options.signal} : {}), validateOutput(answer) { validations++; assert.equal(answer.citations[0].id, record.id); }}, reader);
   const bridge = await startBridge(reader, input); let bridgeClosing;
   const closeBridge = () => bridgeClosing ??= bridge.close(); t.after(closeBridge);
   const definitions = contextToolDefinitions(input).filter(([name]) => taskTools(input).includes(name)).map(([name, description, fields]) => ({name, description, inputSchema: {...parameterSchemaSpecToJsonSchema(fields), additionalProperties: false}, version: '1', fingerprint: input.contextCapabilitySnapshot.find(tool => tool.name === name)?.fingerprint ?? 'e'.repeat(64)}));
   const context = assembleHostContext(input, bridge.seedEvidence, 1024);
-  const runScope = Object.assign(new PluginResourceScope(), {identity: {...foundationIdentity, activationId: randomUUID()}}); t.after(() => runScope.close());
+  const runScope = createDirectScope({...foundationIdentity, activationId: randomUUID()}); t.after(() => runScope.close());
   const assembly = {systemPrompt: context.system, prompt: context.prompt, contextUsage: {...context.metrics, toolResults: 0}, maxTokens: 1024, evidence: () => bridge,
     async readTool(call, signal) {
       const staged = await bridge.prepareDelivery(call.name, call.arguments, signal);

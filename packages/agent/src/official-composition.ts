@@ -1,7 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
-import {PluginHost, PluginResourceScope, type PluginDefinition} from '@mote/plugin-host';
-import type {ServiceBinding, ServiceContract, ScopeIdentity} from '@mote/plugin-api/contracts';
+import type {ServiceContract, ScopeIdentity} from '@mote/plugin-api/contracts';
 import {DEFAULT_MODEL_MAX_TOKENS, type ModelProfile} from '@mote/shared/models';
 import type {RuntimeHostCapability} from '@mote/shared/agent-runtimes';
 import {toolInputSchema, toRuntimeToolDefinition} from './tools/runtime-schema.js';
@@ -13,11 +12,12 @@ import {createHostOutputProvider} from './host/output.js';
 import {hostOutputService, type HostRunEvent, type HostRunSession} from './host/run-contracts.js';
 import {createRuntimeUsageEvents} from './host/runtime-events.js';
 import {HOST_DELEGATION_CONTROL_DEFINITIONS} from './host/host-delegation.js';
-import {runtimeService, type RuntimeCapabilities, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
+import {runtimeService, type RuntimeCapabilities, type RuntimeProvider, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
+import {createDirectBinding, createDirectLease, createDirectScope, type DirectScope} from './runtime/direct-scope.js';
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
-import {DSH_RUNTIME_ID, dshRuntimePlugin, dshModelConfigured, prepareDshRun, type DshModelAdapter} from './runtime/dsh/provider.js';
-import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
-import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, cliRuntimePlugin, createCliImportAgent, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
+import {DSH_RUNTIME_ID, createDshRuntimeProvider, dshModelConfigured, prepareDshRun, type DshModelAdapter} from './runtime/dsh/provider.js';
+import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
+import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {contextToolPayload} from './runtime/dsh/context-plugin.js';
 import {ContextToolError} from './tool-errors.js';
@@ -42,6 +42,10 @@ export const OFFICIAL_AGENT_COMPOSITION_VERSION = '1.0.0' as const;
 /** Trusted Host profile configuration shared by every official runtime. */
 type RuntimeDependencies = Parameters<typeof prepareDshRun>[1];
 type RuntimeAssembly = Parameters<typeof prepareDshRun>[2];
+export type ManagedRuntimeProvider = RuntimeProvider<any, any> & {
+  quiesce(): void;
+  close(): Promise<void>;
+};
 
 /** One official runtime contribution. A runtime owns the transport-specific
  * model adapter, profile settings, launch values and session preparation; the
@@ -57,7 +61,7 @@ export interface OfficialAgentRuntimeDescriptor {
   readonly launch: (options: AgentOptions) => TrustedRuntimeLaunch | undefined;
   /** Codex has no child trace channel; DSH emits its own runtime events. */
   readonly emitHostToolTrace: boolean;
-  readonly plugin: (identity: ScopeIdentity, published: (binding: ServiceBinding) => void) => PluginDefinition;
+  readonly createProvider: () => ManagedRuntimeProvider;
   readonly prepare: (selection: ResolvedRunSelection, dependencies: RuntimeDependencies, assembly: RuntimeAssembly) => Promise<HostRunSession>;
 }
 
@@ -146,7 +150,7 @@ function createCliOfficialRuntimeDescriptor(binding: CliRuntimeBinding): Officia
     }),
     launch: () => undefined,
     emitHostToolTrace: true,
-    plugin: (identity, published) => cliRuntimePlugin(identity, binding, published),
+    createProvider: () => createCliRuntimeProvider(binding),
     prepare: (selection, dependencies, assembly) => prepareCliRun(id, selection, dependencies, assembly),
   });
 }
@@ -167,7 +171,7 @@ export const DSH_OFFICIAL_RUNTIME: OfficialAgentRuntimeDescriptor = Object.freez
   }),
   launch: () => undefined,
   emitHostToolTrace: false,
-  plugin: (identity, published) => dshRuntimePlugin(identity, {}, published),
+  createProvider: () => createDshRuntimeProvider(),
   prepare: (selection, dependencies, assembly) => prepareDshRun(selection, dependencies, assembly),
 });
 
@@ -186,7 +190,7 @@ export const CODEX_OFFICIAL_RUNTIME: OfficialAgentRuntimeDescriptor = Object.fre
   }),
   launch: codexLaunch,
   emitHostToolTrace: true,
-  plugin: (identity, published) => codexRuntimePlugin(identity, published),
+  createProvider: () => createCodexRuntimeProvider(),
   prepare: (selection, dependencies, assembly) => prepareCodexRun(selection, dependencies, assembly),
 });
 
@@ -204,8 +208,8 @@ export const OFFICIAL_AGENT_CONTRIBUTIONS: readonly OfficialAgentContribution[] 
   {id: 'model.adapters', version: '1', requires: [], verify: () => {
     assertRegistered(typeof DSH_OFFICIAL_RUNTIME.modelAdapter === 'function' && typeof CODEX_OFFICIAL_RUNTIME.modelAdapter === 'function', 'Model adapters are not registered.');
   }},
-  {id: 'runtime.dsh', version: DSH_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(DSH_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof DSH_OFFICIAL_RUNTIME.plugin === 'function', 'DSH runtime is not registered.'), runtime: DSH_OFFICIAL_RUNTIME},
-  {id: 'runtime.codex', version: CODEX_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(CODEX_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof CODEX_OFFICIAL_RUNTIME.plugin === 'function', 'Codex runtime is not registered.'), runtime: CODEX_OFFICIAL_RUNTIME},
+  {id: 'runtime.dsh', version: DSH_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(DSH_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof DSH_OFFICIAL_RUNTIME.createProvider === 'function', 'DSH runtime is not registered.'), runtime: DSH_OFFICIAL_RUNTIME},
+  {id: 'runtime.codex', version: CODEX_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(CODEX_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof CODEX_OFFICIAL_RUNTIME.createProvider === 'function', 'Codex runtime is not registered.'), runtime: CODEX_OFFICIAL_RUNTIME},
   {id: 'tools.official', version: '1', requires: [], verify: () => assertRegistered(createRegisteredReadPacks({}).length > 0, 'Official read packs are not registered.')},
   {id: 'tasks.official', version: '1', requires: [], verify: () => assertRegistered(defaultTaskRegistry.prepare({question: 'Generated official composition probe'}).id.length > 0, 'Official task packs are not registered.')},
   {id: 'skills.official', version: SKILL_VERSION, requires: ['tasks.official'], verify: () => {
@@ -273,8 +277,8 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 // Private fixed-configuration adapter; the dynamic model plugin/transaction is A10/A09.
 const fixedModelService: ServiceContract<DshModelAdapter | CodexModelAdapter | CliModelAdapter> = {id: 'mote.agent.fixed-model', apiVersion: '1'};
 
-/** Public fixed-settings facade. The official composition installs every
- * registered runtime and resolves one by its declared model transport. */
+/** Public fixed-settings facade. The official composition selects one runtime
+ * by declared model transport and instantiates only that runtime lazily. */
 export function createAgent(original: AgentOptions): {
   readonly configured: boolean;
   query(input: QueryInput, lease?: QueryRunLease): Promise<AgentAnswer>;
@@ -312,27 +316,32 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     inputSchema: {type: 'object', properties: {name: {type: 'string', enum: skills.map(skill => skill.name)}}, required: ['name'], additionalProperties: false},
   });
   const hostIdentity = {kind: 'central' as const, id: randomUUID()};
-  const identity = (id: string): ScopeIdentity => ({packageId: id, installationId: hostIdentity.id, instanceId: id, activationId: randomUUID(), host: hostIdentity});
-  const host = new PluginHost(hostIdentity);
-  const runtimeIdentities = new Map(runtimes.map(runtime => [runtime.id, identity(runtime.id)]));
-  const runtimeBindings = new Map<string, ServiceBinding>();
-  const foundationIdentity = identity('mote.agent.foundation');
-  let closed = false, startup: Promise<void> | undefined;
-  let modelBinding: ServiceBinding, outputBinding: ServiceBinding;
-  const pending = new Set<Promise<AgentAnswer>>(), scopes = new Set<PluginResourceScope>();
-  const initialize = () => startup ??= (async () => {
-    for (const runtime of runtimes) {
-      const runtimeIdentity = runtimeIdentities.get(runtime.id)!;
-      await host.install(runtime.plugin(runtimeIdentity, binding => { runtimeBindings.set(runtime.id, binding); }));
-    }
-    if (!runtimeBindings.has(selectedRuntime.id)) throw new OfficialCompositionUnavailableError([selectedRuntime.id], 'The selected official runtime did not publish its service.');
-    await host.install({identity: foundationIdentity, contributions: [fixedModelService, hostOutputService], factory(context) {
-      return {prepare() {}, start() {
-        modelBinding = context.provide(fixedModelService.id, fixedModelService, modelAdapter);
-        outputBinding = context.provide(hostOutputService.id, hostOutputService, createHostOutputProvider());
-      }, quiesce() {}, stop() {}, dispose() {}};
-    }});
-  })();
+  const scopeIdentity = (id: string): ScopeIdentity => ({packageId: id, installationId: hostIdentity.id, instanceId: id, activationId: randomUUID(), host: hostIdentity});
+  const selectedIdentity = scopeIdentity(selectedRuntime.id);
+  const foundationIdentity = scopeIdentity('mote.agent.foundation');
+  const runtimeBinding = createDirectBinding(runtimeService, selectedIdentity);
+  const modelBinding = createDirectBinding(fixedModelService, foundationIdentity);
+  const outputBinding = createDirectBinding(hostOutputService, foundationIdentity);
+  const hostOutput = createHostOutputProvider();
+  const allowedHostCapabilities: RuntimeHostCapability[] = ['tools', ...(selectedRuntime.capabilities.images ? ['images' as const] : []), ...(selectedRuntime.capabilities.hostDelegation ? ['hostDelegation' as const] : [])];
+  const launch = selectedRuntime.launch(options);
+  const agentAbort = new AbortController();
+  let closed = false, closing: Promise<void> | undefined;
+  let runtimeProvider: ManagedRuntimeProvider | undefined;
+  let cachedSelection: ResolvedRunSelection | undefined;
+  const pending = new Set<Promise<AgentAnswer>>(), scopes = new Set<DirectScope>();
+  const ensureInitialized = () => {
+    if (closed) throw new AgentClosedError();
+    const provider = runtimeProvider ??= selectedRuntime.createProvider();
+    const selection = cachedSelection ??= resolveRunSelection({revision: 0,
+      profile: {id: selectedRuntime.profile.id, name: selectedRuntime.profile.name, revision: 0, runtimeProviderId: selectedRuntime.id, providerRef: {service: runtimeBinding.service, revision: runtimeBinding.revision, provider: {instance: {packageId: selectedIdentity.packageId, installationId: selectedIdentity.installationId, instanceId: selectedIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities},
+      providers: [{id: selectedRuntime.id, binding: runtimeBinding, capabilities: provider.capabilities, availability: {state: 'active' as const}}], installedModules: [],
+      model: {profile: {id: 'fixed-model', name: 'Fixed model', settings: selectedRuntime.modelSettings(options)}, profileRevision: 0, modelRevision: 0, connectionFingerprint: hash(modelAdapter), capabilities: {tools: true, images: true}},
+      requirements: {taskKind: 'query', capabilities: ['tools']},
+      ...(launch ? {launch} : {}),
+    });
+    return {provider, selection};
+  };
   async function execute(raw: QueryInput): Promise<AgentAnswer> {
     let preparationTurn=performance.now();
     const input = pinContextTools({...raw, ...(raw.evidenceReadRanges ? {evidenceReadRanges: Object.freeze(raw.evidenceReadRanges.map(range => Object.freeze({...range})))} : {}), ...(options.contextToolMode ? {hostContextToolMode: options.contextToolMode} : {})}, options.reader);
@@ -341,8 +350,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     if (!configured) throw new AgentNotConfiguredError();
     if (typeof input.question !== 'string' || !input.question.trim()) throw new AgentInputError();
     displayTime(new Date().toISOString(), input.timeZone);
-    const runId = randomUUID(), resources = new PluginResourceScope(); scopes.add(resources);
-    const scope = Object.assign(resources, {identity: identity('mote.agent.query')});
+    const runId = randomUUID(), scope = createDirectScope(scopeIdentity('mote.agent.query')); scopes.add(scope);
     scope.defer(()=>releaseContextTools(input));
     const signal = AbortSignal.any([scope.signal, ...(input.signal ? [input.signal] : [])]);
     const assertCurrent = () => { input.signal?.throwIfAborted(); if (closed) throw new AgentClosedError(); signal.throwIfAborted(); input.assertContextAuthority?.(); };
@@ -358,24 +366,11 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       await yieldPreparation();assertCurrent();
       reportProgress(input, {stage: 'starting'});
       trace({type: 'run.started', stage: 'starting', payload: {model: options.model, provider: options.provider, protocol: options.protocol, skill: input.skill ?? null, responseMode: input.responseMode ?? 'answer', question: input.question, traceContext: input.traceContext ?? null}});
-      await initialize();await yieldPreparation();assertCurrent();
-      // Output availability is checked before bridge reads or runtime preparation.
-      const output = await host.acquire(hostOutputService, outputBinding!, signal); scope.defer(() => output.release());
-      const runtime = await host.acquire(runtimeService, runtimeBindings.get(selectedRuntime.id)!, signal); scope.defer(() => runtime.release());
-      const modelPort = await host.acquire(fixedModelService, modelBinding!, signal); scope.defer(() => modelPort.release());
-      const selectedIdentity = runtimeIdentities.get(selectedRuntime.id)!;
-      const allowedHostCapabilities: RuntimeHostCapability[] = ['tools', ...(selectedRuntime.capabilities.images ? ['images' as const] : []), ...(selectedRuntime.capabilities.hostDelegation ? ['hostDelegation' as const] : [])];
-      const launch = selectedRuntime.launch(options);
-      const selection = resolveRunSelection({revision: 0,
-        profile: {id: selectedRuntime.profile.id, name: selectedRuntime.profile.name, revision: 0, runtimeProviderId: selectedRuntime.id, providerRef: {service: runtime.binding.service, revision: runtime.binding.revision, provider: {instance: {packageId: selectedIdentity.packageId, installationId: selectedIdentity.installationId, instanceId: selectedIdentity.instanceId}, contributionId: runtime.binding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities},
-        providers: runtimes.map(candidate => ({id: candidate.id, binding: runtimeBindings.get(candidate.id)!, capabilities: candidate.capabilities, availability: {state: 'active' as const}})), installedModules: [],
-        model: {profile: {id: 'fixed-model', name: 'Fixed model', settings: selectedRuntime.modelSettings(options)}, profileRevision: 0, modelRevision: 0, connectionFingerprint: hash(modelAdapter), capabilities: {tools: true, images: true}},
-        // This fixed-settings facade mirrors the existing model adapter's
-        // declared tool and text/image surface. Catalogue discovery and dynamic
-        // model/configuration revisions remain with A10/A09.
-        requirements: {taskKind: 'query', capabilities: ['tools']},
-        ...(launch ? {launch} : {}),
-      });
+      const {provider, selection} = ensureInitialized();
+      await yieldPreparation();assertCurrent();
+      const output = createDirectLease(hostOutput, outputBinding, agentAbort.signal); scope.defer(() => output.release());
+      const runtime = createDirectLease<RuntimeProvider>(provider, runtimeBinding, agentAbort.signal); scope.defer(() => runtime.release());
+      const modelPort = createDirectLease(modelAdapter, modelBinding, agentAbort.signal); scope.defer(() => modelPort.release());
       const openedSession = await createContextToolSession(options.reader, {...input, signal, onTrace: trace}, options.maxToolCalls);
       bridge = Object.assign(openedSession.session, {async close() { openedSession.close(); }});await yieldPreparation();assertCurrent();
       const toolSnapshot=contextToolSnapshot(input);
@@ -489,8 +484,19 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       const modelValue = input.modelBudget
         ? {...modelPort.value, contextWindow: codexConservative ? CODEX_CONSERVATIVE_CONTEXT_WINDOW : input.modelBudget.contextWindow}
         : modelPort.value;
+      const model = Object.freeze({
+        binding: modelPort.binding,
+        signal: modelPort.signal,
+        assertCurrent: modelPort.assertCurrent,
+        release: modelPort.release,
+        selection: selection.modelSelection,
+        get value() {
+          modelPort.assertCurrent();
+          return modelValue;
+        },
+      });
       const runAuthority = {definitions, bindings: [], assertCurrent:assertToolPins};
-      const dependencies = {runId, scope, input: {...input, signal}, runtime, model: {...modelPort, value: modelValue, selection: selection.modelSelection}, output,
+      const dependencies = {runId, scope, input: {...input, signal}, runtime, model, output,
         tools: runAuthority, commitFence: runAuthority,
         budget: {activeTimeoutMs: options.agentTimeoutMs === undefined ? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS : options.agentTimeoutMs},
         activeBudget: new ActiveExecutionBudget(options.agentTimeoutMs === undefined ? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS : options.agentTimeoutMs),
@@ -526,7 +532,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
         // A preparation that failed before returning its session still left a
         // deferred close on this scope. Quiesce it before protecting SDK files.
         await settleHostCleanup([() => releaseControl?.(),() => session?.close(), closeBridge, () => scope.close()], primary, errors => trace({type: 'run.cleanup_failed', status: 'failed', payload: {count: errors.length}}));
-      } finally { scopes.delete(resources); }
+      } finally { scopes.delete(scope); }
     }
   }
   return {configured,
@@ -534,10 +540,15 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       lease?.onFinalizer?.('host');
       const task = execute(input); pending.add(task); void task.then(() => pending.delete(task), () => pending.delete(task)); return task;
     },
-    async close() {
-      closed = true; for (const scope of scopes) scope.stop();
-      await Promise.allSettled([...pending]);
-      await host.close();
+    close() {
+      closed = true;
+      runtimeProvider?.quiesce();
+      for (const scope of scopes) scope.stop(new AgentClosedError());
+      return closing ??= (async () => {
+        await Promise.allSettled([...pending]);
+        if (!agentAbort.signal.aborted) agentAbort.abort({kind: 'scope_stopped'});
+        await runtimeProvider?.close();
+      })();
     },
   };
 }
