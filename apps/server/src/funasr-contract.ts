@@ -1,6 +1,5 @@
 /** Current FunASR domain contract. This does not register a worker or a recipe.
  * ASR-03 must install these new pins together; never relabel an old pinned job.
- * SDK source: https://pypi.org/project/funasr/1.4.25/ (wheel digest below).
  * auto_model.py sentence_info uses text and millisecond start/end. Nano's
  * model-level timestamps use seconds: convert at that SDK boundary explicitly.
  * We retain observed CTC token spans or truthful sentence/VAD precision.
@@ -17,7 +16,6 @@ export const FUNASR_PROTOCOL='mote.funasr/1';
  */
 export const FUNASR_HTTP={recognize:'/transcribe',diarize:'/diarize',requestPart:'request',audioPart:'audio',audioBytes:512*1024*1024} as const;
 export const FUNASR_SDK_VERSION='1.4.25';
-export const FUNASR_SDK_WHEEL_SHA256='11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75';
 export const FUNASR_PINS={
   recipe:{id:'mote.audio-dialogue',version:'4'},
   extract:{id:'audio.local-dialogue',version:'6'},
@@ -36,7 +34,7 @@ const model=(id:string)=>z.object({id:z.literal(id),revision:z.string().regex(/^
 const acousticModels={vad:model(FUNASR_MODEL_IDS.vad),speaker:model(FUNASR_MODEL_IDS.speaker)};
 const ref=<I extends string,V extends string>(value:{id:I;version:V})=>z.object({id:z.literal(value.id),version:z.literal(value.version)}).strict();
 export const funasrIdentitySchema=z.object({
-  sdkVersion:z.literal(FUNASR_SDK_VERSION),sdkWheelSha256:z.literal(FUNASR_SDK_WHEEL_SHA256),
+  sdkVersion:z.literal(FUNASR_SDK_VERSION),
   recipe:ref(FUNASR_PINS.recipe),extract:ref(FUNASR_PINS.extract),diarize:ref(FUNASR_PINS.diarize),align:ref(FUNASR_PINS.align),
   // Loaded worker inference settings; excludes host connection/task settings
   // and per-request person-count overrides. Retained unchanged across stages.
@@ -64,8 +62,11 @@ export const funasrSpeakersSchema=z.discriminatedUnion('mode',[
   z.object({mode:z.literal('range'),min:z.number().int().min(1).max(16),max:z.number().int().min(1).max(16)}).strict(),
 ]).refine(v=>v.mode!=='range'||v.min<=v.max,'Invalid speaker range');
 export type FunasrSpeakers=z.infer<typeof funasrSpeakersSchema>;
+// Preserve readability of historical archived checkpoints created when the
+// worker still recorded sdkWheelSha256; active wire identities omit it.
+const archivedIdentitySchema=funasrIdentitySchema.extend({sdkWheelSha256:digest.optional()}).strict();
 const checkpointSchema=z.object({protocol:z.literal(FUNASR_PROTOCOL),kind:z.literal('recognition'),timeUnit:z.literal('ms'),complete:z.literal(true),
-  source:funasrSourceSchema,identity:funasrIdentitySchema,text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes),
+  source:funasrSourceSchema,identity:archivedIdentitySchema,text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes),
   vad:z.array(interval).max(FUNASR_LIMITS.vad),sentences:z.array(sentence).max(FUNASR_LIMITS.sentences),
   recognitionChunks:z.array(z.object({vadIndex:z.number().int().min(0).max(FUNASR_LIMITS.vad-1),text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes),
     tokens:z.array(z.object({startMs:ms,endMs:ms,text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes)}).strict()).max(FUNASR_LIMITS.sentences).optional(),

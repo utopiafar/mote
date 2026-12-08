@@ -146,7 +146,7 @@ def _child(connection, directory, settings, request, started_at):
                 for role in models:
                     with runtime.component(role, Path(settings['model_root']) / role):
                         pass
-                identity = {'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+                identity = {'sdkVersion': contract.SDK_VERSION,
                             **contract.PINS, 'settingsFingerprint': getattr(runtime, 'settings_fingerprint', engine.SETTINGS_FINGERPRINT),
                             'models': models, 'dependencies': runtime.versions,
                             'backend': settings['backend'], 'threads': settings['threads']}

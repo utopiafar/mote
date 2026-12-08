@@ -46,10 +46,8 @@ ASSETS = (
     ('tokenizer_config.json', 8923, 'a6509924ff6f5ce70752da8a6dfa056154744147faa3a8f1f3614168c2656789'),
     ('vocab.json', 3383407, '87a257b04b17642a0688c98cd1df89c398bda4fee532d6f88b38a659ecb4ac8d'),
 )
-ENGINE_PINS = {'mlx-vlm': '0.7.12', 'mlx': '0.32.4', 'mlx-metal': '0.32.4',
-               'transformers': '5.22.2', 'tokenizers': '0.23.3', 'pillow': '13.0.0',
-               'numpy': '2.4.6', 'huggingface-hub': '2.4.0', 'safetensors': '0.8.0',
-               'jinja2': '3.1.6', 'sentencepiece': '0.2.3'}
+REQUIRED_PACKAGES = ('mlx-vlm', 'mlx', 'mlx-metal', 'transformers', 'tokenizers',
+                     'pillow', 'numpy', 'huggingface-hub', 'safetensors')
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -384,16 +382,19 @@ class MlxEngine:
     def __init__(self, root, temporary):
         self.root, self.temporary = Path(root), Path(temporary)
         self.model = self.processor = None
+        self.mlx_vlm_version = 'unknown'
 
     def load(self):
         verify_assets(self.root, ASSETS)
         import platform
         require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'worker_unavailable')
-        for package, version in ENGINE_PINS.items():
+        versions = {}
+        for package in REQUIRED_PACKAGES:
             try:
-                require(importlib.metadata.version(package) == version, 'worker_unavailable')
+                versions[package] = importlib.metadata.version(package)
             except importlib.metadata.PackageNotFoundError as error:
                 raise VlmError('worker_unavailable') from error
+        self.mlx_vlm_version = versions['mlx-vlm']
         # A private snapshot exposes ONLY pinned files to loaders. Extra remote
         # Python, processor configs or unlisted weights in an imported directory
         # cannot affect inference. Hardlinks keep large immutable shards cheap.
@@ -415,7 +416,7 @@ class MlxEngine:
                                           local_files_only=True, trust_remote_code=False)
         self.config = load_config(snapshot)
         return {'id': MODEL_ID, 'quantization': '4bit', 'revision': MODEL_REVISION, 'engine': 'mlx',
-                'engineVersion': 'mlx-vlm/0.7.12 mlx/0.32.4', 'promptVersion': PROMPT_VERSION}
+                'engineVersion': f"mlx-vlm/{versions['mlx-vlm']} mlx/{versions['mlx']}", 'promptVersion': PROMPT_VERSION}
 
     def infer(self, request):
         from mlx_vlm import stream_generate
@@ -433,7 +434,7 @@ class MlxEngine:
             grid = find_closest_aspect_ratio(image.width/image.height, sorted(ratios, key=lambda r: r[0]*r[1]),
                                              image.width, image.height, processor.size)
             normalization = {**geometry.record(), 'colorConversion': 'RGB',
-                             'processor': 'internvl-dynamic-bicubic@mlx-vlm-0.7.12',
+                             'processor': f'internvl-dynamic-bicubic@mlx-vlm-{self.mlx_vlm_version}',
                              'grid': list(grid), 'tileSize': processor.size,
                              'resizedSize': [grid[0]*processor.size, grid[1]*processor.size],
                              'thumbnail': processor.dynamic_use_thumbnail and grid[0]*grid[1] > 1}

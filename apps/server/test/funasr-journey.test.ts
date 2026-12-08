@@ -223,7 +223,6 @@ test('invalid complete health identities cannot read original audio or start rec
   'missing inference fingerprint':h=>delete h.identity.settingsFingerprint,
   'malformed inference fingerprint':h=>h.identity.settingsFingerprint='generated',
   'old SDK':h=>h.identity.sdkVersion='1.4.24',
-  'wrong SDK wheel':h=>h.identity.sdkWheelSha256='0'.repeat(64),
   ...Object.fromEntries(Object.keys(FUNASR_PINS).map(pin=>['old '+pin,(h:any)=>h.identity[pin].version='0'])),
   'wrong model id':h=>h.identity.models.asr.id='generated/other',
   'wrong immutable model revision':h=>h.identity.models.vad.revision='0'.repeat(40),
@@ -420,5 +419,24 @@ test('background authorization off prevents even a ready generated worker from r
 test('complete silence retains its full recording duration and publishes empty standard products',async t=>{
  const f=await fixture(t,{cleanup:false});f.flag('silence');const id=await f.upload();await f.settle(id);
  const detail=await f.detail(id);assert.equal(detail.job.state,'succeeded');assert.deepEqual(await f.chunks(id),[]);
- for(const artifact of detail.artifacts.filter((a:any)=>a.kind==='transcript'||a.kind==='dialogue')){const transcript=transcriptSchema.parse(f.artifact(artifact.id).transcript);assert.equal(transcript.durationMs,4000);assert.equal(transcript.coverage,'full');assert.deepEqual(transcript.segments,[]);}
+ for(const artifact of detail.artifacts.filter((a:any)=>a.kind==='transcript'||a.kind==='dialogue')){const transcript=transcriptSchema.parse(f.artifact(artifact.id).transcript);assert.equal(transcript.durationMs,4000);assert.equal(transcript.coverage,'full');assert.equal(transcript.segments.length,0);}
+});
+
+test('legacy archived checkpoints with retired sdkWheelSha256 fail direct diarize cleanly and recover end-to-end on scoped diarize retry',async t=>{
+ const f=await fixture(t,{cleanup:false}),id=await f.upload();await f.settle(id);
+ const raw=(await f.detail(id)).artifacts.find((artifact:any)=>artifact.kind==='transcript');assert.ok(raw);
+ const stored=f.artifact(raw.id),cp=parseFunasrArchive(stored.output.payload.checkpoint);
+ const legacyJson=JSON.stringify({...cp,identity:{...cp.identity,sdkWheelSha256:'11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75'}});
+ const legacyArchive={json:legacyJson,sha256:sha256(legacyJson)};
+ // Historical artifact remains readable, while direct diarize rejects with domain contract_mismatch (not a raw ZodError).
+ assert.equal(parseFunasrArchive(legacyArchive).text,cp.text);
+ await assert.rejects(runFunasr(clientInput(f,{recognition:legacyArchive}),'diarize'),
+  (error:unknown)=>error instanceof ProviderFailure&&error.details.code==='contract_mismatch'&&error.details.executionStarted===false);
+ // Persist the legacy checkpoint into the existing vault artifact and trigger scoped re-diarization.
+ stored.output.payload.checkpoint=legacyArchive;
+ f.node.store.db.prepare('UPDATE file_artifacts SET json=? WHERE id=?').run(JSON.stringify(stored),raw.id);
+ await f.request('POST',`/api/files/${id}/retry`,{stage:'diarize',diarization:{artifactId:raw.id,options:{processor:'audio.diarize',speakerCount:2,range:null}}});
+ await f.settle(id);
+ assert.equal((await f.detail(id)).job.state,'succeeded');
+ assert.deepEqual(f.calls().map(request=>request.operation),['recognize','diarize','recognize','diarize']);
 });

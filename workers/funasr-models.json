@@ -52,12 +52,6 @@
         "name": "multilingual.tiktoken",
         "size": 907395,
         "sha256": "747979631e813193436aabcff7c1c235d37de8097b71c563ec8b63b7a515c718"
-      },
-      {
-        "name": "funasr-1.4.25-py3-none-any.whl",
-        "size": 1015440,
-        "sha256": "11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75",
-        "url": "https://files.pythonhosted.org/packages/14/b4/797868730158cafc9c715d61ecffb94c28a3bc59b822bd77a584f264ffde/funasr-1.4.25-py3-none-any.whl"
       }
     ]
   },
@@ -65,11 +59,6 @@
     "revision": "f9a8b8274674755d925277e27063869038d41515",
     "license": "Apache-2.0",
     "files": [
-      {
-        "name": "README.md",
-        "size": 11567,
-        "sha256": "42377011603a186fc2bae41a5cc5e548ebf98d8ec307bbae9dd405f82567f543"
-      },
       {
         "name": "am.mvn",
         "size": 8040,
@@ -97,11 +86,6 @@
     "license": "Apache-2.0",
     "files": [
       {
-        "name": "README.md",
-        "size": 6732,
-        "sha256": "85e7f149c9d5910da9dbdd4ab5206e33db85e9763107d439a09ef40b004e2f4c"
-      },
-      {
         "name": "campplus_cn_common.bin",
         "size": 28036335,
         "sha256": "3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8"
@@ -122,11 +106,6 @@
     "revision": "45ab6961ad58a973ce7785401b4e93a0aab907a3",
     "license": "Apache-2.0",
     "files": [
-      {
-        "name": "README.md",
-        "size": 11561,
-        "sha256": "d1f2f3c30db716fb995208608d4305b045f6ef7b7b46a84e7e2d200160df50e0"
-      },
       {
         "name": "config.yaml",
         "size": 812,

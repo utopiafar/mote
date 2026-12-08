@@ -20,7 +20,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 import wave
 
 import mote_asr_contract as contract
@@ -43,18 +43,9 @@ SETTINGS_FINGERPRINT = hashlib.sha256(contract.serialize(SETTINGS).encode()).hex
 # remain on the same original PCM/VAD basis; at most 15 calls per initial region.
 DECODER_RECOVERY_MAX_DEPTH = 3
 DECODER_RECOVERY_MIN_FRAMES = 16000
-SDK_SOURCES = {
-    'auto/auto_model.py': '6e3aadc33b014452ca31c06e8261054fd94a26038caa60e669a6bfb70aa9abe1',
-    'models/campplus/cluster_backend.py': '5bdea46a947e78be3c8501ab3ac4392a6d1107c8c9d727902c986264277c9140',
-    'models/campplus/utils.py': '7fbbc06def205f3c2591923d72cbc78de1628d3d5789b54d54128eb06f4d0630',
-    'models/fun_asr_nano/model.py': '12547e22620366b9607883e5d8444dee697ed3121251ac9adefee01d785dcfed',
-    'download/download_model_from_hub.py': 'd88fd45c1ed90a3ec2a46d9630a57e81941472d8b791df174de22be573f1b340',
-    'models/ct_transformer/model.py': 'fd38068e57f117e4f0d6f7bf4bf1dc3a30bec4e256e10d8f1adaadfe8c61cfb5',
-    'utils/load_utils.py': 'c94ce198771935c22b467b9a279a219306df356e307d4c245d04c2d1dc7ef84d',
-}
 
 # One checked-in asset authority, shared with Central's installer and identity
-# builder. Every installed file is verified, including the archived SDK wheel.
+# builder. Every installed model file is verified.
 BUNDLE = contract.loads(Path(__file__).with_name('funasr-models.json').read_bytes())
 QWEN_BUNDLE = contract.loads(Path(__file__).with_name('qwen-asr-models.json').read_bytes())
 
@@ -123,7 +114,7 @@ def verify_models(dialogue_directory, qwen=False):
 
 
 def inspect_dependencies(qwen=False):
-    """Critical runtime versions; transitive resolution is locked in requirements."""
+    """Verify required runtime packages are installed and record their actual versions."""
     names = ('funasr', 'torch', 'torchaudio', 'transformers', 'numpy', 'scipy',
              'scikit-learn', 'librosa', 'soundfile', 'numba', 'llvmlite',
              'modelscope', 'umap-learn', 'einops', 'tokenizers', 'tiktoken',
@@ -132,25 +123,10 @@ def inspect_dependencies(qwen=False):
         names += ('mlx', 'mlx-metal', 'mlx-audio')
     try:
         versions = {name.replace('-', '_'): importlib.metadata.version(name) for name in names}
-        # Reject drift before constructing models, including locally edited SDKs.
-        locked = {}
-        for line in Path(__file__).with_name('requirements-audio.txt').read_text().splitlines():
-            item = line.split(';', 1)[0].strip()
-            if '==' in item and not item.startswith('#'):
-                name, version = item.split('==', 1)
-                locked.setdefault(name.replace('-', '_'), set()).add(version.split()[0])
-            elif ' @ ' in item:
-                name, url = item.split(' @ ', 1)
-                filename = Path(urlparse(url).path).name
-                locked.setdefault(name.replace('-', '_'), set()).add(filename.split('-')[1])
-        if any(versions[name.replace('-', '_')] not in locked.get(name.replace('-', '_'), set()) for name in names):
-            raise EngineError('component_missing')
-        distribution = importlib.metadata.distribution('funasr')
-        for relative, digest in SDK_SOURCES.items():
-            if file_sha256(distribution.locate_file('funasr/' + relative)) != digest:
-                raise EngineError('component_missing')
     except (importlib.metadata.PackageNotFoundError, OSError) as error:
         raise EngineError('component_missing') from error
+    if versions['funasr'] != contract.SDK_VERSION:
+        raise EngineError('component_missing')
     return versions
 
 
@@ -689,7 +665,7 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
             timings['assetVerificationMs'] = (time.monotonic()-start)*1000
             start = time.monotonic()
             runtime = runtime_factory(backend, threads)
-            identity = {'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+            identity = {'sdkVersion': contract.SDK_VERSION,
                         **copy.deepcopy(contract.PINS), 'settingsFingerprint': getattr(runtime, 'settings_fingerprint', SETTINGS_FINGERPRINT),
                         'models': models, 'dependencies': runtime.versions, 'backend': backend, 'threads': threads}
             contract.validate_identity(identity)

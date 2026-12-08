@@ -163,7 +163,7 @@ def generated_engine(frames=64000, qwen=False):
         mlx_models = {role: bundle[role] for role in ('asr', 'aligner')} if qwen else engine.QWEN_BUNDLE
         backend = 'mps' if qwen else 'cpu'
         with patch.object(engine, 'BUNDLE', bundle), patch.object(engine, 'QWEN_BUNDLE', mlx_models):
-            identity = {'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+            identity = {'sdkVersion': contract.SDK_VERSION,
                         **copy.deepcopy(contract.PINS), 'settingsFingerprint': engine.SETTINGS_FINGERPRINT,
                         'models': engine.verify_models(models, qwen), 'dependencies': GeneratedRuntime.versions,
                         'backend': backend, 'threads': 2}
@@ -923,7 +923,7 @@ class MappingAndRuntime(unittest.TestCase):
     def test_manifest_has_all_local_components_and_immutable_download_identities(self):
         manifest = engine.asset_manifest()
         self.assertEqual(set(manifest), set(contract.MODEL_IDS))
-        self.assertEqual(sum(len(m['files']) for m in manifest.values()), 27)
+        self.assertEqual(sum(len(m['files']) for m in manifest.values()), 23)
         for role, data in manifest.items():
             self.assertEqual(data['directory'], 'dialogue/'+role)
             self.assertEqual(data['id'], contract.MODEL_IDS[role])
@@ -931,45 +931,28 @@ class MappingAndRuntime(unittest.TestCase):
             self.assertEqual(data['license'], 'Apache-2.0')
             self.assertEqual(data['manifestSha256'], hashlib.sha256(contract.serialize(engine.component_manifest(role)).encode()).hexdigest())
             for item in data['files']:
-                if item['name'].endswith('.whl'):
-                    self.assertEqual(item['sha256'], contract.SDK_WHEEL_SHA256)
-                    self.assertEqual(item['size'], 1015440)
-                    self.assertIn('/funasr-'+contract.SDK_VERSION+'-', item['url'])
-                else:
-                    self.assertIn(data['revision'], item['url'])
+                self.assertFalse(item['name'].endswith('.whl'))
+                self.assertNotEqual(item['name'], 'README.md')
+                self.assertIn(data['revision'], item['url'])
                 self.assertGreater(item['size'], 0)
                 self.assertRegex(item['sha256'], '^[a-f0-9]{64}$')
                 self.assertNotIn('..', Path(item['name']).parts)
         self.assertIn('Qwen3-0.6B/tokenizer.json', [f['name'] for f in manifest['asr']['files']])
         self.assertIn('jieba_usr_dict', [f['name'] for f in manifest['punctuation']['files']])
 
-    def test_installed_dependencies_and_sdk_source_must_match_the_lock(self):
-        names = {}
-        for line in Path(engine.__file__).with_name('requirements-audio.txt').read_text().splitlines():
-            item = line.split(';', 1)[0].strip()
-            if '==' in item and not item.startswith('#'):
-                name, version = item.split('==', 1)
-                names[name] = version
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            code = root/'funasr'/'generated.py'
-            code.parent.mkdir()
-            # Several hashing chunks: a same-size edit after the first MiB
-            # must still reject an installed SDK with the right version label.
-            code.write_bytes(b'# generated inert SDK file\n'*50000)
-            expected = {'generated.py': hashlib.sha256(code.read_bytes()).hexdigest()}
-            distribution = SimpleNamespace(locate_file=lambda relative: root/relative)
-            with patch.object(engine, 'SDK_SOURCES', expected), patch.object(engine.importlib.metadata, 'version', side_effect=names.__getitem__), patch.object(engine.importlib.metadata, 'distribution', return_value=distribution):
-                versions = engine.inspect_dependencies()
-                self.assertEqual(versions['torch'], '2.8.0+cpu')
-                with code.open('r+b') as edited:
-                    edited.seek(-1, 2)
-                    edited.write(b'!')
-                with self.assertRaisesRegex(engine.EngineError, 'component_missing'):
-                    engine.inspect_dependencies()
-            with patch.object(engine.importlib.metadata, 'version', side_effect=engine.importlib.metadata.PackageNotFoundError):
-                with self.assertRaisesRegex(engine.EngineError, 'component_missing'):
-                    engine.inspect_dependencies()
+    def test_installed_dependencies_require_expected_sdk_and_packages(self):
+        installed = lambda name: contract.SDK_VERSION if name == 'funasr' else '9.9.9'
+        with patch.object(engine.importlib.metadata, 'version', side_effect=installed):
+            versions = engine.inspect_dependencies()
+            self.assertEqual(versions['funasr'], contract.SDK_VERSION)
+            self.assertEqual(versions['torch'], '9.9.9')
+        wrong_sdk = lambda name: '0.0.1' if name == 'funasr' else '9.9.9'
+        with patch.object(engine.importlib.metadata, 'version', side_effect=wrong_sdk):
+            with self.assertRaisesRegex(engine.EngineError, 'component_missing'):
+                engine.inspect_dependencies()
+        with patch.object(engine.importlib.metadata, 'version', side_effect=engine.importlib.metadata.PackageNotFoundError):
+            with self.assertRaisesRegex(engine.EngineError, 'component_missing'):
+                engine.inspect_dependencies()
 
 
 if __name__ == '__main__':

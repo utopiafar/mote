@@ -19,7 +19,7 @@ def sha(value):
 
 
 def generated_identity():
-    return {'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+    return {'sdkVersion': contract.SDK_VERSION,
             **copy.deepcopy(contract.PINS), 'settingsFingerprint': sha('generated extract settings'),
             'models': {role: {'id': model, 'revision': sha('generated revision '+role),
                               'manifestSha256': sha('generated manifest '+role)}
@@ -108,7 +108,7 @@ def generated_bundle():
     ctc_response = contract.recognize_to_checkpoint(request, source, request['identity'], {'value': [[0, 1000]]},
         ctc_native, [{'text': '甲乙', 'tokens': [
             {'text': '甲', 'startMs': 100, 'endMs': 200}, {'text': '乙', 'startMs': 700, 'endMs': 900}]}])
-    return {'protocol': contract.PROTOCOL, 'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+    return {'protocol': contract.PROTOCOL, 'sdkVersion': contract.SDK_VERSION,
             'pins': contract.PINS, 'limits': contract.LIMITS, 'modelIds': contract.MODEL_IDS,
             'request': request, 'source': source, 'native': native, 'response': response,
             'diarizeRequest': diarize_request, 'diarizeResponse': diarize_response, 'empty': empty, 'ctcResponse': ctc_response,

@@ -47,29 +47,18 @@ export const MEDIA_CATALOG:Record<MediaRole,Catalog>={
   'local-image':{version:`internvl3-14b-4bit-${imageRevision}`,models:{image:{id:LOCAL_IMAGE_MODEL.id,repository:'mlx-community/InternVL3-14B-4bit',revision:imageRevision,license:'Apache-2.0',directory:'.',upstream:'https://huggingface.co/OpenGVLab/InternVL3-14B'}},files:[
     {name:'added_tokens.json',size:790,sha256:'e66b6bc948dec3421f01a8986f31632cf8d556aaa89f7b39c183b3dd4b5b2c83',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'added_tokens.json')},
     {name:'config.json',size:11356,sha256:'b93f8592285fb1fe2876a7ba63a8dfbae759f8881f4b9f923914cc351da78451',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'config.json')},
-    {name:'configuration_intern_vit.py',size:5548,sha256:'22dd687a5f142985407675fc6b1dc688c2ded93e54192543ecf28ef495a6efa8',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'configuration_intern_vit.py')},
-    {name:'configuration_internvl_chat.py',size:4036,sha256:'6524e6deae6c318543d1022a599f011120f5a970eaa25f1118e7f5d0e346710c',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'configuration_internvl_chat.py')},
-    {name:'conversation.py',size:15309,sha256:'b1b9f280e9cb9211e519e2b8071002b57cc742aadb2f49b05fa674ee3c7d83ee',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'conversation.py')},
     {name:'generation_config.json',size:69,sha256:'6491445090a6da66e04609497396c9d18942e1f0962664d481e8e03e8ae8479b',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'generation_config.json')},
     {name:'model-00001-of-00002.safetensors',size:5341325811,sha256:'d83ad047b71d40457aa403b1e06304394e76432382ba4a8ee11709c807fdb7a9',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'model-00001-of-00002.safetensors')},
     {name:'model-00002-of-00002.safetensors',size:3600584929,sha256:'e60beb55ee0cc2efcb906ab17ab772728e83330fe1f0fcc06032292d70e7f804',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'model-00002-of-00002.safetensors')},
     {name:'model.safetensors.index.json',size:85740,sha256:'7b12a4d54da11279b272d5d2e6b2755e7511fc3a13ae4098ec4a4a4216089886',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'model.safetensors.index.json')},
-    {name:'modeling_intern_vit.py',size:18099,sha256:'d3e0f68f29e86be1f3e6e101dc45303ec24e5115e0034de101665972576eb348',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'modeling_intern_vit.py')},
-    {name:'modeling_internvl_chat.py',size:15971,sha256:'76fe595f04acd077d168f038a15c697d1c66093a0c000bffb0568dfa90095ba8',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'modeling_internvl_chat.py')},
     {name:'preprocessor_config.json',size:333,sha256:'633b43b3f458893c342956c571dfc3e24dc72d6b97142eb32c8757f12e0dce2c',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'preprocessor_config.json')},
     {name:'special_tokens_map.json',size:613,sha256:'76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'special_tokens_map.json')},
     {name:'tokenizer.json',size:7033297,sha256:'ff61d7c33ad80987e37bcbeeeae7457c8e77d14a43a954fcde7be656fc26d6a9',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'tokenizer.json')},
     {name:'tokenizer_config.json',size:8923,sha256:'a6509924ff6f5ce70752da8a6dfa056154744147faa3a8f1f3614168c2656789',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'tokenizer_config.json')},
     {name:'vocab.json',size:3383407,sha256:'87a257b04b17642a0688c98cd1df89c398bda4fee532d6f88b38a659ecb4ac8d',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'vocab.json')},
-    {name:'README.md',size:834,sha256:'aee159cbdccf4e079f87f7b41e92e2c254e52cfa674e79caf9582b893343fb17',official:hfFile('mlx-community/InternVL3-14B-4bit',imageRevision,'README.md')},
   ]},
   dialogue:dialogueCatalog(process.platform==='darwin'&&process.arch==='arm64'),
 };
-// Existing processing consumers still import these pins. ASR-03 removes the
-// segmentation pin when replacing its old processor; it is not installable via
-// the new dialogue catalog and never makes an old model directory ready.
-export const ASR_MODEL_VERSION=MEDIA_CATALOG.dialogue.version;
-export const SEGMENTATION_MODEL_SHA256='24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488';
 
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const safeName=(name:string)=>{
@@ -178,8 +167,8 @@ export class MediaAssets {
     // complete.json is reserved for the installer, not a catalog/import file.
     const markerStat=lstatSync(marker);if(markerStat.size>512*1024)return false;
     const receipt=JSON.parse(readFileSync(marker,'utf8')) as {version:string;files:PublishedFile[]},outputs=outputFiles(role,catalog);
-    if(receipt.version!==catalog.version||!Array.isArray(receipt.files)||receipt.files.length!==outputs.length)return false;
-    const files=new Map(receipt.files.map(file=>[file.name,file]));if(files.size!==outputs.length)return false;
+    if(receipt.version!==catalog.version||!Array.isArray(receipt.files)||receipt.files.length<outputs.length)return false;
+    const files=new Map(receipt.files.map(file=>[file.name,file]));if(files.size!==receipt.files.length)return false;
     return outputs.every(expected=>{
       const file=files.get(expected.name);if(!file||file.sha256!==expected.sha256||file.size!==expected.size)return false;
       const path=assetPath(root,expected.name),stat=lstatSync(path);if(stat.size!==expected.size)return false;

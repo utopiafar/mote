@@ -95,7 +95,7 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
               'sampleCount': len(pcm)//2, 'durationMs': len(pcm)/32, 'timeline': 'original'}
     # The loaded inference identity is independent of the host's connection and
     # task settings, just as in the production engine. Never echo request facts.
-    actual = {'sdkVersion': contract.SDK_VERSION, 'sdkWheelSha256': contract.SDK_WHEEL_SHA256,
+    actual = {'sdkVersion': contract.SDK_VERSION,
               **contract.PINS, 'models': verify_models(dialogue_directory), 'dependencies': VERSIONS,
               'backend': backend, 'threads': threads, 'settingsFingerprint': SETTINGS_FINGERPRINT}
     if actual != request['identity']:

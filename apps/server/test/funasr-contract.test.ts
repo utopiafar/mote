@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {diarizationSchema,transcriptSchema} from '@mote/shared';
 import {FileOutputRegistry} from '../src/file-recipes.js';
-import {FUNASR_PROTOCOL,FUNASR_SDK_VERSION,FUNASR_SDK_WHEEL_SHA256,FUNASR_PINS,FUNASR_MODEL_IDS,FUNASR_LIMITS,FUNASR_FAILURES,
+import {FUNASR_PROTOCOL,FUNASR_SDK_VERSION,FUNASR_PINS,FUNASR_MODEL_IDS,FUNASR_LIMITS,FUNASR_FAILURES,
   parseFunasrArchive,parseFunasrRequest,parseFunasrResponse,projectFunasrDiarization,projectFunasrDialogue,
   funasrTranscriptOutput,funasrDialogueOutput,type FunasrSuccess,type FunasrCheckpoint,type FunasrArchive,type FunasrRequest} from '../src/funasr-contract.js';
 
@@ -29,7 +29,7 @@ const changed=(mutate:(cp:FunasrCheckpoint)=>void)=>{const cp=structuredClone(ch
 
 test('production Python bytes decode through FileOutputRegistry and retain raw text, every sentence and exact millisecond boundaries',()=>{
   assert.equal(bundle.protocol,FUNASR_PROTOCOL);assert.equal(bundle.sdkVersion,FUNASR_SDK_VERSION);
-  assert.equal(bundle.sdkWheelSha256,FUNASR_SDK_WHEEL_SHA256);assert.deepEqual(bundle.pins,FUNASR_PINS);
+  assert.deepEqual(bundle.pins,FUNASR_PINS);
   assert.deepEqual(bundle.modelIds,FUNASR_MODEL_IDS);assert.deepEqual(bundle.limits,FUNASR_LIMITS);
   const outputs=new FileOutputRegistry();outputs.register(funasrTranscriptOutput);
   const decoded=outputs.decode(funasrTranscriptOutput,JSON.parse(bundle.response));
@@ -121,6 +121,10 @@ test('archived bytes, audio digest, model revision, dependency versions and sett
     assert.throws(()=>parseFunasrArchive(changed(cp=>{(cp.identity[pin].version as string)='0';})),/Invalid literal/);
   assert.throws(()=>parseFunasrArchive(changed(cp=>{(cp.identity.sdkVersion as string)='1.4.24';})),/Invalid literal/);
   assert.throws(()=>parseFunasrRequest({...bundle.request,protocol:'mote.funasr/0'}));
+  // Legacy archived checkpoints written with sdkWheelSha256 remain readable without expected wire identity.
+  const legacy=changed(cp=>{cp.identity={...cp.identity,sdkWheelSha256:hash('legacy-wheel')};});
+  assert.equal(parseFunasrArchive(legacy).text,checkpoint.text);
+  assert.throws(()=>parseFunasrArchive(legacy,request),/identity mismatch/);
 });
 
 test('a re-diarization response must reference exactly the saved checkpoint and requested count options',()=>{
