@@ -27,40 +27,49 @@ export function createAssistantActions(...args:ConstructorParameters<typeof Assi
 export class AssistantActions {
  constructor(private store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
   private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){
-  const retire=(taskId:string)=>`UPDATE action_proposals SET json=json_remove(json_set(json,'$.evidence',json('[]'),'$.uncertainty','',
-     '$.event',json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}'),
-     '$.version',json_extract(json,'$.version')+1,
-     '$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed') THEN 'stale' ELSE json_extract(json,'$.status') END),'$.message')
-    WHERE id IN (SELECT object_id FROM assistant_action_links WHERE task_id=${taskId} AND kind!='todo.create');
-    UPDATE todos SET version=version+1,json=json_set(json,'$.title','待办','$.description','','$.dueAt',NULL,'$.evidenceIds',json('[]'),'$.version',version+1)
+  const retireProposals=(taskId:string)=>`UPDATE action_proposals SET json=CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
+     THEN json_remove(json_set(json,'$.evidence',json('[]'),'$.uncertainty','',
+       '$.event',json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}'),
+       '$.version',json_extract(json,'$.version')+1,
+       '$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed') THEN 'stale' ELSE json_extract(json,'$.status') END),'$.message')
+     ELSE json_set(json,'$.evidence',json('[]'),'$.uncertainty','','$.version',json_extract(json,'$.version')+1)
+     END
+    WHERE id IN (SELECT object_id FROM assistant_action_links WHERE task_id=${taskId} AND kind!='todo.create');`;
+  const retireTodos=(taskId:string)=>`UPDATE todos SET version=version+1,json=json_set(json,'$.title','待办','$.description','','$.dueAt',NULL,'$.evidenceIds',json('[]'),'$.version',version+1)
     WHERE id IN (SELECT object_id FROM assistant_action_links WHERE task_id=${taskId} AND kind='todo.create');`;
   store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_action_links(
    task_id TEXT NOT NULL REFERENCES task_records(id) ON DELETE CASCADE,draft_index INTEGER NOT NULL,
    matter_id TEXT,kind TEXT NOT NULL,object_id TEXT NOT NULL UNIQUE,command_hash TEXT NOT NULL,
    PRIMARY KEY(task_id,draft_index));
    CREATE INDEX IF NOT EXISTS assistant_action_links_matter ON assistant_action_links(matter_id,task_id);
-   CREATE TRIGGER IF NOT EXISTS assistant_action_task_retired AFTER UPDATE OF state ON task_records
+   DROP TRIGGER IF EXISTS assistant_action_task_retired;
+   CREATE TRIGGER assistant_action_task_retired AFTER UPDATE OF state ON task_records
    WHEN new.state IN ('stale','cancelled') AND old.state!=new.state BEGIN
-    ${retire('new.id')}
+    ${retireProposals('new.id')}
    END;
-   CREATE TRIGGER IF NOT EXISTS assistant_action_task_deleted BEFORE DELETE ON task_records BEGIN ${retire('old.id')} END;`);
+   DROP TRIGGER IF EXISTS assistant_action_task_deleted;
+   CREATE TRIGGER assistant_action_task_deleted BEFORE DELETE ON task_records BEGIN
+    ${retireProposals('old.id')}
+    ${retireTodos('old.id')}
+   END;`);
   store.registerStorage('assistant-action-links',{assistant_action_links:'length(CAST(task_id AS BLOB))+coalesce(length(CAST(matter_id AS BLOB)),0)+length(CAST(object_id AS BLOB))+length(CAST(command_hash AS BLOB))+128'});
  }
  current(id:string){
   const link=this.store.db.prepare("SELECT task_id FROM assistant_action_links WHERE object_id=? AND kind!='todo.create'").get(id);
   if(!link)return true;
-  const taskId=String(link.task_id);if(!this.tasks.actionCurrent(taskId))return false;
   const row=this.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id);
   if(!row)return false;
   const action=JSON.parse(String(row.json)) as ReturnType<Actions['get']>;
   if(!['proposed','approved'].includes(action.status))return true;
+  const taskId=String(link.task_id);if(!this.tasks.actionCurrent(taskId))return false;
   const ids=this.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=?').all(taskId).map(row=>String(row.evidence_id));
   const records=this.actions.read(ids).filter(record=>record.provenance?.layer!=='derived');
   return Boolean(action.target&&this.managed.proposalGranted(action.kind,action.target,records));
  }
- currentTodo(id:string){
-  const link=this.store.db.prepare("SELECT task_id FROM assistant_action_links WHERE object_id=? AND kind='todo.create'").get(id);
-  return !link||this.tasks.actionCurrent(String(link.task_id));
+ currentTodo(_id:string){
+  // User-created local Todos remain owned by the user; reading them never retires
+  // the originating assistant task or hides/erases the Todo.
+  return true;
  }
  private targets(source:ReturnType<AssistantTasks['actionSource']>,kind:'calendar.create'|'message.send'){
   const choices=[...this.actions.connectorTargets(),...this.actions.targets().flatMap(device=>device.calendars.map(calendar=>({name:device.deviceName+' · '+calendar.title,target:{deviceId:device.deviceId,calendarId:calendar.id} as ActionProposalTarget})))];

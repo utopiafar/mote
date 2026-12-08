@@ -27,10 +27,10 @@ export class OwnerQuestions {
   const db=store.db;
   installSchemaPlan(db,[ownerQuestionsSchemaInstallation]);
   retireLegacyOwnerQuestionSurfaces(store);
-  const retire=(id:string)=>`UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='obsolete' AND id IN (SELECT question_id FROM owner_question_dependencies WHERE evidence_id=${id});`;
+  const retire=(id:string,pendingOnly=false)=>`UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${pendingOnly?"json_extract(json,'$.state') IN ('open','deferred')":"json_extract(json,'$.state')!='obsolete'"} AND id IN (SELECT question_id FROM owner_question_dependencies WHERE evidence_id=${id});`;
   db.exec(`CREATE TRIGGER IF NOT EXISTS owner_question_original_deleted BEFORE DELETE ON captures BEGIN ${retire('old.id')} END;`);
   for(const [table,event,condition] of [['file_chunks','BEFORE DELETE',''],['material_evidence','AFTER UPDATE OF invalidated',' WHEN new.invalidated=1']] as const){
-   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))db.exec(`CREATE TRIGGER IF NOT EXISTS owner_question_${table}_retired ${event} ON ${table}${condition} BEGIN ${retire(table==='material_evidence'?'new.id':'old.id')} END;`);
+   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))db.exec(`DROP TRIGGER IF EXISTS owner_question_${table}_retired; CREATE TRIGGER owner_question_${table}_retired ${event} ON ${table}${condition} BEGIN ${retire(table==='material_evidence'?'new.id':'old.id',table==='material_evidence')} END;`);
   }
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_heads'").get())db.exec(`CREATE TRIGGER IF NOT EXISTS owner_question_material_deleted BEFORE DELETE ON material_heads BEGIN
    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='obsolete' AND json_extract(json,'$.materialId')=old.id;

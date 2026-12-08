@@ -285,7 +285,7 @@ export class AssistantCards {
   this.store.db.prepare('UPDATE assistant_cards SET matter_id=?,current_version=?,state=?,revision=revision+1,updated_at=? WHERE id=?').run(matterId,version,state,at,id);
  }
  private writeReadAt(id:string,readAt:string|null,at:string){
-  this.store.db.prepare('UPDATE assistant_cards SET read_at=?,revision=revision+1,updated_at=? WHERE id=?').run(readAt,at,id);
+  this.store.db.prepare('UPDATE assistant_cards SET read_at=?,updated_at=? WHERE id=?').run(readAt,at,id);
  }
  private versionHistory(id:string,before:number,batch:number){
   return this.store.db.prepare('SELECT * FROM assistant_card_versions WHERE card_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,batch) as VersionRow[];

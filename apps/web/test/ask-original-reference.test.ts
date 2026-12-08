@@ -49,7 +49,9 @@ test('Discovery follow-up reads the exact immutable report and all current origi
  const paths:string[]=[],api={request:async(path:string)=>{paths.push(path);const response=await node.app.inject({url:path,headers});if(response.statusCode!==200)throw Error('Unavailable current original or report');return response.json();}} as Api;
  assert.deepEqual(await verifiedOriginals(api,{kind:'insight',id:runId},new AbortController().signal),{ids,title:'发现'});assert.deepEqual(paths,['/api/insights/'+runId,...ids.map(id=>'/api/capture-browser/'+id)]);
  const removed=await node.app.inject({method:'DELETE',url:'/api/notes/'+ids[0],headers});assert.equal(removed.statusCode,200);paths.length=0;
- await assert.rejects(verifiedOriginals(api,{kind:'insight',id:runId},new AbortController().signal));assert.deepEqual(paths,['/api/insights/'+runId],'An invalidated report never falls back to another capture or an available evidence subset');
+ await assert.rejects(verifiedOriginals(api,{kind:'insight',id:runId},new AbortController().signal));assert.deepEqual(paths,['/api/insights/'+runId,...ids.map(id=>'/api/capture-browser/'+id)],'ordinary delete keeps the historical report readable while refusing a partial original subset');
+ node.store.invalidateMemoryEvidence(ids[0],true,false);paths.length=0;
+ await assert.rejects(verifiedOriginals(api,{kind:'insight',id:runId},new AbortController().signal));assert.deepEqual(paths,['/api/insights/'+runId],'explicit privacy erasure removes the citing report before original lookup');
 });
 
 test('Discovery follow-up refuses incomplete or oversized citation references without silently narrowing them',async()=>{

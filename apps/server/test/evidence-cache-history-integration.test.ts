@@ -30,7 +30,7 @@ async function fixture(t:any){
  return {get node(){return node;},original,artifactId,save,request,conversationId:saved.body.conversationId as string,seen,calls:()=>calls,setIds:(value:string[])=>{ids=value;},setHook:(value?:()=>void)=>{hook=value;},async restart(){await node.app.close();node=await buildApp(config(directory),{backgroundWorker:false,agent});base=await node.app.listen({host:'127.0.0.1',port:0});}};
 }
 
-for(const operation of ['replacement','eviction','parent-cascade'] as const)test(`context ${operation} preserves historical HTTP answers, revokes snapshots and summaries, and retains submitted dialogue on ordinary original deletion`,async t=>{
+for(const operation of ['replacement','eviction','parent-cascade'] as const)test(`context ${operation} preserves historical HTTP answers and committed working summaries, revokes snapshots, and retains submitted dialogue on ordinary original deletion`,async t=>{
  const f=await fixture(t),history=async()=>(await f.request('/api/conversations/'+f.conversationId)).body;
  const before=await history();f.save();assert.deepEqual(await history(),before,'exact replay must not expire dialogue');
  await f.node.working.compact(f.conversationId,{...defaultLifecycleSettings,recentTurns:0},async()=>result([],'Generated historical summary.'));
@@ -44,12 +44,12 @@ for(const operation of ['replacement','eviction','parent-cascade'] as const)test
   f.node.store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(parent.id);
  }
  const after=await history();assert.deepEqual(after.turns[0].result,before.turns[0].result);assert.equal(after.turns[0].evidenceDeleted,undefined);assert.equal(after.turns[0].evidenceStale,true);assert.ok(after.revision>before.revision);
- assert.equal(f.node.working.get(f.node.conversations.get(f.conversationId)),undefined);
+ assert.equal(f.node.working.get(f.node.conversations.get(f.conversationId))?.text,'Generated historical summary.','non-destructive context updates keep committed working summaries');
  const calls=f.calls();await assert.rejects(withFixtureOwnerModelWork(f.node,()=>f.node.featureServices.queryAgent({question:'Generated frozen replay',conversation:frozen})),/Conversation changed/);assert.equal(f.calls(),calls,'expired snapshots never enter the provider');
- f.setIds([]);await f.restart();const followup=await f.request('/api/query',{conversationId:f.conversationId,question:'Discuss the earlier proposal'});assert.equal(followup.status,200,JSON.stringify(followup.body));assert.equal(f.seen.at(-1)!.conversation!.turns[0].evidenceStale,true);
- f.node.store.delete(f.original);const retained=await history();assert.ok(retained.turns.every((turn:any)=>turn.evidenceUnavailable&&!turn.evidenceDeleted));assert.ok(retained.turns.every((turn:any)=>turn.result.answer==='Generated answer based on the first interpretation.'));assert.deepEqual(f.node.store.evidence([f.original]),[]);assert.equal(f.node.working.get(f.node.conversations.get(f.conversationId)),undefined);
+ f.setIds([]);await f.restart();const followup=await f.request('/api/query',{conversationId:f.conversationId,question:'Discuss the earlier proposal'});assert.equal(followup.status,200,JSON.stringify(followup.body));assert.equal(f.seen.at(-1)!.conversation!.workingMemory?.text,'Generated historical summary.');
+ f.node.store.delete(f.original);const retained=await history();assert.ok(retained.turns.every((turn:any)=>turn.evidenceUnavailable&&!turn.evidenceDeleted));assert.ok(retained.turns.every((turn:any)=>turn.result.answer==='Generated answer based on the first interpretation.'));assert.deepEqual(f.node.store.evidence([f.original]),[]);assert.equal(f.node.working.get(f.node.conversations.get(f.conversationId))?.text,'Generated historical summary.','ordinary single-record delete preserves committed working summary');
  // Explicit privacy invalidation remains distinct from the approved ordinary-delete policy.
- f.node.store.invalidateConversationAnswers([f.original],true);const erased=await history();assert.ok(erased.turns.every((turn:any)=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/Generated answer based/);
+ f.node.store.invalidateConversationAnswers([f.original],true);const erased=await history();assert.ok(erased.turns.every((turn:any)=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/Generated answer based/);assert.equal(f.node.working.get(f.node.conversations.get(f.conversationId)),undefined);
 });
 
 for(const stage of ['model-result','summary'] as const)test(`changed context rejects a late ${stage} against the frozen conversation`,async t=>{
@@ -101,10 +101,10 @@ test('real backup and restore retain conversation authority while raw SQLite cac
   assert.equal(db.isTransaction,true);assert.deepEqual(db.prepare('SELECT id,json FROM conversation_turns ORDER BY id').all(),turns);assert.equal(db.prepare('SELECT json FROM conversations WHERE id=?').get(f.conversationId)!.json,revision);
   assert.equal(db.prepare('SELECT count(*) n FROM context_artifacts WHERE id IN (?,?)').get(f.artifactId,childId)!.n,2);assert.ok(db.prepare('SELECT id FROM working_memories WHERE id=?').get(f.conversationId));
   db.exec('ROLLBACK; DROP TRIGGER generated_raw_expiry_failure');db.prepare('DELETE FROM context_artifacts WHERE id=?').run(f.artifactId);
-  assert.equal(db.prepare('SELECT count(*) n FROM context_artifacts WHERE id IN (?,?)').get(f.artifactId,childId)!.n,0);assert.equal(db.prepare('SELECT id FROM working_memories WHERE id=?').get(f.conversationId),undefined);
+  assert.equal(db.prepare('SELECT count(*) n FROM context_artifacts WHERE id IN (?,?)').get(f.artifactId,childId)!.n,0);assert.ok(db.prepare('SELECT id FROM working_memories WHERE id=?').get(f.conversationId),'raw context_artifacts eviction preserves committed working summaries');
  }finally{db.close();}
  const changed=restored.conversations.get(f.conversationId);assert.ok(changed.turns.every(turn=>turn.evidenceStale&&!turn.evidenceDeleted));assert.deepEqual(changed.turns[0].result,before.turns[0].result);
- await restored.app.close();restored=await buildApp(config(target),{backgroundWorker:false,agent});await ask();assert.equal(seen.at(-1)!.conversation!.turns[0].evidenceStale,true);
- restored.store.delete(f.original);const retained=restored.conversations.get(f.conversationId);assert.equal(retained.turns.length,3);assert.ok(retained.turns.every(turn=>turn.evidenceUnavailable&&!turn.evidenceDeleted));assert.ok(retained.turns.every(turn=>turn.result?.answer==='Generated answer based on the first interpretation.'));assert.deepEqual(restored.store.evidence([f.original]),[]);assert.equal(restored.working.get(retained),undefined);
- restored.store.invalidateConversationAnswers([f.original],true);const erased=restored.conversations.get(f.conversationId);assert.ok(erased.turns.every(turn=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/Generated answer based|Generated retained summary/);
+ await restored.app.close();restored=await buildApp(config(target),{backgroundWorker:false,agent});await ask();assert.equal(seen.at(-1)!.conversation!.workingMemory?.text,'Generated retained summary.');
+ restored.store.delete(f.original);const retained=restored.conversations.get(f.conversationId);assert.equal(retained.turns.length,3);assert.ok(retained.turns.every(turn=>turn.evidenceUnavailable&&!turn.evidenceDeleted));assert.ok(retained.turns.every(turn=>turn.result?.answer==='Generated answer based on the first interpretation.'));assert.deepEqual(restored.store.evidence([f.original]),[]);assert.equal(restored.working.get(retained)?.text,'Generated retained summary.');
+ restored.store.invalidateConversationAnswers([f.original],true);const erased=restored.conversations.get(f.conversationId);assert.ok(erased.turns.every(turn=>turn.evidenceDeleted));assert.doesNotMatch(JSON.stringify(erased),/Generated answer based|Generated retained summary/);assert.equal(restored.working.get(erased),undefined);
 });

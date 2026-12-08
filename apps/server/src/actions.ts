@@ -144,6 +144,7 @@ export class Actions {
     if(missing.length){a.evidence=a.evidence.filter(e=>!missing.includes(e));if(['proposed','approved','dismissed','stale'].includes(a.status)){a.event={title:moteText("来源已删除的日程建议"),start:null,end:null,timeZone:null,allDay:false,location:'',description:''};if(a.related)a.related.event={...a.event};a.uncertainty='';a.status='stale';a.version++;}this.save(a);}
     if(['proposed','approved'].includes(a.status)&&!this.valid(a)){
       if(a.ownerInstruction||a.externalCalendar)a.event={title:moteText('日程'),start:null,end:null,timeZone:null,allDay:false,location:'',description:''};
+      if(a.kind==='message.send'){delete a.message;a.event={...a.event,description:''};}
       a.status='stale';a.version++;this.save(a);
     }return a;
   }

@@ -449,11 +449,11 @@ export class AssistantTasks implements BatchProductProjection {
  }
  actionCurrent(id:string){
   const task=this.tasks.get(id);if(task.kind!=='assistant.task')return false;
-  if(!this.current(task)){this.retire(task);return false;}return task.state==='succeeded';
+  return task.state==='succeeded'&&this.current(task);
  }
  actionSource(id:string,scope:QueryScope,expectedRevision?:number){
   const view=this.get(id,scope),task=this.tasks.get(id);
-  if(view.task.state!=='completed'||!('result' in view)||!view.result||expectedRevision!==undefined&&task.revision!==expectedRevision)
+  if(view.task.state!=='completed'||!('result' in view)||!view.result||!this.current(task)||expectedRevision!==undefined&&task.revision!==expectedRevision)
    throw new StoreError('Assistant task changed; reload before creating an action',409);
   const frozen=this.tasks.input<{matterId?:string|null;request:AssistantTaskInput}>(id,task.revision,this.assertCurrent);
   const dependencies=this.tasks.evidenceDependencies(id,task.revision,this.assertCurrent);
@@ -479,7 +479,7 @@ export class AssistantTasks implements BatchProductProjection {
   this.tasks.saveResult(task.id,task.revision,result,result.evidenceDependencies!,this.assertCurrent);
  }
  private view(task:TaskRecord,expectedRevision?:number){
-  if(task.state!=='stale'&&task.state!=='cancelled'&&!this.current(task)){this.retire(task);task=this.tasks.get(task.id);}
+  if(task.state!=='succeeded'&&task.state!=='stale'&&task.state!=='cancelled'&&!this.current(task)){this.retire(task);task=this.tasks.get(task.id);}
   const version=expectedRevision===undefined?{}:{expectedRevision};
   if(task.state==='stale'||task.state==='cancelled')return {task:{id:task.id,revision:task.revision,state:task.state},...version};
   const frozen=this.tasks.input<{request:AssistantTaskInput;coverage?:{from:string;through:string}}>(task.id,task.revision,this.assertCurrent),input=frozen.request;

@@ -477,9 +477,14 @@ export class EvidenceStore {
     this.db.prepare('DELETE FROM file_evidence_links WHERE parent_id=?').run(id);
     for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(excerpt.capture_id);if(deleted){this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);}}
 
-    // A revision preserves its previous original for as-of reports. Explicit
-    // deletion removes reports conservatively because their lineage may be incomplete.
-    if(deleted)this.db.exec('DELETE FROM insights');
+    // Ordinary revisions and ordinary single-record deletions preserve unrelated
+    // insight reports. Explicit privacy erasure removes only reports referencing id.
+    if(deleted&&!preserveDialogue){
+      this.db.prepare(`DELETE FROM insights WHERE
+        EXISTS(SELECT 1 FROM json_each(insights.json,'$.citations') c WHERE json_extract(c.value,'$.id')=?)
+        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.evidenceDependencies.ids') d WHERE d.value=?)
+        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.originalEvidenceDependencies.ids') d WHERE d.value=?)`).run(id,id,id);
+    }
     this.invalidateSemanticEvidence(id,deleted,preserveDialogue,released);
   }
   /** Retire replaced Material evidence inside the caller's revision transaction.
@@ -839,18 +844,11 @@ export class EvidenceStore {
    * callbacks. Schema owners refresh it after installing their optional tables. */
   installContextHistoryInvalidation() {
     const exists=(name:string)=>Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-    const affected=(path:string,table:string)=>`(coalesce(json_extract(${table}.json,'${path}.version'),0)!=1 OR coalesce(json_extract(${table}.json,'${path}.complete'),0)!=1 OR EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d WHERE d.value=old.id))`;
+    const exactMatch=(path:string,table:string)=>`EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d WHERE d.value=old.id)`;
     const statements:string[]=[];
-    if(exists('delegation_dependencies')){
-      const works='SELECT work_id FROM delegation_dependencies WHERE evidence_id=old.id';
-      for(const table of ['delegation_artifacts','delegation_payloads','delegation_results','delegation_events'])statements.push(`DELETE FROM ${table} WHERE work_id IN (${works});`);
-      statements.push(`UPDATE delegation_works SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.goal','','$.error','evidence_deleted') WHERE id IN (${works});`,
-        `UPDATE delegation_units SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.title','','$.goal','','$.input',json('{}'),'$.error','evidence_deleted') WHERE work_id IN (${works});`);
-    }
-    if(exists('working_memories'))statements.push(`DELETE FROM working_memories WHERE ${affected('$.evidenceDependencies','working_memories')};`);
-    if(exists('query_runs'))statements.push(`UPDATE query_runs SET json=json_set(json,'$.events',json((SELECT json_group_array(json_remove(event.value,'$.message')) FROM json_each(query_runs.json,'$.events') event))) WHERE ${affected('$.evidenceDependencies','query_runs')};`);
+    if(exists('query_runs'))statements.push(`UPDATE query_runs SET json=json_set(json,'$.events',json((SELECT json_group_array(json_remove(event.value,'$.message')) FROM json_each(query_runs.json,'$.events') event))) WHERE ${exactMatch('$.evidenceDependencies','query_runs')};`);
     if(exists('conversation_turns')){
-      const condition=`coalesce(json_extract(json,'$.evidenceDeleted'),0)!=1 AND json_extract(json,'$.result') IS NOT NULL AND ${affected('$.result.evidenceDependencies','conversation_turns')}`;
+      const condition=`coalesce(json_extract(json,'$.evidenceDeleted'),0)!=1 AND json_extract(json,'$.result') IS NOT NULL AND ${exactMatch('$.result.evidenceDependencies','conversation_turns')}`;
       statements.push(`UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id IN (SELECT conversation_id FROM conversation_turns WHERE ${condition});`,
         `UPDATE conversation_turns SET json=json_set(json,'$.evidenceStale',json('true')) WHERE ${condition};`);
     }
@@ -871,22 +869,32 @@ export class EvidenceStore {
       retainConversationRoots(this,evidenceIds);
     }
     if(deleted===true){if(evidenceIds)this.db.prepare('DELETE FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(evidenceIds));else this.db.exec('DELETE FROM conversation_retired_roots');}
-    invalidateTaskEvidence(this,evidenceIds);
+    invalidateTaskEvidence(this,evidenceIds,deleted);
     invalidateAssistantCardEvidence(this,evidenceIds,deleted);
     invalidateAssistantCommitmentEvidence(this,evidenceIds,deleted);
-    // Resolve formal-original lineage before its anchors are removed. Private
-    // delegated products and replay prompts retain the same disclosure boundary.
+    // Resolve formal-original lineage before its anchors are removed. Explicit
+    // deletion or full reset clears completed works too; ordinary revisions only
+    // retire in-flight works and keep completed historical research results.
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='delegation_dependencies'").get()){
+      const destructive=deleted===true||evidenceIds===undefined;
       const affected=evidenceIds?this.db.prepare('SELECT DISTINCT work_id FROM delegation_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(evidenceIds)):this.db.prepare('SELECT id work_id FROM delegation_works').all();
       for(const row of affected){
+        if(!destructive){
+          const status=this.db.prepare("SELECT json_extract(json,'$.status') status FROM delegation_works WHERE id=?").get(row.work_id)?.status;
+          if(status==='succeeded'||status==='stale'||status==='cancelled')continue;
+        }
         for(const table of ['delegation_artifacts','delegation_payloads','delegation_results','delegation_events'])this.db.prepare(`DELETE FROM ${table} WHERE work_id=?`).run(row.work_id);
         this.db.prepare("UPDATE delegation_works SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.goal','','$.error','evidence_deleted') WHERE id=?").run(row.work_id);
         this.db.prepare("UPDATE delegation_units SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.title','','$.goal','','$.input',json('{}'),'$.error','evidence_deleted') WHERE work_id=?").run(row.work_id);
       }
     }
-    const affected=(path:string,table:string)=>evidenceIds?`(coalesce(json_extract(${table}.json,'${path}.version'),0)!=1 OR coalesce(json_extract(${table}.json,'${path}.complete'),0)!=1 OR EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value))`:'1';
+    const affected=(path:string,table:string)=>evidenceIds
+      ?(deleted===false
+        ?`EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value)`
+        :`(coalesce(json_extract(${table}.json,'${path}.version'),0)!=1 OR coalesce(json_extract(${table}.json,'${path}.complete'),0)!=1 OR EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value))`)
+      :'1';
     const parameters=evidenceIds?[JSON.stringify(evidenceIds)]:[];
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='working_memories'").get())this.db.prepare('DELETE FROM working_memories WHERE '+affected('$.evidenceDependencies','working_memories')).run(...parameters);
+    if((deleted===true||evidenceIds===undefined)&&this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='working_memories'").get())this.db.prepare('DELETE FROM working_memories WHERE '+affected('$.evidenceDependencies','working_memories')).run(...parameters);
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get()){
       for(const row of this.db.prepare('SELECT id,json FROM query_runs WHERE '+affected('$.evidenceDependencies','query_runs')).all(...parameters) as {id:string;json:string}[]){
         const run=JSON.parse(row.json);run.events=run.events.map(({message:_,...event}: {message?:string;[key:string]:unknown})=>event);

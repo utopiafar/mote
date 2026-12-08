@@ -27,6 +27,7 @@ test('CH1-07 opens the current main conversation and leaves an empty thread abov
 test('CH1-05 searches older pages of the main conversation and selects, scrolls and focuses the matching turn', async t => {
   const f = await chatDom(t);
   const original = '10000000-0000-4000-8000-000000000003';
+  const stale = '10000000-0000-4000-8000-000000000005';
   const withdrawn = '10000000-0000-4000-8000-000000000004';
   const query = '冷杉';
   const requests: string[] = [];
@@ -39,8 +40,10 @@ test('CH1-05 searches older pages of the main conversation and selects, scrolls 
     ]};
     if (path === chatPath() + '?cursor=20') return {...base, nextCursor: null, turns: [
       {id: original, status: 'completed', question: '三周前的冷杉步道记录', createdAt: '2026-10-30T01:00:00.000Z'},
-      {id: withdrawn, status: 'completed', question: '另一条生成消息', createdAt: at, evidenceStale: true,
-        result: {answer: '已失效的冷杉内容', citations: [], trace: [], runId: 'withdrawn'}},
+      {id: stale, status: 'completed', question: '旧版本问答', createdAt: '2026-10-29T01:00:00.000Z', evidenceStale: true,
+        result: {answer: '保留的冷杉历史回答', citations: [], trace: [], runId: 'stale-turn'}},
+      {id: withdrawn, status: 'completed', question: '另一条生成消息', createdAt: at, evidenceDeleted: true,
+        result: {answer: '已清除的冷杉内容', citations: [], trace: [], runId: 'withdrawn'}},
     ]};
     assert.fail('Unexpected fixture read ' + path);
   });
@@ -49,14 +52,17 @@ test('CH1-05 searches older pages of the main conversation and selects, scrolls 
   await f.field('.chat-search-form input', query);
   await f.click('.chat-search-form button');
   assert.equal(requests.filter(path => path.includes('cursor=')).length, 1);
-  assert.equal(f.d.querySelectorAll('.chat-search-hits button').length, 1);
-  await f.click('.chat-search-hits button');
+  assert.equal(f.d.querySelectorAll('.chat-search-hits button').length, 2);
+  const originalHit = [...f.d.querySelectorAll<HTMLButtonElement>('.chat-search-hits button')].find(item => item.textContent?.includes('三周前的冷杉步道记录'))!;
+  await act(async () => originalHit.click());
   const target = f.element('#conversation-turn-' + original);
   assert.equal(target.getAttribute('data-source-turn'), 'true');
   assert.equal(f.d.activeElement, target);
   assert.ok(f.scrolls.includes(target.id));
+  assert.equal(f.d.querySelector('#conversation-turn-' + stale + ' [data-message-kind="stale"]')?.getAttribute('role'), 'status');
+  assert.match(f.d.body.textContent!, /保留的冷杉历史回答/);
   assert.equal(f.d.querySelector('#conversation-turn-' + withdrawn + ' [data-message-kind="stale"]')?.getAttribute('role'), 'status');
-  assert.doesNotMatch(f.d.body.textContent!, /已失效的冷杉内容/);
+  assert.doesNotMatch(f.d.body.textContent!, /已清除的冷杉内容/);
 });
 
 test('CH1-05 a newer history revision withholds old search text and the cached head during revalidation', async t => {

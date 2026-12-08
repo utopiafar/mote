@@ -74,7 +74,7 @@ async function fixture(t:TestContext){
  return {get node(){return node;},get wire(){return wire;},get evidenceId(){return evidenceId;},get taskCalls(){return taskCalls;},note,upload,draft,start,read,started,release,setHold(value:boolean){hold=value;},setEvidence(id:string){evidenceId=id;},setReads(ids:string[],citations=ids){readIds=ids;citationIds=citations;},async restart(){await node.app.close();node=await build();}};
 }
 
-test('an uploaded file is read through the real draft command and its result survives restart; new all-scope data retires it',async t=>{
+test('an uploaded file is read through the real draft command and its completed result survives restart and new arrivals',async t=>{
  const f=await fixture(t),fileId=await f.upload(),turn=await f.draft();
  const first=await f.start(turn),again=await f.start(turn);assert.equal(first.taskId,again.taskId);
  await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(first.taskId)?.state==='succeeded');
@@ -92,8 +92,8 @@ test('an uploaded file is read through the real draft command and its result sur
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get().n,1);
  assert.ok(f.node.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(first.taskId,fileId),'file origin is retained in result lineage');
  await f.restart();const [recovered]=await f.read(turn);assert.equal(recovered.result.answer,before.result.answer);assert.equal(recovered.task.id,first.taskId);
- await f.note('Generated newly arrived original');const [stale]=await f.read(turn);assert.equal(stale.task.state,'stale');assert.equal(stale.result,undefined);
- const erased=f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(first.taskId)!;assert.equal(erased.input_json,null);assert.equal(erased.result_json,null);
+ await f.note('Generated newly arrived original');const [preserved]=await f.read(turn);assert.equal(preserved.task.state,'completed','reading a completed task never retires its historical snapshot on new arrivals');assert.equal(preserved.result.answer,before.result.answer);
+ const kept=f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(first.taskId)!;assert.ok(kept.input_json);assert.ok(kept.result_json);
  const old=await f.node.app.inject({method:'POST',url:'/api/assistant/commands',headers,payload:{conversationId:turn.conversationId,turnId:turn.turnId,requestId:turn.draft.requestId,expectedRevision:1,capability:'assistant.task.start',goal:turn.draft.goal,scope:turn.draft.scope}});assert.equal(old.statusCode,409);
  const fileView=f.node.featureServices.evidenceReader.queryPage({limit:100},'browse').items.find(item=>item.ocrText.includes(text));
  f.setEvidence(fileView?.id??f.node.files.chunks(fileId).find(item=>item.ocrText.includes(text))!.id);
@@ -251,7 +251,7 @@ test('a mixed-source suggestion starts beside a Material over 1000 blocks, limit
  await f.restart();assert.equal((await read()).json().result.answer,'Generated grounded answer');assert.equal((await submit(request)).json().taskId,taskId);assert.equal(f.taskCalls,1);
  const latest=f.node.featureServices.assistantMatters.get(matter.id);
  f.node.featureServices.assistantMatters.command({type:'edit',matterId:matter.id,expectedRevision:latest.revision,scope:{kind:'selection',sourceIds:['generated-a']}},{currentEvidence:()=>[],currentTask:id=>{const record=new TaskRecords(f.node.store).get(id);return {id,state:record.state,revision:record.revision,updatedAt:record.updatedAt};}});
- const invalidated=await read(scope);assert.equal(invalidated.statusCode,200,invalidated.body);assert.equal(invalidated.json().task.state,'stale');assert.equal(invalidated.json().result,undefined);
+ const historical=await read(scope);assert.equal(historical.statusCode,200,historical.body);assert.equal(historical.json().task.state,'completed','reading a completed historical task never destructively retires it');assert.equal(historical.json().result.answer,'Generated grounded answer');
  assert.equal((await submit(request)).statusCode,409);
 });
 

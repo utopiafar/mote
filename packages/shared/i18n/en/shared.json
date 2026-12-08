@@ -1193,5 +1193,6 @@
   "本机 CLI 插件": "Local CLI plugin",
   "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Run inference through an enabled local Coding Agent CLI plugin without forwarding login credentials.",
   "设备状态": "Device state",
-  "外部服务": "External services"
+  "外部服务": "External services",
+  "引用原文已删除，历史问答仍保留。": "The cited original was deleted. Your past questions and answers are preserved."
 }

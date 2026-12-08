@@ -54,15 +54,16 @@ for(const removal of ['tombstone','capture-delete'] as const)test(`ordinary revi
  assert.equal((await node.app.inject({url:`/api/conversations/${conversationId}/references/${original.id}`,headers})).json().available,false,'saved citation cannot use the separate owner archive route');
  assert.equal((await node.app.inject({url:`/api/captures/${original.id}`,headers})).statusCode,removal==='tombstone'?200:404,'independent immutable owner archive semantics stay explicit');
  assert.deepEqual(await node.featureServices.evidenceReader.agent({diagnostics:node.diagnostics}).evidence({ids:[original.id]}),[],'retained dialogue grants no fresh model original read');
- assert.equal(working.get(conversations.get(conversationId)),undefined);
+ assert.equal(working.get(conversations.get(conversationId))?.text,'Historical second proposal was discussed; reverify current evidence.','ordinary tombstone/delete preserves committed working summary until privacy erasure');
  const after=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue with remaining evidence'}});assert.equal(after.statusCode,200,after.body);
- assert.match(JSON.stringify(seen.at(-1)!.conversation),/paper glider|earlier second proposal/);
+ assert.match(JSON.stringify(seen.at(-1)!.conversation),/Historical second proposal/);
  await node.app.close();node=await buildApp(config(dir),{backgroundWorker:false,agent});
  const again=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue after the original was deleted and Central restarted'}});assert.equal(again.statusCode,200,again.body);
  await withFixtureOwnerModelWork(node,()=>node.working.compact(conversationId,{...defaultLifecycleSettings,recentTurns:0},input=>node.featureServices.queryAgent(input)));
  assert.ok(node.working.get(node.conversations.get(conversationId)));
  node.store.invalidateConversationAnswers([original.id],true);
  const privateErasure=node.conversations.get(conversationId);assert.ok(privateErasure.turns.filter(turn=>turn.result).every(turn=>turn.evidenceDeleted));
+ assert.equal(node.working.get(privateErasure),undefined);
  assert.doesNotMatch(JSON.stringify(privateErasure),/paper glider|earlier second proposal/);
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversation_retired_roots WHERE id=?').get(original.id)!.n,0);
  const cleared=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId,question:'Continue after privacy erasure'}});assert.equal(cleared.statusCode,200,cleared.body);

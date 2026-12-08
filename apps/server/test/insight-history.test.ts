@@ -50,12 +50,17 @@ test('published result reads reject collector and MCP credentials while preservi
  }
 });
 
-test('deleting an original invalidates history cursors and exact reports without changing the existing deletion policy',async t=>{
- const {app,ids,headers}=await fixture(t),id=randomUUID();
- const saved=await app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-note-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00.000Z',text:'Generated original for deletion'}});assert.equal(saved.statusCode,201,saved.body);
+test('deleting an unrelated original invalidates cursors without wiping unrelated reports; privacy erasure targets only citing reports',async t=>{
+ const {app,ids,headers,store}=await fixture(t),id=randomUUID(),citedNoteId=randomUUID(),citedReportId=randomUUID();
+ const saved=await app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-note-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00.000Z',text:'Generated unrelated original for deletion'}});assert.equal(saved.statusCode,201,saved.body);
+ const cited=await app.inject({method:'POST',url:'/api/notes',headers,payload:{id:citedNoteId,deviceId:'generated-note-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00.000Z',text:'Generated cited original'}});assert.equal(cited.statusCode,201,cited.body);
+ store.saveInsight({runId:citedReportId,answer:'Generated cited finding',citations:[{id:citedNoteId,appName:'Generated',capturedAt:'2026-10-01T00:00:00.000Z',excerpt:'Generated cited original'}],trace:[]},citedReportId);
  const first=(await app.inject({url:'/api/insights?limit=2',headers})).json();assert.ok(first.nextCursor);
  assert.equal((await app.inject({method:'DELETE',url:'/api/notes/'+id,headers})).statusCode,200);
  assert.equal((await app.inject({url:'/api/insights?cursor='+first.nextCursor,headers})).statusCode,409);
- assert.equal((await app.inject({url:'/api/insights/'+ids[0],headers})).statusCode,404);
- assert.deepEqual((await app.inject({url:'/api/insights',headers})).json(),{items:[],nextCursor:null});
+ assert.equal((await app.inject({url:'/api/insights/'+ids[0],headers})).statusCode,200,'deleting an unrelated original must not erase unrelated reports');
+ assert.equal((await app.inject({url:'/api/insights/'+citedReportId,headers})).statusCode,200);
+ store.invalidateMemoryEvidence(citedNoteId,true,false);
+ assert.equal((await app.inject({url:'/api/insights/'+citedReportId,headers})).statusCode,404,'explicit privacy erasure deletes only reports citing the forgotten original');
+ assert.equal((await app.inject({url:'/api/insights/'+ids[0],headers})).statusCode,200,'unrelated reports remain intact after targeted privacy erasure');
 });

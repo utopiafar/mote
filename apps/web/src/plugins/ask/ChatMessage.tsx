@@ -180,7 +180,11 @@ export function ChatMessage({api, turn, previous, conversationId, pending, turns
   const related = linkedIds.size ? turns.filter(item => linkedIds.has(item.id)) : [];
 
   const action = result?.currentAction && !turn.supersededBy?.length ? result.currentAction : undefined;
-  const draft = result?.draft && !turn.supersededBy?.length ? result.draft : undefined;
+  const draft = result?.draft && !turn.supersededBy?.length && !turn.evidenceStale && !turn.evidenceUnavailable ? result.draft : undefined;
+  const historyNotice = !hiddenAnswer(turn) && result
+    ? (turn.evidenceUnavailable ? moteText('引用原文已删除，历史问答仍保留。')
+      : turn.evidenceStale ? moteText('这是历史版本，当前资料已更新。') : undefined)
+    : undefined;
 
   return <article className="conversation-turn chat-message" id={'conversation-turn-' + turn.id} tabIndex={-1}
     data-source-turn={highlighted ? 'true' : undefined} data-state={status}>
@@ -204,6 +208,7 @@ export function ChatMessage({api, turn, previous, conversationId, pending, turns
         <button className="text-button" disabled={!canRetry} onClick={onRetry}>{moteText('重试')}</button>
       </div>
       : result && <div className="chat-response">
+        {historyNotice && <p className="chat-message-status" role="status" data-message-kind="stale">{historyNotice}</p>}
         {action ? <CalendarReceipt key={action.id} api={api} reference={action} conversationId={conversationId} turnId={turn.id}/>
           : <div className="chat-answer">{renderAnswer(result, openCitation)}</div>}
         {draft && <AssistantDraftActions key={draft.requestId} api={api} conversationId={conversationId} turnId={turn.id}

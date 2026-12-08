@@ -115,8 +115,12 @@ test('a stable work cancellation alias fences a coordinator from another databas
  external.cancel('alias-work');assert.equal(runtime.get('alias-work').status,'cancelled');release();await settle(runtime,'alias-work');assert.equal(commits,0);assert.equal(runtime.result('alias-work'),undefined);
 });
 
-test('formal anchor invalidation removes private delegated replay context before original deletion',async t=>{
- const {runtime,store}=fixture(t);runtime.registerCoordinator({id:'coordinator',execute:async()=>({answer:'generated derived private prose'})});runtime.start({id:'anchor-work',profileId:'coordinator',goal:'Generated private anchor goal',input:{evidenceIds:['formal-anchor-id']},allowedCapabilities:[]});await settle(runtime,'anchor-work');store.invalidateConversationAnswers(['formal-anchor-id']);assert.equal(runtime.get('anchor-work').status,'stale');assert.throws(()=>runtime.journal.payload('anchor-work'),/no longer available/);assert.equal(runtime.result('anchor-work'),undefined);
+test('formal anchor revision preserves completed delegated results while explicit erasure clears them',async t=>{
+ const {runtime,store}=fixture(t);runtime.registerCoordinator({id:'coordinator',execute:async()=>({answer:'generated derived private prose'})});runtime.start({id:'anchor-work',profileId:'coordinator',goal:'Generated private anchor goal',input:{evidenceIds:['formal-anchor-id']},allowedCapabilities:[]});await settle(runtime,'anchor-work');
+ store.invalidateConversationAnswers(['formal-anchor-id']);
+ assert.equal(runtime.get('anchor-work').status,'succeeded');assert.deepEqual(runtime.result('anchor-work'),{answer:'generated derived private prose'});
+ store.invalidateConversationAnswers(['formal-anchor-id'],true);
+ assert.equal(runtime.get('anchor-work').status,'stale');assert.throws(()=>runtime.journal.payload('anchor-work'),/no longer available/);assert.equal(runtime.result('anchor-work'),undefined);
 });
 
 test('query workers receive no controls and independent scoped contexts',async t=>{

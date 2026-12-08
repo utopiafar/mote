@@ -489,3 +489,20 @@ test('connected recording source anchors host-managed ownerAccount, rejects publ
  const collectorCaptureView=await f.node.app.inject({method:'GET',url:'/api/capture-browser/'+head.captureId,headers:{authorization:'Bearer '+collector.token}});
  assert.ok(collectorCaptureView.statusCode===403||collectorCaptureView.json().attributionContext?.ownerAccount===undefined);
 });
+
+test('updating host-managed ownerAccount applies forward-only without staling existing materials or conversations',async t=>{
+ const f=await fixture(t);
+ await f.connect();await f.flush();
+ const status=await f.request('GET');
+ const sourceId=status.sourceId;
+ const beforeMaterial=f.node.materials.list({sourceId}).items[0]!;
+ const evidenceIds=f.node.materials.evidenceIds(beforeMaterial.ref);
+ const saved=f.node.conversations.append(undefined,{question:'Generated historical question'},{answer:'Generated historical recording answer',citations:[],trace:[],runId:'generated-owner-account-run',evidenceDependencies:{version:1,complete:true,ids:evidenceIds}});
+ f.node.sources.updateOwnerAccount(sourceId,{provider:'feishu',name:'Generated updated owner name'});
+ assert.deepEqual(f.node.sources.getSource(sourceId).ownerAccount,{provider:'feishu',name:'Generated updated owner name'});
+ const afterMaterial=f.node.materials.get(beforeMaterial.id)!;
+ assert.equal(afterMaterial.revision,beforeMaterial.revision,'updating ownerAccount must not republish existing materials');
+ const turn=f.node.conversations.get(saved.conversationId).turns[0]!;
+ assert.equal(turn.evidenceStale,undefined,'updating ownerAccount must not stale historical conversations');
+ assert.equal(turn.result?.answer,'Generated historical recording answer');
+});

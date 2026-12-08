@@ -200,3 +200,24 @@ test('GO1-08 a todo and a calendar event both enter mine with their own due mark
  assert.ok(todoItem.due.at);assert.ok(eventItem.due.at);
  assert.ok(todoItem.dueState);assert.ok(eventItem.dueState);
 });
+
+test('GO1-09 person grouping follows supersededBy chains and guards against cycles',async t=>{
+ const {AssistantGoals}=await import('../src/assistant-goals.js');
+ const f=await fixture(t),source=await f.capture('Generated Alex promised to deliver the report.');
+ const person=f.memory(source,'Generated Alex');
+ const middle=f.memory(source,'Generated Alex C.');
+ const latest=f.memory(source,'Generated Alex Chen');
+ const commitment=f.publish(f.proposal(randomUUID(),source,'commitment',{title:'Generated report delivery',status:'confirmed',personMemoryId:person.id},{direction:'theirs'}));
+ f.node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.supersededBy',?) WHERE id=?").run(middle.id,person.id);
+ f.node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.supersededBy',?) WHERE id=?").run(latest.id,middle.id);
+ const stubCommitments={page:()=>({items:[commitment],nextCursor:null})} as unknown as typeof f.node.featureServices.assistantCommitments;
+ const goals=new AssistantGoals(f.node.store,stubCommitments,f.node.featureServices.assistantMatters,f.node.featureServices.assistantRoutines,f.node.featureServices.evidenceReader,()=>f.node.actions);
+ const view=goals.view({group:'person',scope:all,timeZone:zone});
+ const group=view.groups.find(entry=>entry.key.kind==='person'&&entry.key.name==='Generated Alex Chen');
+ assert.ok(group,'superseded person memory should resolve to its latest published title');
+ assert.equal(group.theirs[0].id,commitment.id);
+ // Cycle guard: A -> B -> A falls back to none without looping.
+ f.node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.supersededBy',?) WHERE id=?").run(person.id,latest.id);
+ const cyclic=goals.view({group:'person',scope:all,timeZone:zone});
+ assert.ok(cyclic.groups.some(entry=>entry.key.kind==='none'&&entry.theirs[0]?.id===commitment.id));
+});

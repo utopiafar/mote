@@ -155,9 +155,9 @@ export function installAssistantCards(store:Store){
  // their identities without ever treating them as new evidence or permission.
  db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_cards_source_deleted BEFORE DELETE ON source_connections BEGIN
   ${retirementStatements('source_id=old.id','assistant_card_context','assistant_card_feedback_context').join(';')}; END;
- CREATE TRIGGER IF NOT EXISTS assistant_cards_source_changed AFTER UPDATE OF json ON source_connections
- WHEN json_extract(old.json,'$.name') IS NOT json_extract(new.json,'$.name')
-   OR json_extract(old.json,'$.kind') IS NOT json_extract(new.json,'$.kind')
+ DROP TRIGGER IF EXISTS assistant_cards_source_changed;
+ CREATE TRIGGER assistant_cards_source_changed AFTER UPDATE OF json ON source_connections
+ WHEN json_extract(old.json,'$.kind') IS NOT json_extract(new.json,'$.kind')
    OR json_extract(old.json,'$.deviceId') IS NOT json_extract(new.json,'$.deviceId')
    OR json_extract(old.json,'$.retention') IS NOT json_extract(new.json,'$.retention')
    OR json_extract(old.json,'$.enabled') IS NOT json_extract(new.json,'$.enabled')

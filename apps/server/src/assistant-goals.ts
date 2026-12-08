@@ -127,9 +127,15 @@ export class AssistantGoals {
  }
 
  private personName(id:string){
-  try{const memory=this.reader.memories.get(id);
-   if(memory.status!=='published'||memory.supersededBy)return;
-   const name=trimmed(memory.title,80);return name||undefined;
+  try{
+   let current=this.reader.memories.get(id);
+   const seen=new Set<string>([current.id]);
+   while(current.supersededBy&&!seen.has(current.supersededBy)){
+    seen.add(current.supersededBy);
+    current=this.reader.memories.get(current.supersededBy);
+   }
+   if(current.status!=='published'||current.supersededBy)return;
+   const name=trimmed(current.title,80);return name||undefined;
   }catch{return undefined;}
  }
 

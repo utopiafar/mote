@@ -78,8 +78,10 @@ test('real owner review lifecycle publishes insight hints while deleting an orig
  assert.equal((await read('/api/insights')).items.length,1);
  const deletionCursor=(await changes(Number.MAX_SAFE_INTEGER)).cursor;
  const deleted=await node.app.inject({method:'DELETE',url:'/api/captures/'+captureId,headers});assert.equal(deleted.statusCode,200,deleted.body);
- assert.deepEqual(await read('/api/insight-runs'),before,'capture deletion cannot mutate the fixed run receipt');assert.equal((await read('/api/insight-runs/'+id)).result,undefined);assert.equal((await read('/api/insights')).items.length,0);
- assert.equal((await node.app.inject({url:'/api/insights/'+detail.result.runId,headers})).statusCode,404);
+ assert.deepEqual(await read('/api/insight-runs'),before,'capture deletion cannot mutate the fixed run receipt');
+ assert.equal((await read('/api/insight-runs/'+id)).result.runId,detail.result.runId,'deleting an unrelated capture preserves existing insight reports');
+ assert.equal((await read('/api/insights')).items.length,1);
+ assert.equal((await node.app.inject({url:'/api/insights/'+detail.result.runId,headers})).statusCode,200);
  t.diagnostic('Original deletion operation hints: '+JSON.stringify(await changes(deletionCursor)));
  // Deletion is not guaranteed to publish an operation hint. Preserve all
  // existing detail/history mappings and their independent revalidation paths.

@@ -216,12 +216,15 @@ for(const mutation of ['correct','forget'] as const)test(`${mutation} invalidate
  assert.throws(()=>f.node.memories.extract(raw,'generated',options));
 });
 
-test('correction removes only dependent stored insight bodies and leaves independent reports available',async t=>{
+test('correction preserves historical insight snapshots while explicit memory deletion removes only dependent reports',async t=>{
  const f=await fixture(t),id=await f.add('Generated appointment.'),old=f.memory(id,'Generated appointment').published;
  const create=async(dependencies:string[],answer:string)=>{const reportId=randomUUID();await f.node.insightRuns.perform(randomUUID(),{},async()=>({runId:reportId,answer,citations:[],trace:[],evidenceDependencies:{version:1,complete:true,ids:dependencies}}));return reportId;};
  const dependent=await create([old.id],'GENERATED_OUTDATED_INSIGHT'),independent=await create([],'GENERATED_INDEPENDENT_INSIGHT');
  assert.equal((await f.node.app.inject({url:`/api/insights/${dependent}`,headers})).statusCode,200);
  const response=await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated cancellation',statement:'The appointment was cancelled.'}});assert.equal(response.statusCode,200,response.body);
+ assert.equal((await f.node.app.inject({url:`/api/insights/${dependent}`,headers})).statusCode,200,'non-destructive correction preserves historical insight snapshots');
+ assert.equal((await f.node.app.inject({url:`/api/insights/${independent}`,headers})).statusCode,200);
+ const deleted=await f.node.app.inject({method:'DELETE',url:`/api/memories/${old.id}`,headers});assert.equal(deleted.statusCode,200,deleted.body);
  assert.equal((await f.node.app.inject({url:`/api/insights/${dependent}`,headers})).statusCode,404);
  const remaining=await f.node.app.inject({url:'/api/insights',headers});assert.equal(remaining.statusCode,200,remaining.body);assert.match(remaining.body,/GENERATED_INDEPENDENT_INSIGHT/);assert.doesNotMatch(remaining.body,/GENERATED_OUTDATED_INSIGHT/);
  assert.equal((await f.node.app.inject({url:`/api/insights/${independent}`,headers})).statusCode,200);

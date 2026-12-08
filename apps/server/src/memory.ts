@@ -274,11 +274,14 @@ export class MemoryStore {
     ) SELECT id FROM affected`).all(id).map(row=>String(row.id));
     if(rows.length>1)this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=?").run(JSON.stringify(rows),id);
     this.store.invalidateConversationAnswers(rows,deleted);
-    // Insight reports retain their own bodies. Remove affected or untraceable
-    // reports in this transaction; complete unrelated reports remain intact.
-    this.store.db.prepare(`DELETE FROM insights WHERE coalesce(json_extract(json,'$.evidenceDependencies.version'),0)!=1
-      OR coalesce(json_extract(json,'$.evidenceDependencies.complete'),0)!=1
-      OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.evidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)`).run(JSON.stringify(rows));
+    // Insight reports retain their own bodies across non-destructive edits.
+    // On explicit deletion, remove only reports directly referencing deleted rows.
+    if(deleted){
+      this.store.db.prepare(`DELETE FROM insights WHERE
+        EXISTS(SELECT 1 FROM json_each(insights.json,'$.citations') c JOIN json_each(?) changed ON changed.value=json_extract(c.value,'$.id'))
+        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.evidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)
+        OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.originalEvidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)`).run(JSON.stringify(rows),JSON.stringify(rows),JSON.stringify(rows));
+    }
   }
   private validatedClaims=new Map<string,unknown>();
   /** Produce immutable reviewed bodies without publishing the control records.

@@ -235,6 +235,10 @@ test('assistant cards retain scoped versions and feedback, resolve safely, and r
   assert.throws(()=>cards.get(id,{kind:'selection',evidenceIds:[originalB]}),{statusCode:404});
   assert.doesNotMatch(JSON.stringify(cards.page({scope:{kind:'selection',sourceIds:['different-source']}})),/GENERATED_SOURCE_CONTEXT/);
   node.sources.update(sourceId,{name:'Generated renamed source'});
+  const renamed=cards.get(id,all);assert.equal(renamed.state,'open');assert.equal(renamed.revision,card.revision,'display-name rename does not stale cards');
+  const readReceipt=cards.feedback(id,{expectedRevision:card.revision,action:'read'},all);
+  assert.equal(readReceipt.revision,card.revision,'marking a card read does not bump revision');
+  node.sources.update(sourceId,{retention:'reference'});
   const stale=cards.get(id,all);assert.equal(stale.state,'stale');assert.equal(stale.revision,card.revision+1);assert.equal(stale.evidenceStale,true);
   assert.ok(!cards.page({scope:all,limit:100}).items.some(value=>value.id===id));
   const pin2=node.sources.contexts.metadataIdentity(sourceId);
