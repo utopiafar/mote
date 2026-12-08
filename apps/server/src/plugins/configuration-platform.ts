@@ -1,7 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
-import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {StopReason} from '@mote/plugin-api/contracts';
 import type {ModelFeature} from '@mote/shared/models';
 import type {z} from 'zod';
 import {ConfigService,ConfigServiceError,type ConfigDomainReference,type ConfigDomainRegistration,type ConfigServiceOptions,type ConfigUpdatePaths} from '../config-service.js';
@@ -13,16 +11,6 @@ import type {ConfigurationDomain} from './central-contracts.js';
 export interface ModelProfileSelection {
   select(feature:ModelFeature,override?:string):ReturnType<ModelSettingsStore['selectPublic']>;
 }
-export const configurationServices=Object.freeze({
-  execution:serviceContract<ConfigurationDomain<ExecutionSettingsValue>>('mote.central.configuration.execution','1'),
-  diagnostics:serviceContract<ConfigurationDomain<DiagnosticsSettingsValue>>('mote.central.configuration.diagnostics','1'),
-  modelSelection:serviceContract<ModelProfileSelection>('mote.central.configuration.model-selection','1'),
-});
-export const configurationPlatformContribution={id:'configuration-platform',version:'1.0.0',surface:'data',runtime:'host',
-  provides:Object.values(configurationServices).map(({id,apiVersion})=>({id,apiVersion,kind:'service',cardinality:'single'})),
-} as const satisfies ManifestContribution;
-export const configurationPlatformDeclaration={id:configurationPlatformContribution.id,apiVersion:'1'} as const;
-export const configurationPlatformReplacement='restart' as const;
 export interface ConfigurationPlatformOptions extends ConfigServiceOptions {
   /** Trusted bootstrap seed only. Owner-token checks and secret resolution remain in the existing registry. */
   readonly privateCredential?:Readonly<{token:string;tokenPath:string}>;
@@ -133,20 +121,3 @@ export function createConfigurationPlatform(options:ConfigurationPlatformOptions
   };
 }
 export type ConfigurationPlatform=ReturnType<typeof createConfigurationPlatform>;
-
-/** Build-registered factory; requires real AGENT callbacks, not a pretend ready model provider.
- * H05 roots supply this exact executable and the canonical contribution fragment, not a fabricated release. */
-export function createConfigurationPlatformFactory(options:ConfigurationPlatformOptions,models:ModelDependencies) {
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createConfigurationPlatform(options);
-    context.scope.defer(()=>platform.close());
-    return {
-      async prepare(){await platform.prepare();context.scope.assertCurrent();await platform.bindModels(models);context.scope.assertCurrent();
-        context.provide(configurationPlatformDeclaration.id,configurationServices.execution,platform.execution);
-        context.provide(configurationPlatformDeclaration.id,configurationServices.diagnostics,platform.diagnostics);
-        context.provide(configurationPlatformDeclaration.id,configurationServices.modelSelection,platform.selection);
-      },
-      start:()=>platform.start(),quiesce:reason=>platform.quiesce(reason),stop:reason=>platform.stop(reason),dispose:()=>platform.close(),
-    };
-  };
-}

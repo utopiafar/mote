@@ -15,7 +15,7 @@ import {createRuntimeUsageEvents} from './host/runtime-events.js';
 import {HOST_DELEGATION_CONTROL_DEFINITIONS} from './host/host-delegation.js';
 import {runtimeService, type RuntimeCapabilities, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
-import {DSH_RUNTIME_ID, dshRuntimePlugin, dshModelConfigured, prepareDshRun, DshProfileError, type DshModelAdapter, type NativeDshAssemblyBinding} from './runtime/dsh/provider.js';
+import {DSH_RUNTIME_ID, dshRuntimePlugin, dshModelConfigured, prepareDshRun, type DshModelAdapter} from './runtime/dsh/provider.js';
 import {CODEX_RUNTIME_ID, codexRuntimePlugin, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
 import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, cliRuntimePlugin, createCliImportAgent, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
@@ -36,7 +36,6 @@ import {defaultTaskRegistry} from './tasks/registry.js';
 import {createRegisteredReadPacks} from './tools/registry.js';
 import {AgentInputError, AgentNotConfiguredError, AgentProviderError, AgentResponseError, reportProgress, reportTrace, type AgentOptions, type AgentAnswer, type QueryInput, type QueryRunLease} from './types.js';
 import type {ImportAgentLaunch, ImportCapability} from './runtime/import-capability.js';
-import type {NativeDshApplication} from './runtime/dsh/application-contracts.js';
 
 export const OFFICIAL_AGENT_COMPOSITION_VERSION = '1.0.0' as const;
 
@@ -58,7 +57,7 @@ export interface OfficialAgentRuntimeDescriptor {
   readonly launch: (options: AgentOptions) => TrustedRuntimeLaunch | undefined;
   /** Codex has no child trace channel; DSH emits its own runtime events. */
   readonly emitHostToolTrace: boolean;
-  readonly plugin: (identity: ScopeIdentity, published: (binding: ServiceBinding) => void, options?: AgentOptions, applicationForRun?: (runId:string)=>NativeDshApplication|undefined) => PluginDefinition;
+  readonly plugin: (identity: ScopeIdentity, published: (binding: ServiceBinding) => void) => PluginDefinition;
   readonly prepare: (selection: ResolvedRunSelection, dependencies: RuntimeDependencies, assembly: RuntimeAssembly) => Promise<HostRunSession>;
 }
 
@@ -85,18 +84,8 @@ export interface OfficialAgentContribution {
 }
 
 function dshAdapter(options: AgentOptions): DshModelAdapter {
-  const {reader: _reader, runModel: _runModel, contextToolMode: _contextToolMode, codex: _codex, nativeDsh: _nativeDsh, ...adapter} = options;
+  const {reader: _reader, runModel: _runModel, contextToolMode: _contextToolMode, codex: _codex, ...adapter} = options;
   return adapter;
-}
-
-function detachedNativeDsh(binding: NativeDshAssemblyBinding): NativeDshAssemblyBinding {
-  if (!binding || !Number.isSafeInteger(binding.revision) || binding.revision < 0 || !(binding.signal instanceof AbortSignal) || typeof binding.assertCurrent !== 'function') throw new DshProfileError('dsh_profile_invalid');
-  return {revision: binding.revision, signal: binding.signal, ...structuredClone({assembly: binding.assembly, installedModules: binding.installedModules}), assertCurrent: () => binding.assertCurrent(), ...(binding.application?{application:binding.application}:{})};
-}
-
-async function nativeDshSnapshot(source: AgentOptions['nativeDsh'], input?:QueryInput): Promise<NativeDshAssemblyBinding | undefined> {
-  const binding = typeof source === 'function' ? await source(input) : source;
-  return binding === undefined ? undefined : detachedNativeDsh(binding);
 }
 
 function codexAdapter(options: AgentOptions): CodexModelAdapter {
@@ -178,7 +167,7 @@ export const DSH_OFFICIAL_RUNTIME: OfficialAgentRuntimeDescriptor = Object.freez
   }),
   launch: () => undefined,
   emitHostToolTrace: false,
-  plugin: (identity, published, options, applicationForRun) => dshRuntimePlugin(identity, {installedModules: async () => (await nativeDshSnapshot(options?.nativeDsh))?.installedModules ?? [], applicationForRun}, published),
+  plugin: (identity, published) => dshRuntimePlugin(identity, {}, published),
   prepare: (selection, dependencies, assembly) => prepareDshRun(selection, dependencies, assembly),
 });
 
@@ -306,8 +295,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     : undefined;
   const runtimes = cliRuntimeDescriptor ? [...composition.runtimes, cliRuntimeDescriptor] : composition.runtimes;
   validateModelOptions(original);
-  const native = original.nativeDsh;
-  const options = {...original, ...(native === undefined ? {} : {nativeDsh: typeof native === 'function' ? native : detachedNativeDsh(native)}), headers: original.headers && {...original.headers}, extraBody: original.extraBody && structuredClone(original.extraBody)};
+  const options = {...original, headers: original.headers && {...original.headers}, extraBody: original.extraBody && structuredClone(original.extraBody)};
   if (options.protocol === 'cli-plugin' && !cliRuntimeDescriptor) {
     return {
       configured: false,
@@ -316,7 +304,6 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     };
   }
   const selectedRuntime = selectOfficialRuntime(runtimes, options);
-  if (native && typeof native !== 'function' && selectedRuntime.id !== DSH_RUNTIME_ID) throw new DshProfileError('dsh_profile_invalid');
   const modelAdapter = selectedRuntime.modelAdapter(options);
   const configured = selectedRuntime.configured(options);
   const skills = Object.freeze(bundledSkills.filter(skill => skill.availability !== 'import').map(skill => Object.freeze({...skill})));
@@ -333,11 +320,10 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
   let closed = false, startup: Promise<void> | undefined;
   let modelBinding: ServiceBinding, outputBinding: ServiceBinding;
   const pending = new Set<Promise<AgentAnswer>>(), scopes = new Set<PluginResourceScope>();
-  const applications=new Map<string,NativeDshApplication>();
   const initialize = () => startup ??= (async () => {
     for (const runtime of runtimes) {
       const runtimeIdentity = runtimeIdentities.get(runtime.id)!;
-      await host.install(runtime.plugin(runtimeIdentity, binding => { runtimeBindings.set(runtime.id, binding); }, options, runId=>applications.get(runId)));
+      await host.install(runtime.plugin(runtimeIdentity, binding => { runtimeBindings.set(runtime.id, binding); }));
     }
     if (!runtimeBindings.has(selectedRuntime.id)) throw new OfficialCompositionUnavailableError([selectedRuntime.id], 'The selected official runtime did not publish its service.');
     await host.install({identity: foundationIdentity, contributions: [fixedModelService, hostOutputService], factory(context) {
@@ -358,9 +344,8 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     const runId = randomUUID(), resources = new PluginResourceScope(); scopes.add(resources);
     const scope = Object.assign(resources, {identity: identity('mote.agent.query')});
     scope.defer(()=>releaseContextTools(input));
-    let nativeAssembly: NativeDshAssemblyBinding | undefined;
-    let signal = AbortSignal.any([scope.signal, ...(input.signal ? [input.signal] : [])]);
-    const assertCurrent = () => { input.signal?.throwIfAborted(); if (closed) throw new AgentClosedError(); signal.throwIfAborted(); nativeAssembly?.assertCurrent(); nativeAssembly?.application?.assertCurrent(); input.assertContextAuthority?.(); };
+    const signal = AbortSignal.any([scope.signal, ...(input.signal ? [input.signal] : [])]);
+    const assertCurrent = () => { input.signal?.throwIfAborted(); if (closed) throw new AgentClosedError(); signal.throwIfAborted(); input.assertContextAuthority?.(); };
     const yieldPreparation=async()=>{
       if(performance.now()-preparationTurn>=50){await yieldTurn();preparationTurn=performance.now();}
     };
@@ -370,10 +355,6 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     const closeBridge = () => bridge ? bridgeClosing ??= bridge.close() : Promise.resolve();
     let primary = false;
     try {
-      nativeAssembly = await nativeDshSnapshot(options.nativeDsh,input);
-      if (nativeAssembly && selectedRuntime.id !== DSH_RUNTIME_ID) throw new DshProfileError('dsh_profile_invalid');
-      if (nativeAssembly) signal = AbortSignal.any([signal, nativeAssembly.signal]);
-      if(nativeAssembly?.application)applications.set(runId,nativeAssembly.application);
       await yieldPreparation();assertCurrent();
       reportProgress(input, {stage: 'starting'});
       trace({type: 'run.started', stage: 'starting', payload: {model: options.model, provider: options.provider, protocol: options.protocol, skill: input.skill ?? null, responseMode: input.responseMode ?? 'answer', question: input.question, traceContext: input.traceContext ?? null}});
@@ -385,9 +366,9 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       const selectedIdentity = runtimeIdentities.get(selectedRuntime.id)!;
       const allowedHostCapabilities: RuntimeHostCapability[] = ['tools', ...(selectedRuntime.capabilities.images ? ['images' as const] : []), ...(selectedRuntime.capabilities.hostDelegation ? ['hostDelegation' as const] : [])];
       const launch = selectedRuntime.launch(options);
-      const selection = resolveRunSelection({revision: nativeAssembly?.revision ?? 0,
-        profile: {id: selectedRuntime.profile.id, name: selectedRuntime.profile.name, revision: nativeAssembly?.revision ?? 0, runtimeProviderId: selectedRuntime.id, providerRef: {service: runtime.binding.service, revision: runtime.binding.revision, provider: {instance: {packageId: selectedIdentity.packageId, installationId: selectedIdentity.installationId, instanceId: selectedIdentity.instanceId}, contributionId: runtime.binding.provider.contributionId}}, assembly: nativeAssembly?.assembly ?? {packages: [], hooks: []}, allowedHostCapabilities},
-        providers: runtimes.map(candidate => ({id: candidate.id, binding: runtimeBindings.get(candidate.id)!, capabilities: candidate.capabilities, availability: {state: 'active' as const}})), installedModules: nativeAssembly?.installedModules.map(module => module.reference) ?? [],
+      const selection = resolveRunSelection({revision: 0,
+        profile: {id: selectedRuntime.profile.id, name: selectedRuntime.profile.name, revision: 0, runtimeProviderId: selectedRuntime.id, providerRef: {service: runtime.binding.service, revision: runtime.binding.revision, provider: {instance: {packageId: selectedIdentity.packageId, installationId: selectedIdentity.installationId, instanceId: selectedIdentity.instanceId}, contributionId: runtime.binding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities},
+        providers: runtimes.map(candidate => ({id: candidate.id, binding: runtimeBindings.get(candidate.id)!, capabilities: candidate.capabilities, availability: {state: 'active' as const}})), installedModules: [],
         model: {profile: {id: 'fixed-model', name: 'Fixed model', settings: selectedRuntime.modelSettings(options)}, profileRevision: 0, modelRevision: 0, connectionFingerprint: hash(modelAdapter), capabilities: {tools: true, images: true}},
         // This fixed-settings facade mirrors the existing model adapter's
         // declared tool and text/image surface. Catalogue discovery and dynamic
@@ -397,7 +378,6 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       });
       const openedSession = await createContextToolSession(options.reader, {...input, signal, onTrace: trace}, options.maxToolCalls);
       bridge = Object.assign(openedSession.session, {async close() { openedSession.close(); }});await yieldPreparation();assertCurrent();
-      await nativeAssembly?.application?.prepare(bridge.nativeExposure);await yieldPreparation();assertCurrent();
       const toolSnapshot=contextToolSnapshot(input);
       const assertToolPins=()=>{assertCurrent();try{toolSnapshot.assertAllActive();}catch{throw new ContextToolError('stale_tool_pin','The registered tool was revoked or replaced.','stop');}};
       const allowedTools=new Set(taskTools(input));
@@ -480,13 +460,6 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
               staged.discard();
               return {payload:omitted(),confirm(){},discard(){}};
             }
-            // Retain potential persistence before handing bytes to the SDK.
-            // This is separate from the ACK that makes originals citable.
-            if(nativeAssembly?.application){
-              if(!staged.nativeExposure)throw new ContextToolError('native_receipt_missing','The native persistence receipt is missing.','stop');
-              try{await nativeAssembly.application.retainExposure(staged.nativeExposure);assertCurrent();}
-              catch(cause){const failure=new ContextToolError('native_receipt_restricted','The native application context is no longer available.','stop');Object.assign(failure,{cause,...(typeof (cause as {statusCode?:unknown})?.statusCode==='number'?{statusCode:(cause as {statusCode:number}).statusCode}:{})});throw failure;}
-            }
             // The model receives the image, but diagnostics only need its identity
             // and size. Copying base64 into traces duplicates private originals and
             // can overwhelm the log viewer even when the read itself is bounded.
@@ -536,7 +509,6 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       session = await selectedRuntime.prepare(selection, dependencies, assembly);
       releaseControl=input.onRuntimeControl?.(session.control);
       const answer = await session.execute(); assertCurrent();
-      if(nativeAssembly?.application){await session.close();assertCurrent();await nativeAssembly.application.finish();assertCurrent();}
       trace({type: 'run.completed', stage: 'validating', phase: 'completed', status: 'succeeded', payload: {citations: answer.citations.map(citation => citation.id), toolCalls: answer.trace}});
       return answer;
     } catch (error) {
@@ -553,8 +525,8 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       try {
         // A preparation that failed before returning its session still left a
         // deferred close on this scope. Quiesce it before protecting SDK files.
-        await settleHostCleanup([() => releaseControl?.(),() => session?.close(), closeBridge, () => scope.close(), () => nativeAssembly?.application?.release()], primary, errors => trace({type: 'run.cleanup_failed', status: 'failed', payload: {count: errors.length}}));
-      } finally { applications.delete(runId);scopes.delete(resources); }
+        await settleHostCleanup([() => releaseControl?.(),() => session?.close(), closeBridge, () => scope.close()], primary, errors => trace({type: 'run.cleanup_failed', status: 'failed', payload: {count: errors.length}}));
+      } finally { scopes.delete(resources); }
     }
   }
   return {configured,

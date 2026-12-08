@@ -1,7 +1,5 @@
 import {AgentNotConfiguredError,type QueryInput} from '@mote/agent';
-import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
 import type {InsightSnapshot} from '@mote/shared';
 import type {FastifyInstance} from 'fastify';
 import {randomUUID} from 'node:crypto';
@@ -16,16 +14,6 @@ import {modelProfileIdSchema,type ModelSettingsStore} from '../model-settings.js
 import {insightRequestSchema} from '../query-request.js';
 import {scopeFields,validRange,type QueryScope} from '../query-scope.js';
 import {StoreError} from '../evidence-store.js';
-
-/** Review runs, snapshots and the complete insights transport have one owner. */
-export const insightServicesContribution={
-  id:'insight-services',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'service',id:'mote.central.insight-inputs',version:'1.0.0'}],
-  provides:[{kind:'service',id:'mote.central.insights',apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const insightServicesDeclaration={id:insightServicesContribution.id,apiVersion:'1'} as const;
-/** Report history and run receipts are replaceable while the vault stays live. */
-export const insightServicesReplacement='hot' as const;
 
 export interface InsightServicesDependencies {
   /** The trusted persistence/execution adapter opens resources only when this
@@ -145,23 +133,4 @@ export function createInsightServices(dependencies:InsightServicesDependencies):
     get runs(){return manager();},
     routes,
   });
-}
-
-/** The common host drives this lifecycle and owns its cleanup scope. */
-export function createInsightServicesFactory(dependencies:InsightServicesDependencies){
-  return (context:HostPluginContext):InsightServices=>{
-    const service=createInsightServices(dependencies);
-    context.scope.defer(()=>service.close());
-    return Object.freeze({
-      prepare:()=>service.prepare(),
-      start:()=>service.start(),
-      quiesce:(reason:StopReason)=>service.quiesce(reason),
-      stop:(reason:StopReason)=>service.stop(reason),
-      dispose:()=>service.dispose(),
-      get available(){return service.available;},
-      get runs(){return service.runs;},
-      routes:service.routes,
-      close:()=>service.close(),
-    });
-  };
 }

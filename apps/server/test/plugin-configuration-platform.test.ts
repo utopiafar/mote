@@ -7,8 +7,7 @@ import {setImmediate} from 'node:timers/promises';
 import {parse,stringify} from 'yaml';
 import {z} from 'zod';
 import {PluginHost} from '@mote/plugin-host';
-import type {ScopeIdentity} from '@mote/plugin-api/contracts';
-import {createConfigurationPlatform,createConfigurationPlatformFactory,configurationPlatformDeclaration,configurationServices} from '../src/plugins/configuration-platform.js';
+import {createConfigurationPlatform} from '../src/plugins/configuration-platform.js';
 import {defaultModelSettings} from '../src/model-settings.js';
 import {ExecutionSettings,executionSettingsSchema} from '../src/execution-settings.js';
 import {ConfigService} from '../src/config-service.js';
@@ -292,23 +291,6 @@ test('restart-only saved values stay pinned until restart and owner token confli
   assert.equal(restarted.configService.current(serverConfigDomain).port,49101);
 });
 
-test('real H04 factory owns stores and exact leases fence after provider shutdown',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-configuration-host-')),path=join(directory,'mote.yaml'),hostId={kind:'central' as const,id:'generated-host'};
-  const host=new PluginHost(hostId),identity:ScopeIdentity={packageId:'generated.configuration',installationId:'generated-build',instanceId:'default',activationId:'first',host:hostId};
-  t.after(async()=>{await host.close();await rm(directory,{recursive:true,force:true});});
-  const provider=await host.install({identity,contributions:[configurationPlatformDeclaration],restartRequired:true,factory:createConfigurationPlatformFactory({path,initialDocument:seed()},modelDependencies())});
-  const binding={provider:{scope:identity,contributionId:configurationPlatformDeclaration.id},service:configurationServices.execution,revision:0};
-  const lease=await host.acquire(configurationServices.execution,binding),events:unknown[]=[];
-  lease.value.subscribe(value=>events.push(value));await lease.value.update({agentConcurrency:3},0);
-  assert.equal(lease.value.snapshot().value.agentConcurrency,3);assert.equal(events.length,1);
-  const selection=await host.acquire(configurationServices.modelSelection,{...binding,service:configurationServices.modelSelection});
-  assert.equal(selection.value.select('chat').settings.model,'generated-model');
-  await provider.close('restart');assert.equal(lease.signal.aborted,true);assert.throws(()=>lease.value.snapshot());
-  assert.equal(host.snapshot().contributions.length,0);
-  const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
-  await restarted.execution.update({agentConcurrency:4},1);await setImmediate();assert.equal(events.length,1);
-});
-
 // ROOTS-1 initializes configuration before constructing its AGENT callbacks.
 // The platform must adopt that exact service, not create a second file owner.
 test('adopted initialized service supplies early execution settings, late AGENT binding and single file owner',async t=>{
@@ -346,7 +328,7 @@ for(const failure of ['initialize','models'] as const)test(`adopted service clos
   let closes=0;const close=service.close.bind(service);service.close=()=>{closes++;return close();};
   const platform=createConfigurationPlatform({path,initialDocument:seed()},{configService:service}),host=new PluginHost({kind:'central',id:'adoption-failure'});
   t.after(async()=>{await host.close();await platform.close();if(!closes)await service.close();await rm(directory,{recursive:true,force:true});});
-  const installing=host.install({identity:{host:host.identity,packageId:'generated.config',installationId:'adopted',instanceId:'configuration',activationId:failure},contributions:[configurationPlatformDeclaration],factory:context=>{
+  const installing=host.install({identity:{host:host.identity,packageId:'generated.config',installationId:'adopted',instanceId:'configuration',activationId:failure},contributions:[{id:'configuration-platform',apiVersion:'1'}],factory:context=>{
     context.scope.defer(()=>platform.close());
     return {async prepare(){await platform.prepare();if(failure==='models')await platform.bindModels({...modelDependencies(),prepare:async()=>{throw Error('Generated AGENT setup failure');}});},start(){},quiesce:reason=>platform.quiesce(reason),stop:()=>platform.close(),dispose:()=>platform.close()};
   }});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fileURLToPath, pathToFileURL} from 'node:url';
-import {compileNativeDshProfile, createRuntimePatch, DSH_RUNTIME_ID} from '../dist/runtime/dsh/profile-compiler.js';
+import {fileURLToPath} from 'node:url';
+import {createRuntimePatch, DSH_RUNTIME_ID} from '../dist/runtime/dsh/profile-compiler.js';
 import {createDshHostChannel, contextToolPayload} from '../dist/runtime/dsh/context-plugin.js';
 import {createDshRuntimeProvider, dshRuntimePlugin} from '@mote/agent/runtime/dsh';
 import {createDshModelAdapter} from '../dist/models/dsh-adapter.js';
@@ -34,32 +34,7 @@ import {ContextToolError} from '../dist/tool-errors.js';
 const manualJourneys = process.env.MOTE_TEST_DSH_JOURNEYS === '1';
 
 const scope = {packageId: 'generated.runtime', installationId: 'generated-install', instanceId: 'generated-instance', activationId: 'generated-active', host: {kind: 'central', id: 'generated-host'}};
-const reference = exportName => ({contribution: {instance: {packageId: scope.packageId, installationId: scope.installationId, instanceId: scope.instanceId}, contributionId: 'native'}, revision: 1, artifactDigest: 'a'.repeat(64), exportName});
 const profile = () => ({binding: {service: {id: 'mote.agent.runtime', apiVersion: '1'}, provider: {scope, contributionId: DSH_RUNTIME_ID}, revision: 1}, runtimeId: DSH_RUNTIME_ID, profileId: 'generated-profile', profileRevision: 1, assemblyFingerprint: 'b'.repeat(64), taskKind: 'query', configuration: {assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images'], launch: {}}});
-const packageRoot = fileURLToPath(new URL('./fixtures/dsh-native-probe', import.meta.url));
-const installed = (ref, extra = {}) => ({reference: ref, packageRoot, packageName: '@mote/dsh-native-probe', packageVersion: '0.0.0', subpath: '.', grantedCapabilities: ['tools', 'hooks', 'factory', 'agents'], ...extra});
-
-test('DSH compiler resolves exact installed public native refs and keeps package-level grants', async () => {
-  const p = profile(), ref = reference('root'); p.configuration.assembly.packages = [ref];
-  const entries = await compileNativeDshProfile(p, [installed(ref)]);
-  assert.equal(entries.length, 1); assert.match(entries[0].specifier, /dsh-native-probe\/index\.mjs$/);
-  await assert.rejects(compileNativeDshProfile(p, [installed(ref, {grantedCapabilities: ['tools']})]), {code: 'dsh_module_unavailable'});
-});
-
-test('DSH compiler rejects duplicate references, missing dependencies, unknown artifacts and secret-bearing runtime config before startup', async () => {
-  const ref = reference('root');
-  const duplicate = profile(); duplicate.configuration.assembly.packages = [ref]; duplicate.configuration.assembly.hooks = [ref];
-  await assert.rejects(compileNativeDshProfile(duplicate, [installed(ref)]), {code: 'dsh_profile_invalid'});
-  const p = profile(); p.configuration.assembly.packages = [ref];
-  await assert.rejects(compileNativeDshProfile(p, []), {code: 'dsh_module_unavailable'});
-  await assert.rejects(compileNativeDshProfile(p, [installed(ref, {requires: [reference('missing')]})]), {code: 'dsh_dependency_missing'});
-  for (const mutate of [p => { p.configuration.apiKey = 'generated-private-key'; }, p => { p.configuration.assembly.packages = [{...ref, packagePath: '/generated/private/source.mjs'}]; }, p => { p.configuration.launch.secret = 'generated-private-key'; }]) {
-    const value = profile(); mutate(value);
-    await assert.rejects(compileNativeDshProfile(value, []), error => {
-      assert.equal(error.code, 'dsh_profile_invalid'); assert.doesNotMatch(error.message, /generated-private|private\/source/); return true;
-    });
-  }
-});
 
 test('DSH compiler emits static loader entries and privacy defaults without source rewriting', () => {
   const patch = JSON.parse(createRuntimePatch('/generated/public/context.mjs', 'generated-model', 'http://127.0.0.1:1/v1', 'off', 1024));
@@ -248,18 +223,9 @@ test('Host image payload keeps private preparation tokens and pixels out of mode
 
 // Real DSH journey fixture: real SDK child, generated data and loopback only.
 // Individual cases opt into manual selection when they need a complete model journey.
-async function selectedJourney(t, mode = 'success', options = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'mote-a05-journey-')), tracePath = join(root, 'child.jsonl');
+async function selectedJourney(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'mote-a05-journey-'));
   t.after(() => rm(root, {recursive: true, force: true}));
-  const nativeRoot = join(root, 'native');
-  const {mkdir} = await import('node:fs/promises'); await mkdir(nativeRoot);
-  await writeFile(join(nativeRoot, 'package.json'), JSON.stringify({name: '@mote/a05-generated', version: '0.0.0', type: 'module', exports: {'.': './index.mjs'}, dsh: {native: {capabilities: ['tools']}}}));
-  await writeFile(join(nativeRoot, 'index.mjs'), `import {appendFileSync} from 'node:fs';
-export const inject=['tools'];
-const trace=event=>appendFileSync(${JSON.stringify(tracePath)},JSON.stringify({event,pid:process.pid,home:process.env.HOME})+'\\n');
-export function apply(ctx){trace('loaded');ctx.effect(()=>()=>trace('disposed'));
-${mode === 'extra_write' ? "ctx.tools.register({name:'write_file',description:'Generated forbidden write',parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{},render:()=>[]},execute:async()=>({})});" : ''}}
-`);
   const requests = [], events = [], resources = [];
   const record = {id: '22222222-2222-4222-8222-222222222222', capturedAt: '2026-11-01T10:00:00.000Z', appName: 'Generated notes', ocrText: 'The generated observatory review finished on Sunday.'};
   let reads = 0, validations = 0;
@@ -272,15 +238,14 @@ ${mode === 'extra_write' ? "ctx.tools.register({name:'write_file',description:'G
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const model = {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: `http://127.0.0.1:${server.address().port}`, maxTokens: 1024, requestTimeoutMs: 10000};
-  const nativeRef = reference('root'), module = {...installed(nativeRef), packageRoot: nativeRoot, packageName: '@mote/a05-generated', grantedCapabilities: ['tools']};
   const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()}, foundationIdentity = {...runtimeIdentity, packageId: 'generated.foundation', activationId: randomUUID()};
   const host = new PluginHost(hostIdentity); t.after(() => host.close());
   let runtimeBinding, modelBinding, outputBinding;
-  await host.install(dshRuntimePlugin(runtimeIdentity, {installedModules: [module], resourceObserver: event => resources.push(event)}, binding => { runtimeBinding = binding; }));
+  await host.install(dshRuntimePlugin(runtimeIdentity, {resourceObserver: event => resources.push(event)}, binding => { runtimeBinding = binding; }));
   const modelContract = {id: 'generated.model', apiVersion: '1'};
   await host.install({identity: foundationIdentity, contributions: [modelContract, hostOutputService], factory(ctx) { return {prepare() {}, start() { modelBinding = ctx.provide(modelContract.id, modelContract, model); outputBinding = ctx.provide(hostOutputService.id, hostOutputService, createHostOutputProvider()); }, quiesce() {}, stop() {}, dispose() {}}; }});
   const runtime = await host.acquire(runtimeService, runtimeBinding), modelLease = await host.acquire(modelContract, modelBinding), output = await host.acquire(hostOutputService, outputBinding);
-  const selection = resolveRunSelection({revision: 1, profile: {id: 'generated-dsh', name: 'Generated DSH', revision: 1, runtimeProviderId: DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [nativeRef], hooks: []}, allowedHostCapabilities: ['tools', 'images', 'hostDelegation']}, providers: [{id: DSH_RUNTIME_ID, binding: runtimeBinding, capabilities: runtime.value.capabilities, availability: {state: 'active'}}], installedModules: [nativeRef], model: {profile: {id: 'generated-model', name: 'Generated model', settings: {...model, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}}, requirements: {taskKind: 'query', capabilities: ['tools']}});
+  const selection = resolveRunSelection({revision: 1, profile: {id: 'generated-dsh', name: 'Generated DSH', revision: 1, runtimeProviderId: DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images', 'hostDelegation']}, providers: [{id: DSH_RUNTIME_ID, binding: runtimeBinding, capabilities: runtime.value.capabilities, availability: {state: 'active'}}], installedModules: [], model: {profile: {id: 'generated-model', name: 'Generated model', settings: {...model, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}}, requirements: {taskKind: 'query', capabilities: ['tools']}});
   const input = pinContextTools({question: 'Summarize the generated observatory review', skill: 'memory-extraction', ...(options.signal ? {signal: options.signal} : {}), validateOutput(answer) { validations++; assert.equal(answer.citations[0].id, record.id); }}, reader);
   const bridge = await startBridge(reader, input); let bridgeClosing;
   const closeBridge = () => bridgeClosing ??= bridge.close(); t.after(closeBridge);
@@ -293,7 +258,7 @@ ${mode === 'extra_write' ? "ctx.tools.register({name:'write_file',description:'G
       try { return {payload: contextToolPayload(staged.value), confirm: staged.confirm, discard: staged.discard}; }
       catch (error) { staged.discard(); throw error; }
     }, close: closeBridge, observe: event => events.push(event)};
-  return {root, tracePath, resources, requests, record, context, bridge, input, events, model, nativeRoot, nativeRef, module, selection, runtime, modelLease, output, runScope, assembly, get reads() { return reads; }, get validations() { return validations; },
+  return {root, resources, requests, record, context, bridge, input, events, model, selection, runtime, modelLease, output, runScope, assembly, get reads() { return reads; }, get validations() { return validations; },
     prepare: () => prepareDshRun(selection, {runId: randomUUID(), scope: runScope, input, runtime, model: {...modelLease, selection: selection.modelSelection}, output, tools: {definitions, bindings: [], assertCurrent() {}}, commitFence: {assertCurrent() {}}, budget: {activeTimeoutMs: 15000}, activeBudget: new ActiveExecutionBudget(15000)}, assembly),
   };
 }
@@ -313,10 +278,6 @@ test('selected A05 journey: generated original reaches the real DSH child and on
   assert.equal(f.events.filter(({event}) => event.type === 'tools.ready').length, 1);
   assert.equal(f.events.at(-1).event.terminal.kind, 'completed');
   assert.deepEqual(f.resources.map(event => event.type), ['created', 'closed']);
-  const childEvents = (await readFile(f.tracePath, 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.deepEqual(childEvents.map(event => event.event), ['loaded', 'disposed']); assert.notEqual(childEvents[0].pid, process.pid);
-  assert.equal(childEvents[0].home, join(f.resources[0].root, 'home'));
-  assert.throws(() => process.kill(childEvents[0].pid, 0), {code: 'ESRCH'});
   await assert.rejects(access(f.resources[0].root), {code: 'ENOENT'});
 });
 
@@ -324,7 +285,7 @@ test('selected A05 journey: cancellation releases the Host barrier and closes th
   const controller = new AbortController(), reason = new DOMException('Generated DSH cancellation', 'AbortError');
   let requestSeen, releaseResponse;
   const seen = new Promise(resolve => { requestSeen = resolve; }), held = new Promise(resolve => { releaseResponse = resolve; });
-  const f = await selectedJourney(t, 'success', {signal: controller.signal, async beforeResponse(count) {
+  const f = await selectedJourney(t, {signal: controller.signal, async beforeResponse(count) {
     if (count === 1) { requestSeen(); await held; }
   }});
   const session = await f.prepare(), execution = session.execute().then(() => undefined, error => error);
@@ -343,9 +304,6 @@ test('selected A05 journey: cancellation releases the Host barrier and closes th
     assert.equal(f.events.filter(({event}) => event.type === 'attempt.terminal').length, 0, 'no late runtime terminal was observed');
     assert.deepEqual(f.events.at(-1).event.terminal, {kind: 'cancelled', cause: 'cancelled'});
     assert.deepEqual(f.resources.map(event => event.type), ['created', 'closed']);
-    const child = JSON.parse((await readFile(f.tracePath, 'utf8')).trim().split('\n')[0]);
-    assert.notEqual(child.pid, process.pid);
-    assert.throws(() => process.kill(child.pid, 0), {code: 'ESRCH'}, 'the DSH child process exited');
     await assert.rejects(access(f.resources[0].root), {code: 'ENOENT'});
   } finally {
     releaseResponse();
@@ -354,32 +312,16 @@ test('selected A05 journey: cancellation releases the Host barrier and closes th
   }
 });
 
-test('selected A05 journey: an actual native write schema blocks Provider prepare before model traffic', {skip: !manualJourneys, timeout: 15000}, async t => {
-  const f = await selectedJourney(t, 'extra_write');
-  await assert.rejects(f.prepare(), {reason: 'tools_unverified'});
-  assert.equal(f.requests.length, 0); assert.equal(f.reads, 0); assert.equal(f.validations, 0);
-  assert.equal(f.events.some(({event}) => event.type === 'tools.ready'), false);
-  assert.deepEqual(f.resources.map(event => event.type), ['created', 'closed']); await assert.rejects(access(f.resources[0].root), {code: 'ENOENT'});
-  const child = JSON.parse((await readFile(f.tracePath, 'utf8')).trim().split('\n')[0]);
-  assert.equal(child.event, 'loaded'); assert.notEqual(child.pid, process.pid);
-  assert.equal(child.home, join(f.resources[0].root, 'home'));
-  assert.throws(() => process.kill(child.pid, 0), {code: 'ESRCH'});
-});
-
 test('selected A05 journey: a missing context plugin prevents child readiness and leaves no process or private profile', {skip: !manualJourneys, timeout: 15000}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'mote-a05-no-host-')); t.after(() => rm(root, {recursive: true, force: true}));
-  const patch = join(root, 'runtime.patch.json'), witness = join(root, 'witness.mjs'), tracePath = join(root, 'child.jsonl');
-  await writeFile(witness, `import {appendFileSync} from 'node:fs'; export function apply(){appendFileSync(${JSON.stringify(tracePath)},JSON.stringify({pid:process.pid,home:process.env.HOME})+'\\n');}`);
-  const entries = JSON.parse(createRuntimePatch(fileURLToPath(new URL('../dist/plugin.mjs', import.meta.url)), 'generated-model', undefined, undefined, 1024, {}, 'Generated Host policy', [{id: 'generated-lifecycle-witness', specifier: pathToFileURL(witness).href}]));
+  const patch = join(root, 'runtime.patch.json');
+  const entries = JSON.parse(createRuntimePatch(fileURLToPath(new URL('../dist/plugin.mjs', import.meta.url)), 'generated-model', undefined, undefined, 1024, {}, 'Generated Host policy'));
   for (const entry of entries) if (entry.insert) entry.insert = entry.insert.filter(plugin => plugin.id !== 'mote-context');
   assert.ok(entries.find(entry => entry.id === 'sdk-jsonrpc-server').inject.includes('moteReady'));
   await writeFile(patch, JSON.stringify(entries));
   const harness = new DeepSeekHarness({profile: 'sdk-minimal', patches: [patch], dshHome: join(root, 'home'), cwd: root, processCwd: root, model: 'generated-model', initializeTimeoutMs: 3000, env: {PATH: process.env.PATH, HOME: join(root, 'home'), DEEPSEEK_API_KEY: 'generated-key', MOTE_HOST_RUN: ''}});
   t.after(() => harness.close());
   await assert.rejects(harness.start()); await harness.close();
-  const child = JSON.parse((await readFile(tracePath, 'utf8')).trim().split('\n')[0]);
-  assert.notEqual(child.pid, process.pid); assert.equal(child.home, join(root, 'home'));
-  assert.throws(() => process.kill(child.pid, 0), {code: 'ESRCH'});
   await rm(root, {recursive: true, force: true}); await assert.rejects(access(root), {code: 'ENOENT'});
 });
 

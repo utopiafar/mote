@@ -1,8 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {formatEvidenceRef} from '@mote/shared';
-import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import type {AgentImportHost,AgentImportHostDependencies} from '../agent-import-host.js';
@@ -20,19 +18,6 @@ import {ImportUploads,registerImportUploads} from '../import-uploads.js';
 import {UploadHttpProtection} from '../local-rate-limits.js';
 import type {FileProcessing} from '../file-processing.js';
 import {StoreError} from '../evidence-store.js';
-import {centralServices} from './central-contracts.js';
-
-export const importServicesContribution={
-  id:'import-services',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[
-    {kind:'host',id:'mote.vault-platform',version:'1.0.0'},
-    {kind:'host',id:'mote.owner-authorization',version:'1.0.0'},
-    {kind:'service',id:centralServices.execution.id,version:'1.0.0'},
-  ],
-  provides:[],
-} as const satisfies ManifestContribution;
-export const importServicesDeclaration={id:importServicesContribution.id,apiVersion:'1'} as const;
-export const importServicesReplacement='hot' as const;
 
 export interface ImportServicesDependencies extends AgentImportHostDependencies {
   readonly store:ConstructorParameters<typeof ImportStore>[0];
@@ -177,11 +162,4 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
     dispose:close,
     close,
   });
-}
-
-export function createImportServicesFactory(platform:ImportServices){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {prepare:platform.prepare,start:platform.start,quiesce:platform.quiesce,stop:platform.stop,dispose:platform.dispose};
-  };
 }

@@ -1,9 +1,7 @@
 import {modelPrompt} from '../model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,ServiceBinding,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
@@ -51,17 +49,7 @@ import type {ObservabilityAssembly} from './observability-platform.js';
 import {assistantDraftScope,currentArchiveTaskScope,type AssistantDrafts} from '../assistant-drafts.js';
 import {currentInstructionRequestId} from '../assistant-current-instruction.js';
 import type {ConversationActionHandoff} from '../owner-calendar-control.js';
-import {centralServices,type QueryDomain} from './central-contracts.js';
-
-/** This owner keeps admitted model runs and the insight entry. Routes and preparation
- * are contributed by the same query domain activation. */
-export const queryRuntimeContribution={
-  id:'query-runtime',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[],
-  provides:[{kind:'service' as const,id:centralServices.query.id,apiVersion:centralServices.query.apiVersion,cardinality:'single' as const}],
-} as const satisfies ManifestContribution;
-export const queryRuntimeDeclaration={id:queryRuntimeContribution.id,apiVersion:'1'} as const;
-export const queryRuntimeReplacement='hot' as const;
+import type {QueryDomain} from './central-contracts.js';
 
 /** Installed SQLite owned by the vault. Query preparation and publication read
  * evidence revisions and execution fences through this borrowed repository. */
@@ -437,16 +425,3 @@ export function createQueryRuntimePlatform(dependencies:QueryRuntimeDependencies
   });
 }
 export type QueryRuntimeServices=QueryRuntimePlatform;
-
-export interface QueryRuntimeStarted {readonly query:ServiceBinding}
-
-export function createQueryRuntimeFactory(platform:QueryRuntimePlatform,onStarted?:(value:QueryRuntimeStarted)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare:platform.prepare,
-      start(){platform.start();const query=context.provide(queryRuntimeContribution.id,centralServices.query,platform.query);onStarted?.({query});},
-      quiesce:(reason:StopReason)=>platform.quiesce(reason),stop:(reason:StopReason)=>platform.stop(reason),dispose:platform.dispose,
-    };
-  };
-}

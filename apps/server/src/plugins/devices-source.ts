@@ -1,8 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {heartbeatSchema,type DeviceRecord,type Heartbeat} from '@mote/shared';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
 import {StoreError} from '../evidence-store.js';
 import {sendConditionalJson} from '../http-etag.js';
 import type {RequestAuthority} from './central-contracts.js';
@@ -41,14 +39,6 @@ export interface DeviceSourceDependencies {
   readonly authority:DeviceRequestAuthority;
   readonly identity:DeviceIdentityCheck;
 }
-
-export const devicesSourceContribution={
-  id:'devices-source',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'},{kind:'host',id:'mote.owner-authorization',version:'1.0.0'}],
-  provides:[],
-} as const satisfies ManifestContribution;
-export const devicesSourceDeclaration={id:devicesSourceContribution.id,apiVersion:'1'} as const;
-export const devicesSourceReplacement='restart' as const;
 
 const unavailable=()=>new StoreError('Devices source is unavailable',503);
 
@@ -121,16 +111,3 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
   });
 }
 export type DevicesSource=ReturnType<typeof createDevicesSource>;
-
-/** Compiled trusted device-source owner. The host never infers routes from contributions. */
-export function createDevicesSourceFactory(options:DeviceSourceOptions,dependencies:DeviceSourceDependencies,registerRoutes?:((platform:DevicesSource)=>void)){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createDevicesSource(options,dependencies,context.scope);
-    context.scope.defer(()=>platform.close());
-    return {
-      prepare(){},
-      start(){platform.start();registerRoutes?.(platform);},
-      quiesce:(reason?:StopReason)=>platform.quiesce(reason),stop:(reason?:StopReason)=>platform.stop(reason),dispose:()=>platform.close(),
-    };
-  };
-}

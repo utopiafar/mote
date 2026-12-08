@@ -35,9 +35,9 @@ import {createAuthorizationPlatform} from '../src/plugins/authorization-platform
 import {createExecutionPlatform} from '../src/plugins/execution-platform.js';
 import {createSourceRuntimeOwner,createC10AuthorizationPort} from '../src/source-runtime-storage.js';
 import {createCaptureOwner} from '../src/capture-storage.js';
-import {codingSourceDeclaration,createCodingSourceFactory,createCodingSourceRoutes} from '../src/coding-source-plugin.js';
+import {createCodingSource,createCodingSourceRoutes} from '../src/coding-source-plugin.js';
 import {createCaptureIntake} from '../src/plugins/capture-intake.js';
-import {createC10Integration,createC10IntegrationFactory,c10IntegrationDeclaration,c10IntegrationContribution} from '../src/plugins/c10-integration.js';
+import {createC10Integration} from '../src/plugins/c10-integration.js';
 import type {RequestAuthority} from '../src/plugins/central-contracts.js';
 
 const ownerToken='generated-c10-owner';
@@ -55,7 +55,12 @@ async function fixture(t:TestContext){
   await sourceOwner.port.open(sourceRuntimeScope);
   sourceOwner.port.start();
   const runtime=sourceOwner.ownerRuntime();sources=sourceOwner.sourceStoreForAssembly();
-  await host.install({identity:identity(),contributions:[codingSourceDeclaration],factory:createCodingSourceFactory({runtime,sources,store},createCodingSourceRoutes(runtime))});
+  const codingRoutes=createCodingSourceRoutes(runtime);
+  await host.install({identity:identity(),contributions:[{id:'coding-source',apiVersion:'1'}],factory:context=>{
+    const source=createCodingSource({runtime,sources,store},codingRoutes,context.scope);
+    context.scope.defer(()=>source.close());
+    return {prepare:source.prepare,start:source.start,quiesce:source.quiesce,stop:async()=>{source.quiesce();await runtime.drainPipeline('mote.coding');await source.close();},dispose:source.close};
+  }});
   const files=new FileStore(store,sources);
   const captureOwner=createCaptureOwner({store,sources,files,materials,memoryInputs:memoryWork.inputs,memoryWork}),capture=createCaptureIntake({},{port:captureOwner.port});await capture.prepare();captureOwner.bindRepositories(authorization);await authorization.start();const captureC04=captureOwner.c04Port(authorization);capture.bindAuthorization(captureC04);capture.start();
   const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials,runtime),diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
@@ -71,8 +76,14 @@ async function fixture(t:TestContext){
   app.addHook('preParsing',async(request,_reply,payload)=>{if(request.headers['x-generated-abort']==='yes')abortedBody.resolve();return payload;});
   app.addHook('onRequestAbort',async(_request)=>{setImmediate(abortDone.resolve);});app.addContentTypeParser(['application/gzip'],{parseAs:'buffer'},(_req,body,done)=>done(null,body));
   app.setErrorHandler((error,_req,reply)=>{const e=error as Error&{statusCode?:number;code?:string};reply.code(e.statusCode??500).send({error:e.code??e.message});});
-  const factory=createC10IntegrationFactory(activate,mount=>mount(app));
-  const owner=await host.install({identity:identity(),contributions:[c10IntegrationDeclaration],factory:context=>{sourceScope=context.scope;return factory(context);}});assert.ok(sourceScope);
+  const owner=await host.install({identity:identity(),contributions:[{id:'source-integration',apiVersion:'1'}],factory:context=>{
+    sourceScope=context.scope;
+    const platform=activate();
+    const close=()=>platform.close();
+    const abort=()=>{void close().catch(()=>{});};context.scope.signal.addEventListener('abort',abort,{once:true});
+    context.scope.defer(async()=>{try{await close();}finally{context.scope.signal.removeEventListener('abort',abort);}});
+    return {async prepare(){await platform.prepare(context.scope);platform.routes(app);},start:platform.start,quiesce:platform.quiesce,stop:close,dispose:close};
+  }});assert.ok(sourceScope);
   app.register(async child=>{
     const pins=new WeakMap<FastifyRequest,RequestAuthority>();
     child.addHook('onRequest',async req=>{const pin=authorization.bindRequest({authorization:req.headers.authorization,method:req.method,route:req.routeOptions.url!,params:req.params as {id?:string}});pins.set(req,pin);const c=connections.authenticate(req.headers.authorization);pinCredentials.set(pin,c&&!connections.isOwner(c)?c:undefined);});
@@ -100,7 +111,7 @@ test('source control binds real owner/collector request and actual device/platfo
   const page=await (await f.http('/api/sources','GET',undefined,paired.token)).json();assert.deepEqual(page.items.map((s:{id:string})=>s.id),['own']);
   assert.equal((await f.http('/api/sources/own/context','PATCH',{expectedVersion:0,description:'Generated owner context'},paired.token)).status,403);
   assert.equal((await f.http('/api/sources/own/context','PATCH',{expectedVersion:0,description:'Generated owner context'})).status,200);
-  assert.deepEqual(c10IntegrationContribution.provides,[]);assert.equal(f.sources.pipelines,f.runtime);assert.equal(f.sources.usesMemoryInputs(f.memoryWork.inputs),true);
+  assert.equal(f.sources.pipelines,f.runtime);assert.equal(f.sources.usesMemoryInputs(f.memoryWork.inputs),true);
   assert.throws(()=>f.integration.sourcesForAssembly,{statusCode:503});
   await f.connections.revoke(paired.credentialId);assert.equal((await f.http('/api/sources/own','PATCH',{enabled:false},paired.token)).status,401);assert.equal(f.sources.getSource('own').enabled,true);
 });

@@ -4,9 +4,7 @@ import {isDeepStrictEqual} from 'node:util';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,type CaptureInput} from '@mote/shared';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {StopReason} from '@mote/plugin-api/contracts';
 import type {SourceStore} from '../sources.js';
 import type {FileStore} from '../files.js';
 import type {MaterialStore} from '../materials.js';
@@ -50,13 +48,6 @@ export interface BoundAuthorizationRequest {
   readonly authorization?:string;readonly method:string;readonly route:string;
   readonly params?:Readonly<{id?:string}>;readonly origin?:string;readonly signal?:AbortSignal;
 }
-/** Executable local owner only; it advertises no ordinary issuer/control/write service.
- * The trusted host registry supplies real storage. This is not a release/package Manifest. */
-export const authorizationPlatformContribution={id:'authorization-platform',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'}],provides:[],
-} as const satisfies ManifestContribution;
-export const authorizationPlatformDeclaration={id:authorizationPlatformContribution.id,apiVersion:'1'} as const;
-export const authorizationPlatformReplacement='restart' as const;
 
 type RequestState={credential?:Readonly<ConnectionCredential>;mcp?:{write:boolean;sourceIds:readonly string[];staticTokenHash?:string};
   controller:AbortController;signal:AbortSignal;active:boolean;bound?:Readonly<Omit<BoundAuthorizationRequest,'authorization'|'signal'>>;timer?:ReturnType<typeof setTimeout>};
@@ -398,11 +389,3 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   });
 }
 export type AuthorizationPlatform=ReturnType<typeof createAuthorizationPlatform>;
-
-/** Compiled trusted host factory. No normal plugin receives admission, issuer or controls. */
-export function createAuthorizationPlatformFactory(options:AuthorizationPlatformOptions,dependencies:AuthorizationPlatformDependencies,repositories:AuthorizationRepositories){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createAuthorizationPlatform(options,dependencies);context.scope.defer(platform.close);
-    return {prepare:async()=>{await platform.prepare();platform.bindRepositories(repositories);},start:platform.start,quiesce:platform.quiesce,stop:platform.stop,dispose:platform.close};
-  };
-}

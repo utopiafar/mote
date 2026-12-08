@@ -14,13 +14,11 @@
  *
  * Manual selection only; this script is not part of the ordinary test glob.
  */
-import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {existsSync} from 'node:fs';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {fileURLToPath, pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
 
 const repository = resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -28,37 +26,6 @@ const repository = resolve(fileURLToPath(new URL('../', import.meta.url)));
 /** The matrix is intentionally explicit: each generated-fixture file owns one
  * converged seam, and the expected names below are the cases that establish it. */
 const cases = [
-  {
-    id: 'dsh-native-extension',
-    cwd: 'packages/agent',
-    file: 'test/dsh-native-extension.test.mjs',
-    covers: ['new-package', 'hook', 'factory-replacement', 'run', 'restart', 'dsh-query'],
-    tests: [
-      'native assembly validates public manifest, entries and factory ownership',
-      'real DSH loader runs the native package, changes request config, and restarts factory A to B',
-    ],
-  },
-  {
-    id: 'dsh-native-lifecycle',
-    cwd: 'packages/agent',
-    file: 'test/dsh-native-lifecycle.test.mjs',
-    covers: ['new-package', 'hook', 'revoke', 'failure-recovery'],
-    tests: [
-      'duplicate factory and circular inject reject only the candidate generation',
-      'acyclic native packages register provider-first regardless of declaration order',
-      'host control through the real DSH loader unregisters the native tool and hook',
-    ],
-  },
-  {
-    id: 'dsh-native-replacement',
-    cwd: 'packages/agent',
-    file: 'test/dsh-native-replacement.test.mjs',
-    covers: ['factory-replacement', 'run', 'restart', 'failure-recovery', 'dsh-query'],
-    tests: [
-      'hot replacement keeps the old generation for in-flight runs and rolls back a failed candidate',
-      'restart-required factory replacement becomes effective only in a fresh DSH process',
-    ],
-  },
   {
     id: 'agent-runtime-delegation',
     cwd: 'packages/agent',
@@ -166,9 +133,6 @@ const cases = [
 ];
 
 const requirements = Object.freeze({
-  'new-package': 'a new generated native package loads through the real DSH loader',
-  hook: 'a native hook participates in the live loop and unregisters',
-  'factory-replacement': 'factory A is replaced by factory B only through restart',
   run: 'a real fixture query consumes generated evidence through the Host',
   revoke: 'unload/cancel/revocation fences later work',
   restart: 'a fresh process/profile restores only the current generation',
@@ -272,35 +236,6 @@ function printList() {
   }
 }
 
-/** Use the real assembly/lifecycle contracts to prove the fixture package and
- * factory replacement shape before the slower runtime cases start. */
-async function verifyFixtureShape() {
-  const fixtureRoot = join(repository, 'packages/agent/test/fixtures/dsh-native-probe');
-  const manifest = JSON.parse(await readFile(join(fixtureRoot, 'package.json'), 'utf8'));
-  assert.equal(manifest.name, '@mote/dsh-native-probe');
-  assert.equal(manifest.type, 'module');
-  for (const subpath of ['.', './factory-a', './factory-b', './control']) assert.ok(manifest.exports?.[subpath], `fixture export ${subpath}`);
-  assert.deepEqual([...(manifest.dsh?.native?.capabilities ?? [])].sort(), ['agents', 'factory', 'hooks', 'tools']);
-  for (const entry of ['index.mjs', 'factory-a.mjs', 'factory-b.mjs', 'control.mjs', 'replacement.mjs', 'lifecycle.mjs', 'lifecycle-control.mjs']) {
-    assert.equal(existsSync(join(fixtureRoot, entry)), true, `fixture entry ${entry}`);
-  }
-  const load = path => import(pathToFileURL(join(repository, path)).href);
-  const {planNativeDshAssembly, readNativeDshManifest} = await load('packages/agent/dist/runtime/dsh/native-assembly.js');
-  const {nativeDshRequiresRestart} = await load('packages/agent/dist/runtime/dsh/native-lifecycle.js');
-  const parsed = await readNativeDshManifest(fixtureRoot);
-  const plan = planNativeDshAssembly(fixtureRoot, parsed, [
-    {id: 'probe-native', subpath: '.', capabilities: ['tools', 'hooks']},
-    {id: 'probe-factory', subpath: './factory-a', factory: true, capabilities: ['factory']},
-    {id: 'probe-control', subpath: './control', capabilities: ['agents']},
-  ], ['tools', 'hooks', 'factory', 'agents']);
-  assert.equal(plan.entries.length, 3);
-  assert.equal(plan.factory?.subpath, './factory-a');
-  const factoryA = {id: 'factory-a'};
-  assert.equal(nativeDshRequiresRestart({factory: factoryA}, {factory: factoryA}), false);
-  assert.equal(nativeDshRequiresRestart({factory: factoryA}, {factory: {id: 'factory-b'}}), true);
-  return fixtureRoot;
-}
-
 async function main(argv) {
   const {values} = parseArgs({
     args: argv,
@@ -322,7 +257,6 @@ async function main(argv) {
   }
   const timeoutMs = values.timeout === undefined ? 180_000 : Number(values.timeout);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000) throw Error('--timeout must be an integer of at least 1000 ms');
-  const fixtureRoot = await verifyFixtureShape();
   const selectedCases = selected(values.only);
   const requiredPhases = values.only ? new Set(selectedCases.flatMap(testCase => testCase.covers)) : new Set(Object.keys(requirements));
   const started = Date.now();
@@ -361,8 +295,7 @@ async function main(argv) {
     fixtureOnly: true,
     liveModel: false,
     physicalDevice: false,
-    matrix: ['new-package', 'hook', 'factory-replacement', 'run', 'revoke', 'restart'],
-    fixture: fixtureRoot.replace(/^.*\/packages\//, 'packages/'),
+    matrix: ['run', 'revoke', 'restart'],
     durationMs: Date.now() - started,
     cases: results.map(result => ({
       id: result.testCase.id,

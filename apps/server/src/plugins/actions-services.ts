@@ -1,6 +1,4 @@
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
+import type {StopReason} from '@mote/plugin-api/contracts';
 import type {FastifyInstance} from 'fastify';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import {StoreError} from '../evidence-store.js';
@@ -20,14 +18,6 @@ export interface ActionsDomain {
   close():Promise<void>;
 }
 export interface ActionsServicesInputs {open():Promise<ActionsDomain>}
-
-/** Proposals, Todos, capability grants and managed delivery share this owner. */
-export const actionsServicesContribution={
-  id:'actions-services',version:'1.0.0',surface:'data',runtime:'host',
-  provides:[{kind:'service',id:'mote.central.actions',apiVersion:'1',cardinality:'single'}],
-} as const satisfies ManifestContribution;
-export const actionsServicesDeclaration={id:actionsServicesContribution.id,apiVersion:'1'} as const;
-export const actionsServicesReplacement='hot' as const;
 
 const unavailable=()=>new StoreError('Actions services are unavailable',503);
 const pollIntervalMs=15000;
@@ -87,10 +77,3 @@ export function createActionsServices(inputs:ActionsServicesInputs){
   });
 }
 export type ActionsServices=ReturnType<typeof createActionsServices>;
-
-export function createActionsServicesFactory(platform:ActionsServices){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    context.scope.defer(()=>platform.close());
-    return {prepare:platform.prepare,start:platform.start,quiesce:platform.quiesce,stop:platform.stop,dispose:platform.dispose};
-  };
-}

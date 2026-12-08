@@ -12,7 +12,7 @@ import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {Connections} from '../src/connections.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
-import {actionsServicesContribution,actionsServicesDeclaration,createActionsServices,createActionsServicesFactory} from '../src/plugins/actions-services.js';
+import {createActionsServices} from '../src/plugins/actions-services.js';
 import {createActionsServiceInputs} from '../src/action-service-inputs.js';
 
 const text='Generated appointment is scheduled on 18 September 2099.',ownerToken='generated-actions-owner';
@@ -48,7 +48,7 @@ function platform(state:State,providers:ActionPluginProvider[]=[provider()],conn
   const service=createActionsServices(adapter.inputs);
   return {...service,get available(){return service.available;},get actionsForAssembly(){return adapter.actionsForAssembly;}};
 }
-const install=(host:PluginHost,services:ReturnType<typeof platform>)=>host.install({identity:{host:host.identity,packageId:'generated.actions-services',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},contributions:[actionsServicesDeclaration],factory:createActionsServicesFactory(services)});
+const install=(host:PluginHost,services:ReturnType<typeof platform>)=>host.install({identity:{host:host.identity,packageId:'generated.actions-services',installationId:randomUUID(),instanceId:randomUUID(),activationId:randomUUID()},contributions:[{id:'actions-services',apiVersion:'1'}],factory:context=>{context.scope.defer(()=>services.close());return {prepare:services.prepare,start:services.start,quiesce:services.quiesce,stop:services.stop,dispose:services.dispose};}});
 const routed=(t:TestContext,services:ReturnType<typeof platform>)=>{const app=Fastify();services.routes(app);t.after(()=>app.close());return app;};
 
 async function pair(state:State){
@@ -217,11 +217,6 @@ test('a prepare that fails inside a caller transaction leaves the borrowed vault
   restored.actionsForAssembly.configure({enabled:true,timeZone:'UTC',reviewDeviceIds:[]});
   const action=await propose(s,restored);assert.equal(action.status,'proposed');
   await restored.close();
-});
-
-test('the contribution declares its lifecycle port',()=>{
-  assert.deepEqual(actionsServicesContribution.provides,[{kind:'service',id:'mote.central.actions',apiVersion:'1',cardinality:'single'}]);
-  assert.equal(actionsServicesDeclaration.id,'actions-services');
 });
 
 test('failure after handler registration releases the partial domain without closing its borrowed vault or executor',async t=>{

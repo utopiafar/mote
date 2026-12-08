@@ -1,9 +1,8 @@
 import {monitorEventLoopDelay,type IntervalHistogram} from 'node:perf_hooks';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import type {ManifestContribution} from '@mote/plugin-api';
 import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
-import {currentServiceAccess,type HostPluginContext,type HostScope} from '@mote/plugin-host';
+import {currentServiceAccess} from '@mote/plugin-host';
 import type {TokenUsage,UsageAttribution,UsageReceipt} from '@mote/shared';
 import {ServerDiagnostics,diagnosticStageFilters,type ServerDiagnosticsOptions} from '../diagnostics.js';
 import {scopeFields} from '../query-scope.js';
@@ -11,7 +10,7 @@ import {UsageLedger,type OperationUsage} from '../usage.js';
 import {UsageStatistics} from '../usage-statistics.js';
 import {registerUsageStatisticsRoutes} from '../usage-statistics-routes.js';
 import {createUpdateService,registerUpdateRoutes,type ReleaseCheck,type UpdateContext} from '../updates.js';
-import {centralServices,type UsageRecording} from './central-contracts.js';
+import type {UsageRecording} from './central-contracts.js';
 
 export function prepareUsageStatistics(store:ConstructorParameters<typeof UsageStatistics>[0]) {
   const recorder=new UsageStatistics(store);
@@ -108,17 +107,6 @@ const flatEvents=(diagnostics:ServerDiagnostics,afterSeq:number,limit:number)=>{
   });
   return Object.freeze({items:Object.freeze(items),nextSeq:page.nextSeq,oldestSeq:page.oldestSeq});
 };
-
-/** The plugin platform owns the package Manifest. This is the actual data-contribution fragment.
- * A restart platform owns the writer/ledger/observer/update objects; ordinary plugins
- * consume the frozen usage-recording port, never the diagnostics writer. */
-export const observabilityPlatformContribution={
-  id:'observability-platform',version:'1.0.0',surface:'data',runtime:'host',
-  requires:[{kind:'host',id:'mote.vault-platform',version:'1.0.0'}],
-  provides:[centralServices.usage].map(service=>({kind:'service' as const,id:service.id,apiVersion:service.apiVersion,cardinality:'single' as const})),
-} as const satisfies ManifestContribution;
-export const observabilityPlatformDeclaration={id:observabilityPlatformContribution.id,apiVersion:'1'} as const;
-export const observabilityPlatformReplacement='restart' as const;
 
 /** The existing admitted-usage semantics: a receipt exists only after a real
  * model start or sample, so queue/refusal/cancel-before-start leave no fake row. */
@@ -302,20 +290,4 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
     usagePort:()=>usagePort,
     routes,
   });
-}
-
-/** Compiled trusted host factory. The published contribution is only the frozen
- * usage-recording port; writer, event loop, update service and raw reads stay
- * behind the trusted assembly. onStarted is a trusted build handoff only and is
- * not published as a service or manifest capability. */
-export function createObservabilityPlatformFactory(options:ObservabilityPlatformOptions,dependencies:ObservabilityPlatformDependencies,onStarted?:(platform:ObservabilityPlatform,scope:HostScope)=>void){
-  return (context:HostPluginContext):PluginLifecycle=>{
-    const platform=createObservabilityPlatform(options,dependencies,context.scope);
-    context.scope.defer(()=>platform.close());
-    return {...platform,start:async()=>{
-      platform.start();
-      context.provide(observabilityPlatformContribution.id,centralServices.usage,platform.usagePort());
-      onStarted?.(platform,context.scope);
-    }};
-  };
 }

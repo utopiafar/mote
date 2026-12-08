@@ -6,17 +6,12 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import Fastify from 'fastify';
 import type {ReleaseManifest} from '@mote/shared/release';
-import {PluginHost} from '@mote/plugin-host';
-import type {PluginScope,ScopeIdentity,ServiceBinding} from '@mote/plugin-api/contracts';
+import type {PluginScope} from '@mote/plugin-api/contracts';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {ServerDiagnostics,safeError} from '../src/diagnostics.js';
-import {centralServices} from '../src/plugins/central-contracts.js';
-import {
-  createObservabilityPlatform,createObservabilityPlatformFactory,observabilityPlatformContribution,
-  observabilityPlatformDeclaration,observabilityPlatformReplacement,type ObservabilityRouteViews,
-} from '../src/plugins/observability-platform.js';
+import {createObservabilityPlatform,type ObservabilityRouteViews} from '../src/plugins/observability-platform.js';
 import {MOTE_PROTOCOL_RANGE} from '@mote/shared';
 import {FeatureScope} from '../src/features/index.js';
 import type {ReleaseCheck} from '../src/updates.js';
@@ -53,33 +48,6 @@ function routeViews(overrides:{status?:unknown;updates?:unknown;buildInfo?:unkno
     diagnostics:()=>({execution:{},services:{},queue:{},storage:{},...overrides.diagnostics}),
   };
 }
-
-test('restart contribution publishes only the frozen usage port and releases its writer on host close',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-observability-host-')),store=new Store(directory),logs=join(directory,'logs');
-  const vault=createVaultPlatformAssembly({dataDir:directory},{store}),vaultOwner=createTestScope();await vault.prepare();
-  const host=new PluginHost({kind:'central',id:'generated-host'});
-  t.after(async()=>{await host.close();await vault.close();await vaultOwner.close();store.close();rmSync(directory,{recursive:true,force:true});});
-  const identity:ScopeIdentity={packageId:'generated.observability',installationId:'generated-install',instanceId:'generated-observability',activationId:'generated-activation',host:{kind:'central',id:'generated-host'}};
-  let usageBinding:ServiceBinding|undefined;
-  const factory=createObservabilityPlatformFactory({logDirectory:logs,update:{currentVersion:'0.4.0',runtime:'native'},updateDependencies:{checkRelease:async()=>({manifest:release,available:false})}},
-    {usageForScope:scope=>vault.usageForAssembly(vaultOwner.scope,scope)});
-  const handle=await host.install({identity,restartRequired:true,contributions:[observabilityPlatformDeclaration],factory:context=>factory({...context,
-    provide:(id,contract,value,revision)=>{const binding=context.provide(id,contract,value,revision);if(contract.id===centralServices.usage.id)usageBinding=binding;return binding;}})});
-  assert.ok(usageBinding);assert.equal(host.snapshot().contributions[0].restartRequired,true);
-  assert.deepEqual(observabilityPlatformContribution.provides.map(service=>service.id),[centralServices.usage.id]);
-  assert.equal(observabilityPlatformContribution.requires[0].id,'mote.vault-platform');assert.equal(observabilityPlatformReplacement,'restart');
-  const lease=await host.acquire(centralServices.usage,usageBinding!);
-  assert.deepEqual(Object.keys(lease.value).sort(),['operation','start']);
-  for(const key of ['summary','setPrice','prices','diagnostics','snapshot','events','forAssembly','close'] as const)assert.equal(key in lease.value,false,key);
-  const meter=lease.value.start('fixture','fixture-model','generated-operation',{operationId:'generated-operation',agentId:'generated-agent',moduleId:'generated-module',skillId:null});
-  assert.equal(lease.value.operation('missing-operation').items.length,0);
-  meter.update(tokens);const receipt=meter.finish('completed');assert.equal(receipt.status,'completed');
-  assert.equal(lease.value.operation('generated-operation').items.length,1);
-  await handle.close('disabled');assert.throws(()=>lease.assertCurrent());
-  assert.throws(()=>meter.update(tokens),{statusCode:503},'a retained meter cannot write after host close');
-  assert.throws(()=>meter.finish('failed'),{statusCode:503});
-  const reopened=new ServerDiagnostics({directory:logs});try{await reopened.init();assert.equal(reopened.snapshot().enabled,true);assert.equal(reopened.snapshot().writeFailures,0,'the closed writer released its log lock');}finally{await reopened.close();}
-});
 
 test('retained meters drain while quiescing and reject writes after stop',async t=>{
   const f=await fixture(t);await f.platform.prepare();await f.platform.start();
