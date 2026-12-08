@@ -2,11 +2,9 @@ import type {RuntimeToolPayload} from '../runtime/contracts.js';
 import type {ModelProtocol} from '@mote/shared/models';
 import {estimateSerializedTokens} from './context-budget.js';
 
-// The pinned Codex 0.162.1 image estimator caps original-detail images at
-// 10,000 patches (core/src/context_manager/history.rs). Reserve that ceiling
-// even for cheaper default/high detail and the HTTP image transports. This is
-// a conservative allowance, not a provider-exact tokenizer. Encoded bytes are
-// transport, not text tokens. Keep it aligned with native/context_budget.rs.
+// Conservative per-image token reserve across HTTP and Codex image transports.
+// This is a planning allowance, not a provider-exact tokenizer; encoded bytes
+// are transport size, not text tokens.
 const IMAGE_TOKEN_RESERVE = 10_000;
 
 /** Early Host allowance; the runtime still checks its complete provider request. */

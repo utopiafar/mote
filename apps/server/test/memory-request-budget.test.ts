@@ -231,7 +231,7 @@ for(const {phase,limit} of [
  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
 });
 
-for(const cause of ['model context','native startup'] as const)test(`retrying a failed split batch after ${cause} failure keeps the waiting sibling's exact read scope`,async t=>{
+for(const cause of ['model context','preflight capacity','startup'] as const)test(`retrying a failed split batch after ${cause} failure keeps the waiting sibling's exact read scope`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-sibling-budget-'));
  const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:16384,draftTokens:16384};
@@ -243,8 +243,9 @@ for(const cause of ['model context','native startup'] as const)test(`retrying a 
   if(phase==='extract'&&failure!=='none'){
    if(failure==='first-child'){
     pipeline.pause(jobId);
-    if(cause==='native startup')throw retainFailureContext(new ProviderFailure({category:'permanent',code:'processing_limit',executionStarted:false}),
-     {phase:'extract',causeCode:'native_budget_unavailable'});
+    if(cause==='startup')throw retainFailureContext(new ProviderFailure({category:'permanent',code:'provider_failed',executionStarted:false}),
+     {phase:'extract',causeCode:'ENOENT'});
+    if(cause==='preflight capacity')throw new ProviderFailure({category:'permanent',code:'processing_limit',executionStarted:false});
    }
    throw new ProviderFailure({category:'permanent',code:'processing_limit'});
   }
@@ -268,7 +269,7 @@ for(const cause of ['model context','native startup'] as const)test(`retrying a 
  const children=paused.batches.filter(batch=>parent.supersededBy!.includes(batch.id));
  assert.equal(children.length,2);
  const failed=children.find(batch=>batch.status==='failed')!,waiting=children.find(batch=>batch.status==='pending')!;
- assert.equal(failed.errorCode,'processing_limit');assert.equal(waiting.evidenceRanges.length,8);
+ assert.equal(failed.errorCode,cause==='startup'?'provider_failed':'processing_limit');assert.equal(waiting.evidenceRanges.length,8);
  assert.equal(calls.some(call=>call.batchId===waiting.id),false,'the waiting child has not run yet');
  failure='none';
  const done=await pipeline.retry(jobId);
@@ -280,7 +281,7 @@ for(const cause of ['model context','native startup'] as const)test(`retrying a 
   assert.deepEqual(call.read,waiting.evidenceRanges,'another child\'s retry must not reopen optional context for the waiting sibling');
  }
  const recovered=done.batches.find(batch=>batch.id===failed.id)!;
- if(cause==='native startup'){
+ if(cause==='startup'){
   assert.equal(recovered.supersededBy,undefined,'failure before a model call must keep the same batch');
   const resumedCalls=calls.filter(call=>call.batchId===failed.id).slice(1);
   assert.deepEqual(resumedCalls.map(call=>call.phase),['extract','review']);

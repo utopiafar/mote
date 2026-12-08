@@ -21,30 +21,20 @@ const reader = {
   activity: async () => ({}),
 };
 
-test('a stalled native budget probe can be retried before model execution', {timeout: 15_000}, async t => {
-  const root = await mkdtemp(join(tmpdir(), 'mote-codex-probe-timeout-'));
+test('a missing Codex executable fails at startup before linking credentials', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mote-codex-missing-'));
   t.after(() => rm(root, {recursive: true, force: true}));
-  const executable = join(root, 'generated-codex');
-  const observations = join(root, 'observations.jsonl');
+  const executable = join(root, 'missing-codex-binary');
   await writeFile(join(root, 'auth.json'), '{}', {mode: 0o600});
-  await writeFile(executable, `#!${process.execPath}
-import {appendFileSync, existsSync} from 'node:fs';
-import {join} from 'node:path';
-appendFileSync(${JSON.stringify(observations)}, JSON.stringify({
-  command: process.argv[2],
-  credentialsLinked: existsSync(join(process.env.CODEX_HOME, 'auth.json')),
-}) + '\\n');
-setInterval(() => {}, 1000);
-`, {mode: 0o700});
 
-  await assert.rejects(() => launchCodexAppServer({executable, home: root}), error => {
+  await assert.rejects(() => launchCodexAppServer({executable, home: root, model: 'generated-model'}), error => {
     assert.ok(error instanceof AgentProviderError);
-    assert.deepEqual(error.details, {category: 'transient', code: 'provider_timeout', executionStarted: false});
-    assert.equal(error.diagnostic.code, 'ETIMEDOUT');
+    assert.deepEqual(error.details, {category: 'permanent', code: 'provider_failed', executionStarted: false});
+    assert.equal(error.diagnostic.stage, 'startup');
+    assert.equal(error.diagnostic.code, 'ENOENT');
+    assert.equal(error.diagnostic.modelId, 'generated-model');
     return true;
   });
-  const observed = (await readFile(observations, 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.deepEqual(observed, [{command: '--mote-context-budget-version', credentialsLinked: false}]);
 });
 
 /** A real child speaking the App Server protocol. It validates the Host dynamic

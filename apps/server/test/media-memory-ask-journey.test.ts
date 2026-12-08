@@ -90,10 +90,68 @@ async function nativeProvider(directory:string){
  server.on('upgrade',(request,socket,head)=>sockets.handleUpgrade(request,socket,head,client=>sockets.emit('connection',client)));
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
  const close=async()=>{for(const client of sockets.clients)client.terminate();await new Promise<void>(resolve=>sockets.close(()=>resolve()));await new Promise<void>(resolve=>{server.close(()=>resolve());server.closeAllConnections();});assert.deepEqual(errors,[]);};
- const executable=join(directory,'generated-native-wrapper.mjs'),native=fileURLToPath(new URL('../../../packages/agent/native/codex.mjs',import.meta.url));
+ const executable=join(directory,'generated-codex-protocol.mjs');
  const origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
  await writeFile(join(directory,'auth.json'),JSON.stringify({OPENAI_API_KEY:'generated-unused-key'}),{mode:0o600});
- await writeFile(executable,`#!${process.execPath}\nimport{spawn}from'node:child_process';\nconst args=process.argv.slice(2);const child=spawn(${JSON.stringify(process.execPath)},[${JSON.stringify(native)},...args,...(args[0]==='--mote-context-budget-version'?[]:['-c',${JSON.stringify('openai_base_url='+JSON.stringify(origin+'/v1'))}])],{stdio:'inherit',env:{...process.env,NO_PROXY:'*'}});child.on('exit',code=>process.exit(code??1));process.on('SIGTERM',()=>child.kill('SIGTERM'));\n`,{mode:0o700});
+ await writeFile(executable,`#!${process.execPath}
+import readline from 'node:readline';
+const send=v=>process.stdout.write(JSON.stringify(v)+'\\n');
+let thread=null,input=[],seq=100,usage={inputTokens:0,outputTokens:0,totalTokens:0};
+const pendingTools=new Map();
+async function callResponses(turnId){
+ for(;;){
+  const res=await fetch(${JSON.stringify(origin+'/v1/responses')},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:thread.model,input})});
+  const text=await res.text();
+  let completed=null;
+  for(const line of text.split('\\n')){
+   if(!line.startsWith('data: '))continue;
+   const ev=JSON.parse(line.slice(6));
+   if(ev.type==='response.completed')completed=ev.response;
+  }
+  if(completed?.usage){
+   usage={inputTokens:usage.inputTokens+completed.usage.input_tokens,outputTokens:usage.outputTokens+completed.usage.output_tokens,totalTokens:usage.totalTokens+completed.usage.total_tokens};
+   send({method:'thread/tokenUsage/updated',params:{threadId:thread.id,tokenUsage:{total:usage}}});
+  }
+  const calls=(completed?.output??[]).filter(item=>item.type==='function_call');
+  if(!calls.length){
+   const msg=(completed?.output??[]).find(item=>item.type==='message');
+   const outText=msg?.content?.find(part=>part.type==='output_text')?.text??'';
+   send({method:'item/completed',params:{threadId:thread.id,turnId,item:{id:msg?.id??'msg',type:'agentMessage',text:outText}}});
+   send({method:'turn/completed',params:{threadId:thread.id,turn:{id:turnId,status:'completed'}}});
+   return;
+  }
+  for(const call of calls){
+   input.push(call);
+   const id=++seq;
+   const result=await new Promise(resolve=>{pendingTools.set(id,resolve);send({id,method:'item/tool/call',params:{threadId:thread.id,turnId,tool:call.name,namespace:null,arguments:JSON.parse(call.arguments)}});});
+   const items=(result?.contentItems??[]).map(item=>item.type==='inputText'?{type:'input_text',text:item.text}:item);
+   input.push({type:'function_call_output',call_id:call.call_id,output:items});
+  }
+ }
+}
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ if(!line.trim())return;
+ const m=JSON.parse(line);
+ if(m.id!==undefined&&!m.method){const resolve=pendingTools.get(m.id);if(resolve){pendingTools.delete(m.id);resolve(m.result);}return;}
+ if(m.method==='initialize')send({id:m.id,result:{}});
+ else if(m.method==='account/read')send({id:m.id,result:{account:{type:'apiKey'}}});
+ else if(m.method==='thread/start'){
+  const tier=m.params.serviceTier==='fast'?'priority':m.params.serviceTier;
+  thread={id:'generated-thread',model:m.params.model};
+  send({id:m.id,result:{thread:{id:thread.id,model:thread.model},model:thread.model,...(tier?{serviceTier:tier}:{}),approvalPolicy:'never',sandbox:{type:'readOnly'}}});
+ }else if(m.method==='turn/start'){
+  const turnId='generated-turn-'+(++seq);
+  const parts=(m.params.input??[]).map(part=>part.type==='text'?{type:'input_text',text:part.text}:part);
+  input.push({type:'message',role:'user',content:parts});
+  send({id:m.id,result:{turn:{id:turnId}}});
+  void callResponses(turnId);
+ }else if(m.method==='turn/steer'){
+  const parts=(m.params.input??[]).map(part=>part.type==='text'?{type:'input_text',text:part.text}:part);
+  input.push({type:'message',role:'user',content:parts});
+  send({id:m.id,result:{turnId:m.params.expectedTurnId}});
+ }
+});
+`,{mode:0o700});
  return {executable,close,select(value:ModelPlan){assert.deepEqual(errors,[]);plan=value;step=0;},assert(){assert.deepEqual(errors,[]);},calls:()=>calls};
 }
 

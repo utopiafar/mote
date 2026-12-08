@@ -128,7 +128,7 @@ test('Codex registry contribution sends real input and Host tools through App Se
 test('Codex rejects executable argument injection before any child can receive the login', async t => {
   const injected = join(tmpdir(), 'missing-generated-codex') + ' --config generated-injection';
   const f = await fixture(t, 'success', {executable: injected});
-  await assert.rejects(f.run(), error => {assert.equal(error.details?.code,'processing_limit');assert.equal(error.diagnostic?.code,'native_budget_unavailable');assert.equal(error.diagnostic?.stage,'startup');assert.equal(error.diagnostic?.modelId,modelId);assert.ok(!JSON.stringify(error.diagnostic).includes('generated-injection'));return error instanceof AgentProviderError && !String(error).includes(secret) && !String(error).includes('generated-injection');});
+  await assert.rejects(f.run(), error => {assert.equal(error.details?.code,'provider_failed');assert.equal(error.details?.executionStarted,false);assert.equal(error.diagnostic?.code,'ENOENT');assert.equal(error.diagnostic?.stage,'startup');assert.equal(error.diagnostic?.modelId,modelId);assert.ok(!JSON.stringify(error.diagnostic).includes('generated-injection'));return error instanceof AgentProviderError && !String(error).includes(secret) && !String(error).includes('generated-injection');});
   await assert.rejects(access(f.argvPath), {code: 'ENOENT'});
   await assert.rejects(access(f.rpcPath), {code: 'ENOENT'});
   assert.equal(JSON.parse(await readFile(join(f.root, 'auth.json'), 'utf8')).OPENAI_API_KEY, secret);

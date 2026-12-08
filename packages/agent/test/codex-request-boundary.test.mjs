@@ -33,8 +33,7 @@ test('Codex context rejection after tool delivery fails without replaying the tu
   for (const mode of ['terminal', 'notification', 'text-only']) await t.test(mode, async t => {
     const root = await profile(t), executable = join(root, 'generated-codex'), transcript = join(root, 'rpc.jsonl');
     await writeFile(executable, `#!${process.execPath}
-// Protocol fixture only; native budget behavior is exercised with the real dependency.
-if(process.argv[2]==='--mote-context-budget-version'){process.stdout.write('mote-context-budget-v1\\n');process.exit(0);}
+// Protocol fixture only.
 import readline from 'node:readline';
 import {appendFileSync} from 'node:fs';
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
@@ -81,7 +80,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
 // This is a protocol-boundary check, not proof of per-request budget enforcement.
 // The installed CLI's actual serialized requests are visible to the loopback
 // provider fixture; the production adapter receives turn/item notifications.
-test('native Codex bounds a structured HTTP context rejection and keeps unclassified errors terminal', {skip: !process.env.MOTE_TEST_CODEX_BIN, timeout: 30000}, async t => {
+test('installed Codex maps structured context rejections and keeps unclassified errors terminal', {skip: !process.env.MOTE_TEST_CODEX_BIN, timeout: 30000}, async t => {
   for (const code of ['context_length_exceeded', 'generated_unclassified_error']) await t.test(code, async t => {
   const root = await profile(t), transcript = join(root, 'rpc.jsonl'), notifications = join(root, 'events.jsonl');
   const requests = [];
@@ -92,6 +91,15 @@ test('native Codex bounds a structured HTTP context rejection and keeps unclassi
     if (request.headers['content-encoding'] === 'zstd') raw = zstdDecompressSync(raw);
     requests.push(JSON.parse(raw.toString()));
     if (requests.length > 1) {
+      if (code === 'context_length_exceeded') {
+        response.writeHead(200, {'content-type': 'text/event-stream'});
+        for (const event of [
+          {type: 'response.created', response: {id: 'generated-response-failed', status: 'in_progress'}},
+          {type: 'response.failed', response: {id: 'generated-response-failed', status: 'failed', error: {code, message: privateDetail}}},
+        ]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        response.end();
+        return;
+      }
       response.writeHead(400, {'content-type': 'application/json'});
       response.end(JSON.stringify({error: {type: 'invalid_request_error', code, message: privateDetail}}));
       return;
@@ -117,7 +125,7 @@ import {appendFileSync} from 'node:fs';
 const child = spawn(${JSON.stringify(process.env.MOTE_TEST_CODEX_BIN)}, [...process.argv.slice(2), '-c', 'model_provider="generated_boundary"', '-c', ${JSON.stringify('model_providers.generated_boundary=' + toml)}], {env: {...process.env, NO_PROXY: '*'}});
 process.stdin.on('data', chunk => {appendFileSync(${JSON.stringify(transcript)}, chunk); child.stdin.write(chunk);});
 process.stdin.on('end', () => child.stdin.end());
-child.stdout.on('data', chunk => {if (process.argv[2] !== '--mote-context-budget-version') appendFileSync(${JSON.stringify(notifications)}, chunk); process.stdout.write(chunk);});
+child.stdout.on('data', chunk => {appendFileSync(${JSON.stringify(notifications)}, chunk); process.stdout.write(chunk);});
 child.stderr.resume();
 child.on('exit', code => process.exit(code ?? 1));
 process.on('SIGTERM', () => child.kill('SIGTERM'));
@@ -141,8 +149,7 @@ process.on('SIGTERM', () => child.kill('SIGTERM'));
   assert.equal(reads, 1);
   assert.equal(authorizations, 1, 'Host authorization covers the whole App Server turn');
   assert.equal(rpc.filter(message => message.method === 'turn/start').length, 1);
-  assert.equal(requests.length, code === 'context_length_exceeded' ? 3 : 2, 'only a structured context failure permits one native model-step retry');
-  if (code === 'context_length_exceeded') assert.ok(requests[2].input.some(item => item.type === 'function_call_output' && JSON.parse(item.output).budgetCoverage?.truncated));
+  assert.equal(requests.length, 2, 'neither failure triggers a Host turn or tool replay');
   assert.ok(!rpc.some(message => message.method === 'thread/compact/start'));
   const result = requests[1].input.find(item => item.type === 'function_call_output' && item.call_id === 'generated-call');
   assert.ok(result, 'the real serialized follow-up contains the delivered tool result');
