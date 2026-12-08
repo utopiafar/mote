@@ -4,8 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import type {PluginDefinition} from '@mote/plugin-host';
-import type {Cancellation, ScopeIdentity, ServiceBinding} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/plugin-api/contracts';
 import {DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {ProviderFailure,errorDiagnostics,sanitizeFailureDiagnostics,type FailureDiagnostics} from '@mote/shared';
 import {AgentProviderError, AgentResponseError, AgentTimeoutError} from '../../types.js';
@@ -196,13 +195,4 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
     quiesce() { accepting = false; },
     close() { return closing ??= (async () => { accepting = false; stopped = true; for (const abort of abortPreparations) abort(); await Promise.allSettled([...preparations]); const results = await Promise.allSettled([...handles].map(handle => handle.cancel({kind: 'scope_stopped'}).finally(() => handle.close()))); if (results.some(result => result.status === 'rejected')) throw new AgentProviderError(); })(); },
   });
-}
-
-/** Official contribution factory; creation, publishing and teardown share one owner. */
-export function dshRuntimePlugin(identity: ScopeIdentity, options: DshProviderOptions = {}, published?: (binding: ServiceBinding) => void): PluginDefinition {
-  return {identity, contributions: [runtimeService], restartRequired: true, factory(context) {
-    const provider = createDshRuntimeProvider(options);
-    context.scope.defer(() => provider.close());
-    return {prepare() {}, start() { const binding = context.provide(runtimeService.id, runtimeService, provider); published?.(binding); }, quiesce() { provider.quiesce(); }, stop() { return provider.close(); }, dispose() { return provider.close(); }};
-  }};
 }

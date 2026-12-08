@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 const entries=['runtime/codex/provider','task-context'];
 
 const checks={
-  'runtime/codex/provider':"if(typeof module.prepareCodexRun!=='function'||typeof module.codexRuntimePlugin!=='function')throw Error('missing Codex runtime exports');",
+  'runtime/codex/provider':"if(typeof module.prepareCodexRun!=='function'||typeof module.createCodexRuntimeProvider!=='function')throw Error('missing Codex runtime exports');",
   'task-context':"if(!module.taskTools({question:'Generated'}).includes('read_image'))throw Error('official read packs are not registered');",
 };
 

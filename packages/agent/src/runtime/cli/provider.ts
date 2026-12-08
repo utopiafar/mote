@@ -4,8 +4,7 @@ import {mkdir, mkdtemp, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import type {PluginDefinition} from '@mote/plugin-host';
-import type {Cancellation, ScopeIdentity, ServiceBinding} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/plugin-api/contracts';
 import {errorDiagnostics, ProviderFailure, type FailureDiagnostics, type TokenUsage} from '@mote/shared';
 import type {ModelReasoningEffort} from '@mote/shared/models';
 import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from '../../active-budget.js';
@@ -784,32 +783,6 @@ export function prepareCliRun(
     },
     assembly,
   );
-}
-
-export function cliRuntimePlugin(
-  identity: ScopeIdentity,
-  binding: CliRuntimeBinding,
-  published?: (binding: ServiceBinding) => void,
-): PluginDefinition {
-  return {
-    identity,
-    contributions: [runtimeService],
-    restartRequired: false,
-    factory(context) {
-      const provider = createCliRuntimeProvider(binding);
-      context.scope.defer(() => provider.close());
-      return {
-        prepare() {},
-        start() {
-          const serviceBinding = context.provide(runtimeService.id, runtimeService, provider);
-          published?.(serviceBinding);
-        },
-        quiesce() { provider.quiesce(); },
-        stop() { return provider.close(); },
-        dispose() { return provider.close(); },
-      };
-    },
-  };
 }
 
 /** Generic writable ImportCapability backed by any Coding Agent CLI driver.
