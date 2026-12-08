@@ -108,7 +108,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
       record.source!=='screen'&&record.source!=='ui_page'&&
       store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(provenance.sourceId));
     const memoryMaterialRef=evidenceReader.currentMemoryMaterialRef(record);
-    const detailed=evidenceReader.context([record])[0];
+    const {evidencePresentationSpans:_spans,...detailed}=evidenceReader.context([record])[0] as ReturnType<typeof evidenceReader.context>[number]&{evidencePresentationSpans?:unknown};
     if(credential(req)&&detailed.attributionContext){
       const {ownerAccount:_account,recordContextDeclarations:_,recordContextStatements:__,sourceContextDeclarations:___,sourceContextStatements:____,...context}=detailed.attributionContext;
       detailed.attributionContext=context;

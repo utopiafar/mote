@@ -3553,3 +3553,24 @@
 @media (max-width:760px) {
   .settings-surface .page-heading h1 { font-size:var(--mote-font-title-mobile); }
 }
+
+/* Mirror of chat-page.css inline-citation and collapsible-citations rules for
+   independently lazy-loaded workspace routes (PF5-02 locks base styles.css). */
+.inline-citation-anchor { position:relative; display:inline-block; vertical-align:baseline; }
+.answer-compact .inline-citation { margin:0 0.14em; padding:0.08em 0.42em; min-width:1.45em; justify-content:center; font-size:0.72em; line-height:1.25; vertical-align:super; border-radius:var(--mote-radius-indicator); }
+.inline-citation-preview { position:absolute; bottom:calc(100% + 6px); left:50%; transform:translateX(calc(-50% + var(--citation-shift-x, 0px))); z-index:20; display:grid; gap:5px; width:min(296px, calc(100vw - 24px)); padding:10px 12px; text-align:left; font-size:var(--mote-font-support); line-height:1.55; color:var(--mote-ink); background:var(--mote-surface-raised); border:1px solid var(--mote-hair); border-radius:var(--mote-radius-container); box-shadow:var(--mote-shadow); pointer-events:none; white-space:normal; }
+.inline-citation-preview[data-placement="bottom"] { top:calc(100% + 6px); bottom:auto; }
+.inline-citation-preview-head { display:flex; align-items:baseline; justify-content:space-between; gap:10px; }
+.inline-citation-preview-title { font-size:var(--mote-font-meta); font-weight:550; color:var(--mote-ink); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.inline-citation-preview-time { flex:none; font-size:10px; color:var(--mote-muted); }
+.inline-citation-preview-excerpt { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; font-size:var(--mote-font-meta); color:var(--mote-muted); overflow-wrap:anywhere; }
+.citations-summary { display:flex; align-items:center; justify-content:space-between; gap:10px; list-style:none; cursor:pointer; padding:6px 10px; border:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); background:var(--mote-surface-raised); color:var(--mote-muted); user-select:none; }
+.citations-summary::-webkit-details-marker { display:none; }
+.citations-summary:hover { border-color:var(--mote-control-border); color:var(--mote-ink); }
+.citations-summary:focus-visible { outline:2px solid var(--mote-accent); outline-offset:2px; }
+.citations-summary-main { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; min-width:0; }
+.citations-summary .eyebrow { margin:0; font-size:var(--mote-font-meta); color:var(--mote-ink); }
+.citations-source-groups { display:inline-flex; flex-wrap:wrap; align-items:center; gap:4px; min-width:0; }
+.citations-source-chip { display:inline-flex; align-items:center; max-width:140px; padding:1px 6px; border-radius:var(--mote-radius-indicator); background:var(--mote-tint); color:var(--mote-muted); font-size:10px; line-height:1.5; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.citations-chevron { flex:none; color:var(--mote-muted); transition:transform 0.15s ease; }
+.citations[open] > .citations-summary .citations-chevron { transform:rotate(180deg); }

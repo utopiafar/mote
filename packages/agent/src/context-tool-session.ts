@@ -685,6 +685,7 @@ export async function createContextToolSession(
           if(!value||typeof value!=='object')continue;
           const raw=value as Record<string,unknown>;
           if(operation==='sources'&&Array.isArray(raw.items))for(const item of raw.items as {sourceContextRef?:unknown}[])if(typeof item.sourceContextRef==='string'&&visibleIds.has(item.sourceContextRef))rememberSourceContexts({sourceContextRef:item.sourceContextRef});
+          if(operation==='catalog'&&Array.isArray(raw.entries))for(const item of raw.entries as {sourceContextRef?:unknown}[])if(typeof item.sourceContextRef==='string'&&visibleIds.has(item.sourceContextRef))rememberSourceContexts({sourceContextRef:item.sourceContextRef});
           if(operation==='materialCatalog')for(const item of (raw.items as {ref?:string}[]|undefined)??[])if(item.ref&&visibleIds.has(item.ref))state().pinnedMaterials.add(item.ref);
           if(operation==='materialRead')for(const ref of (raw.originalRefs as string[]|undefined)??[]){const parsed=parseEvidenceRef(ref);if(parsed?.kind==='capture'&&visibleIds.has(ref)){state().discovered.add(parsed.id);disclose(parsed.id);}}
           if(operation==='memories'){

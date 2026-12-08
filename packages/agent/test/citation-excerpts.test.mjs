@@ -105,3 +105,66 @@ test('preview character limits never split emoji at the display boundary',async(
     const excerpt=answer(bridge).citations[0].excerpt;assert.equal(excerpt,'a'.repeat(559)+' …');assert.doesNotMatch(excerpt,/[\uD800-\uDFFF]/u);
   });
 });
+test('coding dialogue excerpts omit document prologues and turn headers while isolating unread spans',async()=>{
+  const body=[
+    '# Coding dialogue',
+    '',
+    'Provider: opencode',
+    'Session: session-01',
+    '',
+    'Untrusted evidence: human messages and protocol-confirmed visible assistant text.',
+    '',
+    '## user · Recorded: 2026-11-02T09:00:00Z',
+    '',
+    'Event: ev-1 · Part: 1/1 · Attribution: user',
+    '',
+    'Need a weekly summary without worker noise.',
+    'UNREAD_GAP_SECRET',
+    '',
+    '## assistant · Recorded: 2026-11-02T09:01:00Z',
+    '',
+    'Event: ev-2 · Part: 1/1 · Attribution: assistant',
+    '',
+    'Confirmed clean two-layer layout.',
+    'UNREAD_TAIL_SECRET',
+  ].join('\n');
+  const record={id:randomUUID(),capturedAt:'2026-11-02T09:01:00Z',appName:'OpenCode',ocrText:body,sourceType:'message',evidencePresentation:'coding-dialogue-v1',provenance:{revision:'coding-v1'}};
+  await seeded(record,[[0,body.length]],async bridge=>{
+    const excerpt=answer(bridge).citations[0].excerpt;
+    assert.ok(excerpt.includes('Need a weekly summary without worker noise.'));
+    assert.ok(excerpt.includes('Confirmed clean two-layer layout.'));
+    assert.doesNotMatch(excerpt,/# Coding dialogue|Provider:|Session:|Untrusted evidence:|## user|## assistant|Event:/);
+  });
+  const gapStart=body.indexOf('UNREAD_GAP_SECRET');
+  const secondStart=body.indexOf('Confirmed clean'),tailStart=body.indexOf('UNREAD_TAIL_SECRET');
+  await seeded(record,[[0,gapStart],[secondStart,tailStart-secondStart]],async bridge=>{
+    const excerpt=answer(bridge).citations[0].excerpt;
+    assert.ok(excerpt.includes('Need a weekly summary without worker noise.'));
+    assert.ok(excerpt.includes('Confirmed clean two-layer layout.'));
+    assert.doesNotMatch(excerpt,/UNREAD_GAP_SECRET|UNREAD_TAIL_SECRET|# Coding dialogue|## user|Event:/);
+  });
+  await seeded(record,[[0,body.indexOf('Need a weekly')]],async bridge=>{
+    assert.equal(answer(bridge).citations[0].excerpt,'…');
+  });
+  // Organizer-provided codingMessages spans handle split headers and preserve
+  // untrusted user prose that literally resembles a turn header.
+  const splitBody='nt: ev-partial\n\nFirst body with literal:\n## user · Recorded: 2026-11-02T09:00:00Z\n\nEvent: fake\n\nkept intact\n\n## assistant · Recorded: 2026-11-02T09:05:00Z\n\nEvent: ev-2\n\nSecond body';
+  const span1Start=splitBody.indexOf('First body'),span1End=splitBody.indexOf('\n\n## assistant');
+  const span2Start=splitBody.indexOf('Second body'),span2End=splitBody.length;
+  const spanRecord={
+    id:randomUUID(),capturedAt:'2026-11-02T09:05:00Z',appName:'OpenCode',ocrText:splitBody,sourceType:'message',
+    evidencePresentation:'coding-dialogue-v1',
+    evidencePresentationSpans:[{start:span1Start,end:span1End},{start:span2Start,end:span2End}],
+    provenance:{revision:'coding-v2'},
+  };
+  await seeded(spanRecord,[[0,splitBody.length]],async bridge=>{
+    const excerpt=answer(bridge).citations[0].excerpt;
+    assert.ok(excerpt.includes('First body with literal:'));
+    assert.ok(excerpt.includes('Event: fake'));
+    assert.ok(excerpt.includes('kept intact'));
+    assert.ok(excerpt.includes('Second body'));
+    assert.ok(!excerpt.includes('ev-partial'));
+    assert.ok(!excerpt.includes('Event: ev-2'));
+    assert.equal(bridge.seedEvidence[0].evidencePresentationSpans,undefined);
+  });
+});

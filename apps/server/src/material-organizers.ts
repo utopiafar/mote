@@ -347,9 +347,12 @@ function fileExtractionDependency(file:MaterialOrganizerFile):{state:NonNullable
 function speechMetadata({speaker,speakerAttribution,imageLocation,uncertain,overlap,transcription}:MaterialOrganizerFile['chunks'][number]){
   return {speaker,speakerAttribution,imageLocation,uncertain,overlap,transcription};
 }
+/** Current version of the built-in mote.source-item organizer contract. */
+export const SOURCE_ITEM_ORGANIZER_VERSION = 16;
+
 /** A source item keeps its own identity; a coding session is assembled separately. */
 const sourceItem:MaterialOrganizer={
-  id:'mote.source-item',version:'16',slot:'source-item',
+  id:'mote.source-item',version:String(SOURCE_ITEM_ORGANIZER_VERSION),slot:'source-item',
   select:r=>r.provenance&&!r.provenance.document?.coding?{sourceId:r.provenance.sourceId,externalId:r.provenance.externalId}:undefined,
   identity:g=>materialId(g.sourceId,g.externalId),
   build(reader,g){

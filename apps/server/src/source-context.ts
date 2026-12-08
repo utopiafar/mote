@@ -33,7 +33,7 @@ export class SourceContextStore {
   /** Stable owner configuration disclosed by the source directory. Runtime
    * progress is point-in-time metadata and cannot revoke an ordinary query. */
   metadataIdentity(sourceId:string):SourceContextDeclaration{
-    const source=this.source(sourceId),value={sourceId,name:source.name,kind:source.kind,deviceId:source.deviceId,retention:source.retention,enabled:source.enabled};
+    const source=this.source(sourceId),value={sourceId,name:source.name,kind:source.kind,deviceId:source.deviceId,retention:source.retention,enabled:source.enabled,ownerRelation:source.ownerRelation??null,ownerRelationVersion:source.ownerRelationVersion??0};
     return {sourceId,version:1,kind:'metadata',fingerprint:createHash('sha256').update(JSON.stringify(['source-directory-metadata@1',value])).digest('hex')};
   }
   getAtVersion(sourceId:string,version:number,expectedFingerprint?:string):SourceContextSnapshot|undefined{

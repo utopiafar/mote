@@ -1,15 +1,19 @@
 import type {ContextRecord} from './types.js';
-import {sourceTextBoundaries} from '@mote/shared';
+import {codingDialogueSegments,codingMessageBodySegments,sourceTextBoundaries} from '@mote/shared';
 export type DeliveredRange={start:number;end:number;text:string};
 // Display-only coordinates, never model input or citation authority. They hold
 // no decoded original text: excerpts are made from delivered raw spans only.
-type Presentation={boundaries:number[];encoding:'json'|'text'};
+type Presentation={segments:number[][];encoding:'json'|'text'};
 const presentations=new WeakMap<ContextRecord,Presentation>();
 export function projectEvidencePresentation(source:ContextRecord,projected:ContextRecord){
   if(source.contentLayer==='L2_model_interpretation')return projected;
   const format=source.evidencePresentation;
-  if(format==='source-record-json-v1'||format==='speech-json-v1'||format==='speech-text-v2'){
-    const boundaries=sourceTextBoundaries(format,source.ocrText);if(boundaries)presentations.set(projected,{boundaries,encoding:format==='speech-text-v2'?'text':'json'});
+  if(format==='coding-dialogue-v1'){
+    const rawSpans=source.evidencePresentationSpans;
+    const segments=Array.isArray(rawSpans)?codingMessageBodySegments(source.ocrText,rawSpans):codingDialogueSegments(source.ocrText);
+    if(segments)presentations.set(projected,{segments,encoding:'text'});
+  }else if(format==='source-record-json-v1'||format==='speech-json-v1'||format==='speech-text-v2'){
+    const boundaries=sourceTextBoundaries(format,source.ocrText);if(boundaries)presentations.set(projected,{segments:[boundaries],encoding:format==='speech-text-v2'?'text':'json'});
   }
   return projected;
 }
@@ -63,21 +67,27 @@ export function evidenceExcerpt(record:ContextRecord){
   const spans=record.deliveredRanges as DeliveredRange[]|undefined;
   if(!spans?.length)return excerptSlice(record.ocrText,600);
   const plan=presentations.get(record);
-  const boundaries=plan?.boundaries;
+  const segments=plan?.segments;
   const readable=mergedSpans(spans).flatMap(span=>{
-    if(!plan||!boundaries)return [span];
-    const start=boundaries[lowerBound(boundaries,span.start)],endIndex=lowerBound(boundaries,span.end),end=boundaries[endIndex]===span.end?span.end:boundaries[endIndex-1];
-    if(start===undefined||end===undefined||start>=end)return [];
-    // Complete escape/code-point boundaries, wholly inside this delivered range.
-    // Never decode a full body and fill the unread tail from it.
-    const text=span.text.slice(start-span.start,end-span.start);
-    try{return [{start,end,text:plan.encoding==='text'?text:JSON.parse('"'+text+'"') as string}];}catch{return []}
+    if(!plan||!segments)return [span];
+    const parts:DeliveredRange[]=[];
+    for(const boundaries of segments){
+      if(!boundaries.length)continue;
+      const start=boundaries[lowerBound(boundaries,span.start)],endIndex=lowerBound(boundaries,span.end),end=boundaries[endIndex]===span.end?span.end:boundaries[endIndex-1];
+      if(start===undefined||end===undefined||start>=end)continue;
+      // Complete escape/code-point boundaries, wholly inside this delivered range.
+      // Never decode a full body and fill the unread tail from it.
+      const text=span.text.slice(start-span.start,end-span.start);
+      try{parts.push({start,end,text:plan.encoding==='text'?text:JSON.parse('"'+text+'"') as string});}catch{}
+    }
+    return parts;
   });
   if(!readable.length)return plan?'…':'';
   const length=Math.max(40,Math.floor(560/Math.min(readable.length,6)));
   const selected=readable.slice(0,6),pieces=selected.map(r=>excerptSlice(r.text,length));
-  const prefix=boundaries&&selected[0].start>boundaries[0]?'… ':'';
+  const firstBoundary=segments?.[0]?.[0],lastBoundary=segments?.at(-1)?.at(-1);
+  const prefix=firstBoundary!==undefined&&selected[0].start>firstBoundary?'… ':'';
   const tail=selected.at(-1)!,last=pieces.at(-1)!;
-  const suffix=tail.text.length>last.length||readable.length>selected.length||boundaries&&tail.end<boundaries.at(-1)!?' …':'';
+  const suffix=tail.text.length>last.length||readable.length>selected.length||lastBoundary!==undefined&&tail.end<lastBoundary?' …':'';
   return prefix+pieces.join(' … ')+suffix;
 }

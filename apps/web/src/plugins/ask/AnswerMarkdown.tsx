@@ -1,11 +1,12 @@
 import {formatEvidenceRef} from '@mote/shared';
-import {useMemo} from 'react';
+import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type CSSProperties,type ReactNode} from 'react';
 import { moteText } from '@mote/shared/i18n';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {remarkCjkStrong} from './remark-cjk-strong';
-import type { Answer } from '../../api';
+import {dateTime,type Answer} from '../../api';
 import {evidenceLocation} from '../reader/evidence-route';
+import {cleanCitationExcerpt,formatCitationTitle} from './citation-display';
 
 interface MarkdownNode { type:string; value?:string; url?:string; children?:MarkdownNode[] }
 const citationHref = (id:string) => '#mote-evidence/' + encodeURIComponent(id);
@@ -46,9 +47,73 @@ export function citationLinks(citations:Answer['citations'],numeric=false) {
   };
 }
 
+type VerifiedCitation=Pick<Answer['citations'][number],'id'|'passage'|'appName'|'capturedAt'|'contentAt'|'excerpt'>;
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+function InlineCitationControl({target,onOpen,children}:{target:VerifiedCitation;onOpen:(id:string)=>void;children:ReactNode}) {
+  const anchorRef=useRef<HTMLSpanElement>(null);
+  const tooltipRef=useRef<HTMLSpanElement>(null);
+  const tooltipId=useId();
+  const [open,setOpen]=useState(false);
+  const [placement,setPlacement]=useState<'top'|'bottom'>('top');
+  const [shiftX,setShiftX]=useState(0);
+  const show=useCallback(()=>setOpen(true),[]);
+  const hide=useCallback(()=>setOpen(false),[]);
+  useIsomorphicLayoutEffect(()=>{
+    if(!open||typeof window==='undefined'||!anchorRef.current||!tooltipRef.current)return;
+    const margin=12;
+    const anchor=anchorRef.current.getBoundingClientRect();
+    const tip=tooltipRef.current.getBoundingClientRect();
+    const width=tip.width||Math.min(296,window.innerWidth-margin*2);
+    const height=tip.height||88;
+    const center=anchor.left+anchor.width/2;
+    let delta=0;
+    const leftEdge=center-width/2;
+    const rightEdge=center+width/2;
+    if(leftEdge<margin)delta=margin-leftEdge;
+    else if(rightEdge>window.innerWidth-margin)delta=window.innerWidth-margin-rightEdge;
+    setShiftX(Math.round(delta));
+    setPlacement(anchor.top<height+18&&window.innerHeight-anchor.bottom>anchor.top?'bottom':'top');
+  },[open]);
+  const title=formatCitationTitle(target.appName)||moteText("上下文记录");
+  const excerpt=cleanCitationExcerpt(target.excerpt,96)||moteText("查看原始记录");
+  const stamp=target.contentAt??target.capturedAt;
+  return (
+    <span ref={anchorRef} className="inline-citation-anchor" onMouseEnter={show} onMouseLeave={hide}>
+      <button
+        type="button"
+        className="inline-citation"
+        aria-describedby={open?tooltipId:undefined}
+        onFocus={show}
+        onBlur={hide}
+        onKeyDown={event=>{if(event.key==='Escape')hide();}}
+        onClick={()=>{hide();onOpen(evidenceLocation(formatEvidenceRef('capture',target.id),target.passage));}}
+        aria-label={moteText("查看证据：{0}", children)}
+      >{children}</button>
+      {open&&(
+        <span
+          ref={tooltipRef}
+          id={tooltipId}
+          className="inline-citation-preview"
+          data-placement={placement}
+          style={{'--citation-shift-x':`${shiftX}px`} as CSSProperties}
+          role="tooltip"
+        >
+          <span className="inline-citation-preview-head">
+            <span className="inline-citation-preview-title">{title}</span>
+            {stamp&&<span className="inline-citation-preview-time">{dateTime(stamp)}</span>}
+          </span>
+          <span className="inline-citation-preview-excerpt">{excerpt}</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function AnswerMarkdown({answer,onOpen,numericCitations=false,readOnly=false}:{answer:Answer;onOpen:(id:string)=>void;numericCitations?:boolean;readOnly?:boolean}) {
-  const targets=JSON.stringify(answer.citations.map(({id,passage})=>[citationHref(id),{id,passage}]));
-  const verified=useMemo(()=>new Map<string,Pick<Answer['citations'][number],'id'|'passage'>>(JSON.parse(targets)),[targets]);
+  const targets=JSON.stringify(answer.citations.map(({id,passage,appName,capturedAt,contentAt,excerpt})=>[citationHref(id),{id,passage,appName,capturedAt,contentAt,excerpt}]));
+  const verified=useMemo(()=>new Map<string,VerifiedCitation>(JSON.parse(targets)),[targets]);
   // Stable renderer types keep the focused citation mounted when the shared
   // evidence dialog updates its route or switches to a nested reference.
   const components=useMemo<NonNullable<React.ComponentProps<typeof ReactMarkdown>['components']>>(()=>({
@@ -57,7 +122,7 @@ export function AnswerMarkdown({answer,onOpen,numericCitations=false,readOnly=fa
     a:({href,children})=>{
       const target=href?verified.get(href):undefined;
       if(readOnly)return target?<sup className="quoted-citation">{children}</sup>:<span>{children}</span>;
-      return target ? <button type="button" className="inline-citation" onClick={()=>onOpen(evidenceLocation(formatEvidenceRef('capture',target.id),target.passage))} aria-label={moteText("查看证据：{0}", children)}>{children}</button>
+      return target ? <InlineCitationControl target={target} onOpen={onOpen}>{children}</InlineCitationControl>
         : <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>;
     },
   }),[verified,onOpen,readOnly]);

@@ -97,18 +97,22 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     const commit=<T>(write:()=>T):T=>{signal.throwIfAborted();const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');try{if(!fence||!executor.isCurrentGrant(stepId,fence))throw new StoreError('Query preparation grant expired',409);const result=write();if(own)store.db.exec('COMMIT');return result;}catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}};
     const ownerChat=authority.ownerChatMemoryScope({question,...scope,traceContext:{operationId:work.operationId}});
     const openingReader=ownerChat?{memoryPageAsync:memoryReader.ownerChatMemoryPage.bind(memoryReader)}:memoryReader;
+    const includeCodingStanding=Boolean(sourceIds?.length&&sourceIds.every(id=>{
+      const row=store.db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(id) as {kind?:unknown}|undefined;
+      return row?.kind==='coding-agent';
+    }));
     const opening=materialOnly?{leads:[],evidenceDependencies:{version:1 as const,complete:true,ids:[]}}:await openingMemoryContext({memories:async args=>{
         const page=await readCurrentMemoryPage(openingReader,{
           kind:scope.evidenceIds!==undefined||sourceIds!==undefined?'selection':'all',...(sourceIds!==undefined?{sourceIds}:{}),...(scope.evidenceIds!==undefined?{evidenceIds:scope.evidenceIds}:{}),
           ...(scope.after?{after:scope.after}:{}),...(scope.before?{before:scope.before}:{}),...(scope.deviceId?{deviceId:scope.deviceId}:{}),
-        },{id:args.id,query:args.query,contextPriority:args.contextPriority,tier:args.tier,kind:args.kind,layer:args.layer,asOf:args.asOf,cursor:args.cursor,limit:args.limit,level:args.id?'detail':'overview'});
+        },{id:args.id,query:args.query,contextPriority:args.contextPriority,tier:args.tier,kind:args.kind,layer:args.layer,order:args.order,asOf:args.asOf,cursor:args.cursor,limit:args.limit,level:args.id?'detail':'overview'});
         if(ownerChat)return page;
         if(!archiveReader.memories)return {...page,items:[]};
         // Retain the existing per-run disclosure policy as well as the new
         // exact-selection filter; neither an archive row nor a scope grants it.
         const visible=await Promise.all(page.items.map(item=>archiveReader.memories!({...args,id:item.id,query:undefined,cursor:undefined,limit:1})));
         return {...page,items:page.items.filter((item,index)=>visible[index].items.some(value=>Boolean(value&&typeof value==='object'&&(value as {id?:unknown}).id===item.id)))};
-      }},question,{...scope,contextTime});
+      }},question,{...scope,contextTime,includeCodingStanding});
     const preferences=conversationSettings().context;
     const modelBudget=queryModelBudget(profile.settings.maxTokens,preferences);
     // Estimate fixed and current portions before preparing the history tail.

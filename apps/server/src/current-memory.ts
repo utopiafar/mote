@@ -5,7 +5,7 @@ import type {MemoryStore} from './memory.js';
 
 /** Read-only entry for chat and assistant consumers. Current pages use the
  * shared reader's retirement filter, source scope and disclosure checks. */
-export async function readCurrentMemoryPage(reader:Pick<MemoryRead,'memoryPageAsync'>,rawScope:QueryScope,options:Pick<NonNullable<Parameters<MemoryStore['page']>[0]>,'id'|'query'|'contextPriority'|'tier'|'kind'|'layer'|'asOf'|'cursor'|'limit'|'level'>={}){
+export async function readCurrentMemoryPage(reader:Pick<MemoryRead,'memoryPageAsync'>,rawScope:QueryScope,options:Pick<NonNullable<Parameters<MemoryStore['page']>[0]>,'id'|'query'|'contextPriority'|'tier'|'kind'|'layer'|'order'|'sourceId'|'asOf'|'cursor'|'limit'|'level'>={}){
  const scope=queryScopeSchema.parse(rawScope);
  const limit=z.number().int().min(1).max(100).default(20).parse(options.limit);
  const {kind,...bounds}=scope;

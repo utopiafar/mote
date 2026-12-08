@@ -45,7 +45,7 @@ test('table citations open the verified original and retain focus across answer 
   const {createRoot}=await import('react-dom/client'),root=createRoot(dom.window.document.querySelector('#mount')!),opened:string[]=[],onOpen=(ref:string)=>opened.push(ref),value={...answer,answer:`| Plan | Status |\n| --- | --- |\n| Generated | Unknown [${id}] |`};
   t.after(async()=>{await act(async()=>root.unmount());dom.window.close();for(const [key,previous]of globals){if(previous)Object.defineProperty(globalThis,key,previous);else Reflect.deleteProperty(globalThis,key);}});
   await act(async()=>root.render(React.createElement(AnswerMarkdown,{answer:value,onOpen})));
-  const button=dom.window.document.querySelector<HTMLButtonElement>('td .inline-citation')!;button.focus();
+  const button=dom.window.document.querySelector<HTMLButtonElement>('td .inline-citation')!;await act(async()=>button.focus());
   await act(async()=>button.click());assert.deepEqual(opened,['capture:'+id]);
   await act(async()=>root.render(React.createElement(AnswerMarkdown,{answer:{...value,citations:[...value.citations]},onOpen})));
   assert.equal(dom.window.document.querySelector('td .inline-citation'),button);
