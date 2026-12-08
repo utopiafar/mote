@@ -74,7 +74,7 @@ test('a source-only disclosure before yield survives restart and prevents resumi
   const query=async(input:QueryInput)=>{if(!input.hostControlChannel)return answer('Generated child answer');fragments++;if(fragments===1){input.onSourceContextDependencies?.([pin]);return submit(input);}return answer('Generated resumed answer');};
   registerQueryDelegation(runtime,{query});runtime.start({id:'restart-source-work',profileId:'query',goal:'Generated source-only request',input:{question:'Generated source-only request'},allowedCapabilities:['context.research']});
   assert.equal((await settle(runtime,'restart-source-work')).status,'succeeded');assert.equal(fragments,2);assert.deepEqual(runtime.sourceContextDependencies('restart-source-work'),[pin]);
-  store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','waiting','$.revision',2,'$.planningComplete',false) WHERE id='restart-source-work'").run();
+  store.db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','waiting','$.revision',2) WHERE id='restart-source-work'").run();
   store.db.prepare("UPDATE execution_steps SET state='waiting',available_at=0 WHERE id='restart-source-work:coordinator:2'").run();await runtime.close();
   sources.updateContext(pin.sourceId,{expectedVersion:pin.version,description:''});
   const replacement=new DelegationRuntime(store,engine,options);t.after(()=>replacement.close());registerQueryDelegation(replacement,{query});

@@ -166,7 +166,7 @@ export class DelegatedQueryRuns {
     const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
     try{
       const current=this.runtime.get(work.id),receipt=this.raw(run.id);
-      const erasedForeground=current.status==='stale'&&current.error==='evidence_deleted'&&foreground&&!foreground.cancelled&&receipt.status!=='cancelled'&&!this.store.db.prepare('SELECT 1 FROM delegation_payloads WHERE work_id=?').get(work.id);
+      const erasedForeground=current.status==='stale'&&current.error==='evidence_deleted'&&foreground&&!foreground.cancelled&&receipt.status!=='cancelled'&&!this.runtime.journal.hasPayload(work.id);
       if((['failed','blocked'].includes(current.status)||current.status==='stale'&&current.error==='source_context_changed'||erasedForeground)&&(!receipt.turnId||receipt.status==='running')){
         // Source deletion deliberately erases the replay payload. The live user
         // request can still retain its question, without resurrecting derived
