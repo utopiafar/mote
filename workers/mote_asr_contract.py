@@ -1,8 +1,6 @@
 """Current, restart-safe FunASR domain messages; stdlib only, no model loading.
 
-Pinned source: funasr==1.4.25, PyPI wheel SHA256 below. Checked entrypoints:
-auto/auto_model.py (6e3aadc33b014452ca31c06e8261054fd94a26038caa60e669a6bfb70aa9abe1),
-models/campplus/cluster_backend.py and utils.py, models/fun_asr_nano/model.py.
+Target SDK: funasr==1.4.25.
 SDK sentence_info requires `text`, `start`/`end` in ms. `sentence` is only a
 redundant alias on some SDK branches. Nano token start_time/end_time are seconds;
 an engine must convert at that explicit boundary, never infer units from values.
@@ -37,7 +35,6 @@ import re
 
 PROTOCOL = 'mote.funasr/1'
 SDK_VERSION = '1.4.25'
-SDK_WHEEL_SHA256 = '11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75'
 PINS = {'recipe': {'id': 'mote.audio-dialogue', 'version': '4'},
         'extract': {'id': 'audio.local-dialogue', 'version': '6'},
         'diarize': {'id': 'audio.diarize', 'version': '5'},
@@ -117,8 +114,8 @@ def loads(value, limit=LIMITS['wireBytes']):
 
 
 def validate_identity(identity):
-    obj(identity, ['sdkVersion', 'sdkWheelSha256', *PINS, 'settingsFingerprint', 'models', 'dependencies', 'backend', 'threads'])
-    require(identity['sdkVersion'] == SDK_VERSION and identity['sdkWheelSha256'] == SDK_WHEEL_SHA256, 'SDK identity mismatch')
+    obj(identity, ['sdkVersion', *PINS, 'settingsFingerprint', 'models', 'dependencies', 'backend', 'threads'])
+    require(identity['sdkVersion'] == SDK_VERSION, 'SDK identity mismatch')
     for key, pin in PINS.items():
         require(identity[key] == pin, 'Pinned implementation mismatch')
     digest(identity['settingsFingerprint'])

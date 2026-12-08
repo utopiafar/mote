@@ -1082,7 +1082,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  const cpu=dialogueCatalog(false).models!;
  const files=Object.keys(cpu).map(role=>({name:role+'/model.bin',size:modelBytes.length,sha256:sha256(modelBytes),official:'https://example.invalid/'+role}));
  MEDIA_CATALOG.dialogue={version:'generated-funasr-v1',files,models:Object.fromEntries(Object.entries(cpu).map(([role,model])=>[role,{...model,revision:sha256('generated revision '+role)}]))};
- const identity={sdkVersion:'1.4.25',sdkWheelSha256:'11ab7bd8c7574a94579b83a9f8fe837af46be6229462da5f3004a04a017cee75',...FUNASR_PINS,settingsFingerprint:sha256('generated inference settings'),models:mediaModelIdentities('dialogue'),dependencies:{torch:'2.10.0',numpy:'2.2.0'},backend:'cpu',threads:1};
+ const identity={sdkVersion:'1.4.25',...FUNASR_PINS,settingsFingerprint:sha256('generated inference settings'),models:mediaModelIdentities('dialogue'),dependencies:{torch:'2.10.0',numpy:'2.2.0'},backend:'cpu',threads:1};
  const requests:FunasrRequest[]=[],wires:string[]=[],errors:unknown[]=[],modelCalls:{model:string;question:string}[]=[];
  let central:Awaited<ReturnType<typeof buildApp>>|undefined,fail:string|undefined,serial=0,cleanupCalls=0,healthChecks=0,health:Record<string,unknown>|'disconnect'|undefined;
  let preparationInput:Parameters<NonNullable<HostDependencies['prepareMediaRuntime']>>[0]|undefined,releasePreparation!:()=>void,failPreparation!:(error:Error)=>void;

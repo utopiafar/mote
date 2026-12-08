@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {MEDIA_MODEL_PATHS,MEDIA_MODEL_COMPONENT_PATHS,mediaAssetStatusSchema} from '@mote/shared';
-import {FUNASR_MODEL_IDS,FUNASR_SDK_WHEEL_SHA256,QWEN_DIALOGUE_MODEL_IDS} from '../src/funasr-contract.js';
+import {FUNASR_MODEL_IDS,QWEN_DIALOGUE_MODEL_IDS} from '../src/funasr-contract.js';
 import {MEDIA_CATALOG,MediaAssets,dialogueCatalog,mediaModelIdentities} from '../src/media-assets.js';
 
 const scripts=fileURLToPath(new URL('../../../workers/',import.meta.url));
@@ -75,7 +75,7 @@ test('an imported generated bundle is read by the actual engine and rejects a di
  await assert.rejects(assets.importBundle('dialogue',bundle));
 });
 
-test('the fixed catalog contains both large image shards, pinned model code and all four FunASR components',()=>{
+test('the fixed catalog contains both large image shards, matches VLM worker assets and all four FunASR components',()=>{
  const image=MEDIA_CATALOG['local-image'],dialogue=dialogueCatalog(false);
  const qwen=process.platform==='darwin'&&process.arch==='arm64';
  assert.deepEqual(Object.keys(mediaModelIdentities('dialogue')).sort(),Object.keys(qwen?QWEN_DIALOGUE_MODEL_IDS:FUNASR_MODEL_IDS).sort());
@@ -84,11 +84,13 @@ test('the fixed catalog contains both large image shards, pinned model code and 
   assert.equal(`${MEDIA_MODEL_PATHS.dialogue}/${model.directory}`,MEDIA_MODEL_COMPONENT_PATHS.dialogue[key as keyof typeof FUNASR_MODEL_IDS]);
   assert.ok(dialogue.files.some(file=>file.name.startsWith(model.directory+'/')&&/\.(pt|bin)$/.test(file.name)));
  }
+ const vlmAssets=JSON.parse(execFileSync('python3',['-c','import json,mote_vlm; print(json.dumps([[n,s,h] for n,s,h in mote_vlm.ASSETS]))'],{cwd:scripts,encoding:'utf8',timeout:30000})) as [string,number,string][];
+ assert.deepEqual(image.files.map(file=>[file.name,file.size,file.sha256]),vlmAssets,'local-image catalog matches the exact files loaded by mote_vlm.py');
  const shards=image.files.filter(file=>file.name.endsWith('.safetensors'));
  assert.equal(shards.length,2);assert.ok(shards.some(file=>file.size>2**32),'the 14B shard must retain its full size');
- assert.ok(image.files.some(file=>file.name==='modeling_internvl_chat.py'));assert.ok(image.files.some(file=>file.name==='model.safetensors.index.json'));
+ assert.ok(image.files.some(file=>file.name==='model.safetensors.index.json'));
  assert.ok(dialogue.files.some(file=>file.name==='asr/Qwen3-0.6B/tokenizer.json'));
- assert.ok(dialogue.files.some(file=>file.name.endsWith('.whl')&&file.sha256===FUNASR_SDK_WHEEL_SHA256));
+ assert.ok(dialogue.files.every(file=>!file.name.endsWith('.whl')&&!file.name.endsWith('/README.md')&&file.name!=='README.md'));
  assert.ok(dialogue.files.every(file=>! /whisper|sherpa|segmentation\.onnx/.test(file.name)));
  for(const file of [...image.files,...dialogue.files]){
   assert.match(file.sha256,/^[a-f0-9]{64}$/);assert.ok(Number.isSafeInteger(file.size)&&file.size>0);
@@ -173,6 +175,10 @@ test('the real worker rejects published content changes while the host rejects s
  assert.deepEqual(inspected,{error:'model_missing'},'same-size corruption still invalidates the actual worker verified identity');
  assert.equal(f.assets.ready('dialogue'),true,'routine host readiness does not repeatedly hash large weights');
  await f.assets.importBundle('dialogue',f.bundle);assert.equal(new MediaAssets(f.root).ready('dialogue'),true,'the published verification survives a fresh reader');
+ const receipt=JSON.parse(await readFile(join(f.assets.path('dialogue'),'complete.json'),'utf8')) as {version:string;files:unknown[]};
+ receipt.files.push({name:'vad/README.md',sha256:'a'.repeat(64),size:123,mtimeMs:0,ctimeMs:0,ino:0});
+ await writeFile(join(f.assets.path('dialogue'),'complete.json'),JSON.stringify(receipt));
+ assert.equal(new MediaAssets(f.root).ready('dialogue'),true,'older receipts with extra non-model files stay ready when all required weights are verified');
  await writeFile(join(f.assets.path('dialogue'),'complete.json'),JSON.stringify({version:MEDIA_CATALOG.dialogue.version}));
  assert.equal(f.assets.ready('dialogue'),false,'a version label alone does not prove verified assets');
 });

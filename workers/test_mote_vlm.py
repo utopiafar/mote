@@ -482,7 +482,7 @@ class VlmTests(unittest.TestCase):
             vlm.verify_assets(model, artifact)
         self.assertEqual(foreign.read_bytes(), correct)
 
-    def test_loader_checks_pins_and_exposes_only_verified_local_files_to_mlx(self):
+    def test_loader_checks_required_packages_and_exposes_only_verified_local_files_to_mlx(self):
         installed, work = self.root/'installed', self.root/'private'
         installed.mkdir()
         work.mkdir()
@@ -501,13 +501,14 @@ class VlmTests(unittest.TestCase):
         engine = vlm.MlxEngine(installed, work)
         with patch.object(vlm, 'ASSETS', pinned), patch('platform.system', return_value='Darwin'), \
              patch('platform.machine', return_value='arm64'), patch.dict(sys.modules, modules):
-            with patch.object(vlm.importlib.metadata, 'version', return_value='wrong-version'):
+            with patch.object(vlm.importlib.metadata, 'version', side_effect=vlm.importlib.metadata.PackageNotFoundError):
                 with self.assertRaisesRegex(vlm.VlmError, 'worker_unavailable'):
                     engine.load()
             self.assertEqual(calls, [])
-            with patch.object(vlm.importlib.metadata, 'version', side_effect=lambda name: vlm.ENGINE_PINS[name]):
+            with patch.object(vlm.importlib.metadata, 'version', side_effect=lambda name: '1.2.3' if name == 'mlx-vlm' else '0.9.9'):
                 receipt = engine.load()
         self.assertEqual(receipt['revision'], vlm.MODEL_REVISION)
+        self.assertEqual(receipt['engineVersion'], 'mlx-vlm/1.2.3 mlx/0.9.9')
         self.assertEqual(calls, [(['config.json'], {'lazy': False, 'strict': True,
                                                    'local_files_only': True, 'trust_remote_code': False})])
         engine.close()

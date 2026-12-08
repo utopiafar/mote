@@ -63,7 +63,9 @@ export async function runFunasr(input:ProcessorInput,operation:FunasrRequest['op
   if(operation==='recognize')pinned=await identity(input);
   else {
     if(!input.recognition)throw new StoreError('Persisted FunASR recognition checkpoint is required',409);
-    pinned=parseFunasrArchive(input.recognition).identity;
+    const validated=funasrIdentitySchema.safeParse(parseFunasrArchive(input.recognition).identity);
+    if(!validated.success)throw new ProviderFailure({category:'permanent',code:'contract_mismatch',executionStarted:false});
+    pinned=validated.data;
     // A retry retains the archived identity. The worker checks it against its
     // loaded identity before starting inference, then verifies it in the engine.
   }

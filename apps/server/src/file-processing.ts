@@ -26,14 +26,14 @@ import {installSchemaPlan} from './schema-installation.js';
 import {fileProcessingMediaIntentsSchemaInstallation,fileDiarizationOverridesSchemaInstallation,fileConfigurationSnapshotsSchemaInstallation,fileProcessorWaitsSchemaInstallation,fileSummaryPagesSchemaInstallation,fileSemanticWithdrawalsSchemaInstallation} from './file-processing-schema.js';
 import {FileProcessorRuntime,isLoopback,mediaModelConnection,type FileProcessor,type TranscriptionProvider,type ProcessorInput,type MediaRequestIdentity} from './file-processors.js';
 import {MediaExecutionCalls,readMediaExecutionFact,eraseMediaExecutionFact,type MediaExecutionCall,type MediaStage} from './plugins/media-execution-facts.js';
-import {MEDIA_CATALOG,type MediaAssets} from './media-assets.js';
+import {MEDIA_CATALOG,mediaModelIdentities,type MediaAssets} from './media-assets.js';
 import type {MediaPreparation} from './media-preparation.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {withinEvidenceScope} from './evidence-reader.js';
 import {TaskRecords} from './task-records.js';
 import {alignDialogue,applySemanticGroups,turnGroupingPrompt} from './file-dialogue.js';
 import {defaultFileRecipe,defaultFileOutput,type FileRecipeContext,type FileDialogueCleanup} from './file-recipes.js';
-import {FUNASR_PINS,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization} from './funasr-contract.js';
+import {FUNASR_PINS,funasrIdentitySchema,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization} from './funasr-contract.js';
 import {FunasrWorkerFailure} from './funasr-client.js';
 export {HttpTranscriptionProvider,type TranscriptionProvider} from './file-processors.js';
 
@@ -208,7 +208,10 @@ export class FileProcessing {
     Object.assign(result.profile.parameters,{speakerCount:options.speakerCount,speakerMin:options.range?.min??null,speakerMax:options.range?.max??null});
     return result;
   }
-  private modelVersion(processor:FileProcessor,settings:FileProcessingSettings){if(!processor.managedModel||!this.options.mediaAssets||settings.endpoint!==this.media.asrEndpoint)return '';return MEDIA_CATALOG[processor.managedModel].version;}
+  private modelVersion(processor:FileProcessor,settings:FileProcessingSettings){
+    if(!processor.managedModel||!this.options.mediaAssets||settings.endpoint!==this.media.asrEndpoint)return '';
+    return JSON.stringify([MEDIA_CATALOG[processor.managedModel].version,mediaModelIdentities(processor.managedModel)]);
+  }
   /** A saved job is evidence of its selected implementation. Only explicit
    * transcription retry may discard these pins and select the current recipe. */
   private retiredAudioVersion(id:string){
@@ -782,16 +785,36 @@ export class FileProcessing {
     this.assertOpen();
     const installationEpoch=this.runtime.registry.epochs.get(processor),stageKey=processor+'@'+version,stageEpoch=this.runtime.recipes.epochs.get(stageKey);
     const db=this.files.store.db,fingerprint=sha256(JSON.stringify(key)),old=db.prepare('SELECT fingerprint,state,artifact_id,attempts FROM file_steps WHERE capture_id=? AND step=?').get(id,name) as Step|undefined;
-    const cached=old?.state==='succeeded'&&old.fingerprint===fingerprint&&old.artifact_id&&db.prepare('SELECT 1 FROM file_artifacts WHERE id=?').get(old.artifact_id);
+    const descriptor=this.runtime.registry.list().find(p=>p.id===processor);
+    const validCachedArtifact=(artifactId:string|null|undefined):string|undefined=>{
+      if(!artifactId||!db.prepare('SELECT 1 FROM file_artifacts WHERE id=?').get(artifactId))return undefined;
+      if(name==='extract'){
+        // Legacy FunASR checkpoints (e.g. containing retired sdkWheelSha256 or
+        // superseded model manifest digests) stay readable, but cannot be
+        // re-diarized by the current worker; miss cache so explicit retry refreshes extract.
+        const payload=this.artifact(artifactId).output;
+        if(payload?.type?.id===funasrTranscriptOutput.id){
+          try{
+            const parsed=parseFunasrResponse(payload.payload);
+            if(parsed.status!=='succeeded'||parsed.operation!=='recognize')return undefined;
+            const checked=funasrIdentitySchema.safeParse(parseFunasrArchive(parsed.checkpoint).identity);
+            if(!checked.success)return undefined;
+            if(descriptor?.managedModel==='dialogue'&&!isDeepStrictEqual(checked.data.models,mediaModelIdentities('dialogue')))return undefined;
+          }catch{return undefined;}
+        }
+      }
+      return artifactId;
+    };
+    const cached=Boolean(old?.state==='succeeded'&&old.fingerprint===fingerprint&&validCachedArtifact(old.artifact_id));
     if(cached)this.log('file.cached',id,{operation:name as Operation},'debug');
     const active=this.execution.getStore();if(!active)throw new StoreError('File step needs an execution grant',409);
-    const descriptor=this.runtime.registry.list().find(p=>p.id===processor),settings=this.executionSettings(id,'pipeline').effective;
+    const settings=this.executionSettings(id,'pipeline').effective;
     const extractionInput=name==='extract'?fileExtractionInput(this.files,id):undefined;
     const extractionCurrent=()=>name!=='extract'||Boolean(extractionInput)&&isDeepStrictEqual(extractionInput,fileExtractionInput(this.files,id));
     let reused=false;
     const endpoint=descriptor&&(descriptor.serviceKind==='asr'||descriptor.stage==='diarize')&&isLoopback(settings.endpoint)?settings.endpoint:undefined;
     const stepId=sha256(JSON.stringify(['file-step',id,name,fingerprint,...(this.modelIntent(id,'pipeline')?[this.modelIntent(id,'pipeline')]:[])])),started=performance.now(),requestId=this.options.diagnostics?.requestId()??randomUUID(),timeoutMs=callPolicy===EXECUTION_POLICIES.modelCall?null:this.saved.settings.timeoutMs;
-    db.prepare("INSERT INTO file_steps(capture_id,step,processor,version,fingerprint,state,attempts,updated_at) VALUES(?,?,?,?,?,'waiting',0,?) ON CONFLICT(capture_id,step) DO UPDATE SET processor=excluded.processor,version=excluded.version,fingerprint=excluded.fingerprint,artifact_id=CASE WHEN file_steps.fingerprint=excluded.fingerprint THEN file_steps.artifact_id ELSE NULL END").run(id,name,processor,version,fingerprint,new Date().toISOString());
+    db.prepare("INSERT INTO file_steps(capture_id,step,processor,version,fingerprint,state,attempts,updated_at) VALUES(?,?,?,?,?,'waiting',0,?) ON CONFLICT(capture_id,step) DO UPDATE SET processor=excluded.processor,version=excluded.version,fingerprint=excluded.fingerprint,artifact_id=CASE WHEN file_steps.fingerprint=excluded.fingerprint AND ?=1 THEN file_steps.artifact_id ELSE NULL END").run(id,name,processor,version,fingerprint,new Date().toISOString(),Number(cached));
     return this.engine.runStep({id:stepId,operationId:'file:'+id,kind:'file-step',pool:'file-work',input:{captureId:id,name,fingerprint,...(this.modelIntent(id,'pipeline')?{ownerIntentId:this.modelIntent(id,'pipeline')}:{})},generation:{slot:'file-pipeline',version:this.modelGeneration(id,'pipeline',revision)},signal:active.signal,policy:issuedCall?callPolicy:EXECUTION_POLICIES.deterministic,...(endpoint?{resourceKeys:[this.processorAdmission.resourceKey(endpoint)],admit:()=>{const preparing=this.preparationWait(descriptor!,endpoint);if(preparing)return preparing;try{this.processorAdmission.check(endpoint);}catch(error){if(error instanceof ProviderFailure)return new ExecutionFailure('waiting',error.details.code,error.details.retryAfterMs);throw error;}}}:{}),classify:error=>error instanceof StoreError&&error.statusCode===409?new ExecutionFailure('blocked','processor_not_configured'):error instanceof StoreError&&error.statusCode===413?new ExecutionFailure('permanent','processing_limit'):error instanceof StoreError&&error.statusCode===422?new ExecutionFailure('permanent','unsupported_format'):new ExecutionFailure('permanent','step_failed'),timeoutMs,cached:Boolean(cached),initialAttempts:old?.fingerprint===fingerprint?old.attempts:0,validate:()=>this.exists(id,revision)&&extractionCurrent(),
       // A queued stage can be dispatched by another job's completion. Retain
       // this file program's scope, including its own cancellation signal.
@@ -816,7 +839,7 @@ export class FileProcessing {
         db.prepare('UPDATE file_steps SET artifact_id=? WHERE capture_id=? AND step=?').run(artifactId,id,name);this.completeMediaStep(stepId);this.invalidate(id);
         this.log('file.step.completed',id,{operation:name as Operation,requestId,durationMs:performance.now()-started});
       },
-      read:()=>{if(!extractionCurrent())return;const row=db.prepare('SELECT artifact_id FROM file_steps WHERE capture_id=? AND step=? AND fingerprint=?').get(id,name,fingerprint);return row?.artifact_id&&db.prepare('SELECT 1 FROM file_artifacts WHERE id=?').get(row.artifact_id)?String(row.artifact_id):undefined;},
+      read:()=>{if(!extractionCurrent())return;const row=db.prepare('SELECT artifact_id FROM file_steps WHERE capture_id=? AND step=? AND fingerprint=?').get(id,name,fingerprint);return validCachedArtifact(row?.artifact_id?String(row.artifact_id):undefined);},
       project:step=>{if(!this.exists(id,revision))return;db.prepare('UPDATE file_steps SET state=?,attempts=?,error=?,updated_at=? WHERE capture_id=? AND step=? AND fingerprint=?').run(step.state,step.attempts,step.error??null,new Date().toISOString(),id,name,fingerprint);if(step.state==='running')db.prepare('UPDATE file_jobs SET stage=? WHERE capture_id=?').run(name,id);if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
     });
   }

@@ -401,7 +401,6 @@ test('model readiness rejects malformed dependency diagnostics and mismatched ac
  for(const identity of [
   {...asrIdentity,extra:'generated'},
   {...asrIdentity,settingsFingerprint:'invalid'},
-  {...asrIdentity,sdkWheelSha256:'0'.repeat(64)},
   ...['recipe','extract','diarize','align'].map(pin=>({...asrIdentity,[pin]:{...asrIdentity[pin],version:'0'}})),
  ])assert.equal(mediaModelHealth('dialogue',{...asrHealth,identity}).ready,false);
  assert.equal(mediaModelHealth('dialogue',{...asrHealth,identity:{...asrIdentity,sdkVersion:'generated-wrong-sdk'}}).ready,false);
