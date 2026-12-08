@@ -10,9 +10,46 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 
 const SNAPSHOT_FILE=fileURLToPath(new URL('./fixtures/schema-fingerprint.json',import.meta.url));
-// Only additive changes or a deliberate backend_epoch reset may regenerate it:
+// Only additive changes to guarded core asset tables or a deliberate backend_epoch reset may regenerate it:
 // MOTE_UPDATE_SCHEMA_FINGERPRINT=1 npm run test:file -w @mote/server -- test/schema-fingerprint.test.ts
 const UPDATE_ENV='MOTE_UPDATE_SCHEMA_FINGERPRINT';
+
+/** Durable owner-asset tables whose DDL must remain backwards-compatible within
+ * one backend_epoch. Ephemeral job/queue/delegation tables, FTS shadow tables,
+ * derived indexes, triggers and views are deliberately excluded so refactors can
+ * retire obsolete derived infrastructure without wiping the user's vault. */
+export const CORE_ASSET_TABLES=new Set<string>([
+  // Vault core & capture originals
+  'settings','captures','capture_files','blobs','changes','devices',
+  // Files, archived originals & recordings
+  'archived_files','assets','asset_references','file_assets','file_objects',
+  'file_heads','file_versions','file_blobs','file_artifacts','file_chunks',
+  'file_evidence_links','file_forgotten','recording_media',
+  // Sources, owner context declarations & plugin state
+  'source_connections','source_heads','source_versions','source_pipeline_config',
+  'source_context_declarations','record_context_declarations',
+  'material_owner_declarations','import_owner_declarations','capture_import_declarations',
+  'plugin_instance_state',
+  // Materials
+  'material_heads','material_revisions','material_members',
+  'material_blocks','material_block_payloads','material_block_versions','material_evidence',
+  // Memories & owner controls
+  'memories','memory_dependencies','memory_checkpoints','memory_deletions',
+  'memory_provider_evidence_revocations',
+  'background_model_authorization','memory_input_authorizations',
+  'memory_automation','memory_recipe_settings',
+  // Conversations, Assistant, Tasks, Actions & usage history
+  'conversations','conversation_turns','conversation_retired_roots','conversation_retired_turn_roots',
+  'working_memories','task_records','task_evidence','assistant_action_links',
+  'assistant_matters','assistant_cards','assistant_card_versions',
+  'assistant_card_evidence','assistant_card_context',
+  'assistant_card_feedback','assistant_card_feedback_evidence','assistant_card_feedback_context',
+  'assistant_commitments','assistant_commitment_events',
+  'assistant_commitment_evidence','assistant_commitment_context',
+  'assistant_routines','todos',
+  'action_targets','action_proposals','action_capability_grants',
+  'owner_questions','owner_question_replies','insights','model_usage','model_prices',
+]);
 
 export type SchemaObjectRow={type:string;name:string;sql:string};
 export type FingerprintedSchemaObject={type:string;name:string;fingerprint:string};
@@ -105,8 +142,16 @@ export function fingerprintSchemaObject(object:SchemaObjectRow):FingerprintedSch
   return {type:object.type,name:object.name,fingerprint};
 }
 
-export function collectSchemaSnapshot(db:Pick<DatabaseSync,'prepare'>,backendEpoch:string):SchemaSnapshot{
-  const rows=db.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all() as unknown as SchemaObjectRow[];
+export function collectSchemaSnapshot(
+  db:Pick<DatabaseSync,'prepare'>,
+  backendEpoch:string,
+  guardedTables:ReadonlySet<string>=CORE_ASSET_TABLES,
+):SchemaSnapshot{
+  const rows=(db.prepare("SELECT type,name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as unknown as SchemaObjectRow[])
+    .filter(row=>guardedTables.has(row.name));
+  const present=new Set(rows.map(row=>row.name));
+  const missing=[...guardedTables].filter(name=>!present.has(name)).sort();
+  if(missing.length)throw new Error(`Guarded core asset table(s) missing from vault schema: ${missing.join(', ')}`);
   return {
     backend_epoch:backendEpoch,
     objects:rows.map(fingerprintSchemaObject).sort((left,right)=>objectKey(left)<objectKey(right)?-1:objectKey(left)>objectKey(right)?1:0),
@@ -201,9 +246,8 @@ test('G3-01: a newly created vault matches the committed schema fingerprint snap
   const epoch=String(app.store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value??'');
   assert.match(epoch,/\d+/,'A new vault must persist its backend_epoch');
   const current=collectSchemaSnapshot(app.store.db,epoch);
-  assert.ok(current.objects.length>0,'A new vault must expose at least one schema object');
-  assert.ok(current.objects.every(object=>/^[a-f0-9]{64}$/.test(object.fingerprint)),'Every schema object needs a fingerprint');
-  assert.deepEqual([...new Set(current.objects.map(object=>object.type))].sort(),['index','table','trigger','view'],'Tables, indexes, triggers and views all need fingerprints');
+  assert.equal(current.objects.length,CORE_ASSET_TABLES.size,'Every guarded core user asset table must have a fingerprint');
+  assert.ok(current.objects.every(object=>object.type==='table'&&/^[a-f0-9]{64}$/.test(object.fingerprint)),'Every guarded core asset table needs a table fingerprint');
   const previous=readSchemaSnapshot(SNAPSHOT_FILE);
   if(process.env[UPDATE_ENV]==='1'){
     updateSchemaSnapshot(SNAPSHOT_FILE,previous,current);
@@ -256,18 +300,17 @@ test('G3-05: a new object asks for a snapshot update instead of an epoch bump',(
   assert.match(error,/update the schema snapshot/);assert.doesNotMatch(error,/bump backend_epoch/);
 });
 
-test('G3-06: changed trigger and index SQL is also detected',()=>{
-  const previous=generatedSnapshot('7',[
-    {type:'trigger',name:'generated_trigger',sql:'CREATE TRIGGER generated_trigger AFTER INSERT ON generated_table BEGIN SELECT 1; END'},
-    {type:'index',name:'generated_index',sql:'CREATE INDEX generated_index ON generated_table(id)'},
-  ]);
-  const current=generatedSnapshot('7',[
-    {type:'trigger',name:'generated_trigger',sql:'CREATE TRIGGER generated_trigger AFTER UPDATE ON generated_table BEGIN SELECT 1; END'},
-    {type:'index',name:'generated_index',sql:'CREATE INDEX generated_index ON generated_table(id,added)'},
-  ]);
-  assert.deepEqual(compareSchemaObjects(previous.objects,current.objects).changed.map(objectLabel).sort(),['index:generated_index','trigger:generated_trigger']);
-  const error=schemaComparisonError(compareSchemaSnapshots(previous,current));
-  assert.ok(error);assert.match(error,/trigger:generated_trigger/);assert.match(error,/index:generated_index/);assert.match(error,/bump backend_epoch/);
+test('G3-06: unguarded derived tables, indexes and triggers can evolve without forcing an epoch bump',()=>{
+  const {DatabaseSync}=process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  try{
+    db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE ephemeral_queue(id TEXT PRIMARY KEY); CREATE INDEX ephemeral_idx ON ephemeral_queue(id); CREATE TRIGGER ephemeral_trg AFTER INSERT ON ephemeral_queue BEGIN SELECT 1; END;');
+    const before=collectSchemaSnapshot(db,'7',new Set(['captures']));
+    db.exec('DROP TRIGGER ephemeral_trg; DROP INDEX ephemeral_idx; DROP TABLE ephemeral_queue; CREATE TABLE new_derived_cache(id TEXT PRIMARY KEY);');
+    const after=collectSchemaSnapshot(db,'7',new Set(['captures']));
+    assert.equal(schemaComparisonError(compareSchemaSnapshots(before,after)),undefined);
+    assert.throws(()=>collectSchemaSnapshot(db,'7',new Set(['captures','missing_core_table'])),/missing_core_table/);
+  }finally{db.close();}
 });
 
 test('G3-07: an epoch change ignores the old snapshot and compares against the new epoch',()=>{
