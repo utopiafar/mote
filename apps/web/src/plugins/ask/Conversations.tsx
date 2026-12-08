@@ -383,7 +383,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
     if (!head || !ref.startsWith('capture:')) {onOpen(ref); return;}
     const evidenceId = ref.slice('capture:'.length);
     const matches = (value: Pick<ChatTurn, 'question' | 'evidenceDeleted' | 'evidenceStale' | 'result'> | undefined) =>
-      Boolean(value && turn && !value.evidenceDeleted && !value.evidenceStale && value.question === turn.question &&
+      Boolean(value && turn && !value.evidenceDeleted && value.question === turn.question &&
         value.result?.answer === turn.result?.answer && value.result?.citations.some(citation => citation.id === evidenceId));
     if (turn && !matches(turn)) {setUnavailableReference(true); return;}
     citeRequest.current?.abort();

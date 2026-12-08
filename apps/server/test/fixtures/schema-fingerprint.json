@@ -2109,12 +2109,12 @@
     {
       "type": "trigger",
       "name": "assistant_action_task_deleted",
-      "fingerprint": "8094b4b6c72a0f1e5ccae559b74bbcae425eb97c92a7eb187883e5f2e6749356"
+      "fingerprint": "10af5af19d2737d77752c96406c31e2ee39e0211dbcf00677fe7f3f161e173dc"
     },
     {
       "type": "trigger",
       "name": "assistant_action_task_retired",
-      "fingerprint": "c97db1f667e31e0e89944dd46a7feec279409412e8727b85ba41af5a17e4d6af"
+      "fingerprint": "4addc73006c6d2d8ac472532532ea30d54563420fa4ffa1704fde3ba017f90e6"
     },
     {
       "type": "trigger",
@@ -2169,7 +2169,7 @@
     {
       "type": "trigger",
       "name": "assistant_cards_source_changed",
-      "fingerprint": "a516e054d016ab396a6530c989555cc69d9b257f73cc121cad41aebe96f8e684"
+      "fingerprint": "69dd3551d799a8a9f3541951397fcc995cc49e902b0b00a4ab8b3b19a6fea28e"
     },
     {
       "type": "trigger",
@@ -2244,7 +2244,7 @@
     {
       "type": "trigger",
       "name": "assistant_commitments_source_changed",
-      "fingerprint": "98bd001139f2d7dc566f6593fe2c2092003be31f1507db43034fd3a2f31371fc"
+      "fingerprint": "9e2f2b7bdb80478bb9ba670be87f8d0c0650de0ab02be538abe926c69941da9c"
     },
     {
       "type": "trigger",
@@ -2344,7 +2344,7 @@
     {
       "type": "trigger",
       "name": "context_history_invalidation",
-      "fingerprint": "1c333978160a6ef44448800e39ddaf740228b3f4d693a24ddd8a98dd2b1a61e9"
+      "fingerprint": "30c6a887d19aec9e055b41f69fb8b7759456abab15b7d4148435f4d0283cef31"
     },
     {
       "type": "trigger",
@@ -2639,7 +2639,7 @@
     {
       "type": "trigger",
       "name": "owner_question_material_evidence_retired",
-      "fingerprint": "77d7ee39fcf611795b2a1eb483dc507497ec11b7e0247ff15298bc09003dc34a"
+      "fingerprint": "674af10a82c8787d478278422028e04a7f53281eecfd3b29e15326cd69ac6c23"
     },
     {
       "type": "trigger",
@@ -2669,7 +2669,7 @@
     {
       "type": "trigger",
       "name": "task_context_artifacts_deleted",
-      "fingerprint": "1f2c9df47d48a7c9b1ebe7fbc30dd69ea740c9da0b396e87654a263a4eaf7da3"
+      "fingerprint": "d64943268ef11d94088c259b5fb0c4b582e446a5585e83eea30fecb639ed89f3"
     },
     {
       "type": "trigger",

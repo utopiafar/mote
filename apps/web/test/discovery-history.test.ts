@@ -48,8 +48,10 @@ test('real owner HTTP history reaches older pages and exact reports, then remove
  await act(async()=>button(d,'加载更多').click());await until(()=>d.querySelectorAll('.workspace-list .workspace-select').length===67);assert.equal(button(d,'加载更多'),undefined);
  assert.match(d.querySelector('.insight-report')!.textContent!,/Generated finding 66/,'history reads cannot replace the exact selected result');
  await api.request('/api/notes/'+noteId,{method:'DELETE'});
- // Deletion has no execution-event guarantee. The mounted report's bounded
- // revalidation must withdraw it and refresh history without a manual reload.
+ assert.match(d.querySelector('.insight-report')!.textContent!,/Generated finding 66/,'ordinary original deletion preserves historical Discovery reports');
+ // Explicit privacy erasure removes only reports referencing the forgotten original.
+ // The mounted report's bounded revalidation withdraws it and refreshes history without a manual reload.
+ node.store.invalidateMemoryEvidence(noteId,true,false);
  await until(()=>!d.querySelector('.insight-report')&&d.body.textContent!.includes('这份发现当前不可用'));
  await until(()=>d.querySelectorAll('.workspace-list .workspace-select').length===0);
  assert.equal(win.location.hash,'#/library/insights?insight='+ids[66],'a disappeared report never silently selects another result');

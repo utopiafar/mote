@@ -1193,5 +1193,6 @@
   "本机 CLI 插件": "Extension CLI locale",
   "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Exécute l’inférence via une extension Coding Agent CLI locale activée sans transférer les identifiants.",
   "设备状态": "État de l'appareil",
-  "外部服务": "Services externes"
+  "外部服务": "Services externes",
+  "引用原文已删除，历史问答仍保留。": "Le document cité a été supprimé. Vos questions et réponses passées sont conservées."
 }

@@ -24,16 +24,29 @@ export function retireTaskRecordsSql(selection:string){
     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state!='stale' AND id IN (${selection});`;
 }
 
+/** Non-destructive updates retire only active/uncompleted tasks (and child batch
+ * records whose parent task has not succeeded yet) while preserving completed
+ * historical task results as snapshots. */
+export function retireActiveTaskRecordsSql(selection:string){
+  return `UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
+    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state NOT IN ('stale','cancelled')
+    AND NOT (state='succeeded' AND (kind NOT IN ('batch','batch.item') OR NOT EXISTS(
+      SELECT 1 FROM task_records p WHERE p.operation_id=task_records.operation_id
+        AND p.kind NOT IN ('batch','batch.item') AND p.state!='succeeded'
+    ))) AND id IN (${selection});`;
+}
+
 /** Domain owners may embed retireTaskRecordsSql in their own persisted triggers.
  * To erase their own prose/caches, install an AFTER UPDATE OF state trigger on
  * task_records WHEN new.state='stale' AND old.state!='stale', keyed by new.id.
  * Such cleanup runs in this same transaction, including in maintenance writers.
  * This entrypoint participates in the caller's evidence/forget transaction and
  * also covers private inputs of tasks which have not produced any result yet. */
-export function invalidateTaskEvidence(store:Store,ids?:readonly string[]){
+export function invalidateTaskEvidence(store:Store,ids?:readonly string[],deleted:boolean|'retired'=false){
   const selection=ids===undefined?'SELECT id FROM task_records':
     'SELECT task_id FROM task_evidence WHERE evidence_id IN (SELECT value FROM json_each(?))';
-  store.db.prepare(retireTaskRecordsSql(selection)).run(...(ids===undefined?[]:[JSON.stringify(ids)]));
+  const sql=deleted===true||ids===undefined?retireTaskRecordsSql(selection):retireActiveTaskRecordsSql(selection);
+  store.db.prepare(sql).run(...(ids===undefined?[]:[JSON.stringify(ids)]));
 }
 
 function taskEvidenceSchema(db:DatabaseSync){
@@ -45,8 +58,10 @@ function taskEvidenceSchema(db:DatabaseSync){
   // TaskRecords instance. Material retirement calls EvidenceStore's invalidation
   // entrypoint; its optional tables need not exist during vault installation.
   for(const table of ['captures','file_chunks','context_artifacts','memories']){
-    db.exec(`CREATE TRIGGER IF NOT EXISTS task_${table}_deleted BEFORE DELETE ON ${table} BEGIN
-      ${retireTaskRecordsSql('SELECT task_id FROM task_evidence WHERE evidence_id=old.id')}
+    const retire=table==='context_artifacts'?retireActiveTaskRecordsSql:retireTaskRecordsSql;
+    db.exec(`DROP TRIGGER IF EXISTS task_${table}_deleted;
+    CREATE TRIGGER task_${table}_deleted BEFORE DELETE ON ${table} BEGIN
+      ${retire('SELECT task_id FROM task_evidence WHERE evidence_id=old.id')}
     END;`);
   }
 }

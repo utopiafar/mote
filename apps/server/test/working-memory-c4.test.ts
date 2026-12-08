@@ -202,7 +202,8 @@ test('a pinned Material reference without a tool read keeps its actual anchors a
  });
  assert.ok(working.get(conversations.get(id))!.evidenceDependencies.ids.includes(anchor));
  assert.ok(working.get(conversations.get(id))!.evidenceDependencies.ids.includes(original));
- store.invalidateMemoryEvidence(original);assert.equal(working.get(conversations.get(id)),undefined);
+ store.invalidateMemoryEvidence(original);assert.equal(working.get(conversations.get(id))?.text,'Generated tracked Material summary','non-destructive revision preserves committed working summary');
+ store.invalidateMemoryEvidence(original,true,false);assert.equal(working.get(conversations.get(id)),undefined,'explicit privacy erasure clears dependent working summary');
 });
 
 test('cancellation prevents a late model response from publishing a summary',async t=>{

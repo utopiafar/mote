@@ -74,11 +74,11 @@ test('unavailable connectors remain limited and a changed task or withdrawn depe
  const todo=await f.create(taskId,0);assert.equal(todo.response.statusCode,200,todo.response.body);const todoId=todo.response.json().drafts[0].linked.id;
  const pending=f.node.actions.get(id);
  await f.node.sources.upsert('generated-actions-source',{externalId:'meeting',revision:'2',observedAt:'2026-11-02T00:00:00Z',kind:'message',layer:'original',text:'Generated updated evidence'});
- const independentTodos=await f.read('/api/todos?status=open');assert.doesNotMatch(JSON.stringify(independentTodos),/Generated private brief/,'the standalone Todo reader must revalidate its origin before disclosing derived content');
+ const independentTodos=await f.read('/api/todos?status=open');assert.match(JSON.stringify(independentTodos),/Generated private brief/,'user-created Todos survive non-destructive source revisions');
  assert.equal((await f.request('POST','/api/actions/'+id+'/confirm',{version:pending.version,message:pending.message,target})).statusCode,409);
  const stored=String(f.node.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id)!.json);
  assert.doesNotMatch(stored,/Generated private follow-up message/);assert.equal(f.node.actions.get(id).status,'stale');assert.equal(f.calls.length,0);
- assert.doesNotMatch(String(f.node.store.db.prepare('SELECT json FROM todos WHERE id=?').get(todoId)!.json),/Generated private brief/);
+ assert.match(String(f.node.store.db.prepare('SELECT json FROM todos WHERE id=?').get(todoId)!.json),/Generated private brief/);
  assert.equal((await f.request('POST','/api/assistant/action-commands',created.payload)).statusCode,409);
  const narrowed=await f.request('GET','/api/assistant/matters/'+f.matter.id+'/actions?'+new URLSearchParams({scope:JSON.stringify({kind:'selection',evidenceIds:[]})}));
  assert.equal(narrowed.statusCode,200);assert.deepEqual(narrowed.json(),{items:[]});
@@ -93,9 +93,21 @@ test('revoking a calendar scope before confirmation and withdrawing task evidenc
  assert.equal((await f.request('POST','/api/actions/'+id+'/confirm',{version:action.version,event:action.event,target})).statusCode,409);await f.tick();assert.equal(f.calls.length,0);
  const todo=await f.create(taskId,0);assert.equal(todo.response.statusCode,200,todo.response.body);
  const removed=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+f.record.id,headers:f.headers});assert.equal(removed.statusCode,200,removed.body);
- assert.doesNotMatch(JSON.stringify(await f.read('/api/todos?status=open')),/Generated private brief/);
+ assert.match(JSON.stringify(await f.read('/api/todos?status=open')),/Generated private brief/,'ordinary capture deletion preserves user-owned Todos');
  assert.equal((await f.request('GET',f.path(taskId))).statusCode,409);
  assert.doesNotMatch(String(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(taskId)!.input_json),/Generated meeting/);
+});
+
+test('already-succeeded actions retain their executed receipt when the originating task is retired',async t=>{
+ const f=await assistantActionFixture(t),taskId=await f.start(),{target}=await f.grant('message.send');
+ const created=await f.create(taskId,2,target);assert.equal(created.response.statusCode,200,created.response.body);
+ const id=created.response.json().drafts[2].linked.id,action=f.node.actions.get(id);
+ assert.equal((await f.request('POST','/api/actions/'+id+'/confirm',{version:action.version,message:action.message,target})).statusCode,200);
+ await until(()=>f.node.actions.get(id).status==='succeeded');
+ const removed=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+f.record.id,headers:f.headers});assert.equal(removed.statusCode,200,removed.body);
+ const executed=f.node.actions.get(id);
+ assert.equal(executed.status,'succeeded');
+ assert.match(executed.message?.text??'',/Generated private follow-up message/);
 });
 
 test('a failed link transaction rolls back the new proposal, and model authority fields cannot become drafts',async t=>{

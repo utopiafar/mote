@@ -245,7 +245,7 @@ test('image progress keeps ready OCR visible after vision failure and reports a 
  await act(async()=>button(d,'补齐未完成步骤').click());assert.deepEqual(writes,[{mode:'complete',confirmUnknown:false}]);
 });
 
-test('unavailable references deny navigation and an invalidated answer withdraws its text',async t=>{
+test('unavailable references deny navigation, stale turns retain historical prose, and erased answers withdraw text',async t=>{
  const {root,d}=await fixture(t);let revision=1;const opened:string[]=[],referenceReads:string[]=[];
  const api=apiWith(path=>{
   if(path==='/api/query-runs')return {items:[]};
@@ -260,7 +260,7 @@ test('unavailable references deny navigation and an invalidated answer withdraws
  assert.equal(referenceReads.length,2);assert.equal(d.querySelector('[role="dialog"]')?.getAttribute('aria-label'),'引用不可用');
  await act(async()=>button(d,'返回原对话').click());assert.equal(d.querySelector('[role="dialog"]'),null);
  revision=3;await act(async()=>resources(api).invalidate(path=>path.startsWith('/api/conversations')));
- assert.ok(d.querySelector('[data-message-kind="stale"]'));assert.doesNotMatch(d.body.textContent!,/GENERATED HISTORICAL PROPOSAL|GENERATED OLD QUOTE/);
+ assert.ok(d.querySelector('[data-message-kind="stale"]'));assert.match(d.body.textContent!,/引用原文已删除，历史问答仍保留。/);assert.match(d.body.textContent!,/GENERATED HISTORICAL PROPOSAL.*GENERATED OLD QUOTE/);
  revision=4;await act(async()=>resources(api).invalidate(path=>path.startsWith('/api/conversations')));
  assert.ok(d.querySelector('[data-message-kind="stale"]'));assert.doesNotMatch(d.body.textContent!,/GENERATED HISTORICAL PROPOSAL|GENERATED OLD QUOTE/);
 });

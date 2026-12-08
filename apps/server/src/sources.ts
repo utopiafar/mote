@@ -61,7 +61,9 @@ export class SourceStore {
       authorize?.(value);if(own)db.exec('COMMIT');return this.present(value);
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
-  /** Host-only verified connector account identity; never accepted from public source APIs. */
+  /** Host-only verified connector account identity; never accepted from public source APIs.
+   * Applies forward-only so backfilling or updating connector account metadata does not
+   * retroactively invalidate published memories, files, cards, or historical conversations. */
   updateOwnerAccount(id:string,ownerAccount:SourceOwnerAccount|undefined):SourceConnection {
     const parsed=ownerAccount===undefined?undefined:sourceOwnerAccountSchema.parse(ownerAccount);
     return this.control(()=>{
@@ -70,7 +72,6 @@ export class SourceStore {
       const {ownerAccount:_,...rest}=existing;
       const value:SourceConnection={...rest,...(parsed?{ownerAccount:parsed}:{}),updatedAt:new Date().toISOString()};
       this.save(value,existing);
-      (this.pipelines?.materials??new MaterialStore(this.store)).refreshSourceContext(id);
       return this.present(value);
     });
   }

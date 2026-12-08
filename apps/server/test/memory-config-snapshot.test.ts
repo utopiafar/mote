@@ -39,11 +39,12 @@ test('Memory recovery preserves configuration and completed checkpoints until ex
 });
 
 
-test('model receipts exclude credentials and ignore unrelated revisions and object key order',()=>{
+test('model receipts exclude credentials, transport headers and timeouts while tracking semantic model changes',()=>{
  const settings=deploymentModelSettingsSchema.parse({model:'generated-model',apiKey:'generated-secret',headers:{first:'one',second:'two'}});
  const first=modelConfiguration('fixture',settings,1),same=modelConfiguration('fixture',{...settings,headers:{second:'two',first:'one'}},2);
  assert.equal(first.fingerprint,same.fingerprint);assert.notEqual(first.revision,same.revision);assert.ok(!JSON.stringify(first).includes('generated-secret'));
- assert.notEqual(first.fingerprint,modelConfiguration('fixture',{...settings,apiKey:'replacement'},1).fingerprint);
+ assert.equal(first.fingerprint,modelConfiguration('fixture',{...settings,apiKey:'replacement'},1).fingerprint,'rotating API key must not invalidate in-flight model work');
+ assert.equal(first.fingerprint,modelConfiguration('fixture',{...settings,headers:{x:'custom'},extraBody:{trace:1},modelRequestTimeoutMs:90000,agentTimeoutMs:600000},1).fingerprint,'transport headers and timeouts do not change semantic fingerprint');
  assert.notEqual(first.fingerprint,modelConfiguration('fixture',{...settings,model:'another-model'},1).fingerprint);
 });
 

@@ -23,7 +23,7 @@ export type ChatPage = {id: string; scope: ChatScope; revision?: number; turns: 
 
 export const chatPath = (id: string) => '/api/conversations/' + encodeURIComponent(id);
 export const chatRevoked = (error: unknown) => error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
-export const hiddenAnswer = (turn: ChatTurn) => turn.evidenceDeleted || turn.evidenceStale;
+export const hiddenAnswer = (turn: ChatTurn) => Boolean(turn.evidenceDeleted);
 export const samePage = (head: ChatPage | undefined, page: ChatPage | undefined) =>
   Boolean(head && page && head.id === page.id && head.revision === page.revision);
 

@@ -36,6 +36,10 @@ export class WorkingMemory {
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO reset_working_context; RELEASE reset_working_context');}throw error;}
   }
   private fingerprint(conversation:Conversation,startSeq:number,coveredThroughSeq:number){
+    const stable=conversation.turns.filter(turn=>turn.seq>=startSeq&&turn.seq<=coveredThroughSeq).map(({evidenceStale:_s,evidenceUnavailable:_u,unavailableEvidenceIds:_ids,...turn})=>turn);
+    return sha256(JSON.stringify([startSeq,coveredThroughSeq,stable]));
+  }
+  private commitFingerprint(conversation:Conversation,startSeq:number,coveredThroughSeq:number){
     return sha256(JSON.stringify([startSeq,coveredThroughSeq,conversation.turns.filter(turn=>turn.seq>=startSeq&&turn.seq<=coveredThroughSeq)]));
   }
   get(conversation:Conversation):Summary|undefined {
@@ -155,6 +159,7 @@ export class WorkingMemory {
     }
     if(prefix.length)batches.push(prefix);
     const fingerprint=this.fingerprint(conversation,state.startSeq,coveredThroughSeq);
+    const commitFingerprint=this.commitFingerprint(conversation,state.startSeq,coveredThroughSeq);
     const newTurns=pending.filter(turn=>turn.seq<=coveredThroughSeq&&turn.result&&!turn.evidenceDeleted);
     const ids=new Set(previous?.evidenceDependencies.ids??[]);let complete=previous?.evidenceDependencies.complete??true;
     for(const turn of newTurns){const deps=turn.result!.evidenceDependencies;complete&&=deps?.complete===true;for(const id of deps?.ids??[])ids.add(id);}
@@ -179,7 +184,7 @@ export class WorkingMemory {
       try{
         assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
         const row=db.prepare('SELECT json FROM working_memories WHERE id=?').get(conversation.id),actual=row?String(row.json):undefined;
-        if(!db.prepare('SELECT 1 FROM conversations WHERE id=?').get(conversation.id)||JSON.stringify(previous)!==actual||this.state(conversation.id).version!==state.version||this.fingerprint(this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==fingerprint)throw new StoreError('Conversation changed while compacting',409);
+        if(!db.prepare('SELECT 1 FROM conversations WHERE id=?').get(conversation.id)||JSON.stringify(previous)!==actual||this.state(conversation.id).version!==state.version||this.commitFingerprint(this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==commitFingerprint)throw new StoreError('Conversation changed while compacting',409);
         const json=JSON.stringify({text:summaryText,coveredThroughSeq,contextVersion:state.version,generatedAt:new Date().toISOString(),fingerprint,evidenceDependencies,...(sourceContextDependencies.length?{sourceContextDependencies}:{})} satisfies Summary);
         db.prepare('INSERT INTO working_memories VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(conversation.id,json);
         db.exec('RELEASE commit_working_summary');

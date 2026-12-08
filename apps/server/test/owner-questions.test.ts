@@ -147,3 +147,21 @@ test('material declarations survive reopen without changing attribution identity
  const restarted=new MaterialStore(store);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.ownerStatements?.[0].answer,'Generated private owner declaration');
  const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations').get()!.n,0);
 });
+
+test('non-destructive material evidence invalidation retires open questions while preserving answered questions and declarations',async t=>{
+ const {store,id,provider,input}=await fixture(t);
+ provider.answer=()=>({kind:'continued',continuationId:'snapshot:once'});
+ const materials=new MaterialStore(store);
+ const host=new OwnerQuestions(store);
+ host.register(provider);
+ const material=materials.publish({id:materialId('generated','answered-snapshot'),kind:'mote.file',schemaVersion:1,title:'Generated snapshot material',origin:{sourceId:'generated',externalId:'answered-snapshot'},members:[{id:'original',kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated original content.',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+ const anchorIds=materials.evidenceIds(material.ref);
+ const answeredQ=host.create(provider,{...input,key:'answered-q',materialId:material.id,materialRef:material.ref,dependencyIds:anchorIds});
+ const openQ=host.create(provider,{...input,key:'open-q',materialId:material.id,materialRef:material.ref,dependencyIds:anchorIds});
+ assert.equal((await host.reply(answeredQ.id,answer(1))).state,'answered');
+ materials.declareContext(material.id,material.revision,{id:answeredQ.id,question:'Generated source question',answer:'Generated preserved declaration'});
+ store.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(anchorIds[0]);
+ assert.equal(host.get(openQ.id).state,'obsolete','unanswered questions still retire when evidence updates');
+ assert.equal(host.get(answeredQ.id).state,'answered','already-answered questions remain historical snapshots');
+ assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations WHERE id=?').get(answeredQ.id)!.n,1,'owner declarations are preserved across non-destructive invalidation');
+});

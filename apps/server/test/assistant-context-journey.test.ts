@@ -118,7 +118,7 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  assert.equal(retained.turns.length,4);
  assert.ok(retained.turns.every((turn:{evidenceUnavailable?:boolean})=>turn.evidenceUnavailable),'ordinary deletion retains submitted dialogue with unavailable originals');
  assert.match(JSON.stringify(retained),/Generated downstream after reading compressed history/);
- assert.equal(node.working.get(node.conversations.get(main.id)),undefined);
+ assert.equal(node.working.get(node.conversations.get(main.id))?.text,summary.text,'ordinary capture deletion preserves committed working summary until privacy forget');
  assert.deepEqual((await call('GET','/api/assistant-cards?'+scoped)).items,[]);
  assert.deepEqual((await call('GET','/api/assistant-notifications?'+scoped)).items,[]);
  // The existing privacy-forget endpoint must also erase generations that
