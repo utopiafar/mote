@@ -2041,5 +2041,17 @@
   "随手语音记录 · 仅录麦克风（会议内录见采集与同步）": "Nota de voz rápida · Solo micrófono (reunión con audio interno en Captura y sincronización)",
   "麦克风 + 系统内录 · 区分于随手语音": "Micrófono + audio del sistema · distinto de notas de voz",
   "黑/白名单、结构化规则、遮罩与上传审查": "Exclusiones/lista permitida, reglas estructuradas, máscaras y revisión de envío",
-  "黑名单模式": "Modo exclusiones"
+  "黑名单模式": "Modo exclusiones",
+  "仅本机": "Local",
+  "待同步 {0}": "Pendientes {0}",
+  "同步状态": "Estado de sincro",
+  "队列与历史": "Cola e historial",
+  "继续发送": "Reanudar envío",
+  "手机同步状态": "Estado del teléfono",
+  "各来源同步进度": "Progreso por fuente",
+  "本机设备": "Este dispositivo",
+  "其他设备": "Otros dispositivos",
+  "扫描": "Escanear",
+  "待传": "En cola",
+  "上传": "Subir"
 }

@@ -1194,5 +1194,7 @@
   "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Führt Inferenz über ein aktiviertes lokales Coding-Agent-CLI-Plugin aus, ohne Anmeldedaten weiterzuleiten.",
   "设备状态": "Gerätestatus",
   "外部服务": "Externe Dienste",
-  "引用原文已删除，历史问答仍保留。": "Die zitierte Quelle wurde gelöscht. Ihre bisherigen Fragen und Antworten bleiben erhalten."
+  "引用原文已删除，历史问答仍保留。": "Die zitierte Quelle wurde gelöscht. Ihre bisherigen Fragen und Antworten bleiben erhalten.",
+  "清除筛选": "Filter zurücksetzen",
+  "在线": "Online"
 }

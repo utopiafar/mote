@@ -2041,5 +2041,17 @@
   "随手语音记录 · 仅录麦克风（会议内录见采集与同步）": "Quick voice note · Mic only (for system-audio meeting capture, open Capture & Sync)",
   "麦克风 + 系统内录 · 区分于随手语音": "Mic + system audio · separate from quick voice notes",
   "黑/白名单、结构化规则、遮罩与上传审查": "Exclusions/allowlist, structured rules, masks & upload gate",
-  "黑名单模式": "Exclusions mode"
+  "黑名单模式": "Exclusions mode",
+  "仅本机": "Local",
+  "待同步 {0}": "Pending {0}",
+  "同步状态": "Sync status",
+  "队列与历史": "Queue & history",
+  "继续发送": "Resume sending",
+  "手机同步状态": "Phone sync status",
+  "各来源同步进度": "Source sync progress",
+  "本机设备": "This device",
+  "其他设备": "Other devices",
+  "扫描": "Scan",
+  "待传": "Queued",
+  "上传": "Upload"
 }

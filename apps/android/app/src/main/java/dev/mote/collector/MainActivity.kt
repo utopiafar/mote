@@ -72,12 +72,16 @@ class MainActivity : MoteActivity() {
     private val pages = linkedMapOf<Page, View>()
     private lateinit var homeHeader: LinearLayout
     private lateinit var headerMarkAction: View
+    private lateinit var headerSyncPill: FrameLayout
     private lateinit var headerSearchAction: ImageView
     private lateinit var headerBackAction: android.widget.ImageButton
     private lateinit var headerDivider: View
     private lateinit var headerTitle: TextView
     private lateinit var headerHeading: LinearLayout
     private lateinit var headerActions: LinearLayout
+    private var connectionsPhoneSlot: LinearLayout? = null
+    private var latestPhoneSync: PhoneSyncView? = null
+    private var phoneSyncBusy = false
     private var activeMenuGroup: LinearLayout? = null
     private var centralContent: CentralContent? = null
     private var centralState: Bundle? = null
@@ -215,7 +219,7 @@ class MainActivity : MoteActivity() {
     private data class StatusSnapshot(val title: String, val action: String, val status: String, val sync: String,
         val totals: String, val technical: String, val connectionTitle: String, val connection: String,
         val media: String, val config: CollectorConfig?, val syncQueue: String, val syncPolicy: String, val syncFacts: String, val captureAttention: Boolean,
-        val hasDraft: Boolean)
+        val hasDraft: Boolean, val phoneSync: PhoneSyncView)
     private val refresh = object : Runnable {
         override fun run() { refreshStatus(); loadSourceRows(); refreshBadges(); handler.postDelayed(this, 2000) }
     }
@@ -260,6 +264,8 @@ class MainActivity : MoteActivity() {
         headerHeading.addView(headerBackAction, LinearLayout.LayoutParams(dp(MoteTheme.controlHeight), -2))
         headerTitle = TextView(this).apply { text = "Mote"; tag = "local-page-title"; MoteUi.type(this, NativeFontRole.APPBAR, medium = true); MoteUi.textColor(this, NativeColorRole.INK) }
         headerHeading.addView(headerTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        headerSyncPill = PhoneSyncUi.syncPill(this) { openPhoneSyncSheet() }.apply { visibility = View.GONE }
+        headerActions.addView(headerSyncPill, LinearLayout.LayoutParams(-2, dp(48)).apply { marginEnd = dp(4) })
         // H01: the home app bar carries only the brand entry and Central's original search.
         headerSearchAction = MoteComponents.iconButton(this, MoteGlyph.SEARCH, "搜索资料") { openCentral(MoteNavigation.SEARCH) }.apply {
             tag = "home-search-action"
@@ -393,6 +399,8 @@ class MainActivity : MoteActivity() {
         if (!::navigationCatalog.isInitialized) return
         refreshBadges()
         val items = navigationCatalog.manage { it.packageId in navPackages() }
+        val syncLabel = latestPhoneSync?.takeIf { it.stage != PhoneSyncStage.CONFIRMED && it.connected || it.tone == PhoneSyncTone.WARN }?.pillLabel
+        val statusLabels = if (syncLabel != null) mapOf("connections" to syncLabel) else emptyMap()
         MoteManageMenu(this) { item ->
             when (ManageDestination.forNavId(item.id)) {
                 ManageDestination.MEMORY -> showPage(Page.MEMORY)
@@ -400,7 +408,59 @@ class MainActivity : MoteActivity() {
                 ManageDestination.SETTINGS -> showPage(Page.SETTINGS)
                 null -> Unit
             }
-        }.show(items, navBadges)
+        }.show(items, navBadges, statusLabels)
+    }
+
+    private fun openPhoneSyncSheet() {
+        PhoneSyncUi.showSyncSheet(
+            activity = this,
+            onSyncNow = { done -> triggerPhoneSync(done) },
+            onTogglePause = { paused, done -> togglePhoneSendPause(paused, done) },
+            onConnect = { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) },
+            onOpenQueue = { startActivity(Intent(this, SyncQueueActivity::class.java)) },
+            onOpenSources = { startActivity(Intent(this, SourcesActivity::class.java)) },
+        )
+    }
+
+    private fun triggerPhoneSync(onDone: () -> Unit = {}) {
+        val app = applicationContext
+        phoneSyncBusy = true
+        renderConnectionsPhoneCard()
+        uiTask.start(MoteI18n.text("正在提交同步任务…"), {}, {
+            ConnectionGuard.sync {
+                val c = Settings(app).read()
+                if (!c.hasSyncConnection()) false else {
+                    c.validateConnection()
+                    if (app.localSources().sources().any { it.enabled }) {
+                        dev.mote.collector.plugins.SourceProviderPlugin.owner(app).schedule(manual = true, syncExplicit = true)
+                    }
+                    UploadWorker.schedule(app, c, true)
+                    true
+                }
+            } ?: error(MoteI18n.text("正在应用设置，稍后重试"))
+        }) { result ->
+            phoneSyncBusy = false
+            result.onSuccess { connected ->
+                if (!connected) { showPage(Page.CONNECTION); toast(MoteI18n.text("记录已保存在本机；连接节点后才可以同步")) }
+                else toast(MoteI18n.text("已请求同步；仍遵守网络约束"))
+            }.onFailure { toast(it.message ?: MoteI18n.text("配置无效")) }
+            refreshStatus()
+            onDone()
+        }
+    }
+
+    private fun togglePhoneSendPause(paused: Boolean, onDone: () -> Unit = {}) {
+        val app = applicationContext
+        phoneSyncBusy = true
+        renderConnectionsPhoneCard()
+        uiTask.start(MoteI18n.text("正在保存发送状态…"), {}, {
+            SendPauseControl.set(app, paused)
+        }) { result ->
+            phoneSyncBusy = false
+            result.onFailure { toast(it.message ?: MoteI18n.text("操作失败，重试")) }
+            refreshStatus()
+            onDone()
+        }
     }
 
     /**
@@ -627,12 +687,14 @@ class MainActivity : MoteActivity() {
             "device_event" -> "设备事件"
             else -> "采集记录"
         }) + (recordingLength?.let { " $it" }.orEmpty())
+        val deviceName = item.optString("deviceName").takeIf(String::isNotBlank)
+        val metaLine = listOfNotNull(timestamp, kind, deviceName).joinToString(" · ")
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; minimumHeight = dp(60); setPadding(dp(14), dp(10), dp(14), dp(10))
             background = MoteUi.clickable(this@MainActivity, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
-            isFocusable = true; tag = "library-record:" + item.getString("id"); contentDescription = listOf(title, timestamp, kind, location).filter(String::isNotBlank).joinToString("，")
+            isFocusable = true; tag = "library-record:" + item.getString("id"); contentDescription = listOf(title, timestamp, kind, deviceName.orEmpty(), location).filter(String::isNotBlank).joinToString("，")
             addView(TextView(this@MainActivity).apply { text = title; MoteUi.type(this, NativeFontRole.ROW, medium = true); MoteUi.textColor(this, NativeColorRole.INK); maxLines = 2 })
-            addView(TextView(this@MainActivity).apply { text = "$timestamp · $kind"; MoteUi.type(this, NativeFontRole.SUPPORT); MoteUi.textColor(this, NativeColorRole.MUTED) })
+            addView(TextView(this@MainActivity).apply { text = metaLine; MoteUi.type(this, NativeFontRole.SUPPORT); MoteUi.textColor(this, NativeColorRole.MUTED) })
         }
         row.setOnClickListener { openLibraryCapture(item, remote, scope) }
         parent.addView(row)
@@ -917,18 +979,65 @@ class MainActivity : MoteActivity() {
         page(Page.SERVICES, null)
         content.setPadding(dp(16), 0, dp(16), dp(28))
         designHeading(MoteI18n.text("连接"))
+        // Variant A: always show This Phone at the top of Connections (aligned with Web/Mac hub).
+        content.addView(TextView(this).apply {
+            text = MoteI18n.text("本机设备")
+            MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+            MoteUi.textColor(this, NativeColorRole.INK)
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        connectionsPhoneSlot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "connections-this-phone"
+        }.also { content.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(18) }) }
+        renderConnectionsPhoneCard()
+
+        val remoteHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(remoteHost, LinearLayout.LayoutParams(-1, -2))
         val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
         val client = selection?.client
         if (client == null) {
-            text(MoteI18n.text("尚未连接中央"), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
-            button(MoteI18n.text("连接"), true) { showPage(Page.CONNECTION) }
+            text(MoteI18n.text("尚未连接中央"), NativeFontRole.SUPPORT, NativeColorRole.MUTED, parent = remoteHost)
+            button(MoteI18n.text("连接"), true, parent = remoteHost) { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) }
             return
         }
         val server = selection.server.trimEnd('/')
-        ConnectionServicesSection(this, content, client) {
+        ConnectionServicesSection(this, remoteHost, client, localDeviceId = settings.deviceId) {
             runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(server + "/#/" + CentralPageRoutes.connections))) }
                 .onFailure { toast(MoteI18n.text("无法打开中央页面")) }
         }.load()
+    }
+
+    private fun quickPhoneSync(): PhoneSyncView = PhoneSyncPresentation.project(PhoneSyncFacts(
+        server = if (::loadedConfig.isInitialized) loadedConfig.server else "",
+        connected = if (::loadedConfig.isInitialized) loadedConfig.hasSyncConnection() else false,
+        sendPaused = if (::loadedConfig.isInitialized) loadedConfig.syncPaused else false,
+        syncState = if (::settings.isInitialized) settings.syncState() else "idle",
+        waitingReason = null,
+        sendMethod = if (::loadedConfig.isInitialized) CaptureSyncPresentation.sendMethodLabel(loadedConfig.syncMode, loadedConfig.wifiOnly) else "",
+        pending = LocalStatusProducer.get(this).state.value.pending,
+        blocked = LocalStatusProducer.get(this).state.value.active?.blocked ?: 0,
+        sourceIssues = LocalStatusProducer.get(this).state.value.sourceIssues ?: 0,
+        activeUploads = 0,
+        uploadBytesPerSec = UploadMeter.rate(),
+        lastAcknowledgedAt = if (::settings.isInitialized) settings.lastAcknowledgedAt() else null,
+    ))
+
+    private fun renderConnectionsPhoneCard() {
+        val slot = connectionsPhoneSlot ?: return
+        val state = latestPhoneSync ?: quickPhoneSync()
+        slot.removeAllViews()
+        slot.addView(PhoneSyncUi.syncOverviewCard(
+            context = this,
+            state = state,
+            title = MoteI18n.text("这台手机"),
+            syncBusy = phoneSyncBusy,
+            onSyncNow = { triggerPhoneSync() },
+            onTogglePause = { paused -> togglePhoneSendPause(paused) },
+            onConnect = { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) },
+            onOpenQueue = { startActivity(Intent(this, SyncQueueActivity::class.java)) },
+            onOpenSources = { startActivity(Intent(this, SourcesActivity::class.java)) },
+        ), LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun buildNotifications() {
@@ -1982,6 +2091,9 @@ class MainActivity : MoteActivity() {
                     snapshot.config?.let { if (!applyingSettings && it != loadedConfig) reloadSettings(it) }
                     if (!applyingSettings && settingsSummaries.readResult(summaryToken, snapshot.config?.settingsSummary())) renderSettingsSummaries()
                     if (::statusStrip.isInitialized) statusStrip.setDraft(snapshot.hasDraft)
+                    latestPhoneSync = snapshot.phoneSync
+                    if (::headerSyncPill.isInitialized) PhoneSyncUi.bindSyncPill(headerSyncPill, snapshot.phoneSync)
+                    renderConnectionsPhoneCard()
                     homeSyncDetailStatus.text = snapshot.syncFacts
                     homeSyncRate.text = MoteI18n.text("上传速率") + " · " + UploadMeter.label()
                     if (snapshot.captureAttention != captureAttention) {
@@ -2080,7 +2192,8 @@ class MainActivity : MoteActivity() {
         }
         val captureState = state + if (c?.screenCollectionEnabled == true && settings.enabled) "\n" + MoteI18n.text("屏幕采集：{0}", settings.screenStatus()) else ""
         val hasDraft = runCatching { recordDraftStore().draft() }.getOrNull()?.let { StatusStripPolicy.hasDraft(it) } ?: false
-        return StatusSnapshot(title, action, captureState, syncText, totalsText, technicalText, connectionTitle, connectionText, MediaCollection.statusLabel(this), c, syncQueue, syncMessage, syncFacts, CaptureOverview.attention(settings.enabled, settings.state(), live, missingSource, false), hasDraft)
+        val phoneSync = PhoneSyncPresentation.project(PhoneSyncPresentation.readFacts(this, local))
+        return StatusSnapshot(title, action, captureState, syncText, totalsText, technicalText, connectionTitle, connectionText, MediaCollection.statusLabel(this), c, syncQueue, syncMessage, syncFacts, CaptureOverview.attention(settings.enabled, settings.state(), live, missingSource, false), hasDraft, phoneSync)
     }
     private fun mediaPermission() {
         MoteDialogBuilder(this).setTitle(MoteI18n.text("媒体播放状态授权"))
@@ -2350,6 +2463,10 @@ class MainActivity : MoteActivity() {
         headerBackAction.contentDescription = if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.CENTRAL_CALLER)
             MoteI18n.text("返回上一页") else pageBackTarget(page)?.let { MoteI18n.text("返回{0}", it.title) } ?: MoteI18n.text("返回上一页")
         headerDivider.visibility = if (homeHeader.visibility == View.VISIBLE && !designHeader) View.VISIBLE else View.GONE
+        headerSyncPill.visibility = if (page == Page.LIBRARY) View.VISIBLE else View.GONE
+        if (page == Page.LIBRARY) {
+            PhoneSyncUi.bindSyncPill(headerSyncPill, latestPhoneSync ?: quickPhoneSync())
+        }
         headerSearchAction.visibility = if (page == Page.LIBRARY) View.VISIBLE else View.GONE
         NativePresentationStyles.bind(headerSearchAction, "glyph-tint") {
             (it as ImageView).imageTintList = android.content.res.ColorStateList.valueOf(NativeColorRole.INK.color())

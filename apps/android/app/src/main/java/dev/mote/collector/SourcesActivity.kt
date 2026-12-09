@@ -201,10 +201,11 @@ class SourcesActivity : MoteActivity() {
 
     private data class Overview(
         val rows: List<CaptureSyncPresentation.SourceRow>, val send: CaptureSyncPresentation.SendView,
+        val phoneSync: PhoneSyncView,
         val sendMethod: String, val sendPaused: Boolean, val storageText: String,
         val switches: ManageMenuState,
         val config: CaptureSyncPresentation.ConfigOverview,
-    ) { val signature get() = rows.toString() + send.toString() + sendMethod + sendPaused + storageText + switches + config }
+    ) { val signature get() = rows.toString() + send.toString() + phoneSync.toString() + sendMethod + sendPaused + storageText + switches + config }
 
     private fun loadOverview(): Overview {
         val settings = Settings(this)
@@ -258,7 +259,8 @@ class SourcesActivity : MoteActivity() {
             oemFamily = OemKeepAliveGuide.detect(),
             missingPermissionCount = missingPermissions,
         )
-        return Overview(rows, send, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
+        val phoneSync = PhoneSyncPresentation.project(PhoneSyncPresentation.readFacts(this, local))
+        return Overview(rows, send, phoneSync, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
             config.syncPaused, CaptureSyncPresentation.storageLabel(storageBytes),
             ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused),
             configOverview)
@@ -274,7 +276,17 @@ class SourcesActivity : MoteActivity() {
             MoteUi.type(this, NativeFontRole.TITLE_MOBILE); MoteUi.textColor(this, NativeColorRole.INK)
             setLineSpacing(0f, 1.25f)
             setPadding(moteDp(4), moteDp(2), moteDp(4), 0)
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(18) })
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(16) })
+        // Variant A: surface live 4-stage sync status, always-accessible Sync Now, and Queue & History at the top.
+        list.addView(PhoneSyncUi.syncOverviewCard(
+            context = this,
+            state = overview.phoneSync,
+            syncBusy = task.busy,
+            onSyncNow = { requestSyncNow() },
+            onTogglePause = { paused -> changeSendPause(paused) },
+            onConnect = { openMoteLocalPage("CONNECTION") },
+            onOpenQueue = { startActivity(Intent(this, SyncQueueActivity::class.java)) },
+        ).apply { tag = "sources-sync-card" }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(20) })
         val switchGroup = MoteComponents.group(this)
         val screenTrailing = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
@@ -391,7 +403,7 @@ class SourcesActivity : MoteActivity() {
             ConnectionGuard.sync {
                 val config = Settings(applicationContext).read(); config.validateConnection()
                 if (localSources().sources().any { it.enabled }) SourceProviderPlugin.owner(applicationContext).schedule(manual = true, syncExplicit = true)
-                else UploadWorker.schedule(applicationContext, config, true)
+                UploadWorker.schedule(applicationContext, config, true)
             } ?: error(MoteI18n.text("正在应用设置，稍后重试"))
         }) { result ->
             result.onFailure { operationStatus = it.message ?: MoteI18n.text("操作失败，重试") }

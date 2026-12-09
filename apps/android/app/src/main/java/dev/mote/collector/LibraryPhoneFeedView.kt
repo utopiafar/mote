@@ -161,9 +161,14 @@ internal class LibraryPhoneFeedView(
     }
 
     private fun label(value: String) {
-        addView(TextView(activity).apply {
-            text = value; MoteUi.type(this, NativeFontRole.SUPPORT); MoteUi.textColor(this, NativeColorRole.MUTED)
-            setPadding(0, activity.moteDp(16), 0, activity.moteDp(16))
-        })
+        val card = MoteComponents.group(activity)
+        card.addView(TextView(activity).apply {
+            text = value
+            gravity = Gravity.CENTER
+            MoteUi.type(this, NativeFontRole.BODY)
+            MoteUi.textColor(this, NativeColorRole.MUTED)
+            setPadding(activity.moteDp(16), activity.moteDp(24), activity.moteDp(16), activity.moteDp(24))
+        }, LayoutParams(-1, -2))
+        addView(card, LayoutParams(-1, -2).apply { topMargin = activity.moteDp(12) })
     }
 }

@@ -299,11 +299,11 @@ internal fun manageRows(items: List<MoteNavItem>, badges: NavBadges): List<MoteM
 
 /** The "m" sheet: memory, skills, connections and settings, with their plugin-owned dots. */
 internal class MoteManageMenu(private val activity: Activity, private val onSelect: (MoteNavItem) -> Unit) {
-    fun show(items: List<MoteNavItem>, badges: NavBadges) {
+    fun show(items: List<MoteNavItem>, badges: NavBadges, statusLabels: Map<String, String> = emptyMap()) {
         if (items.isEmpty()) return
         val dialog = android.app.Dialog(activity)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        dialog.setContentView(buildView(activity, manageRows(items, badges)) { item -> dialog.dismiss(); onSelect(item) }.apply { tag = "mote-manage-menu" })
+        dialog.setContentView(buildView(activity, manageRows(items, badges), statusLabels) { item -> dialog.dismiss(); onSelect(item) }.apply { tag = "mote-manage-menu" })
         dialog.setCanceledOnTouchOutside(true)
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -317,6 +317,9 @@ internal class MoteManageMenu(private val activity: Activity, private val onSele
 
     companion object {
         fun buildView(context: Context, rows: List<MoteManageRow>, onSelect: (MoteNavItem) -> Unit): LinearLayout =
+            buildView(context, rows, emptyMap(), onSelect)
+
+        fun buildView(context: Context, rows: List<MoteManageRow>, statusLabels: Map<String, String>, onSelect: (MoteNavItem) -> Unit): LinearLayout =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(context.moteDp(8), context.moteDp(8), context.moteDp(8), context.moteDp(24))
@@ -326,18 +329,27 @@ internal class MoteManageMenu(private val activity: Activity, private val onSele
                 }, LinearLayout.LayoutParams(context.moteDp(36), context.moteDp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = context.moteDp(4); bottomMargin = context.moteDp(10) })
                 rows.forEachIndexed { index, row ->
                     if (index > 0) addView(MoteComponents.divider(context))
+                    val statusLabel = statusLabels[row.item.id]?.takeIf(String::isNotBlank)
                     addView(LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
                         minimumHeight = context.moteDp(56); setPadding(context.moteDp(12), 0, context.moteDp(12), 0)
                         isFocusable = true; isClickable = true
                         tag = "menu:" + MoteI18n.text(row.item.label)
-                        contentDescription = listOfNotNull(MoteI18n.text(row.item.label), if (row.dot) MoteI18n.text("需要处理") else null).joinToString("，")
+                        contentDescription = listOfNotNull(MoteI18n.text(row.item.label), statusLabel, if (row.dot) MoteI18n.text("需要处理") else null).joinToString("，")
                         background = MoteUi.clickable(context, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
                         setOnClickListener { onSelect(row.item) }
                         addView(MoteComponents.icon(context, row.item.glyph, NativeColorRole.INK, 20), LinearLayout.LayoutParams(context.moteDp(20), context.moteDp(20)).apply { marginEnd = context.moteDp(14) })
                         addView(TextView(context).apply {
                             text = MoteI18n.text(row.item.label); MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK)
                         }, LinearLayout.LayoutParams(0, -2, 1f))
+                        if (statusLabel != null) {
+                            addView(TextView(context).apply {
+                                text = statusLabel
+                                tag = "manage-status:${row.item.id}"
+                                MoteUi.type(this, NativeFontRole.META, medium = true)
+                                MoteUi.textColor(this, if (row.dot) NativeColorRole.WARNING else NativeColorRole.MUTED)
+                            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = context.moteDp(8) })
+                        }
                         addView(View(context).apply {
                             visibility = if (row.dot) View.VISIBLE else View.GONE
                             tag = "manage-dot:${row.item.id}"
