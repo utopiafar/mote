@@ -178,6 +178,7 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
     }
     fun entries(location: String) = projection.visible(location)
     val localMorePages get() = localMore
+    val remoteMorePages get() = originalMore || materialMore
     val hasMore get() = localMore || originalMore || materialMore
     fun renderItem(parent: LinearLayout, row: LibrarySourceProjection.Row) {
             val item = row.item

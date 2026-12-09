@@ -1194,5 +1194,7 @@
   "使用插件中心已启用的本机 Coding Agent CLI 推理，不转发登录凭据。": "Ejecuta la inferencia mediante un complemento CLI de agente de código local habilitado sin reenviar credenciales.",
   "设备状态": "Estado del dispositivo",
   "外部服务": "Servicios externos",
-  "引用原文已删除，历史问答仍保留。": "El original citado se eliminó. Tus preguntas y respuestas anteriores se conservan."
+  "引用原文已删除，历史问答仍保留。": "El original citado se eliminó. Tus preguntas y respuestas anteriores se conservan.",
+  "清除筛选": "Limpiar filtros",
+  "在线": "En línea"
 }

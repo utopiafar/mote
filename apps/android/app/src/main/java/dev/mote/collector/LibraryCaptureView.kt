@@ -15,6 +15,24 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
+/** Pagination gating so empty or loading views never show a spurious "加载更多" button. */
+internal object LibraryPaginationRules {
+    fun hasMoreForLocation(
+        location: String,
+        localMore: Boolean,
+        remoteMore: Boolean,
+        sourceLocalMore: Boolean,
+        sourceRemoteMore: Boolean,
+    ): Boolean = when (location) {
+        "local" -> localMore || sourceLocalMore
+        "central" -> remoteMore || sourceRemoteMore
+        else -> localMore || remoteMore || sourceLocalMore || sourceRemoteMore
+    }
+
+    fun showLoadMore(entryCount: Int, loadingInitial: Boolean, hasMoreForVisibleScope: Boolean): Boolean =
+        entryCount > 0 && !loadingInitial && hasMoreForVisibleScope
+}
+
 /** The native library joins exact capture identities; other resource types keep their existing readers. */
 internal class LibraryCaptureView(
     private val activity: MoteActivity,
@@ -42,7 +60,7 @@ internal class LibraryCaptureView(
     private var searchTick: Runnable? = null
     private var category = state?.getString("category")?.takeIf { it in setOf("all", "records", "images", "notifications", "files") } ?: "all"
     private var source = when (category) { "records" -> "note"; "notifications" -> "notification"; else -> "" }
-    private var location = state?.getString("location")?.takeIf { it in setOf("local", "central", "") } ?: "local"
+    private var location = state?.getString("location")?.takeIf { it in setOf("local", "central", "") } ?: ""
     private var query = state?.getString("query").orEmpty()
     private var day = state?.getString("day").orEmpty()
     private var localCursor: String? = null
@@ -104,7 +122,7 @@ internal class LibraryCaptureView(
         search.setOnEditorActionListener { _, _, _ -> refresh(); true }
         sourceView.restore(state?.getBundle("sourceView"))
         parent.addView(status); parent.addView(retrySearch); parent.addView(rows); parent.addView(phoneFeed)
-        more.text = MoteI18n.text("加载更多"); more.setOnClickListener { if (scopedList()) searchView.more() else { if (!task.busy) load(); sourceView.load() } }; parent.addView(MoteUi.button(more))
+        more.text = MoteI18n.text("加载更多"); more.visibility = View.GONE; more.setOnClickListener { if (scopedList()) searchView.more() else { if (!task.busy) load(); sourceView.load() } }; parent.addView(MoteUi.button(more))
     }
 
     private fun phoneRecent() = selectedSource == LibrarySourceFilter.Phone && query.isBlank() && category == "all" && day.isBlank()
@@ -496,30 +514,59 @@ internal class LibraryCaptureView(
         }
         val message = readState.status()
         status.text = message; status.visibility = if (message.isBlank()) View.GONE else View.VISIBLE
+        val visibleMore = LibraryPaginationRules.hasMoreForLocation(
+            location, localMore, remoteMore, sourceView.localMorePages, sourceView.remoteMorePages,
+        )
+        val loadingInitial = pages == 0 && (task.busy || sourceView.isLoading)
         if (entries.isEmpty()) {
             val filtered = category != "all" || day.isNotBlank() || source.isNotBlank()
-            val localMore = localMore || sourceView.localMorePages
-            val more = localMore || remoteMore || sourceView.hasMore
-            readState.emptyText(location, filtered, localMore, more)?.let { empty ->
-                rows.addView(if (readState.waitingForCentral(location, filtered)) MoteComponents.skeleton(activity, empty) else TextView(activity).apply { text = empty })
+            val localHasMore = localMore || sourceView.localMorePages
+            readState.emptyText(location, filtered, localHasMore, visibleMore)?.let { empty ->
+                if (readState.waitingForCentral(location, filtered)) {
+                    rows.addView(MoteComponents.skeleton(activity, empty))
+                } else {
+                    rows.addView(emptyCard(empty, filtered || location.isNotBlank()))
+                }
             }
         }
-        more.visibility = if (localMore || remoteMore || sourceView.hasMore) View.VISIBLE else View.GONE
-        more.isEnabled = !task.busy || !sourceView.isLoading
+        more.visibility = if (LibraryPaginationRules.showLoadMore(entries.size, loadingInitial, visibleMore)) View.VISIBLE else View.GONE
+        more.isEnabled = !task.busy && !sourceView.isLoading
+    }
+    private fun emptyCard(message: String, canResetFilter: Boolean): View = MoteComponents.group(activity).apply {
+        tag = "library-empty-state"
+        val inner = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            setPadding(activity.moteDp(16), activity.moteDp(24), activity.moteDp(16), activity.moteDp(24))
+        }
+        inner.addView(TextView(activity).apply {
+            text = message
+            gravity = android.view.Gravity.CENTER
+            MoteUi.type(this, NativeFontRole.BODY)
+            MoteUi.textColor(this, NativeColorRole.MUTED)
+        }, LinearLayout.LayoutParams(-1, -2))
+        if (canResetFilter) {
+            inner.addView(MoteComponents.smallButton(activity, "清除筛选") {
+                category = "all"; source = ""; day = ""; location = ""
+                resetFilter()
+            }.apply { tag = "library-clear-filters" }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = activity.moteDp(10) })
+        }
+        addView(inner, LinearLayout.LayoutParams(-1, -2))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.moteDp(12) }
     }
     private fun renderSearch() {
         rows.removeAllViews()
         val notice = searchView.notice()
         status.text = notice.orEmpty(); status.visibility = if (notice != null) View.VISIBLE else View.GONE
         retrySearch.visibility = if (notice != null && !searchView.loading) View.VISIBLE else View.GONE
-        more.visibility = if (searchView.hasMore) View.VISIBLE else View.GONE
-        more.isEnabled = !searchView.loading
         val empty = !searchView.loading && !searchView.hasMore && notice == null
         if (selectedSource == LibrarySourceFilter.Phone) {
             val phone = searchView.captures().map { LibraryPhoneFeed.original(it.item, remote = false, saved = true) }
             phoneFeed.visibility = View.VISIBLE
             phoneFeed.show(phone, showEmpty = empty)
             if (phone.isEmpty() && searchView.loading) showSearchLoading()
+            more.visibility = if (LibraryPaginationRules.showLoadMore(phone.size, searchView.loading, searchView.hasMore)) View.VISIBLE else View.GONE
+            more.isEnabled = !searchView.loading
             return
         }
         data class Entry(val at: String, val capture: LibrarySearchView.Capture? = null, val original: LibrarySearchView.Original? = null)
@@ -545,7 +592,9 @@ internal class LibraryCaptureView(
             }
         }
         if (entries.isEmpty() && searchView.loading) showSearchLoading()
-        else if (entries.isEmpty() && empty) rows.addView(TextView(activity).apply { text = MoteI18n.text("暂无记录") })
+        else if (entries.isEmpty() && empty) rows.addView(emptyCard(MoteI18n.text("暂无记录"), category != "all" || day.isNotBlank()))
+        more.visibility = if (LibraryPaginationRules.showLoadMore(entries.size, searchView.loading, searchView.hasMore)) View.VISIBLE else View.GONE
+        more.isEnabled = !searchView.loading
     }
     private fun showSearchLoading() {
         rows.visibility = View.VISIBLE

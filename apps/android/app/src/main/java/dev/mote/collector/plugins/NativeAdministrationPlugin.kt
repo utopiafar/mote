@@ -302,13 +302,27 @@ internal data class ConnectionService(
     val actions: List<String>,
 )
 
-internal data class ConnectionServices(val revision: String, val services: List<ConnectionService>)
+internal data class ConnectionDevice(
+    val id: String,
+    val name: String,
+    val platform: String,
+    val state: String,
+    val lastSeenAt: String,
+    val queueDepth: Int?,
+)
+
+internal data class ConnectionServices(
+    val revision: String,
+    val services: List<ConnectionService>,
+    val devices: List<ConnectionDevice> = emptyList(),
+)
 
 internal object ConnectionServicesProjection {
     fun read(client: CentralClient): ConnectionServices = view(client.get("/api/connections/services"))
 
     fun view(value: JSONObject): ConnectionServices {
         val services = value.optJSONArray("services") ?: JSONArray()
+        val devices = value.optJSONArray("devices") ?: JSONArray()
         return ConnectionServices(
             value.optString("revision"),
             (0 until services.length()).mapNotNull { index ->
@@ -325,7 +339,28 @@ internal object ConnectionServicesProjection {
                     actions = strings(item.optJSONArray("actions")),
                 )
             },
+            (0 until devices.length()).mapNotNull { index ->
+                val item = devices.optJSONObject(index) ?: return@mapNotNull null
+                val id = item.optString("id")
+                if (id.isBlank()) return@mapNotNull null
+                ConnectionDevice(
+                    id = id,
+                    name = item.optString("name").ifBlank { id },
+                    platform = item.optString("platform"),
+                    state = item.optString("state"),
+                    lastSeenAt = item.optString("lastSeenAt"),
+                    queueDepth = if (item.has("queueDepth") && !item.isNull("queueDepth")) item.optInt("queueDepth") else null,
+                )
+            },
         )
+    }
+
+    fun deviceStateLabel(state: String): String = when (state) {
+        "online" -> MoteI18n.text("在线")
+        "offline" -> MoteI18n.text("已离线")
+        "paused" -> MoteI18n.text("已暂停")
+        "error" -> MoteI18n.text("需要处理")
+        else -> MoteI18n.text("已连接")
     }
 
     private fun strings(value: JSONArray?): List<String> = value?.let { array ->
@@ -385,6 +420,7 @@ internal class ConnectionServicesSection(
     private val activity: Activity,
     private val parent: LinearLayout,
     private val client: CentralClient,
+    private val localDeviceId: String = "",
     private val openCentral: () -> Unit,
 ) {
     private var generation = 0
@@ -404,6 +440,36 @@ internal class ConnectionServicesSection(
     }
 
     private fun render(view: ConnectionServices) {
+        val remoteDevices = view.devices.filter { it.id != localDeviceId }
+        if (remoteDevices.isNotEmpty()) {
+            parent.addView(text(MoteI18n.text("其他设备"), NativeFontRole.SECTION, NativeColorRole.INK),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(6) })
+            val group = MoteComponents.group(activity)
+            remoteDevices.forEachIndexed { idx, device ->
+                if (idx > 0) group.addView(MoteComponents.divider(activity))
+                val glyph = if (device.platform in setOf("android", "ios")) dev.mote.collector.ui.MoteGlyph.PHONE else dev.mote.collector.ui.MoteGlyph.LAPTOP
+                val detail = buildList {
+                    device.lastSeenAt.takeIf(String::isNotBlank)?.let { add(MemoryDetailPanel.displayTime(it)) }
+                    device.queueDepth?.takeIf { it > 0 }?.let { add(MoteI18n.text("待同步 {0} 条", it)) }
+                }.joinToString(" · ").takeIf(String::isNotBlank)
+                val stateColor = when (device.state) {
+                    "online" -> NativeColorRole.SUCCESS
+                    "error" -> NativeColorRole.WARNING
+                    else -> NativeColorRole.MUTED
+                }
+                group.addView(MoteComponents.row(
+                    context = activity,
+                    icon = glyph,
+                    title = device.name,
+                    subtitle = detail,
+                    value = ConnectionServicesProjection.deviceStateLabel(device.state),
+                    valueColor = stateColor,
+                    chevron = false,
+                    iconSizeDp = 20,
+                ).apply { tag = "connection-device:${device.id}" })
+            }
+            parent.addView(group, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+        }
         val toolbar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }

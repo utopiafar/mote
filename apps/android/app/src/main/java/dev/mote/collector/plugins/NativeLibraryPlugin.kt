@@ -277,8 +277,15 @@ internal class LibrarySourceBar(
     private var lastReadAt: Long? = null
     private var sourceRevision: String? = null
     private var active = false
+    private var loadingSources = false
     private var face: LibraryCaptureFace? = null
-    private val choices = LinearLayout(activity).apply { tag = "library-source-bar" }
+    private val choices = LinearLayout(activity).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        isBaselineAligned = false
+        setPadding(0, activity.moteDp(4), 0, activity.moteDp(4))
+        tag = "library-source-bar"
+    }
     private val capture = LinearLayout(activity).apply { orientation = VERTICAL; visibility = View.GONE }
     private val status = LinearLayout(activity).apply { orientation = VERTICAL }
 
@@ -333,7 +340,10 @@ internal class LibrarySourceBar(
         val prior = lastReadAt
         lastReadAt = now
         status.removeAllViews()
-        if (prior == null) status.addView(MoteComponents.loadingLine(activity, MoteI18n.text("正在读取…")))
+        if (prior == null) {
+            loadingSources = true
+            render()
+        }
         task.start("", {}, {
             fun read(path: String) = runCatching { client.get(path) }
             val reports = read("/api/devices")
@@ -343,6 +353,7 @@ internal class LibrarySourceBar(
             val failures = listOf(reports, connections, services, devices).mapNotNull { it.exceptionOrNull() }
             (devices.getOrDefault(emptyList()) + services.getOrDefault(emptyList())) to failures
         }) { result ->
+            loadingSources = false
             if (!active) { lastReadAt = null; return@start }
             val current = CentralAccess.resolve(activity)
             if (accessGeneration != identity || identity != (current.server to current.generation)) { refresh(); return@start }
@@ -372,45 +383,75 @@ internal class LibrarySourceBar(
 
     private fun render() {
         choices.removeAllViews()
+        val chipHeight = activity.moteDp(38)
         val all = LibrarySourceChoice(LibrarySourceFilter.All, MoteI18n.text("全部"), null)
         for (choice in listOfNotNull(all, phone) + centralChoices) {
             val activeChoice = selected == choice.filter
             val label = listOfNotNull(choice.name, choice.status?.label()).joinToString(" · ")
             val role = if (activeChoice) MoteUi.ButtonRole.PRIMARY else MoteUi.ButtonRole.SECONDARY
+            val attention = choice.filter == LibrarySourceFilter.Phone && face?.attention == true
+            val glyph = when {
+                choice.platform in setOf("android", "ios") -> MoteGlyph.PHONE
+                choice.platform != null -> MoteGlyph.LAPTOP
+                choice.filter is LibrarySourceFilter.Service -> MoteGlyph.LINK
+                else -> null
+            }
             val chip = MoteComponents.button(activity, label, role) { select(choice.filter) }.apply {
                 isSelected = activeChoice
-                maxWidth = activity.moteDp(244)
-                maxLines = 2
+                isSingleLine = true
+                maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                maxWidth = activity.moteDp(200)
+                minWidth = 0
+                minimumWidth = 0
+                gravity = Gravity.CENTER
+                minHeight = chipHeight
+                minimumHeight = chipHeight
+                includeFontPadding = false
+                setPadding(
+                    activity.moteDp(if (glyph == null) 16 else 13), 0,
+                    activity.moteDp(if (attention) 24 else if (glyph == null) 16 else 13), 0,
+                )
                 tag = when (val filter = choice.filter) {
                     LibrarySourceFilter.All -> "library-source:all"
                     LibrarySourceFilter.Phone -> "library-source:phone"
                     is LibrarySourceFilter.Device -> "library-source:device:${filter.id}"
                     is LibrarySourceFilter.Service -> "library-source:service:${filter.id}"
                 }
-                val glyph = when {
-                    choice.platform in setOf("android", "ios") -> MoteGlyph.PHONE
-                    choice.platform != null -> MoteGlyph.LAPTOP
-                    choice.filter is LibrarySourceFilter.Service -> MoteGlyph.LINK
-                    else -> null
+                glyph?.let {
+                    val iconColor = if (activeChoice) NativeColorRole.PRIMARY_INK else NativeColorRole.MUTED
+                    dev.mote.collector.NativePresentationStyles.bind(this, "library-chip-glyph") { view ->
+                        val drawable = context.getDrawable(it.drawable)?.mutate()
+                        drawable?.setBounds(0, 0, context.moteDp(16), context.moteDp(16))
+                        drawable?.setTint(iconColor.color())
+                        (view as android.widget.TextView).setCompoundDrawablesRelative(drawable, null, null, null)
+                        view.compoundDrawablePadding = context.moteDp(6)
+                    }
                 }
-                glyph?.let { setCompoundDrawablesRelativeWithIntrinsicBounds(it.drawable, 0, 0, 0); compoundDrawablePadding = activity.moteDp(6) }
             }
-            val attention = choice.filter == LibrarySourceFilter.Phone && face?.attention == true
             if (attention) chip.contentDescription = listOf(label, MoteI18n.text("需要处理")).joinToString("，")
-            choices.addView(if (attention) phoneDot(chip) else chip, LayoutParams(-2, -2).apply { marginEnd = activity.moteDp(6) })
+            choices.addView(
+                if (attention) phoneDot(chip, chipHeight) else chip,
+                LayoutParams(-2, chipHeight).apply { marginEnd = activity.moteDp(6); gravity = Gravity.CENTER_VERTICAL },
+            )
+        }
+        if (loadingSources && centralChoices.isEmpty()) {
+            choices.addView(
+                MoteComponents.skeletonChips(activity, MoteI18n.text("正在读取…")),
+                LayoutParams(-2, chipHeight).apply { gravity = Gravity.CENTER_VERTICAL },
+            )
         }
         renderCapture()
     }
 
-    /** The "这台手机" dot when capture needs the owner; the tab bar carries the same answer. */
-    private fun phoneDot(chip: View): View = FrameLayout(activity).apply {
-        addView(chip, FrameLayout.LayoutParams(-2, -2))
+    /** The "这台手机" dot sits inline inside the same fixed-height pill so all source chips align identically. */
+    private fun phoneDot(chip: View, chipHeight: Int): View = FrameLayout(activity).apply {
+        addView(chip, FrameLayout.LayoutParams(-2, chipHeight))
         addView(View(activity).apply {
             tag = "library-source-dot:phone"
             background = MoteUi.shape(activity, NativeColorRole.WARNING, NativeRadiusRole.PILL, false)
-        }, FrameLayout.LayoutParams(activity.moteDp(8), activity.moteDp(8), Gravity.TOP or Gravity.END).apply {
-            topMargin = activity.moteDp(1); marginEnd = activity.moteDp(6)
+        }, FrameLayout.LayoutParams(activity.moteDp(7), activity.moteDp(7), Gravity.CENTER_VERTICAL or Gravity.END).apply {
+            marginEnd = activity.moteDp(10)
         })
     }
 
@@ -419,11 +460,13 @@ internal class LibrarySourceBar(
         capture.removeAllViews()
         val face = face
         if (selected != LibrarySourceFilter.Phone || face == null) { capture.visibility = View.GONE; return }
-        capture.addView(MoteComponents.row(activity, MoteGlyph.PHONE, MoteI18n.text("采集与同步"),
+        val group = MoteComponents.group(activity)
+        group.addView(MoteComponents.row(activity, MoteGlyph.PHONE, MoteI18n.text("采集与同步"),
             value = face.status, valueColor = if (face.warn) NativeColorRole.WARNING else NativeColorRole.MUTED,
             iconSizeDp = 20) { activity.startActivity(Intent(activity, SourcesActivity::class.java)) }.apply {
             tag = "library-capture-sync"
         })
+        capture.addView(group, LayoutParams(-1, -2).apply { topMargin = activity.moteDp(6); bottomMargin = activity.moteDp(4) })
         capture.visibility = View.VISIBLE
     }
 

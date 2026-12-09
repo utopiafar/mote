@@ -191,6 +191,8 @@ class RemainingFinalUiInstrumentedTest {
             fun openFilter() { click("筛选"); until("library filter sheet") { main { visible().any { it.tag == "library-location:local" } } } }
             fun verifyLocation(value: String) { openFilter(); main { assertTrue(visible().single { it.tag == "library-location:$value" }.isSelected) }; tag("library-location:$value") }
             fun chooseLocation(value: String) { openFilter(); tag("library-location:$value") }
+            verifyLocation("")
+            chooseLocation("local")
             verifyLocation("local")
             main{assertTrue(visible().single{it.tag=="library-primary-views:materials"}.isSelected);assertTrue(visible().single{it.tag=="library-primary-views:materials"} is TextView);assertFalse(visible().single{it.tag=="library-primary-views:materials"} is android.widget.Button)}
             for(theme in listOf(AppearancePreference.LIGHT,AppearancePreference.DARK)){main{MoteAppearance.select(context,theme)};settledFrames(scenario);scenario.onActivity{picture(it,"gap-library-local-"+theme.value)}}

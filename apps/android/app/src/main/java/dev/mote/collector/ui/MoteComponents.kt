@@ -470,17 +470,36 @@ internal object MoteComponents {
         })
     }
 
+    /** Quiet chip placeholders while the source list loads for the first time. */
+    fun skeletonChips(context: Context, label: String, widthsDp: List<Int> = listOf(78, 96)): View = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
+        tag = LOADING_TAG; contentDescription = label; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        widthsDp.forEachIndexed { index, widthDp ->
+            addView(View(context).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                bind(this, "skeleton-chip") { it.background = MoteUi.shape(context, NativeColorRole.FILL, NativeRadiusRole.PILL, false) }
+            }, LinearLayout.LayoutParams(context.moteDp(widthDp), context.moteDp(38)).apply {
+                if (index > 0) marginStart = context.moteDp(6)
+            })
+        }
+        revealLoading(this)
+    }
+
     /** Visible content is refreshing: a thin accent line runs under the header; held full and faint when animation is off. */
     fun loadingLine(context: Context, label: String): View = LinearLayout(context).apply {
         tag = LOADING_TAG; contentDescription = label; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val barHeight = context.moteDp(2).coerceAtLeast(2)
+        layoutParams = LinearLayout.LayoutParams(-1, barHeight)
+        minimumHeight = barHeight
         val still = !ValueAnimator.areAnimatorsEnabled()
         weightSum = 1f
         val runner = View(context).apply {
             bind(this, "loading-line") { it.background = MoteUi.shape(context, NativeColorRole.ACCENT, NativeRadiusRole.PILL, false) }
             if (still) alpha = .45f
         }
-        addView(runner, LinearLayout.LayoutParams(0, -1, if (still) 1f else .36f))
+        addView(runner, LinearLayout.LayoutParams(0, barHeight, if (still) 1f else .36f))
         if (!still) {
             val run = ValueAnimator.ofFloat(0f, 1f).apply {
                 startDelay = MoteMotion.loadingDelay
