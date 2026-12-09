@@ -91,6 +91,8 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [filter,setFilter]=useState<Filter>('all');
   const [selectedId,setSelectedId]=useState<string|null>(()=>typeof window==='undefined'?null:new URLSearchParams(window.location.hash.split('?')[1]??'').get('memory'));
   const [routeSelected,setRouteSelected]=useState<boolean>(()=>typeof window!=='undefined'&&new URLSearchParams(window.location.hash.split('?')[1]??'').has('memory'));
+  const routeSelectedRef=useRef(routeSelected);
+  routeSelectedRef.current=routeSelected;
   const [online,setOnline]=useState(()=>typeof navigator==='undefined'||navigator.onLine!==false);
   const [quick,setQuick]=useState<{text:string;noteId:string;jobId?:string;state:'saving'|'running'|'saved'|'failed'}>();
   const [manualEvidence,setManualEvidence]=useState<string[]>([]);
@@ -110,7 +112,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
 
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;request.current?.abort();};},[]);
   useEffect(()=>{if(typeof window==='undefined')return;const change=()=>setOnline(navigator.onLine!==false);window.addEventListener('online',change);window.addEventListener('offline',change);return()=>{window.removeEventListener('online',change);window.removeEventListener('offline',change);};},[]);
-  useEffect(()=>{if(typeof window==='undefined')return;const sync=()=>{const params=new URLSearchParams(window.location.hash.split('?')[1]??'');const id=params.get('memory');if(id){setSelectedId(id);setRouteSelected(true);}else if(params.has('memorySource')||params.has('memoryMaterial')){setSelectedId(null);setRouteSelected(false);}};window.addEventListener('hashchange',sync);return()=>window.removeEventListener('hashchange',sync);},[]);
+  useEffect(()=>{if(typeof window==='undefined')return;const sync=()=>{const params=new URLSearchParams(window.location.hash.split('?')[1]??'');const id=params.get('memory');if(id){setSelectedId(id);setRouteSelected(true);}else if(params.has('memorySource')||params.has('memoryMaterial')||routeSelectedRef.current){setSelectedId(null);setRouteSelected(false);}};window.addEventListener('hashchange',sync);return()=>window.removeEventListener('hashchange',sync);},[]);
 
   const offset=Math.min((page-1)*PAGE_SIZE,MAX_MEMORY_OFFSET);
   const needsCommitmentRevision=filter==='people'||filter==='matters'||filter==='preference';
