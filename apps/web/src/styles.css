@@ -2018,7 +2018,7 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
 .evidence-reader .reader-source-details { border-top:1px solid var(--mote-hair); padding:14px 0 0; margin:0; }
 .evidence-reader .reader-source-details>summary { color:var(--mote-muted); font-size:13px; cursor:pointer; }
 .evidence-reader .evidence-back { font-size:12px; color:var(--mote-muted); }
-.evidence-reader-backdrop { padding:34px 42px 60px; background:var(--mote-background); backdrop-filter:none; top:61px; left:var(--mote-sidebar-width); overflow:auto; align-items:flex-start; }
+.evidence-reader-backdrop { padding:34px 42px 60px; background:var(--mote-background); backdrop-filter:none; top:61px; left:var(--mote-sidebar-width); overflow:auto; align-items:flex-start; z-index:25; }
 .evidence-reader-backdrop>.evidence-reader { width:100%; max-width:996px; max-height:none; padding:0; overflow:visible; border:0; border-radius:0; box-shadow:none; background:transparent; }
 .evidence-reader .reader-source-details dl { margin-top:14px; }
 .evidence-reader .original-image { padding:0; }

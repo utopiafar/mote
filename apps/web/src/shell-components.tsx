@@ -374,6 +374,7 @@ export function EvidenceDialog({
   const [mutationError,setError]=useState(''),[deletionDiagnostic,setDeletionDiagnostic]=useState('');
   const error=mutationError||(readError?errorMessage(readError):'');
   const [confirm, setConfirm] = useState(false),[readerTools,setReaderTools]=useState(false),[copied,setCopied]=useState(false),[detailsOpen,setDetailsOpen]=useState(false);
+  const [hasWorkspaceChrome,setHasWorkspaceChrome]=useState(()=>!embedded&&typeof document!=='undefined'&&Boolean(document.querySelector('.app-shell > .sidebar, .app-shell > .main > .topbar')));
   const [fileDetailsTarget,setFileDetailsTarget]=useState<HTMLDivElement|null>(null);
   const [busy, setBusy] = useState(false);
   const menuId=useId(),more=useRef<HTMLDivElement>(null),moreButton=useRef<HTMLButtonElement>(null),cancelDelete=useRef<HTMLButtonElement>(null),detailsButton=useRef<HTMLButtonElement>(null);
@@ -381,6 +382,7 @@ export function EvidenceDialog({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || readerPanel.current?.closest("[inert]")) return;
+      if (e.target instanceof HTMLInputElement && e.target.type === "search" && e.target.value && e.target.closest(".topbar")) return;
       if(detailsOpen)setDetailsOpen(false);else if(readerTools)setReaderTools(false);else if(confirm&&!busy)setConfirm(false);else onClose();
     };
     document.addEventListener("keydown", key);
@@ -396,9 +398,12 @@ export function EvidenceDialog({
   },[readerTools]);
   useEffect(()=>{if(confirm)cancelDelete.current?.focus();},[confirm]);
   useEffect(() => {
-    if(embedded)return;
+    if(embedded){setHasWorkspaceChrome(false);return;}
     const panel=readerPanel.current;
-    return panel?containDialogFocus(panel,document.activeElement as HTMLElement|null):undefined;
+    if(!panel)return;
+    const chrome=Array.from(panel.ownerDocument.querySelectorAll<HTMLElement>('.app-shell > .sidebar, .app-shell > .main > .topbar'));
+    setHasWorkspaceChrome(chrome.length>0);
+    return containDialogFocus(panel,panel.ownerDocument.activeElement as HTMLElement|null,null,{allowOutside:chrome});
   }, [embedded]);
   async function remove() {
     if(busy||!capture?.deletion?.available)return;
@@ -457,7 +462,7 @@ export function EvidenceDialog({
         ref={readerPanel}
         className={embedded?"evidence-modal evidence-reader":"modal evidence-modal evidence-reader"}
         role={embedded?"region":"dialog"}
-        aria-modal={embedded?undefined:true}
+        aria-modal={embedded||hasWorkspaceChrome?undefined:true}
         aria-label={moteText("上下文证据详情")}
       >
         {embedded&&<button className="text-button evidence-back" onClick={onClose}><ArrowLeft size={16} aria-hidden="true"/>{moteText("返回")}</button>}

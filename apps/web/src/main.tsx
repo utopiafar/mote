@@ -29,7 +29,7 @@ type Range,
 type Status,
 type Api
 } from "./api";
-import { changeEvidenceRoute,readEvidenceRoute } from './plugins/reader/evidence-route';
+import { changeEvidenceRoute,evidenceRoute,readEvidenceRoute } from './plugins/reader/evidence-route';
 import { FeaturePage } from './features/runtime';
 import { PluginCenterRescue } from './plugins/plugin-center/rescue';
 import { featuresReady, featuresTeardown } from './features/bootstrap';
@@ -380,8 +380,9 @@ function App() {
     const hash=workspaceHash(webFeatures.page(target.page)?.route??(target.page==='extensions'?pageRoutes.skills:target.page),target.page==='archive'?target.collection:undefined);
     if(hash===location.hash)return true;
     const retainImportOrigin=page==='archive'&&['materials','records'].includes(archiveTabRef.current)&&!hasUnsavedChanges();
-    if ((target.page !== page || (target.page==='archive'&&target.collection!==archiveTabRef.current)) && !confirmNavigation()) return false;
+    if ((target.page !== page || (target.page==='archive'&&target.collection!==archiveTabRef.current) || evidenceRoute(location.hash,null)!==hash) && !confirmNavigation()) return false;
     const origin=target.page==='imports'&&page!=='imports'&&api?rememberImportOrigin(api,currentHash.current,window.scrollY,document.activeElement,retainImportOrigin):undefined;
+    const oldURL=location.href;
     history.pushState(origin?{moteImportOrigin:origin.token}:null, '', hash);
     activeImportParent.current=undefined;
     currentHash.current=location.hash;
@@ -390,6 +391,7 @@ function App() {
     archiveTabRef.current=target.collection; updateArchiveTab(target.collection);
     updateEvidenceId(null);
     setPage(target.page);
+    window.dispatchEvent(new window.HashChangeEvent('hashchange',{oldURL,newURL:location.href}));
     window.scrollTo({ top: 0 });
     return true;
   }

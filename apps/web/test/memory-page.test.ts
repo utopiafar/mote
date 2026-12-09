@@ -222,6 +222,16 @@ test('assistant memory route honors ?memory= and ?memorySource= parameters',asyn
   w.dispatchEvent(new w.HashChangeEvent('hashchange'));
  });
  assert.match(d.querySelector('.memory-work-scope-notice')?.textContent??'',/Generated route capture/);
+ await act(async()=>{
+  w.history.replaceState(null,'','#/assistant/memory?memory='+ids.standing);
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+ });
+ assert.match(d.querySelector('.memory-detail h2')?.textContent??'',/早上 9 点前不排会/);
+ await act(async()=>{
+  w.history.pushState(null,'','#/assistant/memory');
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+ });
+ assert.equal(d.querySelector('.memory-detail'),null,'clearing ?memory= via sidebar navigation exits routed detail');
 });
 
 test('MemoryPage displays total page count, paginates via offset, and renders memory event time',async t=>{

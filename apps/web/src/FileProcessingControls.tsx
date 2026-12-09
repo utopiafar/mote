@@ -2,6 +2,7 @@ import {fileDiarizationOptionsSchema,type FileDiarizationOptions} from '@mote/sh
 import {AudioModelStatus} from './AudioProcessingSettings';
 import {moteText} from '@mote/shared/i18n';
 import {useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
 import {ApiError,errorMessage,type Api} from './api';
 import {containDialogFocus} from './dialog-focus';
 import {resources} from './resource-cache';
@@ -16,14 +17,14 @@ type ProcessingFile={
 };
 
 function UnknownRetryConfirmation({onCancel,onConfirm}:{onCancel:()=>void;onConfirm:()=>void}){
- const panel=useRef<HTMLElement|null>(null),cancel=useRef<HTMLButtonElement|null>(null),opener=useRef(document.activeElement as HTMLElement|null),titleId=useId(),warningId=useId();
+ const panel=useRef<HTMLElement|null>(null),cancel=useRef<HTMLButtonElement|null>(null),opener=useRef(typeof document==='undefined'?null:document.activeElement as HTMLElement|null),titleId=useId(),warningId=useId();
  useEffect(()=>panel.current?containDialogFocus(panel.current,opener.current,cancel.current):undefined,[]);
- return <div className="modal-backdrop" onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();onCancel();}}} onMouseDown={event=>{if(event.target===event.currentTarget)onCancel();}}>
+ return createPortal(<div className="modal-backdrop" style={{zIndex:10300}} onKeyDown={event=>{if(event.key==='Escape'){event.stopPropagation();onCancel();}}} onMouseDown={event=>{if(event.target===event.currentTarget)onCancel();}}>
   <section ref={panel} className="modal connect-modal" role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={warningId}>
    <h2 id={titleId}>{moteText('确认重试')}</h2><p id={warningId}>{moteText('上次处理结果待确认。重试可能重复执行。')}</p>
    <div className="source-toolbar"><button ref={cancel} className="button" onClick={onCancel}>{moteText('取消')}</button><button className="button primary" onClick={onConfirm}>{moteText('确认重试')}</button></div>
   </section>
- </div>;
+ </div>,opener.current?.ownerDocument.body??document.body);
 }
 
 /** Every entry point reads the same physical-call state before offering retry.
