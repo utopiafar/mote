@@ -2,6 +2,8 @@ import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {retainConversationRoots,retainedConversationResult} from './conversation-retention.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
+import {installSchemaPlan} from './schema-installation.js';
+import {delegationJournalSchemaInstallation} from './delegation-schema.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
 import {AssetStore} from './assets.js';
@@ -126,7 +128,13 @@ export class EvidenceStore {
     this.archive=new EvidenceArchive(this);
     this.ledger=new StorageLedger(this.db,['blobs','file_blobs','file_objects'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
-    if(priorTable){retireLegacyExternalMemoryStorage(this.db);retireLegacyWordFtsAndFileUsage(this);}
+    if(priorTable){
+      retireLegacyExternalMemoryStorage(this.db);
+      retireLegacyWordFtsAndFileUsage(this);
+      // Migrate an existing pre-PR-#1324 8-table delegation journal before StorageLedger
+      // meters query the consolidated columns on delegation_works and delegation_units.
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('delegation_works','delegation_units')").get())installSchemaPlan(this.db,[delegationJournalSchemaInstallation]);
+    }
     installTaskRecords(this);
     installAssistantCards(this);
     installAssistantCommitments(this);
