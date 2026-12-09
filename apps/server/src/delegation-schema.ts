@@ -82,6 +82,9 @@ export const delegationJournalSchemaInstallation={
     }
     db.exec('DELETE FROM delegation_events; DROP TABLE delegation_events;');
    }
+   if(legacyTables.length&&hasTable(db,'storage_ledger_meters')){
+    db.exec("DELETE FROM storage_ledger_meters WHERE name IN ('delegation_payloads','delegation_results','delegation_artifacts','delegation_events');");
+   }
   }finally{
    if(legacyTables.length&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
   }
