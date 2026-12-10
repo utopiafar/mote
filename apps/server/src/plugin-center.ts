@@ -72,6 +72,7 @@ export class PluginCenter {
   private accepting=true;
   private closed=false;
   private readonly builds=new Map<string,TrustedPluginBuild>();
+  private readonly bundledPlugins=new Map<string,BundledPluginRegistration>();
   private readonly buildHandles=new Map<string,{handle:PluginHandle;selection:BuildSelection;bindings:ServiceBinding[]}>();
   private readonly applying=new Map<string,Promise<void>>();
   private restored=false;
@@ -640,6 +641,18 @@ export class PluginCenter {
     if(apis.size!==1)throw new StoreError('A host contribution must use one declared API version',409);
     this.builds.set(key,Object.freeze({...build,contribution,requires:structuredClone(build.requires??[]),optional:structuredClone(build.optional??[])}));
   }
+  /** Register an optional bundled feature plugin that can be toggled on/off at runtime without touching core routes. */
+  registerBundledPlugin(plugin:BundledPluginRegistration){
+    this.bundledPlugins.set(plugin.id,plugin);
+    if(!this.control.build(plugin.id)){
+      const selection:BuildSelection={packageId:plugin.packageId,version:plugin.version,configurationRevision:0};
+      this.control.saveBuild({
+        id:plugin.id,packageId:plugin.packageId,version:plugin.version,installationId:plugin.id,kind:'native',revision:1,
+        desired:plugin.defaultEnabled?selection:null,retired:false,
+        observed:plugin.defaultEnabled?'starting':'stopped',blockers:[],operationId:'bootstrap:'+plugin.id,
+      });
+    }
+  }
   buildView(id:string){return this.unifiedBuildView(this.control.build(id),id);}
   private unifiedBuildView(value:BuildInstance|undefined,id:string):PluginBuildView{
     if(!value)throw new StoreError('Build instance not found',404);
@@ -650,6 +663,15 @@ export class PluginCenter {
       const observed=value.observed==='active'&&!live?'blocked':value.observed;
       return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['connector_unavailable']:value.blockers,
         restartRequired:false,name:bundled.name,version:selection.version,runtime:'host',source:null,configuration:{},configurationSchema:[],
+        capabilities:[],allowedActions:['enable','disable'],package:false};
+    }
+    const bundledPlugin=this.bundledPlugins.get(id);
+    if(bundledPlugin){
+      const live=bundledPlugin.isActive();
+      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:0};
+      const observed=value.observed==='active'&&!live?'blocked':value.observed;
+      return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['plugin_unavailable']:value.blockers,
+        restartRequired:false,name:typeof bundledPlugin.name==='function'?bundledPlugin.name():bundledPlugin.name,version:bundledPlugin.version,runtime:'host',source:null,configuration:{},configurationSchema:[],
         capabilities:[],allowedActions:['enable','disable'],package:false};
     }
     const record=value as StoredBuild,worker=record.kind==='package'||record.kind==='instance',pkg=record.package??(worker?this.packageBuild(record.packageId)?.package:undefined),
@@ -697,6 +719,40 @@ export class PluginCenter {
           }catch{
             const record=this.control.build(id)!;
             if(record.operationId===input.operationId&&this.accepting){record.observed='blocked';record.blockers=['connector_activation_failed'];this.control.saveBuild(record);}
+          }
+        });
+        this.applying.set(id,task);
+        try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
+      }else await this.applying.get(id);
+      return this.buildView(id);
+    }
+    const bundledPlugin=this.bundledPlugins.get(id);
+    if(bundledPlugin){
+      if(!prior)throw new StoreError('Bundled plugin is unavailable',503);
+      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:0};
+      if(input.selection&&input.selection.packageId!==selection.packageId)throw new StoreError('Choose the bundled plugin build',409);
+      const applied=this.command('build:'+id,input,()=>this.control.build(id)!.revision,()=>{
+        const record=this.control.build(id)!;
+        record.desired=input.selection?selection:null;record.revision++;record.operationId=input.operationId;
+        record.observed=input.selection?'starting':'draining';record.blockers=[];this.control.saveBuild(record);
+      });
+      if(applied){
+        const before=this.applying.get(id)??Promise.resolve();
+        const task=before.catch(()=>{}).then(async()=>{
+          if(this.control.build(id)?.operationId!==input.operationId||!this.accepting)return;
+          try{
+            if(input.selection)await bundledPlugin.enable();
+            else await bundledPlugin.disable();
+            const record=this.control.build(id)!;
+            if(record.operationId!==input.operationId||!this.accepting)return;
+            const live=bundledPlugin.isActive();
+            record.observed=input.selection?(live?'active':'blocked'):(live?'blocked':'stopped');
+            record.blockers=Boolean(input.selection)===live?[]:['plugin_unavailable'];
+            this.control.saveBuild(record);
+          }catch{
+            try{await bundledPlugin.disable();}catch{}
+            const record=this.control.build(id)!;
+            if(record.operationId===input.operationId&&this.accepting){record.observed='blocked';record.blockers=['plugin_activation_failed'];this.control.saveBuild(record);}
           }
         });
         this.applying.set(id,task);
@@ -770,6 +826,21 @@ export class PluginCenter {
     this.restored=true;
     for(const record of this.control.builds())if(!record.retired){
       if(bundledConnector(record.id))continue; // The connector assembly restores these before provider initialization.
+      const bundledPlugin=this.bundledPlugins.get(record.id);
+      if(bundledPlugin){
+        try{
+          if(record.desired)await bundledPlugin.enable();
+          else await bundledPlugin.disable();
+          const live=bundledPlugin.isActive();
+          record.observed=record.desired?(live?'active':'blocked'):'stopped';
+          record.blockers=Boolean(record.desired)===live?[]:['plugin_unavailable'];
+          this.control.saveBuild(record);
+        }catch{
+          try{await bundledPlugin.disable();}catch{}
+          record.observed='blocked';record.blockers=['plugin_activation_failed'];this.control.saveBuild(record);
+        }
+        continue;
+      }
       if(record.kind==='package')continue;
       if(record.kind==='instance'){
         const pkg=record.instance?this.package(record.instance.view.packageId):undefined;
@@ -852,7 +923,7 @@ export class PluginCenter {
     }
   }
   async retireBuild(id:string,raw:unknown){
-    if(bundledConnector(id))throw new StoreError('Bundled connectors can be disabled but are removed only with Central',409);
+    if(bundledConnector(id)||this.bundledPlugins.has(id))throw new StoreError('Bundled plugins can be disabled but are removed only with Central',409);
     const input=memoryControlCommandSchema.parse(raw),prior=this.control.build(id) as StoredBuild|undefined;
     if(prior?.kind==='package'||prior?.kind==='instance'){
       const packageId=prior.packageId,command=input.expectedRevision!==prior.revision&&input.expectedRevision===this.revision()?{...input,expectedRevision:prior.revision}:input;
@@ -878,6 +949,7 @@ export class PluginCenter {
     if(this.outboundHost)tasks.push(this.outboundHost.close());
     if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.close());
     for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)tasks.push(owned.handle.close('shutdown'));}
+    for(const plugin of this.bundledPlugins.values())tasks.push(Promise.resolve(plugin.close?plugin.close():plugin.disable()));
     for(const owned of this.buildHandles.values())tasks.push(owned.handle.close('shutdown'));
     return this.closing=Promise.allSettled([...tasks,...this.applying.values()]).then(results=>{
       this.buildHandles.clear();this.processingInstances.clear();const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
@@ -890,6 +962,17 @@ export class PluginCenter {
 /** Compiled distribution fact with the successful activation's exact lease
  * binding, never a configuration claim or a not-yet-loaded provider. H04 still
  * validates the binding's actual availability at each installation. */
+export interface BundledPluginRegistration {
+  readonly id:string;
+  readonly packageId:string;
+  readonly name:string|(()=>string);
+  readonly version:string;
+  readonly defaultEnabled:boolean;
+  isActive():boolean;
+  enable():Promise<void>|void;
+  disable():Promise<void>|void;
+  close?():Promise<void>|void;
+}
 export interface TrustedHostDependency {readonly id:string;readonly version:string;readonly binding:ServiceBinding}
 export interface TrustedPluginBuild {
   readonly packageId:string;readonly version:string;readonly replacement:'hot'|'restart';

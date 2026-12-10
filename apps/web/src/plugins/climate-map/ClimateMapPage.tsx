@@ -1,0 +1,1956 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, MessageCircle, Settings2, Sparkles } from 'lucide-react';
+import { moteText } from '@mote/shared/i18n';
+import { pageHash } from '@mote/shared/web-shell';
+import {
+  CLIMATE_WEATHERS,
+  type ClimateActivityCategory,
+  type ClimateAnalyzeResponse,
+  type ClimateDayPatch,
+  type ClimateDayRecord,
+  type ClimateMapSettings,
+  type ClimateMonthResponse,
+  type ClimateWeather,
+  type ClimateYearResponse,
+} from '@mote/shared/climate-map';
+import { errorMessage, type Api } from '../../api';
+import type { Page } from '../../navigation';
+import { Loading } from '../../Loading';
+import {
+  activityCategoryLabel,
+  downloadPostcardPng,
+  evidenceKindLabel,
+  weatherDescription,
+  WeatherGlyph,
+  weatherMood,
+  weatherName,
+} from './weather';
+
+type Tab = 'month' | 'year' | 'widgets' | 'settings';
+type Lens = 'weather' | 'pressure' | 'activity';
+type YearMode = 'barcode' | 'heatmap' | 'seasons';
+
+const ACTIVE_WEATHERS: readonly ClimateWeather[] = ['flow', 'bright', 'calm', 'steady', 'tense', 'drained'];
+const CAT_ORDER: readonly ClimateActivityCategory[] = ['create', 'collab', 'life', 'chores'];
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  } catch {
+    return 'Asia/Shanghai';
+  }
+}
+
+function weekdayIndexOf(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const jsDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return jsDay === 0 ? 6 : jsDay - 1;
+}
+
+function MixBar({ mix, tall = false }: { mix: ClimateDayRecord['activityMix']; tall?: boolean }) {
+  const total = mix.create + mix.collab + mix.life + mix.chores;
+  if (total <= 0) return <div className="cm-mix-empty" />;
+  return (
+    <div className={`cm-mix${tall ? ' tall' : ''}`}>
+      {CAT_ORDER.map(cat => {
+        const val = mix[cat];
+        if (!val) return null;
+        return (
+          <span
+            key={cat}
+            style={{ width: `${(val / total) * 100}%`, background: `var(--cm-c-${cat})` }}
+            title={`${activityCategoryLabel(cat)} ${val}%`}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+export function ClimateMapPage({
+  api,
+  onOpen,
+  onPage,
+}: {
+  api: Api;
+  onOpen: (ref: string) => void;
+  onPage: (page: Page) => void;
+}) {
+  const tz = useMemo(() => browserTimeZone(), []);
+  const now = useMemo(() => new Date(), []);
+  const [tab, setTab] = useState<Tab>('month');
+  const [year, setYear] = useState(() => now.getFullYear());
+  const [month, setMonth] = useState(() => now.getMonth() + 1);
+  const [lens, setLens] = useState<Lens>('weather');
+  const [weatherFilter, setWeatherFilter] = useState<ClimateWeather | null>(null);
+  const [yearMode, setYearMode] = useState<YearMode>('barcode');
+  const [yearFilter, setYearFilter] = useState<ClimateWeather | null>(null);
+
+  const [monthData, setMonthData] = useState<ClimateMonthResponse | null>(null);
+  const [yearData, setYearData] = useState<ClimateYearResponse | null>(null);
+  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [selectedDay, setSelectedDay] = useState<ClimateDayRecord | null>(null);
+  const [settings, setSettings] = useState<ClimateMapSettings | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [statusNote, setStatusNote] = useState('');
+
+  const [stampOpen, setStampOpen] = useState(false);
+  const [stampWeather, setStampWeather] = useState<ClimateWeather>('flow');
+  const [stampNote, setStampNote] = useState('');
+  const [noteDraft, setNoteDraft] = useState('');
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [postcardOpen, setPostcardOpen] = useState(false);
+
+  const weekdays = useMemo(
+    () => [moteText('周一'), moteText('周二'), moteText('周三'), moteText('周四'), moteText('周五'), moteText('周六'), moteText('周日')],
+    [],
+  );
+
+  const monthReqRef = useRef(0);
+  const yearReqRef = useRef(0);
+  const dayReqRef = useRef(0);
+
+  const loadMonth = useCallback(async (y: number, m: number) => {
+    const reqId = ++monthReqRef.current;
+    const res = await api.request<ClimateMonthResponse>(`/api/climate-map/month?year=${y}&month=${m}&tz=${encodeURIComponent(tz)}`);
+    if (reqId !== monthReqRef.current) return null;
+    setMonthData(res);
+    return res;
+  }, [api, tz]);
+
+  const loadYear = useCallback(async (y: number) => {
+    const reqId = ++yearReqRef.current;
+    const res = await api.request<ClimateYearResponse>(`/api/climate-map/year?year=${y}&tz=${encodeURIComponent(tz)}`);
+    if (reqId !== yearReqRef.current) return null;
+    setYearData(res);
+    return res;
+  }, [api, tz]);
+
+  const loadDay = useCallback(async (date: string) => {
+    const reqId = ++dayReqRef.current;
+    const res = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}?tz=${encodeURIComponent(tz)}`);
+    if (reqId !== dayReqRef.current) return null;
+    setSelectedDay(res);
+    setNoteDraft(res.ownerNote);
+    return res;
+  }, [api, tz]);
+
+  const loadSettings = useCallback(async () => {
+    const res = await api.request<ClimateMapSettings>('/api/climate-map/settings');
+    setSettings(res);
+    return res;
+  }, [api]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError('');
+    loadMonth(year, month)
+      .then(res => {
+        if (cancelled || !res) return;
+        const pick = res.days.find(d => d.date === res.today)?.date
+          ?? res.days.find(d => d.weather !== 'blank')?.date
+          ?? res.days[0]?.date
+          ?? '';
+        setSelectedDate(prev => (prev && res.days.some(d => d.date === prev) ? prev : pick));
+      })
+      .catch(err => {
+        if (!cancelled) setError(errorMessage(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [year, month, loadMonth]);
+
+  useEffect(() => {
+    if (!selectedDate) return;
+    let cancelled = false;
+    setEvidenceOpen(false);
+    loadDay(selectedDate).catch(() => {
+      if (!cancelled) setSelectedDay(null);
+    });
+    return () => { cancelled = true; };
+  }, [selectedDate, loadDay]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (tab === 'year' || tab === 'widgets') {
+      loadYear(year).catch(err => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    }
+    if (tab === 'settings' && !settings) {
+      loadSettings().catch(err => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    }
+    return () => { cancelled = true; };
+  }, [tab, year, loadYear, loadSettings, settings]);
+
+  const refreshViews = useCallback(async (targetDate?: string) => {
+    const tasks: Promise<unknown>[] = [loadMonth(year, month)];
+    if (yearData || tab === 'year' || tab === 'widgets') tasks.push(loadYear(year));
+    if (targetDate) tasks.push(loadDay(targetDate));
+    await Promise.all(tasks);
+  }, [loadMonth, loadYear, loadDay, year, month, yearData, tab]);
+
+  const patchDay = useCallback(async (date: string, patch: ClimateDayPatch, feedback?: string): Promise<boolean> => {
+    setSaving(true);
+    setError('');
+    try {
+      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ...patch, timeZone: tz }),
+      });
+      if (date === selectedDate) {
+        dayReqRef.current++;
+        setSelectedDay(updated);
+        setNoteDraft(updated.ownerNote);
+      }
+      await refreshViews();
+      if (feedback) setStatusNote(feedback);
+      return true;
+    } catch (err) {
+      setError(errorMessage(err));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }, [api, tz, selectedDate, refreshViews]);
+
+  const confirmSelectedDay = useCallback(async () => {
+    if (!selectedDay) return;
+    setSaving(true);
+    setError('');
+    try {
+      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(selectedDay.date)}/confirm?tz=${encodeURIComponent(tz)}`, {
+        method: 'POST',
+        body: '{}',
+      });
+      dayReqRef.current++;
+      setSelectedDay(updated);
+      await refreshViews();
+      setStatusNote(moteText('已确认当日状态'));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [api, tz, selectedDay, refreshViews]);
+
+  const runAnalyze = useCallback(async (body: { date?: string; year?: number; month?: number; force?: boolean }) => {
+    setAnalyzing(true);
+    setError('');
+    setStatusNote('');
+    try {
+      const res = await api.request<ClimateAnalyzeResponse>('/api/climate-map/analyze', {
+        method: 'POST',
+        body: JSON.stringify({ ...body, timeZone: tz }),
+      });
+      await refreshViews(body.date ?? selectedDate);
+      if (res.analyzed.length > 0) {
+        setStatusNote(moteText('已更新 {0} 天气候切片', String(res.analyzed.length)));
+      } else if (res.failed.length > 0) {
+        setError(moteText('部分日期分析失败，重试。'));
+      } else {
+        setStatusNote(moteText('当前范围无需更新'));
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setAnalyzing(false);
+    }
+  }, [api, tz, refreshViews, selectedDate]);
+
+  const saveSettings = useCallback(async (patch: Partial<ClimateMapSettings>) => {
+    setSaving(true);
+    setError('');
+    try {
+      const next = await api.request<ClimateMapSettings>('/api/climate-map/settings', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setSettings(next);
+      await refreshViews(selectedDate);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [api, refreshViews, selectedDate]);
+
+  const stepMonth = (delta: number) => {
+    const dt = new Date(Date.UTC(year, month - 1 + delta, 1));
+    setYear(dt.getUTCFullYear());
+    setMonth(dt.getUTCMonth() + 1);
+  };
+
+  const todayKey = monthData?.today ?? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const todayRecord = monthData?.days.find(d => d.date === todayKey) ?? selectedDay;
+
+  const renderDrawer = () => {
+    if (!selectedDay) {
+      return <aside className="cm-drawer"><div className="cm-tile-muted">{moteText('选择一天查看详情')}</div></aside>;
+    }
+    const isFuture = selectedDay.date > todayKey;
+    const wd = weekdays[weekdayIndexOf(selectedDay.date)] ?? '';
+    const kw = selectedDay.keyword || weatherName(selectedDay.weather);
+    const sourceText = selectedDay.source === 'owner'
+      ? moteText('已确认')
+      : selectedDay.source === 'mixed'
+        ? moteText('手记 + 感知')
+        : selectedDay.source === 'inferred'
+          ? moteText('Mote 感知')
+          : moteText('静夜留白');
+
+    if (isFuture) {
+      return (
+        <aside className="cm-drawer">
+          <div className="cm-drawer-hero">
+            <div>
+              <div className="cm-drawer-date">{selectedDay.date}</div>
+              <div className="cm-drawer-sub">{wd}</div>
+              <div className="cm-drawer-weather">{moteText('尚未到来')}</div>
+            </div>
+            <WeatherGlyph weather="blank" size={44} />
+          </div>
+          <p className="cm-tile-muted">{moteText('这一天尚未到来。')}</p>
+        </aside>
+      );
+    }
+
+    return (
+      <aside className="cm-drawer" aria-label={moteText('当日观测单')}>
+        <div
+          className="cm-drawer-hero"
+          style={{
+            background: selectedDay.weather === 'blank'
+              ? 'var(--mote-surface-sunken)'
+              : `linear-gradient(150deg, color-mix(in srgb, var(--cm-w-${selectedDay.weather}) 20%, var(--mote-surface)), color-mix(in srgb, var(--cm-w2-${selectedDay.weather}) 8%, var(--mote-surface)))`,
+          }}
+        >
+          <div>
+            <div className="cm-drawer-date">{selectedDay.date}</div>
+            <div className="cm-drawer-sub">{wd}</div>
+            <div className="cm-drawer-weather" style={{ color: selectedDay.weather === 'blank' ? 'var(--mote-muted)' : `var(--cm-w-${selectedDay.weather})` }}>
+              {weatherName(selectedDay.weather)} · {kw}
+            </div>
+            <div className="cm-drawer-sub">{weatherDescription(selectedDay.weather)}</div>
+          </div>
+          <WeatherGlyph weather={selectedDay.weather} size={46} />
+        </div>
+
+        <div className="cm-drawer-prov">
+          <span>{sourceText}</span>
+          <div className="cm-actions">
+            {selectedDay.source === 'inferred' && (
+              <button type="button" className="cm-btn primary" disabled={saving} onClick={() => void confirmSelectedDay()}>
+                {moteText('确认')}
+              </button>
+            )}
+            {selectedDay.evidenceCount > 0 && monthData?.modelConfigured && (
+              <button
+                type="button"
+                className="cm-btn"
+                disabled={analyzing}
+                onClick={() => void runAnalyze({ date: selectedDay.date, force: true })}
+              >
+                <Sparkles size={13} aria-hidden="true" />
+                {moteText('重新分析')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {selectedDay.summary && <p className="cm-drawer-summary">{selectedDay.summary}</p>}
+        {selectedDay.highlight && <div className="cm-highlight-chip">✦ {selectedDay.highlight}</div>}
+
+        <div className="cm-field">
+          <span className="cm-field-label">{moteText('个人手记')}</span>
+          <div className="cm-field-row">
+            <input
+              type="text"
+              className="cm-input"
+              value={noteDraft}
+              placeholder={moteText('记一句这天的感受')}
+              onChange={event => setNoteDraft(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Enter') {
+                  void patchDay(selectedDay.date, {
+                    ownerNote: noteDraft,
+                    weather: selectedDay.weather === 'blank' ? 'steady' : selectedDay.weather,
+                  }, moteText('手记已保存'));
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="cm-btn"
+              disabled={saving}
+              onClick={() => void patchDay(selectedDay.date, {
+                ownerNote: noteDraft,
+                weather: selectedDay.weather === 'blank' ? 'steady' : selectedDay.weather,
+              }, moteText('手记已保存'))}
+            >
+              {moteText('保存')}
+            </button>
+          </div>
+        </div>
+
+        {selectedDay.weather !== 'blank' && (
+          <div className="cm-card cm-field">
+            <div className="cm-field-label">
+              <span>{moteText('晴朗能量')}</span>
+              <strong>{selectedDay.energy ?? 0} / 100</strong>
+            </div>
+            <input
+              type="range"
+              className="cm-range"
+              min={10}
+              max={100}
+              value={selectedDay.energy ?? 60}
+              onChange={event => {
+                const value = Number(event.target.value);
+                setSelectedDay(prev => (prev ? { ...prev, energy: value } : prev));
+              }}
+              onMouseUp={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
+              onTouchEnd={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
+            />
+            <div className="cm-field-label">
+              <span>{moteText('日程气压')}</span>
+              <strong>{selectedDay.pressure !== null ? `${selectedDay.pressure}%` : '--'}</strong>
+            </div>
+            <MixBar mix={selectedDay.activityMix} tall />
+          </div>
+        )}
+
+        <div className="cm-field">
+          <div className="cm-field-label">
+            <span>{moteText('校准天象')}</span>
+            {selectedDay.weather !== 'blank' && (
+              <button
+                type="button"
+                className="text-button"
+                disabled={saving}
+                onClick={() => void patchDay(selectedDay.date, { weather: 'blank' }, moteText('已改为静夜'))}
+              >
+                {moteText('改为静夜')}
+              </button>
+            )}
+          </div>
+          <div className="cm-weather-picker">
+            {ACTIVE_WEATHERS.map(w => (
+              <button
+                key={w}
+                type="button"
+                disabled={saving}
+                className={`cm-weather-opt${selectedDay.weather === w ? ' active' : ''}`}
+                style={{ ['--cm-opt-color' as string]: `var(--cm-w-${w})` }}
+                onClick={() => void patchDay(selectedDay.date, { weather: w }, moteText('状态已更新'))}
+              >
+                {weatherName(w)} · {weatherMood(w)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {selectedDay.activities.length > 0 && (
+          <div className="cm-field">
+            <span className="cm-field-label">{moteText('当日事项')}</span>
+            <ul className="cm-list">
+              {selectedDay.activities.map((act, idx) => (
+                <li key={`${act.time}-${idx}`} className="cm-act-item">
+                  <span className="cm-act-time">{act.time || '--:--'}</span>
+                  <span className="cm-act-dot" style={{ background: `var(--cm-c-${act.category})` }} />
+                  <span>{act.title}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div>
+          <button type="button" className="cm-ev-btn" onClick={() => setEvidenceOpen(open => !open)}>
+            <span>{moteText('原始依据（{0}）', String(selectedDay.evidenceCount))}</span>
+            <span>{evidenceOpen ? '▲' : '▼'}</span>
+          </button>
+          {evidenceOpen && (
+            <div className="cm-list">
+              {selectedDay.evidence.length === 0 ? (
+                <div className="cm-tile-muted">{moteText('当日没有已授权资料。')}</div>
+              ) : (
+                selectedDay.evidence.map(ev => (
+                  <button
+                    key={ev.ref + ev.time}
+                    type="button"
+                    className="cm-ev-card"
+                    onClick={() => {
+                      if (ev.ref.startsWith('capture:') || ev.ref.startsWith('memory:')) onOpen(ev.ref);
+                    }}
+                  >
+                    <div className="cm-ev-head">
+                      <span>{evidenceKindLabel(ev.kind)} · {ev.label}</span>
+                      <span className="cm-tile-muted">{ev.time}</span>
+                    </div>
+                    <div className="cm-ev-excerpt">{ev.excerpt}</div>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+
+        <button type="button" className="cm-btn" onClick={() => onPage('ask')}>
+          <MessageCircle size={14} aria-hidden="true" />
+          {moteText('去聊天聊聊')}
+        </button>
+      </aside>
+    );
+  };
+
+  const renderMonthTab = () => {
+    if (loading && !monthData) return <Loading />;
+    if (!monthData) return null;
+    const firstPad = monthData.days[0] ? weekdayIndexOf(monthData.days[0].date) : 0;
+
+    return (
+      <div className="cm-split">
+        <div className="cm-main">
+          <section className="cm-card cm-ribbon">
+            <div className="cm-ribbon-head">
+              <div className="cm-month-nav">
+                <button type="button" className="cm-btn icon" aria-label={moteText('上个月')} onClick={() => stepMonth(-1)}>
+                  <ChevronLeft size={16} />
+                </button>
+                <span className="cm-month-label">{year}-{String(month).padStart(2, '0')}</span>
+                <button type="button" className="cm-btn icon" aria-label={moteText('下个月')} onClick={() => stepMonth(1)}>
+                  <ChevronRight size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="cm-btn"
+                  onClick={() => {
+                    setYear(now.getFullYear());
+                    setMonth(now.getMonth() + 1);
+                  }}
+                >
+                  {moteText('本月')}
+                </button>
+              </div>
+
+              <div className="cm-actions">
+                <div className="cm-segmented" role="tablist" aria-label={moteText('视图透镜')}>
+                  <button type="button" role="tab" aria-selected={lens === 'weather'} className="cm-seg-btn" onClick={() => setLens('weather')}>
+                    {moteText('天象')}
+                  </button>
+                  <button type="button" role="tab" aria-selected={lens === 'pressure'} className="cm-seg-btn" onClick={() => setLens('pressure')}>
+                    {moteText('气压')}
+                  </button>
+                  <button type="button" role="tab" aria-selected={lens === 'activity'} className="cm-seg-btn" onClick={() => setLens('activity')}>
+                    {moteText('事项')}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="cm-btn"
+                  disabled={analyzing || !monthData.modelConfigured}
+                  title={monthData.modelConfigured ? '' : moteText('模型未配置，可先手动记录。')}
+                  onClick={() => void runAnalyze({ year, month })}
+                >
+                  <Sparkles size={14} aria-hidden="true" />
+                  {analyzing ? moteText('分析中') : moteText('分析本月')}
+                </button>
+              </div>
+            </div>
+
+            <div className="cm-stats-line">
+              <span>
+                {moteText('已记录 {0} 天 · 静夜 {1} 天 · 晴朗 {2} 天 · 雷雨 {3} 天',
+                  String(monthData.summary.recordedDays),
+                  String(monthData.summary.blankDays),
+                  String(monthData.summary.sunnyDays),
+                  String(monthData.summary.stormDays),
+                )}
+              </span>
+              <span>
+                {monthData.summary.avgEnergy !== null ? moteText('均能 {0}', String(monthData.summary.avgEnergy)) : moteText('暂无均值')}
+              </span>
+            </div>
+
+            <div className="cm-pill-row">
+              <button
+                type="button"
+                className={`cm-pill${weatherFilter === null ? ' active' : ''}`}
+                onClick={() => setWeatherFilter(null)}
+              >
+                {moteText('全部')}
+              </button>
+              {CLIMATE_WEATHERS.map(w => (
+                <button
+                  key={w}
+                  type="button"
+                  className={`cm-pill${weatherFilter === w ? ' active' : ''}`}
+                  style={{ ['--cm-pill-color' as string]: `var(--cm-w-${w})` }}
+                  onClick={() => setWeatherFilter(prev => (prev === w ? null : w))}
+                >
+                  <span className={`cm-pill-dot${w === 'blank' ? ' blank' : ''}`} />
+                  <span>{weatherName(w)}</span>
+                  <span>{monthData.summary.counts[w]}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <div className="cm-weekdays">
+            {weekdays.map(label => <div key={label}>{label}</div>)}
+          </div>
+
+          <div className="cm-grid">
+            {Array.from({ length: firstPad }, (_, idx) => <div key={`pad-${idx}`} aria-hidden="true" />)}
+            {monthData.days.map(day => {
+              const isFuture = day.date > monthData.today;
+              const isSelected = day.date === selectedDate;
+              const dimmed = Boolean(weatherFilter && day.weather !== weatherFilter && !isFuture);
+              const dayNum = Number(day.date.slice(8));
+              const isToday = day.date === monthData.today;
+              const kw = day.keyword || weatherName(day.weather);
+              const domCat = CAT_ORDER.reduce((best, cur) => (day.activityMix[cur] > day.activityMix[best] ? cur : best), 'create');
+
+              return (
+                <button
+                  key={day.date}
+                  type="button"
+                  data-climate-day={day.date}
+                  className={`cm-tile w-${day.weather}${day.weather === 'blank' ? ' blank' : ''}${isFuture ? ' future' : ''}${isSelected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}`}
+                  onClick={() => setSelectedDate(day.date)}
+                >
+                  <div className="cm-tile-head">
+                    <span className={`cm-day-num${isToday ? ' today' : ''}`}>{dayNum}</span>
+                    <span className="cm-tile-marks">
+                      {day.highlight && <span style={{ color: 'var(--cm-w-bright)' }}>✦</span>}
+                      {!isFuture && day.weather !== 'blank' && (
+                        <span
+                          className={`cm-src-dot${day.source === 'inferred' ? ' inferred' : ''}`}
+                          style={{ background: `var(--cm-w-${day.weather})` }}
+                        />
+                      )}
+                    </span>
+                  </div>
+
+                  {isFuture ? (
+                    <div className="cm-tile-muted">{moteText('未至')}</div>
+                  ) : day.weather === 'blank' ? (
+                    <div>
+                      <div className="cm-tile-mid">
+                        <WeatherGlyph weather="blank" size={22} />
+                        <span className="cm-tile-muted">{day.evidenceCount > 0 ? moteText('{0} 条资料', String(day.evidenceCount)) : moteText('静夜')}</span>
+                      </div>
+                    </div>
+                  ) : lens === 'weather' ? (
+                    <>
+                      <div className="cm-tile-mid">
+                        <WeatherGlyph weather={day.weather} size={24} />
+                        <span className="cm-tile-kw">{kw}</span>
+                      </div>
+                      <MixBar mix={day.activityMix} />
+                    </>
+                  ) : lens === 'pressure' ? (
+                    <div>
+                      <div className="cm-tile-metric">{day.pressure !== null ? `${day.pressure}%` : '--'}</div>
+                      <div className="cm-tile-muted">{moteText('气压')}</div>
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="cm-tile-kw" style={{ color: `var(--cm-c-${domCat})` }}>
+                        {activityCategoryLabel(domCat)}
+                      </div>
+                      <MixBar mix={day.activityMix} tall />
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="cm-legend">
+            <div className="cm-legend-group">
+              {CAT_ORDER.map(cat => (
+                <span key={cat} className="cm-legend-item">
+                  <span className="cm-swatch" style={{ background: `var(--cm-c-${cat})` }} />
+                  {activityCategoryLabel(cat)}
+                </span>
+              ))}
+            </div>
+            <div className="cm-legend-group">
+              <span>● {moteText('已确认')}</span>
+              <span>◌ {moteText('Mote 感知')}</span>
+              <span>✦ {moteText('高光')}</span>
+            </div>
+          </div>
+        </div>
+
+        {renderDrawer()}
+      </div>
+    );
+  };
+
+  const renderYearTab = () => {
+    if (!yearData) return <Loading />;
+    const byMonth = Array.from({ length: 12 }, (_, mIdx) => {
+      const prefix = `${yearData.year}-${String(mIdx + 1).padStart(2, '0')}-`;
+      return yearData.days.filter(d => d.date.startsWith(prefix));
+    });
+
+    const firstPad = yearData.days[0] ? weekdayIndexOf(yearData.days[0].date) : 0;
+    const heatSlots: Array<(typeof yearData.days)[number] | null> = [...Array(firstPad).fill(null), ...yearData.days];
+    const weeks: typeof heatSlots[] = [];
+    for (let i = 0; i < heatSlots.length; i += 7) weeks.push(heatSlots.slice(i, i + 7));
+
+    const quarters = [
+      { label: moteText('第一季度'), months: [0, 1, 2] },
+      { label: moteText('第二季度'), months: [3, 4, 5] },
+      { label: moteText('第三季度'), months: [6, 7, 8] },
+      { label: moteText('第四季度'), months: [9, 10, 11] },
+    ];
+
+    return (
+      <div className="cm-split">
+        <div className="cm-main">
+          <section className="cm-card cm-ribbon">
+            <div className="cm-ribbon-head">
+              <div className="cm-month-nav">
+                <button type="button" className="cm-btn icon" aria-label={moteText('上一年')} onClick={() => setYear(y => y - 1)}>
+                  <ChevronLeft size={16} />
+                </button>
+                <span className="cm-month-label">{yearData.year}</span>
+                <button type="button" className="cm-btn icon" aria-label={moteText('下一年')} onClick={() => setYear(y => y + 1)}>
+                  <ChevronRight size={16} />
+                </button>
+              </div>
+
+              <div className="cm-actions">
+                <div className="cm-segmented" role="tablist" aria-label={moteText('年度视图')}>
+                  <button type="button" role="tab" aria-selected={yearMode === 'barcode'} className="cm-seg-btn" onClick={() => setYearMode('barcode')}>
+                    {moteText('电影色带')}
+                  </button>
+                  <button type="button" role="tab" aria-selected={yearMode === 'heatmap'} className="cm-seg-btn" onClick={() => setYearMode('heatmap')}>
+                    {moteText('52周热力')}
+                  </button>
+                  <button type="button" role="tab" aria-selected={yearMode === 'seasons'} className="cm-seg-btn" onClick={() => setYearMode('seasons')}>
+                    {moteText('四季节律')}
+                  </button>
+                </div>
+                <button type="button" className="cm-btn" onClick={() => setPostcardOpen(true)}>
+                  <Download size={14} aria-hidden="true" />
+                  {moteText('年度明信片')}
+                </button>
+              </div>
+            </div>
+
+            <div className="cm-pill-row">
+              <button type="button" className={`cm-pill${yearFilter === null ? ' active' : ''}`} onClick={() => setYearFilter(null)}>
+                {moteText('全年')}
+              </button>
+              {ACTIVE_WEATHERS.map(w => (
+                <button
+                  key={w}
+                  type="button"
+                  className={`cm-pill${yearFilter === w ? ' active' : ''}`}
+                  style={{ ['--cm-pill-color' as string]: `var(--cm-w-${w})` }}
+                  onClick={() => setYearFilter(prev => (prev === w ? null : w))}
+                >
+                  <span className="cm-pill-dot" />
+                  <span>{weatherName(w)}</span>
+                  <span>{yearData.summary.counts[w]}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {yearMode === 'barcode' && (
+            <div className="cm-card cm-barcode-wrap">
+              <div className="cm-barcode-grid">
+                {byMonth.map((mdays, idx) => (
+                  <div key={idx} className="cm-barcode-col">
+                    <button
+                      type="button"
+                      className="cm-barcode-mbtn"
+                      onClick={() => {
+                        setMonth(idx + 1);
+                        setTab('month');
+                      }}
+                    >
+                      {idx + 1}
+                    </button>
+                    <div className="cm-barcode-ribbon">
+                      {mdays.map(d => {
+                        const empty = d.date > yearData.today || d.weather === 'blank';
+                        const dimmed = Boolean(yearFilter && d.weather !== yearFilter);
+                        return (
+                          <button
+                            key={d.date}
+                            type="button"
+                            title={`${d.date} · ${weatherName(d.weather)}`}
+                            className={`cm-barcode-sliver${empty ? ' empty' : ''}${dimmed ? ' dimmed' : ''}${d.date === selectedDate ? ' selected' : ''}`}
+                            style={empty ? undefined : { background: `var(--cm-w-${d.weather})` }}
+                            onClick={() => setSelectedDate(d.date)}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {yearMode === 'heatmap' && (
+            <div className="cm-card cm-heatmap-wrap">
+              <div className="cm-heatmap-inner">
+                <div className="cm-heatmap-months">
+                  {Array.from({ length: 12 }, (_, idx) => <span key={idx}>{idx + 1}</span>)}
+                </div>
+                <div className="cm-heatmap-body">
+                  <div className="cm-heatmap-days">
+                    <span>{weekdays[0]}</span><span>{weekdays[2]}</span><span>{weekdays[4]}</span><span>{weekdays[6]}</span>
+                  </div>
+                  <div className="cm-heatmap-weeks" style={{ gridTemplateColumns: `repeat(${weeks.length}, minmax(0, 1fr))` }}>
+                    {weeks.map((wk, wi) => (
+                      <div key={wi} className="cm-heatmap-col">
+                        {Array.from({ length: 7 }, (_, r) => {
+                          const d = wk[r];
+                          if (!d) return <div key={r} />;
+                          const empty = d.date > yearData.today || d.weather === 'blank';
+                          const dimmed = Boolean(yearFilter && d.weather !== yearFilter);
+                          return (
+                            <button
+                              key={d.date}
+                              type="button"
+                              title={`${d.date} · ${weatherName(d.weather)}`}
+                              className={`cm-heatmap-cell${empty ? ' empty' : ''}${dimmed ? ' dimmed' : ''}${d.date === selectedDate ? ' selected' : ''}`}
+                              style={empty ? undefined : { background: `var(--cm-w-${d.weather})`, opacity: 0.52 + ((d.energy ?? 60) / 100) * 0.48 }}
+                              onClick={() => setSelectedDate(d.date)}
+                            />
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {yearMode === 'seasons' && (
+            <div className="cm-seasons-grid">
+              {quarters.map(q => {
+                const qDays = q.months.flatMap(mIdx => byMonth[mIdx] ?? []).filter(d => d.date <= yearData.today && d.weather !== 'blank');
+                const counts: Record<ClimateWeather, number> = { flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 0 };
+                let eSum = 0;
+                let eCnt = 0;
+                for (const d of qDays) {
+                  counts[d.weather]++;
+                  if (d.energy !== null) { eSum += d.energy; eCnt++; }
+                }
+                const sunny = counts.flow + counts.bright + counts.calm;
+                const pct = qDays.length ? Math.round((sunny / qDays.length) * 100) : 0;
+                return (
+                  <div key={q.label} className="cm-card">
+                    <div className="cm-field-label">
+                      <strong>{q.label}</strong>
+                      <span>{moteText('晴朗 {0}%', String(pct))} · {eCnt ? moteText('均能 {0}', String(Math.round(eSum / eCnt))) : '--'}</span>
+                    </div>
+                    <div className="cm-season-bar">
+                      {ACTIVE_WEATHERS.map(w => {
+                        const wPct = qDays.length ? (counts[w] / qDays.length) * 100 : 0;
+                        return wPct > 0 ? <span key={w} style={{ width: `${wPct}%`, background: `var(--cm-w-${w})` }} /> : null;
+                      })}
+                    </div>
+                    <div className="cm-pill-row">
+                      {(['flow', 'bright', 'calm', 'tense'] as const).map(w => (
+                        <span key={w} className="cm-tile-muted">
+                          <strong style={{ color: `var(--cm-w-${w})` }}>{weatherName(w)}</strong> {counts[w]}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {renderDrawer()}
+      </div>
+    );
+  };
+
+  const renderWidgetsTab = () => {
+    const days = monthData?.days ?? [];
+    const todayW: ClimateWeather = todayRecord?.weather ?? 'blank';
+    const recent7 = days.filter(d => d.date <= todayKey).slice(-7);
+    const firstPad = days[0] ? weekdayIndexOf(days[0].date) : 0;
+
+    return (
+      <div className="cm-widgets-layout">
+        <div className="cm-phone">
+          <div className="cm-phone-top">
+            <strong>{todayKey}</strong>
+            <span>Mote</span>
+          </div>
+          <div className="cm-phone-body">
+            <div className="cm-field-label">
+              <strong>{moteText('单手速记')}</strong>
+              <span>{weatherName(todayW)}</span>
+            </div>
+            <div className="cm-phone-mini-cal">
+              {Array.from({ length: firstPad }, (_, i) => <div key={`p-${i}`} />)}
+              {days.map(d => {
+                const isFuture = d.date > todayKey;
+                return (
+                  <span
+                    key={d.date}
+                    className={`cm-phone-dot${d.date === todayKey ? ' today' : ''}`}
+                    style={
+                      isFuture || d.weather === 'blank'
+                        ? { opacity: isFuture ? 0.35 : 0.65, border: '1px dashed var(--mote-border)' }
+                        : { background: `color-mix(in srgb, var(--cm-w-${d.weather}) 30%, transparent)` }
+                    }
+                  >
+                    {Number(d.date.slice(8))}
+                  </span>
+                );
+              })}
+            </div>
+
+            <div className="cm-phone-stamps">
+              {ACTIVE_WEATHERS.map(w => (
+                <button
+                  key={w}
+                  type="button"
+                  disabled={saving}
+                  className={`cm-phone-stamp-btn${todayW === w ? ' active' : ''}`}
+                  onClick={() => void patchDay(todayKey, { weather: w }, moteText('今日状态已更新'))}
+                >
+                  <WeatherGlyph weather={w} size={22} />
+                  <span>{weatherName(w)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="cm-widget-grid">
+          <div className="cm-widget-card" style={{ background: todayW === 'blank' ? 'var(--mote-surface)' : `linear-gradient(150deg, color-mix(in srgb, var(--cm-w-${todayW}) 20%, var(--mote-surface)), var(--mote-surface))` }}>
+            <div className="cm-field-label">
+              <span>2×2 · {moteText('今日天象')}</span>
+              <span>{todayKey}</span>
+            </div>
+            <div className="cm-tile-mid">
+              <WeatherGlyph weather={todayW} size={44} />
+              <div>
+                <div className="cm-drawer-weather" style={{ color: `var(--cm-w-${todayW})` }}>
+                  {weatherName(todayW)} · {weatherMood(todayW)}
+                </div>
+                <div className="cm-drawer-sub">
+                  {todayRecord?.energy !== null && todayRecord?.energy !== undefined
+                    ? moteText('能量 {0}', String(todayRecord.energy))
+                    : moteText('静夜留白')}
+                </div>
+              </div>
+            </div>
+            <div className="cm-tile-muted">{todayRecord?.summary || weatherDescription(todayW)}</div>
+          </div>
+
+          <div className="cm-widget-card">
+            <div className="cm-field-label">
+              <span>4×4 · {moteText('月度色阵')}</span>
+              <span>{year}-{String(month).padStart(2, '0')}</span>
+            </div>
+            <div className="cm-mosaic">
+              {days.map(d => (
+                <div
+                  key={d.date}
+                  className="cm-mosaic-cell"
+                  title={`${d.date} · ${weatherName(d.weather)}`}
+                  style={
+                    d.weather === 'blank' || d.date > todayKey
+                      ? { border: '1px dashed var(--mote-border)', opacity: 0.45 }
+                      : { background: `var(--cm-w-${d.weather})`, opacity: 0.48 + ((d.energy ?? 60) / 100) * 0.52 }
+                  }
+                />
+              ))}
+            </div>
+            <div className="cm-tile-muted">{moteText('纯净月度色块挂件')}</div>
+          </div>
+
+          <div className="cm-widget-card cm-widget-wide">
+            <div className="cm-field-label">
+              <span>4×2 · {moteText('近七日晴雨带')}</span>
+              <span>{recent7.length > 0 ? `${recent7[0]!.date.slice(5)} — ${recent7[recent7.length - 1]!.date.slice(5)}` : '--'}</span>
+            </div>
+            <div className="cm-week-strip">
+              {recent7.map(d => (
+                <div key={d.date} className={`cm-week-pill${d.date === todayKey ? ' today' : ''}`}>
+                  <span className="cm-tile-muted">{d.date.slice(8)}</span>
+                  <WeatherGlyph weather={d.weather} size={24} />
+                  <span>{weatherName(d.weather)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {yearData && (
+            <div className="cm-widget-card cm-widget-wide">
+              <div className="cm-field-label">
+                <span>4×1 · {moteText('年度映画条')}</span>
+                <span>{yearData.year}</span>
+              </div>
+              <div className="cm-year-bar">
+                {yearData.days.filter((_, idx) => idx % 3 === 0).map(d => {
+                  const empty = d.date > yearData.today || d.weather === 'blank';
+                  return (
+                    <span
+                      key={d.date}
+                      style={{
+                        flex: 1,
+                        background: empty ? 'var(--mote-hair)' : `var(--cm-w-${d.weather})`,
+                        opacity: empty ? 0.3 : 0.9,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderSettingsTab = () => {
+    if (!settings) return <Loading />;
+    const sourceRows: Array<{ key: keyof ClimateMapSettings['sources']; title: string; desc: string }> = [
+      { key: 'notes', title: moteText('快速笔记'), desc: moteText('读取你的显式笔记与随记') },
+      { key: 'chat', title: moteText('主对话记录'), desc: moteText('参考聊天中提到的当日状态') },
+      { key: 'calendar', title: moteText('日历日程'), desc: moteText('用于估算每日会议密度与气压') },
+      { key: 'recordings', title: moteText('录音与听记'), desc: moteText('提炼会议讨论事项') },
+      { key: 'captures', title: moteText('屏幕与文件采集'), desc: moteText('识别深度专注与工作节奏') },
+      { key: 'memories', title: moteText('长期记忆'), desc: moteText('读取已发布且当前有效的个人记忆条目') },
+    ];
+
+    return (
+      <div className="cm-settings">
+        <section className="cm-card">
+          <div className="cm-setting-row">
+            <div>
+              <div className="cm-setting-title">{moteText('无资料日保留静夜')}</div>
+              <div className="cm-setting-desc">{moteText('当日无记录时保持留白')}</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.honestBlank}
+              disabled={saving}
+              onChange={event => void saveSettings({ honestBlank: event.target.checked })}
+            />
+          </div>
+          <div className="cm-setting-row">
+            <div>
+              <div className="cm-setting-title">{moteText('插件启停与侧栏固定')}</div>
+              <div className="cm-setting-desc">{moteText('在插件与扩展中随时开关本插件')}</div>
+            </div>
+            <a className="cm-btn" href={pageHash('skills')}>
+              <Settings2 size={14} aria-hidden="true" />
+              {moteText('插件与扩展')}
+            </a>
+          </div>
+        </section>
+
+        <section className="cm-card">
+          <div className="cm-setting-title">{moteText('上下文读取范围')}</div>
+          {sourceRows.map(row => (
+            <label key={row.key} className="cm-setting-row">
+              <div>
+                <div className="cm-setting-title">{row.title}</div>
+                <div className="cm-setting-desc">{row.desc}</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.sources[row.key]}
+                disabled={saving}
+                onChange={event => void saveSettings({
+                  sources: { ...settings.sources, [row.key]: event.target.checked },
+                })}
+              />
+            </label>
+          ))}
+        </section>
+      </div>
+    );
+  };
+
+  return (
+    <div className="cm-root" data-plugin-page="climate-map">
+      <style>{climateMapStyles}</style>
+      <header className="cm-topbar">
+        <div className="cm-topbar-left">
+          <h1 className="cm-title">{moteText('气候地图')}</h1>
+          <div className="cm-segmented" role="tablist" aria-label={moteText('气候地图视图')}>
+            <button type="button" role="tab" aria-selected={tab === 'month'} className="cm-seg-btn" onClick={() => setTab('month')}>
+              {moteText('月历')}
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'year'} className="cm-seg-btn" onClick={() => setTab('year')}>
+              {moteText('年度')}
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'widgets'} className="cm-seg-btn" onClick={() => setTab('widgets')}>
+              {moteText('小组件')}
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'settings'} className="cm-seg-btn" onClick={() => setTab('settings')}>
+              {moteText('设置')}
+            </button>
+          </div>
+        </div>
+
+        <div className="cm-actions">
+          <button type="button" className="cm-btn primary" onClick={() => setStampOpen(open => !open)}>
+            {stampOpen ? moteText('收起') : moteText('记录今日')}
+          </button>
+        </div>
+      </header>
+
+      {stampOpen && (
+        <section className="cm-stamp-bar" aria-label={moteText('记录今日')}>
+          <div className="cm-pill-row">
+            {ACTIVE_WEATHERS.map(w => (
+              <button
+                key={w}
+                type="button"
+                className={`cm-pill${stampWeather === w ? ' active' : ''}`}
+                style={{ ['--cm-pill-color' as string]: `var(--cm-w-${w})` }}
+                onClick={() => setStampWeather(w)}
+              >
+                <span className="cm-pill-dot" />
+                <span>{weatherName(w)} · {weatherMood(w)}</span>
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            className="cm-input"
+            value={stampNote}
+            placeholder={moteText('一句此刻感受（可选）')}
+            onChange={event => setStampNote(event.target.value)}
+          />
+          <button
+            type="button"
+            className="cm-btn primary"
+            disabled={saving}
+            onClick={async () => {
+              const ok = await patchDay(todayKey, {
+                weather: stampWeather,
+                ...(stampNote.trim() ? { ownerNote: stampNote.trim(), summary: stampNote.trim() } : {}),
+              }, moteText('今日状态已更新'));
+              if (ok) {
+                setStampNote('');
+                setStampOpen(false);
+                setSelectedDate(todayKey);
+              }
+            }}
+          >
+            {moteText('写入')}
+          </button>
+        </section>
+      )}
+
+      {error && <p className="notice error" role="alert">{error}</p>}
+      {statusNote && !error && <div className="cm-status-msg" role="status">{statusNote}</div>}
+
+      {tab === 'month' && renderMonthTab()}
+      {tab === 'year' && renderYearTab()}
+      {tab === 'widgets' && renderWidgetsTab()}
+      {tab === 'settings' && renderSettingsTab()}
+
+      {postcardOpen && yearData && (
+        <div className="cm-modal-backdrop" role="dialog" aria-modal="true" aria-label={moteText('年度明信片')} onClick={() => setPostcardOpen(false)}>
+          <div className="cm-modal" onClick={event => event.stopPropagation()}>
+            <div className="cm-ribbon-head">
+              <strong>{moteText('{0} 年度气候明信片', String(yearData.year))}</strong>
+              <button type="button" className="cm-btn" onClick={() => setPostcardOpen(false)}>{moteText('关闭')}</button>
+            </div>
+            <div className="cm-postcard-frame">
+              <div className="cm-ribbon-head">
+                <div>
+                  <div className="cm-tile-muted">MOTE · CLIMATE MAP</div>
+                  <div className="cm-drawer-date">{moteText('{0} 年度气候', String(yearData.year))}</div>
+                </div>
+                <div className="cm-tile-muted">
+                  {moteText('已记录 {0} 天 · 晴朗 {1} 天', String(yearData.summary.recordedDays), String(yearData.summary.sunnyDays))}
+                </div>
+              </div>
+              <div className="cm-postcard-strip">
+                {yearData.days.map(d => {
+                  const empty = d.date > yearData.today || d.weather === 'blank';
+                  return (
+                    <span
+                      key={d.date}
+                      style={{
+                        flex: 1,
+                        background: empty ? 'var(--mote-hair)' : `var(--cm-w-${d.weather})`,
+                        opacity: empty ? 0.3 : 0.9,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+            <div className="cm-actions">
+              <button
+                type="button"
+                className="cm-btn primary"
+                onClick={() => {
+                  downloadPostcardPng(
+                    yearData,
+                    moteText('{0} 年度气候', String(yearData.year)),
+                    moteText('已记录 {0} 天 · 晴朗 {1} 天', String(yearData.summary.recordedDays), String(yearData.summary.sunnyDays)),
+                  );
+                  setPostcardOpen(false);
+                }}
+              >
+                <Download size={14} aria-hidden="true" />
+                {moteText('保存图片')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const climateMapStyles = `
+/* Scoped Climate Map styles built strictly on Mote design tokens */
+.cm-root {
+  --cm-w-flow: #7452bf;
+  --cm-w2-flow: #5275c4;
+  --cm-w-bright: #b57a25;
+  --cm-w2-bright: #c46f43;
+  --cm-w-calm: #337b53;
+  --cm-w2-calm: #3e7f8c;
+  --cm-w-steady: #4a6f88;
+  --cm-w2-steady: #636f82;
+  --cm-w-tense: #b84c42;
+  --cm-w2-tense: #874f6b;
+  --cm-w-drained: #6d5770;
+  --cm-w2-drained: #5a6073;
+  --cm-w-blank: #8a857e;
+  --cm-w2-blank: #8a857e;
+
+  --cm-c-create: #7252be;
+  --cm-c-collab: #b37722;
+  --cm-c-life: #327c52;
+  --cm-c-chores: #5a6978;
+
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: var(--mote-page-width, 1060px);
+  width: 100%;
+  margin: 0 auto;
+  color: var(--mote-ink);
+}
+
+:root[data-color-scheme="dark"] .cm-root {
+  --cm-w-flow: #b7a1f0;
+  --cm-w2-flow: #7a9ae8;
+  --cm-w-bright: #e8bd7a;
+  --cm-w2-bright: #df9770;
+  --cm-w-calm: #86c9a2;
+  --cm-w2-calm: #7fb7c2;
+  --cm-w-steady: #94b3c8;
+  --cm-w2-steady: #8e98ab;
+  --cm-w-tense: #ea9890;
+  --cm-w2-tense: #b67e99;
+  --cm-w-drained: #af9bb2;
+  --cm-w2-drained: #83899c;
+  --cm-w-blank: #8a857e;
+  --cm-w2-blank: #8a857e;
+
+  --cm-c-create: #a990ec;
+  --cm-c-collab: #e5b56c;
+  --cm-c-life: #7cc59a;
+  --cm-c-chores: #93a2b2;
+}
+
+.cm-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--mote-hair);
+}
+
+.cm-topbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.cm-title {
+  margin: 0;
+  font-size: var(--mote-font-title, 24px);
+  font-weight: var(--mote-weight-title, 600);
+  letter-spacing: var(--mote-letter-title, -0.025em);
+}
+
+.cm-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--mote-border);
+  border-radius: var(--mote-radius-segment, 10px);
+  background: var(--mote-surface-sunken);
+}
+
+.cm-seg-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mote-muted);
+  font: 500 12px/1.3 var(--mote-font);
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--mote-motion-feedback, 140ms) ease, color var(--mote-motion-feedback, 140ms) ease;
+}
+
+.cm-seg-btn:hover { color: var(--mote-ink); }
+.cm-seg-btn[aria-selected="true"],
+.cm-seg-btn.active {
+  background: var(--mote-surface);
+  color: var(--mote-ink);
+  border-color: var(--mote-border);
+  font-weight: 600;
+}
+
+.cm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--mote-control-height, 32px);
+  padding: 0 12px;
+  border-radius: var(--mote-radius-control, 8px);
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface);
+  color: var(--mote-ink);
+  font: 500 13px/1 var(--mote-font);
+  cursor: pointer;
+  transition: border-color var(--mote-motion-feedback, 140ms) ease, background var(--mote-motion-feedback, 140ms) ease;
+}
+.cm-btn:hover:not(:disabled) { border-color: var(--mote-accent); }
+.cm-btn:disabled { opacity: 0.5; cursor: default; }
+.cm-btn.primary {
+  background: var(--mote-primary-background);
+  color: var(--mote-primary-ink);
+  border-color: transparent;
+}
+.cm-btn.primary:hover:not(:disabled) { background: var(--mote-primary-hover); }
+.cm-btn.icon { width: 30px; height: 30px; padding: 0; }
+
+.cm-stamp-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--mote-border);
+  border-radius: var(--mote-radius-container, 12px);
+  background: var(--mote-surface);
+}
+
+.cm-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--mote-radius-pill, 999px);
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface);
+  color: var(--mote-muted);
+  font: 500 12px/1.3 var(--mote-font);
+  cursor: pointer;
+}
+.cm-pill:hover { color: var(--mote-ink); }
+.cm-pill.active {
+  color: var(--mote-ink);
+  border-color: var(--cm-pill-color, var(--mote-accent));
+  background: color-mix(in srgb, var(--cm-pill-color, var(--mote-accent)) 16%, var(--mote-surface));
+  font-weight: 600;
+}
+.cm-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--cm-pill-color, var(--mote-muted));
+}
+.cm-pill-dot.blank {
+  background: transparent;
+  border: 1px dashed var(--mote-muted);
+}
+
+.cm-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  height: var(--mote-control-height, 32px);
+  padding: 0 10px;
+  border-radius: var(--mote-radius-control, 8px);
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface-sunken);
+  color: var(--mote-ink);
+  font: 400 13px/1.3 var(--mote-font);
+}
+.cm-input:focus { outline: 1px solid var(--mote-focus-ring); border-color: var(--mote-focus-ring); }
+
+.cm-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+  align-items: start;
+}
+
+.cm-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.cm-card {
+  padding: 14px;
+  border: 1px solid var(--mote-hair);
+  border-radius: var(--mote-radius-container, 12px);
+  background: var(--mote-surface);
+}
+
+.cm-ribbon {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cm-ribbon-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cm-month-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.cm-month-label {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-stats-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--mote-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 12px;
+  color: var(--mote-muted);
+  text-align: center;
+}
+
+.cm-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cm-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 92px;
+  padding: 8px 9px;
+  border-radius: 11px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface);
+  color: var(--mote-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: transform var(--mote-motion-feedback, 140ms) var(--mote-motion-settle, ease), border-color var(--mote-motion-feedback, 140ms) ease;
+}
+.cm-tile:hover { transform: translateY(-1px); border-color: var(--mote-border); }
+.cm-tile.selected {
+  border-color: var(--mote-accent);
+  box-shadow: 0 0 0 1px var(--mote-accent);
+}
+.cm-tile.blank { border-style: dashed; background: transparent; }
+.cm-tile.future { border-style: dashed; opacity: 0.45; background: transparent; }
+.cm-tile.dimmed { opacity: 0.22; }
+
+.cm-tile.w-flow { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-flow) 18%, transparent), color-mix(in srgb, var(--cm-w2-flow) 7%, transparent) 72%, transparent); }
+.cm-tile.w-bright { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-bright) 18%, transparent), color-mix(in srgb, var(--cm-w2-bright) 7%, transparent) 72%, transparent); }
+.cm-tile.w-calm { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-calm) 18%, transparent), color-mix(in srgb, var(--cm-w2-calm) 7%, transparent) 72%, transparent); }
+.cm-tile.w-steady { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-steady) 16%, transparent), color-mix(in srgb, var(--cm-w2-steady) 6%, transparent) 72%, transparent); }
+.cm-tile.w-tense { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-tense) 18%, transparent), color-mix(in srgb, var(--cm-w2-tense) 7%, transparent) 72%, transparent); }
+.cm-tile.w-drained { background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-drained) 17%, transparent), color-mix(in srgb, var(--cm-w2-drained) 7%, transparent) 72%, transparent); }
+
+.cm-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cm-day-num { font-weight: 600; }
+.cm-day-num.today {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--mote-accent);
+  color: var(--mote-on-accent);
+}
+.cm-tile-marks { display: inline-flex; align-items: center; gap: 4px; }
+.cm-src-dot { width: 6px; height: 6px; border-radius: 999px; }
+.cm-src-dot.inferred { background: transparent !important; border: 1px dashed var(--mote-muted); }
+
+.cm-tile-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin: 4px 0;
+}
+.cm-tile-kw {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-tile-muted { font-size: 12px; color: var(--mote-muted); }
+.cm-tile-metric { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.cm-mix {
+  display: flex;
+  gap: 1px;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--mote-surface-sunken);
+}
+.cm-mix.tall { height: 8px; }
+.cm-mix-empty {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--mote-hair);
+  opacity: 0.55;
+}
+
+.cm-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mote-hair);
+  font-size: 12px;
+  color: var(--mote-muted);
+}
+.cm-legend-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.cm-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.cm-swatch { width: 10px; height: 6px; border-radius: 999px; }
+
+/* Drawer */
+.cm-drawer {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--mote-border);
+  border-radius: var(--mote-radius-panel, 14px);
+  background: var(--mote-surface);
+}
+.cm-drawer-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--mote-hair);
+}
+.cm-drawer-date { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cm-drawer-sub { font-size: 12px; color: var(--mote-muted); margin-top: 2px; }
+.cm-drawer-weather { font-size: 13px; font-weight: 600; margin-top: 6px; }
+.cm-drawer-prov {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--mote-surface-sunken);
+  border: 1px solid var(--mote-hair);
+  font-size: 12px;
+  color: var(--mote-muted);
+}
+.cm-drawer-summary { margin: 0; font-size: 13px; line-height: 1.6; }
+.cm-highlight-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  font-size: 12px;
+}
+.cm-field { display: flex; flex-direction: column; gap: 6px; }
+.cm-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--mote-muted);
+}
+.cm-field-row { display: flex; gap: 6px; }
+.cm-weather-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.cm-weather-opt {
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  color: var(--mote-muted);
+  font: 500 12px/1.2 var(--mote-font);
+  cursor: pointer;
+}
+.cm-weather-opt.active {
+  color: var(--mote-ink);
+  border-color: var(--cm-opt-color, var(--mote-accent));
+  background: color-mix(in srgb, var(--cm-opt-color, var(--mote-accent)) 18%, var(--mote-surface));
+  font-weight: 600;
+}
+.cm-range { width: 100%; accent-color: var(--mote-accent); }
+.cm-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cm-act-item { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; }
+.cm-act-time { color: var(--mote-muted); font-variant-numeric: tabular-nums; width: 38px; flex: none; }
+.cm-act-dot { width: 7px; height: 7px; border-radius: 999px; margin-top: 5px; flex: none; }
+.cm-ev-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--mote-muted);
+  font: 500 12px/1.3 var(--mote-font);
+  cursor: pointer;
+}
+.cm-ev-btn:hover { color: var(--mote-ink); }
+.cm-ev-card {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  color: var(--mote-ink);
+  font: 400 12px/1.4 var(--mote-font);
+  cursor: pointer;
+}
+.cm-ev-card:hover { border-color: var(--mote-accent); }
+.cm-ev-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; }
+.cm-ev-excerpt { color: var(--mote-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Year 365 Views */
+.cm-barcode-wrap { overflow-x: auto; }
+.cm-barcode-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(42px, 1fr));
+  gap: 8px;
+  min-width: 560px;
+}
+.cm-barcode-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.cm-barcode-mbtn {
+  border: 0;
+  background: transparent;
+  color: var(--mote-ink);
+  font: 600 12px/1 var(--mote-font);
+  cursor: pointer;
+}
+.cm-barcode-mbtn:hover { color: var(--mote-accent); }
+.cm-barcode-ribbon {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+}
+.cm-barcode-sliver {
+  width: 100%;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+.cm-barcode-sliver.empty {
+  background: transparent !important;
+  border: 1px dashed var(--mote-border);
+  opacity: 0.35;
+}
+.cm-barcode-sliver.dimmed { opacity: 0.14; }
+.cm-barcode-sliver.selected { outline: 2px solid var(--mote-ink); position: relative; z-index: 2; }
+
+.cm-heatmap-wrap { overflow-x: auto; }
+.cm-heatmap-inner { min-width: 660px; display: flex; flex-direction: column; gap: 8px; }
+.cm-heatmap-months { display: flex; justify-content: space-between; padding-left: 24px; font-size: 12px; color: var(--mote-muted); }
+.cm-heatmap-body { display: flex; gap: 6px; }
+.cm-heatmap-days { display: flex; flex-direction: column; justify-content: space-between; font-size: 12px; color: var(--mote-muted); }
+.cm-heatmap-weeks { flex: 1; display: grid; gap: 3px; }
+.cm-heatmap-col { display: flex; flex-direction: column; gap: 3px; }
+.cm-heatmap-cell {
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.cm-heatmap-cell.empty { background: transparent !important; border: 1px dashed var(--mote-border); opacity: 0.35; }
+.cm-heatmap-cell.dimmed { opacity: 0.14; }
+.cm-heatmap-cell.selected { outline: 2px solid var(--mote-ink); outline-offset: 1px; }
+
+.cm-seasons-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.cm-season-bar { display: flex; gap: 1px; height: 14px; border-radius: 8px; overflow: hidden; background: var(--mote-surface-sunken); margin: 8px 0; }
+
+/* Devices & Widgets (K) */
+.cm-widgets-layout { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 20px; align-items: start; }
+.cm-phone {
+  border: 2px solid var(--mote-border);
+  border-radius: 26px;
+  background: var(--mote-surface);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.cm-phone-top {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 18px;
+  font-size: 12px;
+  color: var(--mote-muted);
+  border-bottom: 1px solid var(--mote-hair);
+}
+.cm-phone-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.cm-phone-mini-cal {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  text-align: center;
+  font-size: 12px;
+}
+.cm-phone-dot {
+  width: 28px;
+  height: 28px;
+  margin: 0 auto;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+.cm-phone-dot.today { outline: 2px solid var(--mote-accent); font-weight: 700; }
+.cm-phone-stamps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.cm-phone-stamp-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface);
+  color: var(--mote-ink);
+  font: 500 12px/1.2 var(--mote-font);
+  cursor: pointer;
+}
+.cm-phone-stamp-btn.active { border-color: var(--mote-accent); background: var(--mote-tint); }
+
+.cm-widget-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.cm-widget-card {
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 158px;
+}
+.cm-widget-wide { grid-column: span 2; min-height: auto; }
+.cm-mosaic { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 5px; }
+.cm-mosaic-cell { aspect-ratio: 1; border-radius: 5px; }
+.cm-week-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+.cm-week-pill {
+  padding: 8px 4px;
+  border-radius: 12px;
+  border: 1px solid var(--mote-hair);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.cm-week-pill.today { border-color: var(--mote-accent); }
+.cm-year-bar {
+  display: flex;
+  gap: 1px;
+  height: 28px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  overflow: hidden;
+}
+
+/* Settings */
+.cm-settings { max-width: 720px; display: flex; flex-direction: column; gap: 14px; }
+.cm-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--mote-hair);
+}
+.cm-setting-row:last-child { border-bottom: 0; }
+.cm-setting-title { font-size: 14px; font-weight: 500; }
+.cm-setting-desc { font-size: 12px; color: var(--mote-muted); margin-top: 2px; }
+
+/* Postcard modal */
+.cm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.cm-modal {
+  width: 100%;
+  max-width: 660px;
+  border-radius: 16px;
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cm-postcard-frame {
+  padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--mote-border);
+  background: linear-gradient(150deg, color-mix(in srgb, var(--cm-w-flow) 14%, var(--mote-surface)), color-mix(in srgb, var(--cm-w-bright) 8%, var(--mote-surface)) 55%, color-mix(in srgb, var(--cm-w-calm) 11%, var(--mote-surface)));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cm-postcard-strip {
+  display: flex;
+  gap: 1px;
+  height: 92px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--mote-border);
+  background: var(--mote-surface);
+}
+
+.cm-status-msg {
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--mote-hair);
+  background: var(--mote-surface-sunken);
+  font-size: 12px;
+  color: var(--mote-muted);
+}
+
+@media (max-width: 960px) {
+  .cm-split { grid-template-columns: 1fr; }
+  .cm-drawer { position: static; }
+  .cm-widgets-layout { grid-template-columns: 1fr; }
+  .cm-widget-grid { grid-template-columns: 1fr; }
+  .cm-widget-wide { grid-column: auto; }
+}
+@media (max-width: 640px) {
+  .cm-weekdays { display: none; }
+  .cm-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cm-seasons-grid { grid-template-columns: 1fr; }
+}
+
+`;

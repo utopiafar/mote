@@ -15,7 +15,7 @@ const expectedPages = [
   'assistantMatters', 'assistantMemory', 'assistantWorkbench', 'assistantFeed', 'assistantIdeas', 'assistantGoals',
   'search', 'ask', 'vault', 'statistics', 'sourceCatalog', 'sources',
   'lark', 'imports', 'activity', 'actions', 'processing', 'extensions', 'usage', 'usageStatistics', 'insights',
-  'settings', 'archive', 'connections', 'deviceConnections', 'developer',
+  'settings', 'archive', 'connections', 'deviceConnections', 'developer', 'climate-map',
 ];
 const expectedCollections = ['materials', 'records', 'segments', 'sources', 'files', 'activity', 'media', 'coding-status'];
 const expectedHomes = ['agent-view'];

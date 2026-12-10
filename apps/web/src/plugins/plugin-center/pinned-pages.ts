@@ -4,7 +4,7 @@ import {createApi,type Api} from '../../api';
 import type {PageEntry} from '../../features/types';
 import {readStoredSession} from '../../session';
 
-export type PinnablePage=Pick<PageEntry,'id'|'label'|'featureId'|'navItem'>;
+export type PinnablePage=Pick<PageEntry,'id'|'route'|'label'|'featureId'|'navItem'>;
 
 /** The owner configuration domain that stores sidebar pins. The web shell
  * reads it directly; plugin packages never receive the full document. */

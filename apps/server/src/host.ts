@@ -86,6 +86,7 @@ import {CliRuntimeHost} from './plugins/cli-runtime-host.js';
 import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
+import {createClimateMapPlugin} from './plugins/climate-map/index.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
 import { modelConfiguration } from './model-configuration.js';
@@ -786,6 +787,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   const featureRoutes=new FeatureRoutes(backendContext,app,()=>diagnostics.record('request.failed',{category:'internal'},'error'),store);
   resources.defer(()=>featureRoutes.close());
+  // Optional bundled feature plugins register before startBuilds() so persisted
+  // on/off selections take effect before routes open, without touching core domains.
+  const climateMapPlugin=createClimateMapPlugin({
+    store,
+    owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);},
+    isModelConfigured:()=>agent.configured,
+    queryAgent:(input,operation,moduleId)=>query.queryAgent(input,operation,moduleId),
+  });
+  pluginCenter.registerBundledPlugin(climateMapPlugin.build);
+  routes.add(climateMapPlugin.id,climateMapPlugin.route);
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();

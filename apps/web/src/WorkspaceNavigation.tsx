@@ -5,7 +5,8 @@ import { pageLabels, sectionFor, sections, type Page } from './navigation';
 import {assistantEntrypoints} from './assistant-entrypoints';
 const assistantPage=(page:Page)=>assistantEntrypoints.some(entry=>entry.pageId===page);
 export function primaryDestination(page:Page):Page|undefined {
-  if(webFeatures.page(page)?.navItem)return page;
+  const entry=webFeatures.page(page);
+  if(entry?.navItem||entry?.standalone)return page;
   if(page==='search'||assistantPage(page))return 'ask';
   if(page==='coding'||sectionFor(page)==='library')return 'archive';
   if(sectionFor(page)==='connections')return 'sources';
