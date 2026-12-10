@@ -12,6 +12,7 @@ import type {EvidenceStore as Store} from '../evidence-store.js';
 export interface FeatureRoute {
   readonly id:string;
   readonly version?:string;
+  readonly active?:()=>boolean;
   readonly mount:(app:FastifyInstance,scope:FeatureScope)=>void;
 }
 
@@ -25,6 +26,7 @@ export class FeatureScope extends PluginResourceScope {
 export class FeatureRoutes {
   readonly registry=new FeatureRegistry<unknown>();
   private installed=new Map<string,{fiber:{dispose():Promise<void>};closeScope:()=>Promise<void>|undefined}>();
+  private activeGuards=new Map<string,()=>boolean>();
   private disposals=new Map<string,Promise<void>>();
   private scopes=new Set<FeatureScope>();
   private closing?:Promise<void>;
@@ -36,11 +38,21 @@ export class FeatureRoutes {
   }
   contributions():HostContributionDescriptor[]{
     const inventory=this.registry.inventory();
-    return inventory.features.map(feature=>({
-      id:'feature:'+feature.id,version:feature.version,surface:'data',runtime:'host',
-      featureId:feature.id,featureVersion:feature.version,self:false,state:inventory.capabilities.some(capability=>capability.featureId===feature.id&&capability.state==='active')?'active':'unavailable',
-      components:inventory.capabilities.filter(capability=>capability.featureId===feature.id).map(({featureId:_featureId,state,reason,...component})=>({...component,state,...(reason?{reason}:{})})),
-    }));
+    return inventory.features.map(feature=>{
+      const guard=this.activeGuards.get(feature.id);
+      const enabled=guard?guard():true;
+      const components=inventory.capabilities
+        .filter(capability=>capability.featureId===feature.id)
+        .map(({featureId:_featureId,state,reason,...component})=>enabled
+          ?{...component,state,...(reason?{reason}:{})}
+          :{...component,state:'unavailable' as const,reason:'disabled'});
+      return {
+        id:'feature:'+feature.id,version:feature.version,surface:'data',runtime:'host',
+        featureId:feature.id,featureVersion:feature.version,self:false,
+        state:enabled&&components.some(component=>component.state==='active')?'active':'unavailable',
+        components,
+      };
+    });
   }
   async install(route:FeatureRoute){
     if(this.closing)throw Error('Feature routes are closed');
@@ -49,11 +61,12 @@ export class FeatureRoutes {
     const registry=this.registry,app=this.app,onError=this.onError;
     const manifest:FeatureManifest={id:route.id,version:route.version??'1',components:[]};
     let installedScope:FeatureScope|undefined;
+    if(route.active)this.activeGuards.set(route.id,route.active);
     const fiber=this.root.plugin((ctx:Context)=>{
       ctx.effect(()=>registry.install(manifest,{completeTrustedTopology:true}));
       const scope=new FeatureScope(onError);installedScope=scope;ctx.effect(()=>{this.scopes.add(scope);return()=>{this.scopes.delete(scope);return scope.close();};});
       app.register(async child=>{
-        child.addHook('onRequest',async(_req,reply)=>{if(!scope.active)return reply.code(503).send({error:'feature_unavailable'});});
+        child.addHook('onRequest',async(_req,reply)=>{if(!scope.active||(route.active&&!route.active()))return reply.code(503).send({error:'feature_unavailable'});});
         child.addHook('onRoute',route=>{
           for(const method of [route.method].flat()){
             const surface:FeatureSurface=collectorIngressWrite(method,route.url)?(route.url.startsWith('/api/file-sync/')?'upload':'ingress'):method==='GET'||method==='HEAD'?'data':'command';
@@ -67,6 +80,7 @@ export class FeatureRoutes {
     try{await fiber;return fiber;}catch(error){try{await this.dispose(route.id);}catch(cleanup){throw new AggregateError([error,cleanup],'Feature initialization and disposal failed',{cause:error});}throw error;}
   }
   dispose(id:string){
+    this.activeGuards.delete(id);
     const previous=this.disposals.get(id);if(previous)return previous;
     const installed=this.installed.get(id);if(!installed)return Promise.resolve();this.installed.delete(id);
     const task=(async()=>{

@@ -4,7 +4,10 @@ import {
 } from 'lucide-react';
 import {useContext,useEffect,useRef} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {moteBrand,navigationFor,type PinnedNavPage} from '@mote/shared/web-shell';
+import {featureRequirementsAvailable,moteBrand,navigationFor,type FeatureInventory,type PinnedNavPage} from '@mote/shared/web-shell';
+import type {Api} from './api';
+import {FEATURE_INVENTORY_POLL_MS} from './resource-cache';
+import {useResource} from './useResource';
 import {MoteMark} from './Loading';
 import {primaryDestination} from './WorkspaceNavigation';
 import {webFeatures} from './features/registry';
@@ -29,6 +32,7 @@ type NavigationProps={
   page:Page;
   onPage:(page:Page)=>void;
   groups:ReturnType<typeof workspaceNavigation>;
+  api?:Api|null;
 };
 
 /** Pinned pages go to the end of the daily group. `navigationFor` applies the
@@ -38,13 +42,21 @@ export function withPinnedPages(daily:readonly WorkspaceNavItem[],pinned:readonl
   return [...daily,...pinned.filter(item=>!known.has(item.pageId)).map(item=>({...item,page:item.pageId}))];
 }
 
-function usePinnedNavigation():PinnedNavPage[]{
+function usePinnedNavigation(api?:Api|null):PinnedNavPage[]{
   const ids=usePinnedPageIds();
   const pages=webFeatures.pages();
+  const hasRemoteDeps=pages.some(page=>ids.includes(page.id)&&page.requires?.some(dep=>typeof dep==='string'||dep.host==='server'));
+  const capabilities=useResource<FeatureInventory>(api??null,api&&hasRemoteDeps?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
+  const availablePages=pages.filter(page=>{
+    const remote=page.requires?.filter(dep=>typeof dep==='string'||dep.host==='server')??[];
+    if(!remote.length||!api)return true;
+    if(!capabilities.data||capabilities.data.schemaVersion!==1)return false;
+    return featureRequirementsAvailable(remote,capabilities.data);
+  });
   // A page entry keeps its declaring package ID; external packages are mounted
   // under instance IDs. A live page is itself proof of an enabled package.
-  const enabledPackages=new Set([...webFeatures.registry.inventory().features.map(feature=>feature.id),...pages.map(page=>page.featureId)]);
-  const pinned=pinnedNavPages(ids,pages,enabledPackages);
+  const enabledPackages=new Set([...webFeatures.registry.inventory().features.map(feature=>feature.id),...availablePages.map(page=>page.featureId)]);
+  const pinned=pinnedNavPages(ids,availablePages,enabledPackages);
   const {daily}=navigationFor({enabledPackages,registered:new Set(),pinned});
   return daily.filter((item):item is PinnedNavPage=>'pageId' in item);
 }
@@ -77,8 +89,8 @@ function NavLinks({items,page,onPage}:{items:Array<WorkspaceNavItem|PinnedSideba
   });
 }
 
-export function WorkspaceSidebar({groups,page,onPage}:NavigationProps){
-  const daily=withPinnedPages(groups.daily,usePinnedNavigation());
+export function WorkspaceSidebar({groups,page,onPage,api}:NavigationProps){
+  const daily=withPinnedPages(groups.daily,usePinnedNavigation(api));
   return <>
     <style>{sidebarStyles}</style>
     <aside id="primary-navigation" className="sidebar workspace-sidebar">
@@ -91,11 +103,11 @@ export function WorkspaceSidebar({groups,page,onPage}:NavigationProps){
   </>;
 }
 
-export function WorkspaceMenu({groups,page,pageLabel,onPage}:Omit<NavigationProps,'onPage'> & {
+export function WorkspaceMenu({groups,page,pageLabel,onPage,api}:Omit<NavigationProps,'onPage'> & {
   pageLabel:string;
   onPage:(page:Page)=>boolean;
 }){
-  const daily=withPinnedPages(groups.daily,usePinnedNavigation());
+  const daily=withPinnedPages(groups.daily,usePinnedNavigation(api));
   const menu=useRef<HTMLDetailsElement>(null);
   const trigger=useRef<HTMLElement>(null);
   useEffect(()=>{

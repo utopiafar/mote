@@ -438,10 +438,10 @@ function App() {
     <NavStateContext.Provider value={navState.value}>
     <QuickNoteContext.Provider value={openQuickNote}>
     <PresentationSurface
-      navigation={()=> workspaceReady ? <WorkspaceSidebar groups={navigation} page={page} onPage={onPage}/> : null }
+      navigation={()=> workspaceReady ? <WorkspaceSidebar groups={navigation} page={page} onPage={onPage} api={api}/> : null }
       toolbar={workspaceReady &&
         <header className="topbar">
-          <WorkspaceMenu groups={navigation} page={page} onPage={onPage} pageLabel={pageLabel??moteText('更多')}/>
+          <WorkspaceMenu groups={navigation} page={page} onPage={onPage} pageLabel={pageLabel??moteText('更多')} api={api}/>
           <span className="breadcrumb"><strong>{pageLabel??moteText("当前服务未提供此入口")}</strong></span>
           <div className="topbar-actions">
             {webFeatures.page('search')&&<GlobalRetrieval key={connection?.viewScope}/>}

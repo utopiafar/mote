@@ -17,6 +17,7 @@ export interface ServerFoundationInput {
 }
 
 export interface ServerRouteContribution {
+  readonly active?:()=>boolean;
   mount(app:FastifyInstance,scope?:FeatureScope):void;
 }
 
@@ -35,8 +36,10 @@ export class ServerRouteRegistry {
       if(seen.has(id))continue;seen.add(id);
       const parts=this.entries.get(id);
       if(!parts?.length)continue;
+      const guards=parts.map(part=>part.active).filter((fn):fn is ()=>boolean=>typeof fn==='function');
       result.push(Object.freeze<FeatureRoute>({
         id,
+        ...(guards.length?{active:()=>guards.every(guard=>guard())}:{}),
         mount(app,scope){
           scope.defer(()=>disposeAgentTools(id));
           for(const part of parts)part.mount(app,scope);

@@ -83,6 +83,12 @@
       "import": "./dist/state-series.js",
       "require": "./dist/state-series.js"
     },
+    "./climate-map": {
+      "types": "./dist/climate-map.d.ts",
+      "import": "./dist/climate-map.js",
+      "require": "./dist/climate-map.js",
+      "default": "./dist/climate-map.js"
+    },
     "./execution": {
       "types": "./dist/execution.d.ts",
       "import": "./dist/execution.js",

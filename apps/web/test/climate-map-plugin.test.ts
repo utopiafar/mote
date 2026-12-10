@@ -1,0 +1,373 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React, { act } from 'react';
+import { JSDOM } from 'jsdom';
+import { configureLocale } from '@mote/shared/i18n';
+import {
+  CLIMATE_MAP_BUILD_ID,
+  CLIMATE_MAP_PAGE_ID,
+  CLIMATE_MAP_PLUGIN_ID,
+  type ClimateDayRecord,
+  type ClimateMapSettings,
+  type ClimateMonthResponse,
+  type ClimateYearResponse,
+} from '@mote/shared/climate-map';
+import type { PluginBuildView, PluginCenterView, ServerConfiguration } from '@mote/shared';
+import type { Api } from '../src/api.js';
+
+configureLocale(() => 'zh-CN');
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
+Object.assign(globalThis, {
+  window: dom.window,
+  document: dom.window.document,
+  HTMLElement: dom.window.HTMLElement,
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+
+const { createRoot } = await import('react-dom/client');
+const { ClimateMapPage } = await import('../src/plugins/climate-map/ClimateMapPage.js');
+const { SkillsPage } = await import('../src/plugins/plugin-center/SkillsPage.js');
+const { webFeatures } = await import('../src/features/registry.js');
+const { primaryDestination, isSettingsContext } = await import('../src/WorkspaceNavigation.js');
+const { climateMap } = await import('../src/plugins/climate-map/plugin.js');
+const { pluginContributions } = await import('../src/plugins/default-inventory.js');
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 25));
+
+function makeDay(date: string, overrides: Partial<ClimateDayRecord> = {}): ClimateDayRecord {
+  return {
+    date,
+    weather: 'blank',
+    keyword: '',
+    energy: null,
+    pressure: null,
+    summary: '',
+    highlight: null,
+    ownerNote: '',
+    source: 'empty',
+    activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
+    activities: [],
+    evidence: [],
+    evidenceCount: 0,
+    analyzedAt: null,
+    updatedAt: '',
+    ...overrides,
+  };
+}
+
+test('ClimateMapPage renders Month, Year, Widgets, Settings and calibrates state live', async t => {
+  const days = new Map<string, ClimateDayRecord>();
+  for (let d = 1; d <= 31; d++) {
+    const key = `2026-12-${String(d).padStart(2, '0')}`;
+    days.set(
+      key,
+      d === 10
+        ? makeDay(key, {
+            weather: 'flow',
+            keyword: '破局',
+            energy: 88,
+            pressure: 35,
+            summary: 'Generated clear day summary',
+            source: 'inferred',
+            evidenceCount: 1,
+            evidence: [{ ref: 'capture:11111111-1111-4111-8111-111111111111', kind: 'note', label: 'Daily note', time: '10:00', excerpt: 'Generated excerpt' }],
+          })
+        : makeDay(key),
+    );
+  }
+  let settings: ClimateMapSettings = {
+    sources: { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true },
+    honestBlank: true,
+    timeZone: 'Asia/Shanghai',
+  };
+  const openedRefs: string[] = [];
+  const writes: Array<{ path: string; method: string; body: unknown }> = [];
+
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (method !== 'GET') writes.push({ path, method, body });
+
+      if (path.startsWith('/api/climate-map/month')) {
+        const list = [...days.values()];
+        const res: ClimateMonthResponse = {
+          year: 2026,
+          month: 12,
+          timeZone: 'Asia/Shanghai',
+          today: '2026-12-11',
+          modelConfigured: true,
+          days: list,
+          summary: {
+            recordedDays: list.filter(x => x.weather !== 'blank').length,
+            blankDays: list.filter(x => x.weather === 'blank' && x.date <= '2026-12-11').length,
+            sunnyDays: list.filter(x => ['flow', 'bright', 'calm'].includes(x.weather)).length,
+            stormDays: list.filter(x => x.weather === 'tense').length,
+            avgEnergy: 88,
+            avgPressure: 35,
+            counts: { flow: 1, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 10 },
+          },
+        };
+        return res;
+      }
+      if (path.startsWith('/api/climate-map/year')) {
+        const res: ClimateYearResponse = {
+          year: 2026,
+          timeZone: 'Asia/Shanghai',
+          today: '2026-12-11',
+          modelConfigured: true,
+          days: [...days.values()].map(d => ({
+            date: d.date,
+            weather: d.weather,
+            keyword: d.keyword,
+            energy: d.energy,
+            pressure: d.pressure,
+            source: d.source,
+            highlight: d.highlight,
+            summary: d.summary,
+            evidenceCount: d.evidenceCount,
+          })),
+          summary: {
+            recordedDays: 1,
+            blankDays: 10,
+            sunnyDays: 1,
+            avgEnergy: 88,
+            counts: { flow: 1, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 10 },
+          },
+        };
+        return res;
+      }
+      if (path.startsWith('/api/climate-map/day/') && path.includes('/confirm')) {
+        const date = path.split('/')[4]!;
+        const next = { ...days.get(date)!, source: 'owner' as const };
+        days.set(date, next);
+        return next;
+      }
+      if (path.startsWith('/api/climate-map/day/')) {
+        const date = path.split('/')[4]!.split('?')[0]!;
+        if (method === 'PUT') {
+          const cur = days.get(date) ?? makeDay(date);
+          const next: ClimateDayRecord = {
+            ...cur,
+            weather: body.weather ?? cur.weather,
+            ownerNote: body.ownerNote ?? cur.ownerNote,
+            energy: body.energy ?? cur.energy ?? 80,
+            source: 'owner',
+          };
+          days.set(date, next);
+          return next;
+        }
+        return days.get(date) ?? makeDay(date);
+      }
+      if (path === '/api/climate-map/settings') {
+        if (method === 'PUT') settings = { ...settings, ...body };
+        return settings;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  await act(async () => {
+    root.render(React.createElement(ClimateMapPage, { api, onOpen: ref => openedRefs.push(ref), onPage: () => {} }));
+    await tick();
+    await tick();
+  });
+
+  // Select 2026-12-10 and confirm its inferred state
+  const day10Btn = container.querySelector<HTMLButtonElement>('[data-climate-day="2026-12-10"]');
+  assert.ok(day10Btn, 'renders 2026-12-10 day tile');
+  await act(async () => { day10Btn.click(); await tick(); await tick(); });
+
+  const confirmBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '确认');
+  assert.ok(confirmBtn, 'inferred day shows Confirm button');
+  await act(async () => { confirmBtn.click(); await tick(); await tick(); });
+  assert.ok(writes.some(w => w.path.includes('/day/2026-12-10/confirm')));
+
+  // Switch to Year tab and open Postcard modal
+  const yearTab = [...container.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent === '年度')!;
+  await act(async () => { yearTab.click(); await tick(); await tick(); });
+  const postcardBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('年度明信片'))!;
+  assert.ok(postcardBtn, 'Year view shows annual postcard action');
+  await act(async () => { postcardBtn.click(); await tick(); });
+  assert.ok(container.querySelector('[role=dialog]'), 'Postcard modal opens');
+
+  // Switch to Widgets tab and verify mobile stamp calls PUT
+  const closeBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '关闭')!;
+  await act(async () => { closeBtn.click(); await tick(); });
+  const widgetTab = [...container.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent === '小组件')!;
+  await act(async () => { widgetTab.click(); await tick(); await tick(); });
+  const stampBtn = container.querySelector<HTMLButtonElement>('.cm-phone-stamp-btn');
+  assert.ok(stampBtn, 'Widgets tab renders mobile stamp buttons');
+  await act(async () => { stampBtn.click(); await tick(); await tick(); });
+  assert.ok(writes.some(w => w.method === 'PUT' && w.path.includes('/api/climate-map/day/2026-12-11')));
+
+  // Switch to Settings tab and verify Long-term memories source toggle renders
+  const settingsTab = [...container.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent === '设置')!;
+  await act(async () => { settingsTab.click(); await tick(); await tick(); });
+  assert.ok(container.textContent?.includes('长期记忆'), 'Settings tab includes long-term memories toggle');
+});
+
+test('ClimateMapPage keeps quick-stamp composer open and preserves draft when save fails', async t => {
+  const days = [makeDay('2026-12-11', { weather: 'blank', source: 'empty' })];
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      if (init?.method === 'PUT' && path.includes('/api/climate-map/day/')) {
+        throw new Error('503 unavailable');
+      }
+      if (path.startsWith('/api/climate-map/month')) {
+        return {
+          year: 2026,
+          month: 12,
+          timeZone: 'Asia/Shanghai',
+          today: '2026-12-11',
+          modelConfigured: true,
+          days,
+          summary: { recordedDays: 0, blankDays: 1, sunnyDays: 0, stormDays: 0, avgEnergy: null, avgPressure: null, counts: { flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 1 } },
+        };
+      }
+      if (path.startsWith('/api/climate-map/day/')) return days[0];
+      return {};
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  await act(async () => {
+    root.render(React.createElement(ClimateMapPage, { api, onOpen: () => {}, onPage: () => {} }));
+    await tick();
+    await tick();
+  });
+
+  const openStampBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('记录今日'))!;
+  await act(async () => { openStampBtn.click(); await tick(); });
+
+  const input = container.querySelector<HTMLInputElement>('.cm-stamp-bar input.cm-input')!;
+  assert.ok(input, 'Quick stamp composer opens');
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(input, 'Keep my draft note');
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await tick();
+  });
+
+  const submitBtn = [...container.querySelectorAll<HTMLButtonElement>('.cm-stamp-bar button')].find(b => b.textContent === '写入')!;
+  await act(async () => { submitBtn.click(); await tick(); await tick(); });
+
+  const stillOpenInput = container.querySelector<HTMLInputElement>('.cm-stamp-bar input.cm-input');
+  assert.ok(stillOpenInput, 'Composer remains open after failed save');
+  assert.equal(stillOpenInput.value, 'Keep my draft note');
+  assert.ok(container.querySelector('[role=alert]'), 'Error alert is shown');
+});
+
+test('climate-map registers as a standalone page and exposes toggle + pin controls in SkillsPage', async t => {
+  const reg = await webFeatures.install({ id: climateMap.id, version: '1', components: [] }, pluginContributions(climateMap));
+  t.after(() => reg.dispose());
+
+  assert.equal(primaryDestination(CLIMATE_MAP_PAGE_ID), CLIMATE_MAP_PAGE_ID);
+  assert.equal(isSettingsContext(CLIMATE_MAP_PAGE_ID), false);
+
+  let build: PluginBuildView = {
+    id: CLIMATE_MAP_BUILD_ID,
+    packageId: CLIMATE_MAP_PLUGIN_ID,
+    installationId: CLIMATE_MAP_BUILD_ID,
+    revision: 1,
+    desired: { packageId: CLIMATE_MAP_PLUGIN_ID, version: '1.0.0', configurationRevision: 0 },
+    retired: false,
+    observed: 'active',
+    blockers: [],
+    operationId: 'op-1',
+    restartRequired: false,
+    name: '气候地图',
+    version: '1.0.0',
+    runtime: 'host',
+    source: null,
+    configuration: {},
+    configurationSchema: [],
+    capabilities: [],
+    issues: [],
+    allowedActions: ['enable', 'disable'],
+    package: false,
+  };
+
+  const config: ServerConfiguration = {
+    version: 1,
+    revision: 1,
+    configFile: 'generated',
+    domains: [{ id: 'ui', saved: { pinnedPages: [] }, effective: { pinnedPages: [] }, fields: [{ path: 'pinnedPages', effect: 'immediate' }], status: 'applied' }],
+    lastError: null,
+    profile: 'fixture',
+    runtime: 'native',
+    hostConfigFile: null,
+    ownerCredential: { configured: true, source: 'programmatic' },
+    baseDir: '/generated',
+    readOnly: false,
+    restartRequired: false,
+    description: 'Generated',
+    storage: { dataDir: '/generated', sqlitePath: '/generated/mote.sqlite', assetDir: '/generated/a', logDir: '/generated/l', kind: 'local-directory', source: null, mountPath: null, description: 'Generated' },
+  };
+  const plugins: PluginCenterView = {
+    revision: 1,
+    installation: { supported: true, runtime: 'service', restartRequired: false },
+    packages: [],
+    instances: [],
+    builds: [],
+    catalog: [],
+    sourceContributions: [],
+  };
+
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      if (path === '/api/plugins') return structuredClone(plugins);
+      if (path === '/api/plugin-builds') return [structuredClone(build)];
+      if (path === '/api/configuration') return structuredClone(config);
+      if (path.startsWith('/api/plugin-builds/') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        build = { ...build, revision: build.revision + 1, desired: body.selection, observed: body.selection ? 'active' : 'stopped' };
+        return structuredClone(build);
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  await act(async () => {
+    root.render(React.createElement(SkillsPage, { api, pages: webFeatures.pages() }));
+    await tick();
+    await tick();
+  });
+
+  const skillRow = container.querySelector<HTMLElement>(`[data-skill-id="build:${CLIMATE_MAP_BUILD_ID}"]`);
+  assert.ok(skillRow, 'SkillsPage renders Climate Map build row');
+  assert.match(skillRow.textContent!, /页面/);
+  assert.ok(skillRow.querySelector(`[data-page-id="${CLIMATE_MAP_PAGE_ID}"]`), 'enabled build shows pin toggle');
+
+  // Toggle build OFF -> pin toggle hides cleanly
+  const switches = skillRow.querySelectorAll<HTMLButtonElement>('[role=switch]');
+  const masterSwitch = switches[switches.length - 1]!;
+  await act(async () => { masterSwitch.click(); await tick(); await tick(); });
+
+  const updatedRow = container.querySelector<HTMLElement>(`[data-skill-id="build:${CLIMATE_MAP_BUILD_ID}"]`)!;
+  assert.equal(updatedRow.getAttribute('data-skill-state'), 'disabled');
+  assert.equal(updatedRow.querySelector(`[data-page-id="${CLIMATE_MAP_PAGE_ID}"]`), null, 'disabled build hides pin toggle');
+});

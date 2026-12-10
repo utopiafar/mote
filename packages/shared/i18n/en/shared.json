@@ -1196,5 +1196,7 @@
   "外部服务": "External services",
   "引用原文已删除，历史问答仍保留。": "The cited original was deleted. Your past questions and answers are preserved.",
   "清除筛选": "Clear filters",
-  "在线": "Online"
+  "在线": "Online",
+  "模型未配置，可先手动记录。": "No model configured; record manually.",
+  "气候地图": "Climate Map"
 }

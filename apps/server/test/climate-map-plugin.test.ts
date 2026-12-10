@@ -1,0 +1,383 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify from 'fastify';
+import { Context } from '@deepseek-ai/cordis';
+import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climate-map';
+import { buildApp } from '../src/app.js';
+import { conversationTurnsSchemaInstallation } from '../src/chat-storage-schema.js';
+import type { ConfigurationPlatformOptions } from '../src/config.js';
+import { EvidenceStore } from '../src/evidence-store.js';
+import { FeatureRoutes } from '../src/features/index.js';
+import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
+
+function fixtureConfig(directory: string): ConfigurationPlatformOptions {
+  return {
+    path: join(directory, 'mote.yaml'),
+    privateCredential: { token: 'generated-climate-token', tokenPath: 'fixture-only' },
+    initialDocument: {
+      version: 1,
+      revision: 0,
+      storage: { dataDir: directory, maxExportBytes: 1_000_000 },
+      server: { host: '127.0.0.1', port: 0, allowedOrigins: [] },
+      execution: { insightIntervalHours: 0 },
+      models: {
+        deployment: { model: '', apiKey: '', allowUnauthenticatedLocal: false, protocol: 'deepseek', reasoningEffort: 'high' },
+        embedding: { model: '', baseUrl: '', apiKey: '' },
+      },
+      diagnostics: { level: 'silent' },
+    },
+  };
+}
+
+test('climate-map plugin toggles on/off cleanly via PluginCenter without affecting core routes and persists across restart', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-climate-toggle-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const config = fixtureConfig(directory);
+  const headers = { authorization: `Bearer ${config.privateCredential!.token}`, 'x-mote-ingress-version': '2' };
+
+  const node = await buildApp(config, { backgroundWorker: false });
+  let closed = false;
+  t.after(async () => { if (!closed) await node.app.close(); });
+
+  // 1. Registered as a toggleable bundled build and active by default
+  const buildsRes = await node.app.inject({ url: '/api/plugin-builds', headers });
+  assert.equal(buildsRes.statusCode, 200);
+  const builds = buildsRes.json() as Array<{ id: string; packageId: string; desired: unknown; observed: string; revision: number; allowedActions: string[] }>;
+  const climateBuild = builds.find(b => b.id === CLIMATE_MAP_BUILD_ID);
+  assert.ok(climateBuild, 'bundled:climate-map build is registered');
+  assert.equal(climateBuild.packageId, CLIMATE_MAP_PLUGIN_ID);
+  assert.equal(climateBuild.observed, 'active');
+  assert.ok(climateBuild.allowedActions.includes('disable'));
+
+  // 2. Requires owner auth
+  assert.equal((await node.app.inject('/api/climate-map/month?year=2026&month=11')).statusCode, 401);
+
+  // 3. Active endpoints work and persist owner check-in
+  const putRes = await node.app.inject({
+    url: '/api/climate-map/day/2026-11-24',
+    method: 'PUT',
+    headers,
+    payload: { weather: 'flow', energy: 92, ownerNote: 'Generated clear flow note', timeZone: 'Asia/Shanghai' },
+  });
+  assert.equal(putRes.statusCode, 200, putRes.body);
+  assert.equal(putRes.json().weather, 'flow');
+  assert.equal(putRes.json().energy, 92);
+  assert.equal(putRes.json().source, 'owner');
+
+  const featBefore = (await node.app.inject({ url: '/api/features', headers })).json();
+  assert.ok(
+    featBefore.capabilities.some((c: { featureId: string; id: string; state: string }) =>
+      c.featureId === CLIMATE_MAP_PLUGIN_ID && c.id === 'http:GET:/api/climate-map/month' && c.state === 'active',
+    ),
+    '/api/features reports climate-map active when enabled',
+  );
+
+  // 4. Disable the plugin via standard /api/plugin-builds PATCH
+  const disableRes = await node.app.inject({
+    url: `/api/plugin-builds/${encodeURIComponent(CLIMATE_MAP_BUILD_ID)}`,
+    method: 'PATCH',
+    headers,
+    payload: { expectedRevision: climateBuild.revision, operationId: randomUUID(), selection: null },
+  });
+  assert.equal(disableRes.statusCode, 200, disableRes.body);
+  assert.equal(disableRes.json().observed, 'stopped');
+  assert.equal(disableRes.json().desired, null);
+
+  // 5. All climate-map routes return 503 immediately and /api/features flips to unavailable
+  for (const url of ['/api/climate-map/month?year=2026&month=11', '/api/climate-map/year?year=2026', '/api/climate-map/day/2026-11-24']) {
+    const res = await node.app.inject({ url, headers });
+    assert.equal(res.statusCode, 503, `${url} should return 503 while disabled`);
+    assert.equal(res.json().error, 'feature_unavailable');
+  }
+  const featDisabled = (await node.app.inject({ url: '/api/features', headers })).json();
+  assert.ok(
+    featDisabled.capabilities.every((c: { featureId: string; state: string }) =>
+      c.featureId !== CLIMATE_MAP_PLUGIN_ID || c.state === 'unavailable',
+    ),
+    '/api/features marks climate-map capabilities unavailable when disabled',
+  );
+
+  // 6. Core Mote routes remain completely unaffected
+  assert.equal((await node.app.inject({ url: '/api/health' })).statusCode, 200);
+  assert.equal((await node.app.inject({ url: '/api/status', headers })).statusCode, 200);
+  assert.equal((await node.app.inject({ url: '/api/sources', headers })).statusCode, 200);
+
+  // 7. Restart while disabled -> stays disabled, core unaffected
+  await node.app.close();
+  closed = true;
+
+  const restarted = await buildApp(config, { backgroundWorker: false });
+  t.after(async () => { await restarted.app.close(); });
+
+  assert.equal((await restarted.app.inject({ url: '/api/climate-map/month?year=2026&month=11', headers })).statusCode, 503);
+  assert.equal((await restarted.app.inject({ url: '/api/health' })).statusCode, 200);
+
+  // 8. Re-enable after restart -> routes recover and saved data is intact
+  const currentBuild = (await restarted.app.inject({ url: `/api/plugin-builds/${encodeURIComponent(CLIMATE_MAP_BUILD_ID)}`, headers })).json();
+  const enableRes = await restarted.app.inject({
+    url: `/api/plugin-builds/${encodeURIComponent(CLIMATE_MAP_BUILD_ID)}`,
+    method: 'PATCH',
+    headers,
+    payload: {
+      expectedRevision: currentBuild.revision,
+      operationId: randomUUID(),
+      selection: { packageId: CLIMATE_MAP_PLUGIN_ID, version: currentBuild.version, configurationRevision: 0 },
+    },
+  });
+  assert.equal(enableRes.statusCode, 200, enableRes.body);
+  assert.equal(enableRes.json().observed, 'active');
+
+  const dayAfter = await restarted.app.inject({ url: '/api/climate-map/day/2026-11-24?tz=Asia/Shanghai', headers });
+  assert.equal(dayAfter.statusCode, 200);
+  assert.equal(dayAfter.json().weather, 'flow');
+  assert.equal(dayAfter.json().ownerNote, 'Generated clear flow note');
+});
+
+test('climate-map analyzer uses model for days with evidence, keeps empty days honestly blank, and maps local timezone dates accurately', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-climate-analyzer-'));
+  const store = new EvidenceStore(directory);
+  const app = Fastify();
+  const root = new Context();
+  const routes = new FeatureRoutes(root, app);
+
+  let modelCalls = 0;
+  let configured = true;
+  const plugin = createClimateMapPlugin({
+    store,
+    owner: () => {},
+    isModelConfigured: () => configured,
+    analyzeDayModel: async ({ date, context }) => {
+      modelCalls++;
+      assert.ok(context.promptLines.length > 0, 'model only invoked when day has context');
+      return {
+        weather: 'bright',
+        keyword: '突破',
+        energy: 88,
+        pressure: 35,
+        summary: `Generated summary for ${date}`,
+        highlight: 'Generated milestone',
+        activityMix: { create: 70, collab: 10, life: 20, chores: 0 },
+        activities: [{ time: '01:15', category: 'create', title: 'Generated note work' }],
+      };
+    },
+  });
+
+  await routes.install(plugin.route);
+  await app.ready();
+  t.after(async () => {
+    plugin.close();
+    await routes.close();
+    await app.close();
+    await root.fiber.dispose();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  // Plugin starts inactive until PluginCenter enables it (failed startup cannot expose routes)
+  assert.equal((await app.inject('/api/climate-map/month?year=2026&month=12&tz=Asia/Shanghai')).statusCode, 503);
+  await plugin.build.enable();
+
+  // Insert a real capture at 2026-12-10T17:15:00.000Z -> local 2026-12-11 01:15 in Asia/Shanghai!
+  const capId = randomUUID();
+  const capTs = '2026-12-10T17:15:00.000Z';
+  store.db.prepare(
+    'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+  ).run(
+    capId,
+    'fixture-device',
+    capTs,
+    capTs,
+    JSON.stringify({ id: capId, source: 'note', appName: 'Notes', windowTitle: 'Late note', ocrText: 'Generated midnight note text', capturedAt: capTs, privacy: { collection: 'content' } }),
+    'fp-1',
+    null,
+    null,
+    'indexed',
+    capTs,
+  );
+
+  // Verify Asia/Shanghai date bucketing puts capture on 2026-12-11, NOT 2026-12-10
+  const dec10 = (await app.inject('/api/climate-map/day/2026-12-10?tz=Asia/Shanghai')).json();
+  const dec11 = (await app.inject('/api/climate-map/day/2026-12-11?tz=Asia/Shanghai')).json();
+  assert.equal(dec10.evidenceCount, 0);
+  assert.equal(dec11.evidenceCount, 1);
+  assert.equal(dec11.evidence[0].kind, 'note');
+  assert.equal(dec11.evidence[0].time, '01:15');
+
+  // Analyze empty day (2026-12-10) -> stays honestly blank, ZERO model calls!
+  const emptyAnalyze = (await app.inject({
+    url: '/api/climate-map/analyze',
+    method: 'POST',
+    payload: { date: '2026-12-10', timeZone: 'Asia/Shanghai' },
+  })).json();
+  assert.equal(modelCalls, 0);
+  assert.equal(emptyAnalyze.analyzed[0].weather, 'blank');
+  assert.equal(emptyAnalyze.analyzed[0].source, 'empty');
+
+  // Analyze day with real evidence (2026-12-11) -> calls model, saves inferred
+  const filledAnalyze = (await app.inject({
+    url: '/api/climate-map/analyze',
+    method: 'POST',
+    payload: { date: '2026-12-11', timeZone: 'Asia/Shanghai' },
+  })).json();
+  assert.equal(modelCalls, 1);
+  assert.equal(filledAnalyze.analyzed[0].weather, 'bright');
+  assert.equal(filledAnalyze.analyzed[0].source, 'inferred');
+
+  // Confirm inferred day -> promotes to owner
+  const confirmed = (await app.inject({
+    url: '/api/climate-map/day/2026-12-11/confirm?tz=Asia/Shanghai',
+    method: 'POST',
+  })).json();
+  assert.equal(confirmed.source, 'owner');
+
+  // Re-analyzing without force skips owner-confirmed day
+  const skippedRes = (await app.inject({
+    url: '/api/climate-map/analyze',
+    method: 'POST',
+    payload: { date: '2026-12-11', timeZone: 'Asia/Shanghai' },
+  })).json();
+  assert.equal(modelCalls, 1);
+  assert.deepEqual(skippedRes.skipped, ['2026-12-11']);
+
+  // Year projection returns 365 days with 2026-12-11 populated
+  const yearRes = (await app.inject('/api/climate-map/year?year=2026&tz=Asia/Shanghai')).json();
+  assert.equal(yearRes.days.length, 365);
+  assert.equal(yearRes.days.find((d: { date: string }) => d.date === '2026-12-11').weather, 'bright');
+
+  // Unconfigured model returns clean 409 without keyword guessing
+  configured = false;
+  const unconf = await app.inject({
+    url: '/api/climate-map/analyze',
+    method: 'POST',
+    payload: { date: '2026-12-11', force: true, timeZone: 'Asia/Shanghai' },
+  });
+  assert.equal(unconf.statusCode, 409);
+});
+
+test('climate-map store enforces privacy/currentness, recording transcripts, context_at window, memories toggle, chat dedupe and ownerNote retention', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-climate-rules-'));
+  const store = new EvidenceStore(directory);
+  t.after(() => {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const plugin = createClimateMapPlugin({
+    store,
+    owner: () => {},
+    isModelConfigured: () => false,
+  });
+  await plugin.build.enable();
+  t.after(() => plugin.close());
+
+  const insertCapture = (args: {
+    id?: string;
+    capturedAt: string;
+    contextAt?: string;
+    json: Record<string, unknown>;
+    mime?: string | null;
+  }) => {
+    const id = args.id ?? randomUUID();
+    store.db.prepare(
+      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+    ).run(
+      id,
+      'fixture-device',
+      args.capturedAt,
+      args.capturedAt,
+      JSON.stringify({ id, capturedAt: args.capturedAt, ...args.json }),
+      `fp-${id}`,
+      null,
+      args.mime ?? null,
+      'indexed',
+      args.contextAt ?? args.capturedAt,
+    );
+    return id;
+  };
+
+  // 1. Privacy-excluded capture must never be counted or returned
+  insertCapture({
+    capturedAt: '2026-12-05T04:00:00.000Z',
+    json: { source: 'note', windowTitle: 'Private excluded', ocrText: 'Secret excluded text', privacy: { collection: 'content', excluded: true } },
+  });
+
+  // 2. Tombstoned source capture must never be counted or returned
+  const tombstonedId = insertCapture({
+    capturedAt: '2026-12-05T04:05:00.000Z',
+    json: { source: 'note', windowTitle: 'Deleted note', ocrText: 'Deleted source body', privacy: { collection: 'content', excluded: false } },
+  });
+  store.db.prepare('INSERT INTO source_versions(source_id, external_id, revision, capture_id, hash) VALUES(?,?,?,?,?)')
+    .run('src-1', 'ext-1', 'r1', tombstonedId, 'hash-1');
+  store.db.prepare('INSERT INTO source_heads(source_id, external_id, capture_id, observed_at, deleted) VALUES(?,?,?,?,?)')
+    .run('src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', 1);
+
+  // 3. Recording transcript imported on Dec 12 with recordedAt/context_at on Dec 5
+  insertCapture({
+    capturedAt: '2026-12-12T03:00:00.000Z',
+    contextAt: '2026-12-05T05:00:00.000Z',
+    json: {
+      source: 'file',
+      windowTitle: 'Design sync recording',
+      ocrText: 'Discussed roadmap milestones',
+      privacy: { collection: 'content', excluded: false },
+      provenance: { document: { contentRole: 'transcript', recordedAt: '2026-12-05T05:00:00.000Z' } },
+    },
+  });
+
+  // 4. Duplicate chat capture + conversation_turns row sharing the same turn ID
+  const sharedTurnId = randomUUID();
+  insertCapture({
+    id: sharedTurnId,
+    capturedAt: '2026-12-05T06:00:00.000Z',
+    json: { source: 'message', appName: 'Mote', ocrText: 'Owner chat question once', privacy: { collection: 'content', excluded: false } },
+  });
+  conversationTurnsSchemaInstallation.install(store.db);
+  store.db.prepare('INSERT INTO conversations(id, title, created_at, updated_at, json) VALUES(?,?,?,?,?)')
+    .run('conv-1', 'Chat', '2026-12-05T06:00:00.000Z', '2026-12-05T06:00:00.000Z', JSON.stringify({ id: 'conv-1', title: 'Chat' }));
+  store.db.prepare('INSERT INTO conversation_turns(conversation_id, idx, id, json) VALUES(?,?,?,?)')
+    .run('conv-1', 1, sharedTurnId, JSON.stringify({ id: sharedTurnId, seq: 1, question: 'Owner chat question once', createdAt: '2026-12-05T06:00:00.000Z' }));
+
+  // 5. Memories: one published valid, one proposed, one stale, one superseded
+  const insertMemory = (status: string, extra: Record<string, unknown> = {}) => {
+    const id = randomUUID();
+    store.db.prepare('INSERT INTO memories(id, created_at, json) VALUES(?,?,?)')
+      .run(id, '2026-12-05T07:00:00.000Z', JSON.stringify({ id, title: `Mem ${status}`, statement: `Statement ${status}`, status, ...extra }));
+  };
+  insertMemory('published');
+  insertMemory('proposed');
+  insertMemory('stale');
+  insertMemory('published', { supersededBy: randomUUID() });
+
+  const allOn = { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true };
+  const ctxAll = plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOn);
+  // Expect exactly 3 items: recording transcript + deduplicated chat capture + 1 published valid memory
+  assert.equal(ctxAll.evidence.length, 3);
+  assert.equal(ctxAll.evidence.filter(e => e.kind === 'recording').length, 1);
+  assert.equal(ctxAll.evidence.filter(e => e.kind === 'chat').length, 1);
+  assert.equal(ctxAll.evidence.filter(e => e.kind === 'memory').length, 1);
+  assert.equal(plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOn).get('2026-12-05'), 3);
+  // Recording with context_at on Dec 5 must NOT show up on import day Dec 12
+  assert.equal(plugin.store.countEvidenceByDate('2026-12-12', '2026-12-12', 'Asia/Shanghai', allOn).get('2026-12-12') ?? 0, 0);
+
+  // Recordings toggle recognizes transcript (recordings ON + captures OFF includes it; recordings OFF + captures ON excludes it)
+  const recOnly = { notes: false, chat: false, calendar: false, recordings: true, captures: false, memories: false };
+  const capOnly = { notes: false, chat: false, calendar: false, recordings: false, captures: true, memories: false };
+  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', recOnly).evidence.length, 1);
+  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', capOnly).evidence.length, 0);
+
+  // Turning all source toggles off excludes memories too
+  const allOff = { notes: false, chat: false, calendar: false, recordings: false, captures: false, memories: false };
+  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOff).evidence.length, 0);
+  assert.equal(plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOff).get('2026-12-05') ?? 0, 0);
+
+  // Changing a day to blank preserves its existing ownerNote
+  plugin.store.upsertOwnerDay('2026-12-05', { weather: 'flow', ownerNote: 'Keep this personal note' }, 'Asia/Shanghai');
+  const cleared = plugin.store.upsertOwnerDay('2026-12-05', { weather: 'blank' }, 'Asia/Shanghai');
+  assert.equal(cleared.weather, 'blank');
+  assert.equal(cleared.ownerNote, 'Keep this personal note');
+});

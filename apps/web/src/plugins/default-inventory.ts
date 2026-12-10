@@ -38,6 +38,7 @@ export const defaultWebPluginSources: readonly DefaultWebPluginSource[] = [
   { packageId: 'mote.saved-record-views', exportName: 'savedRecordViews', load: () => import('./saved-record-views') },
   { packageId: 'mote.source-material-views', exportName: 'sourceMaterialViewsPlugin', load: () => import('./source-material') },
   { packageId: 'mote.owner-questions', exportName: 'ownerQuestions', load: () => import('./owner-questions') },
+  { packageId: 'mote.climate-map', exportName: 'climateMap', load: () => import('./climate-map/plugin') },
 ];
 
 export function pluginContributions(plugin: BuiltinWebPlugin): WebContribution[] {

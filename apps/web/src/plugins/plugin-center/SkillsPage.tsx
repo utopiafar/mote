@@ -126,10 +126,10 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     });
   });
   const buildRows:SkillRow[]=builds.filter(build=>!build.retired&&build.runtime==='host'&&Boolean(build.allowedActions?.includes('disable'))).map(build=>{
-    const buildPages=contributedPages(build.packageId),connector=build.id.startsWith('bundled:')||build.packageId.startsWith('mote.connector.');
+    const buildPages=contributedPages(build.packageId),connector=build.id.startsWith('bundled:')&&build.packageId.startsWith('mote.connector.');
     return {key:'build:'+build.id,name:build.name??build.id,
       enabled:Boolean(build.desired),failed:build.observed==='blocked',
-      contributions:contributionLabels(connector?1:0,buildPages.length,build.capabilities?.map(capability=>capability.id)??[],false),pages:[],build};
+      contributions:contributionLabels(connector?1:0,buildPages.length,build.capabilities?.map(capability=>capability.id)??[],false),pages:build.desired?buildPages:[],build};
   });
   const rows=[...buildRows,...packageRows];
   const normalized=query.trim().toLocaleLowerCase();
@@ -157,7 +157,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
             <strong>{row.name}</strong>
             {row.contributions.length>0&&<small>{row.contributions.join(' · ')}</small>}
             {row.failed&&<span className="badge muted">{moteText('加载失败')}</span>}
-            {row.pages.length>0&&<div className="skills-pins">{row.pages.map(page=><span className="skills-pin" key={page.id} data-page-id={page.id} data-pinned={pinned.includes(page.id)?'true':'false'}>{page.label!==row.name&&<span>{page.label??page.id}</span>}<span aria-hidden="true">{moteText('固定到侧栏')}</span><button type="button" role="switch" className="skills-switch" aria-checked={pinned.includes(page.id)} aria-label={(page.label??page.id)+' · '+moteText(pinned.includes(page.id)?'取消固定':'固定到侧栏')} disabled={Boolean(busy)||configuration.data===undefined} onClick={()=>void togglePin(page.id)}/></span>)}</div>}
+            {row.pages.length>0&&<div className="skills-pins">{row.pages.map(page=><span className="skills-pin" key={page.id} data-page-id={page.id} data-pinned={pinned.includes(page.id)?'true':'false'}>{page.label!==row.name&&<span>{page.label??page.id}</span>}<a className="text-button" href={'#/'+(page.route??page.id)}>{moteText('打开')}</a><span aria-hidden="true">{moteText('固定到侧栏')}</span><button type="button" role="switch" className="skills-switch" aria-checked={pinned.includes(page.id)} aria-label={(page.label??page.id)+' · '+moteText(pinned.includes(page.id)?'取消固定':'固定到侧栏')} disabled={Boolean(busy)||configuration.data===undefined} onClick={()=>void togglePin(page.id)}/></span>)}</div>}
           </div>
           <div className="skills-row-actions">
             {row.failed&&<button className="text-button" disabled={Boolean(busy)} onClick={row.build?()=>retryBuild(row.build!):retryPackage}><RefreshCw size={14}/>{moteText('重试')}</button>}
