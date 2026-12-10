@@ -1650,7 +1650,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const source=sources.getSource(pin.sourceId);if(args.deviceId&&source.deviceId!==args.deviceId)throw new StoreError('Source context is outside the selected scope',404);
         const contexts=this.sourceContexts,current=contexts.identity(pin.sourceId);
         if(!current||current.version!==pin.version||current.fingerprint!==pin.fingerprint)throw new ContextToolError('attribution_context_changed','The source description changed. Discover its current sourceContextRef and restart; do not combine versions.','correct_arguments');
-        return {attributionContext:{version:1,ownerRelation:'unknown',basis:'default',sourceContextDeclarations:[pin],sourceContextStatements:contexts.open([pin])}};
+        const ownerRelation=source.ownerRelation??'unknown',basis=source.ownerRelation?'owner_source' as const:'default' as const;
+        return {attributionContext:{version:1,ownerRelation,basis,sourceContextDeclarations:[pin],sourceContextStatements:contexts.open([pin])}};
       },
       // listItems applies calendar overlap / authored-time semantics; do not replace planned time with capture time.
       sourceItems:async (args:Parameters<NonNullable<ContextReader['sourceItems']>>[0]&Range)=>{const page=sources.listItems(args),scope={...args};

@@ -22,7 +22,7 @@ export function fileExportEntries(files:FileStore,id:string,maxBytes=64*1024*102
     const {reuse:_,...data}=JSON.parse(a.json);return {...a,data};
   });
   const artifacts=retained.filter(a=>a.current);
-  const raw=artifacts.find(a=>['transcript','text','image-text'].includes(a.kind)),dialogue=artifacts.find(a=>a.kind==='dialogue'),diarization=artifacts.find(a=>a.kind==='diarization'),corrected=artifacts.find(a=>a.kind==='corrected-dialogue');
+  const raw=artifacts.find(a=>['transcript','text','image-text'].includes(a.kind)),dialogue=artifacts.find(a=>a.kind==='dialogue'),refined=artifacts.find(a=>a.kind==='refined-dialogue'),diarization=artifacts.find(a=>a.kind==='diarization'),corrected=artifacts.find(a=>a.kind==='corrected-dialogue');
   if(!raw?.data.transcript)throw new StoreError('A current transcript is required for export',409);
   const selected=latestFileTranscript(files,id);
   const entries:{name:string;bytes:Buffer}[]=[];let total=0;
@@ -40,6 +40,9 @@ export function fileExportEntries(files:FileStore,id:string,maxBytes=64*1024*102
     add(moteText("带说话人_未校正完整记录.md"),markdown(dialogue.data.transcript,moteText("带说话人完整记录 · 未校正")));
     add(moteText("带说话人_未校正完整记录.csv"),csv(dialogue.data.transcript));
     add('dialogue.derived.json',JSON.stringify(dialogue.data.transcript,null,2));
+  }
+  if(refined){
+    add('dialogue.refined.json',JSON.stringify({transcript:refined.data.transcript,edits:refined.data.edits??[],gateDecision:refined.data.gateDecision},null,2));
   }
   if(corrected){
     add(moteText("带说话人_已确认校正记录.md"),markdown(corrected.data.transcript,moteText("已确认校正记录")));

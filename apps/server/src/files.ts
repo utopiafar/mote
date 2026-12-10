@@ -22,7 +22,7 @@ type UploadPart={part:number;hash:string;bytes:number};
 type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
 type Version={capture_id:string;source_id:string;external_id:string;revision:string;manifest:string;object_hash:string|null};
 type Chunk={id:string;capture_id:string;artifact_id:string;start_ms:number|null;end_ms:number|null;text:string;metadata?:string};
-const activeChunks="a.current=1 AND NOT EXISTS (SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1 AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))";
+const activeChunks="a.current=1 AND NOT EXISTS (SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1 AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (preferred.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))";
 const timestamp=()=>new Date().toISOString();
 const fileListSignature=(args:Range&{query?:string;mimePrefix?:string})=>sha256(JSON.stringify(['sourceId','sourceIds','deviceId','after','before','appId','source','collection','projectKey','repositoryKey','provider','sessionId','query','mimePrefix'].map(key=>args[key as keyof typeof args]??null)));
 
@@ -427,7 +427,7 @@ export class FileStore {
     const document=detail.item.document?{...detail.item.document}:undefined;
     if(reference&&document)delete document.fileIndex;
     const item=sourceItemSchema.parse({...detail.item,...(reference?{layer:'reference',text:''}:{}),...(document?{document}:{})});
-    const artifact=db.prepare(`SELECT a.json FROM file_artifacts a WHERE a.capture_id=? AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','corrected-dialogue') ORDER BY a.rowid DESC LIMIT 1`).get(id);
+    const artifact=db.prepare(`SELECT a.json FROM file_artifacts a WHERE a.capture_id=? AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY a.rowid DESC LIMIT 1`).get(id);
     const payload=artifact?JSON.parse(String(artifact.json)):undefined,transcript=payload?.transcript?transcriptSchema.parse(payload.transcript):undefined,job=detail.job;
     let extraction:FileCoverage;
     if(reference)extraction={status:'unsupported',reason:'Reference retention does not collect the file body.'};
@@ -534,7 +534,7 @@ export class FileStore {
   isCurrentEvidence(id:string):boolean {return this.currentFileEvidence(id,false);}
   private currentFileEvidence(id:string,allowPausedSource:boolean):boolean {
     if(!fileAttachmentAvailable(this.store,id,true))return false;
-    const prepare=()=>this.store.db.prepare(`SELECT c.id FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_heads h ON h.capture_id=c.capture_id JOIN file_versions v ON v.capture_id=c.capture_id WHERE c.id=? AND ${readableFileSql('c.capture_id',allowPausedSource)} AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','corrected-dialogue')`);
+    const prepare=()=>this.store.db.prepare(`SELECT c.id FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_heads h ON h.capture_id=c.capture_id JOIN file_versions v ON v.capture_id=c.capture_id WHERE c.id=? AND ${readableFileSql('c.capture_id',allowPausedSource)} AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')`);
     return Boolean((allowPausedSource?prepare():this.currentEvidenceStatement??=prepare()).get(id));
   }
   currentEvidenceIds(ids:readonly string[]):Set<string> {

@@ -194,9 +194,10 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     const original=store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(captureId) as {object_hash:string|null}|undefined;
     const attachments=listArchivedFilesForCapture(store,captureId);
     const chunkRows=store.db.prepare(`SELECT c.id,c.artifact_id,c.text,c.metadata,c.start_ms,c.end_ms,a.kind FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id
-      WHERE c.capture_id=? AND a.current=1 AND a.kind IN ('text','image-text','transcript','dialogue','corrected-dialogue')
+      WHERE c.capture_id=? AND a.current=1 AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')
       AND NOT EXISTS(SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1
         AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue')
+          OR (preferred.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue'))
           OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
       ORDER BY c.start_ms,c.ordinal,c.rowid`).all(captureId) as {id:string;artifact_id:string;text:string;metadata:string|null;start_ms:number|null;end_ms:number|null;kind:string}[];
     const confirmations=new Map([...new Set(chunkRows.map(row=>row.artifact_id))].map(id=>[id,readFileSpeakerAttributions(store,captureId,id)]));
@@ -226,7 +227,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
         if(selected)attachedFiles.push({fileId:id,record,file:selected});
       }
     }
-    const extraction=store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('text','image-text','transcript','dialogue','corrected-dialogue') ORDER BY rowid DESC LIMIT 1").get(captureId);
+    const extraction=store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY rowid DESC LIMIT 1").get(captureId);
     const extracted=extraction?JSON.parse(String(extraction.json)):undefined;
     return {image:imageMaterialProjection(store,captureId),extraction:extracted?coverageOf(extracted):undefined,
       ...(!chunkRows.length&&extracted?.transcript?.transcription?.notices?.length?{transcription:transcriptionEvidenceSchema.parse(extracted.transcript.transcription)}:{}),

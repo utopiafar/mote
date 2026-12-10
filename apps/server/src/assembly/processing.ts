@@ -36,6 +36,11 @@ import {createImageProcessingRoutes,createImageProcessingService,imageProcessing
 import type {FileAnalysis,FileProcessing,TranscriptionProvider} from '../file-processing.js';
 import type {PluginCenter} from '../plugin-center.js';
 import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection} from '../plugins/local-image-processing.js';
+import {HotwordService,registerBuiltinHotwordProviders} from '../hotwords.js';
+import {VoiceprintService} from '../voiceprints.js';
+import {createVoiceprintIdentityPlugin} from '../plugins/voiceprint-identity.js';
+import {createAuxiliaryAsrPlugin} from '../plugins/auxiliary-asr.js';
+import {TranscriptRefinementService} from '../transcript-refinement.js';
 
 export type AdmittedUsageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
@@ -195,19 +200,38 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     catch(error){meter.failed(error);throw error;}finally{await model?.close();}
   };
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
+  const voiceprints=new VoiceprintService(store);
+  const voiceprintPlugin=createVoiceprintIdentityPlugin(voiceprints);
+  const auxiliaryAsr=createAuxiliaryAsrPlugin(store);
+  let hotwords:HotwordService|undefined;
+  let refinement:TranscriptRefinementService|undefined;
   const processingServices=createProcessingServices({
     store,files,configService,diagnostics,executor,backendContext,materials,sourcePipelines,mediaAssets,mediaPreparation,
     ...(dependencies.transcriptionProvider?{transcriptionProvider:dependencies.transcriptionProvider}:{}),
     ...(dependencies.plugins?.length?{plugins:dependencies.plugins}:{}),
     media,modelAuthority:mediaModelAuthority,analyze:analyzeFile,analysisSnapshot:resolveFileModel,
     analysisRevision:()=>modelSettings.view().revision,semanticFingerprint,
+    hotwordsForFile:file=>hotwords?.selectForRecording({title:file.title,sourceId:file.sourceId})??[],
+    onDiarizationCommitted:event=>{
+      if(voiceprintPlugin.port.state().enabled&&event.diarization.embeddings?.length){
+        voiceprintPlugin.port.service.ingestDiarization({captureId:event.captureId,artifactId:event.artifactId,title:event.title,embeddings:event.diarization.embeddings});
+      }
+    },
+    refineTranscript:context=>refinement?refinement.refine(context):Promise.resolve(null),
   });
   resources.beforeClose(()=>processingServices.quiesce('shutdown'));
   resources.defer(()=>processingServices.close());
   await processingServices.prepare(foundation.hostScope);
+  const {workflows,processing}=processingServices;
+  hotwords=new HotwordService(store,processing.runtime.hotwords);
+  const disposeHotwordProviders=registerBuiltinHotwordProviders(processing.runtime.hotwords,store);
+  resources.defer(disposeHotwordProviders);
+  refinement=new TranscriptRefinementService(store,hotwords,auxiliaryAsr.port);
+  processing.onHotwordCaptured=entry=>{
+    hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
+  };
   processingServices.start();
   routes.add('mote.processing',app=>processingServices.routes(app));
-  const {workflows,processing}=processingServices;
   const imageRoutes=createImageProcessingRoutes({withMediaOwnerBatch,withMediaOwnerIntent});
   const imageService=createImageProcessingService({
     store,processing,executor,configService,materials,mediaAssets,media,modelAuthority:mediaModelAuthority,
@@ -221,7 +245,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   routes.add('mote.media',app=>imageRoutes.mount(app));
   routes.add('mote.storage',vaultStorageRoutes({archivedFiles,config:{dataDir:store.directory,maxExportBytes:configService.current(storageConfigDomain).maxExportBytes},diagnostics,files,indexer,store}));
   registerImageProcessingServiceForAssembly(imageService,processing);
-  return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:imageService});
+  return Object.freeze({workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,imageProcessingService:imageService,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement});
 }
 
 export interface PerceptionAssemblyDependencies {

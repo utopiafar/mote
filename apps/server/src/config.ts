@@ -84,6 +84,7 @@ export const mediaConfigSchema = z.object({
   dockerWorkers:z.array(z.enum(['ocr','asr'])).max(2).refine(value=>new Set(value).size===value.length).default([]),
   modelDirectory: line().default(''), ocrEndpoint: endpoint().default(DEFAULT_MEDIA_OCR_ENDPOINT), asrEndpoint: endpoint().default(DEFAULT_MEDIA_ASR_ENDPOINT),
   workerToken: line(8192).default(''), python: line(4096, 1).default('python3'), ocrPort: port.default(9010), asrPort: port.default(9009),
+  asrKeepWarm: z.boolean().default(false),
   localImageEndpoint: endpoint().refine(value => {
     try { return Boolean(value) && loopback(new URL(value).hostname); } catch { return false; }
   }, 'Local image processing requires loopback').default(DEFAULT_MEDIA_LOCAL_IMAGE_ENDPOINT),

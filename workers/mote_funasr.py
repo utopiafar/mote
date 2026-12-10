@@ -24,8 +24,10 @@ from urllib.parse import urlencode
 import wave
 
 import mote_asr_contract as contract
+import mote_diarization as diarization_algo
 import mote_qwen_asr as qwen_asr
-from mote_audio import (file_sha256, frame_interval, normalize, offline_process,
+from mote_audio import (apply_conditional_linear_gain, file_sha256, frame_interval,
+                        inspect_audio_preflight, normalize, offline_process,
                         read_pcm, speaker_previews)
 
 # Full, untrimmed PCM; independent VAD regions are never concatenated. Nano's
@@ -96,9 +98,36 @@ _VERIFIED_MODELS = {}
 _INLINE_HASH_LIMIT = 16 * 1024 * 1024
 
 
-def verify_models(dialogue_directory, qwen=False):
-    """Verify required model files exist with matching sizes (allowing symlinks; hashing only small files or uncached entries)."""
+def _stat_signature(root, qwen=False):
+    root = Path(root)
+    signature = []
+    for role in contract.QWEN_MODEL_IDS if qwen else contract.MODEL_IDS:
+        manifest = component_manifest(role, qwen)
+        for item in manifest['files']:
+            path = root / role / item['name']
+            try:
+                info = path.stat()
+                if not path.is_file() or info.st_size != item['size']:
+                    raise EngineError('model_missing')
+            except OSError as error:
+                raise EngineError('model_missing') from error
+            signature.append((str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino))
+    return tuple(signature)
+
+
+def verify_models(dialogue_directory, qwen=False, verified_receipt=None):
+    """Verify required model files exist with matching sizes (allowing symlinks; hashing only small files or uncached entries).
+
+    When a parent worker supplies a startup-verified receipt whose per-file stat tuple
+    matches identically, skip re-hashing while still failing closed on any change.
+    """
     root = Path(dialogue_directory)
+    if isinstance(verified_receipt, dict) and verified_receipt.get('signature') and verified_receipt.get('models'):
+        try:
+            if _stat_signature(root, qwen) == tuple(verified_receipt['signature']):
+                return copy.deepcopy(verified_receipt['models'])
+        except EngineError:
+            pass
     models = {}
     sig_parts = []
     for role in contract.QWEN_MODEL_IDS if qwen else contract.MODEL_IDS:
@@ -151,13 +180,17 @@ def inspect_dependencies(qwen=False):
 
 class SdkRuntime:
     """Lazy local components; backend selection is explicit and never falls back."""
-    def __init__(self, backend, threads):
+    def __init__(self, backend, threads, *, keep_warm=False):
         offline_process()
         if sys.version_info < (3, 11):
             raise EngineError('component_missing')
         for name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'NUMBA_NUM_THREADS'):
             os.environ[name] = str(threads)
         self.qwen = backend == 'mps'
+        self.keep_warm = bool(keep_warm)
+        self.preflight_enabled = True
+        self.use_cosine_ahc = True
+        self._warm_components = {}
         self.settings_fingerprint = hashlib.sha256(contract.serialize({
             'vadMs': SETTINGS['maxSegmentMs'], 'vadFrameMs': SETTINGS['vadFrameMs'], 'segmentBufferMs': SETTINGS['segmentBufferMs'],
             'speakerWindowFrames': SETTINGS['speakerWindowFrames'], 'speakerShiftFrames': SETTINGS['speakerShiftFrames'],
@@ -210,14 +243,43 @@ class SdkRuntime:
 
     @contextmanager
     def component(self, role, directory):
+        resolved_dir = str(Path(directory).resolve())
+        warm_cache = getattr(self, '_warm_components', None)
+        keep_warm = bool(getattr(self, 'keep_warm', False)) and warm_cache is not None
         if self.qwen and role in ('asr', 'aligner'):
+            if keep_warm:
+                key = (role, resolved_dir)
+                if key not in warm_cache:
+                    start = time.monotonic()
+                    model = self.load_mlx(Path(resolved_dir), strict=True)
+                    self.mx.synchronize()
+                    self.model_load_ms += (time.monotonic() - start) * 1000
+                    warm_cache[key] = model
+                yield warm_cache[key]
+                return
             with self.mlx_component(directory) as model:
                 try:
                     yield model
                 finally:
                     del model
             return
-        options = {'model': str(Path(directory).resolve()), 'device': self.backend,
+        if keep_warm and role != 'asr':
+            key = (role, resolved_dir)
+            if key not in warm_cache:
+                options = {'model': resolved_dir, 'device': self.backend,
+                           'ncpu': self.threads, 'batch_size': 1, 'disable_update': True,
+                           'disable_pbar': True, 'trust_remote_code': False}
+                if role == 'vad':
+                    options['max_single_segment_time'] = SETTINGS['maxSegmentMs']
+                start = time.monotonic()
+                loaded = self.auto_model(**options)
+                self.model_load_ms = getattr(self, 'model_load_ms', 0) + (time.monotonic() - start) * 1000
+                if loaded.kwargs['device'] != self.backend:
+                    raise EngineError('worker_not_ready')
+                warm_cache[key] = loaded
+            yield warm_cache[key]
+            return
+        options = {'model': resolved_dir, 'device': self.backend,
                    'ncpu': self.threads, 'batch_size': 1, 'disable_update': True,
                    'disable_pbar': True, 'trust_remote_code': False}
         if role == 'asr':
@@ -279,6 +341,24 @@ class SdkRuntime:
         return self.torch.from_numpy(samples)
 
     def cluster(self, embeddings, plan):
+        if getattr(self, 'use_cosine_ahc', False):
+            init = plan.get('init') or {}
+            call = plan.get('call') or {}
+            cls_name = plan.get('class')
+            if cls_name == 'empty' or not embeddings:
+                return []
+            exact_spks = call.get('oracle_num') or call.get('num_clusters')
+            min_spks = int(init.get('min_num_spks', 1))
+            max_spks = int(init.get('max_num_spks', diarization_algo.DEFAULT_UNKNOWN_MAX_SPKS))
+            if cls_name == 'ClusterBackend':
+                max_spks = min(max_spks, diarization_algo.DEFAULT_UNKNOWN_MAX_SPKS)
+            return diarization_algo.cluster_embeddings_cosine_ahc(
+                embeddings,
+                dist_threshold=diarization_algo.DEFAULT_AHC_DIST_THRESHOLD,
+                min_spks=min_spks,
+                max_spks=max_spks,
+                exact_spks=int(exact_spks) if exact_spks is not None else None,
+            )
         from funasr.models.campplus import cluster_backend
         array = self.np.concatenate(embeddings, axis=0)
         cls = getattr(cluster_backend, plan['class'])
@@ -291,6 +371,18 @@ class SdkRuntime:
         return embedding
 
     def close(self):
+        warm_cache = getattr(self, '_warm_components', None)
+        if warm_cache:
+            for item in warm_cache.values():
+                for name in ('model', 'vad_model', 'punc_model', 'spk_model', 'cb_model'):
+                    if hasattr(item, name):
+                        setattr(item, name, None)
+            warm_cache.clear()
+            if getattr(self, 'mx', None) is not None:
+                try:
+                    self.mx.synchronize()
+                finally:
+                    self.mx.clear_cache()
         self.release()
 
 
@@ -440,25 +532,40 @@ def ctc_sentences(chunk, punctuated, first, last):
 
 def recognize_pcm(request, source, identity, pcm, root, runtime, cancelled):
     frames = len(pcm) // 2
+    preflight_enabled = bool(getattr(runtime, 'preflight_enabled', False))
+    preflight = inspect_audio_preflight(pcm) if preflight_enabled else None
     if frames == 0:
-        return contract.recognize_to_checkpoint(request, source, identity, {'value': []}, {'text': ''}, [], 'vad')
+        quality = ({'classification': 'digital_silence', 'peakDb': -120.0, 'rmsDb': -120.0,
+                    'appliedGainDb': 0.0, 'speechRatio': 0.0} if preflight_enabled else None)
+        return contract.recognize_to_checkpoint(request, source, identity, {'value': []}, {'text': ''}, [], 'vad', audio_quality=quality)
+    if preflight_enabled and preflight['classification'] == 'digital_silence':
+        quality = {'classification': 'digital_silence', 'peakDb': preflight['peakDb'],
+                   'rmsDb': preflight['rmsDb'], 'appliedGainDb': 0.0, 'speechRatio': 0.0}
+        return contract.recognize_to_checkpoint(request, source, identity, {'value': []}, {'text': ''}, [], 'vad', audio_quality=quality)
+    infer_pcm = pcm
+    if preflight_enabled:
+        infer_pcm, preflight = apply_conditional_linear_gain(pcm, preflight)
     with runtime.component('vad', root / 'vad') as model:
-        vad = one_result(model.generate(input=runtime.waveform(pcm), cache={}, is_final=True,
+        vad = one_result(model.generate(input=runtime.waveform(infer_pcm), cache={}, is_final=True,
                                         merge_vad=False, fs=16000))
     check_cancelled(cancelled)
     if type(vad.get('value')) is not list:
         raise EngineError('inference_failed')
     if len(vad['value']) > contract.LIMITS['vad']:
         raise EngineError('output_limit')
-    vad = {**vad, 'value': recognition_regions(vad['value'], frames)}
+    regions = recognition_regions(vad['value'], frames)
+    if preflight_enabled and regions:
+        regions = diarization_algo.merge_vad_regions(regions, max_segment_ms=28000, max_gap_ms=1200)
+    vad = {**vad, 'value': regions}
     intervals = [frame_interval(start, end, frames) for start, end in vad['value']]
     qwen = 'aligner' in identity['models']
+    hotwords = request.get('hotwords')
     chunks, completed_regions = [], []
     if intervals:
         with runtime.component('asr', root / 'asr') as model:
             def decode(samples):
                 if qwen:
-                    output, limit = qwen_asr.generate(model, runtime.waveform(samples).numpy())
+                    output, limit = qwen_asr.generate(model, runtime.waveform(samples).numpy(), hotwords=hotwords)
                     if output.generation_tokens >= limit:
                         raise DecoderOutputLimit()
                     languages = [output.language] if isinstance(output.language, str) else output.language
@@ -467,13 +574,27 @@ def recognize_pcm(request, source, identity, pcm, root, runtime, cancelled):
                 return {'text': result.get('text'), **({'timestamps': copy.deepcopy(result['timestamps'])}
                                                       if 'timestamps' in result else {})}
 
-            for first, last, chunk in recognize_intervals(pcm, intervals, decode, cancelled):
+            for first, last, chunk in recognize_intervals(infer_pcm, intervals, decode, cancelled):
                 completed_regions.append([first/16, last/16])
                 chunks.append(chunk)
             del model
     vad = {**vad, 'value': completed_regions}
+    audio_quality = None
+    if preflight_enabled and preflight is not None:
+        voiced_ms = sum(max(0.0, end - start) for start, end in completed_regions)
+        duration_ms = max(1.0, frames / 16.0)
+        speech_ratio = round(min(1.0, voiced_ms / duration_ms), 4)
+        has_text = any(chunk.get('text', '').strip() for chunk in chunks)
+        classification = preflight['classification'] if has_text else 'no_valid_speech'
+        audio_quality = {
+            'classification': classification,
+            'peakDb': preflight['peakDb'],
+            'rmsDb': preflight['rmsDb'],
+            'appliedGainDb': preflight.get('appliedGainDb', 0.0),
+            'speechRatio': speech_ratio,
+        }
     if qwen:
-        return align_qwen(request, source, identity, pcm, root, runtime, cancelled, vad, chunks)
+        return align_qwen(request, source, identity, infer_pcm, root, runtime, cancelled, vad, chunks, audio_quality=audio_quality)
     # Keep the Nano text verbatim in recognitionChunks. Punctuation is a local
     # model stage, not deduplication or correction. No forced token timestamps.
     sentences, punctuated = [], []
@@ -504,10 +625,10 @@ def recognize_pcm(request, source, identity, pcm, root, runtime, cancelled):
                     raise EngineError('output_limit')
     check_cancelled(cancelled)
     return contract.recognize_to_checkpoint(request, source, identity, vad,
-        {'text': '\n'.join(punctuated), 'sentence_info': sentences}, chunks, 'vad')
+        {'text': '\n'.join(punctuated), 'sentence_info': sentences}, chunks, 'vad', audio_quality=audio_quality)
 
 
-def align_qwen(request, source, identity, pcm, root, runtime, cancelled, vad, chunks):
+def align_qwen(request, source, identity, pcm, root, runtime, cancelled, vad, chunks, audio_quality=None):
     sentences, recognized = [], []
     if any(chunk['text'].strip() for chunk in chunks):
         with runtime.component('aligner', root / 'aligner') as model:
@@ -532,7 +653,7 @@ def align_qwen(request, source, identity, pcm, root, runtime, cancelled, vad, ch
             del model
     check_cancelled(cancelled)
     return contract.recognize_to_checkpoint(request, source, identity, vad,
-        {'text': '\n'.join(recognized), 'sentence_info': sentences}, chunks, 'vad')
+        {'text': '\n'.join(recognized), 'sentence_info': sentences}, chunks, 'vad', audio_quality=audio_quality)
 
 
 def speaker_windows(vad, pcm):
@@ -586,19 +707,34 @@ def acoustic_segments(windows, labels):
 
 
 def assign_sentences(cp, rows):
-    """Observed spans use total overlap; coarse mixed VAD has no single owner."""
+    """Observed spans use total overlap; zero-duration tokens use point containment.
+
+    ForcedAligner frequently emits point tokens (`startMs == endMs`). Point
+    containment (`startMs <= t <= endMs`, preferring interior `t < endMs`) keeps
+    them bound to their acoustic speaker instead of dropping them to unknown.
+    """
     native = []
     for sentence in cp['sentences']:
-        overlaps = {}
-        for row in rows:
-            duration = max(0, min(sentence['endMs'], row['endMs']) - max(sentence['startMs'], row['startMs']))
-            if duration > 0:
-                label = row['speaker']
-                overlaps[label] = overlaps.get(label, 0) + duration
-        label = max(overlaps, key=overlaps.get) if overlaps else None
-        if sentence.get('precision') == 'vad' and len({speaker for speaker in overlaps if speaker is not None}) > 1:
-            label = None  # Coarse mixed-speaker text has no observed finer attribution.
-        native.append({'text': sentence['text'], 'start': sentence['startMs'], 'end': sentence['endMs'], 'spk': label})
+        start_ms, end_ms = sentence['startMs'], sentence['endMs']
+        if end_ms > start_ms:
+            overlaps = {}
+            for row in rows:
+                duration = max(0, min(end_ms, row['endMs']) - max(start_ms, row['startMs']))
+                if duration > 0:
+                    label = row['speaker']
+                    overlaps[label] = overlaps.get(label, 0) + duration
+            label = max(overlaps, key=overlaps.get) if overlaps else None
+            if sentence.get('precision') == 'vad' and len({speaker for speaker in overlaps if speaker is not None}) > 1:
+                label = None  # Coarse mixed-speaker text has no observed finer attribution.
+        else:
+            t = start_ms
+            interior = [row for row in rows if row['speaker'] is not None and row['startMs'] <= t < row['endMs']]
+            if interior:
+                label = max(interior, key=lambda r: r['endMs'] - r['startMs'])['speaker']
+            else:
+                boundary = [row for row in rows if row['speaker'] is not None and row['startMs'] <= t <= row['endMs']]
+                label = max(boundary, key=lambda r: r['endMs'] - r['startMs'])['speaker'] if boundary else None
+        native.append({'text': sentence['text'], 'start': start_ms, 'end': end_ms, 'spk': label})
     return native
 
 
@@ -629,15 +765,21 @@ def diarize_pcm(request, source, identity, pcm, root, runtime, normalized, cance
         # These intervals already use exact PCM milliseconds. The SDK seconds
         # adapter is only for native SDK seconds: a gratuitous round trip can
         # push a valid fractional final frame beyond the recording duration.
+        numeric_embeddings = embeddings and not isinstance(embeddings[0], (str, bytes))
+        cluster_embeddings = (diarization_algo.compute_cluster_embeddings(windows, labels, embeddings)
+                              if numeric_embeddings else [])
         result = {'timeUnit': 'ms', 'speakers': options, 'assignments': [s['spk'] for s in native],
                   'segments': rows, 'samples': speaker_previews(normalized, rows)}
+        if cluster_embeddings:
+            result['embeddings'] = cluster_embeddings
         contract.validate_diarization(result, cp)
         return result
     return contract.diarize_from_checkpoint(request, source, identity, cam, cancelled)
 
 
 def run_audio(request, original, dialogue_directory, *, backend, threads, timeout=600,
-              cancelled=lambda: False, metrics=None, started_at=None, runtime_factory=SdkRuntime):
+              cancelled=lambda: False, metrics=None, started_at=None, runtime_factory=SdkRuntime,
+              verified_receipt=None, shared_runtime=None):
     """Return the frozen serializer's UTF-8 JSON; never return partial success.
 
     `started_at` is monotonic time taken by ASR-02 BEFORE spawning this child.
@@ -647,7 +789,7 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
     are a benchmark or a substitute for the later real-model platform acceptance.
     """
     begin = time.monotonic() if started_at is None else started_at
-    timings, runtime = {}, None
+    timings, runtime, owns_runtime = {}, None, shared_runtime is None
     try:
         try:
             request = contract.parse_request(request)
@@ -680,10 +822,14 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
                 raise EngineError('contract_mismatch')
             timings['normalizationMs'] = (time.monotonic()-start)*1000
             start = time.monotonic()
-            models = verify_models(dialogue_directory, True) if backend == 'mps' else verify_models(dialogue_directory)
+            qwen = backend == 'mps'
+            if verified_receipt is not None:
+                models = verify_models(dialogue_directory, qwen, verified_receipt=verified_receipt)
+            else:
+                models = verify_models(dialogue_directory, True) if qwen else verify_models(dialogue_directory)
             timings['assetVerificationMs'] = (time.monotonic()-start)*1000
             start = time.monotonic()
-            runtime = runtime_factory(backend, threads)
+            runtime = shared_runtime if shared_runtime is not None else runtime_factory(backend, threads)
             identity = {'sdkVersion': contract.SDK_VERSION,
                         **copy.deepcopy(contract.PINS), 'settingsFingerprint': getattr(runtime, 'settings_fingerprint', SETTINGS_FINGERPRINT),
                         'models': models, 'dependencies': runtime.versions, 'backend': backend, 'threads': threads}
@@ -719,7 +865,7 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
     finally:
         start = time.monotonic()
         try:
-            if runtime is not None:
+            if runtime is not None and owns_runtime:
                 runtime.close()
         finally:
             timings['releaseMs'] = (time.monotonic()-start)*1000

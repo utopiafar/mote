@@ -13,7 +13,7 @@ import {readDialogueCleanup} from './file-dialogue.js';
 
 export function latestFileTranscript(files:FileStore,id:string){
   files.version(id);
-  const row=files.store.db.prepare("SELECT id,kind,json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('corrected-dialogue','dialogue','transcript','text','image-text') ORDER BY CASE kind WHEN 'corrected-dialogue' THEN 0 WHEN 'dialogue' THEN 1 ELSE 2 END,created_at DESC,rowid DESC LIMIT 1").get(id) as {id:string;kind:string;json:string}|undefined;
+  const row=files.store.db.prepare("SELECT id,kind,json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('corrected-dialogue','refined-dialogue','dialogue','transcript','text','image-text') ORDER BY CASE kind WHEN 'corrected-dialogue' THEN 0 WHEN 'refined-dialogue' THEN 1 WHEN 'dialogue' THEN 2 ELSE 3 END,created_at DESC,rowid DESC LIMIT 1").get(id) as {id:string;kind:string;json:string}|undefined;
   if(!row)throw new StoreError('File transcript is not ready',409);
   const data=JSON.parse(row.json);
   if(!data.transcript)throw new StoreError('File artifact requires a structured transcript before review',409);
@@ -125,8 +125,8 @@ export class FileReviews {
     }
     return this.publish(id,current,kind,payload,transcript,reviewId);
   }
-  correct(id:string,raw:unknown){
-    const input=z.object({artifactId:z.string().uuid(),chunkId:z.string().uuid(),originalText:z.string().min(1).max(8000),correctedText:z.string().min(1).max(8000)}).strict().parse(raw);
+  correct(id:string,raw:unknown,onCaptureHotword?:(entry:{term:string;alias?:string})=>void){
+    const input=z.object({artifactId:z.string().uuid(),chunkId:z.string().uuid(),originalText:z.string().min(1).max(8000),correctedText:z.string().min(1).max(8000),captureHotword:z.object({term:z.string().trim().min(2).max(48),alias:z.string().trim().min(2).max(48).optional()}).strict().optional()}).strict().parse(raw);
     const current=latestFileTranscript(this.files,id);
     if(current.artifactId!==input.artifactId)throw new StoreError('Transcript changed; reload before correcting',409);
     const chunks=this.files.store.db.prepare('SELECT id,text FROM file_chunks WHERE capture_id=? AND artifact_id=? ORDER BY start_ms,ordinal,rowid').all(id,input.artifactId) as {id:string;text:string}[];
@@ -135,7 +135,11 @@ export class FileReviews {
     if(input.originalText===input.correctedText)return {status:'unchanged',artifactId:current.artifactId};
     const transcript=structuredClone(current.transcript);
     transcript.segments[index].text=input.correctedText;delete transcript.segments[index].words;delete transcript.uncorrected;
-    return this.publish(id,current,'corrected-dialogue',{transcript:transcriptSchema.parse(transcript),confirmed:true,inputArtifact:current.artifactId,inputProcessingVersion:current.processingVersion,correction:{kind:'manual',chunkId:input.chunkId,originalText:input.originalText,correctedText:input.correctedText}},transcript);
+    const published=this.publish(id,current,'corrected-dialogue',{transcript:transcriptSchema.parse(transcript),confirmed:true,inputArtifact:current.artifactId,inputProcessingVersion:current.processingVersion,correction:{kind:'manual',chunkId:input.chunkId,originalText:input.originalText,correctedText:input.correctedText}},transcript);
+    if(input.captureHotword&&onCaptureHotword){
+      try{onCaptureHotword(input.captureHotword);}catch{/* Hotword capture never invalidates saved human correction. */}
+    }
+    return published;
   }
   private publish(id:string,current:ReturnType<typeof latestFileTranscript>,kind:string,payload:unknown,transcript?:Transcript,reviewId?:string){
     const db=this.files.store.db;

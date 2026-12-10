@@ -29,7 +29,10 @@ type NameScope={api:Api;id:string;diarizationId?:string;dialogueId?:string};
 type Props={api:Api;id:string;artifacts:any[];onChanged:()=>Promise<void>;initialSection?:'review'|'speakers';onClose?:()=>void;initialSpeaker?:string;speakerDraft?:Record<string,string>;onSpeakerDraft?:(value:Record<string,string>)=>void;speakers?:string[]};
 export function FileReview({api,id,artifacts,onChanged,initialSection,onClose,initialSpeaker,speakerDraft,onSpeakerDraft,speakers=[]}:Props){
  const [reviewState,setReviews]=useState<{api:Api;id:string;dialogueId?:string;items:any[]}>(),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[selected,setSelected]=useState<Record<string,boolean>>({}),[replacements,setReplacements]=useState<Record<string,string>>({}),[localNames,setLocalNames]=useState<NameScope&{values:Record<string,string>}>(),[sample,setSample]=useState<{api:Api;id:string;artifactId:string;speaker:string;sequence:number}>();
- const diarization=artifacts.find(a=>a.kind==='diarization'),dialogue=artifacts.find(a=>a.kind==='corrected-dialogue')??artifacts.find(a=>a.kind==='dialogue'),nameArtifact=artifacts.find(a=>a.kind==='speaker-names'),savedNames:Record<string,string>=nameArtifact?.inputArtifact===dialogue?.id?nameArtifact?.names??{}:{},names:Record<string,string>=speakerDraft??(localNames?.api===api&&localNames.id===id&&localNames.diarizationId===diarization?.id&&localNames.dialogueId===dialogue?.id?localNames.values:savedNames),formId=useId();
+ const diarization=artifacts.find(a=>a.kind==='diarization'),dialogue=artifacts.find(a=>a.kind==='corrected-dialogue')??artifacts.find(a=>a.kind==='refined-dialogue')??artifacts.find(a=>a.kind==='dialogue'),nameArtifact=artifacts.find(a=>a.kind==='speaker-names'),savedNames:Record<string,string>=nameArtifact?.inputArtifact===dialogue?.id?nameArtifact?.names??{}:{},names:Record<string,string>=speakerDraft??(localNames?.api===api&&localNames.id===id&&localNames.diarizationId===diarization?.id&&localNames.dialogueId===dialogue?.id?localNames.values:savedNames),formId=useId();
+ const hasVoiceprintEmbeddings=Boolean(diarization?.embeddings?.length||diarization?.output?.payload?.diarization?.embeddings?.length);
+ const [propagateGlobal,setPropagateGlobal]=useState(hasVoiceprintEmbeddings);
+ useEffect(()=>{setPropagateGlobal(hasVoiceprintEmbeddings);},[api,id,diarization?.id,hasVoiceprintEmbeddings]);
  const nameScope:NameScope={api,id,diarizationId:diarization?.id,dialogueId:dialogue?.id};
  const reviews=reviewState?.api===api&&reviewState.id===id&&reviewState.dialogueId===dialogue?.id?reviewState.items:[],selectedSample=sample?.api===api&&sample.id===id&&sample.artifactId===diarization?.id?sample:undefined;
  const visit=useRef({api,id,diarization:diarization?.id,dialogue:dialogue?.id,section:initialSection}),request=useRef<AbortController|null>(null),alive=useRef(true),focusName=useRef<HTMLInputElement>(null);
@@ -55,13 +58,19 @@ export function FileReview({api,id,artifacts,onChanged,initialSection,onClose,in
   if(!dialogue)return;
   const savedNames=Object.fromEntries(Object.entries(names).map(([key,value])=>[key,value.trim()]).filter(([,value])=>value));
   await api.request('/api/files/'+id+'/speakers',{method:'POST',body:JSON.stringify({artifactId:dialogue.id,names:savedNames}),signal});
+  if(propagateGlobal&&diarization?.id){
+   for(const [speakerLabel,name] of Object.entries(savedNames)){
+    try{await api.request('/api/voiceprints/assign',{method:'POST',body:JSON.stringify({captureId:id,artifactId:diarization.id,speakerLabel,name,propagateGlobal:true}),signal});}catch{/* Voiceprint sample optional if diarization lacked embeddings. */}
+   }
+  }
   if(!isCurrent())return;setLocalNames({...nameScope,values:savedNames});onSpeakerDraft?.(savedNames);await onChanged();if(isCurrent()){setMessage(moteText('说话人名称已保存。'));onClose?.();}
  });
  const legacyEstimate=diarization?.estimate?.method==='bounded-silhouette-v1'&&diarization.modelProvenance?.embedding==='wespeaker-zh'&&!diarization.engine?.startsWith('CAM++');
  const speakerEditor=diarization&&<form id={formId} className="recording-speakers-form" onSubmit={event=>{event.preventDefault();if(dialogue)void saveNames();}}>
-  <p>{moteText('试听后填写名称，仅用于当前录音。')}</p>
+  <p>{moteText('试听后填写名称。')}</p>
   <SpeakerSample api={api} id={id} artifactId={diarization.id} speaker={selectedSample?.speaker} selection={selectedSample?.sequence??0}/>
   {speakerLabels.map(label=><div className="recording-speaker-row" key={label}><div><strong>{recordingSpeaker(label,true)}</strong><button type="button" className="text-button" disabled={!diarization.samples?.some((s:any)=>s.speaker===label)} onClick={()=>setSample(value=>({api,id,artifactId:diarization.id,speaker:label,sequence:(value?.sequence??0)+1}))}><Play size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('试听片段')}</button>{!diarization.samples?.some((s:any)=>s.speaker===label)&&<small>{moteText('暂无可试听片段')}</small>}</div><label>{moteText('名称（选填）')}<input ref={label===initialSpeaker?focusName:undefined} data-recording-name={label} maxLength={100} placeholder={moteText('保留匿名也可以')} value={names[label]??''} disabled={busy} onChange={event=>{const next={...names,[label]:event.target.value};setLocalNames({...nameScope,values:next});onSpeakerDraft?.(next);}}/></label></div>)}
+  <label><input type="checkbox" checked={propagateGlobal} disabled={busy} onChange={event=>setPropagateGlobal(event.target.checked)}/>{moteText('同步识别其他录音同名声纹')}</label>
   {diarization.engine&&<p>{moteText('声纹模型')} · {diarization.engine}</p>}
   {(diarization.declaredRange||legacyEstimate||diarization.warnings?.length>0)&&<details className="recording-speaker-quality"><summary>{moteText('声学候选与版本')}</summary>{diarization.declaredRange&&<p>{moteText('声明范围：{0}–{1}；模型输出 {2} 个匿名标签，需试听确认。',diarization.declaredRange.min,diarization.declaredRange.max,diarization.observedSpeakers)}</p>}{legacyEstimate&&<><p>{moteText('候选评分是轮廓系数，不是概率或身份置信度。')}</p><pre>{JSON.stringify({model:diarization.modelProvenance,selectedClusters:diarization.estimate.selectedClusters,scoreGap:diarization.estimate.scoreGap,candidates:diarization.estimate.candidates.map(({segments,...candidate}:any)=>({...candidate,segments:segments.length}))},null,2)}</pre></>}{diarization.warnings?.map((warning:string,index:number)=><p key={index}>{moteText(warning)}</p>)}</details>}
   {!(initialSection==='speakers'&&onClose)&&<button className="button primary" disabled={busy||!dialogue}>{moteText('确认说话人名称')}</button>}

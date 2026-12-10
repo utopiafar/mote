@@ -12,6 +12,7 @@ import {MediaPreparation} from '../../MediaPreparation';
 import {LocalImageSettings} from './LocalImageSettings';
 import {PerceptionSettings} from './PerceptionSettings';
 import {FileProcessingSettings} from '../../FileProcessingSettings';
+import {AudioEnhancementSettings} from '../../AudioEnhancementSettings';
 import {useProcessingRelatedPages} from './ProcessingRelatedPages';
 import {processingProfileLabel,type FileSettingsView} from '../../processing-settings-view';
 import { Loading } from '../../Loading';
@@ -107,6 +108,7 @@ export function MaterialProcessing({api,kind,onDetailChange}:{api:Api;kind:Kind;
    <div className="model-save-footer"><span>{moteText('保存后续处理设置，原件继续保留')}</span><button className="button primary" disabled={busy||!current.dirty}>{moteText('保存设置')}</button></div>
   </fieldset></form>
   {(runtime||requestedPreparation==='ocr'||requestedPreparation==='dialogue')&&<section className="managed-runtime" data-advanced-preparation={kind==='images'?'ocr':'dialogue'} tabIndex={-1}><h2>{moteText('中心本机处理')}</h2><MediaPreparation api={api} role={kind==='images'?'ocr':'dialogue'} title={moteText(kind==='images'?'图片文字识别':'录音转写与说话人分离')}/><details><summary>{moteText('高级连接配置')}</summary><button className="text-button" disabled={!profile?.serviceId} onClick={()=>{if(profile?.serviceId)related.openService(profile.serviceId);}}>{moteText('自定义本机处理服务')}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></button></details></section>}
+  {kind==='audio'&&<AudioEnhancementSettings api={api}/>}
   {kind==='images'&&<div data-advanced-preparation="local-image" tabIndex={-1}><LocalImageSettings api={api} control={{instanceId:'local-image',selection:{packageId:'mote.local-image-processing',version:'1.0.0',configurationRevision:0},statePath:'/api/local-image-processing'}} modelName="InternVL3-14B-4bit" copy={{
    title:moteText('本地图片解析'),scope:moteText('新图由本地 InternVL3-14B-4bit 解析，失败等待恢复。其他模块沿用各自模型。'),
    preparationNote:moteText('安装模型不会启用本地识图或改变处理设置。'),disabled:moteText('关闭后沿用图片模型，原图和已有结果保留。'),

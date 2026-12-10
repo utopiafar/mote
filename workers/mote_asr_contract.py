@@ -49,7 +49,8 @@ QWEN_MODEL_IDS = {'asr': 'mlx-community/Qwen3-ASR-1.7B-8bit',
 LIMITS = {'wireBytes': 32*1024*1024, 'checkpointBytes': 16*1024*1024,
           'textBytes': 4*1024*1024, 'durationMs': 86_400_000,
           'vad': 50_000, 'sentences': 50_000, 'acousticSegments': 100_000,
-          'samples': 16, 'sampleBytes': 768*1024}
+          'samples': 16, 'sampleBytes': 768*1024, 'hotwords': 30, 'hotwordBytes': 128,
+          'embeddings': 64, 'embeddingDimMin': 64, 'embeddingDimMax': 512}
 FAILURES = {'model_missing': ('blocked', 'not_started'),
             'component_missing': ('blocked', 'not_started'),
             'worker_not_ready': ('blocked', 'not_started'),
@@ -169,8 +170,29 @@ def timeline(segments, duration, positive=False, disjoint=False):
         last_start, last_end = start, end
 
 
+def validate_hotwords(hotwords):
+    array(hotwords, LIMITS['hotwords'])
+    for item in hotwords:
+        text(item, LIMITS['hotwordBytes'], True)
+
+
+def validate_audio_quality(quality):
+    obj(quality, ['classification', 'peakDb', 'rmsDb', 'appliedGainDb', 'speechRatio'])
+    require(quality['classification'] in ('digital_silence', 'no_valid_speech', 'low_volume_speech', 'normal_speech'),
+            'Invalid audio quality classification')
+    number(quality['peakDb'], -140.0, 20.0)
+    number(quality['rmsDb'], -140.0, 20.0)
+    number(quality['appliedGainDb'], 0.0, 36.0)
+    number(quality['speechRatio'], 0.0, 1.0)
+
+
 def validate_checkpoint(cp, expected=None):
-    obj(cp, ['protocol', 'kind', 'timeUnit', 'complete', 'source', 'identity', 'text', 'vad', 'sentences', 'recognitionChunks'])
+    expected_keys = ['protocol', 'kind', 'timeUnit', 'complete', 'source', 'identity', 'text', 'vad', 'sentences', 'recognitionChunks']
+    if type(cp) is dict and 'audioQuality' in cp:
+        expected_keys.append('audioQuality')
+    obj(cp, expected_keys)
+    if 'audioQuality' in cp:
+        validate_audio_quality(cp['audioQuality'])
     require(cp['protocol'] == PROTOCOL and cp['kind'] == 'recognition'
             and cp['timeUnit'] == 'ms' and cp['complete'] is True, 'Incomplete or unsupported checkpoint')
     validate_source(cp['source'])
@@ -257,19 +279,25 @@ def read_checkpoint(archive, expected=None):
 def parse_request(value):
     request = loads(value)
     require(type(request) is dict and request.get('operation') in ('recognize', 'diarize'), 'Unknown operation')
-    obj(request, ['protocol', 'operation', 'audioSha256', 'maxAudioMs', 'identity']
-        + (['checkpoint', 'speakers'] if request['operation'] == 'diarize' else []))
+    allowed = ['protocol', 'operation', 'audioSha256', 'maxAudioMs', 'identity']
+    if request['operation'] == 'diarize':
+        allowed += ['checkpoint', 'speakers']
+    elif 'hotwords' in request:
+        allowed += ['hotwords']
+    obj(request, allowed)
     require(request['protocol'] == PROTOCOL, 'Unsupported protocol')
     digest(request['audioSha256'])
     number(request['maxAudioMs'], 1)
     validate_identity(request['identity'])
+    if 'hotwords' in request:
+        validate_hotwords(request['hotwords'])
     if request['operation'] == 'diarize':
         validate_speakers(request['speakers'])
         read_checkpoint(request['checkpoint'], request)
     return request
 
 
-def checkpoint_from_sdk(source, identity, vad_result, sdk_result, recognized_chunks, precision):
+def checkpoint_from_sdk(source, identity, vad_result, sdk_result, recognized_chunks, precision, audio_quality=None):
     """Adapter for the restored AutoModel sentence boundary, not Nano token dicts.
 
     The engine supplies its captured FSMN `value` from the SAME recognition run.
@@ -307,11 +335,16 @@ def checkpoint_from_sdk(source, identity, vad_result, sdk_result, recognized_chu
         vad.append({'startMs': item[0], 'endMs': item[1]})
     cp = {'protocol': PROTOCOL, 'kind': 'recognition', 'timeUnit': 'ms', 'complete': True,
           'source': source, 'identity': identity, 'text': sdk_result['text'], 'vad': vad, 'sentences': sentences, 'recognitionChunks': chunks}
+    if audio_quality is not None:
+        cp['audioQuality'] = audio_quality
     return validate_checkpoint(cp)
 
 
 def validate_diarization(result, cp):
-    obj(result, ['timeUnit', 'speakers', 'assignments', 'segments', 'samples'])
+    expected_keys = ['timeUnit', 'speakers', 'assignments', 'segments', 'samples']
+    if type(result) is dict and 'embeddings' in result:
+        expected_keys.append('embeddings')
+    obj(result, expected_keys)
     require(result['timeUnit'] == 'ms', 'Explicit milliseconds required')
     validate_speakers(result['speakers'])
     array(result['assignments'], LIMITS['sentences'])
@@ -340,6 +373,20 @@ def validate_diarization(result, cp):
         raw = base64.b64decode(sample['wavBase64'], validate=True)
         require(len(raw) <= LIMITS['sampleBytes'] and base64.b64encode(raw).decode() == sample['wavBase64']
                 and raw[:4] == b'RIFF' and raw[8:12] == b'WAVE', 'Invalid bounded WAV preview')
+    if 'embeddings' in result:
+        array(result['embeddings'], LIMITS['embeddings'])
+        seen_emb = set()
+        for entry in result['embeddings']:
+            obj(entry, ['speaker', 'durationMs', 'windowCount', 'vector'])
+            number(entry['speaker'], 0, 99999, True)
+            require(entry['speaker'] in labels and entry['speaker'] not in seen_emb, 'Invalid speaker embedding')
+            seen_emb.add(entry['speaker'])
+            number(entry['durationMs'], 0, LIMITS['durationMs'])
+            number(entry['windowCount'], 1, LIMITS['acousticSegments'], True)
+            vec = entry['vector']
+            require(type(vec) is list and LIMITS['embeddingDimMin'] <= len(vec) <= LIMITS['embeddingDimMax'], 'Invalid embedding dimension')
+            for value in vec:
+                number(value, -10.0, 10.0)
 
 
 def acoustic_evidence(segments):
@@ -356,9 +403,12 @@ def acoustic_evidence(segments):
         if label not in index:
             return False
         starts, ends = index[label]
-        search = bisect.bisect_left if sentence['endMs'] > sentence['startMs'] else bisect.bisect_right
+        zero_len = sentence['endMs'] == sentence['startMs']
+        search = bisect.bisect_right if zero_len else bisect.bisect_left
         position = search(starts, sentence['endMs'])-1
-        return position >= 0 and ends[position] > sentence['startMs']
+        if position < 0:
+            return False
+        return ends[position] >= sentence['startMs'] if zero_len else ends[position] > sentence['startMs']
     return present
 
 
@@ -387,10 +437,10 @@ def parse_response(value, expected=None):
     return response
 
 
-def recognize_to_checkpoint(request, source, actual_identity, vad_result, sdk_result, recognized_chunks, precision='sentence'):
+def recognize_to_checkpoint(request, source, actual_identity, vad_result, sdk_result, recognized_chunks, precision='sentence', audio_quality=None):
     request = parse_request(request)
     require(request['operation'] == 'recognize', 'Recognition request required')
-    cp = checkpoint_from_sdk(source, actual_identity, vad_result, sdk_result, recognized_chunks, precision)
+    cp = checkpoint_from_sdk(source, actual_identity, vad_result, sdk_result, recognized_chunks, precision, audio_quality=audio_quality)
     validate_checkpoint(cp, request)
     return serialize({'protocol': PROTOCOL, 'operation': 'recognize', 'status': 'succeeded', 'checkpoint': archive_checkpoint(cp)})
 

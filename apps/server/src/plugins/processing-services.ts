@@ -44,6 +44,9 @@ export interface ProcessingServicesDependencies {
   readonly analysisSnapshot:(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
   readonly analysisRevision:()=>number;
   readonly semanticFingerprint:()=>string;
+  readonly hotwordsForFile?:NonNullable<ConstructorParameters<typeof FileProcessing>[4]>['hotwordsForFile'];
+  readonly onDiarizationCommitted?:NonNullable<ConstructorParameters<typeof FileProcessing>[4]>['onDiarizationCommitted'];
+  readonly refineTranscript?:NonNullable<ConstructorParameters<typeof FileProcessing>[4]>['refineTranscript'];
   /** Additional activation-owned processor contributions; built-ins remain the default. */
   readonly contributions?:readonly FileProcessorContribution[];
   /** Defaults to the previous file-work poll interval. */
@@ -163,6 +166,9 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
           analysisRevision:dependencies.analysisRevision,diagnostics:dependencies.diagnostics,contextProcessors:workflows.registry,
           mediaAssets:dependencies.mediaAssets,mediaPreparation:dependencies.mediaPreparation,media:dependencies.media,
           contextForEvidence:record=>dependencies.materials.contextForEvidence(record),
+          ...(dependencies.hotwordsForFile?{hotwordsForFile:dependencies.hotwordsForFile}:{}),
+          ...(dependencies.onDiarizationCommitted?{onDiarizationCommitted:dependencies.onDiarizationCommitted}:{}),
+          ...(dependencies.refineTranscript?{refineTranscript:dependencies.refineTranscript}:{}),
         });
         installContributions();
         scope.defer(removeContributions);

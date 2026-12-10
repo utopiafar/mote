@@ -4,6 +4,11 @@ import {AssistantWorkbench} from './assistant-workbench.js';
 import {registerAssistantMatterRoutes} from './assistant-matter-routes.js';
 import {AssistantCards} from './assistant-cards.js';
 import {AssistantFollowup} from './assistant-followup.js';
+import {resolveDefaultTimeZone} from './timezone-resolution.js';
+import {registerHotwordRoutes} from './hotwords.js';
+import {registerVoiceprintRoutes} from './voiceprints.js';
+import {registerRefinementRoutes} from './transcript-refinement.js';
+import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
 import {queryModelBudget} from './query-model-budget.js';
 import {codexContextCapacity} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
@@ -55,7 +60,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
-import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
+import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
 import { ConnectionError,Connections,type ConnectionCredential } from './connections.js';
@@ -474,8 +479,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.beforeClose(()=>setMaterialConsumerTick(undefined));
   // Fastify/Pino request and Error serializers may contain raw URLs, bodies or SDK text.
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
-  const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
+  const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
+  pluginCenter.registerBuild(voiceprintPlugin.build);
+  pluginCenter.registerBuild(auxiliaryAsr.build);
   const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
   const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,materialMemoryWork,input=>modelAuthorizationHost.capture(input));
@@ -760,7 +767,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         ?(()=>{const contextWindow=budget.contextWindowSource==='conservative'?Math.max(budget.contextWindow,131_072):budget.contextWindow;return {contextWindow,maxOutputTokens:budget.maxTokens};})()
         :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
     return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
-  },()=>configService.current(notificationsConfigDomain).timeZone);
+  },()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}));
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
@@ -841,6 +848,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
+  const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
+  registerHotwordRoutes(app,hotwords,ownerAudioGuard);
+  registerVoiceprintRoutes(app,voiceprints,ownerAudioGuard);
+  registerRefinementRoutes(app,refinement,ownerAudioGuard);
+  registerAuxiliaryAsrRoutes(app,auxiliaryAsr.port,ownerAudioGuard);
   app.get('/api/local-image-processing',async request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);return localImages.state();});
   routes.add('mote.media',(app:FastifyInstance,scope)=>{mediaPreparationFeature({connections,credential,mediaRange,store,mediaPreparation:()=>mediaPreparation}).mount(app,scope!);mediaModelsFeature({mediaAssets,media,runtimeStatus:async role=>{const {runtimeReady,missingDependencies}=await mediaPreparation.status(role);return {runtimeReady,...(missingDependencies?{missingDependencies}:{})};}}).mount(app,scope!);});
   prepareSourceFeatureRoutes({

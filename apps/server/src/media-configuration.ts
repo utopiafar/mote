@@ -17,6 +17,7 @@ export interface MediaConfiguration extends MediaRuntimeSettings {
   python: string;
   ocrPort: number;
   asrPort: number;
+  asrKeepWarm?: boolean;
   localImagePort?: number;
 }
 export const DEFAULT_MEDIA_OCR_ENDPOINT = 'http://127.0.0.1:9010/ocr';

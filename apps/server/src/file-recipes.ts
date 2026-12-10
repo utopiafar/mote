@@ -11,7 +11,7 @@ export interface FileOutputType extends ComponentRef {
   /** Native payload is retained; projection supplies validated, located evidence. */
   parse(value:unknown):unknown;
   project(value:unknown):Transcript;
-  kind:'text'|'image-text'|'transcript'|'dialogue';
+  kind:'text'|'image-text'|'transcript'|'dialogue'|'refined-dialogue';
 }
 export class FileOutputRegistry {
   private entries=new Map<string,FileOutputType>();
