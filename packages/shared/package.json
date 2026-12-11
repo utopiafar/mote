@@ -95,6 +95,24 @@
       "require": "./dist/climate-map.js",
       "default": "./dist/climate-map.js"
     },
+    "./browsing-footprint": {
+      "types": "./dist/browsing-footprint.d.ts",
+      "import": "./dist/browsing-footprint.js",
+      "require": "./dist/browsing-footprint.js",
+      "default": "./dist/browsing-footprint.js"
+    },
+    "./spending-ledger": {
+      "types": "./dist/spending-ledger.d.ts",
+      "import": "./dist/spending-ledger.js",
+      "require": "./dist/spending-ledger.js",
+      "default": "./dist/spending-ledger.js"
+    },
+    "./time-allocation": {
+      "types": "./dist/time-allocation.d.ts",
+      "import": "./dist/time-allocation.js",
+      "require": "./dist/time-allocation.js",
+      "default": "./dist/time-allocation.js"
+    },
     "./execution": {
       "types": "./dist/execution.d.ts",
       "import": "./dist/execution.js",

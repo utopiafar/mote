@@ -87,6 +87,10 @@ import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {createClimateMapPlugin} from './plugins/climate-map/index.js';
+import {createBrowsingFootprintPlugin} from './plugins/browsing-footprint/index.js';
+import {createSpendingLedgerPlugin} from './plugins/spending-ledger/index.js';
+import {createTimeAllocationPlugin} from './plugins/time-allocation/index.js';
+import {FactStreamReader} from './fact-stream.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
 import { modelConfiguration } from './model-configuration.js';
@@ -789,14 +793,50 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>featureRoutes.close());
   // Optional bundled feature plugins register before startBuilds() so persisted
   // on/off selections take effect before routes open, without touching core domains.
+  const pluginOwner=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);};
+  const pluginQueryAgent=(pluginId:string)=>(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
+    modelAuthorizationHost.manual(
+      `plugin:${pluginId}:${randomUUID()}`,
+      late.availableModelConnections(),
+      signal=>query.queryAgent({...input,signal},operation,moduleId),
+      input.signal,
+    );
+  const factStream=new FactStreamReader(store);
   const climateMapPlugin=createClimateMapPlugin({
     store,
-    owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);},
+    owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
-    queryAgent:(input,operation,moduleId)=>query.queryAgent(input,operation,moduleId),
+    queryAgent:pluginQueryAgent('mote.climate-map'),
   });
   pluginCenter.registerBundledPlugin(climateMapPlugin.build);
   routes.add(climateMapPlugin.id,climateMapPlugin.route);
+  const browsingFootprintPlugin=createBrowsingFootprintPlugin({
+    store,
+    facts:factStream,
+    owner:pluginOwner,
+    isModelConfigured:()=>agent.configured,
+    queryAgent:pluginQueryAgent('mote.browsing-footprint'),
+  });
+  pluginCenter.registerBundledPlugin(browsingFootprintPlugin.build);
+  routes.add(browsingFootprintPlugin.id,browsingFootprintPlugin.route);
+  const spendingLedgerPlugin=createSpendingLedgerPlugin({
+    store,
+    facts:factStream,
+    owner:pluginOwner,
+    isModelConfigured:()=>agent.configured,
+    queryAgent:pluginQueryAgent('mote.spending-ledger'),
+  });
+  pluginCenter.registerBundledPlugin(spendingLedgerPlugin.build);
+  routes.add(spendingLedgerPlugin.id,spendingLedgerPlugin.route);
+  const timeAllocationPlugin=createTimeAllocationPlugin({
+    store,
+    facts:factStream,
+    owner:pluginOwner,
+    isModelConfigured:()=>agent.configured,
+    queryAgent:pluginQueryAgent('mote.time-allocation'),
+  });
+  pluginCenter.registerBundledPlugin(timeAllocationPlugin.build);
+  routes.add(timeAllocationPlugin.id,timeAllocationPlugin.route);
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();

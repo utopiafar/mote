@@ -1198,5 +1198,10 @@
   "清除筛选": "Effacer les filtres",
   "在线": "En ligne",
   "模型未配置，可先手动记录。": "Aucun modèle configuré ; enregistrez manuellement.",
-  "气候地图": "Carte climatique"
+  "气候地图": "Carte climatique",
+  "浏览足迹": "Empreinte de navigation",
+  "消费账本": "Journal des dépenses",
+  "时间分配": "Répartition du temps",
+  "模型未配置，可先手动记账。": "Aucun modèle configuré ; saisissez manuellement.",
+  "模型未配置，当前展示实测时长。": "Aucun modèle configuré ; durées mesurées affichées."
 }

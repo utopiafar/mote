@@ -1198,5 +1198,10 @@
   "清除筛选": "Filter zurücksetzen",
   "在线": "Online",
   "模型未配置，可先手动记录。": "Kein Modell konfiguriert; manuell erfassen.",
-  "气候地图": "Klimakarte"
+  "气候地图": "Klimakarte",
+  "浏览足迹": "Surf-Verlauf",
+  "消费账本": "Ausgabenbuch",
+  "时间分配": "Zeitverteilung",
+  "模型未配置，可先手动记账。": "Kein Modell konfiguriert; Einträge manuell erfassen.",
+  "模型未配置，当前展示实测时长。": "Kein Modell konfiguriert; gemessene Dauer wird angezeigt."
 }
