@@ -1184,7 +1184,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // A ready field body is the entire authorized visible-window input, while
     // the source document remains partial. Do not grant whole-material reads
     // or change query coverage merely to admit this bounded Memory input.
-    const readyPageBody=operation==='memory'&&['mote.ui-page-object','mote.capture-event'].includes(material.kind)&&
+    const readyPageBody=operation==='memory'&&['mote.ui-page-object','mote.capture-event','mote.activity-window'].includes(material.kind)&&
       material.coverage.state==='partial'&&material.coverage.reason==='visible_window'&&
       required?.length===1&&['source-body','daily-events'].includes(required[0]);
     const phase=planning||readyPageBody?'complete':required&&material.coverage.state==='pending'?'partial':material.coverage.state;

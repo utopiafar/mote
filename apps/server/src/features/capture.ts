@@ -1,5 +1,5 @@
 import {evidenceDeletionForAssembly} from '../plugins/evidence-deletion.js';
-import {capturePolicyForPlatform,capturePolicySchema,captureSchema,defaultCapturePolicy,rangeSchema} from '@mote/shared';
+import {capturePolicyForPlatform,capturePolicySchema,captureSchema,defaultCapturePolicy,rangeSchema,sourceSchema} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {assertExternalCaptures,assertCaptureAttachments} from '../capture-admission.js';
@@ -8,6 +8,7 @@ import {capturePolicyConfigDomain} from '../config.js';
 import type {ConfigService} from '../config-service.js';
 import {safeError,type ServerDiagnostics} from '../diagnostics.js';
 import type {EvidenceReader} from '../evidence-reader.js';
+import {FactStreamReader} from '../fact-stream.js';
 import type {FileStore} from '../files.js';
 import type {ConnectionCredential,Connections} from '../connections.js';
 import type {IngressService} from '../ingress.js';
@@ -36,6 +37,22 @@ const capturePolicyUpdateSchema=z.object({
 }).strict();
 const capturePolicyResetSchema=z.object({
   revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+}).strict();
+const factStreamQuerySchema=z.object({
+  after:z.string().max(64).datetime({offset:true}).optional(),
+  before:z.string().max(64).datetime({offset:true}).optional(),
+  deviceId:z.string().min(1).max(128).optional(),
+  platform:z.string().min(1).max(32).optional(),
+  sources:z.string().max(300).optional(),
+  appId:z.string().min(1).max(300).optional(),
+  limit:z.coerce.number().int().min(1).max(2000).optional(),
+}).strict();
+const factWindowsQuerySchema=z.object({
+  after:z.string().max(64).datetime({offset:true}).optional(),
+  before:z.string().max(64).datetime({offset:true}).optional(),
+  deviceId:z.string().min(1).max(128).optional(),
+  windowMinutes:z.coerce.number().int().min(5).max(120).optional(),
+  limit:z.coerce.number().int().min(1).max(2000).optional(),
 }).strict();
 
 /** capture: owns its transport, data and command contributions. */
@@ -106,5 +123,17 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
     });
     app.delete('/api/captures/:id',async req=>deletion.delete((req.params as {id:string}).id));
     app.get('/api/activity',async req=>store.activity(rangeSchema.parse(req.query)));
+    const factReader=new FactStreamReader(store);
+    app.get('/api/facts/stream',async req=>{
+      requireOwner(req);
+      const q=factStreamQuerySchema.parse(req.query);
+      const sources=q.sources?q.sources.split(',').map(s=>s.trim()).filter(Boolean).map(s=>sourceSchema.parse(s)):undefined;
+      return {items:factReader.query({after:q.after,before:q.before,deviceId:q.deviceId,platform:q.platform,sources,appIds:q.appId?[q.appId]:undefined,limit:q.limit})};
+    });
+    app.get('/api/facts/windows',async req=>{
+      requireOwner(req);
+      const q=factWindowsQuerySchema.parse(req.query);
+      return {windows:factReader.windows({after:q.after,before:q.before,deviceId:q.deviceId,windowMinutes:q.windowMinutes,limit:q.limit})};
+    });
   }});
 }
