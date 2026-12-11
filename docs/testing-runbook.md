@@ -84,7 +84,7 @@ When you need to see the UI, set `MOTE_TEST_SHOW_UI=1` explicitly, for example:
 MOTE_TEST_SHOW_UI=1 npm run test:ui -w @mote/desktop
 ```
 
-The switch applies only to the test process: it shows fixture windows and allows native prompts, while existing generated dialog/browser responses keep their per-test behavior. An automated agent that needs foreground UI, system authorization or manual steps first explains why and what it affects; when the user explicitly asks to see the UI, do it directly. Hidden mode cannot replace checks that must run in the foreground, such as native focus, menus and system authorization; report those separately as not run.
+The switch applies only to the test process: it shows fixture windows and allows native prompts, while existing generated dialog/browser responses keep their per-test behavior. Hidden mode cannot replace checks that must run in the foreground, such as native focus, menus and system authorization; use `MOTE_TEST_SHOW_UI=1` when foreground inspection is needed and report foreground-only checks separately when skipped.
 
 ## Android emulator
 

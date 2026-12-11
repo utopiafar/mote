@@ -30,7 +30,7 @@ npm run dev
 
 ## TypeScript 检查与构建
 
-`npm ci` 后直接运行 `npm run typecheck`，或选择 workspace，例如 `npm run typecheck -w @mote/server`，无需先运行 `build:libs`。根 solution 与 workspace 命令使用 [TypeScript project references](https://www.typescriptlang.org/docs/handbook/project-references.html)，先生成缺失或变更的库声明，再检查消费者；依赖出错会停止下游项目。根检查和 Web 检查也运行现有 architecture 守护，包括 `browser-no-node`。
+`npm ci` 后直接运行 `npm run typecheck`，或选择 workspace，例如 `npm run typecheck -w @mote/server`，无需先运行 `build:libs`。根 solution 与 workspace 命令使用 [TypeScript project references](https://www.typescriptlang.org/docs/handbook/project-references.html)，先生成缺失或变更的库声明，再检查消费者；依赖出错会停止下游项目。
 
 引用关系对应实际包导入：
 
@@ -67,21 +67,17 @@ dev、test、prod 使用独立配置、令牌、数据库和 App profile。测�
 
 ## 格式与升级的阶段
 
-当前MVP只维护一个线协议和存储格式；未明确要求时不增加迁移、旧格式读取或双写。不兼容时拒绝打开并保留旧数据，不自动清空。未来面向长期使用，需要提供保留资料的升级办法；不能把MVP例外写成永久产品承诺。
+保持协议与存储格式简洁，不堆砌无依据的兼容层；改动可能影响已有本地库的持久化表或配置时，按需补充轻量保数据升级，绝不静默清空旧数据。
 
 ## 修改与协作
 
-- 自行决定实现细节，复用现有术语、组件、SDK 和任务基础，按实际需求迭代接口与实现。
+- 自行决定实现、布局与重构细节。
 - 类型检查自动构建引用库；只需要库运行产物时可运行 `npm run build:libs`，共用输出目录的构建应串行安排。
 - 新增 `moteText` 源文案时补齐六份目标语言目录，再运行 `node scripts/sync-i18n.mjs` 与 `npm run check:i18n`。
-- 跨模块工作尽早接通一条最短真实路径，使用真实入口和生产者／消费者；独立模块才适合分工，同一模块不并行重复实现。
-- 对外行为、接口、开发命令或有效约束变化时，同次更新现行文档及中英文版本；内部重构不额外制造文档任务。
 
 ## 验证与交付
 
-在已有授权范围内自行决定实现与交付方式，不设置统一的任务阶段。
-
-按[验证规范](testing.zh-CN.md)选择最小有效检查。PR 说明行为变化、实际运行或复用的检查、未验证范围；完整日志保存在 CI 或忽略目录。不新增每任务报告、验收台账或重复说明。
+按[验证规范](testing.zh-CN.md)依改动风险自主选择验证范围，并在交付时说明实际运行的检查与未验证范围。
 
 操作参考：[测试规则](testing.zh-CN.md)、[CI](ci.md)、[后台UI与模拟器](testing-runbook.md)、[插件](plugin-development.md)、[多语言](internationalization.md)、[发布](releasing.md)。
 

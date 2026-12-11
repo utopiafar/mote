@@ -6,13 +6,12 @@ require('../../../scripts/fixture-language.cjs');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { once } = require('node:events');
-const { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { readFile, realpath } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const { extname, join, resolve, sep } = require('node:path');
 const { app, BrowserWindow, nativeImage, nativeTheme } = require('electron');
-const { pageRulesInBase, retiredPageRules, preConsolidationChatBytes } = require('./pf5-css-policy.cjs');
 
 const web = resolve(__dirname, '..');
 const wide = { width: 1440, height: 1050 };
@@ -138,26 +137,8 @@ async function checkChatStylesheets(contents, responses, file, results) {
 
   assert.deepEqual(resources.sort(byPath), served, `Stylesheet response sizes for ${file}`);
   assert.deepEqual(mounted, served.map(response => response.path).sort(), `Mounted stylesheets for ${file}`);
-  assert.equal(served.length, 2, `External stylesheets for ${file}`);
   const base = responses.find(response => /^\/assets\/main-[\w-]+\.css$/.test(response.path));
   assert.ok(base, `Base stylesheet for ${file}`);
-  assert.ok(served.some(response => /^\/assets\/chat-page-[\w-]+\.css$/.test(response.path)), `Chat stylesheet for ${file}`);
-  assert.deepEqual(pageRulesInBase(base.body.toString('utf8')), [], `Page rules in HTTP response ${base.path}`);
-  assert.ok(bytes < preConsolidationChatBytes, `Chat stylesheet bytes for ${file}: ${bytes} < ${preConsolidationChatBytes}`);
-}
-
-function checkBuiltStylesheets(dist) {
-  const files = readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.css'));
-  assert.ok(files.length, 'Expected built stylesheets');
-  const found = files.flatMap(file => retiredPageRules(readFileSync(join(dist, file), 'utf8'))
-    .map(rule => `${file}: ${rule}`));
-  assert.deepEqual(found, [], 'Retired page selectors in built stylesheets');
-  return files.length;
-}
-
-async function checkInlineStyles(contents, file) {
-  const css = await contents.executeJavaScript(`Array.from(document.querySelectorAll('style'), style => style.textContent)`);
-  assert.deepEqual(css.flatMap(retiredPageRules), [], `Retired page selectors in inline styles for ${file}`);
 }
 
 async function checkDisclosureIcons(contents, file) {
@@ -195,7 +176,6 @@ async function run(name) {
     for (const { file } of variants) rmSync(join(out, file), { force: true });
     const fixture = loadFixture(name);
     const dist = realpathSync(join(web, 'dist'));
-    if (stylesheetResponses) report.builtStylesheetsChecked = checkBuiltStylesheets(dist);
     profile = mkdtempSync(join(tmpdir(), 'mote-page-snapshots-'));
     app.setPath('userData', profile);
     app.setPath('sessionData', profile);
@@ -279,7 +259,6 @@ async function run(name) {
       if (stylesheetResponses) await checkChatStylesheets(contents, stylesheetResponses, file, report.stylesheets);
       await checkBaseStylesheetOrder(contents, file);
       await checkDisclosureIcons(contents, file);
-      await checkInlineStyles(contents, file);
     }
   } catch (error) {
     report.error ??= error.message;

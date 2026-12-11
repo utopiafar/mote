@@ -22,7 +22,7 @@ Distinguish receipt, processing, indexing, memory and action completion. Report 
 
 ## Interface and components
 
-Retain the existing warm graphite palette, purple accent and light, dark and system-following appearance. Reuse navigation, terms, components and shared design definitions. Code owns exact values.
+Core surfaces use the warm graphite palette, purple accent and light, dark and system-following appearance. Standalone plugins and exploratory views may introduce their own layouts and components where appropriate. Code owns exact values.
 
 Keep information and action meaning consistent across clients while respecting platform conventions for input, file pickers, permissions and touch. This page describes current design principles; code owns concrete layouts and values.
 
@@ -38,15 +38,7 @@ For the MVP, Android keeps common media reading, playback and text correction na
 
 ## Interface copy
 
-- Do not add subtitles, onboarding paragraphs or sentences that explain a boundary. If text is needed to understand the page, change the layout.
-- Do not show normal state. On an exception, state the object and its status, with at most one action.
-- Do not use these source constructions: `不是…而是`, `不代表`, `不等于`, `只表示`, `并不意味着`.
-- Length limits: buttons 6 characters; labels and filters 8; status 16; an empty state is one sentence of 12; an error is 24 plus one action.
-- Delete, external-send and payment promises keep their exact meaning. Shorten an individual promise only after the owner confirms it.
-- The central service returns status codes and data, not explanatory prose for people; clients render short labels.
-- Tests assert states and available actions, not exact explanatory copy.
-
-`npm run check:ui-copy` checks the full catalog for banned constructions, more than 24 Han characters, a bare 请, and trailing arrows. It also checks hidden Web and Mac markup for lone character icons and Central source for Chinese literals outside `moteText`. The checker recognizes one approved internal model example by its file, declaration, and exact content. Review and screenshots enforce the shorter limits for individual controls. The length exceptions for promises are listed in `scripts/ui-copy-promises.json`.
+Keep UI copy concise, direct, and natural for the context. Delete, external-send, and payment confirmations should accurately reflect their actual effects.
 
 ## Presentation extensions
 

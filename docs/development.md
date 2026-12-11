@@ -30,7 +30,7 @@ With Central built and a named Tunnel configured, `npm run up` runs Central and 
 
 ## TypeScript checks and builds
 
-After `npm ci`, run `npm run typecheck`, or select a workspace, for example `npm run typecheck -w @mote/server`. No preceding `build:libs` is needed. The root solution and workspace commands use [TypeScript project references](https://www.typescriptlang.org/docs/handbook/project-references.html) to build missing or changed library declarations before checking their consumers. Errors stop dependent projects; the root and Web checks also run the existing architecture guard, including `browser-no-node`.
+After `npm ci`, run `npm run typecheck`, or select a workspace, for example `npm run typecheck -w @mote/server`. No preceding `build:libs` is needed. The root solution and workspace commands use [TypeScript project references](https://www.typescriptlang.org/docs/handbook/project-references.html) to build missing or changed library declarations before checking their consumers. Errors stop dependent projects.
 
 References follow the actual package imports:
 
@@ -67,21 +67,17 @@ Keep private configuration and credentials out of Git. Development stores Mote c
 
 ## Format and upgrade stages
 
-The current MVP maintains one wire and storage format, without migrations, old-format readers or dual writes unless explicitly requested. Reject incompatible input while retaining the old data; do not reset it automatically. Future long-term use needs data-preserving upgrades. The MVP exception is not a permanent product promise.
+Keep wire and storage formats clean without speculative compatibility layers. When changing persisted tables or configs that may affect existing local vaults, add lightweight data-preserving upgrades as appropriate; never silently wipe existing data.
 
 ## Changes and collaboration
 
-- Decide implementation details. Reuse existing terms, components, the SDK and task infrastructure, evolving interfaces and implementation as actual needs require.
+- Decide implementation, layout, and refactoring details independently.
 - Type checks build referenced libraries automatically. Use `npm run build:libs` when only library runtime outputs are needed; serialize builds that share an output directory.
 - For new `moteText` source strings, update all six target-language catalogs, then run `node scripts/sync-i18n.mjs` and `npm run check:i18n`.
-- Connect the shortest real path early in multi-module work, using the actual entrypoint and producer/consumer. Delegate independent modules without parallel duplicate implementations.
-- Update current documentation and both core-document languages with changes to behavior, interfaces, development commands or effective constraints. Internal refactoring does not require artificial documentation tasks.
 
 ## Verification and delivery
 
-Decide implementation and delivery within existing authorization, without a prescribed sequence of task stages.
-
-Select the smallest effective checks under Testing. PRs describe behavior, checks run or reused, and unverified scope. Keep full logs in CI or ignored files. Do not create a report, acceptance ledger or duplicate guide for each task.
+Choose verification scope proportional to the change risk under [Testing](testing.md), and report what was actually checked alongside remaining unverified scope.
 
 References: [Testing](testing.md), [CI](ci.md), [background UI and emulators](testing-runbook.md), [plugins](plugin-development.md), [localization](internationalization.md), [releasing](releasing.md).
 

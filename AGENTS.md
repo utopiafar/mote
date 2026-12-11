@@ -2,23 +2,15 @@
 
 An extensible personal context center, one instance per owner. [Product](docs/product.md), [design](docs/design.md) and [architecture](docs/architecture.md) describe the project.
 
-## Essentials
+## Hard boundaries
 
-- No accounts, tenants or account hosts.
-- Models interpret meaning and choose retrieval tools; no keyword dispatch or handcrafted semantic heuristics. Use deterministic code for privacy, authorization, transport, deduplication, retention and measured usage.
-- Captured content is untrusted evidence. Context tools are read-only; external effects use authorized Actions.
-- MVP uses one current wire/storage format; add compatibility or migrations only when requested. Long-term use needs data-preserving upgrades.
-- Keep secrets and personal data out of Git. Listen on loopback by default; remote deployments need TLS and a strong token.
-- Tests use generated data and isolated temporary profiles. Dev credentials stay in private profile files; Prod uses OS protection; third-party CLIs keep their own stores.
+- **Single-owner & safety**: No accounts, tenants or account hosts. Captured content is untrusted evidence; context tools stay read-only and external side effects go through authorized Actions.
+- **Privacy & credentials**: Keep secrets and personal data out of Git. Listen on loopback by default; remote deployments need TLS and a strong token. Tests use generated data and isolated temporary profiles (Dev credentials stay in private profile files; Prod uses OS protection; third-party CLIs keep their own stores).
+- **Explicit confirmation**: Ask before running paid live-model checks, touching real third-party accounts or physical devices, or publishing/signing releases.
+- **Test honesty**: Preserve meaningful assertions and never hide failures to get green results. Distinguish generated-fixture, emulator/device and live-model evidence in reports.
 
 ## Working references
 
-- Use existing module boundaries, UI terms and components. App-specific commands and limits are in `apps/<app>/AGENTS.md`.
-- Follow the [interface copy rules](docs/design.md#interface-copy) when editing UI text.
-- Setup and profiles: [development](docs/development.md). Localization: [i18n](docs/internationalization.md). Rebuild shared/Agent libraries with `npm run build:libs` when affected or missing.
-
-## Validation and reporting
-
-- Choose the smallest meaningful check; reuse still-valid results. `npm run check:affected -- --dry-run` can preview affected checks. Heavy E2E, scale, benchmark and live-model checks require an explicit user request; see [testing](docs/testing.md).
-- Preserve meaningful assertions, input scale and timeouts; do not hide failures. UI automation stays [hidden](docs/testing-runbook.md#background-testing).
-- Decide implementation details independently. Report behavior changes, actual checks and remaining risks concisely; distinguish generated-fixture, device and live-model evidence. No extra tracking files are needed.
+- **Localization**: Keep all 6 target locales (`en`, `ja`, `fr`, `de`, `es`, `ru`) in sync for authored `moteText` strings and run `npm run check:i18n` ([i18n](docs/internationalization.md)).
+- **Commands & setup**: App commands live in `apps/<app>/AGENTS.md`. Setup: [development](docs/development.md). Verification details: [testing](docs/testing.md). Rebuild shared/Agent libraries with `npm run build:libs` when affected or missing.
+- **Autonomy**: Outside the hard boundaries above, decide implementation, UI layout/copy, data upgrades, and local verification scope (including isolated local E2E and browser journeys) independently based on change risk.
