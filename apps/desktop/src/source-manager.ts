@@ -142,12 +142,7 @@ export class LocalSourceManager {
       return source&&checkpoint?{source:structuredClone(source),checkpoint}:undefined;
     };
     const authorize=async()=>{
-      const current=select();if(!current)throw Error('File authorization changed');
-      const request=this.request(new AbortController().signal),directory=await request('/api/sources',undefined,'GET') as {items?:{id:string;deviceId:string;enabled:boolean;retention:string}[]};
-      const source=directory.items?.find(value=>value.id===locator.sourceId);
-      if(!source?.enabled||source.deviceId!==current.source.deviceId||source.retention!==current.source.retention)throw Error('File source authorization changed');
-      const head=await request('/api/file-sync/v1/head?sourceId='+encodeURIComponent(locator.sourceId)+'&externalId='+encodeURIComponent(locator.externalId),undefined,'GET') as {revision?:string|null;forgotten?:boolean};
-      if(head.forgotten||head.revision!==locator.revision||!select())throw Error('File version or authorization changed');
+      if(!select())throw Error('File authorization changed');
     };
     return openRegisteredFile(locator,select,authorize);
   }

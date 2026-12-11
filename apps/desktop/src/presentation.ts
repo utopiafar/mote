@@ -99,11 +99,11 @@ export function createDesktopPresentation(slots:DesktopShellSlots,appearance?:Ap
     const context:DesktopLayoutSlots={...slots,scope:resources.scope,navigate:page=>{if(!resources.scope.signal.aborted)slots.navigate(page);}};
     current.handle=renderer.mount(context,profile);current.handle.update(model);
   };
-  const recover=(restore:()=>void)=>{
+  const recover=(restore?:()=>void)=>{
     stop(restore);mount(defaultDesktopRenderer,desktopUiLayout);
     slots.root.dataset.presentationFallback='layout_failed';notice.textContent=moteText('组件暂不可用');notice.hidden=false;
   };
-  const update=()=>{const restore=retainShell(slots.root);try{mounted?.handle?.update(model);}catch{recover(restore);}};
+  const update=()=>{try{mounted?.handle?.update(model);}catch{recover();}};
   const render=()=>{
     const snapshot=host.getSnapshot();
     restoreTheme?.();

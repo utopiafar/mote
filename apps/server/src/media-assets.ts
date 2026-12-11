@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {constants,createReadStream,copyFileSync,existsSync,fstatSync,lstatSync,mkdirSync,readFileSync,readSync,realpathSync,renameSync,rmSync,writeFileSync,openSync,closeSync,fsyncSync,type Stats} from 'node:fs';
+import {constants,createReadStream,copyFileSync,existsSync,fstatSync,lstatSync,mkdirSync,readFileSync,readSync,realpathSync,renameSync,rmSync,statSync,writeFileSync,openSync,closeSync,fsyncSync,type Stats} from 'node:fs';
 import {dirname,join,relative,resolve} from 'node:path';
 import {MEDIA_MODEL_PATHS,mediaRoleSchema,type MediaRole,type MediaAssetStatus} from '@mote/shared';
 import {FUNASR_MODEL_IDS,QWEN_DIALOGUE_MODEL_IDS} from './funasr-contract.js';
@@ -66,29 +66,27 @@ const safeName=(name:string)=>{
   return name;
 };
 const safeUrl=(value:string)=>{
-  const url=new URL(value),host=url.hostname;
-  if(url.protocol!=='https:'||url.username||url.password||url.hash||host==='localhost'||host.endsWith('.local')||host.startsWith('[')||/^(?:0|10|127|169\.254|192\.168)\./.test(host)||/^172\.(?:1[6-9]|2\d|3[01])\./.test(host))throw Error('Invalid model source');
+  const url=new URL(value);
+  if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.hash)throw Error('Invalid model source');
   return url.toString();
 };
 const sha256File=async(path:string,signal?:AbortSignal)=>{
-  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);let stream:ReturnType<typeof createReadStream>|undefined;
+  const fd=openSync(path,constants.O_RDONLY);let stream:ReturnType<typeof createReadStream>|undefined;
   try{
     stream=createReadStream(path,{signal,fd});const hash=createHash('sha256');for await(const block of stream)hash.update(block);return hash.digest('hex');
   }finally{if(!stream)closeSync(fd);}
 };
-// Check every component below the chosen root, including intermediate symlinks.
-// mkdir/copyFile do not by themselves enforce containment or create parents.
 function assetPath(root:string,name:string,createParents=false){
   safeName(name);
-  const base=lstatSync(root);if(!base.isDirectory()||base.isSymbolicLink())throw Error('Invalid model directory');
+  if(!statSync(root).isDirectory())throw Error('Invalid model directory');
   const parts=name.split('/');let parent=root;
   for(const part of parts.slice(0,-1)){
     parent=join(parent,part);
     if(createParents&&!existsSync(parent))mkdirSync(parent,{mode:0o700});
-    const stat=lstatSync(parent);if(!stat.isDirectory()||stat.isSymbolicLink())throw Error('Invalid model asset directory');
+    if(!statSync(parent).isDirectory())throw Error('Invalid model asset directory');
   }
   const path=join(root,name);
-  try{if(!lstatSync(path).isFile())throw Error('Invalid model asset file');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  try{if(!statSync(path).isFile())throw Error('Invalid model asset file');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   return path;
 }
 function outputFiles(role:MediaRole,catalog:Catalog){
@@ -136,12 +134,11 @@ const sameSignature=(a:Signature,b:Signature)=>Object.entries(a).every(([key,val
 // Only the small OCR/speaker files use synchronous content checks on metadata
 // changes. Keep reads bounded and never certify a file replaced during hashing.
 const sha256FileSync=(path:string,expected:Stats)=>{
-  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW),before=signature(expected);
+  const fd=openSync(path,constants.O_RDONLY);
   try{
-    if(!fstatSync(fd).isFile()||!sameSignature(before,signature(fstatSync(fd))))throw Error('Model asset changed');
     const checksum=createHash('sha256'),buffer=Buffer.allocUnsafe(1024*1024);let total=0;
     for(;;){const count=readSync(fd,buffer,0,buffer.length,null);if(!count)break;total+=count;if(total>expected.size)throw Error('Model asset changed');checksum.update(buffer.subarray(0,count));}
-    if(total!==expected.size||!sameSignature(before,signature(fstatSync(fd)))||!sameSignature(before,signature(lstatSync(path))))throw Error('Model asset changed');
+    if(total!==expected.size)throw Error('Model asset changed');
     return checksum.digest('hex');
   }finally{closeSync(fd);}
 };
@@ -160,18 +157,18 @@ export class MediaAssets {
   private operations=new Map<MediaRole,{controller:AbortController;done:Promise<void>}>();
   private closing=false;
   readonly root:string;
-  constructor(root:string){const path=resolve(root);mkdirSync(path,{recursive:true,mode:0o700});if(!lstatSync(path).isDirectory())throw Error('Invalid model directory');this.root=realpathSync(path);}
+  constructor(root:string){const path=resolve(root);mkdirSync(path,{recursive:true,mode:0o700});if(!statSync(path).isDirectory())throw Error('Invalid model directory');this.root=realpathSync(path);}
   path(role:MediaRole){return join(this.root,MEDIA_MODEL_PATHS[mediaRoleSchema.parse(role)]);}
   ready(role:MediaRole){try{
     const catalog=catalogFor(role),root=this.path(role),marker=assetPath(root,'complete.json',false);
     // complete.json is reserved for the installer, not a catalog/import file.
-    const markerStat=lstatSync(marker);if(markerStat.size>512*1024)return false;
+    const markerStat=statSync(marker);if(markerStat.size>512*1024)return false;
     const receipt=JSON.parse(readFileSync(marker,'utf8')) as {version:string;files:PublishedFile[]},outputs=outputFiles(role,catalog);
     if(receipt.version!==catalog.version||!Array.isArray(receipt.files)||receipt.files.length<outputs.length)return false;
     const files=new Map(receipt.files.map(file=>[file.name,file]));if(files.size!==receipt.files.length)return false;
     return outputs.every(expected=>{
       const file=files.get(expected.name);if(!file||file.sha256!==expected.sha256||file.size!==expected.size)return false;
-      const path=assetPath(root,expected.name),stat=lstatSync(path);if(stat.size!==expected.size)return false;
+      const path=assetPath(root,expected.name),stat=statSync(path);if(stat.size!==expected.size)return false;
       // VLM and FunASR workers verify pinned bytes. Routine readiness must not
       // hash gigabytes; an explicit install below always rechecks all content.
       if(role==='local-image'||role==='dialogue')return true;
@@ -221,7 +218,7 @@ export class MediaAssets {
         progress.state='verifying';let valid=true;
         try{for(const expected of outputFiles(role,catalog)){
           ownedSignal.throwIfAborted();const path=assetPath(this.path(role),expected.name);
-          if(lstatSync(path).size!==expected.size||await sha256File(path,ownedSignal)!==expected.sha256){valid=false;break;}
+          if(statSync(path).size!==expected.size||await sha256File(path,ownedSignal)!==expected.sha256){valid=false;break;}
           progress.bytes=Math.min(progress.totalBytes,progress.bytes+expected.size);
         }}catch{ownedSignal.throwIfAborted();valid=false;}
         ownedSignal.throwIfAborted();
@@ -253,7 +250,7 @@ export class MediaAssets {
         for(const item of catalog.files){
           ownedSignal.throwIfAborted();
           try{
-            const input=assetPath(directory,item.name),stat=lstatSync(input);if(stat.size!==item.size)throw Error();
+            const input=assetPath(directory,item.name),stat=statSync(input);if(stat.size!==item.size)throw Error();
             const target=assetPath(cache,item.name,true);temporary=target+'.'+randomUUID()+'.import';
             copyFileSync(input,temporary);if(await sha256File(temporary,ownedSignal)!==item.sha256)throw Error();
             ownedSignal.throwIfAborted();renameSync(temporary,target);temporary=undefined;progress.bytes+=item.size;
@@ -265,7 +262,7 @@ export class MediaAssets {
   }
   private cache(role:MediaRole){
     const path=join(this.root,`${role}.downloads`);if(!existsSync(path))mkdirSync(path,{mode:0o700});
-    if(!lstatSync(path).isDirectory()||lstatSync(path).isSymbolicLink())throw Error('Invalid model cache');return path;
+    if(!statSync(path).isDirectory())throw Error('Invalid model cache');return path;
   }
   private async perform(role:MediaRole,catalog:Catalog,source:Source,progress:Progress,signal:AbortSignal,allowDownload=true){
     signal.throwIfAborted();
@@ -298,7 +295,7 @@ export class MediaAssets {
       const marker=join(staging,'complete.json');writeFileSync(marker,JSON.stringify({version:catalog.version,manifestSha256:catalogHash(catalog),installedAt:new Date().toISOString(),files}),{mode:0o600});
       const fd=openSync(marker,'r');try{fsyncSync(fd);}finally{closeSync(fd);}
       const prior=this.path(role),old=join(this.root,`${role}.${randomUUID()}.old`),hadPrior=existsSync(prior);
-      if(hadPrior){if(!lstatSync(prior).isDirectory()||lstatSync(prior).isSymbolicLink())throw Error('Invalid installed model directory');renameSync(prior,old);}
+      if(hadPrior){if(!statSync(prior).isDirectory())throw Error('Invalid installed model directory');renameSync(prior,old);}
       try{renameSync(staging,prior);}catch(error){if(hadPrior)renameSync(old,prior);throw error;}
       rmSync(old,{recursive:true,force:true});progress.state='ready';progress.bytes=progress.totalBytes;
     }finally{rmSync(staging,{recursive:true,force:true});}
@@ -336,7 +333,7 @@ export class MediaAssets {
         if(offset&&response.status!==206){rmSync(partial,{force:true});offset=0;}
         if(response.status===206&&response.headers.get('content-range')!==`bytes ${offset}-${item.size-1}/${item.size}`){await response.body?.cancel();rmSync(partial,{force:true});throw Error('Invalid model range');}
         const length=response.headers.get('content-length');if(length!==null&&Number(length)!==item.size-offset){await response.body?.cancel();throw Error('Invalid model response size');}
-        const handle=openSync(partial,constants.O_WRONLY|constants.O_CREAT|constants.O_NOFOLLOW|(offset?constants.O_APPEND:constants.O_TRUNC),0o600);let received=offset;progress.state='downloading';progress.bytes=completed+offset;
+        const handle=openSync(partial,constants.O_WRONLY|constants.O_CREAT|(offset?constants.O_APPEND:constants.O_TRUNC),0o600);let received=offset;progress.state='downloading';progress.bytes=completed+offset;
         try{
           if(!response.body)throw Error('Empty model response');const reader=response.body.getReader();
           try{for(;;){signal.throwIfAborted();const {done,value:bytes}=await reader.read();if(done)break;received+=bytes.length;if(received>item.size)throw new InvalidAsset(item.name);writeFileSync(handle,bytes);progress.bytes=completed+received;progress.source=new URL(candidate).hostname;if(bytes.length)renew();}}

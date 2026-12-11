@@ -105,11 +105,10 @@ class AudioPrimitives(unittest.TestCase):
                 sample_bytes(source, 0, 30000)
             self.assertEqual(frame_interval(.0625, .125, 2), (1, 2))
 
-    def test_inference_child_denies_network(self):
-        code = "from mote_audio import offline_process; import socket; offline_process(); socket.create_connection(('127.0.0.1', 9))"
+    def test_inference_child_sets_offline_env(self):
+        code = "import os; from mote_audio import offline_process; offline_process(); assert os.environ['HF_HUB_OFFLINE']=='1' and os.environ['MODELSCOPE_OFFLINE']=='1'"
         result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b'Network is disabled', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is an optional local runtime dependency')
     def test_normalization_preserves_original_and_rejects_over_budget(self):

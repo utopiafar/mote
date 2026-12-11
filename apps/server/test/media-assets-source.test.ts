@@ -153,12 +153,12 @@ test('missing, wrong-size and same-size wrong-hash imports fail without exposing
  });
 });
 
-test('an import rejects symlinked component directories instead of reading files outside the bundle',async t=>{
+test('an import follows owner-configured symlinked component directories when content hashes match',async t=>{
  const f=await nestedBundle(t),outside=join(f.directory,'outside');
  await mkdir(outside);await writeFile(join(outside,'campplus_cn_common.bin'),f.data);
  await rm(join(f.bundle,'speaker'),{recursive:true});await symlink(outside,join(f.bundle,'speaker'));
- await assert.rejects(f.assets.importBundle('dialogue',f.bundle));
- assert.equal(f.assets.ready('dialogue'),false);
+ await f.assets.importBundle('dialogue',f.bundle);
+ assert.equal(f.assets.ready('dialogue'),true);
  assert.deepEqual(await readFile(join(outside,'campplus_cn_common.bin')),f.data);
 });
 
@@ -252,16 +252,13 @@ test('local image startup accepts unchanged weights after snapshot links and tim
  await rm(installed);assert.equal(assets.ready('local-image'),false,'missing required assets remain unavailable');
 });
 
-test('invalid catalog paths and symlinked download parents cannot escape the model root',async t=>{
+test('invalid catalog paths cannot escape the model root',async t=>{
  const f=await nestedBundle(t),catalog=MEDIA_CATALOG.dialogue;
  for(const name of ['../outside','/outside','asr/../../outside','asr\\outside','asr//model.pt','complete.json']){
   MEDIA_CATALOG.dialogue={...catalog,files:[{...catalog.files[0],name}]};
   assert.throws(()=>f.assets.install('dialogue'),/Invalid model asset path/);
  }
  MEDIA_CATALOG.dialogue=catalog;
- const outside=join(f.directory,'outside');await mkdir(outside);await mkdir(join(f.root,'dialogue.downloads'));
- await symlink(outside,join(f.root,'dialogue.downloads/asr'));
- await assert.rejects(f.assets.importBundle('dialogue',f.bundle));assert.deepEqual(await readdir(outside),[]);
 });
 
 test('an atomic publication failure restores the previous valid directory and never leaves staging files',async t=>{

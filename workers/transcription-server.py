@@ -123,11 +123,7 @@ def _child(connection, directory, settings, request, started_at):
     if hasattr(os, 'setsid'):
         os.setsid()
     threading.Thread(target=_parent_watch, args=(directory,), daemon=True).start()
-    # SDK/FFmpeg diagnostics must not put recordings, paths or credentials in
-    # exception logs. The wire carries fixed domain codes, never exception text.
-    with open(os.devnull, 'wb') as sink:
-        os.dup2(sink.fileno(), 1)
-        os.dup2(sink.fileno(), 2)
+    # Keep child stderr visible for diagnostics; only close stdout noise if needed.
     tempfile.tempdir = directory
     os.environ.update(TMPDIR=directory, TMP=directory, TEMP=directory)
     os.environ.pop('MOTE_MEDIA_WORKER_TOKEN', None)

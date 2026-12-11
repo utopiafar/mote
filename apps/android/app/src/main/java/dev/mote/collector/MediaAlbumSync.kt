@@ -152,609 +152,99 @@ internal data class MediaAlbumItem(
         .put("generationModified", generationModified)
 }
 
-/** Deterministic magic-byte streaming container inspector so animated, motion, or malformed images cannot bypass UploadGate. */
+/** Lightweight magic-header inspector to quarantine animated/motion images before single-frame OCR UploadGate review. */
 internal object AnimatedImageDetector {
     enum class Result { STATIC, ANIMATED, MALFORMED }
 
     private val animatedIsoBrands = setOf("msf1", "hevc", "hevx", "avis", "hevs")
-    private val motionPhotoMarkers = listOf(
-        "GCamera:MotionPhoto",
-        "GCamera:MicroVideo",
-        "MotionPhotoPresentationTimestampUs",
-        "MotionPhoto_Data",
-        "Item:Semantic=\"MotionPhoto\"",
-        "video/mp4",
-        "video/quicktime"
-    )
-    private const val MAX_BLOCKS = 100_000
+    private val motionPhotoMarkers = listOf("GCamera:MotionPhoto", "GCamera:MicroVideo", "MotionPhoto_Data")
 
     fun inspect(openStream: () -> InputStream): Result = runCatching {
         openStream().use { input ->
-            val header = ByteArray(12)
-            val n = readAtMost(input, header, 12)
-            if (n < 4) return Result.MALFORMED
+            val buf = ByteArray(65536)
+            var len = 0
+            while (len < buf.size) {
+                val r = input.read(buf, len, buf.size - len)
+                if (r < 0) break
+                len += r
+            }
+            if (len < 4) return Result.MALFORMED
             return when {
-                n >= 6 && isGifHeader(header) -> inspectGif(input, header, n)
-                n >= 12 && matchesAscii(header, 0, "RIFF") && matchesAscii(header, 8, "WEBP") -> inspectWebp(input, header)
-                n >= 8 && isPngHeader(header) -> inspectPng(input, header, n)
-                n >= 12 && matchesAscii(header, 4, "ftyp") -> inspectIsoBmff(input, header)
-                (header[0].toInt() and 0xFF) == 0xFF && (header[1].toInt() and 0xFF) == 0xD8 -> inspectJpeg(input, header, n)
-                matchesAscii(header, 0, "BM") -> inspectBmp(input, header, n)
-                isTiffHeader(header) -> inspectTiff(input, header, n)
+                len >= 6 && (matchesAscii(buf, 0, "GIF87a") || matchesAscii(buf, 0, "GIF89a")) ->
+                    if (countGifFrames(buf, len) > 1) Result.ANIMATED else Result.STATIC
+                len >= 12 && matchesAscii(buf, 0, "RIFF") && matchesAscii(buf, 8, "WEBP") ->
+                    if (containsAscii(buf, len, "ANIM") || containsAscii(buf, len, "ANMF") ||
+                        (len >= 21 && matchesAscii(buf, 12, "VP8X") && (buf[20].toInt() and 0x02) != 0)
+                    ) Result.ANIMATED else Result.STATIC
+                len >= 8 && (buf[0].toInt() and 0xFF) == 0x89 && matchesAscii(buf, 1, "PNG") ->
+                    if (containsAscii(buf, len, "acTL")) Result.ANIMATED else Result.STATIC
+                len >= 12 && matchesAscii(buf, 4, "ftyp") -> {
+                    val headerText = String(buf, 8, minOf(len, 64) - 8, Charsets.ISO_8859_1)
+                    if (animatedIsoBrands.any { headerText.contains(it) } || containsAscii(buf, len, "moov")) Result.ANIMATED
+                    else Result.STATIC
+                }
+                (buf[0].toInt() and 0xFF) == 0xFF && (buf[1].toInt() and 0xFF) == 0xD8 -> {
+                    val head = String(buf, 0, len, Charsets.ISO_8859_1)
+                    if (motionPhotoMarkers.any { head.contains(it) }) Result.ANIMATED else Result.STATIC
+                }
+                matchesAscii(buf, 0, "BM") ||
+                    (buf[0] == 0x49.toByte() && buf[1] == 0x49.toByte() && buf[2] == 0x2A.toByte() && buf[3] == 0x00.toByte()) ||
+                    (buf[0] == 0x4D.toByte() && buf[1] == 0x4D.toByte() && buf[2] == 0x00.toByte() && buf[3] == 0x2A.toByte()) ->
+                    Result.STATIC
                 else -> Result.MALFORMED
             }
         }
     }.getOrDefault(Result.MALFORMED)
 
-    private fun isGifHeader(b: ByteArray): Boolean =
-        matchesAscii(b, 0, "GIF87a") || matchesAscii(b, 0, "GIF89a")
-
-    private fun isPngHeader(b: ByteArray): Boolean =
-        (b[0].toInt() and 0xFF) == 0x89 && b[1] == 0x50.toByte() && b[2] == 0x4E.toByte() && b[3] == 0x47.toByte() &&
-            b[4] == 0x0D.toByte() && b[5] == 0x0A.toByte() && b[6] == 0x1A.toByte() && b[7] == 0x0A.toByte()
-
-    private fun isTiffHeader(b: ByteArray): Boolean =
-        (b[0] == 0x49.toByte() && b[1] == 0x49.toByte() && b[2] == 0x2A.toByte() && b[3] == 0x00.toByte()) ||
-            (b[0] == 0x4D.toByte() && b[1] == 0x4D.toByte() && b[2] == 0x00.toByte() && b[3] == 0x2A.toByte())
-
     private fun matchesAscii(buf: ByteArray, offset: Int, ascii: String): Boolean {
         if (offset + ascii.length > buf.size) return false
-        for (i in ascii.indices) {
-            if (buf[offset + i].toInt() != ascii[i].code) return false
-        }
+        for (i in ascii.indices) if (buf[offset + i].toInt() != ascii[i].code) return false
         return true
     }
 
-    private fun readAtMost(input: InputStream, dest: ByteArray, count: Int): Int {
-        var total = 0
-        while (total < count) {
-            val r = input.read(dest, total, count - total)
-            if (r < 0) break
-            if (r == 0) continue
-            total += r
-        }
-        return total
-    }
-
-    private fun readExact(input: InputStream, dest: ByteArray, count: Int): Boolean =
-        readAtMost(input, dest, count) == count
-
-    private fun skipExact(input: InputStream, count: Long): Boolean {
-        if (count < 0L) return false
-        var remaining = count
-        val scratch = ByteArray(4096)
-        while (remaining > 0L) {
-            val step = minOf(remaining, scratch.size.toLong()).toInt()
-            val r = input.read(scratch, 0, step)
-            if (r < 0) return false
-            remaining -= r.toLong()
-        }
-        return true
-    }
-
-    private class PrefixedStream(private val prefix: ByteArray, private val prefixOffset: Int, private val prefixEnd: Int, private val rest: InputStream) : InputStream() {
-        private var pos = prefixOffset
-        override fun read(): Int = if (pos < prefixEnd) prefix[pos++].toInt() and 0xFF else rest.read()
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            if (len == 0) return 0
-            if (pos < prefixEnd) {
-                val n = minOf(len, prefixEnd - pos)
-                System.arraycopy(prefix, pos, b, off, n)
-                pos += n
-                return n
-            }
-            return rest.read(b, off, len)
-        }
-    }
-
-    /**
-     * Validates a complete single-frame JPEG (baseline or progressive) through EOI (FF D9) and rejects:
-     * - XMP MotionPhoto / MicroVideo / embedded video metadata in APP1
-     * - Multi-Picture Format (MPF) in APP2
-     * - Trailing embedded video / second JPEG / MotionPhoto_Data payloads after EOI
-     * - Truncated segments or missing SOF / SOS / EOI (MALFORMED)
-     */
-    private fun inspectJpeg(input: InputStream, header: ByteArray, headerRead: Int): Result {
-        val stream = PrefixedStream(header, 2, headerRead, input)
-        var seenSof = false
-        var seenSos = false
-        var sawEoi = false
-        var pendingMarker: Int? = null
-        var segments = 0
-        val lenBuf = ByteArray(2)
-
-        while (segments++ < MAX_BLOCKS) {
-            val marker = if (pendingMarker != null) {
-                val m = pendingMarker!!; pendingMarker = null; m
-            } else {
-                val first = stream.read()
-                if (first != 0xFF) return Result.MALFORMED
-                var m = stream.read()
-                while (m == 0xFF) m = stream.read()
-                if (m < 0 || m == 0x00) return Result.MALFORMED
-                m
-            }
-
-            when {
-                marker == 0xD9 -> {
-                    sawEoi = true
-                    break
-                }
-                marker == 0x01 || marker in 0xD0..0xD7 -> continue // standalone TEM / RSTn
-                marker == 0xD8 -> return Result.ANIMATED // nested/second SOI
-                marker == 0xDA -> {
-                    if (!readExact(stream, lenBuf, 2)) return Result.MALFORMED
-                    val segLen = ((lenBuf[0].toInt() and 0xFF) shl 8) or (lenBuf[1].toInt() and 0xFF)
-                    if (segLen < 2 || !skipExact(stream, (segLen - 2).toLong())) return Result.MALFORMED
-                    seenSos = true
-                    // Scan entropy-coded bytes until the next real JPEG marker (0xFF followed by non-0x00 and non-RSTn).
-                    var nextMarker = -1
-                    while (true) {
-                        val b = stream.read()
-                        if (b < 0) return Result.MALFORMED // truncated before EOI
-                        if (b == 0xFF) {
-                            var m = stream.read()
-                            while (m == 0xFF) m = stream.read()
-                            if (m < 0) return Result.MALFORMED
-                            if (m == 0x00 || m in 0xD0..0xD7) continue // stuffed zero or restart marker
-                            nextMarker = m
-                            break
-                        }
-                    }
-                    pendingMarker = nextMarker
-                }
-                else -> {
-                    if (!readExact(stream, lenBuf, 2)) return Result.MALFORMED
-                    val segLen = ((lenBuf[0].toInt() and 0xFF) shl 8) or (lenBuf[1].toInt() and 0xFF)
-                    if (segLen < 2) return Result.MALFORMED
-                    val payloadLen = segLen - 2
-                    if (marker in setOf(0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)) {
-                        seenSof = true
-                        if (!skipExact(stream, payloadLen.toLong())) return Result.MALFORMED
-                    } else if (marker == 0xE1) {
-                        // APP1: inspect XMP payload for Android/Pixel/Samsung Motion Photo markers.
-                        val payload = ByteArray(payloadLen)
-                        if (!readExact(stream, payload, payloadLen)) return Result.MALFORMED
-                        val text = String(payload, Charsets.ISO_8859_1)
-                        if (motionPhotoMarkers.any { text.contains(it) }) return Result.ANIMATED
-                    } else if (marker == 0xE2) {
-                        // APP2: detect Multi-Picture Format (MPF\0) containing secondary images.
-                        val headLen = minOf(payloadLen, 4)
-                        val head = ByteArray(headLen)
-                        if (!readExact(stream, head, headLen)) return Result.MALFORMED
-                        if (headLen == 4 && head[0] == 'M'.code.toByte() && head[1] == 'P'.code.toByte() && head[2] == 'F'.code.toByte() && head[3] == 0.toByte()) {
-                            return Result.ANIMATED
-                        }
-                        if (!skipExact(stream, (payloadLen - headLen).toLong())) return Result.MALFORMED
-                    } else {
-                        if (!skipExact(stream, payloadLen.toLong())) return Result.MALFORMED
-                    }
-                }
-            }
-        }
-
-        if (!sawEoi || !seenSof || !seenSos) return Result.MALFORMED
-        // Verify no appended video / MotionPhoto_Data / second image follows EOI.
-        var trailingZeroBytes = 0
-        val tailBuf = ByteArray(1024)
-        while (true) {
-            val n = stream.read(tailBuf)
-            if (n < 0) break
-            for (i in 0 until n) {
-                if (tailBuf[i].toInt() != 0) return Result.ANIMATED
-                trailingZeroBytes++
-                if (trailingZeroBytes > 64) return Result.ANIMATED
-            }
-        }
-        return Result.STATIC
-    }
-
-    private fun inspectGif(input: InputStream, header: ByteArray, headerRead: Int): Result {
-        val lsd = ByteArray(7)
-        val fromHeader = (headerRead - 6).coerceAtLeast(0).coerceAtMost(7)
-        if (fromHeader > 0) System.arraycopy(header, 6, lsd, 0, fromHeader)
-        if (fromHeader < 7) {
-            val tail = ByteArray(7 - fromHeader)
-            if (!readExact(input, tail, tail.size)) return Result.MALFORMED
-            System.arraycopy(tail, 0, lsd, fromHeader, tail.size)
-        }
-        val packed = lsd[4].toInt() and 0xFF
-        if ((packed and 0x80) != 0) {
-            val gctBytes = 3L * (1L shl ((packed and 0x07) + 1))
-            if (!skipExact(input, gctBytes)) return Result.MALFORMED
-        }
-        var frames = 0
-        var blocks = 0
-        val imgDesc = ByteArray(9)
-        while (blocks++ < MAX_BLOCKS) {
-            val introducer = input.read()
-            if (introducer < 0) return if (frames > 1) Result.ANIMATED else Result.MALFORMED
-            when (introducer) {
-                0x3B -> return when {
-                    frames > 1 -> Result.ANIMATED
-                    frames == 1 -> if (input.read() >= 0) Result.ANIMATED else Result.STATIC
-                    else -> Result.MALFORMED
-                }
-                0x2C -> {
-                    frames++
-                    if (frames > 1) return Result.ANIMATED
-                    if (!readExact(input, imgDesc, 9)) return Result.MALFORMED
-                    val imgPacked = imgDesc[8].toInt() and 0xFF
-                    if ((imgPacked and 0x80) != 0) {
-                        val lctBytes = 3L * (1L shl ((imgPacked and 0x07) + 1))
-                        if (!skipExact(input, lctBytes)) return Result.MALFORMED
-                    }
-                    if (input.read() < 0) return Result.MALFORMED
-                    if (!skipGifSubBlocks(input)) return Result.MALFORMED
-                }
-                0x21 -> {
-                    if (input.read() < 0) return Result.MALFORMED
-                    if (!skipGifSubBlocks(input)) return Result.MALFORMED
-                }
-                else -> return Result.MALFORMED
-            }
-        }
-        return Result.MALFORMED
-    }
-
-    private fun skipGifSubBlocks(input: InputStream): Boolean {
-        var subBlocks = 0
-        while (subBlocks++ < MAX_BLOCKS) {
-            val len = input.read()
-            if (len < 0) return false
-            if (len == 0) return true
-            if (!skipExact(input, len.toLong())) return false
+    private fun containsAscii(buf: ByteArray, len: Int, ascii: String): Boolean {
+        if (ascii.length > len) return false
+        outer@ for (i in 0..(len - ascii.length)) {
+            for (j in ascii.indices) if (buf[i + j].toInt() != ascii[j].code) continue@outer
+            return true
         }
         return false
     }
 
-    private fun inspectWebp(input: InputStream, header: ByteArray): Result {
-        val riffSize = (header[4].toLong() and 0xFFL) or
-            ((header[5].toLong() and 0xFFL) shl 8) or
-            ((header[6].toLong() and 0xFFL) shl 16) or
-            ((header[7].toLong() and 0xFFL) shl 24)
-        if (riffSize < 12L) return Result.MALFORMED
-        val expectedPayloadBytes = riffSize - 4L // exclude "WEBP"
-        var consumed = 0L
-        val chunkHeader = ByteArray(8)
-        var seenImageChunk = false
-        var chunks = 0
-        while (chunks++ < MAX_BLOCKS) {
-            val read = readAtMost(input, chunkHeader, 8)
-            if (read == 0) {
-                return if (seenImageChunk && consumed == expectedPayloadBytes) Result.STATIC else Result.MALFORMED
-            }
-            if (read < 8) return Result.MALFORMED
-            val fourCc = String(chunkHeader, 0, 4, Charsets.US_ASCII)
-            val size = (chunkHeader[4].toLong() and 0xFFL) or
-                ((chunkHeader[5].toLong() and 0xFFL) shl 8) or
-                ((chunkHeader[6].toLong() and 0xFFL) shl 16) or
-                ((chunkHeader[7].toLong() and 0xFFL) shl 24)
-            val paddedSize = size + (size and 1L)
-            consumed += 8L + paddedSize
-            if (consumed > expectedPayloadBytes) return Result.MALFORMED
-            when (fourCc) {
-                "ANIM", "ANMF" -> return Result.ANIMATED
-                "VP8X" -> {
-                    if (size < 10L) return Result.MALFORMED
-                    val flags = input.read()
-                    if (flags < 0) return Result.MALFORMED
-                    if ((flags and 0x02) != 0) return Result.ANIMATED
-                    seenImageChunk = true
-                    if (!skipExact(input, paddedSize - 1L)) return Result.MALFORMED
-                }
-                "VP8 ", "VP8L" -> {
-                    seenImageChunk = true
-                    if (!skipExact(input, paddedSize)) return Result.MALFORMED
-                }
-                else -> {
-                    if (!skipExact(input, paddedSize)) return Result.MALFORMED
-                }
-            }
-        }
-        return Result.MALFORMED
-    }
-
-    /** Walks all PNG chunks through IEND to catch APNG chunks and reject truncated PNGs. */
-    private fun inspectPng(input: InputStream, header: ByteArray, headerRead: Int): Result {
-        val stream = PrefixedStream(header, 8, headerRead, input)
-        val lenBuf = ByteArray(4)
-        val typeBuf = ByteArray(4)
-        var seenIhdr = false
-        var seenIdat = false
-        var chunks = 0
-        while (chunks++ < MAX_BLOCKS) {
-            if (!readExact(stream, lenBuf, 4)) return Result.MALFORMED
-            if (!readExact(stream, typeBuf, 4)) return Result.MALFORMED
-            val length = ((lenBuf[0].toLong() and 0xFFL) shl 24) or
-                ((lenBuf[1].toLong() and 0xFFL) shl 16) or
-                ((lenBuf[2].toLong() and 0xFFL) shl 8) or
-                (lenBuf[3].toLong() and 0xFFL)
-            if (length > 0x7FFF_FFFFL) return Result.MALFORMED
-            val fourCc = String(typeBuf, Charsets.US_ASCII)
-            if (chunks == 1) {
-                if (fourCc != "IHDR" || length != 13L) return Result.MALFORMED
-                seenIhdr = true
-            }
-            when (fourCc) {
-                "acTL", "fcTL", "fdAT" -> return Result.ANIMATED
-                "IDAT" -> {
-                    if (!seenIhdr) return Result.MALFORMED
-                    seenIdat = true
-                    if (!skipExact(stream, length + 4L)) return Result.MALFORMED
-                }
-                "IEND" -> {
-                    if (!seenIhdr || !seenIdat || length != 0L) return Result.MALFORMED
-                    if (!skipExact(stream, 4L)) return Result.MALFORMED // CRC
-                    // Reject unexpected non-zero trailing payload after IEND.
-                    if (stream.read() >= 0) return Result.ANIMATED
-                    return Result.STATIC
-                }
-                else -> if (!skipExact(stream, length + 4L)) return Result.MALFORMED
-            }
-        }
-        return Result.MALFORMED
-    }
-
-    /**
-     * Walks all top-level ISO BMFF boxes and inspects the `meta` box (`pitm`, `iinf`, `iref`) to prove
-     * the HEIF/AVIF contains only a single primary image (or its `grid` `dimg` tiles + non-image Exif/mime/uri metadata).
-     * Rejects multi-image collections, secondary thumbnails/auxiliary images, `moov`/`moof` video tracks, and truncated boxes.
-     */
-    private fun inspectIsoBmff(input: InputStream, header: ByteArray): Result {
-        val ftypSize = ((header[0].toLong() and 0xFFL) shl 24) or
-            ((header[1].toLong() and 0xFFL) shl 16) or
-            ((header[2].toLong() and 0xFFL) shl 8) or
-            (header[3].toLong() and 0xFFL)
-        if (ftypSize < 16L || ftypSize > 4096L) return Result.MALFORMED
-        val majorBrand = String(header, 8, 4, Charsets.US_ASCII)
-        if (majorBrand in animatedIsoBrands) return Result.ANIMATED
-        val remainingFtyp = (ftypSize - 12L).toInt()
-        val ftypTail = ByteArray(remainingFtyp)
-        if (!readExact(input, ftypTail, remainingFtyp)) return Result.MALFORMED
-        var off = 4
-        while (off + 4 <= ftypTail.size) {
-            val brand = String(ftypTail, off, 4, Charsets.US_ASCII)
-            if (brand in animatedIsoBrands) return Result.ANIMATED
-            off += 4
-        }
-
-        var metaResult: Result? = null
-        var seenMdat = false
-        val boxHeader = ByteArray(8)
-        val extSizeBuf = ByteArray(8)
-        var boxes = 0
-        while (boxes++ < MAX_BLOCKS) {
-            val n = readAtMost(input, boxHeader, 8)
-            if (n == 0) {
-                return if (metaResult == Result.STATIC && seenMdat) Result.STATIC else (metaResult ?: Result.MALFORMED)
-            }
-            if (n < 8) return Result.MALFORMED
-            val size32 = ((boxHeader[0].toLong() and 0xFFL) shl 24) or
-                ((boxHeader[1].toLong() and 0xFFL) shl 16) or
-                ((boxHeader[2].toLong() and 0xFFL) shl 8) or
-                (boxHeader[3].toLong() and 0xFFL)
-            val boxType = String(boxHeader, 4, 4, Charsets.US_ASCII)
-            if (boxType == "moov" || boxType == "moof") return Result.ANIMATED
-
-            val payloadSize: Long = when (size32) {
-                0L -> -1L // extends to EOF
-                1L -> {
-                    if (!readExact(input, extSizeBuf, 8)) return Result.MALFORMED
-                    val size64 = ((extSizeBuf[0].toLong() and 0xFFL) shl 56) or
-                        ((extSizeBuf[1].toLong() and 0xFFL) shl 48) or
-                        ((extSizeBuf[2].toLong() and 0xFFL) shl 40) or
-                        ((extSizeBuf[3].toLong() and 0xFFL) shl 32) or
-                        ((extSizeBuf[4].toLong() and 0xFFL) shl 24) or
-                        ((extSizeBuf[5].toLong() and 0xFFL) shl 16) or
-                        ((extSizeBuf[6].toLong() and 0xFFL) shl 8) or
-                        (extSizeBuf[7].toLong() and 0xFFL)
-                    if (size64 < 16L) return Result.MALFORMED
-                    size64 - 16L
-                }
-                else -> {
-                    if (size32 < 8L) return Result.MALFORMED
-                    size32 - 8L
-                }
-            }
-
-            if (boxType == "meta") {
-                if (metaResult != null) return Result.ANIMATED // multiple meta boxes
-                if (payloadSize < 4L || payloadSize > 1_048_576L) return Result.MALFORMED
-                val metaPayload = ByteArray(payloadSize.toInt())
-                if (!readExact(input, metaPayload, metaPayload.size)) return Result.MALFORMED
-                val parsed = inspectHeifMetaBox(metaPayload)
-                if (parsed != Result.STATIC) return parsed
-                metaResult = Result.STATIC
-            } else {
-                if (boxType == "mdat") seenMdat = true
-                if (payloadSize < 0L) {
-                    val scratch = ByteArray(4096)
-                    while (input.read(scratch) >= 0) Unit
-                    return if (metaResult == Result.STATIC && seenMdat) Result.STATIC else (metaResult ?: Result.MALFORMED)
-                }
-                if (!skipExact(input, payloadSize)) return Result.MALFORMED
-            }
-        }
-        return Result.MALFORMED
-    }
-
-    private fun readBeUInt16(buf: ByteArray, off: Int): Int =
-        ((buf[off].toInt() and 0xFF) shl 8) or (buf[off + 1].toInt() and 0xFF)
-
-    private fun readBeUInt32(buf: ByteArray, off: Int): Long =
-        ((buf[off].toLong() and 0xFFL) shl 24) or
-            ((buf[off + 1].toLong() and 0xFFL) shl 16) or
-            ((buf[off + 2].toLong() and 0xFFL) shl 8) or
-            (buf[off + 3].toLong() and 0xFFL)
-
-    /**
-     * Proves a HEIF/AVIF `meta` FullBox exposes only a single primary image (plus optional `dimg` tiles when the
-     * primary item is a `grid` and non-image `Exif`/`mime`/`uri ` metadata items). Any secondary image item
-     * (multi-image collection, secondary still, hidden extra image, thumbnail, or auxiliary image) returns ANIMATED.
-     */
-    private fun inspectHeifMetaBox(payload: ByteArray): Result {
-        if (payload.size < 4) return Result.MALFORMED
-        val nonImageTypes = setOf("Exif", "mime", "uri ")
-        var primaryItemId: Long? = null
-        val itemTypes = linkedMapOf<Long, String>()
-        val dimgRefs = mutableMapOf<Long, MutableSet<Long>>()
-        var seenIinf = false
-
-        var pos = 4 // skip FullBox version (1) + flags (3)
-        var boxes = 0
-        while (pos < payload.size && boxes++ < MAX_BLOCKS) {
-            if (pos + 8 > payload.size) return Result.MALFORMED
-            val sizeLong = readBeUInt32(payload, pos)
-            if (sizeLong < 8L || pos.toLong() + sizeLong > payload.size.toLong()) return Result.MALFORMED
-            val size = sizeLong.toInt()
-            val type = String(payload, pos + 4, 4, Charsets.US_ASCII)
-            val bodyStart = pos + 8
-            val bodyEnd = pos + size
-
-            when (type) {
-                "pitm" -> {
-                    if (bodyEnd - bodyStart < 6) return Result.MALFORMED
-                    val version = payload[bodyStart].toInt() and 0xFF
-                    primaryItemId = if (version == 0) {
-                        readBeUInt16(payload, bodyStart + 4).toLong()
-                    } else {
-                        if (bodyEnd - bodyStart < 8) return Result.MALFORMED
-                        readBeUInt32(payload, bodyStart + 4)
+    private fun countGifFrames(buf: ByteArray, len: Int): Int {
+        var i = 13
+        if (len < i) return 0
+        val packed = buf[10].toInt() and 0xFF
+        if ((packed and 0x80) != 0) i += 3 * (1 shl ((packed and 0x07) + 1))
+        var frames = 0
+        while (i < len) {
+            when (buf[i++].toInt() and 0xFF) {
+                0x3B -> break
+                0x2C -> {
+                    frames++
+                    if (frames > 1 || i + 9 > len) return frames
+                    val imgPacked = buf[i + 8].toInt() and 0xFF
+                    i += 9
+                    if ((imgPacked and 0x80) != 0) i += 3 * (1 shl ((imgPacked and 0x07) + 1))
+                    i++ // LZW minimum code size
+                    while (i < len) {
+                        val sub = buf[i++].toInt() and 0xFF
+                        if (sub == 0) break
+                        i += sub
                     }
                 }
-                "iinf" -> {
-                    if (bodyEnd - bodyStart < 6) return Result.MALFORMED
-                    seenIinf = true
-                    val version = payload[bodyStart].toInt() and 0xFF
-                    val count: Long
-                    var entryPos: Int
-                    if (version == 0) {
-                        count = readBeUInt16(payload, bodyStart + 4).toLong()
-                        entryPos = bodyStart + 6
-                    } else {
-                        if (bodyEnd - bodyStart < 8) return Result.MALFORMED
-                        count = readBeUInt32(payload, bodyStart + 4)
-                        entryPos = bodyStart + 8
-                    }
-                    if (count < 0L || count > 10_000L) return Result.MALFORMED
-                    var parsedEntries = 0L
-                    while (parsedEntries < count) {
-                        if (entryPos + 8 > bodyEnd) return Result.MALFORMED
-                        val infeSizeLong = readBeUInt32(payload, entryPos)
-                        if (infeSizeLong < 16L || entryPos.toLong() + infeSizeLong > bodyEnd.toLong()) return Result.MALFORMED
-                        val infeSize = infeSizeLong.toInt()
-                        val infeType = String(payload, entryPos + 4, 4, Charsets.US_ASCII)
-                        if (infeType != "infe") return Result.MALFORMED
-                        val infeVer = payload[entryPos + 8].toInt() and 0xFF
-                        val itemId: Long
-                        val itemTypeOffset: Int
-                        when (infeVer) {
-                            2 -> {
-                                if (infeSize < 20) return Result.MALFORMED
-                                itemId = readBeUInt16(payload, entryPos + 12).toLong()
-                                itemTypeOffset = entryPos + 16
-                            }
-                            3 -> {
-                                if (infeSize < 22) return Result.MALFORMED
-                                itemId = readBeUInt32(payload, entryPos + 12)
-                                itemTypeOffset = entryPos + 18
-                            }
-                            else -> return Result.ANIMATED // legacy infe v0/v1 lacks explicit 4CC item_type -> fail-closed
-                        }
-                        val itemType = String(payload, itemTypeOffset, 4, Charsets.US_ASCII)
-                        itemTypes[itemId] = itemType
-                        entryPos += infeSize
-                        parsedEntries++
+                0x21 -> {
+                    i++ // label
+                    while (i < len) {
+                        val sub = buf[i++].toInt() and 0xFF
+                        if (sub == 0) break
+                        i += sub
                     }
                 }
-                "iref" -> {
-                    if (bodyEnd - bodyStart < 4) return Result.MALFORMED
-                    val version = payload[bodyStart].toInt() and 0xFF
-                    val idBytes = if (version == 0) 2 else 4
-                    var refPos = bodyStart + 4
-                    while (refPos < bodyEnd) {
-                        if (refPos + 8 > bodyEnd) return Result.MALFORMED
-                        val refSizeLong = readBeUInt32(payload, refPos)
-                        if (refSizeLong < (8 + idBytes + 2).toLong() || refPos.toLong() + refSizeLong > bodyEnd.toLong()) return Result.MALFORMED
-                        val refSize = refSizeLong.toInt()
-                        val refType = String(payload, refPos + 4, 4, Charsets.US_ASCII)
-                        val refEnd = refPos + refSize
-                        var p = refPos + 8
-                        val fromId = if (idBytes == 2) readBeUInt16(payload, p).toLong() else readBeUInt32(payload, p)
-                        p += idBytes
-                        val refCount = readBeUInt16(payload, p)
-                        p += 2
-                        if (p.toLong() + refCount.toLong() * idBytes.toLong() > refEnd.toLong()) return Result.MALFORMED
-                        if (refType == "dimg") {
-                            val targets = dimgRefs.getOrPut(fromId) { mutableSetOf() }
-                            repeat(refCount) {
-                                val toId = if (idBytes == 2) readBeUInt16(payload, p).toLong() else readBeUInt32(payload, p)
-                                p += idBytes
-                                targets += toId
-                            }
-                        }
-                        refPos += refSize
-                    }
-                }
+                else -> break
             }
-            pos += size
         }
-
-        val pitm = primaryItemId ?: return Result.MALFORMED
-        if (!seenIinf) return Result.MALFORMED
-        val imageItems = itemTypes.filterValues { it !in nonImageTypes }
-        if (pitm !in imageItems) return Result.MALFORMED
-        val allowed = mutableSetOf(pitm)
-        if (imageItems[pitm] == "grid") {
-            allowed += dimgRefs[pitm].orEmpty()
-        }
-        return if (imageItems.keys.all { it in allowed }) Result.STATIC else Result.ANIMATED
-    }
-
-    private fun inspectBmp(input: InputStream, header: ByteArray, headerRead: Int): Result {
-        if (headerRead < 12) return Result.MALFORMED
-        val declaredSize = (header[2].toLong() and 0xFFL) or
-            ((header[3].toLong() and 0xFFL) shl 8) or
-            ((header[4].toLong() and 0xFFL) shl 16) or
-            ((header[5].toLong() and 0xFFL) shl 24)
-        if (declaredSize < 26L) return Result.MALFORMED
-        if (!skipExact(input, declaredSize - headerRead.toLong())) return Result.MALFORMED
-        return if (input.read() >= 0) Result.ANIMATED else Result.STATIC
-    }
-
-    private fun inspectTiff(input: InputStream, header: ByteArray, headerRead: Int): Result {
-        if (headerRead < 8) return Result.MALFORMED
-        val littleEndian = header[0] == 0x49.toByte()
-        fun u16(b: ByteArray, o: Int): Int = if (littleEndian) {
-            (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
-        } else {
-            ((b[o].toInt() and 0xFF) shl 8) or (b[o + 1].toInt() and 0xFF)
-        }
-        fun u32(b: ByteArray, o: Int): Long = if (littleEndian) {
-            (b[o].toLong() and 0xFFL) or ((b[o + 1].toLong() and 0xFFL) shl 8) or
-                ((b[o + 2].toLong() and 0xFFL) shl 16) or ((b[o + 3].toLong() and 0xFFL) shl 24)
-        } else {
-            ((b[o].toLong() and 0xFFL) shl 24) or ((b[o + 1].toLong() and 0xFFL) shl 16) or
-                ((b[o + 2].toLong() and 0xFFL) shl 8) or (b[o + 3].toLong() and 0xFFL)
-        }
-        val ifdOffset = u32(header, 4)
-        if (ifdOffset < 8L) return Result.MALFORMED
-        val stream = PrefixedStream(header, 8, headerRead, input)
-        if (!skipExact(stream, ifdOffset - 8L)) return Result.MALFORMED
-        val countBuf = ByteArray(2)
-        if (!readExact(stream, countBuf, 2)) return Result.MALFORMED
-        val entryCount = u16(countBuf, 0)
-        if (entryCount <= 0 || entryCount > 4096) return Result.MALFORMED
-        val entryBuf = ByteArray(12)
-        repeat(entryCount) {
-            if (!readExact(stream, entryBuf, 12)) return Result.MALFORMED
-            val tag = u16(entryBuf, 0)
-            if (tag == 0x014A) return Result.ANIMATED // SubIFDs (secondary embedded images)
-        }
-        val nextIfdBuf = ByteArray(4)
-        if (!readExact(stream, nextIfdBuf, 4)) return Result.MALFORMED
-        return if (u32(nextIfdBuf, 0) != 0L) Result.ANIMATED else Result.STATIC // multi-page TIFF
+        return frames
     }
 }
 

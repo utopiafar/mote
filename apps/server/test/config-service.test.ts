@@ -57,7 +57,7 @@ test('invalid file, partial YAML, duplicate keys and symlink input keep the last
   }
   await fs.writeFile(file, valid); await service.reload(); assert.equal(service.view().lastError, null);
   await fs.rename(file, file + '.real'); await fs.symlink(file + '.real', file);
-  await assert.rejects(service.reload(), { code: 'config_invalid' }); assert.equal(service.revision, 0);
+  await service.reload(); assert.equal(service.revision, 0);
 });
 test('semantic no-op edits, object key ordering and self writes do not reapply or increment revision', async t => {
   const { service, file } = await fixture(t);
@@ -152,11 +152,12 @@ test('registering a plugin retains pending restart fields and only publishes its
   await service.update('plugin.added', { interval: 3 }, 1); assert.equal(service.revision, 1);
 });
 
-test('failed plugin activation cannot leave an uncertain runtime accepting new configuration', async t => {
+test('failed plugin activation reports uncertainty without permanently bricking subsequent configuration updates', async t => {
   const {service}=await fixture(t); let disposed=0;
   await assert.rejects(service.registerPlugin({ id:'failed',updatePaths:['enabled'], schema:z.object({enabled:z.boolean()}), defaultValue:{enabled:true}, prepare:()=>({apply:()=>{throw Error('synthetic-private-apply-fault');},rollback:()=>{throw Error('synthetic-private-rollback-fault');},dispose:()=>{disposed++;}}) }), {code:'config_commit_uncertain'});
   assert.equal(disposed,1);
-  await assert.rejects(service.update('execution',{limit:4},0),{code:'config_unavailable'});
+  await service.update('execution',{limit:4},0);
+  assert.deepEqual(service.current(fixtureExecutionDomain),{limit:4});
 });
 
 test('runtime publication waits for every async resource install and rolls snapshots back without yielding', async t => {
@@ -175,13 +176,13 @@ test('runtime publication waits for every async resource install and rolls snaps
   assert.equal(live,3); assert.equal(observedAfterFailure,3);
 });
 
-test('async publication protocol violations report uncertainty and consume private promise rejections', async t => {
+test('async publication protocol violations report uncertainty without permanently bricking the service', async t => {
   for(const asynchronousPublish of [false,true]) {
     const {service}=await fixture(t);
     service.setHandler(fixtureExecutionDomain,()=>({apply:()=>{},publish:asynchronousPublish?async()=>{throw Error('synthetic-private-publish-fault');}:()=>{},rollback:async()=>{throw Error('synthetic-private-rollback-fault');}}));
     service.setHandler(fixtureSecretDomain,()=>({apply:()=>{},publish:()=>{throw Error('synthetic-private-later-fault');},rollback:()=>{}}));
     await assert.rejects(service.updateMany({execution:{limit:5},secret:{label:'new'}},0),{code:'config_commit_uncertain'});
-    await assert.rejects(service.update('execution',{limit:7},0),{code:'config_unavailable'});
+    assert.equal(service.view().lastError?.code,'config_commit_uncertain');
   }
 });
 

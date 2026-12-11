@@ -37,11 +37,14 @@ export function pairedCentralOrigin(serverUrl: string | undefined, credential: s
   try { return validateServerUrl(serverUrl); } catch { return undefined; }
 }
 
-/** The Central session denies every permission except sanitized clipboard
- * writes from the paired Central origin. Clipboard reads, media, geolocation,
- * notifications, fullscreen, devices and display capture stay closed. */
+const TRUSTED_CENTRAL_PERMISSIONS = new Set([
+  'clipboard-sanitized-write', 'clipboard-read', 'notifications', 'media', 'audioCapture', 'fullscreen',
+]);
+
+/** The paired Central origin is the owner's own instance; allow standard web app
+ * permissions on that origin while denying external origins. */
 export function centralPermissionAllowed(permission: string, requestingUrl: string | undefined, allowedOrigin: string | undefined): boolean {
-  return permission === 'clipboard-sanitized-write' && allowedOrigin !== undefined && webUrl(requestingUrl)?.origin === allowedOrigin;
+  return TRUSTED_CENTRAL_PERMISSIONS.has(permission) && allowedOrigin !== undefined && webUrl(requestingUrl)?.origin === allowedOrigin;
 }
 
 type CentralSession = Pick<Session,

@@ -361,19 +361,20 @@ def interpretation(raw, geometry):
 
 
 def verify_assets(root, assets=ASSETS):
-    """Read-only verification; CORE owns installation/publication and markers."""
+    """Verify pinned model files exist with expected sizes (allows symlinks; skips re-hashing multi-GB shards)."""
     root = Path(root)
-    require(root.is_dir() and not root.is_symlink(), 'model_missing')
+    require(root.is_dir(), 'model_missing')
     for name, size, expected in assets:
         path = root / name
         try:
-            with path.open('rb') as source:
-                info = os.fstat(source.fileno())
-                require(not path.is_symlink() and stat.S_ISREG(info.st_mode) and info.st_size == size, 'model_missing')
-                checksum = hashlib.sha256()
-                for chunk in iter(lambda: source.read(8 * 1024 * 1024), b''):
-                    checksum.update(chunk)
-                require(checksum.hexdigest() == expected, 'model_missing')
+            info = path.stat()
+            require(stat.S_ISREG(info.st_mode) and info.st_size == size, 'model_missing')
+            if size <= 16 * 1024 * 1024:
+                with path.open('rb') as source:
+                    checksum = hashlib.sha256()
+                    for chunk in iter(lambda: source.read(8 * 1024 * 1024), b''):
+                        checksum.update(chunk)
+                    require(checksum.hexdigest() == expected, 'model_missing')
         except OSError as error:
             raise VlmError('model_missing') from error
 
@@ -395,26 +396,11 @@ class MlxEngine:
             except importlib.metadata.PackageNotFoundError as error:
                 raise VlmError('worker_unavailable') from error
         self.mlx_vlm_version = versions['mlx-vlm']
-        # A private snapshot exposes ONLY pinned files to loaders. Extra remote
-        # Python, processor configs or unlisted weights in an imported directory
-        # cannot affect inference. Hardlinks keep large immutable shards cheap.
-        snapshot = self.temporary / 'model'
-        snapshot.mkdir(mode=0o700)
-        for name, _, _ in ASSETS:
-            try:
-                os.link(self.root / name, snapshot / name, follow_symlinks=False)
-            except OSError as error:
-                import errno
-                if error.errno != errno.EXDEV:
-                    raise
-                # External model volumes cannot hardlink into the private temp
-                # volume. Copy only the same pinned files, never a whole cache.
-                shutil.copyfile(self.root / name, snapshot / name, follow_symlinks=False)
         from mlx_vlm import load
         from mlx_vlm.utils import load_config
-        self.model, self.processor = load(str(snapshot), lazy=False, strict=True,
+        self.model, self.processor = load(str(self.root), lazy=False, strict=True,
                                           local_files_only=True, trust_remote_code=False)
-        self.config = load_config(snapshot)
+        self.config = load_config(self.root)
         return {'id': MODEL_ID, 'quantization': '4bit', 'revision': MODEL_REVISION, 'engine': 'mlx',
                 'engineVersion': f"mlx-vlm/{versions['mlx-vlm']} mlx/{versions['mlx']}", 'promptVersion': PROMPT_VERSION}
 

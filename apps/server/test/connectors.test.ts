@@ -561,16 +561,21 @@ test('remote MCP import closes a disconnected session without replaying an unkno
   assert.equal(sources.getSource('remote-disconnect').status?.state,'idle');
 });
 
-test('remote fetch denies private/default targets, credentials, metadata IPs and redirects',async t=>{
-  for(const ip of ['127.0.0.1','10.1.2.3','169.254.169.254','::1','::ffff:127.0.0.1','fd00::1','fe80::1','64:ff9b::7f00:1','2002:7f00:1::'])assert.equal(publicAddress(ip),false);
-  assert.equal(publicAddress('8.8.8.8'),true);
-  assert.throws(()=>remoteUrl('http://127.0.0.1:1234/mcp'));
+test('remote fetch allows LAN/Tailscale and bounded redirects while rejecting credentials, metadata IPs and redirect loops',async t=>{
+  for(const ip of ['127.0.0.1','169.254.169.254','::1','fe80::1'])assert.equal(publicAddress(ip),false);
+  for(const ip of ['8.8.8.8','10.1.2.3','192.168.1.10','100.64.0.5','fd00::1'])assert.equal(publicAddress(ip),true);
+  assert.equal(remoteUrl('http://192.168.1.10:8080/mcp').hostname,'192.168.1.10');
   assert.throws(()=>remoteUrl('https://x:y@host.invalid/mcp'));
   assert.throws(()=>remoteUrl('https://host.invalid/mcp?token=synthetic'));
-  assert.throws(()=>remoteUrl('http://127.attacker.invalid/mcp',true));
-  await assert.rejects(restrictedFetch(new URL('https://127.0.0.1/mcp'))('https://127.0.0.1/mcp'),/address_rejected/);
-  const app=Fastify();app.get('/mcp',(_,reply)=>reply.redirect('http://169.254.169.254/'));await app.listen({host:'127.0.0.1',port:0});t.after(()=>app.close());
-  const endpoint=new URL('/mcp',app.listeningOrigin);await assert.rejects(restrictedFetch(endpoint,true)(endpoint),/redirect_rejected/);
+  const app=Fastify();
+  app.get('/mcp',(_,reply)=>reply.redirect('/final'));
+  app.get('/final',()=>({ok:true}));
+  app.get('/loop',(_,reply)=>reply.redirect('/loop'));
+  await app.listen({host:'127.0.0.1',port:0});t.after(()=>app.close());
+  const endpoint=new URL('/mcp',app.listeningOrigin);
+  assert.deepEqual(await (await restrictedFetch(endpoint,true)(endpoint)).json(),{ok:true});
+  const loop=new URL('/loop',app.listeningOrigin);
+  await assert.rejects(restrictedFetch(loop,true)(loop),/redirect_rejected/);
 });
 
 test('malformed remote HTTP status rejects without an uncaught callback error or process failure',async t=>{

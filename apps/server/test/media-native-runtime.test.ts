@@ -12,12 +12,13 @@ test('installer environment isolates profile cache and never forwards credential
  assert.equal(env.PATH,'/usr/bin');assert.equal(env.HTTPS_PROXY,'http://127.0.0.1:9999');assert.equal(env.UV_CACHE_DIR,'/generated/profile/cache');assert.equal(env.UV_INDEX_URL,'https://pypi.org/simple');
  for(const name of ['HOME','OPENAI_API_KEY','MOTE_TOKEN','PIP_EXTRA_INDEX_URL','PYTHONPATH','UV_EXTRA_INDEX_URL'])assert.equal(env[name],undefined);
 });
-test('bootstrap validates digest and bytes before executable extraction and rejects non-upstream redirects',async()=>{
+test('bootstrap validates digest and bytes before executable extraction and rejects credentialed or non-HTTP redirects',async()=>{
  const data=Buffer.from('generated archive'),spec={target:'generated',bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')};
  assert.deepEqual(await downloadMediaBootstrap(spec,{fetchImpl:async()=>new Response(data)}),data);
  await assert.rejects(downloadMediaBootstrap({...spec,sha256:'0'.repeat(64)},{fetchImpl:async()=>new Response(data)}),/download_checksum/);
  await assert.rejects(downloadMediaBootstrap(spec,{fetchImpl:async()=>new Response(Buffer.concat([data,Buffer.from('x')]))}),/download_size/);
- await assert.rejects(downloadMediaBootstrap(spec,{fetchImpl:async()=>new Response(null,{status:302,headers:{location:'https://untrusted.invalid/uv'}})}),/download_source/);
+ await assert.rejects(downloadMediaBootstrap(spec,{fetchImpl:async()=>new Response(null,{status:302,headers:{location:'https://user:pass@mirror.invalid/uv'}})}),/download_source/);
+ await assert.rejects(downloadMediaBootstrap(spec,{fetchImpl:async()=>new Response(null,{status:302,headers:{location:'file:///tmp/uv'}})}),/download_source/);
 });
 test('cancelled dependency subprocess exits before caller is released, without publishing a late receipt',async t=>{
  const folder=await mkdtemp(join(tmpdir(),'mote-dependency-cancel-'));t.after(()=>rm(folder,{recursive:true,force:true}));

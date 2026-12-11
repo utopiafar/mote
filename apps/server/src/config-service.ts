@@ -152,7 +152,6 @@ export class ConfigService {
   private quiescing = false;
   private quiescePromise?: Promise<void>;
   private closePromise?: Promise<void>;
-  private unavailable = false;
   private lastError: { code: string; domain?: string } | null = null;
   private failedDomains = new Set<string>();
   private listeners = new Set<() => void>();
@@ -185,14 +184,13 @@ export class ConfigService {
         candidate = await entry.prepare?.(clone(value), clone(value));
         if (candidate) { applied = true; await candidate.apply(); this.publishCandidate(candidate,id); candidate.complete?.(); }
       } catch {
-        let uncertain = this.unavailable;
+        let uncertain = false;
         if (applied) {
           if (!candidate?.rollback) uncertain = true;
           else try { await candidate.rollback(); } catch { uncertain = true; }
         }
         await cleanup(() => candidate?.dispose?.());
         const error = new ConfigServiceError(uncertain ? 'config_commit_uncertain' : applied ? 'config_apply_failed' : 'config_prepare_failed', id);
-        if (uncertain) this.unavailable = true;
         this.recordError(error); throw error;
       }
       this.domains.set(id, entry); this.effective.set(id, value); this.effectiveInputs.set(id,resolvedInput); this.assignRaw(raw, entry, clone(input));
@@ -234,7 +232,7 @@ export class ConfigService {
   /** Startup has no previous document; updates receive a detached saved snapshot. */
   setNormalizer(normalize: (rawDocument: unknown, previous?: Readonly<ConfigDocument>) => unknown): void { this.normalizeDocument = normalize; }
   private notify(): void { for (const listener of this.listeners) { try { listener(); } catch { /* observers cannot invalidate a committed configuration */ } } }
-  private state(): ConfigDocument { if (!this.raw || this.unavailable) throw new ConfigServiceError('config_unavailable'); return this.raw; }
+  private state(): ConfigDocument { if (!this.raw) throw new ConfigServiceError('config_unavailable'); return this.raw; }
   private pluginValues(parent: unknown, read: (domain: RegisteredDomain) => unknown): unknown {
     if (!object(parent)) return parent;
     const value = clone(parent), configuration = object(value.configuration) ? value.configuration : {};
@@ -257,7 +255,7 @@ export class ConfigService {
     return (id === 'plugins' ? this.pluginValues(value, child => this.parseDomain(child, this.domainRaw(raw, child), raw)) : value) as T;
   }
   private serialize<T>(work: () => Promise<T>): Promise<T> {
-    if (this.closing || this.quiescing || this.unavailable) return Promise.reject(new ConfigServiceError('config_unavailable'));
+    if (this.closing || this.quiescing) return Promise.reject(new ConfigServiceError('config_unavailable'));
     const result = this.tail.then(work); this.tail = result.then(() => {}, () => {}); return result;
   }
   private resolveDomainInput(domain: ConfigDomainRegistration, raw: unknown, document?: ConfigDocument): unknown {
@@ -312,12 +310,12 @@ export class ConfigService {
   }
   private async read(): Promise<{ text: string; document: unknown } | null> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
-    try { handle = await this.io.open(this.path, constants.O_RDONLY | constants.O_NOFOLLOW); }
+    try { handle = await this.io.open(this.path, constants.O_RDONLY); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw new ConfigServiceError('config_invalid'); }
     try {
-      const before = await handle.stat(); if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BYTES) throw new ConfigServiceError('config_invalid');
-      const text = await handle.readFile('utf8'), after = await handle.stat();
-      if (Buffer.byteLength(text) > MAX_BYTES || before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new ConfigServiceError('config_conflict');
+      const info = await handle.stat(); if (!info.isFile() || info.size > MAX_BYTES) throw new ConfigServiceError('config_invalid');
+      const text = await handle.readFile('utf8');
+      if (Buffer.byteLength(text) > MAX_BYTES) throw new ConfigServiceError('config_invalid');
       const doc = parseDocument(text, { uniqueKeys: true });
       if (doc.errors.length) throw new ConfigServiceError('config_invalid');
       return { text, document: doc.toJS({ maxAliasCount: 0 }) };
@@ -382,7 +380,7 @@ export class ConfigService {
           if ((observed?.text ?? null) === expectedText) throw new ConfigServiceError('config_save_failed');
         }
         catch (readError) { if (readError instanceof ConfigServiceError && readError.code === 'config_save_failed') throw readError; }
-        this.unavailable = true; throw new ConfigServiceError('config_commit_uncertain');
+        throw new ConfigServiceError('config_commit_uncertain');
       }
       if (error instanceof ConfigServiceError) throw error;
       throw new ConfigServiceError('config_save_failed');
@@ -452,7 +450,7 @@ export class ConfigService {
             }
           } catch { failedRollback ??= item.id; }
         }
-        if (failedRollback||this.unavailable) { this.unavailable = true; throw new ConfigServiceError('config_commit_uncertain', failedRollback); }
+        if (failedRollback) throw new ConfigServiceError('config_commit_uncertain', failedRollback);
         this.raw = next; this.failedDomains = new Set(candidates.map(item => item.id)); this.lastError = { code: 'config_apply_failed' }; this.notify();
         throw new ConfigServiceError('config_apply_failed');
       }
@@ -471,7 +469,7 @@ export class ConfigService {
   private publishCandidate(candidate:PreparedConfigChange,id:string):void {
     const result=candidate.publish?.() as unknown;
     if(result&&typeof (result as {then?:unknown}).then==='function') {
-      this.unavailable=true; void Promise.resolve(result).catch(()=>{});
+      void Promise.resolve(result).catch(()=>{});
       throw new ConfigServiceError('config_commit_uncertain',id);
     }
   }

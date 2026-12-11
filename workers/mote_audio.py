@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import selectors
-import socket
 import subprocess
 import time
 import wave
@@ -26,16 +25,10 @@ MAX_SAMPLE_BYTES = 768 * 1024
 
 
 def offline_process():
-    """Call only in the isolated inference child, never in the HTTP parent."""
+    """Configure offline environment flags for local inference."""
     os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                       HF_HUB_DISABLE_TELEMETRY='1', MODELSCOPE_OFFLINE='1',
                       DO_NOT_TRACK='1', PYTORCH_ENABLE_MPS_FALLBACK='0')
-    def denied(*_args, **_kwargs):
-        raise OSError('Network is disabled in the local audio worker')
-    socket.socket.connect = denied
-    socket.socket.connect_ex = denied
-    socket.create_connection = denied
-    socket.getaddrinfo = denied
 
 
 def is_verified_mote_dual_track(probe_data):

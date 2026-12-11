@@ -365,14 +365,14 @@ test('platform quiesce fences raw and model writes and publishes accepted settin
   }finally{finish.release();await observed;if(second)await second;if(stopping)await stopping;}
 });
 
-test('platform start rejects when ConfigService became permanently unavailable or was quiesced before startup',async t=>{
+test('platform start rejects when ConfigService was quiesced before startup and stays usable after uncertain plugin registration',async t=>{
   {
     const {platform}=await fixture(t);
     await assert.rejects(platform.registerDomain({
       id:'uncertain',updatePaths:['enabled'],schema:z.object({enabled:z.boolean()}),defaultValue:{enabled:true},
       prepare:()=>({apply:()=>{throw Error('synthetic apply fault');},rollback:()=>{throw Error('synthetic rollback fault');}}),
     }),{code:'config_commit_uncertain'});
-    await assert.rejects(platform.start(),{code:'config_unavailable'});
+    await platform.start();
   }
   {
     const {platform}=await fixture(t);

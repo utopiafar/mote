@@ -131,6 +131,7 @@ export function validatePluginArchive(bytes:Uint8Array,manifest:PluginManifest){
 }
 
 export class GitHubPluginReleases {
+  private readonly verifiedCache=new Set<string>();
   constructor(readonly directory:string,private transport:PluginReleaseTransport=publicTransport,readonly repoRoot=repositoryRoot(),private readonly extraCatalog:readonly OfficialPluginCatalogEntry[]=[]){}
   private resolveLocal(entry:OfficialPluginCatalogEntry&{localDirectory:string}):ResolvedPluginRelease{
     const directory=officialPluginLocalDirectory(this.repoRoot,entry.localDirectory),stored=readOfficialLocalManifest(directory);
@@ -183,18 +184,22 @@ export class GitHubPluginReleases {
       for(const [path,data] of Object.entries(entries)){if(path.endsWith('/'))continue;const target=join(temporary,path);await mkdir(join(target,'..'),{recursive:true,mode:0o700});await writeFile(target,data,{mode:0o600});}
       await writeFile(join(temporary,'mote-install-lock.json'),JSON.stringify({digest:release.preview.source.digest,source:release.preview.source,manifest:release.manifest}),{mode:0o600});
       await writeFile(join(temporary,'mote-source.zip'),bytes,{mode:0o600});
-      await rename(temporary,destination);return destination;
+      await rename(temporary,destination);this.verifiedCache.add(`${destination}\0${release.preview.source.digest}`);return destination;
     }finally{await rm(temporary,{recursive:true,force:true});}
   }
   verifyInstalled(directory:string,digest:string,manifest:PluginManifest){
+    const cacheKey=`${directory}\0${digest}`;
     try{
+      const lock=JSON.parse(readFileSync(join(directory,'mote-install-lock.json'),'utf8')) as {digest?:string};
+      if(lock.digest!==digest)throw Error('lock_hash');
+      if(this.verifiedCache.has(cacheKey)&&statSync(join(directory,manifest.entry)).isFile())return;
       const source=readFileSync(join(directory,'mote-source.zip'));if(hash(source)!==digest)throw Error('archive_hash');
       const entries=validatePluginArchive(source,manifest),expected=new Set(Object.keys(entries).filter(path=>!path.endsWith('/')));
       expected.add('mote-install-lock.json');expected.add('mote-source.zip');
       const walk=(relative='')=>{for(const file of readdirSync(join(directory,relative))){const path=relative?relative+'/'+file:file,stat=lstatSync(join(directory,path));if(stat.isSymbolicLink())throw Error('link');if(stat.isDirectory())walk(path);else if(!stat.isFile()||!expected.has(path))throw Error('unexpected_file');}};walk();
       for(const [path,data] of Object.entries(entries))if(!path.endsWith('/')&&hash(readFileSync(join(directory,path)))!==hash(data))throw Error('entry_hash');
-      if(JSON.parse(readFileSync(join(directory,'mote-install-lock.json'),'utf8')).digest!==digest)throw Error('lock_hash');
-    }catch{throw new StoreError('Installed adapter integrity mismatch; remove the cached artifact and resolve it again',409);}
+      this.verifiedCache.add(cacheKey);
+    }catch{this.verifiedCache.delete(cacheKey);throw new StoreError('Installed adapter integrity mismatch; remove the cached artifact and resolve it again',409);}
   }
   schema(manifest:PluginManifest):PluginConfigurationField[]{return manifest.configuration as PluginConfigurationField[];}
 }
