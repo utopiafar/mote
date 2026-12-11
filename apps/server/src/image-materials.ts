@@ -15,12 +15,12 @@ export type ImageMaterialProjection={
 };
 /** A read snapshot of the current producer's persisted envelope. This is an
  * in-memory projection input, not another wire format or readiness authority. */
-export type ImageMaterialSnapshot={
- input:Pick<ImageInputRow,'capture_id'|'hash'|'mime'|'revision'|'policy_json'|'understanding_enabled'|'semantic_withdrawn'>;
- originalAvailable:boolean;understandingEnabled:boolean;
- products:{id:string;name:string;kind:string;json:string}[];
- jobs:{name:string;kind?:string;state:string;error?:string|null}[];
-};
+ export type ImageMaterialSnapshot={
+  input:Pick<ImageInputRow,'capture_id'|'hash'|'mime'|'revision'|'policy_json'|'understanding_enabled'|'semantic_withdrawn'>&{screen_mode?:string|null};
+  originalAvailable:boolean;understandingEnabled:boolean;
+  products:{id:string;name:string;kind:string;json:string}[];
+  jobs:{name:string;kind?:string;state:string;error?:string|null}[];
+ };
 const evidenceSchema=imageViewSchema.innerType().pick({original:true,coordinateSpace:true}).extend({ref:z.string(),revision:z.string()}).strict()
  .refine(value=>value.original.width*value.original.height<=IMAGE_MAX_PIXELS,'Original decoded pixel limit exceeded');
 
@@ -31,7 +31,7 @@ const evidenceSchema=imageViewSchema.innerType().pick({original:true,coordinateS
  */
 export function projectImageMaterial(snapshot:ImageMaterialSnapshot):ImageMaterialProjection {
  const {input}=snapshot,policy=input.policy_json?JSON.parse(input.policy_json):undefined;
- const archiveOnly=policy?.profile?.processorId==='archive',products:ImageProduct[]=[],invalid=new Set<string>();
+ const archiveOnly=policy?.profile?.processorId==='archive'||input.screen_mode==='archive',products:ImageProduct[]=[],invalid=new Set<string>();
  for(const row of snapshot.products){
   try{
    const value=JSON.parse(row.json),source=value.input;

@@ -2,7 +2,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {ProviderFailure,captureOcrState,fileProcessingSchema,transcriptSchema,unknownAttributionContext,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
+import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,resolveScreenImageProcessing,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
 import {liveSourceContextPins} from './source-context-lineage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
@@ -19,7 +19,7 @@ import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {imageSettingsSchema,perceptionConfigurationSchema,defaultPerceptionConfiguration,type PerceptionConfiguration} from './perception-configuration.js';
 import type {ConfigService} from './config-service.js';
-import {perceptionConfigDomain} from './config.js';
+import {perceptionConfigDomain,capturePolicyConfigDomain} from './config.js';
 import {effectiveProcessorParameters} from './file-processors.js';
 import {MEDIA_CATALOG,type MediaAssets} from './media-assets.js';
 import {requestLocalJson,isLoopback} from './local-http.js';
@@ -73,16 +73,23 @@ export class ImageProcessing {
  private unregister:Array<()=>Promise<void>>=[];private disposeInputs:()=>void;
  private attachments:ImageAttachmentIntake;private closed=false;private quiescing=false;private closing?:Promise<void>;private workerReady=false;private checkedAt=0;private probe?:Promise<void>;
  private readonly processorAdmission:ProcessorAdmission;
- private prepareCursor=0;private readonly media:MediaRuntimeSettings;private savedSettings:PerceptionConfiguration;
+ private prepareCursor=0;private readonly media:MediaRuntimeSettings;private savedSettings:PerceptionConfiguration;private savedCapturePolicy:CapturePolicy;
  private previews=new Map<string,{expires:number;watermark:number;query:z.infer<typeof historicalSchema>;captureIds?:string[]}>();
- constructor(private store:Store,private processing:FileProcessing,engine:ExecutionEngine,private options:{modelAuthority?:ModelProcessingAuthority;understanding?:ImageUnderstanding;mediaAssets?:MediaAssets;media?:Partial<MediaRuntimeSettings>;configService?:ConfigService;configuration?:PerceptionConfiguration;materials?:MaterialStore;probeOcr?:()=>Promise<boolean>}={}){
+ constructor(private store:Store,private processing:FileProcessing,engine:ExecutionEngine,private options:{modelAuthority?:ModelProcessingAuthority;understanding?:ImageUnderstanding;mediaAssets?:MediaAssets;media?:Partial<MediaRuntimeSettings>;configService?:ConfigService;configuration?:PerceptionConfiguration;capturePolicy?:CapturePolicy;materials?:MaterialStore;probeOcr?:()=>Promise<boolean>}={}){
   this.media=mediaRuntimeSettings(options.media);this.processorAdmission=new ProcessorAdmission(store);
   this.savedSettings=options.configService?.current(perceptionConfigDomain)??perceptionConfigurationSchema.parse(options.configuration??defaultPerceptionConfiguration());
+  const hasCapturePolicyDomain=Boolean(options.configService?.view().domains.some(domain=>domain.id===capturePolicyConfigDomain.id));
+  this.savedCapturePolicy=(hasCapturePolicyDomain?options.configService?.current(capturePolicyConfigDomain):undefined)??capturePolicySchema.parse(options.capturePolicy??defaultCapturePolicy());
   this.publishSettings();
+  this.publishCapturePolicy(this.savedCapturePolicy);
   options.configService?.setHandler(perceptionConfigDomain,next=>{
    const value=next,previous=structuredClone(this.savedSettings);
    // Permissions must remain old while any domain awaits resource preparation.
    return {apply:()=>{},publish:()=>this.publishConfiguration(value),rollback:()=>this.publishConfiguration(previous),complete:()=>this.completeSettings(value)};
+  });
+  if(hasCapturePolicyDomain)options.configService?.setHandler(capturePolicyConfigDomain,next=>{
+   const value=next,previous=structuredClone(this.savedCapturePolicy);
+   return {apply:()=>{},publish:()=>this.publishCapturePolicy(value),rollback:()=>this.publishCapturePolicy(previous)};
   });
   this.engine=engine;this.inputs=processing.runtime.imageInputs;installImageSchema(store);
   this.disposeInputs=installImageInputs(store,processing.files,this.inputs);
@@ -154,6 +161,10 @@ export class ImageProcessing {
   return {id,exclusion:this.exclusion(id),wait:this.processing.imageProcessorWait(id),original:{state:this.original(row)?'ready':'unavailable',hash:row.hash,mimeType:row.mime},policy,automatic:Boolean(row.auto_eligible),understandingEnabled:Boolean(row.understanding_enabled&&this.settings().understandingEnabled),products,jobs,materials:materials.map(m=>({id:m.id,state:m.state??'pending'})),memory};
  }
  private publishSettings(){this.store.db.prepare("INSERT INTO settings VALUES('perception-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(this.savedSettings));}
+ private publishCapturePolicy(next:CapturePolicy){
+  this.savedCapturePolicy=structuredClone(next);
+  this.store.db.prepare("INSERT INTO settings VALUES('capture-policy-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(this.savedCapturePolicy));
+ }
  private publishConfiguration(next:PerceptionConfiguration){
   this.savedSettings=structuredClone(next);this.publishSettings();
  }
@@ -316,6 +327,10 @@ export class ImageProcessing {
    try{
     if(this.excludeMetadata(row))continue;
     if(!row.policy_json){const selected=this.binding(row).applied;db.prepare('UPDATE image_inputs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(selected),row.capture_id);row={...row,policy_json:JSON.stringify(selected)};}
+    if(row.adapter==='mote.capture-image'&&row.screen_mode==='archive'){
+     db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,'ocr','cancelled',?,'policy_archive_only') ON CONFLICT(capture_id,kind) DO UPDATE SET state='cancelled',error='policy_archive_only'").run(row.capture_id,Date.now());
+     continue;
+    }
     const binding=this.binding(row);
     if(binding.applied.profile.processorId==='archive'){
      db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at) VALUES(?,'ocr','succeeded',?) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,Date.now());
@@ -482,7 +497,10 @@ export class ImageProcessing {
   if(this.excludeMetadata(row))return {queued:false};
   const wait=this.processing.imageProcessorWait(id);if(wait==='running'||wait==='unknown'&&(!confirmUnknown||!this.processing.ownerCanConfirmUnknown(id,this.options.modelAuthority)))throw new StoreError('Previous image processing has not finished or its completion is unknown',409);if(confirmUnknown)this.processing.clearImageProcessorWait(id);
   const intentChanged=rememberIntent?this.processing.rememberModelIntent(id,'image',this.options.modelAuthority):Boolean(this.processing.modelIntent(id,'image'));
-  const pinned=this.pinnedUnderstanding(row),currentRow={...row,policy_json:null};let changed=false;const changedStages:string[]=[];
+  const pinned=this.pinnedUnderstanding(row);
+  const nextScreenMode=row.adapter==='mote.capture-image'?resolveScreenImageProcessing(this.savedCapturePolicy,{platform:row.platform,appId:row.app_id}):null;
+  const nextUnderstanding=row.adapter==='mote.capture-image'?Number(nextScreenMode==='ocr_and_vlm'&&this.settings().understandingEnabled):Number(this.settings().understandingEnabled);
+  const currentRow={...row,policy_json:null,screen_mode:nextScreenMode,understanding_enabled:nextUnderstanding};let changed=false;const changedStages:string[]=[];
   try{
    const plan=this.recipe(currentRow),prior=this.engine.list({operationId:'image:'+id,limit:100}).items;
    const modelChanged=pinned!==undefined&&pinned!==(this.options.understanding?.selection(plan.binding.settings.analysisModel).fingerprint??'unconfigured');
@@ -493,7 +511,7 @@ export class ImageProcessing {
    changed=modelChanged||changedStages.length>0;
   }catch{changed=true;/* Retry may adopt a new policy even when the old service or recipe is unavailable. */}
   if(intentChanged){for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id);}else this.cancel(id,false);
-  this.store.db.prepare('UPDATE image_inputs SET semantic_withdrawn=0 WHERE capture_id=?').run(id);this.store.db.prepare('UPDATE image_inputs SET auto_eligible=1,generation=generation+?,reuse_allowed=?,policy_json=NULL,understanding_enabled=? WHERE capture_id=?').run(Number(recompute||intentChanged||changed),Number(!recompute),Number(this.settings().understandingEnabled),id);
+  this.store.db.prepare('UPDATE image_inputs SET semantic_withdrawn=0 WHERE capture_id=?').run(id);this.store.db.prepare('UPDATE image_inputs SET auto_eligible=1,generation=generation+?,reuse_allowed=?,policy_json=NULL,screen_mode=?,understanding_enabled=? WHERE capture_id=?').run(Number(recompute||intentChanged||changed),Number(!recompute),nextScreenMode,nextUnderstanding,id);
   // Explicit completion grants a fresh budget to the unfinished current plan.
   // Successful OCR and superseded generations keep their existing receipts.
   if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT e.id FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND json_extract(e.input,'$.generation')=? AND e.state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);

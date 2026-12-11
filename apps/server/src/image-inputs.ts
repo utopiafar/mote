@@ -2,7 +2,7 @@ import {fileAttachmentAvailable,fileProcessingObjectHash,FileAttachments} from '
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {FileStore} from './files.js';
 
-export type ImageInputRow={capture_id:string;adapter:string;source_id:string;hash:string|null;mime:string;revision:string;override_id:string|null;auto_eligible:number;generation:number;policy_json:string|null;created_at:number;understanding_enabled:number;reuse_allowed:number;semantic_withdrawn:number};
+export type ImageInputRow={capture_id:string;adapter:string;source_id:string;hash:string|null;mime:string;revision:string;override_id:string|null;app_id:string;platform:string;screen_mode:string|null;auto_eligible:number;generation:number;policy_json:string|null;created_at:number;understanding_enabled:number;reuse_allowed:number;semantic_withdrawn:number};
 export type ImageOriginal={hash:string;mimeType:string;sizeBytes:number;read():AsyncIterable<Buffer>};
 export type ImageInputAdapter={id:string;version:string;resolve(row:ImageInputRow):ImageOriginal|undefined};
 /** Trusted adapters read accepted originals. Thumbnail/region outputs never enter
@@ -32,9 +32,13 @@ export function installImageSchema(store:Store){
  const db=store.db;
  db.exec(`CREATE TABLE IF NOT EXISTS image_inputs(
   capture_id TEXT PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,adapter TEXT NOT NULL,source_id TEXT NOT NULL,
-  hash TEXT,mime TEXT NOT NULL,revision TEXT NOT NULL,override_id TEXT,auto_eligible INTEGER NOT NULL DEFAULT 1,
-  generation INTEGER NOT NULL DEFAULT 0,reuse_allowed INTEGER NOT NULL DEFAULT 1,understanding_enabled INTEGER NOT NULL DEFAULT 1,semantic_withdrawn INTEGER NOT NULL DEFAULT 0,policy_json TEXT,created_at INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS image_products(
+  hash TEXT,mime TEXT NOT NULL,revision TEXT NOT NULL,override_id TEXT,app_id TEXT NOT NULL DEFAULT '',platform TEXT NOT NULL DEFAULT '',screen_mode TEXT,auto_eligible INTEGER NOT NULL DEFAULT 1,
+  generation INTEGER NOT NULL DEFAULT 0,reuse_allowed INTEGER NOT NULL DEFAULT 1,understanding_enabled INTEGER NOT NULL DEFAULT 1,semantic_withdrawn INTEGER NOT NULL DEFAULT 0,policy_json TEXT,created_at INTEGER NOT NULL);`);
+ const inputColumns=new Set((db.prepare('PRAGMA table_info(image_inputs)').all() as {name:string}[]).map(column=>column.name));
+ if(!inputColumns.has('app_id'))db.exec("ALTER TABLE image_inputs ADD COLUMN app_id TEXT NOT NULL DEFAULT ''");
+ if(!inputColumns.has('platform'))db.exec("ALTER TABLE image_inputs ADD COLUMN platform TEXT NOT NULL DEFAULT ''");
+ if(!inputColumns.has('screen_mode'))db.exec('ALTER TABLE image_inputs ADD COLUMN screen_mode TEXT');
+ db.exec(`CREATE TABLE IF NOT EXISTS image_products(
   id TEXT PRIMARY KEY,capture_id TEXT NOT NULL REFERENCES image_inputs(capture_id) ON DELETE CASCADE,
   name TEXT NOT NULL,kind TEXT NOT NULL,fingerprint TEXT NOT NULL,json TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 1);
  CREATE INDEX IF NOT EXISTS image_product_reuse ON image_products(fingerprint,current);
@@ -45,9 +49,19 @@ export function installImageSchema(store:Store){
  CREATE TABLE IF NOT EXISTS image_attachment_intents(
   parent_id TEXT NOT NULL REFERENCES captures(id) ON DELETE CASCADE,file_id TEXT NOT NULL REFERENCES archived_files(id) ON DELETE CASCADE,
   state TEXT NOT NULL DEFAULT 'waiting',error TEXT,available_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(parent_id,file_id));
- CREATE TRIGGER IF NOT EXISTS image_capture_intake AFTER INSERT ON captures WHEN new.blob_hash IS NOT NULL BEGIN
-  INSERT INTO image_inputs(capture_id,adapter,source_id,hash,mime,revision,understanding_enabled,created_at)
-   VALUES(new.id,'mote.capture-image','screen:'||mote_image_device_hash(new.device_id),new.blob_hash,new.mime,new.fingerprint,coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM settings WHERE key='perception-effective'),1),CAST(strftime('%s','now') AS INTEGER)*1000);
+ DROP TRIGGER IF EXISTS image_capture_intake;
+ CREATE TRIGGER image_capture_intake AFTER INSERT ON captures WHEN new.blob_hash IS NOT NULL BEGIN
+  INSERT INTO image_inputs(capture_id,adapter,source_id,hash,mime,revision,app_id,platform,screen_mode,understanding_enabled,created_at)
+   VALUES(
+    new.id,'mote.capture-image','screen:'||mote_image_device_hash(new.device_id),new.blob_hash,new.mime,new.fingerprint,
+    coalesce(json_extract(new.json,'$.appId'),''),coalesce(json_extract(new.json,'$.platform'),''),
+    mote_screen_image_mode((SELECT value FROM settings WHERE key='capture-policy-effective'),coalesce(json_extract(new.json,'$.platform'),''),coalesce(json_extract(new.json,'$.appId'),'')),
+    CASE
+     WHEN mote_screen_image_mode((SELECT value FROM settings WHERE key='capture-policy-effective'),coalesce(json_extract(new.json,'$.platform'),''),coalesce(json_extract(new.json,'$.appId'),''))='ocr_and_vlm'
+     THEN coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM settings WHERE key='perception-effective'),1)
+     ELSE 0
+    END,
+    CAST(strftime('%s','now') AS INTEGER)*1000);
  END;
  CREATE TRIGGER IF NOT EXISTS image_file_intake AFTER INSERT ON file_versions
   WHEN json_extract(new.manifest,'$.item.mimeType') LIKE 'image/%' AND coalesce(json_extract(new.manifest,'$.item.deleted'),0)=0 BEGIN

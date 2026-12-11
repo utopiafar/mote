@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { testScope } from './fixtures/plugin-scope.js';
+import { defaultCapturePolicy } from '@mote/shared';
 import { EvidenceStore as Store, sha256 } from '../src/evidence-store.js';
 import { SourceStore } from '../src/sources.js';
 import { FileStore } from '../src/files.js';
@@ -46,6 +47,7 @@ test('Mac v2 screen captures publish host-bound client OCR products (ready witho
   const disposeIntake = installCaptureMemoryIntake(store, memoryWork);
   const images = new ImageProcessing(store, processing, engine, {
     materials,
+    capturePolicy: { ...defaultCapturePolicy(), defaultScreenProcessing: 'ocr_and_vlm' },
     understanding: {
       selection: () => ({ fingerprint: 'fixture-vlm-1', configured: true, receipt: { model: 'fixture-vlm' } }),
       run: async input => {
