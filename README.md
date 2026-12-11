@@ -4,8 +4,6 @@
 
 Mote is an extensible personal context center you host yourself. Bring together selected screen history, notes, files, calendars, and coding conversations from your computer and phone. Revisit what happened, ask questions, and follow answers back to the original evidence.
 
-**English** · [简体中文](README.zh-CN.md)
-
 [Quick start](#quick-start) · [Download apps](https://github.com/utopiafar/mote/releases) · [Documentation](docs/README.md) · [Report an issue](https://github.com/utopiafar/mote/issues)
 
 ## What you can do
@@ -66,7 +64,6 @@ This creates a local trial environment, with configuration, data, and logs under
 
 When you need local OCR or audio processing, start its preparation explicitly in settings. Native Central downloads a pinned uv installer, private **Python 3.11**, the selected worker's dependencies and audio **FFmpeg** under the profile's model directory; you do not need to install those tools globally. The first preparation needs network access and model downloads. Originals remain archived while processing waits for its runtime or models. See the [local environment checks](docs/deployment.md#native-environment-checks) and [media setup guide](docs/media-setup.md).
 
-For a daily archive, use a profile outside the checkout. The [deployment guide](docs/deployment.md) covers Mac mini, Docker, startup services, backups, and migration; [Cloudflare Tunnel](docs/cloudflare-tunnel.md) covers an HTTPS address for other devices.
 
 ### 2. Add your first context
 

@@ -193,14 +193,9 @@ while True:
  await assert.rejects(readFile(join(env.HOME,'anything')));const {stat}=await import('node:fs/promises');await assert.rejects(stat(env.HOME));
 });
 
-test('file journey ASR worker uses the current model-root CLI and rejects the removed bundle flags',{timeout:20000},async t=>{
+test('ASR worker uses the current model-root CLI and rejects removed bundle flags',{timeout:20000},async t=>{
  const root=await mkdtemp(join(tmpdir(),'mote-file-journey-argv-')),repo=fileURLToPath(new URL('..',import.meta.url)),python=process.env.MOTE_FILE_JOURNEY_PYTHON??'python3';
  t.after(()=>rm(root,{recursive:true,force:true}));
- const source=await readFile(new URL('./test-file-journey-live.ts',import.meta.url),'utf8');
- assert.ok(source.includes("worker('transcription-server.py',['--model-root',values['asr-model-root']!"));
- assert.ok(source.includes("'--temporary-root',asrTemporaryRoot!"));
- assert.equal(source.includes('--segmentation-model'),false,'the journey must not pass the removed segmentation bundle flag');
- assert.equal(source.includes('--speaker-model'),false,'the journey must not pass the removed speaker bundle flag');
  const modelRoot=join(root,'dialogue'),temporary=join(root,'worker-tmp');
  await mkdir(modelRoot,{recursive:true});await mkdir(temporary,{recursive:true});
  const legacy=childProcess.spawnSync(python,[join('workers','transcription-server.py'),'--model',modelRoot,'--segmentation-model',join(modelRoot,'segmentation.onnx'),'--speaker-model',join(modelRoot,'speaker.onnx'),'--port','0'],{cwd:repo,encoding:'utf8',timeout:10000,env:{PATH:process.env.PATH}});

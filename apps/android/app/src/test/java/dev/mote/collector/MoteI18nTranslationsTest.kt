@@ -57,7 +57,7 @@ class MoteI18nTranslationsTest {
             assertEquals(message, status.message)
         }
         assertEquals(labels, MoteI18n.translations(sources))
-        assertEquals(6, f.count)
+        assertEquals(languages.size, f.count)
     }
 
     @Test fun setCachePreservesRequestOrderAndSeparatesMutableOrDifferentRequests() = fixture { f ->
@@ -88,32 +88,30 @@ class MoteI18nTranslationsTest {
     @Test fun activeUiCatalogIsReusedAndInactiveCatalogsAreReleasedEvenOnStatusCacheHits() = fixture("en") { f ->
         assertEquals(translated("en", sources[0]), MoteI18n.text(sources[0]))
         val labels = MoteI18n.translations(sources)
-        assertEquals(6, f.count)
+        assertEquals(languages.size, f.count)
         assertEquals(setOf("en"), catalogs().keys)
 
-        f.select("ja")
-        assertEquals(translated("ja", sources[0]), MoteI18n.text(sources[0]))
+        f.select("zh-CN")
+        assertEquals(sources[0], MoteI18n.text(sources[0]))
         val before = f.count
         assertEquals(labels, MoteI18n.translations(sources.reversed()))
         assertEquals(before, f.count)
-        assertEquals(setOf("ja"), catalogs().keys)
-        assertEquals(translated("ja", sources[1]), MoteI18n.text(sources[1]))
-        assertEquals(before, f.count)
+        assertTrue(catalogs().isEmpty())
     }
 
-    @Test fun uiTextRetainsEnglishFallbackAndVerbatimArguments() = fixture("ja") { f ->
-        val name = "i18n-ja.json"
+    @Test fun uiTextRetainsSourceFallbackAndVerbatimArguments() = fixture("en") { f ->
+        val name = "i18n-en.json"
         f.assets[name] = JSONObject(f.assets.getValue(name)).apply { remove("Generated phrase {0}") }.toString()
-        assertEquals("[en] Generated phrase literal {0}", MoteI18n.text("Generated phrase {0}", "literal {0}"))
+        assertEquals("Generated phrase literal {0}", MoteI18n.text("Generated phrase {0}", "literal {0}"))
         assertEquals("Generated untranslated literal", MoteI18n.text("Generated untranslated {0}", "literal"))
-        assertEquals(translated("ja", sources[0]), MoteI18n.text(sources[0]))
+        assertEquals(translated("en", sources[0]), MoteI18n.text(sources[0]))
         assertEquals(1, f.reads[name])
         MoteI18n.translations(sources)
-        assertEquals(setOf("ja"), catalogs().keys)
+        assertEquals(setOf("en"), catalogs().keys)
     }
 
     @Test fun missingOrUnreadableTranslationsDoNotCacheAFalseSuccess() = fixture { f ->
-        val name = "i18n-fr.json"; val valid = f.assets.getValue(name)
+        val name = "i18n-en.json"; val valid = f.assets.getValue(name)
         f.assets[name] = JSONObject(valid).apply { remove(sources[0]) }.toString()
         val missing = assertThrows(IllegalStateException::class.java) { MoteI18n.translations(listOf(sources[0])) }
         assertEquals("Sync status translations are unavailable", missing.message)

@@ -108,7 +108,7 @@ class FinalUiLayoutInstrumentedTest {
         }
     }
     @Test fun sourceAddActionKeepsItsWholeBorderAcrossLanguageAndAppearance() {
-        for (language in listOf("zh-CN","en","de")) for (appearance in listOf(AppearancePreference.LIGHT,AppearancePreference.DARK)) {
+        for (language in listOf("zh-CN","en")) for (appearance in listOf(AppearancePreference.LIGHT,AppearancePreference.DARK)) {
             MoteI18n.select(context,language); MoteAppearance.select(context,appearance)
             ActivityScenario.launch(SourcesActivity::class.java).use { scenario ->
                 until("source header ready") { var ready=false; scenario.onActivity { a -> ready=views(a.window.decorView).any { it.tag=="sources-add" && it.isShown } }; ready }

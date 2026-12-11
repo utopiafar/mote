@@ -182,31 +182,6 @@
       "import": "./i18n/web-en.mjs",
       "default": "./i18n/web-en.mjs"
     },
-    "./i18n/web-ja": {
-      "types": "./i18n/catalog.d.mts",
-      "import": "./i18n/web-ja.mjs",
-      "default": "./i18n/web-ja.mjs"
-    },
-    "./i18n/web-fr": {
-      "types": "./i18n/catalog.d.mts",
-      "import": "./i18n/web-fr.mjs",
-      "default": "./i18n/web-fr.mjs"
-    },
-    "./i18n/web-de": {
-      "types": "./i18n/catalog.d.mts",
-      "import": "./i18n/web-de.mjs",
-      "default": "./i18n/web-de.mjs"
-    },
-    "./i18n/web-es": {
-      "types": "./i18n/catalog.d.mts",
-      "import": "./i18n/web-es.mjs",
-      "default": "./i18n/web-es.mjs"
-    },
-    "./i18n/web-ru": {
-      "types": "./i18n/catalog.d.mts",
-      "import": "./i18n/web-ru.mjs",
-      "default": "./i18n/web-ru.mjs"
-    },
     "./i18n/desktop": {
       "types": "./i18n/catalogs.d.mts",
       "import": "./i18n/desktop.mjs",
@@ -307,21 +282,6 @@
         "dist/i18n-desktop.d.ts"
       ],
       "i18n/web-en": [
-        "i18n/catalog.d.mts"
-      ],
-      "i18n/web-ja": [
-        "i18n/catalog.d.mts"
-      ],
-      "i18n/web-fr": [
-        "i18n/catalog.d.mts"
-      ],
-      "i18n/web-de": [
-        "i18n/catalog.d.mts"
-      ],
-      "i18n/web-es": [
-        "i18n/catalog.d.mts"
-      ],
-      "i18n/web-ru": [
         "i18n/catalog.d.mts"
       ],
       "i18n/desktop": [

@@ -1,4 +1,4 @@
-export const locales = ['zh-CN', 'en', 'ja', 'fr', 'de', 'es', 'ru'] as const;
+export const locales = ['zh-CN', 'en'] as const;
 export type Locale = typeof locales[number];
 export type LanguagePreference = 'system' | Locale;
 export const languageStorageKey = 'mote.language';
@@ -16,11 +16,6 @@ export function negotiateLocale(header?: string | readonly string[], fallback: L
   for (const {tag} of values) {
     if (/^zh(?:-|$)/.test(tag)) return 'zh-CN';
     if (/^en(?:-|$)/.test(tag)) return 'en';
-    if (/^ja(?:-|$)/.test(tag)) return 'ja';
-    if (/^fr(?:-|$)/.test(tag)) return 'fr';
-    if (/^de(?:-|$)/.test(tag)) return 'de';
-    if (/^es(?:-|$)/.test(tag)) return 'es';
-    if (/^ru(?:-|$)/.test(tag)) return 'ru';
   }
   return fallback;
 }
@@ -43,11 +38,6 @@ type Catalog = Readonly<Record<string, string>>;
 const catalogs: Partial<Record<CatalogLocale, Catalog>> = {};
 const loaders: Record<CatalogLocale, () => Promise<Catalog>> = {
   en: () => import('@mote/shared/i18n/web-en').then(m => m.default),
-  ja: () => import('@mote/shared/i18n/web-ja').then(m => m.default),
-  fr: () => import('@mote/shared/i18n/web-fr').then(m => m.default),
-  de: () => import('@mote/shared/i18n/web-de').then(m => m.default),
-  es: () => import('@mote/shared/i18n/web-es').then(m => m.default),
-  ru: () => import('@mote/shared/i18n/web-ru').then(m => m.default),
 };
 let messageSources: Map<string, string> | undefined;
 export function registerCatalog(locale: CatalogLocale, catalog: Catalog): void {
@@ -67,11 +57,10 @@ function loadCatalog(locale: CatalogLocale): Promise<void> {
 /** Complete both loads before reporting failure so callers can still use the English fallback. */
 export async function loadLocale(locale: Locale): Promise<void> {
   if (locale === 'zh-CN') return;
-  const results = await Promise.allSettled((locale === 'en' ? ['en'] as const : [locale, 'en'] as const).map(loadCatalog));
-  for (const result of results) if (result.status === 'rejected') throw result.reason;
+  await loadCatalog('en');
 }
 /** Ideographic locales join adjacent translated fragments without a word space or Western quote marks. */
-export function cjkLocale(locale: Locale = getLocale()): boolean { return locale === 'zh-CN' || locale === 'ja'; }
+export function cjkLocale(locale: Locale = getLocale()): boolean { return locale === 'zh-CN'; }
 export function translate(locale: Locale, source: string, ...values: unknown[]): string {
   const catalog = locale === 'zh-CN' ? undefined : catalogs[locale];
   // Missing target-locale entries fall back to English, then to the authored source.

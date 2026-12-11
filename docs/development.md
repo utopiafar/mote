@@ -1,7 +1,5 @@
 # Development
 
-**English** · [简体中文](development.zh-CN.md)
-
 Choose an entry point for the module being changed. [Architecture](architecture.md) maps the code; app AGENTS contain short platform constraints and focused commands.
 
 ## Choose a contribution path

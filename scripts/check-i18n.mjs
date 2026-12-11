@@ -4,7 +4,7 @@ import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 
-const localeNames=['en','ja','fr','de','es','ru'];
+const localeNames=['en'];
 export const namespaces=['shared','web','desktop','server','android'];
 export const defaultSourceDirs=['apps/web/src','apps/desktop/src','apps/server/src','packages/shared/src'];
 export const defaultAndroidDir='apps/android/app/src/main/java';

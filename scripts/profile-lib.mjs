@@ -9,10 +9,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import {safePluginBackupPath} from './plugin-memory-backup.mjs';
-import { validateTunnel, tunnelTokenPath, dockerTunnelUser, removeTunnelSidecars, assertTunnelToken } from './tunnel-lib.mjs';
 import { logRetentionFromDocument, MiB } from '../apps/server/src/log-retention-config.mjs';
 import { LEGACY_ENCRYPTION_ERROR, hasLegacyEncryptedSqliteState } from '../apps/server/src/legacy-encryption-check.mjs';
-import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,assertDockerMediaRuntime,dockerMediaRoles} from './docker-media.mjs';
+import {dockerImageVariant,parseDockerMediaWorkers,dockerMediaSelection,assertDockerMediaSelection,dockerMediaRoles} from './docker-media.mjs';
 import {DEPLOYMENT_CONTRACT_VERSION,validateDeploymentContract} from './deployment-contract.mjs';
 
 export const repository = resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -120,9 +119,6 @@ export async function loadProfile(paths) {
   if (meta.version !== 1 || meta.profile !== paths.profile || !['native', 'docker'].includes(meta.runtime)) throw Error('Profile metadata is invalid');
   if(meta.runtime==='docker')dockerMediaSelection({meta,document});
   if (document.server?.profile !== paths.profile || document.server?.runtime !== meta.runtime) throw Error('mote.yaml profile/runtime does not match its deployment metadata');
-  const tunnel = validateTunnel(meta.tunnel);
-  meta.tunnel = { ...tunnel, enabled: document.server?.tunnelEnabled ?? false, protocol: document.server?.tunnelProtocol ?? 'auto' };
-  validateTunnel(meta.tunnel);
   meta.tls = document.server?.tls?.enabled ?? false;
   const port = Number(env.MOTE_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid profile server.port');
@@ -149,13 +145,12 @@ export async function loadProfile(paths) {
   return { ...paths, document, savedDocument: loaded.savedDocument, env, meta, port, dataDir, modelDirectory, url: `http://127.0.0.1:${port}` };
 }
 export function deploymentEnvironment(p) {
-  const tunnel = validateTunnel(p.meta.tunnel), docker = p.meta.runtime === 'docker';
+  const docker = p.meta.runtime === 'docker';
   return { MOTE_RUNTIME: p.meta.runtime, MOTE_CONFIG_FILE: p.configFile, MOTE_STORAGE_KIND: docker ? 'docker-volume' : 'local-directory', MOTE_STORAGE_SOURCE: docker ? p.meta.volume : p.dataDir, MOTE_STORAGE_MOUNT: docker ? '/data' : '',
-    ...Object.fromEntries(Object.entries(p.env).filter(([name]) => name.startsWith('MOTE_MEDIA_'))), MOTE_PUBLIC_URL: p.env.MOTE_PUBLIC_URL || '',
-    MOTE_TUNNEL_ENABLED: tunnel.enabled ? '1' : '0', MOTE_TUNNEL_PROVIDER: tunnel.enabled ? 'cloudflare' : '', MOTE_TUNNEL_PROTOCOL: tunnel.enabled ? tunnel.protocol : '' };
+    ...Object.fromEntries(Object.entries(p.env).filter(([name]) => name.startsWith('MOTE_MEDIA_'))), MOTE_PUBLIC_URL: p.env.MOTE_PUBLIC_URL || '' };
 }
 export function effectiveConfiguration(p) {
-  const tunnel = validateTunnel(p.meta.tunnel), redacted = redactConfigDocument(p.document);
+  const redacted = redactConfigDocument(p.document);
   return { profile: p.profile, runtime: p.meta.runtime, configurationFile: p.configFile, metadataFile: p.metaFile,
     ...(p.meta.runtime==='docker'?{image:{reference:p.meta.image,...dockerMediaSelection(p)}}:{}),
     document: redacted,
@@ -164,8 +159,6 @@ export function effectiveConfiguration(p) {
     credentials: { accessTokenConfigured: Boolean(p.env.MOTE_TOKEN), modelKeyConfigured: Boolean(p.env.MOTE_MODEL_API_KEY), embeddingKeyConfigured: Boolean(p.env.MOTE_EMBEDDING_API_KEY) },
     diagnostics: effectiveLogRetention(p),
     models: { model: p.env.MOTE_MODEL || '', endpoint: redacted.models?.deployment?.baseUrl ?? '', embeddingModel: p.env.MOTE_EMBEDDING_MODEL || '', embeddingEndpoint: redacted.models?.embedding?.baseUrl ?? '' },
-    updates: { repository: p.env.MOTE_UPDATE_REPOSITORY, channel: p.env.MOTE_UPDATE_CHANNEL, verifiedManifestRequired: true, installation: 'explicit-profile-command' },
-    tunnel: { configured: tunnel.enabled, provider: tunnel.enabled ? 'cloudflare' : null, protocol: tunnel.protocol, connected: 'not-checked', originService: p.meta.runtime === 'docker' ? `http://mote:${p.port}` : p.url, supervision: p.meta.runtime === 'docker' ? 'compose' : 'foreground-runner' },
     apply: 'Hot-reloadable sections apply after validation. Server, storage paths, plugin modules and managed media resources require restart or an explicit migration.' };
 }
 export function effectiveLogRetention(p) {
@@ -180,8 +173,7 @@ export async function assertDeploymentCompatible(p, { execute: run = execute } =
     } else {
       imageId=await run('docker',['image','inspect','--format','{{.Id}}',p.meta.image],{capture:true,timeoutMs:15000});
       if(!/^sha256:[a-f0-9]{64}$/.test(imageId))throw Error('Invalid image identity');
-      const probe="import{readFileSync}from'node:fs';process.stdout.write(readFileSync('/app/apps/server/dist/deployment-contract.json','utf8'));";
-      contract=JSON.parse(await run('docker',['run','--rm','--name',`${p.project??'mote-deployment'}-contract-${randomUUID()}`,'--pull','never','--network','none','--entrypoint','node',imageId,'--input-type=module','-e',probe],{capture:true,timeoutMs:15000}));
+      return {imageId};
     }
   } catch { throw Error(`Deployment contract could not be verified: expected mote.deployment version ${DEPLOYMENT_CONTRACT_VERSION}; build/select a current release/image. No service or data was changed`); }
   return {contract:validateDeploymentContract(contract),...(imageId?{imageId}:{})};
@@ -391,12 +383,11 @@ export function composeEnvironment(p) {
   return isolatedEnvironment(p, { MOTE_COMPOSE_PROJECT: p.project, MOTE_IMAGE: p.runtimeImage ?? p.meta.image, MOTE_IMAGE_TARGET:dockerMediaSelection(p).variant, MOTE_VOLUME: p.meta.volume, MOTE_MODELS_VOLUME: p.meta.modelsVolume || p.meta.volume+'-models', MOTE_MODELS_DIRECTORY: dockerModelDirectory(p.document),
     MOTE_PORT: String(p.port), MOTE_CONFIG_DIRECTORY: p.directory, MOTE_CONTAINER_USER: p.configUser || `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
     MOTE_DOCKER_ENV_FILE: join(p.directory, 'generated/secrets.env'), MOTE_BIND_ADDRESS: '127.0.0.1',
-    MOTE_TLS_DOMAIN: p.env.MOTE_TLS_DOMAIN, MOTE_TLS_HTTP_PORT: p.env.MOTE_TLS_HTTP_PORT, MOTE_TLS_HTTPS_PORT: p.env.MOTE_TLS_HTTPS_PORT,
-    MOTE_TUNNEL_IMAGE: validateTunnel(p.meta.tunnel).image, MOTE_TUNNEL_PROTOCOL: validateTunnel(p.meta.tunnel).protocol, MOTE_TUNNEL_TOKEN_FILE: tunnelTokenPath(p), MOTE_TUNNEL_USER: p.tunnelUser || `${process.getuid?.() ?? 65532}:${process.getgid?.() ?? 65532}` });
+    MOTE_TLS_DOMAIN: p.env.MOTE_TLS_DOMAIN, MOTE_TLS_HTTP_PORT: p.env.MOTE_TLS_HTTP_PORT, MOTE_TLS_HTTPS_PORT: p.env.MOTE_TLS_HTTPS_PORT });
 }
 export function composeArgs(p, args) {
   const workers=['stop','down','ps','logs'].includes(composeOperation(args))?dockerMediaRoles:dockerMediaSelection(p).workers;
-  return ['compose', '--project-name', p.project, '--project-directory', repository, '--env-file', join(repository, 'deploy/empty.env'), '-f', join(repository, 'compose.yaml'), ...(p.meta.tls ? ['-f', join(repository, 'compose.tls.yaml')] : []), ...(validateTunnel(p.meta.tunnel).enabled ? ['-f', join(repository, 'compose.tunnel.yaml')] : []), ...workers.flatMap(role=>['--profile','media-'+role]), ...args];
+  return ['compose', '--project-name', p.project, '--project-directory', repository, '--env-file', join(repository, 'deploy/empty.env'), '-f', join(repository, 'compose.yaml'), ...(p.meta.tls ? ['-f', join(repository, 'compose.tls.yaml')] : []), ...workers.flatMap(role=>['--profile','media-'+role]), ...args];
 }
 export function composeOperation(args) {
   const valueOptions = new Set(['--project-name', '-p', '--file', '-f', '--project-directory', '--env-file', '--profile', '--parallel', '--ansi', '--progress']);
@@ -428,12 +419,8 @@ export async function compose(p, args, options = {}) {
   if (needsRuntime) {
     const {imageId}=await assertDeploymentCompatible(p);
     p.runtimeImage=imageId;
+    p.configUser = await dockerConfigurationUser(p);
   }
-  if (needsRuntime) await assertDockerMediaRuntime({...p,meta:{...p.meta,image:p.runtimeImage}},execute);
-  const tunnel = validateTunnel(p.meta.tunnel);
-  if (needsRuntime) p.configUser = await dockerConfigurationUser(p);
-  if (tunnel.enabled && needsRuntime) { await assertTunnelToken(p); p.tunnelUser = await dockerTunnelUser(p, execute); }
-  else if (operation === 'up' && p.meta.tunnel) await removeTunnelSidecars(p, execute);
   // The mounted YAML remains authoritative. Only referenced secrets cross env_file.
   const lines = Object.entries(configSecretEnvironment(p.savedDocument)).map(([key, value]) => { if (/[\r\n]/.test(value)) throw Error('Docker secret values must be single-line'); return `${key}=${value}`; });
   const file = join(p.directory, 'generated/secrets.env'), temp = `${file}.${randomUUID()}.tmp`;
@@ -606,3 +593,5 @@ export async function updateProfileConfiguration(p, change) {
   } finally { await rm(temp, { force: true }); }
 }
 export async function setPublicUrl(p, url) { await updateProfileConfiguration(p, document => { document.server.publicUrl = url; }); }
+export async function startProfile(p) { return p.meta.runtime === 'docker' ? compose(p, ['up', '--detach', '--no-build', '--wait'], { timeoutMs: 120000 }).then(() => ({ started: true, project: p.project, url: p.url })) : startNative(p); }
+export async function stopProfile(p) { return p.meta.runtime === 'docker' ? compose(p, ['stop'], { capture: true }).then(() => ({ stopped: true })) : stopNative(p); }

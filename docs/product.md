@@ -1,7 +1,5 @@
 # Product
 
-**English** · [简体中文](product.zh-CN.md)
-
 Mote is an extensible personal context center. It collects authorized material from devices, files, applications and conversations, archives, organizes and interprets it, and makes that context available to applications and agents. A personal assistant is one application that grows on this foundation.
 
 This page describes product direction; see [Architecture](architecture.md) for current implementation coverage.

@@ -14,7 +14,7 @@ class SyncReadinessTest {
     private val disconnected = connected.copy(server = "", token = "")
     private val old = StoredSyncStatus("unconfigured", SyncReadiness.NOT_CONFIGURED)
     private val empty = QueueInventory(0, 0, 0, 0, 0, 0, 0, 0)
-    private val translations = listOf("en", "de", "es", "fr", "ja", "ru").map { language ->
+    private val translations = listOf("en").map { language ->
         JSONObject().apply {
             for (ns in listOf("shared", "android")) {
                 val part = JSONObject(File("../../../packages/shared/i18n/$language/$ns.json").readText())

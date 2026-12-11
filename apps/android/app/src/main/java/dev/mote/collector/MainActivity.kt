@@ -844,9 +844,9 @@ class MainActivity : MoteActivity() {
             }
         }
         text(MoteI18n.text("界面语言"),NativeFontRole.SUPPORT)
-        val languages = listOf("system","zh-CN","en","ja","fr","de","es","ru")
+        val languages = listOf("system","zh-CN","en")
         val language = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf(MoteI18n.text("跟随系统"),"中文","English","日本語","Français","Deutsch","Español","Русский"))
+            adapter = ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf(MoteI18n.text("跟随系统"),"中文","English"))
             setSelection(languages.indexOf(MoteI18n.preference()).coerceAtLeast(0))
         }
         content.addView(language,LinearLayout.LayoutParams(-1,dp(44)).apply { bottomMargin = dp(20) })

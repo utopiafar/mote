@@ -6,8 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { checkPlan, runChecks } from './check-affected.mjs';
-import { selectScopes } from '../ci/select.mjs';
-import { changedPaths } from './affected-components.mjs';
+import { selectScopes, changedPaths } from '../ci/select.mjs';
 
 const cli = fileURLToPath(new URL('check-affected.mjs', import.meta.url));
 test('local checks use independent light scopes, never broad component or heavy commands', () => {

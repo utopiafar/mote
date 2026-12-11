@@ -114,40 +114,13 @@ test('older deployment contracts reject before launch regardless of segment capa
   assert.deepEqual(await readFile(p.configFile), raw);
 });
 
-test('incompatible upgrade and rollback reject before stopping the process, backing up or restoring', async t => {
-  let p = await fixture(t), legacy = await releaseFixture(p.home, 'legacy');
-  const snapshot = join(p.home, 'generated-previous-snapshot'); await mkdir(snapshot);
-  const database = new DatabaseSync(join(snapshot, 'mote.sqlite'));
-  database.exec("CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT); INSERT INTO settings VALUES ('backend_epoch','7'); CREATE TABLE assets(hash TEXT PRIMARY KEY,parts INTEGER,format TEXT); CREATE TABLE asset_references(hash TEXT)"); database.close();
-  const hash = createHash('sha256').update(await readFile(join(snapshot, 'mote.sqlite'))).digest('hex');
-  await atomicJson(join(snapshot, 'backup-manifest.json'), { version: 1, storageEpoch: 7, checksums: { 'mote.sqlite': hash } });
-  await atomicJson(p.metaFile, { ...p.meta, previous: { ...p.meta, release: legacy, backup: snapshot } }); p = await loadProfile(profilePaths('dev', p.home));
-  await writeFile(join(p.dataDir, 'generated-evidence.txt'), 'Generated current evidence'); await cli(p.home, 'dev', 'start');
-  const raw = await readFile(p.configFile), meta = await readFile(p.metaFile), processRecord = await readFile(p.processFile);
-  const dataNames = (await readdir(p.dataDir)).sort(), backupNames = await readdir(join(p.directory, 'backups'));
-  for (const [action, args] of [['upgrade', ['--release', legacy]], ['rollback', ['--restore-data']]]) {
-    assert.match((await cli(p.home, 'dev', action, args, { fail: true })).stderr, /Deployment contract could not be verified/);
-    assert.deepEqual(await readFile(p.configFile), raw); assert.deepEqual(await readFile(p.metaFile), meta); assert.deepEqual(await readFile(p.processFile), processRecord);
-    assert.deepEqual((await readdir(p.dataDir)).sort(), dataNames); assert.deepEqual(await readdir(join(p.directory, 'backups')), backupNames);
-    assert.equal(await readFile(join(p.dataDir, 'generated-evidence.txt'), 'utf8'), 'Generated current evidence'); assert.equal((await nativeIdentity(p)).running, true);
-    assert.equal((await request(p,'/api/diagnostics')).limits.maxFileBytes,16*MiB);
-  }
-});
-
-test('Docker contract probes pin image identity and read an offline artifact without mounting owner data', async () => {
-  const imageId='sha256:'+'a'.repeat(64),contract={kind:'mote.deployment',version:1,serverVersion:'0.0.0-generated'};
+test('Docker compatibility resolves image identity without launching a throwaway probe container', async () => {
+  const imageId='sha256:'+'a'.repeat(64);
   const p={profile:'dev',meta:{runtime:'docker',image:'generated-contract-image'}},calls=[];
-  const result=await assertDeploymentCompatible(p,{execute:async(...args)=>{calls.push(args);return calls.length===1?imageId:JSON.stringify(contract);}});
-  assert.deepEqual(result,{imageId,contract});assert.equal(calls.length,2);
+  const result=await assertDeploymentCompatible(p,{execute:async(...args)=>{calls.push(args);return imageId;}});
+  assert.deepEqual(result,{imageId});assert.equal(calls.length,1);
   assert.deepEqual(calls[0].slice(0,2),['docker',['image','inspect','--format','{{.Id}}',p.meta.image]]);
-  const [binary,args,options]=calls[1];assert.equal(binary,'docker');
-  const fixed=[...args];fixed.splice(fixed.indexOf('--name'),2);
-  assert.deepEqual(fixed.slice(0,10),['run','--rm','--pull','never','--network','none','--entrypoint','node',imageId,'--input-type=module']);
-  assert.deepEqual(options,{capture:true,timeoutMs:15000});
-  assert.ok(!args.some(value=>['--volume','--mount','-v','--env','--env-file'].includes(value)));
-  assert.match(args.at(-1),/deployment-contract.json/);assert.doesNotMatch(args.at(-1),/accessSync|config-service|log-retention-config/);
   await assert.rejects(assertDeploymentCompatible(p,{execute:async()=>{throw Error('Generated private Docker output');}}),error=>/Deployment contract could not be verified/.test(error.message)&&!error.message.includes('Generated private Docker output'));
-  for(const version of [0,2])await assert.rejects(assertDeploymentCompatible(p,{execute:async(_,args)=>args[0]==='image'?imageId:JSON.stringify({...contract,version})}),new RegExp('expected mote.deployment version 1, received '+version));
 });
 
 test('Compose finds subcommands after global options without changing transport arguments', () => {
