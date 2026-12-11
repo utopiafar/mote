@@ -10,13 +10,20 @@ package dev.mote.collector
  * - Configurable fallback interval guarantees periodic refresh when no UI events arrive.
  */
 internal class AccessibilityCaptureScheduler(
-    private val settleDelayMs: Long = DEFAULT_SETTLE_DELAY_MS,
-    private val scrollDebounceMs: Long = DEFAULT_SCROLL_DEBOUNCE_MS,
-    private val minCooldownMs: Long = DEFAULT_MIN_COOLDOWN_MS
+    @Volatile private var settleDelayMs: Long = DEFAULT_SETTLE_DELAY_MS,
+    @Volatile private var scrollDebounceMs: Long = DEFAULT_SCROLL_DEBOUNCE_MS,
+    @Volatile private var minCooldownMs: Long = DEFAULT_MIN_COOLDOWN_MS
 ) {
     private var lastSampleAtMs: Long = Long.MIN_VALUE
     private var nextDueAtMs: Long = 0L
     private var scrollStopAtMs: Long? = null
+
+    @Synchronized
+    fun updateCadence(settleDelayMs: Long, scrollDebounceMs: Long, minCooldownMs: Long) {
+        this.settleDelayMs = settleDelayMs.coerceIn(100L, 10_000L)
+        this.scrollDebounceMs = scrollDebounceMs.coerceIn(100L, 10_000L)
+        this.minCooldownMs = minCooldownMs.coerceIn(200L, 30_000L)
+    }
 
     private fun cooldownFloor(): Long =
         if (lastSampleAtMs == Long.MIN_VALUE) 0L else lastSampleAtMs + minCooldownMs
@@ -70,8 +77,8 @@ internal class AccessibilityCaptureScheduler(
     }
 
     companion object {
-        const val DEFAULT_SETTLE_DELAY_MS = 1_200L
-        const val DEFAULT_SCROLL_DEBOUNCE_MS = 1_500L
-        const val DEFAULT_MIN_COOLDOWN_MS = 3_000L
+        const val DEFAULT_SETTLE_DELAY_MS = 600L
+        const val DEFAULT_SCROLL_DEBOUNCE_MS = 800L
+        const val DEFAULT_MIN_COOLDOWN_MS = 1_000L
     }
 }

@@ -20,7 +20,10 @@ import { applyDegradedChannels, PowerDegradePolicy } from './power-degrade';
 import { combineAxAndVisionText, isBrowserAppId, matchesExcludedBrowserHost, mergeNormalizedMasks, type CaptureTextSource } from './browser-policy';
 import { imageWork } from './background';
 
-import { collectionForApp, permitsVisibleContent, UNKNOWN_FOREGROUND } from './app-collection';
+import { decideAdaptiveScreenshot, uiPageText } from '@mote/shared';
+import { CapturePolicyStore } from './capture-policy-sync';
+import { extractMacStructuredPages } from './semantic-tree';
+import { collectionForApp, NO_COLLECTION, permitsVisibleContent, UNKNOWN_FOREGROUND } from './app-collection';
 import { collectRecordMetadata } from './record-metadata';
 import { heartbeat, uploadCaptureBatch, uploadCapture, DeletedCaptureFailure } from './transport';
 import { EventJournal, failureCode, safeErrorName, TransportFailure, type EventStage } from './support';
@@ -36,6 +39,7 @@ export interface CollectorRuntimeOptions {
   readonly eventDebounceMs?: number;
   readonly durationMaxSegmentMs?: number;
   readonly observeWindows?: boolean;
+  readonly capturePolicy?: CapturePolicyStore;
 }
 
 export function deriveScreenCaptureAppFilter(
@@ -97,6 +101,10 @@ export class Collector {
   private lastImageAxTextHash?: string;
   private lastAxOnlyScopeKey?: string;
   private lastAxOnlyTextHash?: string;
+  private lastUiPageScopeKey?: string;
+  private lastUiPageHash?: string;
+  private readonly lastScreenshotByPage = new Map<string, number>();
+  private readonly capturePolicy: CapturePolicyStore;
   private lastSample?: { at: number; monotonicMs?: number; appId: string; appName: string };
   private lastImageAppId?:string;
   private lastImageAt?:number;
@@ -121,6 +129,7 @@ export class Collector {
   constructor(config: Config, private readonly queue: DurableQueue, private readonly helperPath: string, private readonly tokenStorageAvailable: () => boolean, private readonly onChange: (status: Status) => void, private readonly diagnostics?: DiagnosticsRecorder, private readonly events?: EventJournal, private readonly sources?: LocalSourceManager, private readonly history?: SyncHistory, runtime?: CollectorRuntimeOptions) {
     this.config = config; this.lastUploadAt = this.queue.stats().lastUploadAt; this.archiveAcknowledgment=this.queue.stats().archiveAcknowledgment;
     this.daemon = runtime?.daemon;
+    this.capturePolicy = runtime?.capturePolicy ?? new CapturePolicyStore(this.queue.directory);
     this.eventDebounceMs = Math.max(0, runtime?.eventDebounceMs ?? DEFAULT_EVENT_DEBOUNCE_MS);
     this.durationMaxSegmentMs = Math.max(1000, Math.min(MAX_DURATION_SEGMENT_MS, runtime?.durationMaxSegmentMs ?? MAX_DURATION_SEGMENT_MS));
     this.observeWindowsPreference = runtime?.observeWindows;
@@ -394,7 +403,7 @@ export class Collector {
     this.uploadAbort?.abort();
 
     if (config.token !== this.config.token || config.serverUrl !== this.config.serverUrl || config.deviceId !== this.config.deviceId || config.authSignedOut !== this.config.authSignedOut) this.authorizationGeneration++;
-    this.captureConfigGeneration++;this.lastImageFeatures=undefined;this.lastImageScopeKey=undefined;this.lastImageAxTextHash=undefined;this.lastAxOnlyScopeKey=undefined;this.lastAxOnlyTextHash=undefined;this.lastImageAt=undefined;this.batteryPaused=false;this.batteryChecked=false;
+    this.captureConfigGeneration++;this.lastImageFeatures=undefined;this.lastImageScopeKey=undefined;this.lastImageAxTextHash=undefined;this.lastAxOnlyScopeKey=undefined;this.lastAxOnlyTextHash=undefined;this.lastUiPageScopeKey=undefined;this.lastUiPageHash=undefined;this.lastScreenshotByPage.clear();this.lastImageAt=undefined;this.batteryPaused=false;this.batteryChecked=false;
     this.config = config;
     this.queue.setConnection(config);
     this.publish();
@@ -407,7 +416,8 @@ export class Collector {
     void this.events?.record('CAPTURE', 'STARTED');
     this.running = true; this.daemonSleeping = false; this.batteryPaused = false; this.batteryChecked = false;
     this.state = 'capturing'; this.message = moteText("已开启；按应用级别记录，完整内容先经过本地隐私过滤");
-    this.invalidateAnchor();this.lastImageFeatures=undefined;this.lastImageScopeKey=undefined;this.lastImageAxTextHash=undefined;this.lastAxOnlyScopeKey=undefined;this.lastAxOnlyTextHash=undefined;this.lastImageAt=undefined;
+    this.invalidateAnchor();this.lastImageFeatures=undefined;this.lastImageScopeKey=undefined;this.lastImageAxTextHash=undefined;this.lastAxOnlyScopeKey=undefined;this.lastAxOnlyTextHash=undefined;this.lastUiPageScopeKey=undefined;this.lastUiPageHash=undefined;this.lastScreenshotByPage.clear();this.lastImageAt=undefined;
+    void this.capturePolicy.load();
     this.powerDegrade.reset();
     this.syncDaemonWatch();
     this.publish(); void this.capture('fallback'); void this.sendHeartbeat();
@@ -489,12 +499,13 @@ export class Collector {
       }
       this.batteryPaused = false;
       this.batteryChecked = true;
-      // Notifications have their own opt-in; new channel bits never enable them.
-      if(cfg.notificationCollectionEnabled && cfg.defaultCollection.structured && Object.values(cfg.appCollectionRules).every(v=>v.structured)) {
+      // Notifications have their own opt-in; default-excluded password managers must not silence Notification Center.
+      if (cfg.notificationCollectionEnabled && collectionForApp('com.apple.notificationcenterui', cfg).structured) {
         const visible=await readVisibleNotifications(this.helperPath,abort.signal,this.daemon);
         const observedAt=new Date().toISOString();
         for(const text of visible){
           const key=createHash('sha256').update(text).digest('hex');if(this.notificationSeen.has(key))continue;
+          if(this.capturePolicy.shouldDropNotification('com.apple.notificationcenterui', text))continue;
           const gate=await reviewUpload(uploadGateConfig(cfg.uploadGate),async()=>text);
           if(gate==='drop')continue;
           if(!valid())return;
@@ -508,7 +519,9 @@ export class Collector {
       const anchorVersionBeforeForeground = this.sampleAnchorVersion;
       const foreground = await foregroundApplication(this.helperPath, abort.signal, this.daemon);
       if (!valid()) return;
-      const selected = collectionForApp(foreground.appId, cfg);
+      const selected = this.capturePolicy.isCentralExcludedApp(foreground.appId)
+        ? { ...NO_COLLECTION }
+        : collectionForApp(foreground.appId, cfg);
       if (!selected.duration&&!selected.screenshots&&!selected.structured) { this.pause(moteText("当前应用设置为不记录，已跳过本次采样")); return; }
       this.state = 'capturing'; this.message = moteText("已开启；按应用级别记录，完整内容先经过本地隐私过滤"); this.publish();
       const observationId=randomUUID(),at=new Date(startedAt).toISOString();
@@ -633,6 +646,127 @@ export class Collector {
         const merged = mergeNormalizedMasks(cfg.masks, axOk?.rejectedMasks ?? [], 100);
         const mergedMasks = merged.masks;
 
+        // Dual-layer macOS structured capture (L1 declarative uiPageRules + L2 mote.semantic-tree).
+        // Emits schema-valid `ui_page` v3 and applies deterministic adaptive screenshot suppression
+        // when structured AX capture is complete and healthy.
+        let structuredUiPageAttempted = false;
+        let structuredUiPageSaved = false;
+        let structuredUiPageTextChars = 0;
+        let structuredUiPageTruncated = Boolean(axOk?.truncated);
+        if (effectiveSelected.structured && axOk?.nodes && axOk.nodes.length > 0) {
+          structuredUiPageAttempted = true;
+          const extracted = extractMacStructuredPages({
+            appId: foreground.appId,
+            windowTitle,
+            browserUrl,
+            observedAt: at,
+            truncated: axOk.truncated,
+            nodes: axOk.nodes,
+            rules: this.capturePolicy.effectiveRulePacks(cfg.uiPageRules ?? []),
+          });
+          if (extracted && extracted.pages.length > 0) {
+            const combinedPageText = extracted.pages.map(page => uiPageText(page)).join('\n');
+            const pageReview = await reviewContentUpload(uploadGateConfig(cfg.uploadGate), {
+              text: combinedPageText,
+              windowTitle,
+              browserUrl,
+              hasImage: false,
+            });
+            if (!valid() || this.focusGeneration !== focusGenBeforeAx) return;
+            if (pageReview.decision === 'drop') {
+              this.state = 'capturing'; this.publish(); void this.upload(); return;
+            }
+            if (pageReview.redacted) {
+              if (pageReview.text.trim()) {
+                const meta = cfg.metadataEnabled ? await collectRecordMetadata(this.helperPath, this.queue.directory, 'accessibility', abort.signal, this.daemon) : undefined;
+                if (valid() && !meta?.state?.screenLocked && await sameForeground() && this.focusGeneration === focusGenBeforeAx) {
+                  await this.queue.enqueue({
+                    ...base,
+                    id: randomUUID(),
+                    durationMs: 0,
+                    source: 'screen',
+                    ...(pageReview.windowTitle ? { windowTitle: pageReview.windowTitle } : {}),
+                    ocrText: pageReview.text,
+                    ocr: { status: 'completed', updatedAt: at },
+                    privacy: { excluded: false, redacted: true, mode: 'local', collection: 'content', reason: pageReview.decision === 'hold' ? 'upload review pending' : 'secret redacted in accessibility text; screenshot suppressed' },
+                    metadata: {
+                      ...meta,
+                      version: 1,
+                      observedAt: at,
+                      collector: { method: 'accessibility' },
+                      captureObservation: observation,
+                      capture: { intervalMs: cfg.intervalMs, ...(axOk.displayId ? { displayId: axOk.displayId } : {}), ...(pageReview.browserUrl ? { browserUrl: pageReview.browserUrl } : {}), trigger, textSource: 'ax', ocrEnabled: false, maskCount: mergedMasks.length },
+                    },
+                  }, undefined, pageReview.decision === 'hold');
+                  this.lastCaptureAt = at;
+                }
+              }
+              this.state = 'capturing'; this.publish(); void this.upload(); return;
+            }
+            structuredUiPageTextChars = combinedPageText.length;
+            structuredUiPageTruncated = structuredUiPageTruncated || extracted.pages.some(p => p.truncated);
+            const uiScopeKey = dedupeScopeKey(foreground.appId, axOk.displayId ?? 'ax', captureGeneration);
+            const uiHash = createHash('sha256').update(JSON.stringify([windowTitle, browserUrl ?? '', combinedPageText])).digest('hex');
+            const duplicateUiPage = this.lastUiPageScopeKey === uiScopeKey && this.lastUiPageHash === uiHash;
+            if (!duplicateUiPage) {
+              const pageMeta = cfg.metadataEnabled
+                ? await collectRecordMetadata(this.helperPath, this.queue.directory, 'accessibility', abort.signal, this.daemon)
+                : undefined;
+              if (!valid() || pageMeta?.state?.screenLocked || !await sameForeground() || this.focusGeneration !== focusGenBeforeAx) return;
+              for (const page of extracted.pages) {
+                const uiEvent: CaptureEvent = {
+                  ...base,
+                  id: randomUUID(),
+                  durationMs: 0,
+                  source: 'ui_page',
+                  ocrText: uiPageText(page),
+                  privacy: {
+                    excluded: false,
+                    redacted: mergedMasks.length > 0,
+                    mode: 'local',
+                    collection: 'content',
+                    reason: pageReview.decision === 'hold' ? 'upload review pending' : `mac ${extracted.layer} accessibility structured capture`,
+                  },
+                  metadata: {
+                    ...pageMeta,
+                    version: 1,
+                    observedAt: at,
+                    collector: { method: 'accessibility' },
+                    captureObservation: observation,
+                    uiPage: page,
+                  },
+                };
+                stage = 'QUEUE';
+                await this.queue.enqueue(uiEvent, undefined, pageReview.decision === 'hold');
+              }
+              this.lastUiPageScopeKey = uiScopeKey;
+              this.lastUiPageHash = uiHash;
+              this.lastCaptureAt = at;
+              structuredUiPageSaved = true;
+            } else if (duplicateUiPage) {
+              structuredUiPageSaved = true;
+            }
+          }
+        }
+
+        if (structuredUiPageAttempted && effectiveSelected.screenshots) {
+          const pageKey = `${foreground.appId}:${windowTitle}`;
+          const lastShotAt = this.lastScreenshotByPage.get(pageKey);
+          const adaptiveDecision = decideAdaptiveScreenshot({
+            platform: 'macos',
+            appId: foreground.appId,
+            structuredSucceeded: structuredUiPageSaved,
+            structuredTextChars: structuredUiPageTextChars,
+            truncated: structuredUiPageTruncated,
+            emptyTree: !axOk?.nodes?.length,
+            largestMediaAreaRatio: axOk?.largestMediaAreaRatio ?? 0,
+            ...(lastShotAt !== undefined ? { lastScreenshotAgeMs: Math.max(0, startedAt - lastShotAt) } : {}),
+          }, this.capturePolicy.current());
+          if (!adaptiveDecision.takeScreenshot) {
+            this.state = 'capturing'; this.publish(); void this.upload(); return;
+          }
+        }
+
         const enqueueTextOnlyScreen = async (
           text: string,
           title: string,
@@ -687,7 +821,7 @@ export class Collector {
 
         // Image-less AX-only screen observation when screenshots are disabled or thermally degraded.
         if (!effectiveSelected.screenshots) {
-          if (axText) {
+          if (!structuredUiPageSaved && axText) {
             const review = await reviewContentUpload(uploadGateConfig(cfg.uploadGate), {
               text: axText, windowTitle, browserUrl, hasImage: false,
             });
@@ -747,7 +881,7 @@ export class Collector {
 
         if (!valid() || !await sameForeground() || this.focusGeneration !== focusGenBeforeAx) return;
 
-        const filter = deriveScreenCaptureAppFilter(cfg);
+        const filter = deriveScreenCaptureAppFilter(cfg, this.capturePolicy.syncedExcludedApps());
         const captured = await captureScreenNative(this.daemon, {
           pid: foreground.pid,
           appId: foreground.appId,
@@ -898,6 +1032,12 @@ export class Collector {
         stage = 'QUEUE'; await this.queue.enqueue(event, captured.jpeg, review.decision === 'hold');
         this.lastImageFeatures = features; this.lastImageScopeKey = scopeKey; this.lastImageAxTextHash = axIdentityHash;
         this.lastImageAppId = foreground.appId; this.lastImageAt = startedAt; this.lastCaptureAt = at;
+        const pageKey = `${foreground.appId}:${windowTitle}`;
+        this.lastScreenshotByPage.set(pageKey, startedAt);
+        if (this.lastScreenshotByPage.size > 32) {
+          const oldest = this.lastScreenshotByPage.keys().next().value;
+          if (oldest !== undefined) this.lastScreenshotByPage.delete(oldest);
+        }
         this.diagnostics?.recordCapture({ outcome: 'saved', imageBytes: captured.jpeg.length, inferenceMs, ocrMs, durationMs: Date.now() - startedAt });
         this.state = 'capturing'; this.publish(); void this.upload();
         return;
@@ -1071,6 +1211,7 @@ export class Collector {
           pendingRecords: Math.min(1_000_000, sync.pendingRecords), lastUploadAt: sync.lastUploadAt, nextUploadAt: sync.nextUploadAt,
         },
       }, this.events, abort.signal);
+      void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: abort.signal }).catch(() => undefined);
     } catch (error) { void this.events?.record('HEARTBEAT', failureCode(error, 'HEARTBEAT'), {errorName:safeErrorName(error)}); }
     finally { this.heartbeatInFlight = false; }
   }

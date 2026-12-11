@@ -154,7 +154,14 @@ class Settings(private val context: Context) {
     )
         val needsMigration = prefs.contains("configurationFormat") && (storedFormat < CONFIGURATION_FORMAT_VERSION || !hasMigration || rawConfig.policyMigrationVersion < LegacyPolicyMigration.CURRENT_VERSION)
         val config = if (!prefs.contains("configurationFormat")) {
-            rawConfig.copy(policyMigrationVersion = LegacyPolicyMigration.CURRENT_VERSION, uiPageMode = "ui_preferred", localContentOcr = false)
+            rawConfig.copy(
+                policyMigrationVersion = LegacyPolicyMigration.CURRENT_VERSION,
+                uiPageMode = "ui_preferred",
+                localContentOcr = false,
+                excludedPackages = rawConfig.excludedPackages.ifBlank { SuggestedPrivacyExclusions.packages.joinToString("\n") },
+                appCollectionRules = AppCollectionRules.CONTENT_DEFAULT,
+                imageDedupeMode = "balanced"
+            )
         } else if (needsMigration) {
             LegacyPolicyMigration.migrate(rawConfig.copy(policyMigrationVersion = if (storedFormat < CONFIGURATION_FORMAT_VERSION) 0 else rawConfig.policyMigrationVersion))
         } else {

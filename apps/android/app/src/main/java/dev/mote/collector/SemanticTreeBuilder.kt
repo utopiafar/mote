@@ -62,6 +62,7 @@ internal object SemanticTreeBuilder {
         val text: String,
         val description: String,
         val stateTag: String,
+        val bounds: AxBounds,
         val children: List<PrunedNode>
     ) {
         val hasContent: Boolean get() = text.isNotEmpty() || description.isNotEmpty() || stateTag.isNotEmpty()
@@ -151,14 +152,14 @@ internal object SemanticTreeBuilder {
             return when (keptChildren.size) {
                 0 -> PruneResult(null, propagatePrivate, childTruncated)
                 1 -> PruneResult(keptChildren.single(), propagatePrivate, childTruncated)
-                else -> PruneResult(PrunedNode("group", "", "", "", keptChildren), propagatePrivate, childTruncated)
+                else -> PruneResult(PrunedNode("group", "", "", "", node.bounds, keptChildren), propagatePrivate, childTruncated)
             }
         }
         if (!hasOwnSignal && keptChildren.isEmpty()) {
             return PruneResult(null, propagatePrivate, childTruncated)
         }
         return PruneResult(
-            PrunedNode(role, safeText, safeDescription, safeState, keptChildren),
+            PrunedNode(role, safeText, safeDescription, safeState, node.bounds, keptChildren),
             propagatePrivate,
             childTruncated
         )
@@ -218,10 +219,20 @@ internal object SemanticTreeBuilder {
         var utf8Used = 0
         var truncated = rawTruncated || pruneOutcome.truncated
 
+        val viewportWidth = (viewport.right - viewport.left).toDouble()
         fun formatLine(node: PrunedNode, indent: Int, suppressSignals: Boolean): String {
             val prefix = "  ".repeat(indent.coerceAtMost(12)) + "- [${node.role}]"
             if (suppressSignals) return prefix
+            val sideTag = if (node.role == "text" && node.text.isNotEmpty() && !node.bounds.isEmpty && viewportWidth > 0.0) {
+                NamedPageRules.horizontalAlignmentSide(
+                    node.bounds.left.toDouble(),
+                    (node.bounds.right - node.bounds.left).toDouble(),
+                    viewport.left.toDouble(),
+                    viewportWidth
+                )?.takeIf { it == "left" || it == "right" }
+            } else null
             val parts = buildList {
+                if (sideTag != null) add("[$sideTag]")
                 if (node.text.isNotEmpty()) add(node.text)
                 if (node.description.isNotEmpty()) add("(${node.description})")
                 if (node.stateTag.isNotEmpty()) add("{${node.stateTag}}")

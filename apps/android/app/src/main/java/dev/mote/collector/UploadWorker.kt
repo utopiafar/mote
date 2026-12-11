@@ -138,6 +138,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
             val contexts = applicationContext.captureContexts().pending(config.server.trimEnd('/'), settings.deviceId, includeUnbound = settings.dataOrigin() == config.server.trimEnd('/'))
             if (contexts.isNotEmpty()) {
                 SyncHeartbeat.send(applicationContext, settings, config, queue)
+                runCatching { CapturePolicySync.syncIfDue(applicationContext, config) }
                 if (!CaptureContextSync.syncPending(applicationContext, config)) return failed(MoteI18n.text("采集来源说明有版本冲突，保留或更新说明后重试"), retryable = false)
             }
             // Each actual worker execution has its own batch identity, including a WorkManager retry.

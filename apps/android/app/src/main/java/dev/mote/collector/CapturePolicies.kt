@@ -86,10 +86,16 @@ object SuggestedPrivacyExclusions {
         "com.icbc",
         "com.chinamworld.main",
         "com.cmbchina.pb",
+        "com.abchina.ebank",
+        "com.bankcomm.Bankcomm",
+        "com.pingan.paces.ccms",
         "com.agilebits.onepassword",
+        "com.onepassword.android",
         "com.x8bit.bitwarden",
         "keepass2android.keepass2android",
-        "com.google.android.apps.authenticator2"
+        "com.google.android.apps.authenticator2",
+        "com.azure.authenticator",
+        "com.authy.authy"
     )
 }
 
