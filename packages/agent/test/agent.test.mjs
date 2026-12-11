@@ -5,7 +5,6 @@ import {
   createAgent,
   AgentNotConfiguredError,
   parseAnswer,
-  createRuntimePatch,
 } from "../dist/index.js";
 import { startBridge, TOOL_NAMES } from "../dist/bridge.js";
 import {taskTools} from '../dist/task-context.js';
@@ -94,26 +93,11 @@ test("close drains a query still preparing its runtime and rejects later queries
   await agent.close();
 });
 
-test("runtime composition disables shell and requires verified Mote tools before SDK starts", () => {
-  const patch = JSON.parse(
-    createRuntimePatch("/tmp/mote-fixture.mjs", "fixture-model"),
-  );
-  for (const id of [
-    "persistent-bash",
-    "persistent-pwsh",
-    "terminal-bash",
-    "terminal-pwsh",
-    "pty",
-    "subprocess",
-  ])
-    assert.equal(patch.find((row) => row.id === id).disabled, true);
-  for (const id of ['session-log-deepseek','plugin-package-inventory-deepseek','mcp-resources'])
-    assert.equal(patch.find(row=>row.id===id).disabled,true);
-  assert.ok(
-    patch
-      .find((row) => row.id === "sdk-jsonrpc-server")
-      .inject.includes("moteReady"),
-  );
+test("query task tool catalog exposes read-only tools and never exposes shell or file write tools", () => {
+  const tools = taskTools({question: 'Generated query'});
+  for (const forbidden of ['bash', 'shell', 'write', 'edit', 'exec', 'apply_patch']) {
+    assert.ok(!tools.includes(forbidden), `query exposed forbidden tool: ${forbidden}`);
+  }
 });
 
 test("bridge authentication, bounded scope, evidence discovery and field projection", async () => {

@@ -1,17 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,relative} from 'node:path';
-import {DeepSeekHarness} from '@deepseek-ai/dsh-sdk-client';
 import {AgentResponseError,TaskRegistry,prepareTaskContext} from '../dist/index.js';
 import {startBridge} from '../dist/bridge.js';
 import {createImportAgent} from '../dist/import-agent.js';
 import {buildContextEnvelope,taskTools} from '../dist/task-context.js';
-import {createRuntimePatch} from '../dist/runtime/dsh/profile-compiler.js';
 import {IMPORT_SKILL_VERSION,IMPORT_TASK_VERSION,createImportTaskPack,importSkillDescriptor,importTaskDescriptor} from '../dist/tasks/import.js';
-
-const options={model:'synthetic-model',apiKey:'synthetic-test-key',baseUrl:'http://127.0.0.1:9/v1'};
 
 test('Import is a versioned task capability with its procedure kept off the query surface',()=>{
  const registry=new TaskRegistry(),dispose=registry.register(createImportTaskPack());
@@ -34,11 +31,6 @@ test('Import is a versioned task capability with its procedure kept off the quer
 test('query runtime native tools exclude shell and file capabilities',()=>{
  const queryTools=taskTools({question:'Generated ordinary query'});
  for(const forbidden of ['read','write','edit','bash','shell','exec','apply_patch'])assert.ok(!queryTools.includes(forbidden),`query exposed ${forbidden}`);
- const patch=JSON.parse(createRuntimePatch('/generated/plugin.mjs','generated-model','http://127.0.0.1:9/v1','off',1024,{protocol:'openai-completions',requestTimeoutMs:10000}));
- const disabled=new Set(patch.filter(entry=>entry.disabled).map(entry=>entry.id));
- for(const id of ['persistent-bash','persistent-pwsh','terminal-bash','terminal-pwsh','pty','subprocess'])assert.ok(disabled.has(id),`query runtime did not disable ${id}`);
- const inserted=patch.flatMap(entry=>entry.insert??[]).map(entry=>`${entry.id} ${entry.name}`);
- assert.ok(!inserted.some(entry=>/dsh-fs-local|dsh-tool-fs|bash|shell|subprocess/.test(entry)),'query runtime mounted a file or shell tool');
 });
 
 test('import preview rejects a records manifest outside the workspace before the host can archive it',async t=>{
@@ -48,13 +40,21 @@ test('import preview rejects a records manifest outside the workspace before the
  await writeFile(original,'Generated original remains unchanged');await writeFile(outsideManifest,JSON.stringify({summary:'Generated outside manifest'})+'\n');
  t.after(()=>rm(root,{recursive:true,force:true}));
  let calls=0;
- t.mock.method(DeepSeekHarness.prototype,'run',async prompt=>{
-  const request=JSON.parse(prompt);calls++;
-  if(calls===1){assert.equal(request.requiredSkill,'document-import');assert.equal(request.taskId,'import');assert.equal(request.taskVersion,'1');}
-  return {events:[],finalResponse:JSON.stringify({summary:'Generated preview',recordsPath:relative(workspace,outsideManifest)})};
+ const server=createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  const body=JSON.parse(raw);calls++;
+  if(calls===1){
+   const request=JSON.parse(body.messages.find(m=>m.role==='user').content);
+   assert.equal(request.requiredSkill,'document-import');assert.equal(request.taskId,'import');assert.equal(request.taskVersion,'1');
+  }
+  res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+   choices:[{message:{role:'assistant',content:JSON.stringify({summary:'Generated preview',recordsPath:relative(workspace,outsideManifest)})},finish_reason:'stop'}],
+  }));
  });
- t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
- const agent=createImportAgent(options);t.after(()=>agent.close());
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);}));
+ const agent=createImportAgent({protocol:'openai-completions',model:'synthetic-model',apiKey:'synthetic-test-key',baseUrl:`http://127.0.0.1:${server.address().port}/v1`});
+ t.after(()=>agent.close());
  await assert.rejects(agent.prepare({workspace,inputPaths:[original],instruction:'Generated import',helperPath:'generated-only',manifestSchema:{}}),error=>error instanceof AgentResponseError&&/workspace/.test(error.message));
  assert.equal(calls,4,'the import provider reports a bounded formatting failure without accepting the escaping path');
  assert.equal(await readFile(original,'utf8'),'Generated original remains unchanged');

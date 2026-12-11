@@ -19,13 +19,13 @@ import {DSH_RUNTIME_ID, createDshRuntimeProvider, dshModelConfigured, prepareDsh
 import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
 import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
-import {contextToolPayload} from './runtime/dsh/context-plugin.js';
+import {contextToolPayload} from './models/http-runner.js';
 import {ContextToolError} from './tool-errors.js';
 import {codexImageMetadata, type ImagePayload} from './tools/image-result.js';
 import {createContextToolSession} from './context-tool-session.js';
 import {displayTime} from './time.js';
 import {CODEX_CONSERVATIVE_CONTEXT_WINDOW,codexContextCapacity} from './runtime/codex/launch.js';
-import {harnessPrivacyEntries, resolveModelCapabilities, validateModelOptions} from './models/provider-registry.js';
+import {resolveModelCapabilities, validateModelOptions} from './models/provider-registry.js';
 import {estimateSerializedTokens} from './models/context-budget.js';
 import {estimateToolPayloadTokens} from './models/image-budget.js';
 import {bundledSkills, SKILL_VERSION} from './skills.js';
@@ -59,7 +59,7 @@ export interface OfficialAgentRuntimeDescriptor {
   readonly modelAdapter: (options: AgentOptions) => DshModelAdapter | CodexModelAdapter | CliModelAdapter;
   readonly modelSettings: (options: AgentOptions) => ModelProfile['settings'];
   readonly launch: (options: AgentOptions) => TrustedRuntimeLaunch | undefined;
-  /** Codex has no child trace channel; DSH emits its own runtime events. */
+  /** Direct in-process HTTP and CLI/Codex runtimes emit host tool traces. */
   readonly emitHostToolTrace: boolean;
   readonly createProvider: () => ManagedRuntimeProvider;
   readonly prepare: (selection: ResolvedRunSelection, dependencies: RuntimeDependencies, assembly: RuntimeAssembly) => Promise<HostRunSession>;
@@ -170,7 +170,7 @@ export const DSH_OFFICIAL_RUNTIME: OfficialAgentRuntimeDescriptor = Object.freez
     agentTimeoutMs: options.agentTimeoutMs ?? null,
   }),
   launch: () => undefined,
-  emitHostToolTrace: false,
+  emitHostToolTrace: true,
   createProvider: () => createDshRuntimeProvider(),
   prepare: (selection, dependencies, assembly) => prepareDshRun(selection, dependencies, assembly),
 });
@@ -202,8 +202,7 @@ export const OFFICIAL_AGENT_CONTRIBUTIONS: readonly OfficialAgentContribution[] 
   {id: 'host.output', version: '1', requires: [], verify: () => assertRegistered(typeof createHostOutputProvider().evaluate === 'function', 'Host output provider is not registered.')},
   {id: 'host.usage', version: '1', requires: ['host.output'], verify: () => assertRegistered(typeof createRuntimeUsageEvents === 'function', 'Host usage normalization is not registered.')},
   {id: 'host.privacy', version: '1', requires: ['model.adapters'], verify: () => {
-    const entries = harnessPrivacyEntries() as {id?: unknown}[];
-    assertRegistered(entries.some(entry => entry?.id === 'session-log-deepseek') && entries.some(entry => entry?.id === 'plugin-package-inventory-deepseek'), 'Host privacy entries are not registered.');
+    assertRegistered(typeof validateModelOptions === 'function', 'Host model option validation is not registered.');
   }},
   {id: 'model.adapters', version: '1', requires: [], verify: () => {
     assertRegistered(typeof DSH_OFFICIAL_RUNTIME.modelAdapter === 'function' && typeof CODEX_OFFICIAL_RUNTIME.modelAdapter === 'function', 'Model adapters are not registered.');

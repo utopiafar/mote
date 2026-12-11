@@ -1,20 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fileURLToPath} from 'node:url';
-import {createRuntimePatch, DSH_RUNTIME_ID} from '../dist/runtime/dsh/profile-compiler.js';
-import {createDshHostChannel, contextToolPayload} from '../dist/runtime/dsh/context-plugin.js';
-import {createDshRuntimeProvider} from '@mote/agent/runtime/dsh';
-import {createDshModelAdapter} from '../dist/models/dsh-adapter.js';
+import {createDshRuntimeProvider, DSH_RUNTIME_ID, prepareDshRun} from '@mote/agent/runtime/dsh';
+import {contextToolPayload} from '../dist/models/http-runner.js';
 import {runtimeService} from '../dist/runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope} from '../dist/runtime/direct-scope.js';
-import {mkdtemp, writeFile, readFile, rm, access} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
-import {DeepSeekHarness} from '@deepseek-ai/dsh-sdk-client';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.ts';
-import {prepareDshRun} from '@mote/agent/runtime/dsh';
 import {resolveRunSelection} from '../dist/runtime/profile.js';
 import {createHostOutputProvider} from '../dist/host/output.js';
 import {hostOutputService} from '../dist/host/run-contracts.js';
@@ -24,114 +16,15 @@ import {startBridge} from '../dist/bridge.js';
 import {contextToolDefinitions, pinContextTools} from '../dist/tool-contributions.js';
 import {taskTools} from '../dist/task-context.js';
 import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
-import {AgentYieldError} from '../dist/host-controls.js';
 import {SYSTEM_PROMPT} from '../dist/instructions.js';
 import {createAgent, AgentResponseError} from '@mote/agent';
-import {ProviderFailure, IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS} from '@mote/shared';
+import {ProviderFailure} from '@mote/shared';
 import {ContextToolError} from '../dist/tool-errors.js';
-
-const manualJourneys = process.env.MOTE_TEST_DSH_JOURNEYS === '1';
 
 const scope = {packageId: 'generated.runtime', installationId: 'generated-install', instanceId: 'generated-instance', activationId: 'generated-active', host: {kind: 'central', id: 'generated-host'}};
 const profile = () => ({binding: {service: {id: 'mote.agent.runtime', apiVersion: '1'}, provider: {scope, contributionId: DSH_RUNTIME_ID}, revision: 1}, runtimeId: DSH_RUNTIME_ID, profileId: 'generated-profile', profileRevision: 1, assemblyFingerprint: 'b'.repeat(64), taskKind: 'query', configuration: {assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images'], launch: {}}});
 
-test('DSH compiler emits static loader entries and privacy defaults without source rewriting', () => {
-  const patch = JSON.parse(createRuntimePatch('/generated/public/context.mjs', 'generated-model', 'http://127.0.0.1:1/v1', 'off', 1024));
-  assert.ok(patch.some(entry => entry.id === 'session-log-deepseek' && entry.disabled === true));
-  assert.ok(patch.some(entry => entry.id === 'plugin-package-inventory-deepseek' && entry.disabled === true));
-  assert.ok(patch.some(entry => entry.id === 'sdk-jsonrpc-server' && entry.inject.includes('moteReady')));
-  assert.equal(patch.flatMap(entry => entry.insert ?? []).find(entry => entry.id === 'mote-context').name, '/generated/public/context.mjs');
-  const attachments = patch.flatMap(entry => entry.insert ?? []).find(entry => entry.id === 'mote-attachments');
-  assert.equal(attachments.config.maxImageBytes, IMAGE_MAX_BYTES);
-  assert.equal(attachments.config.maxImagePixels, IMAGE_MAX_PIXELS);
-  assert.equal(attachments.config.maxImageDimension, IMAGE_MAX_PIXELS, 'long originals admitted by Mote must not fail attachment preparation before read_image');
-});
-
-const definition = {name: 'generated_read', version: '1', fingerprint: 'c'.repeat(64), description: 'Generated read', inputSchema: {type: 'object', properties: {}, additionalProperties: false}};
-async function channelFixture(t) {
-  const events = [], calls = [], controller = new AbortController(); let delivered = false;
-  const host = {identity: {runId: 'generated-run'}, signal: controller.signal, assertCurrent() { controller.signal.throwIfAborted(); }, emit(event, attempt) { events.push({event, attempt}); }, tools: {definitions: [definition], async deliver(attempt, call, sender) { calls.push({attempt, call}); await sender({text: '{"generated":true}'}); delivered = true; }}};
-  const channel = await createDshHostChannel(host), close = channel.close; let closing = false;
-  channel.close = () => { closing = true; return close(); }; t.after(() => { if (!closing) return channel.close(); });
-  const send = (path, body, token = channel.configuration.token) => fetch(channel.configuration.url + path, {method: 'POST', headers: {authorization: 'Bearer ' + token, 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  return {channel, host, events, calls, controller, send, get delivered() { return delivered; }};
-}
-
-test('private DSH channel authenticates and checks the actual loaded schema set before readiness', async t => {
-  const f = await channelFixture(t), schema = {name: definition.name, description: definition.description, parameters: definition.inputSchema};
-  assert.equal((await f.send('/ready', {tools: [schema]}, 'wrong')).status, 403); assert.equal(f.events.length, 0);
-  assert.equal((await f.send('/ready', {tools: [schema]})).status, 200); assert.deepEqual(f.events[0], {event: {type: 'tools.ready', tools: [{name: definition.name, version: definition.version, fingerprint: definition.fingerprint}]}, attempt: null});
-});
-
-test('private DSH channel rejects an extra write tool or changed schema rather than reporting tools ready', async t => {
-  for (const tools of [[{name: 'write_file', description: 'Generated forbidden write', parameters: definition.inputSchema}], [{name: definition.name, description: definition.description, parameters: {type: 'object'}}]]) {
-    const f = await channelFixture(t); void f.channel.failure.catch(() => {});
-    assert.equal((await f.send('/ready', {tools})).status, 400); await assert.rejects(f.channel.failure, {reason: 'tools_unverified'}); assert.equal(f.events.length, 0);
-  }
-});
-
-test('private DSH transport binds the native turn/call identity and confirms only the separate sender ACK', async t => {
-  const f = await channelFixture(t), attempt = {id: 'host-initial', index: 0};
-  f.channel.bindCall(1, 'native-call', definition.name, attempt, {});
-  const response = await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}});
-  const frame = await response.json(); assert.equal(response.status, 200); assert.deepEqual(f.calls[0].attempt, attempt);
-  assert.equal(f.delivered, false, 'HTTP body receipt is not the separate delivery ACK');
-  assert.equal((await f.send('/ack', {id: frame.id, ...frame.receipt, delivered: true})).status, 200);
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(f.delivered, true);
-});
-
-test('channel shutdown with a lost sender ACK refuses successful cleanup and never confirms a delivery', async t => {
-  const f = await channelFixture(t); void f.channel.failure.catch(() => {});
-  f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {});
-  const response = await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}}); await response.json();
-  assert.equal(f.delivered, false); await assert.rejects(f.channel.close(), {reason: 'tool_failure'}); assert.equal(f.delivered, false);
-});
-
-test('child ACK response waits for Host post-sender eligibility and cannot report a stale delivery as accepted', async t => {
-  const f = await channelFixture(t); void f.channel.failure.catch(() => {});
-  f.host.tools.deliver = async (_attempt, _call, sender) => { await sender({text: 'Generated payload'}); throw Error('Generated stale attempt after sender'); };
-  f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {});
-  const response = await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}}), frame = await response.json();
-  assert.equal((await f.send('/ack', {id: frame.id, ...frame.receipt, delivered: true})).status, 400);
-  await assert.rejects(f.channel.failure, {reason: 'tool_failure'}); assert.equal(f.delivered, false);
-});
-
-test('a correctable tool-result preparation rejection reaches the model without ending the DSH run', async t => {
-  const f = await channelFixture(t); let failed = false; void f.channel.failure.catch(() => { failed = true; });
-  f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {});
-  const response = await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}});
-  const frame = await response.json();
-  const ack = await f.send('/ack', {id: frame.id, ...frame.receipt, delivered: false});
-  const body = await ack.json();
-  assert.equal(ack.status, 400);
-  assert.equal(body.toolError.code, 'tool_delivery_failed');
-  assert.equal(body.toolError.recovery, 'correct_arguments');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(failed, false, 'a model-correctable preparation rejection must not poison the channel');
-});
-
-test('runtime delivery receipt is bound to the run, fixed attempt, native call and exact payload and is one-shot', async t => {
-  const f = await channelFixture(t), attempt = {id: 'host-initial', index: 0};
-  f.channel.bindCall(1, 'native-call', definition.name, attempt, {});
-  const response = await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}}), frame = await response.json();
-  assert.equal(frame.receipt.runId, 'generated-run'); assert.equal(frame.receipt.attemptId, attempt.id); assert.equal(frame.receipt.callId, 'native-call');
-  for (const changed of [{runId: 'other-run'}, {attemptId: 'host-repair'}, {callId: 'other-call'}, {payloadFingerprint: '0'.repeat(64)}]) {
-    assert.equal((await f.send('/ack', {id: frame.id, ...frame.receipt, ...changed, delivered: true})).status, 400); assert.equal(f.delivered, false);
-  }
-  assert.equal((await f.send('/ack', {id: frame.id, ...frame.receipt, delivered: true})).status, 200);
-  assert.equal((await f.send('/ack', {id: frame.id, ...frame.receipt, delivered: true})).status, 400); assert.equal(f.calls.length, 1);
-  assert.equal((await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}})).status, 400);
-  assert.equal(f.calls.length, 1, 'a replay cannot stage a second read under the same native call');
-});
-
-test('private native calls cannot replace the typed model tool arguments', async t => {
-  const f = await channelFixture(t);
-  f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {ids: ['generated-id']});
-  assert.equal((await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {ids: ['different-id']}})).status, 400);
-  assert.equal(f.calls.length, 0);
-});
-
-test('official DSH provider exposes restartable capabilities, quiesces admissions and closes cleanly', async () => {
+test('official HTTP (DSH) provider exposes capabilities, quiesces admissions and closes cleanly', async () => {
   const provider = createDshRuntimeProvider();
   assert.ok(provider.capabilities.modelTransports.includes('deepseek'));
   assert.equal(provider.capabilities.replacement, 'restart');
@@ -141,39 +34,16 @@ test('official DSH provider exposes restartable capabilities, quiesces admission
   await assert.rejects(provider.prepare({}, {}, {}), error => error.details?.code === 'runtime_unavailable');
 });
 
-test('an unconfigured DSH model fails before private resources or a subprocess are created', async t => {
-  let resources = 0; const provider = createDshRuntimeProvider({resourceObserver() { resources++; }}); t.after(() => provider.close());
+test('an unconfigured HTTP model fails cleanly before running', async t => {
+  const provider = createDshRuntimeProvider(); t.after(() => provider.close());
   const model = {value: {model: 'generated-model', apiKey: ''}, assertCurrent() {}};
   await assert.rejects(provider.prepare(profile(), model, {assertCurrent() {}, systemPrompt: 'Generated Host policy'}), {name: 'AgentNotConfiguredError'});
-  assert.equal(resources, 0);
 });
 
-test('DSH revalidates the exact model lease after every asynchronous send authorization', async t => {
-  let current = true, authorizations = 0, leaseChecks = 0;
-  const revoked = new ProviderFailure({category: 'blocked', code: 'model_lease_revoked', executionStarted: false});
-  const model = {value: {model: 'generated-model', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: 'http://127.0.0.1:9', async authorizeModelRequest() {
-    authorizations++;
-    await new Promise(resolve => setImmediate(resolve));
-    if (authorizations === 2) current = false;
-  }}, assertCurrent() { leaseChecks++; if (!current) throw revoked; }};
-  const adapter = createDshModelAdapter(model, {assertCurrent() {}});
-  t.after(() => adapter.dispose());
-  assert.deepEqual(adapter.descriptor, {id: 'mote.model.dsh', version: '1'});
-  const observer = await adapter.start();
-  const authorize = () => fetch(observer.configuration.authorizationUrl, {method: 'POST', headers: {Authorization: 'Bearer ' + observer.configuration.token, 'Content-Type': 'application/json'}, body: '{}'});
-  assert.equal((await authorize()).status, 200);
-  const failure = assert.rejects(observer.failure, error => error.details?.code === 'model_lease_revoked');
-  assert.equal((await authorize()).status, 409);
-  await failure;
-  assert.equal(authorizations, 2);
-  assert.ok(leaseChecks >= 5, 'the lease is checked before and after each authorization');
-});
-
-test('the transport helper module exposes the actual import runtime consumer boundary', async () => {
+test('the transport helper module exposes boundedModelFetch', async () => {
   const transport = await import('../dist/models/http-transport.js');
   const bounded = transport.boundedModelFetch(async () => new Response('Generated import transport'), 'mote-no-context-bridge', 64);
   assert.equal(await (await bounded('http://127.0.0.1/generated', {method: 'POST'})).text(), 'Generated import transport');
-  assert.equal(typeof transport.modelFailureReporter, 'function'); assert.equal(typeof transport.modelRequestAuthorization, 'function');
 });
 
 test('public initialization keeps caller cancellation when close also stops its internal scope', async () => {
@@ -193,24 +63,6 @@ test('public close at the Host assembly boundary does not expose an internal lea
   await assert.rejects(query, /Agent is closed/); assert.ok(closing); await closing;
 });
 
-test('mandatory Host tool stops reject the actual channel failure path', {timeout: 1500}, async t => {
-  for (const denied of [new AgentResponseError('Generated image policy denial', 'image_disclosure_disabled'), new ContextToolError('evidence_changed', 'Generated revoked source', 'stop')]) {
-    const f = await channelFixture(t); void f.channel.failure.catch(() => {});
-    f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {});
-    f.host.tools.deliver = async () => { throw denied; };
-    assert.equal((await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}})).status, 400);
-    await assert.rejects(f.channel.failure, error => error === denied); assert.equal(f.delivered, false);
-  }
-});
-
-test('a Host delegation yield crosses the real parent channel as a typed stopping cause', async t => {
-  const f = await channelFixture(t), yielded = new AgentYieldError(); void f.channel.failure.catch(() => {});
-  f.channel.bindCall(1, 'native-call', definition.name, {id: 'host-initial', index: 0}, {});
-  f.host.tools.deliver = async () => { throw yielded; };
-  assert.equal((await f.send('/call', {sessionId: 'generated-run', turn: 1, callId: 'native-call', name: definition.name, arguments: {}})).status, 400);
-  await assert.rejects(f.channel.failure, error => error === yielded); assert.equal(f.delivered, false);
-});
-
 test('Host image payload keeps private preparation tokens and pixels out of model text', () => {
   const payload = contextToolPayload({id: 'generated-image', image: {mimeType: 'image/png', data: 'generated-base64'}, imageDelivery: 'private-preparation-token', imageView: {delivery: 'pending'}, imageBudget: {remaining: 1}});
   assert.deepEqual(payload.images, [{mimeType: 'image/png', data: 'generated-base64'}]);
@@ -219,12 +71,8 @@ test('Host image payload keeps private preparation tokens and pixels out of mode
   assert.throws(() => contextToolPayload({image: {mimeType: 'image/png', data: 'generated-base64'}}), {reason: 'tools_unverified'});
 });
 
-// Real DSH journey fixture: real SDK child, generated data and loopback only.
-// Individual cases opt into manual selection when they need a complete model journey.
 async function selectedJourney(t, options = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'mote-a05-journey-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
-  const requests = [], events = [], resources = [];
+  const requests = [], events = [];
   const record = {id: '22222222-2222-4222-8222-222222222222', capturedAt: '2026-11-01T10:00:00.000Z', appName: 'Generated notes', ocrText: 'The generated observatory review finished on Sunday.'};
   let reads = 0, validations = 0;
   const reader = {search: async () => { reads++; return [record]; }, timeline: async () => ({items: [record], nextCursor: null}), evidence: async () => { reads++; return [record]; }, activity: async () => ({captures: 0}), devices: async () => []};
@@ -237,7 +85,7 @@ async function selectedJourney(t, options = {}) {
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const model = {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: `http://127.0.0.1:${server.address().port}`, maxTokens: 1024, requestTimeoutMs: 10000};
   const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()}, foundationIdentity = {...runtimeIdentity, packageId: 'generated.foundation', activationId: randomUUID()};
-  const provider = createDshRuntimeProvider({resourceObserver: event => resources.push(event)}); t.after(() => provider.close());
+  const provider = createDshRuntimeProvider(); t.after(() => provider.close());
   const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
   const modelContract = {id: 'generated.model', apiVersion: '1'};
   const modelBinding = createDirectBinding(modelContract, foundationIdentity);
@@ -256,31 +104,26 @@ async function selectedJourney(t, options = {}) {
       try { return {payload: contextToolPayload(staged.value), confirm: staged.confirm, discard: staged.discard}; }
       catch (error) { staged.discard(); throw error; }
     }, close: closeBridge, observe: event => events.push(event)};
-  return {root, resources, requests, record, context, bridge, input, events, model, selection, runtime, modelLease, output, runScope, assembly, get reads() { return reads; }, get validations() { return validations; },
+  return {requests, record, context, bridge, input, events, model, selection, runtime, modelLease, output, runScope, assembly, get reads() { return reads; }, get validations() { return validations; },
     prepare: () => prepareDshRun(selection, {runId: randomUUID(), scope: runScope, input, runtime, model: {...modelLease, selection: selection.modelSelection}, output, tools: {definitions, bindings: [], assertCurrent() {}}, commitFence: {assertCurrent() {}}, budget: {activeTimeoutMs: 15000}, activeBudget: new ActiveExecutionBudget(15000)}, assembly),
   };
 }
 
-test('selected A05 journey: generated original reaches the real DSH child and only Host validates the cited candidate', {skip: !manualJourneys, timeout: 30000}, async t => {
+test('in-process HTTP journey delivers original evidence and validates only in Host', {timeout: 15000}, async t => {
   const f = await selectedJourney(t), session = await f.prepare();
-  const patch = JSON.parse(await readFile(join(f.resources[0].root, 'runtime.patch.json'), 'utf8'));
   assert.notEqual(f.context.system, SYSTEM_PROMPT);
-  assert.equal(patch.find(entry => entry.id === 'system-prompt').config.personaPrefix, f.context.system);
-  let result;
-  try { result = await session.execute(); }
-  catch (error) { t.diagnostic(JSON.stringify({reads: f.reads, requests: f.requests.length, toolResults: f.requests.flatMap(request => request.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === 'tool_result') : []))})); throw error; }
+  const result = await session.execute();
   assert.equal(f.reads, 1); assert.equal(f.validations, 1); assert.equal(result.citations[0].id, f.record.id); assert.equal(result.trace.length, 1);
-  assert.equal(f.requests.length, 2); assert.ok(f.requests[1].messages.some(message => Array.isArray(message.content) && message.content.some(block => block.type === 'tool_result' && JSON.stringify(block).includes(f.record.ocrText))));
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests[1].messages.some(message => Array.isArray(message.content) && message.content.some(block => block.type === 'tool_result' && JSON.stringify(block).includes(f.record.ocrText))));
   const system = f.requests[0].system;
-  assert.ok((typeof system === 'string' ? system : system.map(block => block.text).join('\n')).includes(f.context.system), 'the exact Host Memory system policy reaches the model');
+  assert.ok((typeof system === 'string' ? system : system.map(block => block.text).join('\n')).includes(f.context.system));
   assert.equal(f.events.filter(({event}) => event.type === 'tools.ready').length, 1);
   assert.equal(f.events.at(-1).event.terminal.kind, 'completed');
-  assert.deepEqual(f.resources.map(event => event.type), ['created', 'closed']);
-  await assert.rejects(access(f.resources[0].root), {code: 'ENOENT'});
 });
 
-test('selected A05 journey: cancellation releases the Host barrier and closes the real DSH child before a late model response', {timeout: 30000}, async t => {
-  const controller = new AbortController(), reason = new DOMException('Generated DSH cancellation', 'AbortError');
+test('in-process HTTP cancellation releases the Host barrier before a late model response', {timeout: 15000}, async t => {
+  const controller = new AbortController(), reason = new DOMException('Generated HTTP cancellation', 'AbortError');
   let requestSeen, releaseResponse;
   const seen = new Promise(resolve => { requestSeen = resolve; }), held = new Promise(resolve => { releaseResponse = resolve; });
   const f = await selectedJourney(t, {signal: controller.signal, async beforeResponse(count) {
@@ -295,32 +138,17 @@ test('selected A05 journey: cancellation releases the Host barrier and closes th
     const late = {id: 'generated-late-attempt', index: 0};
     assert.throws(() => session.port.emit({type: 'usage', usage: {requests: 1, reportedRequests: 1, inputTokens: 10, outputTokens: 5, totalTokens: 15}}, late));
     assert.throws(() => session.port.emit({type: 'progress', progress: {stage: 'model'}}, late));
-    await assert.rejects(session.port.tools.deliver(late, {callId: 'generated-late', name: 'search_context', arguments: {query: 'generated late'}}, async () => { throw Error('Late DSH tool delivery must not send'); }));
+    await assert.rejects(session.port.tools.deliver(late, {callId: 'generated-late', name: 'search_context', arguments: {query: 'generated late'}}, async () => { throw Error('Late tool delivery must not send'); }));
     releaseResponse();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.validations, 0, 'the cancelled DSH run committed no product answer');
+    assert.equal(f.validations, 0, 'the cancelled run committed no product answer');
     assert.equal(f.events.filter(({event}) => event.type === 'attempt.terminal').length, 0, 'no late runtime terminal was observed');
     assert.deepEqual(f.events.at(-1).event.terminal, {kind: 'cancelled', cause: 'cancelled'});
-    assert.deepEqual(f.resources.map(event => event.type), ['created', 'closed']);
-    await assert.rejects(access(f.resources[0].root), {code: 'ENOENT'});
   } finally {
     releaseResponse();
     try { await session.close(); }
     catch (error) { if (error !== reason) throw error; }
   }
-});
-
-test('selected A05 journey: a missing context plugin prevents child readiness and leaves no process or private profile', {skip: !manualJourneys, timeout: 15000}, async t => {
-  const root = await mkdtemp(join(tmpdir(), 'mote-a05-no-host-')); t.after(() => rm(root, {recursive: true, force: true}));
-  const patch = join(root, 'runtime.patch.json');
-  const entries = JSON.parse(createRuntimePatch(fileURLToPath(new URL('../dist/plugin.mjs', import.meta.url)), 'generated-model', undefined, undefined, 1024, {}, 'Generated Host policy'));
-  for (const entry of entries) if (entry.insert) entry.insert = entry.insert.filter(plugin => plugin.id !== 'mote-context');
-  assert.ok(entries.find(entry => entry.id === 'sdk-jsonrpc-server').inject.includes('moteReady'));
-  await writeFile(patch, JSON.stringify(entries));
-  const harness = new DeepSeekHarness({profile: 'sdk-minimal', patches: [patch], dshHome: join(root, 'home'), cwd: root, processCwd: root, model: 'generated-model', initializeTimeoutMs: 3000, env: {PATH: process.env.PATH, HOME: join(root, 'home'), DEEPSEEK_API_KEY: 'generated-key', MOTE_HOST_RUN: ''}});
-  t.after(() => harness.close());
-  await assert.rejects(harness.start()); await harness.close();
-  await rm(root, {recursive: true, force: true}); await assert.rejects(access(root), {code: 'ENOENT'});
 });
 
 async function publicFixture(t, options = {}) {
@@ -338,13 +166,13 @@ async function publicFixture(t, options = {}) {
   return {agent, requests, get imageReads() { return imageReads; }, get validations() { return validations; }, input: {question: 'Generated image policy regression', validateOutput() { validations++; }}};
 }
 
-test('selected A05 journey: public createAgent preserves an image policy stop instead of accepting later text', {skip: !manualJourneys, timeout: 15000}, async t => {
+test('public createAgent preserves an image policy stop instead of accepting later text', {timeout: 15000}, async t => {
   const f = await publicFixture(t);
   await assert.rejects(f.agent.query(f.input), error => error instanceof AgentResponseError && error.reason === 'image_disclosure_disabled');
   assert.equal(f.imageReads, 1); assert.equal(f.validations, 0); assert.equal(f.requests.length, 3, 'the stopped run must not make another outbound model request');
 });
 
-test('selected A05 journey: public admission and outbound authorization retain exact provider recovery facts', {skip: !manualJourneys, timeout: 15000}, async t => {
+test('public admission and outbound authorization retain exact provider recovery facts', {timeout: 15000}, async t => {
   for (const boundary of ['admission', 'authorization']) {
     const details = boundary === 'admission' ? {category: 'transient', code: 'rate_limited', retryAfterMs: 23000, executionStarted: false, admissionWaiting: true} : {category: 'blocked', code: 'context_evidence_restricted', executionStarted: false};
     const failure = new ProviderFailure(details);

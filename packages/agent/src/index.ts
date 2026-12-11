@@ -34,7 +34,7 @@ export {
   type ContextBudgetInput, type ContextBudgetResult,
 } from './models/context-budget.js';
 export {SYSTEM_PROMPT, SOURCE_TIME_INSTRUCTIONS, ATTRIBUTION_CONTEXT_INSTRUCTIONS, systemInstructions} from './instructions.js';
-export {createRuntimePatch} from './runtime/dsh/profile-compiler.js';
+export {createHttpConversation, contextToolPayload, type HttpRunnerOptions, type HttpToolCall} from './models/http-runner.js';
 export {CodexSession} from './codex-session.js';
 export {codexContextCapacity} from './runtime/codex/launch.js';
 export {

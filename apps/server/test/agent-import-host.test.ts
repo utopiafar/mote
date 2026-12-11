@@ -4,8 +4,8 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
-import {DeepSeekHarness} from '@deepseek-ai/dsh-sdk-client';
 import type {AgentOptions} from '@mote/agent';
 import type {ModelSettings} from '@mote/shared/models';
 import {createAgentImportHost,type ImportCapabilityFactory} from '../src/agent-import-host.js';
@@ -64,11 +64,12 @@ function generatedInput(text:string){
   return {name:'generated-'+randomUUID()+'.custom',dataBase64:Buffer.from(text).toString('base64')};
 }
 
-test('DSH fixture preview is consumed by ImportRuntime and manifest while archive stays unpublished',{timeout:30000},async t=>{
-  const {store,files,imports,authorization,connection}=fixture(t);
+test('HTTP fixture preview is consumed by ImportRuntime and manifest while archive stays unpublished',{timeout:30000},async t=>{
   const requests:any[]=[];
-  t.mock.method(DeepSeekHarness.prototype,'run',async(prompt:string)=>{
-    const request=JSON.parse(prompt);requests.push(request);
+  const server=createServer(async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw);
+    const request=JSON.parse(body.messages.find((m:any)=>m.role==='user').content);requests.push(request);
     assert.equal(request.requiredSkill,'document-import');
     assert.equal(request.taskId,'import');assert.equal(request.taskVersion,'1');
     assert.equal(request.language,'zh-CN');
@@ -82,10 +83,15 @@ test('DSH fixture preview is consumed by ImportRuntime and manifest while archiv
       {path:request.inputPaths[0],status:'parsed',reason:'Generated authored text'},
       {path:request.inputPaths[1],status:'attachment',reason:'Generated retained attachment'},
     ]}));
-    return {events:[],finalResponse:JSON.stringify({summary:'Generated preview summary',recordsPath:'records.jsonl',
-      warnings:['Generated preview warning'],reviewDecision:{confidence:'low',ambiguous:true,requiresConfirmation:true,reason:'Generated review ambiguity'}})};
+    res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+      choices:[{message:{role:'assistant',content:JSON.stringify({summary:'Generated preview summary',recordsPath:'records.jsonl',
+        warnings:['Generated preview warning'],reviewDecision:{confidence:'low',ambiguous:true,requiresConfirmation:true,reason:'Generated review ambiguity'}})},finish_reason:'stop'}],
+    }));
   });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
+  const address=server.address();const port=typeof address==='object'&&address?address.port:0;
+  const {store,files,imports,authorization,connection}=fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
 
   const created=await imports.create({processing:'preview',instruction:'Generated owner import',files:[generatedInput('Generated original diary text'),generatedInput('Generated attachment bytes')]});
   const preview=await ownerPrepare(imports,authorization,connection,created.id);
@@ -192,16 +198,23 @@ export async function prepare(request,decision){
 `,{mode:0o600});
   const requests:any[]=[];
   let codex:AgentOptions['codex'];
+  let httpBaseUrl:string|undefined;
   if(protocol==='openai-completions'){
     const generated=await import(pathToFileURL(converter).href);
-    t.mock.method(DeepSeekHarness.prototype,'run',async function(prompt:string){
-      const request=JSON.parse(prompt);requests.push(request);
-      const options=this.client.options,registered=JSON.parse(options.env!.MOTE_SKILLS!);
-      assert.equal(registered[0].version,'1.0.7');assert.equal(registered[0].content,skill);
-      const patch=JSON.parse(readFileSync(options.patches![0],'utf8'));assert.equal(patch.find((entry:any)=>entry.id==='system-prompt').config.personaPrefix,skill);
-      return {events:[],finalResponse:JSON.stringify(await generated.prepare(request,JSON.parse(readFileSync(control,'utf8'))))};
+    const server=createServer(async(req,res)=>{
+      let raw='';for await(const chunk of req)raw+=chunk;
+      const body=JSON.parse(raw);
+      const system=body.messages.find((m:any)=>m.role==='system')?.content;
+      assert.equal(system,skill);
+      const request=JSON.parse(body.messages.find((m:any)=>m.role==='user').content);requests.push(request);
+      const output=await generated.prepare(request,JSON.parse(readFileSync(control,'utf8')));
+      res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+        choices:[{message:{role:'assistant',content:JSON.stringify(output)},finish_reason:'stop'}],
+      }));
     });
-    t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
+    const address=server.address();httpBaseUrl=`http://127.0.0.1:${typeof address==='object'&&address?address.port:0}/v1`;
   }else{
     const executable=join(root,'generated-codex.mjs');
     writeFileSync(join(root,'auth.json'),JSON.stringify({OPENAI_API_KEY:'generated-unused'}),{mode:0o600});
@@ -227,7 +240,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     codex={executable,home:root};
   }
   t.after(()=>rmSync(root,{recursive:true,force:true}));
-  const selected=protocol==='codex-app-server'?{...settings,provider:'codex',protocol,model:'generated-codex-model',baseUrl:'',apiKey:'',reasoningEffort:'auto',modelRequestTimeoutMs:null} as ModelSettings:settings;
+  const selected=protocol==='codex-app-server'?{...settings,provider:'codex',protocol,model:'generated-codex-model',baseUrl:'',apiKey:'',reasoningEffort:'auto',modelRequestTimeoutMs:null} as ModelSettings:{...settings,baseUrl:httpBaseUrl!};
   const {store,files,sources,imports,authorization,connection}=fixture(t,{settings:selected,codex});
   const create=(processing:'automatic'|'preview',suffix:string,context=instruction)=>imports.create({processing,instruction:context,files:[{name:'20200102-note-'+suffix+'.custom',dataBase64:Buffer.from(original).toString('base64')}]});
   const prepare=(id:string)=>ownerPrepare(imports,authorization,connection,id);
@@ -263,20 +276,27 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   assert.equal(context.importStatements?.[0].instruction,instruction);assert.equal(context.ownerRelation,'unknown');
 });
 
-test('a cancelled import cannot publish a late manifest from the DSH fixture',{timeout:30000},async t=>{
-  const {store,files,imports,authorization,connection}=fixture(t);
+test('a cancelled import cannot publish a late manifest from the HTTP fixture',{timeout:30000},async t=>{
   let entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);
-  t.mock.method(DeepSeekHarness.prototype,'run',async(prompt:string)=>{
-    const request=JSON.parse(prompt);entered();await gate;
+  const server=createServer(async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    const body=JSON.parse(raw);
+    const request=JSON.parse(body.messages.find((m:any)=>m.role==='user').content);
+    entered();await gate;
     writeFileSync(join(request.workspace,'records.jsonl'),JSON.stringify({
       item:{externalId:'generated-late',revision:'v1',observedAt:'2026-09-15T12:00:00Z',kind:'file',layer:'original',title:'Generated late',text:'Generated late manifest'},
       evidencePaths:[request.inputPaths[0]],attachments:[],
     })+'\n');
     writeFileSync(join(request.workspace,'dispositions.json'),JSON.stringify({items:[{path:request.inputPaths[0],status:'parsed',reason:'Generated late text'}]}));
-    return {events:[],finalResponse:JSON.stringify({summary:'Generated late preview',reviewDecision:{confidence:'high',ambiguous:false,requiresConfirmation:false,reason:'Generated exact source mapping'}})};
+    res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+      choices:[{message:{role:'assistant',content:JSON.stringify({summary:'Generated late preview',reviewDecision:{confidence:'high',ambiguous:false,requiresConfirmation:false,reason:'Generated exact source mapping'}})},finish_reason:'stop'}],
+    }));
   });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());}));
+  const address=server.address();const port=typeof address==='object'&&address?address.port:0;
+  const {store,files,imports,authorization,connection}=fixture(t,{settings:{...settings,baseUrl:`http://127.0.0.1:${port}/v1`}});
 
   const created=await imports.create({processing:'automatic',files:[generatedInput('Generated cancellation original')]});
   const pending=ownerPrepare(imports,authorization,connection,created.id);

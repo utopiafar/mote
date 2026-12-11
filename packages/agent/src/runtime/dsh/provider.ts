@@ -1,198 +1,213 @@
-import {DeepSeekHarness, JsonRpcResponseError, RequestTimeoutError, type HarnessNotification} from '@deepseek-ai/dsh-sdk-client';
-import {mkdtemp, mkdir, writeFile, rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {fileURLToPath} from 'node:url';
 import type {Cancellation} from '@mote/plugin-api/contracts';
-import {DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER} from '@mote/shared/models';
-import {ProviderFailure,errorDiagnostics,sanitizeFailureDiagnostics,type FailureDiagnostics} from '@mote/shared';
-import {AgentProviderError, AgentResponseError, AgentTimeoutError} from '../../types.js';
-import {createDshModelAdapter, type DshModelAdapter} from '../../models/dsh-adapter.js';
-import {resolveModelCapabilities} from '../../models/provider-registry.js';
-import {estimateSerializedTokens} from '../../models/context-budget.js';
-import {observeHarness} from '../../usage.js';
-import {runtimeService, type RuntimeProvider, type RuntimeHandle, type RuntimeRunRequest, type RuntimeOutcome, type RuntimeAttempt} from '../contracts.js';
+import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
+import {ProviderFailure, errorDiagnostics} from '@mote/shared';
+import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions} from '../../types.js';
+import {createHttpConversation} from '../../models/http-runner.js';
+import {validateModelOptions} from '../../models/provider-registry.js';
+import type {RuntimeProvider, RuntimeHandle, RuntimeRunRequest, RuntimeOutcome, RuntimeAttempt, RuntimeToolPayload} from '../contracts.js';
 import type {ResolvedRunSelection, RuntimeProfileConfiguration} from '../profile.js';
 import {createHostRunSession, type HostSessionAssembly} from '../../host/run-session.js';
 import type {HostRunDependencies} from '../../host/run-contracts.js';
-import {createDshHostChannel} from './context-plugin.js';
 import {AgentYieldError} from '../../host-controls.js';
 import {ContextToolError} from '../../tool-errors.js';
-import {DSH_RUNTIME_ID, createRuntimePatch, DshProfileError} from './profile-compiler.js';
 
-export {DSH_RUNTIME_ID, DshProfileError, createRuntimePatch} from './profile-compiler.js';
+export const DSH_RUNTIME_ID = 'mote.runtime.dsh';
 
-export {dshModelConfigured, type DshModelAdapter} from '../../models/dsh-adapter.js';
+export class DshProfileError extends Error {
+  constructor(readonly code: 'dsh_profile_invalid') {
+    super(code);
+    this.name = 'DshProfileError';
+  }
+}
+
+export type DshModelAdapter = Omit<AgentOptions, 'reader' | 'codex' | 'runModel' | 'contextToolMode'>;
+
+export function dshModelConfigured(options: DshModelAdapter): boolean {
+  const local = options.allowUnauthenticatedLocal && options.baseUrl && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(options.baseUrl).hostname);
+  return Boolean(options.model?.trim() && (options.apiKey?.trim() || local));
+}
+
 export interface DshProviderOptions {
-  /** Safe lifecycle observation for selected local integration checks. */
-  readonly resourceObserver?: (event: {type: 'created' | 'closed'; runId: string; root: string}) => void;
+  readonly fetchImpl?: typeof fetch;
 }
 
-/** Assemble only an already resolved selection with real Host-owned leases.
- * Configuration admission/persistence and model adapter construction remain outside this provider. */
-function sdkTerminalDiagnostics(reason: {kind?: unknown; error?: {code?: unknown; status?: unknown; requestId?: unknown}} | undefined): FailureDiagnostics {
-  const failure = reason?.kind === 'error' ? reason.error : undefined;
-  const diagnostic = sanitizeFailureDiagnostics({source:'runtime',stage:'model',sdkTerminal:reason?.kind,
-    sdkErrorCode:failure?.code,httpStatus:failure?.status,upstreamRequestId:failure?.requestId});
-  if (!diagnostic.sdkTerminal) diagnostic.code = reason ? 'sdk_end_unrecognized' : 'sdk_end_missing';
-  return diagnostic;
-}
-function sdkExceptionDiagnostics(error: unknown, stage: 'startup' | 'model'): FailureDiagnostics {
-  const diagnostic = errorDiagnostics(error);
-  return sanitizeFailureDiagnostics({...diagnostic,source:diagnostic.source==='unknown'?'runtime':diagnostic.source,
-    stage:diagnostic.stage??stage,...(error instanceof JsonRpcResponseError?{rpcCode:error.code}:{})});
+export function prepareDshRun(
+  selection: ResolvedRunSelection,
+  dependencies: Omit<HostRunDependencies, 'profile' | 'identity'> & {readonly runId: string},
+  assembly: HostSessionAssembly,
+) {
+  if (selection.runtime.runtimeId !== DSH_RUNTIME_ID || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) {
+    throw new DshProfileError('dsh_profile_invalid');
+  }
+  const {runId, ...ports} = dependencies;
+  const profile = selection.runtime;
+  return createHostRunSession(
+    {
+      ...ports,
+      profile,
+      identity: {
+        runId,
+        runtime: {
+          id: profile.runtimeId,
+          revision: profile.binding.revision,
+          profileId: profile.profileId,
+          profileRevision: profile.profileRevision,
+          assemblyFingerprint: profile.assemblyFingerprint,
+        },
+        model: selection.modelSelection,
+      },
+    },
+    assembly,
+  );
 }
 
-export function prepareDshRun(selection: ResolvedRunSelection, dependencies: Omit<HostRunDependencies, 'profile' | 'identity'> & {readonly runId: string}, assembly: HostSessionAssembly) {
-  if (selection.runtime.runtimeId !== DSH_RUNTIME_ID || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) throw new DshProfileError('dsh_profile_invalid');
-  const {runId, ...ports} = dependencies, profile = selection.runtime;
-  return createHostRunSession({...ports, profile, identity: {runId, runtime: {id: profile.runtimeId, revision: profile.binding.revision, profileId: profile.profileId, profileRevision: profile.profileRevision, assemblyFingerprint: profile.assemblyFingerprint}, model: selection.modelSelection}}, assembly);
-}
-
-/** One real SDK child per handle. Runtime/provider objects own all private resources;
- * Host keeps model/output leases, data authority, active budget and result construction. */
+/** Direct in-process HTTP runtime provider (Option A): replaces DSH child process
+ * and dual loopback HTTP servers with a clean direct fetch tool-calling loop. */
 export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
-  let accepting = true, stopped = false;
-  const handles = new Set<RuntimeHandle>(), preparations = new Set<Promise<RuntimeHandle>>(), abortPreparations = new Set<() => void>();
+  let accepting = true;
+  let stopped = false;
+  const handles = new Set<RuntimeHandle>();
   let closing: Promise<void> | undefined;
-  const observe = (event: Parameters<NonNullable<DshProviderOptions['resourceObserver']>>[0]) => { try { options.resourceObserver?.(event); } catch { /* Observation is not authority. */ } };
+
   const provider: RuntimeProvider<RuntimeProfileConfiguration, DshModelAdapter> = {
-    capabilities: Object.freeze({modelTransports: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'], taskKinds: ['query'], tools: true, images: true, importWorkspace: false, hostDelegation: true, nativeDelegation: false, recovery: 'same-process', replacement: 'restart'}),
-    prepare(profile, model, host) {
-      if (!accepting || stopped) return Promise.reject(new AgentProviderError({category: 'blocked', code: 'runtime_unavailable', executionStarted: false}));
-      const preparing = (async (): Promise<RuntimeHandle> => {
-        if (typeof host.systemPrompt !== 'string' || !host.systemPrompt.trim()) throw new DshProfileError('dsh_profile_invalid');
-        const modelAdapter = createDshModelAdapter(model, host), adapter = modelAdapter.value;
-        if (adapter.model !== model.selection.modelId || (adapter.protocol ?? 'deepseek') !== model.selection.transport || !isDeepStrictEqual(model.selection, host.identity.model) ||
-            host.identity.runtime.id !== profile.runtimeId || host.identity.runtime.profileId !== profile.profileId || host.identity.runtime.profileRevision !== profile.profileRevision || host.identity.runtime.assemblyFingerprint !== profile.assemblyFingerprint || !provider.capabilities.taskKinds.includes(profile.taskKind)) throw new DshProfileError('dsh_profile_invalid');
-        const sessionId = host.identity.runId;
-        host.assertCurrent();
-        const root = await mkdtemp(join(tmpdir(), 'mote-dsh-runtime-'));
-        observe({type: 'created', runId: host.identity.runId, root});
-        let channel: Awaited<ReturnType<typeof createDshHostChannel>> | undefined, observer: Awaited<ReturnType<typeof modelAdapter.start>> | undefined, harness: DeepSeekHarness | undefined;
-        let active: RuntimeAttempt | undefined, cancellation: Cancellation | undefined, released = false;
-        let task: Promise<RuntimeOutcome> | undefined, closed: Promise<void> | undefined;
-        const turns = new Map<number, RuntimeAttempt>();
-        const connection = modelAdapter.connection;
-        const closeResources = () => closed ??= (async () => {
-          released = true;
-          const results = await Promise.allSettled([Promise.resolve().then(() => harness?.close()), Promise.resolve().then(() => channel?.close()), modelAdapter.dispose()]);
-          await Promise.allSettled(task ? [task] : []);
-          host.signal.removeEventListener('abort', abort);
-          abortPreparations.delete(abort);
-          const removed = await Promise.allSettled([rm(root, {recursive: true, force: true})]);
-          observe({type: 'closed', runId: host.identity.runId, root});
-          const failures = [...results, ...removed].flatMap(result => result.status === 'rejected' ? [result.reason] : []);
-          if (failures.length) throw failures.find(error => error instanceof AgentResponseError) ?? new AgentProviderError();
-        })();
-        const abort = () => { cancellation ??= {kind: 'cancelled'}; void harness?.close().catch(() => {}); };
-        abortPreparations.add(abort);
-        host.signal.addEventListener('abort', abort, {once: true});
-        try {
-          channel = await createDshHostChannel(host,sessionId);
-          observer = await modelAdapter.start(adapter.provider === OPENCODE_GO_PROVIDER.id ? usage => {
-            if (active) host.emit({type: 'opencode.request_usage', usage}, active);
-          } : undefined);
-          const workspace=join(root,'workspace'),home=join(root,'home');
-          await mkdir(workspace,{recursive:true});
-          const patch = join(root, 'runtime.patch.json');
-          const entry = fileURLToPath(new URL('../../plugin.mjs', import.meta.url));
-          await writeFile(patch, createRuntimePatch(entry, adapter.model!, adapter.baseUrl, adapter.reasoningEffort, adapter.maxTokens, adapter, host.systemPrompt), {mode: 0o600});
-          host.assertCurrent(); if (stopped) throw new AgentProviderError();
-          harness = new DeepSeekHarness({profile: 'sdk-minimal', patches: [patch], dshHome: home, cwd: workspace, processCwd: workspace,
-            provider: connection.route, model: adapter.model!, maxTokens: adapter.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, initializeTimeoutMs: 30_000, requestTimeoutMs: adapter.requestTimeoutMs ?? 120_000,
-            env: {PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: home, DEEPSEEK_API_KEY: adapter.apiKey || 'mote-local-no-auth', DEEPSEEK_BASE_URL: connection.baseUrl, MOTE_MODEL_API_KEY: adapter.apiKey || 'mote-local-no-auth',
-              MOTE_HOST_RUN: JSON.stringify(channel.configuration), MOTE_MODEL_OBSERVER: JSON.stringify(observer.configuration),
-              MOTE_MODEL_TRANSPORT: JSON.stringify({
-                baseUrl: connection.baseUrl, protocol: connection.protocol, sessionId: host.modelSessionId ?? sessionId,
-                reasoningEffort: connection.effort, provider: adapter.provider,
-                headers: adapter.headers, extraBody: adapter.extraBody,
-                contextWindow: resolveModelCapabilities(adapter).contextWindow,
-                maxTokens: resolveModelCapabilities(adapter).maxOutputTokens,
-              }),
-              ...Object.fromEntries((['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY', 'SystemRoot'] as const).filter(key => process.env[key]).map(key => [key, process.env[key]!])),
-            },
+    capabilities: Object.freeze({
+      modelTransports: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'],
+      taskKinds: ['query'],
+      tools: true,
+      images: true,
+      importWorkspace: false,
+      hostDelegation: true,
+      nativeDelegation: false,
+      recovery: 'same-process',
+      replacement: 'restart',
+    }),
+    async prepare(profile, model, host) {
+      if (!accepting || stopped) {
+        throw new AgentProviderError({category: 'blocked', code: 'runtime_unavailable', executionStarted: false});
+      }
+      if (typeof host.systemPrompt !== 'string' || !host.systemPrompt.trim()) {
+        throw new DshProfileError('dsh_profile_invalid');
+      }
+      host.assertCurrent();
+      model.assertCurrent();
+      const adapter = structuredClone({...model.value, authorizeModelRequest: undefined});
+      const authorize = model.value.authorizeModelRequest;
+      validateModelOptions(adapter);
+      if (!dshModelConfigured(adapter)) throw new AgentNotConfiguredError();
+      if (
+        adapter.model !== model.selection.modelId ||
+        (adapter.protocol ?? 'deepseek') !== model.selection.transport ||
+        !isDeepStrictEqual(model.selection, host.identity.model) ||
+        host.identity.runtime.id !== profile.runtimeId ||
+        host.identity.runtime.profileId !== profile.profileId ||
+        host.identity.runtime.profileRevision !== profile.profileRevision ||
+        host.identity.runtime.assemblyFingerprint !== profile.assemblyFingerprint ||
+        !provider.capabilities.taskKinds.includes(profile.taskKind)
+      ) {
+        throw new DshProfileError('dsh_profile_invalid');
+      }
+
+      let active: RuntimeAttempt | undefined;
+      let cancellation: Cancellation | undefined;
+      let released = false;
+      const runAbort = new AbortController();
+
+      host.emit(
+        {type: 'tools.ready', tools: host.tools.definitions.map(({name, version, fingerprint}) => ({name, version, fingerprint}))},
+        null,
+      );
+
+      const conversation = createHttpConversation({
+        ...adapter,
+        systemPrompt: host.systemPrompt,
+        tools: host.tools.definitions,
+        sessionId: host.modelSessionId ?? host.identity.runId,
+        fetchImpl: options.fetchImpl,
+        authorizeRequest: async () => {
+          host.assertCurrent();
+          model.assertCurrent();
+          await authorize?.();
+          host.assertCurrent();
+          model.assertCurrent();
+        },
+        onUsage: usage => {
+          if (active) host.emit({type: 'usage', usage}, active);
+        },
+        onProgress: progress => {
+          if (active) host.emit({type: 'progress', progress}, active);
+        },
+        onAssistantTokens: tokens => {
+          if (active) {
+            try { host.reserveAssistantContext?.(active, tokens); } catch { /* settled attempt */ }
+          }
+        },
+        onOpenCodeUsage: adapter.provider === OPENCODE_GO_PROVIDER.id
+          ? usage => { if (active) host.emit({type: 'opencode.request_usage', usage}, active); }
+          : undefined,
+        executeTool: async (call, toolSignal) => {
+          toolSignal.throwIfAborted();
+          const attempt = active;
+          if (!attempt) throw new AgentProviderError();
+          let delivered: RuntimeToolPayload | undefined;
+          await host.tools.deliver(attempt, {callId: call.callId, name: call.name, arguments: call.arguments}, async payload => {
+            delivered = payload;
           });
-          await Promise.race([harness.start(), channel.failure, observer.failure]);
-          host.assertCurrent(); if (stopped) throw new AgentProviderError();
-          const usage = observeHarness({question: '', onUsage(value) { if (active) host.emit({type: 'usage', usage: value}, active); }, onProgress(value) { if (active) host.emit({type: 'progress', progress: value}, active); }}, sessionId, connection.protocol !== 'deepseek');
-          const notification = (value: HarnessNotification) => {
-            if (value.method !== 'session.event' || value.params.sessionId !== sessionId) return;
-            const event = value.params.event as {type: string; data?: {
-              turn?: number; callId?: string; name?: string; arguments?: string;
-              message?: {content?: readonly {type?: string; text?: string}[]};
-            }};
-            if (event.type === 'turn/start' && active && Number.isSafeInteger(event.data?.turn)) turns.set(event.data!.turn!, active);
-            if (event.type === 'assistant/message' && active && turns.get(event.data?.turn ?? -1) === active) {
-              const content = event.data?.message?.content;
-              if (Array.isArray(content)) {
-                // Tool names and arguments are charged when the Host prepares the call.
-                const text = content.filter(block => (block?.type === 'text' || block?.type === 'reasoning') && typeof block.text === 'string');
-                if (text.length) {
-                  try { host.reserveAssistantContext?.(active, estimateSerializedTokens(text).tokens); }
-                  catch { /* A settled attempt cannot charge a later read. */ }
-                }
-              }
-            }
-            if (event.type === 'tool/call' && typeof event.data?.callId === 'string' && typeof event.data.name === 'string') {
-              const attempt = turns.get(event.data.turn!);
-              if (attempt) {
-                try { channel!.bindCall(event.data.turn!, event.data.callId, event.data.name, attempt, JSON.parse(event.data.arguments!)); }
-                catch { /* Invalid native JSON cannot acquire a matching Host call. */ }
-              }
-            }
-            try { usage(value); } catch { /* Host rejects late observations after an attempt settles. */ }
-          };
-          const drive = (request: RuntimeRunRequest): Promise<RuntimeOutcome> => {
-            if (active || released || stopped) return Promise.reject(new AgentProviderError());
-            host.assertCurrent(); active = request.attempt;
-            task = (async () => {
-              try {
-                const result = await host.runModel(request.attempt, async () => {
-                  try {
-                    return await Promise.race([harness!.run(request.prompt, {sessionId, onNotification: notification}), channel!.failure, observer!.failure]);
-                  } catch (error) {
-                    if (error instanceof ProviderFailure || error instanceof AgentResponseError || error instanceof AgentTimeoutError || error instanceof AgentYieldError || error instanceof ContextToolError) throw error;
-                    if (error instanceof RequestTimeoutError) throw new AgentTimeoutError({source:'http',code:'request_timeout',errorType:'RequestTimeoutError',stage:'model'});
-                    throw new AgentProviderError(undefined,sdkExceptionDiagnostics(error, 'model'));
-                  }
-                });
-                const end = result.events && [...result.events].reverse().find(event => event.type === 'turn/end');
-                const reason = (end?.data as {reason?: {kind?: unknown; error?: {code?: unknown; status?: unknown; requestId?: unknown}}} | undefined)?.reason;
-                if (reason?.kind === 'completed') return {terminal: {kind: 'completed'}, candidate: {text: result.finalResponse}};
-                if (reason?.kind === 'aborted') return {terminal: {kind: 'cancelled', cause: cancellation?.kind ?? 'cancelled'}};
-                const diagnostic = sdkTerminalDiagnostics(reason);
-                if (reason?.kind === 'max-tokens') return {terminal: {kind: 'output_limit'}, candidate: {text: result.finalResponse}, diagnostic};
-                return {terminal: {kind: 'failed', reason: 'provider_error'}, diagnostic};
-              } catch (error) {
-                if (cancellation || host.signal.aborted) return {terminal: {kind: 'cancelled', cause: cancellation?.kind ?? 'cancelled'}};
-                if (error instanceof AgentYieldError) return {terminal: {kind: 'yielded'}};
-                if (error instanceof ContextToolError && error.recovery === 'stop') return {terminal: {kind: 'failed', reason: 'tool_failure'}};
-                // Admission and fences can fail before the SDK callback runs.
-                // Keep the Host's failure identity for its own retry policy.
-                throw error;
-              } finally { active = undefined; }
-            })();
-            return task;
-          };
-          const handle: RuntimeHandle = {run: drive, repair: drive,
-            async cancel(cause) { cancellation ??= cause; await harness?.close(); },
-            async close() { try { await closeResources(); } finally { handles.delete(handle); } },
-          };
-          handles.add(handle); return handle;
+          if (!delivered) throw new AgentResponseError('Tool delivery did not produce a payload.', 'tool_failure');
+          return delivered;
+        },
+      });
+
+      const drive = async (request: RuntimeRunRequest): Promise<RuntimeOutcome> => {
+        if (active || released || stopped) throw new AgentProviderError();
+        host.assertCurrent();
+        active = request.attempt;
+        const signal = AbortSignal.any([host.signal, runAbort.signal]);
+        try {
+          return await host.runModel(request.attempt, () => conversation.run(request.prompt, signal));
         } catch (error) {
-          await closeResources().catch(() => {});
-          if (error instanceof AgentResponseError || error instanceof AgentTimeoutError || error instanceof DshProfileError || error instanceof ProviderFailure) throw error;
-          if (error instanceof RequestTimeoutError) throw new AgentTimeoutError();
-          throw new AgentProviderError(undefined,sdkExceptionDiagnostics(error, 'startup'));
+          if (cancellation || host.signal.aborted || runAbort.signal.aborted) {
+            return {terminal: {kind: 'cancelled', cause: cancellation?.kind ?? 'cancelled'}};
+          }
+          if (error instanceof AgentYieldError) return {terminal: {kind: 'yielded'}};
+          if (error instanceof ContextToolError && error.recovery === 'stop') {
+            return {terminal: {kind: 'failed', reason: 'tool_failure'}};
+          }
+          if (error instanceof ProviderFailure || error instanceof AgentResponseError || error instanceof AgentTimeoutError || error instanceof AgentProviderError) {
+            throw error;
+          }
+          throw new AgentProviderError(undefined, {...errorDiagnostics(error), stage: 'model'});
+        } finally {
+          active = undefined;
         }
-      })();
-      preparations.add(preparing); void preparing.then(() => preparations.delete(preparing), () => preparations.delete(preparing)); return preparing;
+      };
+
+      const handle: RuntimeHandle = {
+        run: drive,
+        repair: drive,
+        async cancel(cause) {
+          cancellation ??= cause;
+          if (!runAbort.signal.aborted) runAbort.abort(cause);
+        },
+        async close() {
+          released = true;
+          if (!runAbort.signal.aborted) runAbort.abort({kind: 'scope_stopped'});
+          handles.delete(handle);
+        },
+      };
+      handles.add(handle);
+      return handle;
     },
   };
+
   return Object.assign(provider, {
     quiesce() { accepting = false; },
-    close() { return closing ??= (async () => { accepting = false; stopped = true; for (const abort of abortPreparations) abort(); await Promise.allSettled([...preparations]); const results = await Promise.allSettled([...handles].map(handle => handle.cancel({kind: 'scope_stopped'}).finally(() => handle.close()))); if (results.some(result => result.status === 'rejected')) throw new AgentProviderError(); })(); },
+    close() {
+      return closing ??= (async () => {
+        accepting = false;
+        stopped = true;
+        await Promise.allSettled([...handles].map(handle => handle.cancel({kind: 'scope_stopped'}).finally(() => handle.close())));
+      })();
+    },
   });
 }

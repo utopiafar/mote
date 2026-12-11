@@ -42,13 +42,13 @@ test('failed local image delivery releases concurrent readers and permits a fres
  const reader={search:async()=>[record],timeline:async()=>({items:([record]),nextCursor:null}),evidence:async()=>[record],activity:async()=>({}),devices:async()=>[],readImage:async()=>{reads++;return {mimeType:'image/png',data};}};
  const b=await startBridge(reader,{question:'Generated failed image delivery'},12);t.after(()=>b.close());await invoke(b,'timeline',{});await invoke(b,'evidence',{ids:[record.id]});
  const first=await invoke(b,'read_image',{id:record.id},false);assert.equal(typeof first.body.imageDelivery,'string','the bridge must await a host delivery receipt');
- const {imageToolResult}=await import('../dist/plugin.mjs');
+ const {contextToolPayload}=await import('../dist/models/http-runner.js');
  let secondSettled=false;const secondPromise=invoke(b,'read_image',{id:record.id},false).then(value=>{secondSettled=true;return value;});
  while(reads<2)await new Promise(resolve=>setTimeout(resolve,1));assert.equal(secondSettled,false,'an in-flight first delivery cannot authorize duplicate metadata');
- const settle=async receipt=>{const response=await invoke(b,'_image_delivery',receipt);assert.equal(response.status,200);};
- await assert.rejects(imageToolResult(first.body,{saveImage:async()=>{throw Error('Generated local save failure');}},settle),/Generated local save failure/);
+ assert.equal((await invoke(b,'_image_delivery',{token:first.body.imageDelivery,delivered:false})).status,200);
  const second=await secondPromise;assert.equal(second.body.image.data,data);assert.equal(second.body.imageDisclosure,undefined);assert.ok(reads>=3,'the waiting read checks permissions and bytes again after a failed delivery');
- const accepted=await imageToolResult(second.body,{saveImage:async()=>({id:'generated-saved-image'})},settle);assert.ok(accepted.imageAttachment);assert.equal(accepted.imageDelivery,undefined);
+ const prepared=contextToolPayload(second.body);assert.equal(prepared.images?.[0]?.data,data);assert.ok(!prepared.text.includes('imageDelivery'));
+ assert.equal((await invoke(b,'_image_delivery',{token:second.body.imageDelivery,delivered:true})).status,200);
  const repeat=await invoke(b,'read_image',{id:record.id});assert.equal(repeat.body.imageDisclosure.status,'already_disclosed');assert.equal(repeat.body.image,undefined);
  assert.equal(b.trace.filter(entry=>entry.tool==='read_image').length,3,'host receipts are not model tool calls');
 });

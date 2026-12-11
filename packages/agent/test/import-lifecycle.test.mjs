@@ -1,89 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {setTimeout as delay} from 'node:timers/promises';
-import {DeepSeekHarness,RequestTimeoutError} from '@deepseek-ai/dsh-sdk-client';
+import {createServer} from 'node:http';
 import {createImportAgent} from '../dist/import-agent.js';
 import {AgentTimeoutError,AgentResponseError,AgentProviderError,ImportCapabilityError,ImportCapabilityRegistry} from '../dist/index.js';
 import {parseImportPreview} from '../dist/runtime/import-capability.js';
 
-const options={model:'synthetic-model',apiKey:'synthetic-test-key',baseUrl:'http://127.0.0.1:9/v1'};
 const input={workspace:process.cwd(),inputPaths:[],hostMedia:[{path:'inputs/photo.png',relativePath:'photo.png',mimeType:'image/png',contentAvailable:false,processing:'after_confirmation'}],instruction:'Generated lifecycle fixture',helperPath:'generated-only',manifestSchema:{}};
-const marker='SYNTHETIC_PRIVATE_STDERR_OR_PROVIDER_TEXT';
 
-test('import cleanup preserves typed primary errors and sanitizes cleanup-only failures',async t=>{
-  const invalid=new AgentResponseError('Synthetic invalid import manifest');
-  let outcome=new RequestTimeoutError(marker),cleaned=0;
-  t.mock.method(DeepSeekHarness.prototype,'run',async()=>{
-    if(outcome)throw outcome;
-    return {events:[],finalResponse:JSON.stringify({summary:'Generated preview'})};
+async function startFixtureServer(t, handler) {
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    await handler(JSON.parse(raw), res);
   });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{await delay(5);cleaned++;throw Error(marker);});
-  const agent=createImportAgent(options);t.after(()=>agent.close());
-  await assert.rejects(agent.prepare(input),error=>error instanceof AgentTimeoutError&&!String(error).includes(marker));
-  assert.equal(cleaned,1);
-  outcome=invalid;await assert.rejects(agent.prepare(input),error=>error===invalid);
-  assert.equal(cleaned,2);
-  outcome=undefined;await assert.rejects(agent.prepare(input),error=>error instanceof AgentProviderError&&!String(error).includes(marker));
-  assert.equal(cleaned,3);
-});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  return `http://127.0.0.1:${server.address().port}/v1`;
+}
 
-test('import close drains preparation that has not created its Harness yet',async t=>{
-  let called=false,settled=false;
-  t.mock.method(DeepSeekHarness.prototype,'run',async()=>{called=true;throw Error('Unexpected runtime start');});
-  const agent=createImportAgent(options);t.after(()=>agent.close());
-  const preparation=agent.prepare(input).then(()=>{settled=true;},error=>{settled=true;assert.ok(error instanceof AgentProviderError);});
+test('import close aborts an in-flight preparation and rejects later requests',async t=>{
+  let startedResolve;
+  const started = new Promise(resolve => { startedResolve = resolve; });
+  const baseUrl = await startFixtureServer(t, async (_body, res) => {
+    startedResolve();
+    res.writeHead(200, {'Content-Type': 'text/event-stream'});
+    res.flushHeaders();
+  });
+  const agent = createImportAgent({protocol: 'openai-completions', model: 'synthetic-model', apiKey: 'synthetic-key', baseUrl});
+  const preparation = agent.prepare(input);
+  void preparation.catch(() => {});
+  await started;
   await agent.close();
-  assert.equal(settled,true,'close must await the pending setup and temporary-file cleanup');
-  assert.equal(called,false,'a closed import runtime must not start its Harness');
-  await preparation;
+  await assert.rejects(preparation, error => error instanceof AgentProviderError);
+  await assert.rejects(agent.prepare(input), error => error instanceof AgentProviderError);
 });
 
 test('import repairs final formatting with a bounded budget in the same session and isolates observer failures',async t=>{
-  const calls=[],events=[];let alwaysInvalid=false;
-  t.mock.method(DeepSeekHarness.prototype,'run',async function(prompt,runOptions){
-    calls.push({prompt:JSON.parse(prompt),sessionId:runOptions.sessionId});
-    runOptions.onNotification?.({method:'session.event',params:{event:{type:'step/end',data:{turn:1,step:calls.length}}}});
-    return {events:[],finalResponse:alwaysInvalid||calls.length===1?'Analysis is finished.':JSON.stringify({summary:'Generated preview',recordsPath:'records.jsonl'})};
+  const calls=[];let alwaysInvalid=false;
+  const baseUrl = await startFixtureServer(t, async (body, res) => {
+    calls.push(body);
+    const content = alwaysInvalid || calls.length === 1
+      ? 'Analysis is finished.'
+      : JSON.stringify({summary: 'Generated preview', recordsPath: 'records.jsonl'});
+    res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
+      choices: [{message: {role: 'assistant', content}, finish_reason: 'stop'}],
+      usage: {prompt_tokens: 15, completion_tokens: 2, total_tokens: 17},
+    }));
   });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
-  const agent=createImportAgent(options);t.after(()=>agent.close());
-  const result=await agent.prepare(input,notification=>{events.push(notification);throw Error('Synthetic observer failed');});
-  assert.equal(result.recordsPath,'records.jsonl');assert.equal(calls.length,2);assert.equal(calls[0].sessionId,calls[1].sessionId);assert.equal(events.length,2);
-  assert.equal(calls[0].prompt.requiredSkill,'document-import');assert.match(calls[1].prompt.instruction,/Do not repeat analysis/);assert.ok(!('observer'in calls[0].prompt));
-  assert.deepEqual(calls[0].prompt.hostMedia,input.hostMedia);
+  const agent=createImportAgent({protocol:'openai-completions',model:'synthetic-model',apiKey:'synthetic-key',baseUrl});t.after(()=>agent.close());
+  const result=await agent.prepare(input,()=>{throw Error('Synthetic observer failed');});
+  assert.equal(result.recordsPath,'records.jsonl');assert.equal(calls.length,2);
+  const firstPrompt = JSON.parse(calls[0].messages.find(m => m.role === 'user').content);
+  const repairPrompt = JSON.parse(calls[1].messages.filter(m => m.role === 'user').at(-1).content);
+  assert.equal(firstPrompt.requiredSkill,'document-import');assert.match(repairPrompt.instruction,/Do not repeat analysis/);assert.ok(!('observer'in firstPrompt));
+  assert.deepEqual(firstPrompt.hostMedia,input.hostMedia);
   alwaysInvalid=true;await assert.rejects(agent.prepare(input),error=>error instanceof AgentResponseError);assert.equal(calls.length,6,'Initial output plus at most three formatting corrections per preparation');
 });
 
 test('import formatting correction shares the initial admitted budget without resetting it',async t=>{
-  const realSetTimeout=globalThis.setTimeout,deadlines=[];let now=0,calls=0,closed=0;
-  t.mock.method(performance,'now',()=>now);
-  t.mock.method(globalThis,'setTimeout',(callback,milliseconds,...args)=>{
-    if(calls>0&&deadlines.length<2){
-      deadlines.push(milliseconds);
-      const timer=realSetTimeout(()=>{},10000);
-      if(deadlines.length===2)queueMicrotask(()=>{now=100;callback(...args);});
-      return timer;
+  let calls=0;
+  const baseUrl = await startFixtureServer(t, async (_body, res) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
+        choices: [{message: {role: 'assistant', content: 'Generated non-JSON preview'}, finish_reason: 'stop'}],
+      }));
+      return;
     }
-    return realSetTimeout(callback,milliseconds,...args);
+    res.writeHead(200, {'Content-Type': 'text/event-stream'});
+    res.flushHeaders();
   });
-  t.mock.method(DeepSeekHarness.prototype,'run',async()=>{calls++;if(calls===1){now=30;return {events:[],finalResponse:'Generated non-JSON preview'};}return new Promise(()=>{});});
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{closed++;});
-  const agent=createImportAgent({...options,agentTimeoutMs:100});t.after(()=>agent.close());
+  const agent=createImportAgent({protocol:'openai-completions',model:'synthetic-model',apiKey:'synthetic-key',baseUrl,agentTimeoutMs:200});t.after(()=>agent.close());
+  const started=Date.now();
   await assert.rejects(agent.prepare(input),error=>error instanceof AgentTimeoutError);
-  assert.equal(calls,2);assert.deepEqual(deadlines,[100,70],'The repair receives only the initial budget left after admitted work');assert.equal(closed,1);
-});
-
-test('optional import launch hook receives the isolated root and only forwards its executable to the SDK',async t=>{
-  let launched;
-  t.mock.method(DeepSeekHarness.prototype,'run',async function(prompt){
-    assert.equal(this.client.options.dshBin,launched.runtimeRoot+'/generated-launch.mjs');
-    assert.equal(this.client.options.extraEnvironment,undefined);
-    assert.equal(JSON.parse(prompt).runtimeRoot,undefined);
-    return {events:[],finalResponse:JSON.stringify({summary:'Generated launch fixture'})};
-  });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
-  const agent=createImportAgent(options,async paths=>{launched=paths;return {dshBin:paths.runtimeRoot+'/generated-launch.mjs',extraEnvironment:{IGNORED:'generated'}};});t.after(()=>agent.close());
-  await agent.prepare(input);assert.equal(launched.workspace,input.workspace);assert.match(launched.runtimeRoot,/mote-import-agent-/);
+  assert.equal(calls,2);
+  assert.ok(Date.now()-started < 1000,'The repair receives only the remaining budget');
 });
 
 test('import transports share one bounded preview contract',()=>{
@@ -114,15 +106,17 @@ test('import capability registry selects an implementation only from explicit pr
 
 test('import usage includes the formatting repair and stays outside model input',async t=>{
   let turn=0;const usage=[];
-  t.mock.method(DeepSeekHarness.prototype,'run',async function(prompt,runOptions){
-    const parsed=JSON.parse(prompt);assert.equal(parsed.onUsage,undefined);assert.equal(parsed.observer,undefined);
+  const baseUrl = await startFixtureServer(t, async (body, res) => {
+    const parsed=JSON.parse(body.messages.find(m => m.role === 'user').content);
+    assert.equal(parsed.onUsage,undefined);assert.equal(parsed.observer,undefined);
     turn++;
-    const emit=(type,data)=>runOptions.onNotification({method:'session.event',params:{sessionId:runOptions.sessionId,event:{type,data:{turn,step:1,...data}}}});
-    emit('step/start',{});emit('assistant/message',{usage:{inputTokens:10,cacheReadTokens:5,cacheWriteTokens:0,outputTokens:2,totalTokens:17}});
-    return {events:[],finalResponse:turn===1?'Generated invalid JSON':JSON.stringify({summary:'Generated repair'})};
+    res.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
+      id: `msg_${turn}`, type: 'message', role: 'assistant', stop_reason: 'end_turn',
+      content: [{type: 'text', text: turn === 1 ? 'Generated invalid JSON' : JSON.stringify({summary: 'Generated repair'})}],
+      usage: {input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 0, output_tokens: 2},
+    }));
   });
-  t.mock.method(DeepSeekHarness.prototype,'close',async()=>{});
-  const agent=createImportAgent(options);t.after(()=>agent.close());
+  const agent=createImportAgent({protocol:'deepseek',model:'synthetic-model',apiKey:'synthetic-key',baseUrl});t.after(()=>agent.close());
   const result=await agent.prepare(input,()=>{throw Error('Observer failure');},v=>{usage.push(v);throw Error('Usage observer failure');});
   assert.equal(result.summary,'Generated repair');
   assert.deepEqual(usage.at(-1),{requests:2,reportedRequests:2,inputTokens:30,outputTokens:4,totalTokens:34,cacheReadTokens:10,cacheWriteTokens:0});
