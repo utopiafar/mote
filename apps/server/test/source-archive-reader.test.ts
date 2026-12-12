@@ -103,3 +103,52 @@ test('group checkpoints track ordered heads and movement, but ignore journal ack
   assert.equal(archive.currentSnapshot('generated-source','session-a').items.length,0);
   assert.equal(archive.currentSnapshot('generated-source','session-b').items.length,1);
 });
+
+test('archive source resolution, head paging, and snapshots use unified-storage indexes without full scans or temp b-trees',async t=>{
+  const {store,archive,reader,receive}=fixture(t);
+  receive([item('event-1'),item('event-2')],['session-a','session-a']);
+  const plan=(sql:string,...args:Array<string|number>)=>
+    (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{detail:string}>).map(r=>r.detail);
+
+  const sourcePlan=plan("SELECT source_id FROM items WHERE kind='source_archive_source'");
+  assert.ok(sourcePlan.some(d=>d.includes('items_kind_source')),sourcePlan.join('; '));
+  assert.ok(!sourcePlan.some(d=>d.startsWith('SCAN items')),sourcePlan.join('; '));
+
+  const keysetPlan=plan(
+    "SELECT rowid AS id,revision AS version_key,occurred_at AS observed_at FROM items WHERE kind='source_archive_head' AND source_id=? AND body_text=? AND rowid>? ORDER BY rowid LIMIT ?",
+    'generated-source','group-hash',0,100,
+  );
+  assert.ok(keysetPlan.some(d=>d.includes('items_archive_group_heads')),keysetPlan.join('; '));
+  assert.ok(!keysetPlan.some(d=>d.includes('TEMP B-TREE')),keysetPlan.join('; '));
+
+  const snapshotPlan=plan(
+    "SELECT v.revision,v.metadata_json FROM items h JOIN item_artifacts v ON v.id='sa_ver:'||h.source_id||':'||h.revision AND v.kind='source_archive_version' WHERE h.kind='source_archive_head' AND h.source_id=? AND h.body_text=? ORDER BY h.rowid",
+    'generated-source','group-hash',
+  );
+  assert.ok(snapshotPlan.some(d=>d.includes('items_archive_group_heads')),snapshotPlan.join('; '));
+  assert.ok(!snapshotPlan.some(d=>d.includes('TEMP B-TREE')),snapshotPlan.join('; '));
+
+  const groupRevPlan=plan(
+    "SELECT external_id AS group_hash FROM items WHERE kind='source_archive_group' AND source_id=? AND revision=? LIMIT 1",
+    'generated-source','rev-1',
+  );
+  assert.ok(groupRevPlan.some(d=>d.includes('items_kind_source')),groupRevPlan.join('; '));
+
+  // Verify repeated reads reuse cached sourceHash resolution while still respecting forget().
+  let sourceLookupQueries=0;
+  const originalPrepare=store.db.prepare.bind(store.db);
+  store.db.prepare=((sql:string)=>{
+    if(sql.includes("kind='source_archive_source'")&&!sql.includes('WHERE id=?'))sourceLookupQueries++;
+    return originalPrepare(sql);
+  }) as typeof store.db.prepare;
+  t.after(()=>{store.db.prepare=originalPrepare;});
+
+  const ref1=sourceArchiveRawRef('generated-source','event-1','1');
+  const ref2=sourceArchiveRawRef('generated-source','event-2','1');
+  assert.equal((await reader.read(ref1,{offset:0,length:1024})).status,'available');
+  assert.equal((await reader.read(ref2,{offset:0,length:1024})).status,'available');
+  assert.equal(sourceLookupQueries,1,'source hash lookup should be cached across reads');
+
+  archive.forget('generated-source');
+  assert.equal((await reader.read(ref1,{offset:0,length:1024})).status,'unavailable');
+});
