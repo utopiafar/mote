@@ -44,3 +44,32 @@ test('an ambiguous issued import failure remains terminal instead of taking know
  const job=await imports.create({files:[{name:'generated.custom',dataBase64:Buffer.from('Generated original').toString('base64')}]});
  assert.equal((await imports.prepare(job.id)).status,'failed');await engine.tick();assert.equal(calls,1);assert.equal(imports.get(job.id).execution?.status,'failed');
 });
+
+test('a slow prepare never head-of-line blocks another confirmed commit',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-import-hol-')),store=new Store(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store),engine=new ExecutionEngine(store);
+ let releaseSlow!:()=>void,slowStartedResolve!:()=>void;
+ const slowStarted=new Promise<void>(resolve=>{slowStartedResolve=resolve;});
+ const slowGate=new Promise<void>(resolve=>{releaseSlow=resolve;});
+ const imports=new ImportStore(store,files,sources,{executor:engine,prepare:async({workspace,inputPaths,instruction})=>{
+  if(instruction.includes('slow-job')){slowStartedResolve();await slowGate;}
+  writeFileSync(join(workspace,'records.jsonl'),JSON.stringify({item:{externalId:`rec-${instruction}`,revision:'1',observedAt:'2026-09-15T12:00:00Z',kind:'file',layer:'original',title:instruction,text:'Generated import evidence'},evidencePaths:[inputPaths[0]],attachments:[]})+'\n');
+  return {summary:`Preview for ${instruction}`};
+ }});
+ t.after(async()=>{releaseSlow?.();await engine.close();await imports.stop();store.close();rmSync(directory,{recursive:true,force:true});});
+
+ // 1. Prepare job A first so it is awaiting_confirmation.
+ const jobA=await imports.create({instruction:'fast-job-a',processing:'preview',files:[{name:'a.custom',dataBase64:Buffer.from('content a').toString('base64')}]});
+ assert.equal((await imports.prepare(jobA.id)).status,'awaiting_confirmation');
+
+ // 2. Start slow LLM prepare for job B and wait until it is actively running.
+ const jobB=await imports.create({instruction:'slow-job-b',processing:'preview',files:[{name:'b.custom',dataBase64:Buffer.from('content b').toString('base64')}]});
+ const slowRun=imports.prepare(jobB.id);
+ await slowStarted;
+
+ // 3. Confirm job A while job B is still preparing — commit must complete immediately.
+ const committedA=await imports.confirm(jobA.id);
+ assert.equal(committedA.status,'completed');
+
+ releaseSlow();
+ assert.equal((await slowRun).status,'awaiting_confirmation');
+});
