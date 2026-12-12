@@ -949,7 +949,7 @@ export class MaterialOrganizerRuntime {
         const key=String(row.group_key),generation=Number(row.generation),id=digest([ORGANIZER_STEP,key,generation]);
         if(!this.executor.get(id))continue;
         const operationId=`material-organizer:${key}`;
-        db.prepare("UPDATE execution_operation_steps SET active=0 WHERE operation_id=? AND slot='' AND active=1").run(operationId);
+        db.prepare("UPDATE jobs SET active=0 WHERE operation_id=? AND slot='' AND active=1").run(operationId);
         linkOperation(this.store,operationId,id,{generation:{slot:'organize',version:String(generation)}});
       }
       if(own)db.exec('COMMIT');
@@ -966,7 +966,7 @@ export class MaterialOrganizerRuntime {
     if(db.prepare('SELECT 1 FROM material_organizer_backfills WHERE complete=0 LIMIT 1').get())return;
     // Probe each organizer operation directly. Starting from stale steps can
     // scan every group for every retired generation, even with no repair due.
-    const rows=db.prepare(`SELECT g.* FROM material_organizer_groups g CROSS JOIN execution_steps e INDEXED BY execution_operations
+    const rows=db.prepare(`SELECT g.* FROM material_organizer_groups g JOIN jobs e
       ON e.operation_id='material-organizer:'||g.group_key
       WHERE e.kind=? AND e.state='stale' AND g.active=1 AND json_extract(e.input,'$.generation')=g.generation
       ORDER BY e.rowid DESC LIMIT 500`).all(ORGANIZER_STEP) as OrganizerGroupRow[];
@@ -1024,9 +1024,9 @@ export class MaterialOrganizerRuntime {
 
   private retryReadyRetirements(){
     const ids:string[]=[];
-    for(const row of this.store.db.prepare(`SELECT e.id FROM execution_steps e WHERE e.kind=? AND e.state='blocked' AND e.error='dependency_failed'
-      AND NOT EXISTS(SELECT 1 FROM execution_dependencies d JOIN execution_steps parent ON parent.id=d.dependency_id
-        WHERE d.step_id=e.id AND parent.state!='succeeded')`).all(ORGANIZER_STEP) as {id:string}[]){
+    for(const row of this.store.db.prepare(`SELECT e.id FROM jobs e WHERE e.kind=? AND e.state='blocked' AND e.error='dependency_failed'
+      AND NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value
+        WHERE parent.state!='succeeded')`).all(ORGANIZER_STEP) as {id:string}[]){
       const step=this.executor.get(row.id),input=step?.input as OrganizerJobInput|undefined;
       if(step&&input&&!input.active&&this.valid(step)){this.failures.delete(row.id);this.executor.retry(row.id);ids.push(row.id);}
     }
@@ -1085,9 +1085,7 @@ export class MaterialOrganizerRuntime {
     const stepCounts:Record<string,number>={waiting:0,running:0,blocked:0,failed:0,succeeded:0,cancelled:0,stale:0};
     // Membership is the shared authority for current progress. History remains
     // readable, and a shared/parent membership must not multiply a step.
-    for(const row of this.store.db.prepare(`SELECT e.state,count(*) n FROM execution_steps e WHERE e.kind=?
-      AND EXISTS(SELECT 1 FROM execution_operation_steps o WHERE o.step_id=e.id AND o.operation_id=e.operation_id AND o.active=1)
-      GROUP BY e.state`).all(ORGANIZER_STEP))stepCounts[String(row.state)]=Number(row.n);
+    for(const row of this.store.db.prepare(`SELECT state,count(*) n FROM jobs WHERE kind=? AND active=1 GROUP BY state`).all(ORGANIZER_STEP))stepCounts[String(row.state)]=Number(row.n);
     const pendingSteps=stepCounts.waiting+stepCounts.running;
     const backfills=this.store.db.prepare('SELECT organizer_id id,version,cursor_rowid cursorRowid,complete FROM material_organizer_backfills ORDER BY organizer_id').all() as {id:string;version:string;cursorRowid:number;complete:number}[];
     return {cursor,pendingChanges,pendingSteps,blockedSteps:stepCounts.blocked,failedSteps:stepCounts.failed,stepCounts,organizers:this.registry.list(),backfills:backfills.map(row=>({...row,complete:Boolean(row.complete)}))};
@@ -1188,7 +1186,7 @@ export class MaterialOrganizerRuntime {
   /** Drain work accepted before quiesce. Every still-running commit rechecks the
    * fence, so a deactivated organizer settles as stale instead of publishing. */
   async drainAccepted(){
-    const ids=(this.store.db.prepare("SELECT id FROM execution_steps WHERE kind=? AND state IN ('waiting','running') ORDER BY rowid").all(ORGANIZER_STEP) as {id:string}[]).map(row=>row.id);
+    const ids=(this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state IN ('waiting','running') ORDER BY rowid").all(ORGANIZER_STEP) as {id:string}[]).map(row=>row.id);
     if(ids.length)await this.executor.drain(ids);
   }
   setAfterTick(callback:(()=>void)|undefined){this.afterTick=callback;}
@@ -1197,7 +1195,7 @@ export class MaterialOrganizerRuntime {
     try{
       this.repairStale();
       const {count,stepIds}=this.discover(limit);
-      const waiting=this.store.db.prepare("SELECT id FROM execution_steps WHERE kind=? AND state='waiting' AND available_at<=?").all(ORGANIZER_STEP,Date.now()) as {id:string}[];
+      const waiting=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state='waiting' AND available_at<=?").all(ORGANIZER_STEP,Date.now()) as {id:string}[];
       await this.executor.drain([...new Set([...stepIds,...waiting.map(row=>row.id)])]);
       await this.executor.drain(this.retryReadyRetirements());
       for(const id of stepIds){const failure=this.failures.get(id);if(failure)throw failure;}

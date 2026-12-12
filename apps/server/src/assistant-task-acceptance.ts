@@ -58,7 +58,7 @@ export class AssistantTaskAcceptance {
    if(result!==undefined){void Promise.resolve(result).catch(()=>{});throw new StoreError('Task enqueue must complete synchronously',409);}
    const batches=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch'").all(task.operationId);
    const items=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch.item'").all(task.operationId);
-   if(batches.length!==1||items.length!==1||!this.store.db.prepare(`SELECT 1 FROM execution_steps WHERE operation_id=? AND kind='batch.item'
+   if(batches.length!==1||items.length!==1||!this.store.db.prepare(`SELECT 1 FROM jobs WHERE operation_id=? AND kind='batch.item'
     AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.itemId')=?`).get(task.operationId,batches[0].id,items[0].id))
     throw new StoreError('Task execution was not enqueued',409);
    const item=this.tasks.get(String(items[0].id)),work=this.tasks.input<FrozenBatchItem>(item.id,item.revision,assertCurrent);
@@ -109,7 +109,7 @@ export class AssistantTaskAcceptance {
    if(result!==undefined){void Promise.resolve(result).catch(()=>{});throw new StoreError('Task enqueue must complete synchronously',409);}
    const batches=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch'").all(task.operationId);
    const items=this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch.item'").all(task.operationId);
-   if(batches.length!==1||items.length!==1||!this.store.db.prepare(`SELECT 1 FROM execution_steps WHERE operation_id=? AND kind='batch.item'
+   if(batches.length!==1||items.length!==1||!this.store.db.prepare(`SELECT 1 FROM jobs WHERE operation_id=? AND kind='batch.item'
     AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.itemId')=?`).get(task.operationId,batches[0].id,items[0].id))
     throw new StoreError('Task execution was not enqueued',409);
    const item=this.tasks.get(String(items[0].id));

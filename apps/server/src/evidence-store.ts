@@ -2,8 +2,6 @@ import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {retainConversationRoots,retainedConversationResult} from './conversation-retention.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
-import {installSchemaPlan} from './schema-installation.js';
-import {delegationJournalSchemaInstallation} from './delegation-schema.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
 import {AssetStore} from './assets.js';
@@ -82,6 +80,11 @@ export class EvidenceStore {
   readonly archive:EvidenceArchive;
   readonly assets:AssetStore;
   private ledger!:StorageLedger;
+  private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void>();
+  onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void):()=>void{
+    this.evidenceInvalidationListeners.add(listener);
+    return ()=>{this.evidenceInvalidationListeners.delete(listener);};
+  }
   constructor(public directory:string, private options:{embeddingEnabled?:boolean;maintenance?:boolean}={}) {
     privateDirectory(directory);
     privateSqliteFile(join(directory,'mote.sqlite'),true);
@@ -139,9 +142,6 @@ export class EvidenceStore {
     if(priorTable){
       retireLegacyExternalMemoryStorage(this.db);
       retireLegacyWordFtsAndFileUsage(this);
-      // Migrate an existing pre-PR-#1324 8-table delegation journal before StorageLedger
-      // meters query the consolidated columns on delegation_works and delegation_units.
-      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('delegation_works','delegation_units')").get())installSchemaPlan(this.db,[delegationJournalSchemaInstallation]);
     }
     installTaskRecords(this);
     installAssistantCards(this);
@@ -888,21 +888,7 @@ export class EvidenceStore {
     invalidateTaskEvidence(this,evidenceIds,deleted);
     invalidateAssistantCardEvidence(this,evidenceIds,deleted);
     invalidateAssistantCommitmentEvidence(this,evidenceIds,deleted);
-    // Resolve formal-original lineage before its anchors are removed. Explicit
-    // deletion or full reset clears completed works too; ordinary revisions only
-    // retire in-flight works and keep completed historical research results.
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='delegation_dependencies'").get()){
-      const destructive=deleted===true||evidenceIds===undefined;
-      const affected=evidenceIds?this.db.prepare('SELECT DISTINCT work_id FROM delegation_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(evidenceIds)):this.db.prepare('SELECT id work_id FROM delegation_works').all();
-      for(const row of affected){
-        if(!destructive){
-          const status=this.db.prepare("SELECT json_extract(json,'$.status') status FROM delegation_works WHERE id=?").get(row.work_id)?.status;
-          if(status==='succeeded'||status==='stale'||status==='cancelled')continue;
-        }
-        this.db.prepare("UPDATE delegation_works SET json=json_set(json_remove(json,'$.private','$.wait'),'$.status','stale','$.goal','','$.error','evidence_deleted'),payload_json=NULL,result_json=NULL,events_json='[]' WHERE id=?").run(row.work_id);
-        this.db.prepare("UPDATE delegation_units SET json=json_set(json_remove(json,'$.private'),'$.status','stale','$.title','','$.goal','','$.input',json('{}'),'$.error','evidence_deleted'),artifact_json=NULL,artifact_metadata=NULL WHERE work_id=?").run(row.work_id);
-      }
-    }
+    for(const listener of this.evidenceInvalidationListeners)listener(evidenceIds,deleted);
     const affected=(path:string,table:string)=>evidenceIds
       ?(deleted===false
         ?`EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value)`

@@ -101,7 +101,7 @@ test('withdrawing evidence while an answered task runs erases the question and p
  assert.equal((await f.api('POST','/api/owner-questions/'+question.id+'/reply',body)).statusCode,200);await until(()=>f.continued===1);
  const removed=await f.api('DELETE','/api/captures/'+f.evidenceId);assert.equal(removed.statusCode,200,removed.body);
  f.release();
- const steps=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='batch.item'").all(question.operationId);
+ const steps=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'").all(question.operationId);
  await until(()=>steps.every(step=>!f.node.executor.isActiveStep(String(step.id))));
  const view=await f.read(taskId);assert.equal(view.task.state,'stale');assert.equal(view.result,undefined);
  const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.deepEqual(retired.messages,[]);assert.equal(retired.continuationId,undefined);

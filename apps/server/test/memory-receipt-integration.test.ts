@@ -47,7 +47,7 @@ test('denied receipts survive restart and duplicate ACK while new ordinary and C
   }
   assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),0);assert.equal(calls,0);
   const oldMaterials=node.materials.list().items;
-  assert.equal(oldMaterials.length,2,JSON.stringify({steps:node.store.db.prepare('SELECT kind,state,error,attempts,available_at FROM execution_steps').all()}));
+  assert.equal(oldMaterials.length,2,JSON.stringify({steps:node.store.db.prepare('SELECT kind,state,error,attempts,available_at FROM jobs').all()}));
   for(const material of oldMaterials)assert.equal(node.materialMemoryWork.readyForMemory(material.ref),true);
   assert.equal((await node.sources.upsert('ordinary',diary)).duplicate,true);
   assert.equal((await node.sources.upsert('coding',event)).duplicate,true);

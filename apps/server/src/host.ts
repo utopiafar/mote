@@ -518,7 +518,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       const jobs=workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',inputs:[],artifactInputs:[{id,revision:artifact.revision}],config:{artifactId:id,modelFingerprint:semanticSelection().fingerprint}}]);
       if(operationId)linkOperationParent(store,operationId,executor.get(jobs.semantic)!.operationId);
       await workflows.tick();
-      const row=store.db.prepare('SELECT state,json,error,available_at FROM processing_jobs WHERE id=?').get(jobs.semantic)!;
+      const row=store.db.prepare('SELECT state,payload_json AS json,error,available_at FROM jobs WHERE id=?').get(jobs.semantic)!;
       if(row.state==='stale')continue;
       if(mode==='lifecycle'&&(row.state==='waiting'||row.state==='running'))throw new ExecutionFailure('waiting',String(row.error??'semantic_processing_pending'),Number(row.available_at)>Date.now()?Math.max(1000,Number(row.available_at)-Date.now()):5000);
       if(mode==='lifecycle'&&(row.state==='failed'||row.state==='blocked'))throw new ExecutionFailure('blocked',row.state==='failed'?'semantic_processing_failed':'semantic_processing_blocked');
@@ -599,7 +599,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     reply.code(failure.status).send({error:failure.category,message:failure.message,...(failure.reason?{reason:failure.reason}:{}),requestId:req.id});
   });
   routes.add('mote.connections',connectionsFeature({config,connectors:configService.current(connectorsConfigDomain),connections,connectionIdentity,serverVersion,store}));
-  const workDomains=await prepareWorkDomains({routes,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,delegation:()=>queryMetadata,isCollector:request=>Boolean(credential(request)),agentView:{archiveReader,diagnostics,evidenceReader}},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
+  const workDomains=await prepareWorkDomains({routes,store,resources,executor,evidenceReader,query:query.insight,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),agent,modelSettings,isClosing:()=>serverLifecycle.isClosing(),diagnostics,activity:{store,operations:executionPlatform.trusted().operations,isCollector:request=>Boolean(credential(request)),agentView:{archiveReader,diagnostics,evidenceReader}},actions:{store,files,agent,executor,configService,semanticArtifacts,sources,connections,pluginCenter,credential,connectionIdentity,assistantTasks,evidenceReader,ownerCalendarAuthority:{conversations,assertContext:assertModelEvidence},externalCalendarAuthority:{enabled:()=>configService.current(connectorsConfigDomain).mcpEnabled},queryAgent:(input,operation,moduleId,usageOwner)=>query.queryAgent(input,operation,moduleId,usageOwner)}});
   const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
@@ -644,7 +644,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       throw retainFailureContext(new ExecutionFailure(step.state==='stale'?'stale':step.state==='failed'?'permanent':'blocked',step.state==='blocked'?'semantic_processing_blocked':step.error??'semantic_processing_failed'),
         {...receipt,jobId:input.job.id,batchId:input.parentGrant.stepId,phase:'understanding',causeStepId:step.id,causeCode:receipt?.causeCode??step.error??'semantic_processing_failed',causeState:step.state});
     }
-    const row=store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(jobs.conversation)!;
+    const row=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(jobs.conversation)!;
     return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
     });
   };
@@ -654,13 +654,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
-  const {delegation,queryRuns,queryRunServices,metadata:queryMetadata}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
+  const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
     lifecycleSettings:queryLifecycleSettings,archiveReader,agent,modelEvidenceAuthority,modelSettings,conversationMemory,queryRuntime:()=>queryRuntimeServices.runtime,
     semanticContextTime:dependencies?.semanticContextTime,usageLedger,
     modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),assistantDrafts,assistantTasks,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
     assistantRoutines,assistantOwner:req=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);}});
-  late.historyBeforeSeq=workId=>queryRunServices.delegation.journal.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq;
+  late.historyBeforeSeq=workId=>queryRunServices.queryRuns.hasPayload(workId)?queryRunServices.queryRuns.payload<import('./plugins/query-preparation.js').SavedQuery>(workId).historyBeforeSeq:undefined;
   sourcePipelines.setMemoryCandidateAllowed(candidate=>{
     try{const input=materialMemoryWork.planningInput(candidate);return evidenceReader.materialAllowedForMemory(candidate.ref,new EvidenceExposurePolicy(),input.required);}
     catch{return false;}
@@ -859,7 +859,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,delegation,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

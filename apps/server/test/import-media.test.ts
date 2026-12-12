@@ -133,7 +133,7 @@ for(const pollDuringOrganizing of [false,true])test(pollDuringOrganizing?
     let processing:Promise<void>,accepted:string[]=[];
     try{
       t.mock.timers.tick(5000);processing=f.node.processingServices.tick();
-      accepted=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='files.pipeline'").all().map(row=>String(row.id));
+      accepted=f.node.store.db.prepare("SELECT id FROM jobs WHERE kind='files.pipeline'").all().map(row=>String(row.id));
       assert.equal(accepted.length,61,'the actual due poll admits all generated files');
     }finally{release();}
     await Promise.all([organizing,processing!]);

@@ -7,7 +7,7 @@ import Fastify from 'fastify';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {Operations} from '../src/operations.js';
-import {ActivityProjection,registerActivity,retireLegacyActivityState,type ActivityDelegationReader} from '../src/activity.js';
+import {ActivityProjection,registerActivity,retireLegacyActivityState} from '../src/activity.js';
 import {parseConfigDocument,registerBuiltinDomains} from '../src/config.js';
 import {ConfigService} from '../src/config-service.js';
 import {SourceStore} from '../src/sources.js';
@@ -105,8 +105,7 @@ test('owner clarification counts as needs input in cards and branches, and legac
   CREATE TRIGGER activity_memory_batch_update AFTER UPDATE OF json ON memory_batches BEGIN UPDATE activity_memory_coverage SET state='needs_owner_input' WHERE batch_id=new.id; END;
   CREATE TEMP TRIGGER activity_memory_job_insert AFTER INSERT ON memory_jobs BEGIN SELECT 1; END;`);
  const legacyStep='legacy-activity-step',now=Date.now();
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state,attempts,available_at,error,fence,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',0,0,NULL,NULL,0,?,?)").run(legacyStep,'workflow:activity:legacy','activity.understand','semantic',JSON.stringify({scopeKey:'legacy',epoch:'legacy',generation:1}),now,now);
- store.db.prepare('INSERT OR IGNORE INTO execution_operation_steps(operation_id,step_id,active) VALUES(?,?,1)').run('workflow:activity:legacy',legacyStep);
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,available_at,error,fence,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',0,0,NULL,NULL,0,?,?)").run(legacyStep,'workflow:activity:legacy','activity.understand','semantic',JSON.stringify({scopeKey:'legacy',epoch:'legacy',generation:1}),now,now);
  const reopened=new ActivityProjection(store,new Operations(store));assertQuestion(reopened);
  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'activity_memory_%' OR name IN ('activity_input_grants','activity_batches','activity_intake_receipts','activity_structured_heads')").get()!.n,0,'all legacy tables and main triggers are dropped');
  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'activity_memory_%'").get()!.n,0,'all legacy temp triggers are dropped');
@@ -153,11 +152,12 @@ test('cross-source model work keeps both manifests and never uses step counts as
  store.db.exec('BEGIN');inputs.claimMany(job.automaticGrants!,job.id);store.db.exec('COMMIT');
  insertBatch(store,job.id,{id:'leaf',status:'completed',evidenceRanges:refs.map(id=>({id,offset:0,length:10}))});const grouped=activity.page().items.find(item=>item.kind==='memory')!;assert.match(grouped.goal,/First generated.*Second generated/);assert.equal(grouped.progress.mode==='determinate'&&grouped.progress.total,2);assert.equal(grouped.progress.mode==='determinate'&&grouped.progress.completed,2);
 });
-test('query stages and delegated branches come from host fields, with read-only bounded owner routes',async t=>{
- const {store,engine}=fixture(t);engine.enqueue('query:generated','fixture',{}, {initial:{state:'running',attempts:1,availableAt:0}});
- store.db.exec('CREATE TABLE query_runs(id TEXT PRIMARY KEY,request_hash TEXT,json TEXT)');store.db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run('generated','fixture',JSON.stringify({id:'generated',status:'running',events:[{stage:'tool',phase:'completed',tool:'search_context',count:7,at},{stage:'validating',at}]}));
- const delegation:ActivityDelegationReader={list:()=>[{id:'query:generated'}],get:id=>({id,operationId:'query:generated',goal:'Generated open-ended investigation',status:'running',createdAt:at,updatedAt:at,units:[{id:'branch',title:'Inspect generated decisions',status:'succeeded',artifactId:'artifact',stepId:'fixture-step'}],events:[{id:1,type:'branch_completed',unitId:'branch',at,message:'Generated branch finished'}]}),artifactMetadata:()=>[{id:'artifact',summary:'Generated public result',unitId:'branch'}]};
- const activity=new ActivityProjection(store,new Operations(store),{delegation}),detail=activity.detail('query:generated');assert.deepEqual(detail.progress,{mode:'semantic',stage:'checking',returnedItems:7,completedBranches:1,totalBranches:1});assert.equal(detail.events[0].type,'branch.completed');assert.equal(detail.branches[0].state,'completed');assert(!('percentage' in detail.progress));
+test('query stages come from host fields in query_runs, with read-only bounded owner routes',async t=>{
+ const {store}=fixture(t);
+ store.db.exec('CREATE TABLE IF NOT EXISTS query_runs(id TEXT PRIMARY KEY,request_hash TEXT,json TEXT)');
+ store.db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run('generated','fixture',JSON.stringify({id:'generated',operationId:'query:generated',status:'running',createdAt:at,updatedAt:at,events:[{stage:'tool',phase:'completed',tool:'search_context',count:7,at},{stage:'validating',at}]}));
+ const activity=new ActivityProjection(store,new Operations(store)),detail=activity.detail('query:generated');
+ assert.deepEqual(detail.progress,{mode:'semantic',stage:'checking',returnedItems:7});assert(!('percentage' in detail.progress));
  const app=Fastify();app.setErrorHandler((error,_request,reply)=>reply.code(error.name==='ZodError'?400:(error as {statusCode?:number}).statusCode??500).send({error:error.message}));t.after(()=>app.close());registerActivity(app,activity,req=>req.headers.authorization==='Bearer collector');
  for(const url of ['/api/work-activity','/api/work-activity/query%3Agenerated']){assert.equal((await app.inject({url})).statusCode,200);assert.equal((await app.inject({url,headers:{authorization:'Bearer collector'}})).statusCode,403);assert.equal((await app.inject({url,method:'POST'})).statusCode,404);}
  assert.equal((await app.inject({url:'/api/work-activity?limit=101'})).statusCode,400);

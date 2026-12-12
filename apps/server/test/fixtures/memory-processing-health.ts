@@ -60,7 +60,7 @@ try{
   assert.equal(coverage.length,2712);assert.equal(new Set(coverage.map(member=>member.key)).size,2712);
   assert.ok(coverage.every(member=>member.state==='no_candidates'));
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2712);
-  assert.equal(node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='memory.batch' AND (state!='succeeded' OR attempts!=1 OR error IS NOT NULL)").get()!.n,0);
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='memory.batch' AND (state!='succeeded' OR attempts!=1 OR error IS NOT NULL)").get()!.n,0);
   assert.equal(originals(),saved,'processing preserves every original, transcript segment, source time, file identity and Material revision');
   process.send!({type:'done',durationMs:performance.now()-began,jobs:completed.length,batches:batches.length,originals:coverage.length,dispatches,followupCalls});
   await new Promise<void>(resolve=>process.once('message',()=>resolve()));

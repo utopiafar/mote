@@ -51,7 +51,7 @@ test('unknown stays readable; owner correction changes all projections and fence
   assert.notEqual(materials.input(corrected.ref,['body'])!.fingerprint,oldPin);
   assert.deepEqual(store.evidence([receipt.id])[0],raw);assert.deepEqual(store.db.prepare('SELECT hash FROM material_block_payloads').all(),payloads);
   assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),fileArtifacts);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='execution_steps'").get()?.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='jobs'").get()?.n,0);
   assert.throws(()=>materials.correctContext(first.id,first.revision,'owner'),{statusCode:409});
 });
 

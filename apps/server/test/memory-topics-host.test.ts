@@ -51,14 +51,14 @@ async function fixture(t:TestContext){
  node.memoryRecipeSettings.configure({sourceId:'generated-topics',recipes:[{id:'mote.personal-memory',version:'5'}]});
  return {get node(){return node;},headers,command,get calls(){return calls;},get validatedTopics(){return validatedTopics;},checkTopicValidation(){checkTopicValidation=true;},failNextTopic(error:Error){topicFailures.push(error);},hold(canInterrupt=false,memoryReview=false){interruptible=canInterrupt;holdMemoryReview=memoryReview;let notify!:()=>void;const started=new Promise<void>(resolve=>notify=resolve);entered=notify;hold=new Promise<void>(resolve=>release=resolve);return {started,release};},
  async intake(){await node.sources.upsert('generated-topics',{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),kind:'message',layer:'original',text:'I prefer quiet mornings.'});await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);const job=node.memoryPipeline.list()[0];assert.ok(job);return node.memoryPipeline.run(job.id);},
- async settle(){for(let i=0;i<10;i++){await node.executor.tick();const ids=node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='memory.topics'").all().map(row=>String(row.id));await node.executor.drain(ids);if(ids.every(id=>!['running','waiting'].includes(node.executor.get(id)!.state)))break;}},
+ async settle(){for(let i=0;i<10;i++){await node.executor.tick();const ids=node.store.db.prepare("SELECT id FROM jobs WHERE kind='memory.topics'").all().map(row=>String(row.id));await node.executor.drain(ids);if(ids.every(id=>!['running','waiting'].includes(node.executor.get(id)!.state)))break;}},
  async restart(){await node.app.close();node=await buildApp(config,dependencies);},
  };
 }
 
 test('actual fresh Memory publication schedules durable topics under its original admission exactly once',async t=>{
- const f=await fixture(t);await f.command('on');const done=await f.intake();assert.equal(done.status,'completed',JSON.stringify(done));await f.settle();assert.equal(f.calls,1,JSON.stringify({steps:f.node.store.db.prepare("SELECT id,kind,state,error,input FROM execution_steps WHERE kind IN ('memory.topics','memory.batch')").all(),memories:f.node.memories.list().map(row=>({id:row.id,status:row.status}))}));
- const step=f.node.store.db.prepare("SELECT id,input FROM execution_steps WHERE kind='memory.topics'").get()!;assert.ok(step);
+ const f=await fixture(t);await f.command('on');const done=await f.intake();assert.equal(done.status,'completed',JSON.stringify(done));await f.settle();assert.equal(f.calls,1,JSON.stringify({steps:f.node.store.db.prepare("SELECT id,kind,state,error,input FROM jobs WHERE kind IN ('memory.topics','memory.batch')").all(),memories:f.node.memories.list().map(row=>({id:row.id,status:row.status}))}));
+ const step=f.node.store.db.prepare("SELECT id,input FROM jobs WHERE kind='memory.topics'").get()!;assert.ok(step);
  const parent=JSON.parse(String(step.input)).parentId;
  assert.equal(f.node.modelAuthorization.stepAuthority(String(step.id)),f.node.modelAuthorization.stepAuthority(parent));
  const before=f.node.memories.list().length;
@@ -134,7 +134,7 @@ test('stop fences a late topic result without deleting its already published Mem
 
 test('interrupted topic work resumes after restart and pause with its original admission and no fresh trigger',async t=>{
  const f=await fixture(t);await f.command('on');const held=f.hold(true),working=f.intake();await held.started;await working;
- const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='memory.topics'").get()!,admission=f.node.modelAuthorization.stepAuthority(String(step.id));assert.ok(admission);
+ const step=f.node.store.db.prepare("SELECT id FROM jobs WHERE kind='memory.topics'").get()!,admission=f.node.modelAuthorization.stepAuthority(String(step.id));assert.ok(admission);
  await f.command('off');await f.restart();await f.command('on');f.node.executor.retry(String(step.id),true);held.release();await f.settle();
  assert.equal(f.calls,2);assert.ok(f.node.modelAuthorization.stepAuthority(String(step.id)));
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM context_topic_batches').get()!.n,1);
@@ -145,9 +145,9 @@ test('interrupted topic work resumes after restart and pause with its original a
 test('stopping the original Memory review blocks both Memory publication and its topic dependent',async t=>{
  const f=await fixture(t);await f.command('on');const held=f.hold(false,true),working=f.intake();await held.started;await f.command('stop');held.release();
  // Model completion may be retained as an error, but neither publication is allowed.
- await f.node.executor.drain(f.node.store.db.prepare('SELECT id FROM execution_steps').all().map(row=>String(row.id)));void working.catch(()=>{});
+ await f.node.executor.drain(f.node.store.db.prepare('SELECT id FROM jobs').all().map(row=>String(row.id)));void working.catch(()=>{});
  assert.equal(f.node.memories.list().length,0);assert.equal(f.calls,0);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='memory.topics'").get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='memory.topics'").get()!.n,0);
 });
 
 

@@ -95,9 +95,9 @@ test('actual Central and copied Python worker recover a lost response and refund
  const restarted=await f.start();assert.equal(restarted.executor.get(call.stepId)!.attempts,0,'ordinary host shutdown refunded the interrupted local frame');
  await until(async()=>{await restarted.processing.tick();return Number(restarted.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr'").get(id)!.n)===1;},'authenticated failed settlement and third-attempt OCR',()=>({
   posts:f.posts.length,probes:f.probes(),
-  steps:restarted.store.db.prepare('SELECT kind,state,attempts,error,available_at FROM execution_steps WHERE id=?').all(call.stepId),
+  steps:restarted.store.db.prepare('SELECT kind,state,attempts,error,available_at FROM jobs WHERE id=?').all(call.stepId),
   calls:restarted.processing.mediaCalls.pending().map(({state,issuedAttempt,supported,fact})=>({state,issuedAttempt,supported,factState:fact?.state,failureCode:fact?.failureCode})),
-  waits:restarted.store.db.prepare('SELECT state,count(*) n FROM file_processor_waits GROUP BY state').all(),
+  waits:restarted.processing.imageProcessorWait(id),
  }));
  assert.equal(f.posts.length,3);assert.equal(new Set(f.posts).size,3);assert.equal(restarted.executor.get(call.stepId)!.attempts,3,'each genuine failed issuance is restored exactly once');
  assert.match(restarted.store.evidence([id])[0].ocrText,/Generated retained OCR proof/);
@@ -142,7 +142,7 @@ for(const action of ['cancel','delete'])test(`a ${action} during real recognitio
  await f.release();await running;
  await until(async()=>{await node.processing.tick();return !node.processing.mediaCalls.get(call.requestId);},'terminal-only exact receipt cleanup');
  node.store.logicalBytes();assert.equal(node.store.tableBytes('media_execution_calls'),0,'terminal receipt cleanup releases its accounted bytes');
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM file_processor_waits WHERE token=?').get(call.requestId)!.n,0);
+ assert.equal(node.processing.imageProcessorWait(id),null);
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(id)!.n,0);assert.equal(f.posts.length,1);
  const status=await(await fetch(f.worker()+'/executions/'+call.requestId,{headers:{...f.headers,'X-Mote-Request-Scope':call.scope}})).json();assert.equal(status.state,'unknown');
  const replay=await fetch(f.worker()+'/ocr',{method:'POST',headers:{...f.headers,'X-Mote-Request-Id':call.requestId,'X-Mote-Request-Scope':call.scope},body:'generated replay'});assert.equal(replay.status,409,'cleanup retains the consumed request identity');

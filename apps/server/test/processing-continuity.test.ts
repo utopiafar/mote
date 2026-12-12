@@ -42,7 +42,7 @@ test('semantic and memory lanes continue beyond both former daily allowances acr
   }
   for(let i=0;i<10&&calls.semantic+calls.memory<210;i++)await runtime.tick();
   assert.deepEqual(calls,{semantic:105,memory:105});assert.deepEqual(peak,{semantic:2,memory:2});
-  assert.equal(store.db.prepare("SELECT count(*) n FROM processing_jobs WHERE state!='succeeded'").get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'context-dag.%' AND state!='succeeded'").get()!.n,0);
   now+=2000;
   runtime.enqueue([{name:'next',processor:'fixture.semantic',inputs:[record.id],config:{index:105}}]);await runtime.tick();assert.equal(calls.semantic,106);
   assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_usage'").get(),undefined);
@@ -56,10 +56,10 @@ test('parent re-entry preserves a failed semantic child until an explicit retry'
  const parent=runtime.engine.enqueue('fixture.parent','fixture.parent',{}),steps=[{name:'child',processor:'fixture.terminal-semantic',inputs:[record.id]}];
  const id=runtime.enqueue(steps,{stepId:parent,fence:'generated-first-grant'}).child;await runtime.tick();
  assert.equal(calls,1);assert.equal(runtime.engine.get(id)?.state,'failed');
- const failed=store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(id)!.json;
+ const failed=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(id)!.json;
  for(const fence of ['generated-first-grant','generated-renewed-grant']){
   assert.equal(runtime.enqueue(steps,{stepId:parent,fence}).child,id);await runtime.tick();
-  assert.equal(calls,1);assert.equal(runtime.engine.get(id)?.state,'failed');assert.equal(store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(id)!.json,failed);
+  assert.equal(calls,1);assert.equal(runtime.engine.get(id)?.state,'failed');assert.equal(store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(id)!.json,failed);
  }
  fail=false;runtime.retry(id);await runtime.tick();assert.equal(calls,2);assert.equal(runtime.engine.get(id)?.state,'succeeded');
  runtime.enqueue(steps,{stepId:parent,fence:'generated-next-grant'});await runtime.tick();assert.equal(calls,2,'completed semantic output is reused');

@@ -58,8 +58,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           // checkpoint; unrelated jobs retain their terminal receipts.
           if(child.status==='failed'&&child.importJobId==='lifecycle:'+window.id){const accepted=pipeline.acceptRetry(child.id,true);void accepted.completion.catch(()=>{});}
         }
-        if(!dependencies.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_jobs'").get())return;
-        const rows=dependencies.store.db.prepare("SELECT e.id,j.json FROM operation_parents p JOIN execution_steps e ON e.operation_id=p.child_id JOIN processing_jobs j ON j.id=e.id WHERE p.parent_id=? AND e.kind='context-dag.semantic' AND e.state IN ('failed','blocked')").all('workflow:lifecycle:'+window.id) as {id:string;json:string}[];
+        const rows=dependencies.store.db.prepare("SELECT id,payload_json AS json FROM jobs WHERE kind='context-dag.semantic' AND payload_json IS NOT NULL AND state IN ('failed','blocked') AND (operation_id=? OR (ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)))").all('workflow:lifecycle:'+window.id,'workflow:lifecycle:'+window.id) as {id:string;json:string}[];
         if(!rows.length)return;
         const selected=dependencies.modelSettings.select('memory'),fingerprint=modelConfiguration(selected.id,selected.settings,dependencies.modelSettings.view().revision).fingerprint,inputs=new Set(window.ids);
         for(const row of rows){
@@ -152,7 +151,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       // exact batch being retried, and for a parked phase of its current generation.
       const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
       const accepted=control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),()=>{
-        for(const row of dependencies.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND (kind='memory.batch' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
+        for(const row of dependencies.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind='memory.batch' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
           const step=pipeline.engine.get(String(row.id));
           if(!step)continue;
           const parent=step.kind==='memory.batch';

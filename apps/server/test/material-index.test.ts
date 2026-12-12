@@ -38,7 +38,7 @@ test('an actual organizer commits the readable Material even when FTS fails; ind
   const id=materialId('generated-index-source','generated-document'),first=materials.get(id)!;
   assert.ok(first);assert.match(materials.read(first.ref).text,/publication survives/);
   assert.equal(first.indexing.state,'failed');assert.equal(first.indexing.reason,'material_index_failed');
-  const organizer=store.db.prepare("SELECT id,state,attempts FROM execution_steps WHERE kind='material.organizer'").get()!;
+  const organizer=store.db.prepare("SELECT id,state,attempts FROM jobs WHERE kind='material.organizer'").get()!;
   assert.equal(organizer.state,'succeeded');assert.equal(organizer.attempts,1);
   assert.equal(new Operations(store).page({kind:'material-index'}).items[0]?.state,'failed');
   assert.equal(store.db.prepare('SELECT count(*) n FROM material_searchable').get()!.n,0);
@@ -50,7 +50,7 @@ test('an actual organizer commits the readable Material even when FTS fails; ind
     assert.equal(retried.retry(id).state,'pending');await retried.tick();
     assert.equal(restarted.get(id)?.ref,first.ref);assert.equal(restarted.get(id)?.indexing.state,'indexed');
     assert.equal(restarted.list({query:'publication survives'}).items[0]?.ref,first.ref);
-    assert.deepEqual({...reopened.db.prepare('SELECT state,attempts FROM execution_steps WHERE id=?').get(organizer.id)},{state:'succeeded',attempts:1});
+    assert.deepEqual({...reopened.db.prepare('SELECT state,attempts FROM jobs WHERE id=?').get(organizer.id)},{state:'succeeded',attempts:1});
     assert.equal(new Operations(reopened).page({kind:'material-index'}).items[0]?.state,'succeeded');
   }finally{await retried.close();await executor.close();reopened.close();}
 });

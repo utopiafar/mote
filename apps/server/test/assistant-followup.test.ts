@@ -80,7 +80,7 @@ async function fixture(t:TestContext){
   })}));
   const job=runtime.enqueue([{name:'semantic',processor:'mote.segment-understanding',artifactInputs:[{id:segment.id,revision:segment.revision}],config:{artifactId:segment.id,modelFingerprint:model.fingerprint}}]).semantic;
   await runtime.tick();assert.equal(runtime.engine.get(job)?.state,'succeeded');
-  return (JSON.parse(String(node.store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(job)!.json)).outputs as string[])[0];
+  return (JSON.parse(String(node.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(job)!.json)).outputs as string[])[0];
  };
  const profile=node.modelSettings.select('chat'),admission={identities:[],connections:[agentModelConnection({kind:'profile',id:profile.id},profile.settings)]};
  const start=async(refs:string[],mode:{kind:'change'}|{kind:'briefing';after:string;before:string}={kind:'change'},scope:QueryScope=all)=>service.start({operationId:'generated:'+randomUUID(),requestId:randomUUID(),scope,materialRefs:refs,mode},admission);

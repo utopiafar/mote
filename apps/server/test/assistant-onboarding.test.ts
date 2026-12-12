@@ -355,7 +355,7 @@ test('an interrupted progress write rolls back assistant admission instead of le
  const run=await f.post(['checkpoint']);
  await f.until(async()=>{const progress=await f.read(run.id);return progress.failed===1;});
  assert.equal(f.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.onboarding.analysis'").get()!.n,0);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='batch.item'").get()!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='batch.item'").get()!.n,0);
  assert.equal(f.calls.filter(call=>call.kind==='assistant').length,0,'failed admission does not send a model request');
  assert.equal(f.reader.memories.page().items.length,1,'the earlier reviewed Memory checkpoint is retained');
 });

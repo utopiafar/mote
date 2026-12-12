@@ -67,7 +67,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
  if(mutation==='unchanged')assert.equal(result.errorCode,'provider_authentication','the authorized seed reaches the generated provider refusal, not a startup failure');
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(result.memoryIds.length,0);
  if(mutation!=='unchanged'){
-  assert.equal(changed,true);const step=node.store.db.prepare("SELECT state,error,attempts FROM execution_steps WHERE kind='memory.batch' AND operation_id=?").get('memory:'+jobId)!;
+  assert.equal(changed,true);const step=node.store.db.prepare("SELECT state,error,attempts FROM jobs WHERE kind='memory.batch' AND operation_id=?").get('memory:'+jobId)!;
   const frozenInputChanged=mutation==='deleted-original'||mutation==='owner-declaration'||adapter==='http'&&mutation==='after-admission';
   assert.equal(step.error,frozenInputChanged?'input_changed':'context_evidence_restricted',JSON.stringify(step));
   assert.equal(step.attempts,1,'revocation never becomes a network retry');
@@ -125,8 +125,8 @@ test('HTTP Memory transport fences a context-only original actually disclosed by
  }
  const job=await withFixtureOwnerModelWork(node,async()=>node.memoryPipeline.create({evidenceIds:[inputs[0].id,inputs[1].id],evidenceRanges:[inputs[0]],contextEvidenceRanges:inputs,recipes:[{id:'mote.personal-memory',version:'5'}]})),diagnostics=node.featureServices.diagnostics,trace=diagnostics.agentTrace.bind(diagnostics);
  diagnostics.agentTrace=(event,context)=>{events.push({type:event.type,tool:event.tool,status:event.status});if(event.type==='progress'&&event.tool==='context_evidence'&&event.phase==='completed'){contextRead=true;if(!revoked){revoked=true;node.store.delete(contextParent);}}trace(event,context);};
- const done=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(job.id));assert.equal(contextRead,true,JSON.stringify({starts,events,execution:node.store.db.prepare("SELECT state,error FROM execution_steps WHERE kind='memory.batch' AND operation_id=?").all('memory:'+job.id)}));assert.equal(revoked,true);assert.equal(starts,1,'the successful first read revokes the already-loaded context before SDK continuation');assert.equal(done.completedBatches,0);assert.equal(done.memoryIds.length,0);
- assert.deepEqual(node.store.db.prepare("SELECT state,error FROM execution_steps WHERE kind='memory.batch' AND operation_id=?").all('memory:'+job.id).map(row=>({state:row.state,error:row.error})),[{state:'blocked',error:'context_evidence_restricted'}]);
+ const done=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(job.id));assert.equal(contextRead,true,JSON.stringify({starts,events,execution:node.store.db.prepare("SELECT state,error FROM jobs WHERE kind='memory.batch' AND operation_id=?").all('memory:'+job.id)}));assert.equal(revoked,true);assert.equal(starts,1,'the successful first read revokes the already-loaded context before SDK continuation');assert.equal(done.completedBatches,0);assert.equal(done.memoryIds.length,0);
+ assert.deepEqual(node.store.db.prepare("SELECT state,error FROM jobs WHERE kind='memory.batch' AND operation_id=?").all('memory:'+job.id).map(row=>({state:row.state,error:row.error})),[{state:'blocked',error:'context_evidence_restricted'}]);
 });
 
 

@@ -26,7 +26,7 @@ try{
   const batch=node.batchProcessing.submit({operationId:'generated-recording:'+randomUUID(),requestId:randomUUID(),items:[{question:'Review the complete generated recording',evidenceIds:ids}]},{kind:'manual',identities:[],connections:[]});
   batchId=batch.id;
   // Persist work before its first attempt, then recover it after a real reopen.
-  node.store.db.prepare("UPDATE execution_steps SET available_at=? WHERE kind='batch.item'").run(Date.now()+60000);
+  node.store.db.prepare("UPDATE jobs SET available_at=? WHERE kind='batch.item'").run(Date.now()+60000);
 }finally{await node.app.close();}
 
 node=await build();
@@ -34,7 +34,7 @@ try{
   await node.app.listen({host:'127.0.0.1',port:0});
   const state=()=>node.batchProcessing.progress(batchId),queued=state(),step=queued.items[0];
   assert.equal(step.state,'waiting');assert.equal(step.attempts,0);
-  const executionIdentity=()=>node.store.db.prepare('SELECT id,operation_id,input,attempts,fence,lease_until,created_at,recovery_deadline FROM execution_steps WHERE id=?').get(step.id);
+  const executionIdentity=()=>node.store.db.prepare('SELECT id,operation_id,input,attempts,fence,lease_until,created_at,recovery_deadline FROM jobs WHERE id=?').get(step.id);
   const queuedExecution=executionIdentity();
   const originals=()=>({
     source:node.sources.getSource(sourceId),capture:node.store.evidence([captureId]),
@@ -50,7 +50,7 @@ try{
   process.send!({type:'recovering'});
   let timerMs:number|undefined,transactionDuring:boolean|undefined;
   const began=performance.now(),timer=setTimeout(()=>{timerMs=performance.now()-began;transactionDuring=node.store.db.isTransaction;},0);
-  node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind='batch.item'").run();
+  node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='batch.item'").run();
   await node.executor.tick();
   const durationMs=performance.now()-began;
   // Allow the already-scheduled timer and the parent's pending socket to run

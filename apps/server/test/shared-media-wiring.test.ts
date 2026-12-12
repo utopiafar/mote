@@ -31,7 +31,7 @@ test('the assembled media API uses the same loaded identity and lifecycle status
  // container is created; the unavailable model boundary is loopback fixture HTTP.
  await writeFile(file,serializeConfigDocument({version:1,revision:0,server:{runtime:'docker',port:0,token:'generated-shared-wiring-owner-token'},storage:{dataDir:join(directory,'data')},diagnostics:{enabled:false,level:'silent'},media:{modelDirectory:join(directory,'models'),workerToken:'generated-shared-worker',asrEndpoint:`http://127.0.0.1:${port}/transcribe`}}));
  node=await buildApp(configurationFromFile(file),{backgroundWorker:false});const central=node,headers={authorization:'Bearer '+central.configurationBootstrap.owner.token};await central.app.ready();
- const steps=()=>central.store.db.prepare('SELECT COUNT(*) n FROM execution_steps').get()!.n,beforeSteps=steps();
+ const steps=()=>central.store.db.prepare('SELECT COUNT(*) n FROM jobs').get()!.n,beforeSteps=steps();
  await mkdir(join(bundle,'asr'),{recursive:true});await writeFile(join(bundle,'asr/model.bin'),bytes);await central.featureServices.mediaAssets.importBundle('dialogue',bundle);
  const authority=central.modelAuthorization.view(),perception=central.perception.settings(),processing=central.processing.currentSettings();
  const view=async()=>{const response=await central.app.inject({url:'/api/media-models',headers});assert.equal(response.statusCode,200,response.body);return mediaModelsViewSchema.parse(JSON.parse(response.body));};

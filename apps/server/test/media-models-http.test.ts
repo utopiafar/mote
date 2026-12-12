@@ -44,7 +44,7 @@ test('actual authenticated model HTTP separates downloading, complete files and 
  t.mock.method(globalThis,'fetch',(input:Parameters<typeof fetch>[0],init?:RequestInit)=>String(input).startsWith('https://fixture.invalid/')?originalFetch(`http://127.0.0.1:${workerPort}/model`,init):originalFetch(input,init));
  const view=async()=>{const response=await fetch(url+'/api/media-models',{headers});assert.equal(response.status,200);const bytes=await response.text();assert.equal(bytes.includes(directory),false);return mediaModelsViewSchema.parse(JSON.parse(bytes));};
  const post=async(path:string,auth=headers)=>fetch(url+path,{method:'POST',headers:{...auth,'content-type':'application/json'},body:'{}'});
- const before=node.modelAuthorization.view(),perception=node.perception.settings(),steps=()=>node.store.db.prepare('SELECT COUNT(*) AS count FROM execution_steps').get()!.count;
+ const before=node.modelAuthorization.view(),perception=node.perception.settings(),steps=()=>node.store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()!.count;
  const initialSteps=steps();
  assert.equal((await fetch(url+'/api/media-models')).status,401);assert.equal((await post('/api/media-models/local-image/install',{} as typeof headers)).status,401);
  const invitation=node.connections.invite({serverUrl:'https://fixture.invalid',label:'Generated collector'},'collector');

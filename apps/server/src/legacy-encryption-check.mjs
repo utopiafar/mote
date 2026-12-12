@@ -3,17 +3,6 @@ export const LEGACY_ENCRYPTION_ERROR =
 
 /** Exhaustive list of SQLite tables/columns that previously stored `aes:` envelopes. */
 export const LEGACY_ENCRYPTED_COLUMNS = Object.freeze([
-  ['delegation_payloads', 'json', 'top'],
-  ['delegation_results', 'json', 'top'],
-  ['delegation_artifacts', 'json', 'top'],
-  ['delegation_artifacts', 'metadata', 'top'],
-  ['delegation_works', 'json', 'nested'],
-  ['delegation_works', 'payload_json', 'top'],
-  ['delegation_works', 'result_json', 'top'],
-  ['delegation_units', 'json', 'nested'],
-  ['delegation_units', 'artifact_json', 'top'],
-  ['delegation_units', 'artifact_metadata', 'top'],
-  ['delegation_events', 'message', 'string'],
   ['memory_jobs', 'json', 'nested'],
   ['memory_batches', 'json', 'nested'],
   ['memory_extraction_drafts', 'json', 'nested'],

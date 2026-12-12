@@ -396,13 +396,13 @@ export class FileStore {
     // The execution receipt is authoritative even when a program handler was
     // not registered during restart/recovery. Read mirrors are never replayed.
     let summaryExecution:ExecutionEnvelope|undefined,summaryAvailableAt:number|undefined;
-    const hasExecution=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_operation_steps'").get());
+    const hasExecution=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").get());
     if(hasExecution&&rawJob){
-      const parent=db.prepare("SELECT e.state,e.attempts,e.error,e.available_at,e.input,o.optional FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND e.kind='files.pipeline' ORDER BY e.updated_at DESC LIMIT 1").get('file:'+id);
+      const parent=db.prepare("SELECT state,attempts,error,available_at,input,optional FROM jobs WHERE operation_id=? AND active=1 AND kind='files.pipeline' ORDER BY updated_at DESC LIMIT 1").get('file:'+id);
       if(parent&&(!this.processingReceiptCurrent||this.processingReceiptCurrent(JSON.parse(String(parent.input)),'pipeline')))rawJob={...rawJob,state:parent.optional&&parent.state==='blocked'&&parent.error==='archive_only'?'skipped':String(parent.state),attempts:Number(parent.attempts),error:parent.error===null?null:String(parent.error),availableAt:Number(parent.available_at)};
-      const failed=db.prepare("SELECT e.error,json_extract(e.input,'$.name') AS stage FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND o.slot='file-pipeline' AND e.kind LIKE 'file-step.%' AND e.state='failed' ORDER BY e.updated_at DESC LIMIT 1").get('file:'+id);
+      const failed=db.prepare("SELECT error,json_extract(input,'$.name') AS stage FROM jobs WHERE operation_id=? AND active=1 AND slot='file-pipeline' AND kind LIKE 'file-step.%' AND state='failed' ORDER BY updated_at DESC LIMIT 1").get('file:'+id);
       if(failed&&rawJob.state==='blocked')rawJob={...rawJob,state:'failed',stage:String(failed.stage),error:String(failed.error)};
-      const summary=db.prepare("SELECT e.state,e.attempts,e.error,e.available_at,e.updated_at,e.input,o.optional FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND e.kind='files.summary' ORDER BY e.updated_at DESC LIMIT 1").get('file:'+id);
+      const summary=db.prepare("SELECT state,attempts,error,available_at,updated_at,input,optional FROM jobs WHERE operation_id=? AND active=1 AND kind='files.summary' ORDER BY updated_at DESC LIMIT 1").get('file:'+id);
       if(summary&&(!this.processingReceiptCurrent||this.processingReceiptCurrent(JSON.parse(String(summary.input)),'summary'))){
         const state=summary.optional&&summary.state==='blocked'&&['archive_only','summary_disabled'].includes(String(summary.error))?'skipped':String(summary.state);
         summaryAvailableAt=Number(summary.available_at);summaryExecution=executionEnvelope({state:state==='waiting'&&summary.error&&summaryAvailableAt>Date.now()?'retry_wait':state,attempts:Number(summary.attempts),errorCode:summary.error,availableAt:summaryAvailableAt,updatedAt:new Date(Number(summary.updated_at)).toISOString()});
@@ -410,13 +410,10 @@ export class FileStore {
       }
     }
     if(hasExecution)for(const step of rawSteps){
-      // Owner retries retain prior receipts under different identities. Read the
-      // current operation membership rather than reconstructing a child's ID.
-      const receipt=db.prepare(`SELECT e.state,e.attempts,e.error,e.updated_at FROM execution_steps e
-        JOIN execution_operation_steps o ON o.step_id=e.id
-        WHERE o.operation_id=? AND o.slot='file-pipeline' AND o.active=1 AND e.kind LIKE 'file-step.%'
-          AND json_extract(e.input,'$.name')=? AND json_extract(e.input,'$.fingerprint')=?
-        ORDER BY e.updated_at DESC LIMIT 1`).get('file:'+id,step.step,step.fingerprint);
+      const receipt=db.prepare(`SELECT state,attempts,error,updated_at FROM jobs
+        WHERE operation_id=? AND slot='file-pipeline' AND active=1 AND kind LIKE 'file-step.%'
+          AND json_extract(input,'$.name')=? AND json_extract(input,'$.fingerprint')=?
+        ORDER BY updated_at DESC LIMIT 1`).get('file:'+id,step.step,step.fingerprint);
       if(receipt){step.state=String(receipt.state);step.attempts=Number(receipt.attempts);step.error=receipt.error===null?null:String(receipt.error);step.updatedAt=new Date(Number(receipt.updated_at)).toISOString();}
     }
     const job=rawJob?({...rawJob,execution:executionEnvelope({state:rawJob.state==='waiting'&&rawJob.error&&rawJob.availableAt>Date.now()?'retry_wait':rawJob.state,attempts:rawJob.attempts,errorCode:rawJob.error??undefined,availableAt:rawJob.availableAt,inputVersion:rawJob.inputVersion??undefined}),...(summaryExecution?{summaryExecution,summaryAvailableAt}:{})} satisfies FileProcessingJobView):null;

@@ -26,8 +26,8 @@ for(const shared of [false,true])test(`import stop closes ${shared?'its handlers
  const directory=mkdtempSync(join(tmpdir(),'mote-import-owned-close-')),store=new Store(directory),engine=new ExecutionEngine(store),imports=new ImportStore(store,new ArchivedFileStore(store),new SourceStore(store),shared?{executor:engine}:{});
  try{
   const job=await imports.create({files:[{name:'generated.txt',dataBase64:Buffer.from('Generated retained original').toString('base64')}]});
-  await imports.prepare(job.id);const retained=store.db.prepare('SELECT id,state,attempts FROM execution_steps ORDER BY id').all();
-  imports.delete(job.id);await imports.stop();assert.equal(engine.closed,false);assert.deepEqual(store.db.prepare('SELECT id,state,attempts FROM execution_steps ORDER BY id').all(),retained);
+  await imports.prepare(job.id);const retained=store.db.prepare('SELECT id,state,attempts FROM jobs ORDER BY id').all();
+  imports.delete(job.id);await imports.stop();assert.equal(engine.closed,false);assert.deepEqual(store.db.prepare('SELECT id,state,attempts FROM jobs ORDER BY id').all(),retained);
   if(shared){engine.register({kind:'remaining',pool:'remaining',concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{}});const id=engine.enqueue('remaining','remaining',{});await engine.drain([id]);assert.equal(engine.get(id)?.state,'succeeded');}
  }finally{await imports.stop();await engine.close();store.close();await nextTurn();rmSync(directory,{recursive:true,force:true});}
 });

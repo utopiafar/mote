@@ -7,17 +7,14 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {Operations} from './operations.js';
 import type {MemoryJob,MemoryBatch} from './memory-pipeline.js';
 import type {ImportJob} from '@mote/shared';
-import {OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL,publishStepOperationChanges} from './operation-projection.js';
+import {OPERATION_MEMBERSHIP_CTE_SQL,OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL,publishStepOperationChanges} from './operation-projection.js';
 
-/** Only public metadata crosses this adapter. The runtime retains private values and evidence receipts. */
-export type ActivityDelegationReader={list():{id:string}[];get(id:string):{id:string;operationId:string;goal:string;status:string;createdAt:string;updatedAt:string;units:{id:string;title:string;status:string;artifactId?:string;stepId:string;error?:string}[];events:{id?:number;type:string;at:string;message?:string;unitId?:string}[]};artifactMetadata(workId:string):{id:string;summary?:string;unitId:string}[]};
 type ActivityJob=MemoryJob;
 type JobMeta={id:string;createdAt:string;updatedAt:string;status:string;importId:string|null;continuationOf:string|null;directSources:string[];rootId:string;effectiveImportId:string|null;effectiveSources:string[];ancestors:Array<[string,number]>};
 type MemoryGroupEntry={id:string;sources:string[];jobIds:string[];ancestors:Array<[string,string,number]>;createdAt:string;updatedAt:string};
 
 const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',invalidated:'stale',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
 const terminal=new Set<WorkState>(['completed','excluded','cancelled']);
-const stateRank=(value:string)=>({running:6,needs_input:5,stale:4,failed:3,waiting:2,completed:0,cancelled:-1,excluded:-2} as Record<string,number>)[state(value)]??2;
 const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'invalidated' THEN 4 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 ELSE 2 END`;
 const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5,waiting_for_input:5,paused:5,stale:4,invalidated:4,failed:3,queued:2,pending:2,waiting:2,completed:0,cancelled:-1};
 const memoryRankSql=(value:string)=>`CASE ${value} ${Object.entries(memoryRanks).map(([name,rank])=>`WHEN '${name}' THEN ${rank}`).join(' ')} ELSE 2 END`;
@@ -75,8 +72,8 @@ export function retireLegacyActivityState(store:Store){
   &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
  const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())
   &&Boolean(db.prepare('SELECT 1 FROM settings WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1').get(JSON.stringify(LEGACY_SETTINGS_KEYS)));
- const retiredSteps=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_steps'").get()
-  ?db.prepare("SELECT id FROM execution_steps WHERE kind='activity.understand' AND state IN ('waiting','running','blocked')").all().map(row=>String(row.id))
+ const retiredSteps=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").get()
+  ?db.prepare("SELECT id FROM jobs WHERE kind='activity.understand' AND state IN ('waiting','running','blocked')").all().map(row=>String(row.id))
   :[];
  if(!mainTriggers.length&&!tempTriggers.length&&!existingTables.length&&!hasMeters&&!hasSettings&&!retiredSteps.length)return;
 
@@ -96,7 +93,7 @@ export function retireLegacyActivityState(store:Store){
   if(retiredSteps.length){
    const now=Date.now();
    for(const id of retiredSteps){
-    db.prepare("UPDATE execution_steps SET state='cancelled',error='activity_retired',fence=NULL,updated_at=? WHERE id=?").run(now,id);
+    db.prepare("UPDATE jobs SET state='cancelled',error='activity_retired',fence=NULL,updated_at=? WHERE id=?").run(now,id);
     publishStepOperationChanges(db,id);
    }
   }
@@ -112,14 +109,9 @@ export function retireLegacyActivityState(store:Store){
 /** Reads execution and product receipts directly from canonical tables.
  * It neither reads original content nor makes semantic decisions. */
 export class ActivityProjection {
- constructor(private store:Store,private operations:Operations,private options:{delegation?:ActivityDelegationReader}={}){
+ constructor(private store:Store,private operations:Operations){
   retireLegacyActivityState(store);
-  this.installDelegationIndex();
  }
- /** QueryRuns keeps its normal later startup. Finish this read index only
-  * after its formal metadata lease is available, before the route listens. */
- prepareDelegation(){void this.options.delegation;this.installDelegationIndex();}
- private installDelegationIndex(){if(this.has('delegation_works'))this.store.db.exec("CREATE INDEX IF NOT EXISTS activity_delegation_recent ON delegation_works(json_extract(json,'$.updatedAt') DESC,id)");}
  close(){}
  private has(table:string){return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));}
  private json<T>(table:string,id:string):T|undefined {if(!this.has(table))return;const row=this.store.db.prepare(`SELECT json FROM ${table} WHERE id=?`).get(id);return row?JSON.parse(String(row.json)) as T:undefined;}
@@ -520,15 +512,15 @@ export class ActivityProjection {
   return {id,kind:operation.kind,goal,state:status,createdAt,updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),...(runId?{runId}:{})},events,destination:id.startsWith('workflow:actions:')?'actions':destinations[operation.kind]??'timeline',technical:{operationIds:[id],...(runId?{runId}:{})}};
  }
 
- private delegated(id:string):WorkActivity {
-  const reader=this.options.delegation!,work=reader.get(id),artifacts=reader.artifactMetadata(id),branches:WorkBranch[]=work.units.map(unit=>({id:unit.id,title:unit.title,state:state(unit.status),artifactIds:unit.artifactId?[unit.artifactId]:[]}));
-  const eventTypes:Record<string,WorkEvent['type']>={started:'work.started',branch_started:'branch.started',branch_completed:'branch.completed',branch_attention:'work.needs_input',waiting:'plan.updated',resumed:'plan.updated',completed:'work.completed',cancelled:'work.cancelled',branch_linked:'plan.updated',branch_retried:'branch.replanned',branch_cancelled:'plan.updated','work.started':'work.started','branch.started':'branch.started','branch.completed':'branch.completed','branch.failed':'work.needs_input','work.waiting':'plan.updated','work.resumed':'plan.updated','work.completed':'work.completed','work.cancelled':'work.cancelled','plan.updated':'plan.updated','branch.retried':'branch.replanned','branch.cancelled':'plan.updated'};
-  let base:WorkActivity|undefined;try{base=this.operation(this.operations.detail(work.operationId,0,1).operation);}catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
-  // A coordinator yields its slot while its accepted children keep working.
-  const status=state(work.status)==='waiting'&&(base?.state==='running'||branches.some(branch=>branch.state==='running'))?'running':state(work.status);
-  const progress:WorkProgress={...(base?.progress.mode==='semantic'?base.progress:{mode:'semantic',stage:status==='completed'?'finished':branches.some(branch=>branch.state==='running')?'searching':'planning'}),completedBranches:branches.filter(branch=>branch.state==='completed').length,totalBranches:branches.length};
-  // Public progress exposes branch identities, not copies of private answers.
-  return {id:work.operationId,kind:base?.kind??'work',goal:work.goal,state:status,createdAt:work.createdAt,updatedAt:work.updatedAt,progress,branches,artifacts:[...(base?.artifacts??[]),...artifacts.map(artifact=>({id:artifact.id,kind:'result' as const,title:moteText('工作成果')}))],evidence:base?.evidence??{count:0,refs:[]},events:work.events.filter(event=>eventTypes[event.type]).map((event,index)=>({id:String(event.id??index),type:eventTypes[event.type],at:event.at,...(event.unitId?{branchId:event.unitId}:{}),...(event.message?{summary:event.message}:{})})),destination:base?.destination??'ask',technical:{operationIds:[work.operationId],...(base?.technical.runId?{runId:base.technical.runId}:{})}};
+ private queryRun(id:string):WorkActivity {
+  const run=this.json<{id:string;operationId?:string;status:string;createdAt:string;updatedAt:string;events:WorkQueryEvent[];turnId?:string;conversationId?:string}>('query_runs',id);
+  if(!run)throw new StoreError('Work activity not found',404);
+  const operationId=run.operationId||'query:'+run.id,status=state(run.status),progress=queryWorkProgress(run.events,status==='completed');
+  let goal=moteText(goalKeys.query),resultSaved=false,refs:string[]=[],runId:string=run.id;
+  if(run.turnId){const turn=this.json<{question:string;result?:{citations:{id:string}[];runId:string};evidenceDeleted?:boolean}>('conversation_turns',run.turnId);if(turn&&!turn.evidenceDeleted){goal=turn.question;resultSaved=Boolean(turn.result);refs=turn.result?.citations.map(citation=>citation.id)??[];runId=turn.result?.runId??runId;}}
+  const artifacts:WorkArtifact[]=status==='completed'&&resultSaved?[{id:run.turnId??run.id,kind:'answer',title:moteText('回答已归档'),ref:run.turnId,...(run.conversationId?{href:pageHash('chat',{conversation:run.conversationId})}:{})}]:[];
+  const events=[...lifecycleEvents(operationId,status,run.createdAt,run.updatedAt),...run.events.filter(event=>event.message).map((event,index)=>({id:operationId+':public:'+index,type:'plan.updated' as const,at:event.at,summary:event.message}))];
+  return {id:operationId,kind:'query',goal,state:status,createdAt:run.createdAt,updatedAt:run.updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),runId},events,destination:'ask',technical:{operationIds:[operationId],runId}};
  }
 
  /** Exact host identities only. This deliberately reports partial coverage: historical
@@ -554,29 +546,33 @@ export class ActivityProjection {
   return {
    jobIds,
    sql:`${baseCtes},related_operations AS (
-    SELECT o.operation_id id FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id,related_scope s
-    WHERE json_extract(e.input,'$.materialId') IN (SELECT id FROM related_materials) OR json_extract(e.input,'$.sourceId')=s.source_id OR json_extract(e.input,'$.captureId') IN (SELECT id FROM related_captures)${imports})`,
+    SELECT e.operation_id id FROM jobs e,related_scope s
+    WHERE json_extract(e.input,'$.materialId') IN (SELECT id FROM related_materials) OR json_extract(e.input,'$.sourceId')=s.source_id OR json_extract(e.input,'$.captureId') IN (SELECT id FROM related_captures)
+    UNION
+    SELECT json_extract(a.value,'$.op') id FROM jobs e,json_each(e.ancestors_json) a,related_scope s
+    WHERE e.ancestors_json!='[]' AND (json_extract(e.input,'$.materialId') IN (SELECT id FROM related_materials) OR json_extract(e.input,'$.sourceId')=s.source_id OR json_extract(e.input,'$.captureId') IN (SELECT id FROM related_captures))${imports})`,
    parameters,
   };
  }
 
  page(args:{state?:'active'|'attention'|'completed';cursor?:number;limit?:number;materialId?:string;sourceId?:string}={}):WorkActivityPage {
-  const related=this.relatedScope(args),groups=this.memoryGroups(related?.jobIds,args.sourceId),memorySummaries=this.memoryGroupSummaries(groups),persisted=Boolean(this.options.delegation&&this.has('delegation_works'));
-  const fallback=!persisted?this.options.delegation?.list().map(({id})=>{const work=this.options.delegation!.get(id);return {id:work.operationId,lookupId:id,updatedAt:work.updatedAt,rank:stateRank(work.status)};})??[]:[];
-  const delegated=persisted?`SELECT json_extract(json,'$.operationId') id,id lookup_id,'delegation' category,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM delegation_works`:`SELECT json_extract(value,'$.id'),json_extract(value,'$.lookupId'),'delegation',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)`;
+  const related=this.relatedScope(args),groups=this.memoryGroups(related?.jobIds,args.sourceId),memorySummaries=this.memoryGroupSummaries(groups);
+  const queryRunsSql=this.has('query_runs')
+   ?`SELECT coalesce(json_extract(json,'$.operationId'),'query:'||id) id,id lookup_id,'query' category,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM query_runs`
+   :`SELECT NULL id,NULL lookup_id,'query' category,'' updated_at,0 rank WHERE 0`;
   const filter=args.state==='active'?'rank IN (2,6)':args.state==='attention'?'rank IN (3,4,5)':args.state==='completed'?'rank<=0':'1=1',start=args.cursor??0,limit=args.limit??20;
   const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory(id,lookup_id,category,updated_at,rank) AS (
     SELECT json_extract(value,'$.id'),json_extract(value,'$.id'),'memory',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)
-   ), delegated(id,lookup_id,category,updated_at,rank) AS (${delegated}), operation_grouped AS (
-    SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM execution_operation_steps o JOIN execution_steps e ON e.id=o.step_id WHERE o.active=1 AND (o.operation_id<'memory:' OR o.operation_id>='memory;') GROUP BY o.operation_id
+   ), queries(id,lookup_id,category,updated_at,rank) AS (${queryRunsSql}), op_members AS (${OPERATION_MEMBERSHIP_CTE_SQL}), operation_grouped AS (
+    SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM op_members m WHERE (m.operation_id<'memory:' OR m.operation_id>='memory;') GROUP BY m.operation_id
    ), operation_projected AS (
     SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state FROM operation_grouped
    ), candidates AS (
-    SELECT * FROM memory UNION ALL SELECT * FROM delegated UNION ALL
-    SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM delegated d WHERE d.id=p.id))
-    SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),JSON.stringify(memorySummaries),...(persisted?[]:[JSON.stringify(fallback)]),limit+1,start);
+    SELECT * FROM memory UNION ALL SELECT * FROM queries UNION ALL
+    SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM queries q WHERE q.id=p.id))
+    SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),JSON.stringify(memorySummaries),limit+1,start);
   const items=rows.slice(0,limit).map(row=>{
-   let work:WorkActivity;if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);else if(row.category==='delegation')work=this.delegated(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
+   let work:WorkActivity;if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);else if(row.category==='query')work=this.queryRun(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
    return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:[],evidence:{...work.evidence,refs:[]},events:[]};
   });
   return {items,nextCursor:rows.length>limit?start+limit:null,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
@@ -600,7 +596,7 @@ export class ActivityProjection {
   const ids=rows.slice(0,limit);return {ids,total,nextCursor:rows.length>limit?ids[ids.length-1]:null};
  }
 
- detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const delegated=this.options.delegation?(this.has('delegation_works')?this.store.db.prepare("SELECT id FROM delegation_works WHERE json_extract(json,'$.operationId')=? OR id=? LIMIT 1").get(id,id.startsWith('work:')?id.slice(5):id):this.options.delegation.list().find(value=>this.options.delegation!.get(value.id).operationId===id||'work:'+value.id===id)):undefined;if(delegated)work=this.delegated(String(delegated.id));else {const group=this.memoryGroupData(id);work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
+ detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId))work=this.queryRun(rawQueryId);else {const group=this.memoryGroupData(id);work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
 }
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){

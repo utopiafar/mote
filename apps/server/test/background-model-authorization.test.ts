@@ -296,7 +296,7 @@ test('automatic conversation Memory stays automatic after restart and respects o
  // Switch on, but mote.conversations excluded: still blocked after restart.
  f.command('on');
  f.command('exclude',['mote.conversations']);
- f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id='conv-batch-1'").run();
+ f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE id='conv-batch-1'").run();
  f.restart();
  const restarted2=new ExecutionEngine(f.store);restarted2.bindModelAuthority(f.control);t.after(()=>restarted2.close());
  restarted2.register({kind:'memory.batch',pool:'memory',concurrency:()=>1,validate:()=>true,execute:async()=>{runs++;return {};},commit:()=>{}});
@@ -304,7 +304,7 @@ test('automatic conversation Memory stays automatic after restart and respects o
  assert.equal(runs,0);
  // Re-include mote.conversations: now succeeds.
  f.command('exclude',[]);
- f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id='conv-batch-1'").run();
+ f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE id='conv-batch-1'").run();
  await restarted2.drain(['conv-batch-1']);
  assert.equal(runs,1);assert.equal(restarted2.get('conv-batch-1')!.state,'succeeded');
 });

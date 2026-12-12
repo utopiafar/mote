@@ -166,6 +166,6 @@ test('a matching OCR cache cannot grant processing while target authorization is
  const second=await f.upload('two','second.png','image/png');receive(second);await f.processing.tick();
  assert.equal(calls,1);assert.equal(f.files.detail(second).job?.error,'background_model_authorization_required');assert.equal(f.files.chunks(second).length,0);
  control.command({action:'on',revision:control.view().revision,operationId:randomUUID()});
- f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+second);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(second);
+ f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('file:'+second);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(second);
  await f.processing.tick();assert.equal(calls,1);assert.equal(f.files.chunks(second)[0].fileEvidence!.captureId,second);
 });

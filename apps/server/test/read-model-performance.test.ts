@@ -46,7 +46,7 @@ test('artifact-only downstream gets no ancestral observations and upstream delet
  const store=fixture(t),runtime=new ProcessingRuntime(store,undefined,undefined,undefined,undefined,undefined,testScope(t));t.after(()=>runtime.close());const record=note();await store.ingest(record);store.archive.aggregate();const parent=store.archive.page().items[0]!;
  runtime.registry.register({id:'fixture.artifact-only',version:'1',lane:'semantic',async process(input){assert.deepEqual(input.observations,[]);assert.equal(input.artifacts[0].outputs[0].text,record.ocrText);return [{kind:'semantic',text:'Generated compact interpretation',metadata:{evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}]}}];}});
  const job=runtime.enqueue([{name:'semantic',processor:'fixture.artifact-only',artifactInputs:[{id:parent.id,revision:parent.revision}]}]);await runtime.tick();
- const out=JSON.parse(String(store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(job.semantic)!.json)).outputs[0];assert.ok(store.archive.get(out));store.delete(record.id);assert.equal(store.archive.get(out),undefined);
+ const out=JSON.parse(String(store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(job.semantic)!.json)).outputs[0];assert.ok(store.archive.get(out));store.delete(record.id);assert.equal(store.archive.get(out),undefined);
 });
 test('semantic memory input is bounded to selected spans, with original exact-quote validation',async t=>{
  const store=fixture(t),record=note('Generated introduction. KEEP THIS DECISION. '+'Other text. '.repeat(2000));await store.ingest(record);
@@ -89,6 +89,6 @@ test('semantic boundary grants actual bounded lengths for more than eight repres
  const records=Array.from({length:10},(_,i)=>note('Generated short observation '+i));await store.ingestBatch(records);
  const id='c'.repeat(64),revision='d'.repeat(64);store.archive.save(id,id,revision,{kind:'segment',text:records.map(r=>r.ocrText).join('\n'),metadata:{complete:true}},records.map(r=>({id:r.id,fingerprint:store.archive.fingerprint(r.id)!})),'fixture','1','fixture');
  const job=runtime.workflows.enqueue([{name:'semantic',processor:'mote.segment-understanding',artifactInputs:[{id,revision}],config:{artifactId:id,modelFingerprint:modelConfiguration(runtime.modelSettings.select('memory').id,runtime.modelSettings.select('memory').settings,runtime.modelSettings.view().revision).fingerprint}}]).semantic;await runtime.workflows.tick();
- assert.equal(store.db.prepare('SELECT state FROM processing_jobs WHERE id=?').get(job)!.state,'succeeded');assert.equal(ranges.length,10);assert.equal(ranges.reduce((n,r)=>n+r.length,0),records.reduce((n,r)=>n+r.ocrText.length,0));
+ assert.equal(store.db.prepare('SELECT state FROM jobs WHERE id=?').get(job)!.state,'succeeded');assert.equal(ranges.length,10);assert.equal(ranges.reduce((n,r)=>n+r.length,0),records.reduce((n,r)=>n+r.ocrText.length,0));
  }finally{await runtime.app.close();}
 });

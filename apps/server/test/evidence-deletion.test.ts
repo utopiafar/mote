@@ -115,11 +115,11 @@ test('an active publication grant survives deletion rollback but cannot publish 
   commit:(step,text)=>{const id=String(step.input.captureId);f.materials.publish({id:output(id),kind:'mote.note',schemaVersion:1,title:'Generated late publication',origin:{sourceId:'generated-files',externalId:'late-'+id},members:[{id,kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:String(text),memberIds:[id]}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});},
  });
  const id=engine.enqueue('generated-held-deletion','generated.deletion-publication',{captureId:f.first.id});running=engine.drain([id]);await entered;
- const before=f.store.db.prepare('SELECT state,fence,attempts FROM execution_steps WHERE id=?').get(id),tail=f.order.at(-1)!;
+ const before=f.store.db.prepare('SELECT state,fence,attempts FROM jobs WHERE id=?').get(id),tail=f.order.at(-1)!;
  assert.equal(before?.state,'running');assert.ok(before?.fence);assert.equal(before?.attempts,1);grant!.assert();
  f.store.db.exec(`CREATE TEMP TRIGGER generated_grant_delete_tail BEFORE DELETE ON captures WHEN OLD.id='${tail}' BEGIN SELECT RAISE(ABORT,'Generated held deletion tail failure'); END`);
  assert.throws(()=>f.files.forget(f.first.id),/Generated held deletion tail failure/);
- assert.deepEqual(f.store.db.prepare('SELECT state,fence,attempts FROM execution_steps WHERE id=?').get(id),before);grant!.assert();
+ assert.deepEqual(f.store.db.prepare('SELECT state,fence,attempts FROM jobs WHERE id=?').get(id),before);grant!.assert();
  assert.ok(f.materials.get(f.dependents[0].material.ref));assert.ok(f.materials.get(f.dependents[1].material.ref));
  f.store.db.exec('DROP TRIGGER generated_grant_delete_tail');assert.deepEqual(f.files.forget(f.first.id),{deleted:2});
  assert.throws(()=>grant!.commit(()=>{throw Error('Revoked grant reached its write callback');}),/input_changed|grant_revoked/);

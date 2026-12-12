@@ -36,16 +36,16 @@ test('opening an existing vault backfills legacy step authority and drops retire
   CREATE TABLE background_model_work(id TEXT PRIMARY KEY,json TEXT NOT NULL);
   CREATE TABLE background_model_trigger_claims(original TEXT NOT NULL,purpose TEXT NOT NULL,work_id TEXT NOT NULL REFERENCES background_model_work(id),PRIMARY KEY(original,purpose));
   CREATE TABLE background_model_step_authority(step_id TEXT PRIMARY KEY,work_id TEXT NOT NULL REFERENCES background_model_work(id));
-  CREATE TABLE IF NOT EXISTS execution_steps(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL,kind TEXT NOT NULL,pool TEXT NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL DEFAULT 0,error TEXT,fence TEXT,lease_until INTEGER NOT NULL DEFAULT 0,recovery_deadline INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);`);
+  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL,kind TEXT NOT NULL,pool TEXT NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL DEFAULT 0,error TEXT,fence TEXT,lease_until INTEGER NOT NULL DEFAULT 0,recovery_deadline INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);`);
  store.db.prepare('INSERT INTO background_model_authorization(id,json) VALUES(1,?)').run(JSON.stringify(existing));
  store.db.prepare('INSERT INTO background_model_work VALUES(?,?)').run('batch:auto-b',JSON.stringify({id:'batch:auto-b',kind:'automatic',purpose:'assistant',roots:[]}));
  store.db.prepare('INSERT INTO background_model_work VALUES(?,?)').run('batch:manual-b',JSON.stringify({id:'batch:manual-b',kind:'manual',roots:[],connections:[]}));
  store.db.prepare('INSERT INTO background_model_work VALUES(?,?)').run('owner-retry-mem',JSON.stringify({id:'owner-retry-mem',kind:'manual',roots:['memory:j1'],connections:[]}));
  store.db.prepare('INSERT INTO background_model_work VALUES(?,?)').run('auto-generic',JSON.stringify({id:'auto-generic',kind:'automatic',purpose:'working',roots:[]}));
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state) VALUES('batch:auto-b:item:0','op:1','batch.item','batch','{\"batchId\":\"auto-b\"}','waiting')").run();
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state) VALUES('batch:manual-b:item:0','op:2','batch.item','batch','{\"batchId\":\"manual-b\"}','waiting')").run();
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state) VALUES('mem-step-1','memory:j1','memory.batch','memory','{\"jobId\":\"j1\"}','waiting')").run();
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state) VALUES('generic-step-1','gen:1','generated.step','generated','{}','waiting')").run();
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state) VALUES('batch:auto-b:item:0','op:1','batch.item','batch','{\"batchId\":\"auto-b\"}','waiting')").run();
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state) VALUES('batch:manual-b:item:0','op:2','batch.item','batch','{\"batchId\":\"manual-b\"}','waiting')").run();
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state) VALUES('mem-step-1','memory:j1','memory.batch','memory','{\"jobId\":\"j1\"}','waiting')").run();
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state) VALUES('generic-step-1','gen:1','generated.step','generated','{}','waiting')").run();
  store.db.prepare('INSERT INTO background_model_step_authority VALUES(?,?)').run('batch:auto-b:item:0','batch:auto-b');
  store.db.prepare('INSERT INTO background_model_step_authority VALUES(?,?)').run('batch:manual-b:item:0','batch:manual-b');
  store.db.prepare('INSERT INTO background_model_step_authority VALUES(?,?)').run('mem-step-1','owner-retry-mem');
@@ -57,8 +57,8 @@ test('opening an existing vault backfills legacy step authority and drops retire
   assert.equal(exists(store,retired),false,`${retired} should be dropped`);
  }
  assert.equal(store.db.prepare("SELECT count(*) n FROM storage_ledger_meters WHERE name='background_model_work'").get()?.n,0);
- assert.equal(JSON.parse(String(store.db.prepare("SELECT input FROM execution_steps WHERE id='batch:auto-b:item:0'").get()?.input)).automatic,true);
- assert.equal(JSON.parse(String(store.db.prepare("SELECT input FROM execution_steps WHERE id='batch:manual-b:item:0'").get()?.input)).automatic,false);
+ assert.equal(JSON.parse(String(store.db.prepare("SELECT input FROM jobs WHERE id='batch:auto-b:item:0'").get()?.input)).automatic,true);
+ assert.equal(JSON.parse(String(store.db.prepare("SELECT input FROM jobs WHERE id='batch:manual-b:item:0'").get()?.input)).automatic,false);
  assert.equal(control.stepAuthority('batch:auto-b:item:0'),'batch:auto-b');
  assert.equal(control.stepAuthority('batch:manual-b:item:0'),'batch:manual-b');
  assert.equal(control.stepAuthority('generic-step-1'),'automatic-step:generic-step-1');

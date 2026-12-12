@@ -1,12 +1,11 @@
 import {AgentNotConfiguredError,assembleHostContext,calculateContextBudget,estimateSerializedTokens,originalEvidenceReceipt,type ContextReader,type QueryInput} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
 import type {QueryResult} from '@mote/shared';
-import {StoreError} from '../evidence-store.js';
+import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {FileStore} from '../files.js';
 import {fileAttachmentAvailable} from '../file-attachments.js';
 import type {Conversations} from '../conversations.js';
-import type {DelegationRuntime,DelegationWork} from '../delegation-runtime.js';
-import type {ExecutionEngine} from '../execution-engine.js';
+import type {QueryRuns,QueryWork} from '../query-runs.js';
 import type {WorkingMemory} from '../working-memory.js';
 import type {LifecycleSettings} from '../memory-lifecycle.js';
 import type {ModelSettingsStore} from '../model-settings.js';
@@ -20,15 +19,14 @@ import {parseQueuedQuery,insightSchema} from '../query-request.js';
 import {hasTimeOrDeviceScope,scopedHistoryTurns,type QueryScope} from '../query-scope.js';
 import type {createModelEvidenceAuthority} from '../model-evidence-authority.js';
 
-type QueryPreparationStore=ConstructorParameters<typeof DelegationRuntime>[0];
+type QueryPreparationStore=Store;
 
 export type SavedQuery={hostRequest:unknown;language?:QueryInput['language'];prepared?:QueryInput;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
 export interface QueryPreparationDependencies {
   store:QueryPreparationStore;
   files:Pick<FileStore,'detail'|'version'>;
   conversations:Pick<Conversations,'get'|'context'|'historyContext'|'retiredSelection'>;
-  delegation:Pick<DelegationRuntime,'journal'|'recordEvidence'>;
-  executor:Pick<ExecutionEngine,'isCurrentGrant'>;
+  runs:()=>Pick<QueryRuns,'payload'|'savePayload'|'recordEvidence'|'currentToken'|'isCurrentRun'>;
   modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   working:Pick<WorkingMemory,'prepare'>;
   lifecycleSettings:()=>LifecycleSettings;
@@ -39,18 +37,19 @@ export interface QueryPreparationDependencies {
   authority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
   query:(input:QueryInput)=>Promise<QueryResult>;
 }
-/** Prepare and pin the accepted request under its current coordinator lease. */
+/** Prepare and pin the accepted request under its active query run token. */
 export function createQueryPreparation(dependencies:QueryPreparationDependencies){
-  const {store,files,conversations,delegation,executor,modelSettings,working,lifecycleSettings,conversationSettings,archiveReader,memoryReader,configured,authority,query}=dependencies;
-  const {assert:assertModelEvidence,contextDependencies,selectedQueryEvidence,selectedQueryMaterial}=authority;
+  const {store,files,conversations,runs,modelSettings,working,lifecycleSettings,conversationSettings,archiveReader,memoryReader,configured,authority,query}=dependencies;
+  const {assert:assertModelEvidence,selectedQueryEvidence,selectedQueryMaterial}=authority;
   const queryImages=(ids:string[])=>ids.map(id=>{
     const detail=files.detail(id),version=files.version(id),mimeType=detail.item.mimeType;
     if(!detail.hasOriginal||!version.object_hash||!['image/png','image/jpeg','image/webp'].includes(mimeType??'')||detail.sizeBytes<1||detail.sizeBytes>8*1024*1024)throw new StoreError('Query attachment must be an archived image up to 8 MiB',400);
     return {id,name:detail.item.title||'Attached image',mimeType:mimeType!,hash:version.object_hash,sizeBytes:detail.sizeBytes};
   });
-  async function prepare(body:unknown,work:DelegationWork,signal:AbortSignal,onProgress:QueryInput['onProgress']):Promise<QueryInput>{
+  async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress']):Promise<QueryInput>{
     signal.throwIfAborted();if(!configured())throw new AgentNotConfiguredError();
-    const saved=delegation.journal.payload<SavedQuery>(work.id);
+    const runStore=runs();
+    const saved=runStore.payload<SavedQuery>(work.id);
     if(saved.prepared){
       // An accepted run keeps the model identity pinned by its first
       // preparation. An ordinary model-settings switch affects only new runs;
@@ -93,8 +92,8 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     }
     const previousIds=restricted?[]:previous?.turns.slice(-20).flatMap(turn=>turn.attachments?.map(attachment=>attachment.id)??[])??[],previousAvailable=previousIds.filter(id=>{try{return Boolean(files.detail(id).hasOriginal);}catch{return false;}});
     const directImages=queryImages([...new Set([...attachmentIds,...previousAvailable.slice(-4)])]);
-    const stepId=work.id+':coordinator:'+work.revision,fence=String(store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(stepId)?.fence??'');
-    const commit=<T>(write:()=>T):T=>{signal.throwIfAborted();const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');try{if(!fence||!executor.isCurrentGrant(stepId,fence))throw new StoreError('Query preparation grant expired',409);const result=write();if(own)store.db.exec('COMMIT');return result;}catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}};
+    const token=runStore.currentToken(work.id)??'';
+    const commit=<T>(write:()=>T):T=>{signal.throwIfAborted();const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');try{if(!token||!runStore.isCurrentRun(work.id,token))throw new StoreError('Query preparation grant expired',409);const result=write();if(own)store.db.exec('COMMIT');return result;}catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}};
     const ownerChat=authority.ownerChatMemoryScope({question,...scope,traceContext:{operationId:work.operationId}});
     const openingReader=ownerChat?{memoryPageAsync:memoryReader.ownerChatMemoryPage.bind(memoryReader)}:memoryReader;
     const includeCodingStanding=Boolean(sourceIds?.length&&sourceIds.every(id=>{
@@ -145,8 +144,8 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
       const freshImages=queryImages(directImages.map(image=>image.id));
       if(freshImages.some((image,index)=>image.hash!==directImages[index].hash||image.mimeType!==directImages[index].mimeType||image.sizeBytes!==directImages[index].sizeBytes))throw new StoreError('Query attachment changed during preparation',409);
       for(const image of directImages){const version=files.version(image.id);if(!store.evidence([image.id]).length||!fileAttachmentAvailable(store,image.id)||store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted)throw new StoreError('Query attachment is no longer available',409);}
-      delegation.recordEvidence(work.id,[...opening.leads.map(memory=>memory.id),...(conversation?.historyContext?.evidenceDependencies.ids??conversation?.evidenceDependencies?.ids??[]),...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[]),...directImages.map(image=>image.id)]);
-      delegation.journal.savePayload(work.id,{...saved,prepared,...(historyBeforeSeq===undefined?{}:{historyBeforeSeq}),configurationFingerprint:modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint});
+      runStore.recordEvidence(work.id,[...opening.leads.map(memory=>memory.id),...(conversation?.historyContext?.evidenceDependencies.ids??conversation?.evidenceDependencies?.ids??[]),...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[]),...directImages.map(image=>image.id)]);
+      runStore.savePayload(work.id,{...saved,prepared,...(historyBeforeSeq===undefined?{}:{historyBeforeSeq}),configurationFingerprint:modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint});
     });
     return {...prepared,signal,onProgress};
   }

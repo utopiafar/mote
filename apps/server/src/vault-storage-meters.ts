@@ -36,11 +36,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     conversations:'length(CAST(json AS BLOB))',
   }),
   'execution-platform':Object.freeze({
-    execution_cancellation_aliases:'length(CAST(alias_id AS BLOB))+length(CAST(step_id AS BLOB))+128',
-    execution_failures:'length(CAST(json AS BLOB))+length(CAST(step_id AS BLOB))+128',
-    execution_steps:'length(CAST(input AS BLOB))+512',
-    operation_parents:'length(CAST(parent_id AS BLOB))+length(CAST(child_id AS BLOB))+256',
-    provider_cooldowns:'length(CAST(code AS BLOB))+128',
+    jobs:'length(CAST(input AS BLOB))+coalesce(length(CAST(payload_json AS BLOB)),0)+coalesce(length(CAST(failure_json AS BLOB)),0)+512',
   }),
   'files-source':Object.freeze({
     archived_files:'length(CAST(json AS BLOB))',
@@ -129,14 +125,8 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     file_semantic_calls:'128',
     file_semantic_withdrawals:'128',
     file_summary_pages:'length(CAST(json AS BLOB))+length(CAST(capture_id AS BLOB))+length(CAST(fingerprint AS BLOB))+128',
-    processing_jobs:'length(CAST(json AS BLOB))',
-    processor_cooldowns:'length(CAST(scope AS BLOB))+128',
   }),
   'query-runs':Object.freeze({
-    delegation_dependencies:'length(CAST(work_id AS BLOB))+length(CAST(evidence_id AS BLOB))+128',
-    delegation_source_context_dependencies:'length(CAST(work_id AS BLOB))+length(CAST(unit_id AS BLOB))+length(CAST(source_id AS BLOB))+256',
-    delegation_units:'length(CAST(json AS BLOB))+coalesce(length(CAST(artifact_json AS BLOB)),0)+coalesce(length(CAST(artifact_metadata AS BLOB)),0)',
-    delegation_works:'length(CAST(json AS BLOB))+coalesce(length(CAST(payload_json AS BLOB)),0)+coalesce(length(CAST(result_json AS BLOB)),0)+length(CAST(events_json AS BLOB))',
     query_runs:'length(CAST(json AS BLOB))',
   }),
   'vault-platform':Object.freeze({

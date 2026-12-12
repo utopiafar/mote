@@ -88,7 +88,7 @@ for(const boundary of ['before-commit','after-commit'] as const)test(`actual pro
  t.after(async()=>{await pipeline.close();store.close();});
  const batch=store.db.prepare('SELECT id,job_id FROM memory_batches').get()!,outputs=new MemoryPhaseOutputs(store,pipeline.engine);let recoveryCalls=0;
  // The elapsed lease is controlled after the actual process has exited.
- store.db.prepare("UPDATE execution_steps SET lease_until=0 WHERE state='running'").run();
+ store.db.prepare("UPDATE jobs SET lease_until=0 WHERE state='running'").run();
  const result=await outputs.run({batchId:String(batch.id),jobId:String(batch.job_id),phase:'extract',inputHash:'generated-crash',generation:'frozen',signal:new AbortController().signal,validate:()=>true,assertCommit:()=>{},execute:async()=>{recoveryCalls++;return {answer:'Complete committed response',runId:'generated-recovery'};}});
  assert.equal(readFileSync(callsFile,'utf8'),'call\n');assert.equal(recoveryCalls,boundary==='before-commit'?1:0);assert.equal(result.runId,boundary==='before-commit'?'generated-recovery':'generated-original');
 });

@@ -1,6 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import {ActivityProjection,registerActivity,type ActivityDelegationReader} from '../activity.js';
+import {ActivityProjection,registerActivity} from '../activity.js';
 import {registerOperations} from '../operations.js';
 import {StoreError} from '../evidence-store.js';
 
@@ -9,7 +9,6 @@ import {StoreError} from '../evidence-store.js';
 export interface ActivityServicesDependencies {
   readonly store:ConstructorParameters<typeof ActivityProjection>[0];
   readonly operations:ConstructorParameters<typeof ActivityProjection>[1];
-  readonly delegation?:ActivityDelegationReader;
   readonly isCollector:(request:FastifyRequest)=>boolean;
 }
 
@@ -55,7 +54,7 @@ export function createActivityServices(dependencies:ActivityServicesDependencies
     get activity(){return prepared();},
     prepare(){
       if(phase!=='created')throw unavailable();
-      projection=new ActivityProjection(dependencies.store,dependencies.operations,{get delegation(){return dependencies.delegation;}});
+      projection=new ActivityProjection(dependencies.store,dependencies.operations);
       phase='prepared';
     },
     start(){
@@ -82,7 +81,6 @@ export function createActivityServices(dependencies:ActivityServicesDependencies
         child.addHook('onRequest',async(_request,reply)=>{
           if(phase!=='active')return reply.code(503).send({error:'feature_unavailable'});
         });
-        current.prepareDelegation();
         registerActivity(child,current,dependencies.isCollector);
         registerOperations(child,dependencies.operations,dependencies.isCollector);
       });

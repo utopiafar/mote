@@ -86,7 +86,7 @@ export class AssistantTaskSteering {
  }
  async execute(input:QueryInput,query:(input:QueryInput)=>Promise<QueryResult>,select?:AssistantTaskModelSelector){
   const task=input.traceContext?.operationId&&this.owner.forOperation(input.traceContext.operationId);if(!task)return query(input);
-  const work=this.owner.work(task.id),stepId=input.traceContext?.batchId,step=stepId&&this.store.db.prepare("SELECT operation_id,fence FROM execution_steps WHERE id=? AND kind='batch.item' AND state='running'").get(stepId);
+  const work=this.owner.work(task.id),stepId=input.traceContext?.batchId,step=stepId&&this.store.db.prepare("SELECT operation_id,fence FROM jobs WHERE id=? AND kind='batch.item' AND state='running'").get(stepId);
   if(!step||step.operation_id!==task.operationId||typeof step.fence!=='string')throw new StoreError('Assistant task execution is no longer current',409);
   const pin=this.runtimePin(task.id),selection=select?.(pin?.profile_id&&pin.model_id?{profileId:pin.profile_id,model:pin.model_id}:undefined);
   if(!selection)throw new StoreError('Assistant task model selection is unavailable',409);
@@ -137,7 +137,7 @@ export class AssistantTaskSteering {
   if(message.taskSteering?.state==='accepted')return decision.acknowledgement;
   if(!message.taskSteering){
    work=this.current(decision,true);const control=this.controls.get(work.task.operationId),native=control?.current();
-   const step=this.store.db.prepare("SELECT id,fence FROM execution_steps WHERE operation_id=? AND kind='batch.item' AND state='running' AND json_extract(input,'$.batchId')=?").get(work.task.operationId,work.batchId!);
+   const step=this.store.db.prepare("SELECT id,fence FROM jobs WHERE operation_id=? AND kind='batch.item' AND state='running' AND json_extract(input,'$.batchId')=?").get(work.task.operationId,work.batchId!);
    // Selection precedes the real runtime's local control registration. Keep
    // its current attempt instead of mistaking setup for unsupported steering.
    if((!control&&step&&typeof step.fence==='string'&&this.authority.isCurrentGrant(String(step.id),step.fence))||(control?.supported&&!native))throw new ExecutionFailure('waiting','steering_turn_pending',100);

@@ -73,7 +73,7 @@ export class BatchProcessing {
     // Reconcile persisted steps too: an invalidated admission may never have
     // entered execute(), including across a process restart.
     this.transaction(()=>{
-      for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind IN ('batch.item','batch.reduce') AND state IN ('failed','blocked','cancelled','stale')").all())this.project(this.engine.get(String(row.id))!);
+      for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND state IN ('failed','blocked','cancelled','stale')").all())this.project(this.engine.get(String(row.id))!);
     });
   }
   private transaction<T>(write:()=>T):T{
@@ -265,7 +265,7 @@ export class BatchProcessing {
     return {task:parent,completed:items.filter(step=>step.state==='succeeded').length,total:items.length,items,reduce:steps.find(step=>step.kind==='batch.reduce')};
   }
   state(id:string){return this.batch(id).state;}
-  private steps(id:string){return this.store.db.prepare("SELECT id FROM execution_steps WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? ORDER BY rowid").all(id).map(row=>this.engine.get(String(row.id))!);}
+  private steps(id:string){return this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? ORDER BY rowid").all(id).map(row=>this.engine.get(String(row.id))!);}
   result(id:string){const task=this.batch(id),result=this.tasks.result<QueryResult>(id,task.revision,this.current(id));if(result)this.assertResultCurrent(result);return result;}
   cancel(id:string){
     // A caller-owned transaction cannot safely abort local work before it
@@ -291,7 +291,7 @@ export class BatchProcessing {
     if(abortLocal)for(const step of steps)this.engine.abortLocal(step.id);
   }
   private stopAutomatic(){
-    const rows=this.store.db.prepare(`SELECT DISTINCT json_extract(input,'$.batchId') AS id FROM execution_steps
+    const rows=this.store.db.prepare(`SELECT DISTINCT json_extract(input,'$.batchId') AS id FROM jobs
       WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','stale') AND json_extract(input,'$.automatic')=1`).all();
     for(const row of rows)this.cancelBatch(String(row.id),false);
   }

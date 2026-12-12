@@ -47,7 +47,7 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  await node.app.ready();await authorizeFixtureModels(node);await seedSourceMemoryBacklog(node,12);
  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
  await node.sourcePipelines.drainMemory(node.memoryPipeline,true);
- const waiting=()=>node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='memory.batch' AND state='waiting' AND error='semantic_processing_pending'").all().map(row=>String(row.id));
+ const waiting=()=>node.store.db.prepare("SELECT id FROM jobs WHERE kind='memory.batch' AND state='waiting' AND error='semantic_processing_pending'").all().map(row=>String(row.id));
  const deadline=Date.now()+10000;
  while(waiting().length<10&&Date.now()<deadline)await yieldTurn();
  assert.equal(waiting().length,10,'two admitted parents hold their generated model work while ten await already queued preparation');assert.ok(calls>0);
@@ -61,31 +61,31 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
   return statement;
  });
  for(let poll=0;poll<3;poll++){
-  for(const id of ids)node.store.db.prepare('UPDATE execution_steps SET available_at=0,error=? WHERE id=?').run(poll===0?'interrupted':'semantic_processing_pending',id);
+  for(const id of ids)node.store.db.prepare('UPDATE jobs SET available_at=0,error=? WHERE id=?').run(poll===0?'interrupted':'semantic_processing_pending',id);
   void node.executor.tick();
   const end=Date.now()+10000;
   while(Date.now()<end&&ids.some(id=>Number(node.executor.get(id)?.availableAt)===0))await yieldTurn();
   assert.ok(ids.every(id=>node.executor.get(id)?.state==='waiting'&&Number(node.executor.get(id)?.availableAt)>Date.now()),'every due parent is observed and deferred against its existing child');
  }
  assert.equal(rewrites,0,'waiting for queued/running preparation must not repeatedly rewrite every frozen batch');assert.deepEqual(snapshot(),before);
- assert.equal(Number(node.store.db.prepare('SELECT count(*) n FROM processing_jobs').get()!.n),12,'polling never creates replacement preparation');
+ assert.equal(Number(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL").get()!.n),12,'polling never creates replacement preparation');
  spy.mock.restore();
  // The queued child's execution fence is intentionally from an older parent
  // attempt: durable input authority, rather than that lease, permits the wait.
  const batchId=ids[0],parent=node.store.db.prepare('SELECT job_id FROM memory_batches WHERE id=?').get(batchId)!;
- const child=node.store.db.prepare("SELECT id,json_extract(json,'$.parentGrant.fence') fence FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(batchId)!;
+ const child=node.store.db.prepare("SELECT id,json_extract(payload_json,'$.parentGrant.fence') fence FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(batchId)!;
  assert.ok(child.fence);assert.notEqual(child.fence,node.executor.get(batchId)?.fence);
  // A different input generation sharing the same parent ID must take the real
  // preparation/rejoin path instead of waiting forever behind an old child.
- node.store.db.prepare("UPDATE processing_jobs SET json=json_set(json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child.id);
- node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(batchId);void node.executor.tick();
- const repaired=()=>node.store.db.prepare("SELECT 1 FROM processing_jobs p JOIN memory_batches b ON b.id=? WHERE p.id=? AND json_extract(p.json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')").get(batchId,child.id);
+ node.store.db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child.id);
+ node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(batchId);void node.executor.tick();
+ const repaired=()=>node.store.db.prepare("SELECT 1 FROM jobs p JOIN memory_batches b ON b.id=? WHERE p.id=? AND json_extract(p.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')").get(batchId,child.id);
  const repairUntil=Date.now()+10000;while(!repaired()&&Date.now()<repairUntil)await yieldTurn();
  assert.ok(repaired(),'a previous-generation queued child cannot permanently park its current parent');
- assert.equal(Number(node.store.db.prepare('SELECT count(*) n FROM processing_jobs').get()!.n),12,'rejoin retains the exact original preparation identity');
+ assert.equal(Number(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL").get()!.n),12,'rejoin retains the exact original preparation identity');
  node.memoryPipeline.cancel(String(parent.job_id),{cause:'authority'});
  assert.equal(node.memoryPipeline.state(String(parent.job_id)).status,'cancelled');assert.equal(node.executor.isCurrentInputAuthority(batchId),false,'withdrawal revokes a waiting child even when its old execution fence remains persisted');
- const pendingChild=String(node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(ids[1])!.id);
+ const pendingChild=String(node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(ids[1])!.id);
  assert.equal(node.executor.get(pendingChild)?.state,'waiting');
  await node.app.close();
 
@@ -96,7 +96,7 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
   await initialize.call(this);
   const pending=this.engine.get(pendingChild)!;
   assert.equal(this.engine.isCurrentInputAuthority(ids[1]),false,'the Memory handler has not registered yet');
-  this.engine.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id=? AND state='waiting'").run(pendingChild);
+  this.engine.store.db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting'").run(pendingChild);
   this.engine.preferOperationOnce(pending.pool,pending.operationId);
   await this.engine.drain([pendingChild]);
   assert.equal(this.engine.get(pendingChild)?.state,'waiting','a startup poll preserves the pending Coding step');

@@ -246,11 +246,11 @@ test('changing image download URLs and upstream metadata during OCR leaves the a
 
 test('a plan with the previous image manifest fingerprint cancels once and an explicit retry adopts the content identity',async t=>{
  const f=await fixture(t),id=await f.upload(await f.image()),held=f.held('ocr'),running=f.node.perception.tick();await held.started;
- const admitted=f.node.store.db.prepare("SELECT id,input FROM execution_steps WHERE operation_id=? AND kind='images.ocr'").get('image:'+id)!;
+ const admitted=f.node.store.db.prepare("SELECT id,input FROM jobs WHERE operation_id=? AND kind='images.ocr'").get('image:'+id)!;
  assert.notEqual(JSON.parse(String(admitted.input)).understandingFingerprint,f.legacyFingerprint,'the content-only manifest deliberately changes the release fingerprint once');
  // Seed only the prior release's persisted model pin. Reconciliation, fenced
  // cancellation, publication and the subsequent retry all use the real paths.
- f.node.store.db.prepare("UPDATE execution_steps SET input=json_set(input,'$.understandingFingerprint',?) WHERE id=?").run(f.legacyFingerprint,admitted.id);
+ f.node.store.db.prepare("UPDATE jobs SET input=json_set(input,'$.understandingFingerprint',?) WHERE id=?").run(f.legacyFingerprint,admitted.id);
  held.release();await running;await f.settle();
  assert.equal(f.product(id),undefined);assert.ok(f.product(id,'ocr'));assert.equal(f.localCalls.length,0);assert.equal(f.intakeCloud().length,0);
  assert.equal(f.node.perception.detail(id).jobs.find(job=>job.name==='understanding')!.error,'input_changed');

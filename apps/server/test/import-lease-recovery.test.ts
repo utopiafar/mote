@@ -21,7 +21,7 @@ for(const interruptAfter of [1,3])test(`an authorized import resumes an interrup
  t.mock.method(SourceStore.prototype,'upsert',async function(this:SourceStore,...args:Parameters<SourceStore['upsert']>){
   const result=await upsert.apply(this,args);written.push(args[1].externalId);
   if(!interrupted&&args[1].externalId==='generated-'+interruptAfter){
-   const step=node.store.db.prepare("SELECT id FROM execution_steps WHERE kind='imports.commit' AND json_extract(input,'$.jobId')=? AND state='running'").get(importId);assert.ok(step);interrupted=true;
+   const step=node.store.db.prepare("SELECT id FROM jobs WHERE kind='imports.commit' AND json_extract(input,'$.jobId')=? AND state='running'").get(importId);assert.ok(step);interrupted=true;
    // Simulate an in-flight process shutdown mid-commit; startup recovery marks
    // the interrupted commit resumable from its saved checkpoint without re-confirming.
    interruptedCommit=node.app.close();

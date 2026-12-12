@@ -1,6 +1,4 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
-import {installSchemaPlan} from './schema-installation.js';
-import {processingRuntimeSchemaInstallation} from './processing-runtime-schema.js';
 import {MaterialConsumerRegistry} from './material-consumers.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep,type ExecutionState} from './execution-engine.js';
 import type {ProcessingJobView} from '@mote/shared';
@@ -66,7 +64,6 @@ export class ProcessingRuntime {
     this.policy=configService?.current(workflowConfigDomain)??defaultWorkflowConfiguration(limits);
     this.resources=new PluginResourceScope(undefined,'Processing runtime plugin scope disposal failed');
     this.registry=new ContextProcessorRegistry(scope);this.consumers=new MaterialConsumerRegistry(scope);
-    installSchemaPlan(store.db,[processingRuntimeSchemaInstallation]);
     // Publish runtime bindings only after the storage transaction succeeds.
     configService?.setHandler(workflowConfigDomain,next=>{const previous=this.settings();return {apply:()=>{},publish:()=>{this.policy=structuredClone(next);},rollback:()=>{this.policy=structuredClone(previous);},complete:()=>this.completePolicy(next,previous)};});
     scope.defer(()=>this.resources.close());
@@ -134,18 +131,16 @@ export class ProcessingRuntime {
       jobs.push({...(contextInputs?{contextInputs}:{}),...(consumerGrant?{consumerGrant}:{}),...(step.productInputs.length?{productInputs:step.productInputs}:{}),...(parentGrant?{parentGrant}:{}),id,processor:processor.id,version:processor.version,lane:processor.lane,inputs,materialInputs:step.materialInputs,config,dependencies,artifactInputs:step.artifactInputs,outputs:[]});
     }
     const db=this.store.db,own=!db.isTransaction;db.exec(own?'BEGIN IMMEDIATE':'SAVEPOINT processing_enqueue');try{
-      for(const job of jobs){db.prepare("INSERT OR IGNORE INTO processing_jobs(id,lane,state,json) VALUES(?,?,'waiting',?)").run(job.id,job.lane,JSON.stringify(job));
-        // Saved products are reusable across recipes. A parent can renew an
-        // interrupted grant, but observing a failed child never authorizes
-        // another processor call; that needs the explicit retry entry point.
+      const operationId='workflow:'+fingerprint(jobs.map(j=>j.id).sort());
+      for(const job of jobs){
         const state=this.engine.get(job.id)?.state;
+        const json=JSON.stringify(job);
+        this.engine.enqueue(operationId,'context-dag.'+job.lane,{jobId:job.id},{id:job.id,dependencies:job.dependencies,...(!state?{payloadJson:json}:{})});
         if(parentGrant&&state&&state!=='running'&&state!=='succeeded'&&state!=='failed'){
-          db.prepare('UPDATE processing_jobs SET json=? WHERE id=?').run(JSON.stringify(job),job.id);
+          db.prepare('UPDATE jobs SET payload_json=? WHERE id=?').run(json,job.id);
           if(['stale','cancelled','blocked'].includes(state))this.engine.retry(job.id);
         }
       }
-      const operationId='workflow:'+fingerprint(jobs.map(j=>j.id).sort());
-      for(const job of jobs)this.engine.enqueue(operationId,'context-dag.'+job.lane,{jobId:job.id},{id:job.id,dependencies:job.dependencies});
       db.exec(own?'COMMIT':'RELEASE processing_enqueue');return Object.fromEntries(ids);
     }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}else {if(db.isTransaction){db.exec('ROLLBACK TO processing_enqueue; RELEASE processing_enqueue');}}throw error;}
   }
@@ -179,29 +174,27 @@ export class ProcessingRuntime {
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
       for(const lane of lanes)if(previous[lane].enabled&&!policy[lane].enabled)this.policyEpoch[lane]++;
-      for(const row of db.prepare("SELECT e.id,p.lane FROM execution_steps e JOIN processing_jobs p ON p.id=e.id WHERE e.state='blocked' AND e.error='processing_disabled'").all())if(policy[row.lane as ProcessingLane].enabled)this.engine.retry(String(row.id),false);
+      for(const row of db.prepare("SELECT id,pool AS lane FROM jobs WHERE kind LIKE 'context-dag.%' AND state='blocked' AND error='processing_disabled'").all())if(policy[row.lane as ProcessingLane].enabled)this.engine.retry(String(row.id),false);
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
   view(args:{state?:string;cursor?:number;limit?:number}={}){
-    const limit=Math.max(1,Math.min(args.limit??100,100)),clauses:string[]=[],values:(string|number)[]=[];
+    const limit=Math.max(1,Math.min(args.limit??100,100)),clauses=["kind LIKE 'context-dag.%'","payload_json IS NOT NULL"],values:(string|number)[]=[];
     if(args.state){clauses.push('state=?');values.push(args.state);}if(args.cursor!==undefined){clauses.push('rowid<?');values.push(args.cursor);}
-    const rows=this.store.db.prepare(`SELECT rowid,id,lane,state,attempts,available_at,error,json FROM processing_jobs ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY rowid DESC LIMIT ?`).all(...values,limit+1);
+    const rows=this.store.db.prepare(`SELECT rowid,id,pool AS lane,state,attempts,available_at,error,payload_json AS json FROM jobs WHERE ${clauses.join(' AND ')} ORDER BY rowid DESC LIMIT ?`).all(...values,limit+1);
     const jobs = rows.slice(0,limit).map((row):ProcessingJobView => {
       const job=JSON.parse(String(row.json)) as Job;
       const state=String(row.state);
       return {id:String(row.id),engine:'context-dag' as const,title:job.processor,state,attempts:Number(row.attempts),lane:String(row.lane),reason:row.error?String(row.error):undefined,availableAt:Number(row.available_at),dependencies:job.dependencies,outputs:job.outputs,products:job.products,
         allowedActions:[...(['failed','blocked','cancelled'].includes(state)?['retry-step' as const]:[]),...(!['succeeded','cancelled'].includes(state)?['cancel' as const]:[])]};
     });
-    return {...(this.configService?{revision:this.configService.revision}:{}),jobs,limit,nextCursor:rows.length>limit?Number(rows[limit-1].rowid):null,settings:this.settings(),processors:this.registry.list(),consumers:this.consumers.list(),queues:this.store.db.prepare('SELECT lane,state,COUNT(*) AS count FROM processing_jobs GROUP BY lane,state').all(),delivery:'at_least_once; output commit is fenced; provider retries may incur additional cost'};}
+    return {...(this.configService?{revision:this.configService.revision}:{}),jobs,limit,nextCursor:rows.length>limit?Number(rows[limit-1].rowid):null,settings:this.settings(),processors:this.registry.list(),consumers:this.consumers.list(),queues:this.store.db.prepare("SELECT pool AS lane,state,COUNT(*) AS count FROM jobs WHERE kind LIKE 'context-dag.%' AND payload_json IS NOT NULL GROUP BY pool,state").all(),delivery:'at_least_once; output commit is fenced; provider retries may incur additional cost'};}
   retry(id:string){this.assertAccepting();this.job(id);const state=this.engine.get(id)?.state;if(!state||!['failed','blocked','cancelled'].includes(state))throw new StoreError('Workflow step cannot be retried in its current state',409);this.engine.retry(id,true);}
   cancel(id:string){this.job(id);const state=this.engine.get(id)?.state;if(!state||state==='succeeded'||state==='cancelled')throw new StoreError('Workflow step cannot be cancelled in its current state',409);this.engine.cancel(id);}
-  private job(id:string):Job{const row=this.store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(id);if(!row)throw new StoreError('Workflow step unavailable',404);return JSON.parse(String(row.json));}
-  private project(step:ExecutionStep){
-    this.store.db.prepare('UPDATE processing_jobs SET state=?,attempts=?,available_at=?,lease_until=0,fence=NULL,error=? WHERE id=?').run(step.state,step.attempts,step.availableAt,step.error??null,step.id);
-  }
+  private job(id:string):Job{const row=this.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=? AND payload_json IS NOT NULL').get(id);if(!row)throw new StoreError('Workflow step unavailable',404);return JSON.parse(String(row.json));}
+  private project(_step:ExecutionStep){}
   /** All execution ownership is in the shared engine, including dependency admission. */
-  async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM execution_steps WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
+  async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM jobs WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
   private attributionFingerprint(id:string){
     const record=this.store.evidence([id])[0],context=record&&this.materials?.contextForEvidence(record);
     return fingerprint(context&&(context.basis!=='default'||context.correction||context.sourceDeclaration||context.materialDeclarations||context.declarations||context.ownerStatements||context.importDeclarations||context.importStatements||context.sourceContextDeclarations?.length||context.sourceContextStatements?.length||context.recordContextDeclarations?.length||context.recordContextStatements?.length)?context:null);
@@ -242,7 +235,7 @@ export class ProcessingRuntime {
     const productRanges=(job.productInputs??[]).flatMap(product=>product.authority==='material'?this.materials!.product(product.ref,product.key,product).ranges:[]);
     job.outputs=outputs.map((output,index)=>{const artifactId=fingerprint([job.id,index]);this.store.archive.save(artifactId,job.id,job.id,output,job.inputs,job.processor,job.version,fingerprint(job.config),job.inputs.map(i=>i.id),artifacts.flatMap(a=>a.outputs.map(o=>({id:o.id,revision:o.revision}))),[...job.materialInputs??[],...productRanges]);return artifactId;});
     if(declarations)job.products=Object.fromEntries(outputs.map((output,index)=>[String(output.metadata.productKey),job.outputs[index]]));
-    this.store.db.prepare('UPDATE processing_jobs SET json=? WHERE id=?').run(JSON.stringify(job),job.id);
+    this.store.db.prepare('UPDATE jobs SET payload_json=? WHERE id=?').run(JSON.stringify(job),job.id);
   }
   close(){return this.closing??=(async()=>{
     this.stopping=true;await this.ready.catch(()=>{});

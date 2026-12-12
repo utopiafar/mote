@@ -47,7 +47,7 @@ test('default Coding upgrade leaves historical materials and generations untouch
   await runtime.tick();
   assert.equal(materials.list().items[0].ref,before.ref);
   assert.equal(store.db.prepare('SELECT generation FROM source_pipeline_work').get()!.generation,generation);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='source.archive-group'").get()!.n,1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='source.archive-group'").get()!.n,1);
 });
 
 test('exact archive retransmission preserves the published Coding revision and input fingerprint',async t=>{
@@ -59,10 +59,10 @@ test('exact archive retransmission preserves the published Coding revision and i
   const receipt=await sources.upsert('coding',first);await runtime.tick();const initial=materials.list().items[0];
   await sources.upsert('coding',second);await runtime.tick();const appended=materials.list().items[0];
   assert.notEqual(appended.revision,initial.revision);assert.equal(appended.sequence,initial.sequence+1);
-  const before=materials.input(appended.ref,['conversation']),work=store.db.prepare('SELECT * FROM source_pipeline_work').all(),steps=store.db.prepare("SELECT * FROM execution_steps WHERE kind='source.archive-group' ORDER BY id").all();
+  const before=materials.input(appended.ref,['conversation']),work=store.db.prepare('SELECT * FROM source_pipeline_work').all(),steps=store.db.prepare("SELECT * FROM jobs WHERE kind='source.archive-group' ORDER BY id").all();
   const repeated=await sources.upsert('coding',first);assert.equal(repeated.id,receipt.id);assert.equal(repeated.duplicate,true);await runtime.tick();
   const after=materials.list().items[0];assert.equal(after.revision,appended.revision);assert.equal(after.sequence,appended.sequence);assert.deepEqual(materials.input(after.ref,['conversation']),before);
-  assert.deepEqual(store.db.prepare('SELECT * FROM source_pipeline_work').all(),work);assert.deepEqual(store.db.prepare("SELECT * FROM execution_steps WHERE kind='source.archive-group' ORDER BY id").all(),steps);
+  assert.deepEqual(store.db.prepare('SELECT * FROM source_pipeline_work').all(),work);assert.deepEqual(store.db.prepare("SELECT * FROM jobs WHERE kind='source.archive-group' ORDER BY id").all(),steps);
   assert.equal(store.db.prepare('SELECT count(*) n FROM source_archive_versions').get()!.n,2);
 });
 
@@ -106,7 +106,7 @@ test('archive group is an engine step that survives a runtime restart',async t=>
   const sources=new SourceStore(store,runtime);sources.register({id:'coding',name:'Generated',kind:'coding-agent',deviceId:'device',platform:'macos'});
   t.after(()=>rmSync(directory,{recursive:true,force:true}));
   await sources.upsert('coding',event('one','Generated restart proof'));
-  const pending=store.db.prepare("SELECT id,operation_id,state,input FROM execution_steps WHERE kind='source.archive-group'").get()!;
+  const pending=store.db.prepare("SELECT id,operation_id,state,input FROM jobs WHERE kind='source.archive-group'").get()!;
   assert.equal(pending.state,'waiting');assert.equal(JSON.parse(String(pending.input)).checkpoint,store.db.prepare('SELECT archive_checkpoint FROM source_pipeline_work').get()!.archive_checkpoint);
   await runtime.close();store.close();
   store=new Store(directory);materials=new MaterialStore(store);runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));await runtime.ready;
@@ -126,7 +126,7 @@ test('a newer committed receipt revokes an old worker before material publicatio
   oldRuntime.recipes.snapshot=(async(...args:Parameters<typeof original>)=>{const snapshot=original(...args);entered.resolve();await release.promise;return snapshot;}) as unknown as typeof original;
   t.after(async()=>{release.resolve();await oldRuntime.close();oldStore.close();rmSync(directory,{recursive:true,force:true});});
   await oldSources.upsert('coding',event('one','Old generated body'));
-  const oldStep=String(oldStore.db.prepare("SELECT id FROM execution_steps WHERE kind='source.archive-group'").get()!.id);
+  const oldStep=String(oldStore.db.prepare("SELECT id FROM jobs WHERE kind='source.archive-group'").get()!.id);
   const running=oldRuntime.tick();await entered.promise;
 
   const nextStore=new Store(directory),nextMaterials=new MaterialStore(nextStore),nextRuntime=new SourcePipelineRuntime(nextStore,nextMaterials,[codingSourcePlugin],testScope(t));await nextRuntime.ready;
@@ -179,7 +179,7 @@ test('recipe upgrade does not silently replay after out-of-band configuration dr
   assert.notEqual(installedCodingVersion(runtime),priorVersion);
   await runtime.tick();const blocked=store.db.prepare('SELECT generation,recipe_version,state,error FROM source_pipeline_work').get()!;
   assert.equal(blocked.recipe_version,priorVersion);assert.equal(blocked.state,'blocked');assert.equal(blocked.error,'recipe_config_changed');
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM execution_steps WHERE kind='source.archive-group'").get()!.n,1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM jobs WHERE kind='source.archive-group'").get()!.n,1);
   await runtime.close();store.close();
 });
 
@@ -249,6 +249,6 @@ test('closing a source runtime waits for its plugin work before retirement and l
   let otherResult=0;engine.register({kind:'fixture.sibling',pool:'fixture.sibling',concurrency:()=>1,validate:()=>true,execute:async()=>42,commit:(_step,result)=>{otherResult=Number(result);}});
   const sibling=engine.enqueue('fixture:sibling','fixture.sibling',{});await engine.drain([sibling]);assert.equal(otherResult,42);
   release.resolve();await Promise.all([closing,repeated]);await Promise.allSettled([running]);assert.equal(retired,1);assert.equal(materials.list().items.length,0,'late work cannot publish');
-  const work=store.db.prepare("SELECT state,error FROM execution_steps WHERE kind='source.archive-group'").get()!;assert.equal(work.state,'waiting');assert.equal(work.error,'interrupted');
+  const work=store.db.prepare("SELECT state,error FROM jobs WHERE kind='source.archive-group'").get()!;assert.equal(work.state,'waiting');assert.equal(work.error,'interrupted');
   await runtime.tick();assert.equal(materials.list().items.length,0,'closed module admits no replacement work');
 });

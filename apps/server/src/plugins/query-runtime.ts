@@ -5,9 +5,8 @@ import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
-import type {DelegationRuntime} from '../delegation-runtime.js';
 import type {AgentRunFinalizer,ModelQueryInput,QueryRunLease} from '../query-agent.js';
-import {StoreError} from '../evidence-store.js';
+import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import {ExecutionFailure} from '../execution-engine.js';
 import {modelConfiguration} from '../model-configuration.js';
@@ -53,7 +52,7 @@ import type {QueryDomain} from './central-contracts.js';
 
 /** Installed SQLite owned by the vault. Query preparation and publication read
  * evidence revisions and execution fences through this borrowed repository. */
-export type QueryRuntimeStore=ConstructorParameters<typeof DelegationRuntime>[0];
+export type QueryRuntimeStore=Store;
 
 export interface QueryRuntimeDependencies {
   readonly store:QueryRuntimeStore;
@@ -248,7 +247,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       if(memoryPins.size)assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
       if(observed.conversation?.historyContext)conversations.assertHistoryContext(observed.conversation.historyContext);
     };
-    if(moduleId==='conversations'&&observed.hostControlChannel&&observed.executionLane==='interactive'&&observed.traceContext?.operationId&&(!observed.responseMode||observed.responseMode==='answer')){
+    if(moduleId==='conversations'&&observed.executionLane==='interactive'&&observed.traceContext?.operationId?.startsWith('query:')&&(!observed.responseMode||observed.responseMode==='answer')){
       const operationId=observed.traceContext.operationId,previous=observed.onRuntimeControl;
       observed.onRuntimeControl=control=>{
         const release=controls.register(operationId,control,()=>{observed.signal?.throwIfAborted();modelAuthorization.assertCurrent();observed.assertContextAuthority?.();assertModelEvidence(observed);});

@@ -54,7 +54,7 @@ test('current epoch 7 backup restores original identities, Memory history and in
  const pipeline=fixtureMemoryPipeline({store:original,memories,executor:engine,batchCharacters:256,models:{model:()=> 'fixture',configured:()=>configured},phases:{query:async()=>{configured=false;return empty();}}});pipelines.push(pipeline);
  const memoryJob=pipeline.create({evidenceIds:[long.id]});const pausedMemory=await pipeline.run(memoryJob.id);assert.equal(pausedMemory.completedBatches,1);await pipeline.close();
  const interruptedBatch=pausedMemory.batches.find(batch=>batch.status==='pending')!;
- original.db.prepare("UPDATE execution_steps SET state='running',attempts=1,lease_until=?,fence='generated-memory-fence' WHERE id=?").run(Date.now()+3600000,interruptedBatch.id);
+ original.db.prepare("UPDATE jobs SET state='running',attempts=1,lease_until=?,fence='generated-memory-fence' WHERE id=?").run(Date.now()+3600000,interruptedBatch.id);
  original.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','running') WHERE id=?").run(interruptedBatch.id);
  original.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','running') WHERE id=?").run(memoryJob.id);
  const ir=new InsightRuns(original,{executor:engine});insights.push(ir);
@@ -63,11 +63,11 @@ test('current epoch 7 backup restores original identities, Memory history and in
  // Crash metadata with a lease far into the future must not keep a restored model call alive.
  engine.register({kind:'generated.recover',pool:'generated',concurrency:()=>1,validate:()=>true,execute:async()=>null,commit:()=>{}});
  const doneStep=engine.enqueue('file:'+fileAck.id,'generated.recover',{revision:'done'},{initial:{state:'succeeded',attempts:1,availableAt:0}}),pendingStep=engine.enqueue('file:'+fileAck.id,'generated.recover',{revision:'pending'},{dependencies:[doneStep]});
- const deadline=Date.now()+3600000;original.db.prepare("UPDATE execution_steps SET state='running',attempts=2,lease_until=?,fence='generated-file-fence',recovery_deadline=? WHERE id=?").run(deadline,deadline,pendingStep);
+ const deadline=Date.now()+3600000;original.db.prepare("UPDATE jobs SET state='running',attempts=2,lease_until=?,fence='generated-file-fence',recovery_deadline=? WHERE id=?").run(deadline,deadline,pendingStep);
  original.db.prepare("UPDATE import_jobs SET json=json_set(json,'$.status','importing') WHERE id=?").run(partial.id);
- original.db.prepare("UPDATE execution_steps SET state='running',lease_until=?,fence='generated-import-fence' WHERE operation_id=? AND kind='imports.commit'").run(deadline,'import:'+partial.id);
- const obsoleteImportStep=String(original.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='imports.commit'").get('import:'+partial.id)!.id);
- const completeImportSteps=original.db.prepare("SELECT id,attempts,state FROM execution_steps WHERE operation_id=?").all('import:'+completed.id);
+ original.db.prepare("UPDATE jobs SET state='running',lease_until=?,fence='generated-import-fence' WHERE operation_id=? AND kind='imports.commit'").run(deadline,'import:'+partial.id);
+ const obsoleteImportStep=String(original.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='imports.commit'").get('import:'+partial.id)!.id);
+ const completeImportSteps=original.db.prepare("SELECT id,attempts,state FROM jobs WHERE operation_id=?").all('import:'+completed.id);
  const history=sources.history('generated-source','generated-note').map(row=>({id:row.captureId,revision:row.revision}));
  takeBackup(source,snapshot);await verifiedBackup(snapshot);
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'missing-process')},snapshot);
@@ -76,21 +76,21 @@ test('current epoch 7 backup restores original identities, Memory history and in
  assert.deepEqual(restoredFiles.read(legacy.id),bytes);assert.equal(sha256(restoredFiles.read(legacy.id)),legacy.hash);assert.deepEqual(restoredSources.history('generated-source','generated-note').map(row=>({id:row.captureId,revision:row.revision})),history);
  const restoredBinary=new FileStore(restored,restoredSources);assert.deepEqual(Buffer.concat([...restoredBinary.bytes(fileAck.id)]),binary);assert.equal(restoredBinary.detail(fileAck.id).sha256,sha256(binary));
  assert.equal(restoredMemory.get(prior.id).supersededBy,corrected.id);assert.deepEqual(restoredMemory.get(corrected.id),memories.get(corrected.id));
- assert.equal(executor.get(doneStep)!.state,'succeeded');assert.equal(executor.get(pendingStep)!.attempts,2);assert.equal(restored.db.prepare('SELECT recovery_deadline FROM execution_steps WHERE id=?').get(pendingStep)!.recovery_deadline,deadline);
+ assert.equal(executor.get(doneStep)!.state,'succeeded');assert.equal(executor.get(pendingStep)!.attempts,2);assert.equal(restored.db.prepare('SELECT recovery_deadline FROM jobs WHERE id=?').get(pendingStep)!.recovery_deadline,deadline);
  const resumedInsight=new InsightRuns(restored,{executor});insights.push(resumedInsight);
  assert.equal(resumedInsight.get(doneInsight).status,'completed');
  // The restored expired lease was an interrupted claim, not a confirmed
  // processing failure. Reclaiming it must not spend that claim twice.
  const executed:string[]=[];executor.register({kind:'generated.recover',pool:'generated',concurrency:()=>1,validate:()=>true,execute:async step=>{executed.push(step.id);return null;},commit:()=>{}});await executor.drain([doneStep,pendingStep]);assert.deepEqual(executed,[pendingStep]);assert.equal(executor.get(pendingStep)!.attempts,2);
  const restoredImport=new ImportStore(restored,restoredFiles,restoredSources,{executor,prepare:parser});assert.equal(restoredImport.get(partial.id).status,'queued');executor.project(obsoleteImportStep);assert.equal(restoredImport.get(partial.id).status,'queued','obsolete phase projection cannot overwrite the new preview generation');assert.deepEqual(restoredImport.get(partial.id).captureIds,partialResult.captureIds);await assert.rejects(restoredImport.confirm(partial.id),{statusCode:409});
- assert.equal((await restoredImport.confirm(completed.id)).status,'completed');assert.deepEqual(restored.db.prepare('SELECT id,attempts,state FROM execution_steps WHERE operation_id=?').all('import:'+completed.id),completeImportSteps);
+ assert.equal((await restoredImport.confirm(completed.id)).status,'completed');assert.deepEqual(restored.db.prepare('SELECT id,attempts,state FROM jobs WHERE operation_id=?').all('import:'+completed.id),completeImportSteps);
  await restoredImport.retry(partial.id);const resumed=await restoredImport.confirm(partial.id);assert.equal(resumed.status,'completed');assert.equal(resumed.progress.duplicates,1);assert.equal(resumed.progress.imported,1);
  const offsets:number[]=[];const resumedPipeline=fixtureMemoryPipeline({store:restored,memories:restoredMemory,executor,batchCharacters:256,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async input=>{offsets.push(input.evidenceRanges[0].offset);return empty();}}});pipelines.push(resumedPipeline);
  assert.equal((await resumedPipeline.retry(memoryJob.id)).status,'completed');assert.deepEqual(offsets,[256,512]);assert.equal(new Operations(restored).detail('memory:'+memoryJob.id).operation.state,'succeeded');
  assert.equal(new Operations(restored).detail('import:'+completed.id).operation.state,'succeeded');
  // Restore an earlier current snapshot into a separate empty destination.
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:rollback,processFile:join(root,'missing-process')},before);
- const raw=new DatabaseSync(join(rollback,'mote.sqlite'));assert.equal(raw.prepare("SELECT name FROM sqlite_master WHERE name='execution_steps'").get(),undefined);assert.equal(String(raw.prepare('SELECT json FROM memories WHERE id=?').get(prior.id)!.json),preMemory);raw.close();
+ const raw=new DatabaseSync(join(rollback,'mote.sqlite'));assert.equal(raw.prepare("SELECT name FROM sqlite_master WHERE name='jobs'").get(),undefined);assert.equal(String(raw.prepare('SELECT json FROM memories WHERE id=?').get(prior.id)!.json),preMemory);raw.close();
  const rolledBack=new Store(rollback,{});stores.push(rolledBack);assert.deepEqual(new ArchivedFileStore(rolledBack).read(legacy.id),bytes);assert.equal(new SourceStore(rolledBack).history('generated-source','generated-note').length,2);assert.equal(new MemoryStore(rolledBack).get(prior.id).supersededBy,undefined);
  assert.ok(first.id!==current.id);assert.equal(readFileSync(join(before,'backup-manifest.json'),'utf8').includes(legacy.hash),true);
 });

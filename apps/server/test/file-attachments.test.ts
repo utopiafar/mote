@@ -164,7 +164,7 @@ test('a Central file image cache still requires current background authorization
  assert.equal(f.ocrCalls(),1);assert.equal(f.node.files.chunks(target).length,0,'a matching product cannot bypass the closed authorization gate');
  assert.equal(f.node.files.detail(target).job?.error,'background_model_authorization_required');
  await authorizeFixtureModels(f.node);
- f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('image:'+target);
+ f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('image:'+target);
  f.node.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(target);
  await f.node.processing.tick();assert.equal(f.ocrCalls(),1);assert.match(f.node.files.chunks(target)[0].ocrText,/Generated participant/);
 });

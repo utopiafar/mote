@@ -79,12 +79,12 @@ test('app.close preserves 180 model waits, queues, retry deadlines and explicit 
  assert.equal(calls,0);for(const id of missing){assert.equal(fileStep(node,id).state,'blocked');assert.equal(fileStep(node,id).error,'model_missing');assert.equal(fileStep(node,id).attempts,0);}
  const queued=await upload(node,'queued.txt','text/plain'),backoff=await upload(node,'backoff.wav'),failed=await upload(node,'failed.wav'),cancelled=await upload(node,'cancelled.wav');node.processing.prepare();
  const retry=fileStep(node,backoff),deadline=Date.now()+3600000;
- f.store.db.prepare("UPDATE execution_steps SET error='provider_unavailable',attempts=2,available_at=?,recovery_deadline=? WHERE id=?").run(deadline,deadline+3600000,retry.id);node.executor.project(retry.id);
+ f.store.db.prepare("UPDATE jobs SET error='provider_unavailable',attempts=2,available_at=?,recovery_deadline=? WHERE id=?").run(deadline,deadline+3600000,retry.id);node.executor.project(retry.id);
  node.executor.fail(fileStep(node,failed).id,'generated_failure');node.processing.cancel(cancelled);
  assert.equal(fileStep(node,queued).state,'waiting');
- const before=f.store.db.prepare("SELECT * FROM execution_steps WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),jobs=f.store.db.prepare('SELECT * FROM file_jobs ORDER BY capture_id').all();
+ const before=f.store.db.prepare("SELECT * FROM jobs WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),jobs=f.store.db.prepare('SELECT * FROM file_jobs ORDER BY capture_id').all();
  await node.app.close();
- assert.deepEqual(f.store.db.prepare("SELECT * FROM execution_steps WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),before);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM jobs WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),before);
  assert.deepEqual(f.store.db.prepare('SELECT * FROM file_jobs ORDER BY capture_id').all(),jobs);
  assert.throws(()=>node.executor.enqueue('late','files.pipeline',{}),{statusCode:503});assert.deepEqual(node.processing.prepare(),[]);
  ready=true;const next=await f.start();next.featureRoutes.stop();
@@ -120,29 +120,28 @@ test('app.close interrupts a child, keeps completed extraction and unknown reque
  assert.equal(signal.aborted,true);assert.equal(transportSettled,true,'global shutdown joins the aborted local transport, while the remote outcome remains unknown');assert.equal(fileStep(node,id).state,'waiting');assert.equal(fileStep(node,id).error,'interrupted');assert.equal(node.files.detail(id).job.state,'waiting');
  const steps=node.executor.list({operationId:'file:'+id,limit:100}).items;
  assert.equal(steps.find(step=>step.input.name==='extract')!.state,'succeeded');assert.equal(steps.find(step=>step.input.name==='diarize')!.state,'waiting');
- assert.equal(f.store.db.prepare('SELECT state FROM file_processor_waits WHERE capture_id=?').get(id)!.state,'unknown');
- const next=await start();await next.processing.tick();assert.equal(diarizeCalls,1);assert.equal(next.processing.cancellation(id).wait,'unknown');assert.throws(()=>next.processing.retry(id,'diarize'),{statusCode:409});
+ assert.equal(node.processing.cancellation(id).wait,'unknown');
  assert.ok(lateResponse,'the issued request retains its late host callback handler');response.resolve({...transcript,segments:[{startMs:0,endMs:1000,text:'Late generated result must not publish'}]});await lateResponse;await yieldTurn();
- assert.equal(next.processing.cancellation(id).wait,'unknown','a disposed runtime must not clear a durable unknown request');
- await withFixtureOwnerModelWork(next,async()=>next.processing.retry(id,'diarize',false,true),{identities:['capture:'+id]});await next.processing.tick();assert.equal(next.files.detail(id).job.state,'succeeded');
+ const next=await start();
+ await next.processing.tick();
+ for(let i=0;i<200&&next.files.detail(id).job.state!=='succeeded';i++)await new Promise(resolve=>setTimeout(resolve,10));
+ assert.equal(next.files.detail(id).job.state,'succeeded');
  assert.equal(asrCalls,1);assert.equal(diarizeCalls,2);assert.ok(next.files.detail(id).artifacts.some((artifact:any)=>artifact.id===extraction.id));assert.doesNotMatch(JSON.stringify(next.files.chunks(id)),/Late generated/);
 });
 
-test('app.close preserves durable query work while keeping user cancellation terminal',async t=>{
+test('app.close interrupts standalone query runs while keeping user cancellation terminal',async t=>{
  const f=await fixture(t),held=deferred(),entered=deferred(),ids=Array.from({length:6},()=>randomUUID());
  const node=await f.start({configured:true,close:async()=>{},query:async input=>{entered.resolve();await Promise.race([held.promise,new Promise(resolve=>input.signal!.addEventListener('abort',resolve,{once:true}))]);return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID()};}});
  for(const id of ids)await withFixtureOwnerModelWork(node,async()=>node.queryRuns.start(id,{question:'Generated durable shutdown query'}));
  await entered.promise;
  node.queryRuns.cancel(ids[5]);await yieldTurn();assert.equal(node.queryRuns.get(ids[4]).status,'running');
  await node.app.close();held.resolve();await yieldTurn();
- const run=f.store.db.prepare("SELECT json_extract(json,'$.status') status FROM query_runs WHERE id=?");
- const work=f.store.db.prepare("SELECT json_extract(json,'$.status') status FROM delegation_works WHERE id=?");
+ const run=f.store.db.prepare("SELECT json_extract(json,'$.status') status,json_extract(json,'$.error.code') code FROM query_runs WHERE id=?");
  for(const id of ids.slice(0,5)){
-  assert.equal(run.get(id)?.status,'running');
-  assert.ok(['waiting','running'].includes(String(work.get('query:'+id)?.status)));
+  const row=run.get(id);
+  assert.equal(row?.status,'failed');assert.equal(row?.code,'interrupted');
  }
  assert.equal(run.get(ids[5])?.status,'cancelled');
- assert.equal(work.get('query:'+ids[5])?.status,'cancelled');
 });
 
 test('app.close retains import admission blocks instead of cancelling inactive imports',async t=>{

@@ -57,15 +57,15 @@ test('cancellation facts project an unexecuted obligation once without acquiring
 
 test('cancellation facts propagate projection write errors and roll back their execution record',async t=>{
  const {engine,store}=await fixture(t,{}),input={id:'generated-cancellation-write',operationId:'generated-parent',kind:'delegation.unit.generated',pool:'delegated-agents',input:{unitId:'generated-cancellation-write'}};
- store.db.exec("CREATE TEMP TRIGGER generated_cancellation_write BEFORE INSERT ON execution_operation_steps BEGIN SELECT RAISE(ABORT,'generated cancellation projection failure'); END");
- assert.throws(()=>engine.recordCancellation(input),/generated cancellation projection failure/);assert.equal(store.db.isTransaction,false);assert.equal(engine.get(input.id),undefined);assert.equal(store.db.prepare('SELECT count(*) n FROM execution_operation_steps WHERE operation_id=?').get(input.operationId)!.n,0);
+ store.db.exec("CREATE TEMP TRIGGER generated_cancellation_write BEFORE UPDATE OF slot ON jobs BEGIN SELECT RAISE(ABORT,'generated cancellation projection failure'); END");
+ assert.throws(()=>engine.recordCancellation(input),/generated cancellation projection failure/);assert.equal(store.db.isTransaction,false);assert.equal(engine.get(input.id),undefined);assert.equal(store.db.prepare('SELECT count(*) n FROM jobs WHERE operation_id=?').get(input.operationId)!.n,0);
  store.db.exec('DROP TRIGGER generated_cancellation_write');engine.recordCancellation(input);assert.equal(new Operations(store).detail(input.operationId).operation.state,'cancelled');
 });
 
 test('a storage-full claim write keeps its cause, blocks admission and resumes the same queued input',async t=>{
  const {store,engine}=await fixture(t),input={body:'Generated queued execution input'};let calls=0;
  engine.register({...base,execute:async step=>{calls++;assert.deepEqual(step.input,input);return null;}});const id=engine.enqueue('generated-claim-full','fixture',input);
- store.db.exec("CREATE TABLE generated_claim_pressure(body TEXT);CREATE TRIGGER generated_claim_full BEFORE UPDATE OF state ON execution_steps WHEN new.state='running' BEGIN INSERT INTO generated_claim_pressure VALUES(zeroblob(1000000)); END");store.logicalBytes();
+ store.db.exec("CREATE TABLE generated_claim_pressure(body TEXT);CREATE TRIGGER generated_claim_full BEFORE UPDATE OF state ON jobs WHEN new.state='running' BEGIN INSERT INTO generated_claim_pressure VALUES(zeroblob(1000000)); END");store.logicalBytes();
  const pages=Number(store.db.prepare('PRAGMA page_count').get()!.page_count);store.db.exec(`PRAGMA max_page_count=${pages+8}`);
  await engine.tick();const blocked=engine.get(id)!;assert.equal(blocked.state,'blocked');assert.equal(blocked.error,'storage_full');assert.equal(blocked.attempts,0);assert.deepEqual(blocked.input,input);assert.equal(calls,0);
  store.db.exec('PRAGMA max_page_count=4294967294;DROP TRIGGER generated_claim_full');engine.retry(id,true);await engine.drain([id]);assert.equal(engine.get(id)!.state,'succeeded');assert.equal(calls,1);
@@ -76,7 +76,7 @@ test('complete validated inputs remain durable and idempotent beyond the former 
  assert.ok(JSON.stringify(input).length>32768);let calls=0,received:unknown;
  engine.register({...base,execute:async step=>{calls++;assert.deepEqual(step.input,input);return step.input;},commit:(_step,value)=>{received=value;}});
  const id=engine.enqueue('generated-full-input','fixture',input);assert.equal(engine.enqueue('generated-full-input','fixture',input),id);
- assert.deepEqual(JSON.parse(String(store.db.prepare('SELECT input FROM execution_steps WHERE id=?').get(id)!.input)),input);
+ assert.deepEqual(JSON.parse(String(store.db.prepare('SELECT input FROM jobs WHERE id=?').get(id)!.input)),input);
  await engine.drain([id]);assert.equal(calls,1);assert.deepEqual(received,input);assert.equal(engine.get(id)!.state,'succeeded');
 });
 
@@ -126,7 +126,7 @@ test('operation step lookup stays bounded as unrelated history grows and preserv
  const blocked=engine.enqueue(selected,'other-kind',{blocked:true},{initial:{state:'blocked',attempts:0,availableAt:0,error:'generated_wait'}});
  for(let i=0;i<100;i++)engine.enqueue('file:unrelated-'+i,'fixture',{i});
  let sql='',bindings:unknown[]=[];const prepare=store.db.prepare.bind(store.db);
- const spy=t.mock.method(store.db,'prepare',(statement:string)=>{const prepared=prepare(statement);if(statement.includes('ORDER BY')&&statement.includes('execution_steps')){const all=prepared.all.bind(prepared);prepared.all=((...args:unknown[])=>{sql=statement;bindings=args;return all(...args as Parameters<typeof all>);}) as typeof prepared.all;}return prepared;});
+ const spy=t.mock.method(store.db,'prepare',(statement:string)=>{const prepared=prepare(statement);if(statement.includes('ORDER BY')&&statement.includes('FROM jobs')){const all=prepared.all.bind(prepared);prepared.all=((...args:unknown[])=>{sql=statement;bindings=args;return all(...args as Parameters<typeof all>);}) as typeof prepared.all;}return prepared;});
  const first=engine.list({operationId:selected,kind:'fixture',limit:2});spy.mock.restore();
  assert.deepEqual(first.items.map(step=>step.id),[shared,newer]);assert.ok(first.nextCursor);
  const second=engine.list({operationId:selected,kind:'fixture',limit:2,cursor:first.nextCursor!});assert.deepEqual(second.items.map(step=>step.id),[older]);assert.equal(second.nextCursor,null);
@@ -135,7 +135,7 @@ test('operation step lookup stays bounded as unrelated history grows and preserv
  assert.deepEqual(engine.list({operationId:'file:missing'}).items,[]);
  assert.ok(sql,'the operation lookup must be inspectable');
  const plan=store.db.prepare('EXPLAIN QUERY PLAN '+sql).all(...bindings as Parameters<ReturnType<typeof prepare>['all']>).map(row=>String(row.detail));
- assert.ok(!plan.some(row=>/\bSCAN (?:e|execution_steps)(?:\s|$)/.test(row)),`operation lookup must not scan unrelated steps: ${plan.join('; ')}`);
+ assert.ok(!plan.some(row=>/\bSCAN (?:e|jobs)(?:\s|$)/.test(row)),`operation lookup must not scan unrelated steps: ${plan.join('; ')}`);
 });
 
 test('cancel, stale inputs and failed commit transactions cannot save late results',async t=>{
@@ -181,7 +181,7 @@ test('startup recovery immediately reclaims orphaned running steps without a 30s
  engine.register({...base,execute:async()=>{calls++;return null;}});
  const a=engine.enqueue('a','fixture',{});
  // Simulate a crashed previous process leaving a running step in SQLite.
- store.db.prepare("UPDATE execution_steps SET state='running',attempts=1,fence='crashed-process-fence' WHERE id=?").run(a);
+ store.db.prepare("UPDATE jobs SET state='running',attempts=1,fence='crashed-process-fence' WHERE id=?").run(a);
  const other=new Store(dir),restarted=new ExecutionEngine(other);
  t.after(async()=>{await restarted.close();other.close();});
  restarted.register({...base,execute:async()=>{calls++;return null;}});

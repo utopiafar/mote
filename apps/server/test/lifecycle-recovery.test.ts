@@ -41,11 +41,11 @@ test('a terminal semantic child counts once and owner retry executes only its li
   assert.equal((await f.node.app.inject({method:'POST',url})).statusCode,401);
   assert.equal((await f.node.app.inject({method:'POST',url:'/api/memory-settings/extraction/'+randomUUID()+'/retry',headers:f.owner})).statusCode,409);
   const response=await f.node.app.inject({method:'POST',url,headers:f.owner});assert.equal(response.statusCode,202);await f.node.lifecycle.tick();
-  const linked=f.node.store.db.prepare("SELECT e.id FROM execution_steps e JOIN operation_parents p ON p.child_id=e.operation_id WHERE p.parent_id=? AND e.kind='context-dag.semantic'").all('workflow:lifecycle:'+stopped.active!.id);
+  const linked=f.node.store.db.prepare("SELECT j.id FROM jobs j, json_each(j.ancestors_json) a WHERE json_extract(a.value,'$.op')=? AND j.kind='context-dag.semantic'").all('workflow:lifecycle:'+stopped.active!.id);
   assert.equal(linked.length,1);await f.node.executor.drain(linked.map(step=>String(step.id)));
   assert.equal(f.calls(),before+1,'explicit owner recovery re-executes only the linked semantic child');assert.equal(f.node.workflows.view().jobs.find(job=>job.id===foreign)?.state,'failed');
   const state=JSON.parse(String(f.node.store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='extraction'").get()!.json));state.retryAt=0;f.node.store.db.prepare("UPDATE memory_lifecycle_state SET json=? WHERE id='extraction'").run(JSON.stringify(state));
-  f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run('lifecycle:'+stopped.active!.id);
+  f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run('lifecycle:'+stopped.active!.id);
   await f.node.lifecycle.tick();assert.equal(f.calls(),before+1);assert.equal(f.extraction().failures,1);assert.equal(f.extraction().status,'failed');
 });
 
@@ -59,7 +59,7 @@ test('a permanent failed batch remains terminal even when its former retry time 
 
 test('a shared provider cooldown before the first batch waits without charging a failed turn',async t=>{
   const f=await fixture(t);f.save('semantic');
-  const admission=new ProviderAdmission(f.node.store);
+  const admission=f.node.featureServices.providerAdmission;
   await admission.run(f.node.modelSettings.select('memory').settings,async()=>{throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:600000});}).catch(()=>{});
   await f.node.lifecycle.tick();const waiting=f.extraction();assert.equal(f.calls(),0);assert.equal(waiting.failures,0);assert.equal(waiting.status,'retry_wait');assert.equal(waiting.error,'rate_limited');
 });

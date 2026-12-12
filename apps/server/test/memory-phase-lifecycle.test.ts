@@ -32,7 +32,7 @@ async function fixture(t:import('node:test').TestContext){
 test('extraction and independent review each receive three attempts without multiplying the parent budget',async t=>{
  const f=await fixture(t);f.state.extractFailures=2;f.state.reviewFailures=2;
  const job=await f.pipeline.run(f.pipeline.create({evidenceIds:[f.record.id]}).id);assert.equal(job.status,'completed');assert.equal(f.state.extractCalls,3);assert.equal(f.state.reviewCalls,3);
- const children=f.store.db.prepare("SELECT attempts,state FROM execution_steps WHERE kind LIKE 'memory.phase.%'").all();assert.equal(children.length,2);assert.ok(children.every(child=>child.attempts===3&&child.state==='succeeded'));
+ const children=f.store.db.prepare("SELECT attempts,state FROM jobs WHERE kind LIKE 'memory.phase.%'").all();assert.equal(children.length,2);assert.ok(children.every(child=>child.attempts===3&&child.state==='succeeded'));
 });
 
 test('a runnable Memory batch defers owner-question validation until it can affect the job',async t=>{
@@ -71,10 +71,10 @@ test('a child backoff and its consumed failure survive an actual Store restart',
  const f=await fixture(t);f.state.extractFailures=1;f.state.retryAfterMs=250;
  const job=f.pipeline.create({evidenceIds:[f.record.id]}),running=f.pipeline.run(job.id);
  let saved:{attempts:number;available_at:number}|undefined;
- for(let i=0;i<1000;i++){saved=f.store.db.prepare("SELECT attempts,available_at FROM execution_steps WHERE kind LIKE 'memory.phase.%' AND state='waiting' AND attempts=1").get() as typeof saved;if(saved)break;await setImmediate();}
+ for(let i=0;i<1000;i++){saved=f.store.db.prepare("SELECT attempts,available_at FROM jobs WHERE kind LIKE 'memory.phase.%' AND state='waiting' AND attempts=1").get() as typeof saved;if(saved)break;await setImmediate();}
  assert.ok(saved);assert.equal(f.state.extractCalls,1);assert.ok(saved.available_at>f.state.extractAt[0]);
  await f.restart();await running;
- const retained=f.store.db.prepare("SELECT attempts,available_at FROM execution_steps WHERE kind LIKE 'memory.phase.%'").get()!;
+ const retained=f.store.db.prepare("SELECT attempts,available_at FROM jobs WHERE kind LIKE 'memory.phase.%'").get()!;
  assert.equal(retained.attempts,1);assert.equal(retained.available_at,saved.available_at);
  const recovering=f.pipeline.run(job.id);if(saved.available_at>Date.now())await new Promise(resolve=>setTimeout(resolve,saved.available_at-Date.now()+5));await f.pipeline.engine.tick();const completed=await recovering;assert.equal(completed.status,'completed');assert.equal(f.state.extractCalls,2);assert.ok(f.state.extractAt[1]>=saved.available_at);assert.equal(f.state.reviewCalls,1);
 });

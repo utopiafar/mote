@@ -46,6 +46,6 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
  assert.equal(response.statusCode,200,response.body);assert.equal(providerStarts,1,'lease renewal never repeats a submitted provider call');
  assert.ok(performance.now()-started>=31_000);assert.ok(metadataChecks>32,'the entire authorization set is processed, with scheduling yields');
  assert.equal(response.json().evidenceDependencies.complete,true);assert.deepEqual(new Set(response.json().evidenceDependencies.ids),new Set(dependencies));
- const execution=node.store.db.prepare("SELECT state,attempts FROM execution_steps WHERE kind='delegation.coordinator.query' ORDER BY rowid DESC LIMIT 1").get()!;
+ const execution=node.store.db.prepare("SELECT state,attempts FROM jobs WHERE kind='delegation.coordinator.query' ORDER BY rowid DESC LIMIT 1").get()!;
  assert.equal(execution.state,'succeeded');assert.equal(execution.attempts,1);
 });

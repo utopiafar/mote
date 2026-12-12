@@ -172,9 +172,9 @@ export class MemoryPipeline {
       }
     }
   }
-  private inputBusy(id:string){return !this.closed&&Boolean(this.store.db.prepare("SELECT 1 FROM memory_input_plans p JOIN execution_steps e ON e.id=p.id WHERE p.job_id=? AND (e.state='running' OR (e.state='waiting' AND e.available_at<=?)) LIMIT 1").get(id,Date.now()));}
+  private inputBusy(id:string){return !this.closed&&Boolean(this.store.db.prepare("SELECT 1 FROM memory_input_plans p JOIN jobs e ON e.id=p.id WHERE p.job_id=? AND (e.state='running' OR (e.state='waiting' AND e.available_at<=?)) LIMIT 1").get(id,Date.now()));}
   private queuePosition(id:string){const row=this.store.db.prepare("SELECT count(*) n FROM memory_jobs INDEXED BY memory_jobs_queue_status WHERE json_extract(json,'$.status') IN ('queued','running') AND rowid<=(SELECT rowid FROM memory_jobs WHERE id=?)").get(id);return Number(row?.n)||undefined;}
-  private steps(id:string){return this.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND (kind IN ('memory.batch','memory.input') OR kind LIKE 'memory.phase.%')").all('memory:'+id).map(row=>String(row.id));}
+  private steps(id:string){return this.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind IN ('memory.batch','memory.input') OR kind LIKE 'memory.phase.%')").all('memory:'+id).map(row=>String(row.id));}
   pause(id:string){const job=this.storedJob(id);if(['queued','running','waiting_for_input'].includes(job.status)){job.status=Number(this.counts(id).running)>0?'pausing':'paused';this.saveJob(job);this.wake();}return this.get(id);}
   resume(id:string){const job=this.storedJob(id);if(!['paused','pausing'].includes(job.status))return;job.status='queued';this.saveJob(job);for(const plan of this.inputPlans.list(id)){const step=this.engine.get(plan.id);if(step?.state==='waiting'||step?.state==='blocked'&&['paused','pausing'].includes(step.error??''))this.engine.retry(plan.id,false);}this.prepareJob(id,this.storedJob(id));void this.run(id).catch(()=>{});this.wake();}
   cancel(id:string,options?:{cause:'authority'}){
@@ -248,7 +248,7 @@ export class MemoryPipeline {
           if(child)return new ExecutionFailure('waiting','semantic_processing_pending',Number(child.available_at)>Date.now()?Math.max(1000,Number(child.available_at)-Date.now()):5000);
         }
       },
-      execute:async(step,signal)=>{const fence=this.store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(step.id)?.fence,current=()=>typeof fence==='string'&&this.engine.isCurrentGrant(step.id,fence);
+      execute:async(step,signal)=>{const fence=this.store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)?.fence,current=()=>typeof fence==='string'&&this.engine.isCurrentGrant(step.id,fence);
         const job=this.storedJob(String(step.input.jobId)),batch=this.batch(String(step.input.batchId));
         const output=await this.execute(job.id,batch.id,signal,current);
         if(!output||'transportBatches' in output)return output;
@@ -305,31 +305,13 @@ export class MemoryPipeline {
       if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get()){
         db.prepare("DELETE FROM storage_ledger_meters WHERE name IN ('memory_extraction_drafts','memory_feedback_plans')").run();
       }
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_works'").get()){
-        const now=new Date().toISOString();
-        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_units'").get()){
-          db.prepare(`UPDATE delegation_works
-            SET json=json_set(json,'$.status','failed','$.error',coalesce(json_extract(json,'$.error'),'delegated_product_failed'),'$.updatedAt',?)
-            WHERE json_extract(json,'$.profileId')='memory.feedback'
-              AND json_extract(json,'$.status') IN ('waiting','running','blocked')
-              AND EXISTS(SELECT 1 FROM delegation_units u WHERE u.work_id=delegation_works.id AND json_extract(u.json,'$.capabilityId')='memory.feedback-stop' AND json_extract(u.json,'$.status')='blocked')`).run(now);
-        }
-        db.prepare("UPDATE delegation_works SET json=json_set(json,'$.status','cancelled','$.error','retired_memory_delegation','$.updatedAt',?) WHERE json_extract(json,'$.profileId') IN ('memory.plan','memory.feedback') AND json_extract(json,'$.status') IN ('waiting','running','blocked')").run(now);
-      }
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_units'").get()){
-        db.prepare("UPDATE delegation_units SET json=json_set(json,'$.status','cancelled','$.error','retired_memory_delegation') WHERE (json_extract(json,'$.capabilityId') IN ('memory.package','memory.inspect','memory.feedback-group') AND json_extract(json,'$.status') IN ('waiting','running','blocked')) OR (json_extract(json,'$.capabilityId')='memory.feedback-stop' AND json_extract(json,'$.status') IN ('waiting','running'))").run();
-      }
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_steps'").get()){
-        const retired=db.prepare("SELECT id,kind FROM execution_steps WHERE (kind IN ('memory.package-status','memory.feedback-status','delegation.coordinator.memory.plan','delegation.coordinator.memory.feedback','delegation.unit.memory.package','delegation.unit.memory.inspect','delegation.unit.memory.feedback-group') AND state IN ('waiting','running','blocked')) OR (kind='delegation.unit.memory.feedback-stop' AND state IN ('waiting','running'))").all() as {id:string;kind:string}[];
-        const hasOpSteps=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_operation_steps'").get());
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").get()){
+        const retired=db.prepare("SELECT id,kind FROM jobs WHERE (kind IN ('memory.package-status','memory.feedback-status','delegation.coordinator.memory.plan','delegation.coordinator.memory.feedback','delegation.unit.memory.package','delegation.unit.memory.inspect','delegation.unit.memory.feedback-group') AND state IN ('waiting','running','blocked')) OR (kind='delegation.unit.memory.feedback-stop' AND state IN ('waiting','running'))").all() as {id:string;kind:string}[];
         if(retired.length){
           const now=Date.now();
           for(const row of retired){
-            db.prepare("UPDATE execution_steps SET state='cancelled',error='retired_memory_delegation',fence=NULL,updated_at=? WHERE id=?").run(now,row.id);
+            db.prepare("UPDATE jobs SET state='cancelled',error='retired_memory_delegation',fence=NULL,active=CASE WHEN kind IN ('memory.package-status','memory.feedback-status') AND operation_id LIKE 'memory:%' THEN 0 ELSE active END,updated_at=? WHERE id=?").run(now,row.id);
             publishStepOperationChanges(db,row.id);
-            if(hasOpSteps&&(row.kind==='memory.package-status'||row.kind==='memory.feedback-status')){
-              db.prepare("UPDATE execution_operation_steps SET active=0 WHERE step_id=? AND operation_id LIKE 'memory:%' AND active=1").run(row.id);
-            }
           }
         }
       }
@@ -446,7 +428,7 @@ export class MemoryPipeline {
       execution:executionEnvelope({status:outcome==='input_invalidated'?'skipped':status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts,errorCode,availableAt:job.availableAt,updatedAt:job.updatedAt}),
       failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
-  private lastFailureReceipt(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare("SELECT f.json FROM execution_failures f JOIN execution_steps e ON e.id=f.step_id WHERE e.operation_id=? ORDER BY json_extract(f.json,'$.at') DESC LIMIT 1").get('memory:'+id);return row?JSON.parse(String(row.json)):undefined;}
+  private lastFailureReceipt(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare("SELECT failure_json FROM jobs WHERE operation_id=? AND failure_json IS NOT NULL ORDER BY json_extract(failure_json,'$.at') DESC LIMIT 1").get('memory:'+id);return row?JSON.parse(String(row.failure_json)):undefined;}
   /** Keep the preceding validation diagnosis beside the execution failure;
    * a later provider error must not erase an actionable input/output problem. */
   private priorValidationFailure(jobId:string):MemoryJob['priorValidationFailure']{
@@ -871,10 +853,10 @@ export class MemoryPipeline {
   }
   /** Metadata-only recovery. Future-date waits are left to their bounded delay. */
   async tickInputs(){if(this.closed)return;
-    for(const row of this.store.db.prepare("SELECT e.id,e.input FROM execution_steps e WHERE e.kind='memory.input' AND e.state IN ('waiting','blocked')").all()){
+    for(const row of this.store.db.prepare("SELECT e.id,e.input FROM jobs e WHERE e.kind='memory.input' AND e.state IN ('waiting','blocked')").all()){
       const plan=this.inputPlans.get(String(row.id)),jobId=String((JSON.parse(String(row.input)) as {jobId:string}).jobId),job=this.schedulingJob(jobId);
       if(['paused','pausing','cancelled'].includes(job.status))continue;
-      if(!plan||!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId)){if(this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='evidence_changed',updated_at=? WHERE id=? AND state IN ('waiting','blocked')").run(Date.now(),row.id).changes)publishStepOperationChanges(this.store.db,String(row.id));this.engine.project(String(row.id));}
+      if(!plan||!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId)){if(this.store.db.prepare("UPDATE jobs SET state='stale',fence=NULL,error='evidence_changed',updated_at=? WHERE id=? AND state IN ('waiting','blocked')").run(Date.now(),row.id).changes)publishStepOperationChanges(this.store.db,String(row.id));this.engine.project(String(row.id));}
     }
     await this.engine.tick();this.settle();
   }
@@ -882,9 +864,9 @@ export class MemoryPipeline {
   wakeInputs(materialIds?:readonly string[]){
     const filter=materialIds?new Set(materialIds):undefined;
     const wokenJobs=new Set<string>();
-    for(const row of this.store.db.prepare("SELECT p.id,p.job_id,p.material_id FROM memory_input_plans p JOIN memory_jobs j ON j.id=p.job_id JOIN execution_steps e ON e.id=p.id WHERE e.state='waiting' AND json_extract(j.json,'$.status') NOT IN ('paused','pausing','cancelled','completed')").all()){
+    for(const row of this.store.db.prepare("SELECT p.id,p.job_id,p.material_id FROM memory_input_plans p JOIN memory_jobs j ON j.id=p.job_id JOIN jobs e ON e.id=p.id WHERE e.state='waiting' AND json_extract(j.json,'$.status') NOT IN ('paused','pausing','cancelled','completed')").all()){
       if(!filter||filter.has(String(row.material_id))){
-        if(this.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE id=? AND state='waiting'").run(row.id).changes)wokenJobs.add(String(row.job_id));
+        if(this.store.db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting'").run(row.id).changes)wokenJobs.add(String(row.job_id));
       }
     }
     if(!wokenJobs.size)return;
@@ -926,42 +908,41 @@ export class MemoryPipeline {
    * available turn. Only the normal re-entry can decide the parent's outcome. */
   private terminalPreparationParents(now:number):{id:string;childState:'failed'|'succeeded'}[]{
     const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM execution_steps WHERE pool='memory.batch' AND state='waiting' AND available_at<=? LIMIT 1").get(now)||
-       !db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_jobs'").get())return [];
+    if(!db.prepare("SELECT 1 FROM jobs WHERE pool='memory.batch' AND state='waiting' AND available_at<=? LIMIT 1").get(now))return [];
     const rows=db.prepare(`SELECT DISTINCT parent.id,child.state AS childState
-      FROM execution_steps child INDEXED BY execution_ready
-      JOIN processing_jobs p ON p.id=child.id
-      JOIN execution_steps parent ON parent.id=json_extract(p.json,'$.parentGrant.stepId')
+      FROM jobs child
+      JOIN jobs parent ON parent.id=json_extract(child.payload_json,'$.parentGrant.stepId')
       JOIN memory_batches b ON b.id=parent.id JOIN memory_jobs j ON j.id=b.job_id
-      WHERE child.pool='semantic' AND child.state IN ('failed','succeeded') AND child.kind='context-dag.semantic'
-        AND json_extract(p.json,'$.processor')='mote.coding-conversation-understanding'
-        AND json_extract(p.json,'$.config.memoryPreparation')=1
+      WHERE child.pool='semantic' AND child.state IN ('failed','succeeded') AND child.kind='context-dag.semantic' AND child.payload_json IS NOT NULL
+        AND json_extract(child.payload_json,'$.processor')='mote.coding-conversation-understanding'
+        AND json_extract(child.payload_json,'$.config.memoryPreparation')=1
         AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
         AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
         AND json_extract(b.json,'$.status')='pending' AND json_extract(j.json,'$.status') IN ('queued','running')
         AND coalesce(json_array_length(b.json,'$.artifactRefs'),0)=0 AND json_type(b.json,'$.extractionConfiguration') IS NULL
-        AND json_extract(p.json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
-        AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
-        AND json_extract(p.json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
-        AND (child.state='failed' OR (json_array_length(p.json,'$.outputs')>0 AND NOT EXISTS(
-          SELECT 1 FROM json_each(p.json,'$.outputs') output LEFT JOIN context_artifacts artifact ON artifact.id=output.value AND artifact.group_key=p.id
+        AND json_extract(child.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
+        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
+        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
+        AND (child.state='failed' OR (json_array_length(child.payload_json,'$.outputs')>0 AND NOT EXISTS(
+          SELECT 1 FROM json_each(child.payload_json,'$.outputs') output LEFT JOIN context_artifacts artifact ON artifact.id=output.value AND artifact.group_key=child.id
           WHERE artifact.id IS NULL)))
-        AND NOT EXISTS(SELECT 1 FROM processing_jobs other JOIN execution_steps sibling ON sibling.id=other.id
-          WHERE json_extract(other.json,'$.parentGrant.stepId')=json_extract(p.json,'$.parentGrant.stepId')
-            AND json_extract(other.json,'$.config.generationContract')=json_extract(p.json,'$.config.generationContract')
-            AND coalesce(json_extract(other.json,'$.config.modelFingerprint'),'')=json_extract(p.json,'$.config.modelFingerprint')
-            AND json_extract(other.json,'$.processor')=json_extract(p.json,'$.processor')
-            AND other.id!=p.id AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
+        AND NOT EXISTS(SELECT 1 FROM jobs sibling
+          WHERE sibling.kind LIKE 'context-dag.%' AND sibling.payload_json IS NOT NULL
+            AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=json_extract(child.payload_json,'$.parentGrant.stepId')
+            AND json_extract(sibling.payload_json,'$.config.generationContract')=json_extract(child.payload_json,'$.config.generationContract')
+            AND coalesce(json_extract(sibling.payload_json,'$.config.modelFingerprint'),'')=json_extract(child.payload_json,'$.config.modelFingerprint')
+            AND json_extract(sibling.payload_json,'$.processor')=json_extract(child.payload_json,'$.processor')
+            AND sibling.id!=child.id AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
     return rows as {id:string;childState:'failed'|'succeeded'}[];
   }
   private pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){
     const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='processing_jobs'").get())return;
-    return db.prepare(`SELECT e.available_at,e.state,e.error,e.attempts,coalesce(json_array_length(p.json,'$.outputs'),0) outputs
+    return db.prepare(`SELECT e.available_at,e.state,e.error,e.attempts,coalesce(json_array_length(e.payload_json,'$.outputs'),0) outputs
       FROM memory_batches b INDEXED BY memory_batches_scheduling
-      JOIN processing_jobs p ON json_extract(p.json,'$.parentGrant.stepId')=b.id AND json_extract(p.json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
-      JOIN execution_steps e ON e.id=p.id
-      WHERE b.job_id=? AND b.id=? AND coalesce(json_extract(p.json,'$.config.modelFingerprint'),'')=?
+      JOIN jobs e ON e.kind LIKE 'context-dag.%' AND e.payload_json IS NOT NULL
+        AND json_extract(e.payload_json,'$.parentGrant.stepId')=b.id
+        AND json_extract(e.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
+      WHERE b.job_id=? AND b.id=? AND coalesce(json_extract(e.payload_json,'$.config.modelFingerprint'),'')=?
         AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`).get(jobId,batchId,modelFingerprint);
   }
   /** HTTP authority renewal and batch re-entry use the same model selection rules. */
@@ -1031,7 +1012,7 @@ export class MemoryPipeline {
         if(job.status==='cancelled')throw new StoreError('Cancelled memory job cannot be retried',409);
       if(!batchId)this.assertRetryWindow(job,changingProvider);
       const batches=this.batches(id);
-      if(batches.some(batch=>{const fence=db.prepare("SELECT fence FROM execution_steps WHERE id=? AND state='running'").get(batch.id)?.fence;return typeof fence==='string'&&this.engine.isCurrentGrant(batch.id,fence);}))throw new StoreError('Memory job is already running',409);
+      if(batches.some(batch=>{const fence=db.prepare("SELECT fence FROM jobs WHERE id=? AND state='running'").get(batch.id)?.fence;return typeof fence==='string'&&this.engine.isCurrentGrant(batch.id,fence);}))throw new StoreError('Memory job is already running',409);
       const previousConfiguration=job.configuration?.fingerprint,retries=batches.filter(batch=>retryable(job,batch));
       if(batchId){
         if(!retries.length)throw new StoreError('Selected Memory batch is not available for retry',409);
@@ -1062,7 +1043,7 @@ export class MemoryPipeline {
         if(batch.errorCode==='memory_evaluation_incomplete')this.phaseOutputs.retryReview(batch.id,ownerAction);
         // This owner action authorizes another failed preparation call. Parent
         // re-entry and resource waiting alone must never reopen these children.
-        if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode))&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_jobs'").get())for(const child of db.prepare("SELECT e.id FROM processing_jobs p JOIN execution_steps e ON e.id=p.id WHERE json_extract(p.json,'$.parentGrant.stepId')=? AND e.state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
+        if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode)))for(const child of db.prepare("SELECT id FROM jobs WHERE kind LIKE 'context-dag.%' AND payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId')=? AND state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
         const extractionFailure=quotaOnly?undefined:this.phaseOutputs.retryFailed(batch.id,ownerAction,this.generationContract(job,batch,batch.chunks));
         // A startup failure before any request is sent does not indicate an
         // oversized input; retrying keeps the existing read scope unchanged.
@@ -1150,9 +1131,9 @@ export class MemoryPipeline {
     const before=JSON.stringify(schedulingFields.map(field=>job[field]));
     if(job.status==='pausing'&&Number(counts.running)===0)job.status='paused';
     {
-      const steps=this.store.db.prepare("SELECT state,error,available_at FROM execution_steps WHERE operation_id=? AND kind='memory.input'").all('memory:'+id),inputWaiting=steps.some(step=>['waiting','running'].includes(String(step.state))),inputFailure=steps.some(step=>['blocked','failed','stale','cancelled'].includes(String(step.state)));
-      const contextError=this.store.db.prepare("SELECT error FROM execution_steps WHERE operation_id=? AND kind='memory.batch' AND state='blocked' AND error IN ('memory_context_required','memory_owner_material_required','image_disclosure_disabled') ORDER BY error LIMIT 1").get('memory:'+id)?.error,contextWaiting=Boolean(contextError);
-      const runnable=Number(counts.pending)>0&&this.store.db.prepare("SELECT 1 FROM memory_batches b LEFT JOIN execution_steps e ON e.id=b.id WHERE b.job_id=? AND json_extract(b.json,'$.status')='pending' AND (e.id IS NULL OR e.state IN ('waiting','running') OR (e.state='blocked' AND e.error='awaiting_activation')) LIMIT 1").get(id);
+      const steps=this.store.db.prepare("SELECT state,error,available_at FROM jobs WHERE operation_id=? AND kind='memory.input'").all('memory:'+id),inputWaiting=steps.some(step=>['waiting','running'].includes(String(step.state))),inputFailure=steps.some(step=>['blocked','failed','stale','cancelled'].includes(String(step.state)));
+      const contextError=this.store.db.prepare("SELECT error FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='blocked' AND error IN ('memory_context_required','memory_owner_material_required','image_disclosure_disabled') ORDER BY error LIMIT 1").get('memory:'+id)?.error,contextWaiting=Boolean(contextError);
+      const runnable=Number(counts.pending)>0&&this.store.db.prepare("SELECT 1 FROM memory_batches b LEFT JOIN jobs e ON e.id=b.id WHERE b.job_id=? AND json_extract(b.json,'$.status')='pending' AND (e.id IS NULL OR e.state IN ('waiting','running') OR (e.state='blocked' AND e.error='awaiting_activation')) LIMIT 1").get(id);
       const projectable=!['cancelled','paused','pausing'].includes(job.status),running=Number(counts.running)>0;
       // Owner-question validation rechecks the selected Material and its live
       // authorization. Sibling work makes that result irrelevant to this state.
@@ -1312,7 +1293,7 @@ export class MemoryPipeline {
         const generationContract=this.generationContract(job,batch,chunks);
         const preparationContract=this.workContract(job,batch),preparationMembers=preparationContract||job.workPackage||this.ownerQuestions&&this.options.phases.review?this.workMembers(job,batch,chunks):undefined;
         if(this.options.phases.understand&&!batch.artifactRefs?.length&&!batch.extractionConfiguration){
-          const fence=this.store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(batch.id)?.fence;
+          const fence=this.store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(batch.id)?.fence;
           if(typeof fence!=='string')throw new ExecutionFailure('waiting','interrupted');
           observeCurrent(()=>{batch.generationContract=generationContract;batch.stage='understanding';batch.lastActivityAt=new Date().toISOString();this.saveBatch(batch);});
           const refs=await withExecutionCancellation(signal,()=>this.options.phases.understand!({generationContract,...this.preparationContext(job,batch,chunks),job:{...job,contextTime:preparationMembers?.[0]?.contextTime??job.contextTime},ranges,materialRefs:this.batchScope(job,batch).materialRefs,materialInputs:this.batchScope(job,batch).materialInputs,signal,parentGrant:{stepId:batch.id,fence}}));

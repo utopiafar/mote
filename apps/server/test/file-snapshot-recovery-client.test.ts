@@ -155,9 +155,9 @@ test('Desktop manual sync restores missing input bytes under the same capture/re
  await first.value.close();const restarted=await manager();await recover(restarted);identity(first.id,first.manifest);
  assert.ok(paths.includes('/api/file-sync/v1/recovery?sourceId='+first.sourceId));assert.ok(paths.includes('/api/file-sync/v1/recovery/'+first.id+'/uploads'));
  assert.equal(Buffer.concat([...node.files.processingBytes(first.id)]).toString(),'Generated current snapshot');await finishPipeline(first.id);assert.equal(node.files.detail(first.id).job!.state,'succeeded');assert.equal(node.files.chunks(first.id)[0].ocrText,'Generated current snapshot');
- const completed=node.store.db.prepare('SELECT id,state,attempts FROM execution_steps WHERE operation_id=? ORDER BY id').all('file:'+first.id),recoveryCalls=paths.filter(path=>path.includes('/recovery/')&&path.endsWith('/uploads')).length;
+ const completed=node.store.db.prepare('SELECT id,state,attempts FROM jobs WHERE operation_id=? ORDER BY id').all('file:'+first.id),recoveryCalls=paths.filter(path=>path.includes('/recovery/')&&path.endsWith('/uploads')).length;
  await restarted.sync(true);await restarted.flushPending(new AbortController().signal);await node.processing.tick();identity(first.id,first.manifest);assert.equal(restarted.pendingStats().pendingRecords,0);
- assert.equal(paths.filter(path=>path.includes('/recovery/')&&path.endsWith('/uploads')).length,recoveryCalls);assert.deepEqual(node.store.db.prepare('SELECT id,state,attempts FROM execution_steps WHERE operation_id=? ORDER BY id').all('file:'+first.id),completed);assert.equal(node.store.db.prepare('SELECT COUNT(*) n FROM file_snapshot_inputs').get()!.n,0);
+ assert.equal(paths.filter(path=>path.includes('/recovery/')&&path.endsWith('/uploads')).length,recoveryCalls);assert.deepEqual(node.store.db.prepare('SELECT id,state,attempts FROM jobs WHERE operation_id=? ORDER BY id').all('file:'+first.id),completed);assert.equal(node.store.db.prepare('SELECT COUNT(*) n FROM file_snapshot_inputs').get()!.n,0);
 });
 
 test('Desktop lost ACK plus missing input reuses the immutable pending version without a second capture',async()=>{

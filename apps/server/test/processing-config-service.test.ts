@@ -173,7 +173,7 @@ test('disabling and re-enabling a workflow lane cannot authorize an old in-fligh
   const id=randomUUID();await f.store.ingest({id,deviceId:'generated',deviceName:'Generated',platform:'macos',capturedAt:'2026-10-14T00:00:00Z',durationMs:0,source:'screen',appId:'generated',appName:'Generated',ocrText:'Generated workflow evidence',privacy:{excluded:false,redacted:false,mode:'local'}});
   const job=f.workflows.enqueue([{name:'one',processor:'generated.revocation',inputs:[id]}]).one,running=f.workflows.tick();await begun;
   await f.service.update('workflows',{extract:{enabled:false}},f.service.revision);await f.service.update('workflows',{extract:{enabled:true}},f.service.revision);release();await running;
-  assert.equal(f.workflows.engine.get(job)?.state,'blocked');assert.deepEqual(JSON.parse(String(f.store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(job)!.json)).outputs,[]);
+  assert.equal(f.workflows.engine.get(job)?.state,'blocked');assert.deepEqual(JSON.parse(String(f.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(job)!.json)).outputs,[]);
 });
 
 test('the real workflow settings HTTP entry point persists YAML and rejects a stale global revision',async t=>{

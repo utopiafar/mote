@@ -32,7 +32,7 @@ test('Material checks actual external owner objects before any installer without
   db.exec('CREATE TABLE asset_references(owner TEXT PRIMARY KEY,hash TEXT NOT NULL)');
   installSchemaPlan(db,[materialSchemaInstallation]);
   assert.ok(exists(db,'material_heads'));assert.ok(exists(db,'material_fts'));assert.ok(exists(db,'material_index_requests'));
-  for(const name of ['settings','memories','execution_steps','material_organizer_inputs','material_memory_requests','material_catalog_generation'])
+  for(const name of ['settings','memories','jobs','material_organizer_inputs','material_memory_requests','material_catalog_generation'])
    assert.equal(exists(db,name),false,`${name} must retain its own activation time`);
  }finally{db.close();}
 });

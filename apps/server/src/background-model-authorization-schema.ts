@@ -11,16 +11,16 @@ export const backgroundModelAuthorizationSchemaInstallation={
   install(db){
     db.exec('CREATE TABLE IF NOT EXISTS background_model_authorization(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL);');
     const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-    if(hasTable('execution_steps')&&hasTable('background_model_step_authority')&&hasTable('background_model_work')){
+    if(hasTable('jobs')&&hasTable('background_model_step_authority')&&hasTable('background_model_work')){
       // Preserve automatic vs. manual classification on pre-upgrade epoch-7 batches
       // so stopAutomatic() and restart recovery keep working after table drop.
-      db.exec(`UPDATE execution_steps
+      db.exec(`UPDATE jobs
         SET input=json_set(input,'$.automatic',
-          CASE WHEN (SELECT json_extract(w.json,'$.kind') FROM background_model_step_authority a JOIN background_model_work w ON w.id=a.work_id WHERE a.step_id=execution_steps.id)='automatic'
+          CASE WHEN (SELECT json_extract(w.json,'$.kind') FROM background_model_step_authority a JOIN background_model_work w ON w.id=a.work_id WHERE a.step_id=jobs.id)='automatic'
           THEN json('true') ELSE json('false') END)
         WHERE kind IN ('batch.item','batch.reduce')
           AND json_extract(input,'$.automatic') IS NULL
-          AND EXISTS(SELECT 1 FROM background_model_step_authority a WHERE a.step_id=execution_steps.id);`);
+          AND EXISTS(SELECT 1 FROM background_model_step_authority a WHERE a.step_id=jobs.id);`);
       // Preserve pre-upgrade owner-renewed automatic memory steps and generic
       // automatic execution steps across upgrade in settings.
       if(hasTable('settings')){
@@ -28,7 +28,7 @@ export const backgroundModelAuthorizationSchemaInstallation={
         let overrides:Record<string,'manual'|'automatic'>={};
         if(typeof raw==='string'){try{const parsed=JSON.parse(raw);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))overrides=parsed;}catch{}}
         const rows=db.prepare(`SELECT e.id,e.kind,e.operation_id,json_extract(w.json,'$.kind') AS work_kind
-          FROM execution_steps e
+          FROM jobs e
           JOIN background_model_step_authority a ON a.step_id=e.id
           JOIN background_model_work w ON w.id=a.work_id
           WHERE e.state IN ('waiting','running','blocked','failed')`).all() as {id:string;kind:string;operation_id:string;work_kind:string}[];

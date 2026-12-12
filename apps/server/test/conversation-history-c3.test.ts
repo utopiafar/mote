@@ -150,13 +150,6 @@ test('queued history reads retain their original lineage and reject changed hist
       const needle=mode==='answer'?'GENERATED_OLD_NEEDLE':mode==='delete'?'GENERATED_LATE_NEEDLE':'GENERATED_WITHDRAW_NEEDLE';
       const response=await fetch(bridge.url+'/conversation_search',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify({query:needle})});
       const value=await response.json() as any;assert.equal(response.status,200,JSON.stringify(value));assert.equal(value.data.items.length,1,JSON.stringify({mode,value,scope:{after:input.after,evidenceIds:input.evidenceIds}}));assert.equal(value.data.items[0].id,target);
-      if(mode==='answer'){
-        const workId=input.traceContext!.operationId!;
-        assert.ok(node.store.db.prepare('SELECT 1 FROM delegation_dependencies WHERE work_id=? AND evidence_id=?').get(workId,evidence),'the existing work receipt is pinned before the model can yield');
-        const saved=node.delegation.journal.payload<{prepared:QueryInput}>(workId);
-        assert.ok(saved.prepared.conversation!.historyContext!.turns.some(turn=>turn.id===target),'the same turn pin survives a resumed fragment');
-        await input.hostControlChannel!.execute('delegation_workspace',{workspaceJson:JSON.stringify({supported:[{statement:'Generated saved historical interpretation',evidenceIds:[evidence]}]})});
-      }
       if(mode!=='answer'){
         if(mode==='delete')node.store.db.prepare('DELETE FROM conversation_turns WHERE id=?').run(target);
         else node.store.invalidateConversationAnswers([withdrawn],true);
@@ -186,7 +179,6 @@ test('queued history reads retain their original lineage and reject changed hist
   assert.ok(saved.result!.evidenceDependencies!.ids.includes(evidence),'on-demand old evidence remains a dependency of the answer');
   node.store.invalidateConversationAnswers([evidence],true);
   assert.equal(node.conversations.get(id).turns.find(turn=>turn.id===first.messageId)!.evidenceDeleted,true);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM delegation_works WHERE id=? AND payload_json IS NOT NULL').get('query:'+first.messageId)!.n,0,'erasure clears the saved workspace as well as the answer');
   new Conversations(node.store).delete(id);id=node.conversations.main().id;
   target=append('GENERATED_LATE_NEEDLE');for(let i=0;i<21;i++)append('Generated later filler '+i);mode='delete';
   const late=await run();if(failure)throw failure;

@@ -143,7 +143,7 @@ export class SourcePipelineRuntime {
       {id:stepId(row.id,row.generation),generation:{slot:'archive-group',version:String(row.generation)}});
   }
   private revoke(id:string){
-    if(this.store.db.prepare("UPDATE execution_steps SET state='stale',fence=NULL,error='superseded',updated_at=? WHERE id=? AND state IN ('waiting','running')").run(Date.now(),id).changes)publishStepOperationChanges(this.store.db,id);
+    if(this.store.db.prepare("UPDATE jobs SET state='stale',fence=NULL,error='superseded',updated_at=? WHERE id=? AND state IN ('waiting','running')").run(Date.now(),id).changes)publishStepOperationChanges(this.store.db,id);
   }
   private validWork(step:ExecutionStep){
     try{

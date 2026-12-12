@@ -21,11 +21,11 @@ export const usageStatisticsSchemaInstallation = {
   owner:'usage-statistics', requires:[],
   prerequisites:[
     {owner:'conversation-turn-storage',objects:[{type:'table',name:'conversation_turns'}]},
-    {owner:'execution',objects:[{type:'table',name:'execution_failures'}]},
+    {owner:'execution',objects:[{type:'table',name:'jobs'}]},
   ],
   install(db) { db.exec(`
     CREATE INDEX IF NOT EXISTS statistics_turn_created ON conversation_turns(json_extract(json,'$.createdAt'),id);
-    CREATE INDEX IF NOT EXISTS statistics_failure_at ON execution_failures(json_extract(json,'$.at'),step_id);
+    CREATE INDEX IF NOT EXISTS statistics_failure_at ON jobs(json_extract(failure_json,'$.at'),id) WHERE failure_json IS NOT NULL;
     CREATE TABLE IF NOT EXISTS usage_tool_coverage(id INTEGER PRIMARY KEY CHECK(id=1),started_at TEXT NOT NULL,missing_since TEXT,missing_until TEXT);
     CREATE TABLE IF NOT EXISTS usage_tool_attempts(
       id TEXT PRIMARY KEY, run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, tool TEXT NOT NULL,
@@ -55,14 +55,15 @@ const visibleCapture = `json_extract(captures.json,'$.source') IN ('screen','ui_
   AND NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=captures.id)`;
 const turnAt = "json_extract(t.json,'$.createdAt')";
 const turnState = "coalesce(json_extract(t.json,'$.status'),'completed')";
-const processingAt = "json_extract(f.json,'$.at')";
-const processingFrom = `FROM execution_failures f JOIN execution_steps e ON e.id=f.step_id
+const processingAt = "json_extract(e.failure_json,'$.at')";
+const processingFrom = `FROM jobs e
   JOIN captures ON captures.id=substr(e.operation_id,7)
-  WHERE e.kind IN ('images.ocr','images.understanding','images.derived')
-  AND json_extract(f.json,'$.state') IN ('failed','waiting')
-  AND json_extract(f.json,'$.category') IN ('permanent','transient')
-  AND coalesce(json_extract(f.json,'$.admissionWaiting'),0)=0
-  AND coalesce(json_extract(f.json,'$.executionStarted'),1)=1`;
+  WHERE e.failure_json IS NOT NULL
+  AND e.kind IN ('images.ocr','images.understanding','images.derived')
+  AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
+  AND json_extract(e.failure_json,'$.category') IN ('permanent','transient')
+  AND coalesce(json_extract(e.failure_json,'$.admissionWaiting'),0)=0
+  AND coalesce(json_extract(e.failure_json,'$.executionStarted'),1)=1`;
 
 function dates({from,to,timeZone}:Range) {
   return dayBuckets(iso(Date.parse(from)-dayMs),iso(Date.parse(to)+2*dayMs),timeZone).filter(day=>day.day>=from&&day.day<=to);
@@ -214,10 +215,10 @@ export class UsageStatistics {
       // A retained failed turn has no persisted link to a later owner resend.
       return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),reason:safeCode(row.reason),retry:'unrecorded'})),limit);
     }
-    const rows=db.prepare(`SELECT f.step_id AS id,${processingAt} AS at,json_extract(f.json,'$.code') AS reason,e.state,e.attempts,
-      json_extract(f.json,'$.attempt') AS failed_attempt ${processingFrom}
-      AND ${processingAt}>=? AND ${processingAt}<? AND (? IS NULL OR ${processingAt}<? OR (${processingAt}=? AND 'processing:' || f.step_id<?))
-      ORDER BY at DESC,f.step_id DESC LIMIT ?`).all(...params);
+    const rows=db.prepare(`SELECT e.id AS id,${processingAt} AS at,json_extract(e.failure_json,'$.code') AS reason,e.state,e.attempts,
+      json_extract(e.failure_json,'$.attempt') AS failed_attempt ${processingFrom}
+      AND ${processingAt}>=? AND ${processingAt}<? AND (? IS NULL OR ${processingAt}<? OR (${processingAt}=? AND 'processing:' || e.id<?))
+      ORDER BY at DESC,e.id DESC LIMIT ?`).all(...params);
     return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),reason:safeCode(row.reason),retry:processingRetry(row)})),limit);
   }
 }

@@ -57,7 +57,7 @@ async function fixture(t:TestContext,providerId:'feishu'|'dingtalk',mode:Mode){
  const consent=await node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers:{authorization:'Bearer '+token},payload:{revision:authorization.authorization.revision,operationId:randomUUID(),action:'on'}});assert.equal(consent.statusCode,200,consent.body);
  await api('PUT','/api/memory-integration-settings',{recipe:{id:'mote.memory-integration',version:'2'}});
  const drainRecordings=async()=>{
-  for(let n=0;n<30;n++){const rows=node.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE ? AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all('recording.'+providerId+'.%',Date.now());if(!rows.length)break;await node.executor.drain(rows.map(row=>String(row.id)));}
+  for(let n=0;n<30;n++){const rows=node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE ? AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all('recording.'+providerId+'.%',Date.now());if(!rows.length)break;await node.executor.drain(rows.map(row=>String(row.id)));}
  };
  await api('POST',`/api/connectors/${providerId}-recordings/connect`);await api('PUT',`/api/connectors/${providerId}-recordings/selection`,{enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-10-01T00:00:00Z',autoSync:false,backupAudio:true});
  await drainRecordings();
@@ -154,5 +154,5 @@ test('an explicitly retried window replaces its one receipt and deleting its lif
  assert.equal(f.receipts().length,1);f.node.lifecycle.retry('consolidation',window.id);await f.node.lifecycle.tick();
  assert.equal(f.calls.filter(call=>call.skill==='memory-integration').length,2);assert.equal(f.receipts().length,1,'attempts do not append unbounded receipt rows');
  const row=f.node.store.db.prepare('SELECT step_id FROM memory_integration_deliveries').get()!;assert.equal(row.step_id,'lifecycle:'+window.id);
- f.node.store.db.prepare('DELETE FROM execution_steps WHERE id=?').run(String(row.step_id));assert.equal(f.receipts().length,0,'receipts share the durable lifecycle step lifetime');
+ f.node.store.db.prepare('DELETE FROM jobs WHERE id=?').run(String(row.step_id));assert.equal(f.receipts().length,0,'receipts share the durable lifecycle step lifetime');
 });

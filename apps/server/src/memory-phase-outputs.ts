@@ -5,11 +5,11 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
-export const memoryPhaseOutputsSchemaInstallation={owner:'memory-phase-outputs',requires:[],prerequisites:[{owner:'memory',objects:[{type:'table',name:'memory_batches'},{type:'table',name:'memory_jobs'},{type:'table',name:'memory_batch_dependencies'}]},{owner:'execution',objects:[{type:'table',name:'execution_steps'}]}],install:memoryPhaseOutputsSchema} as const satisfies SchemaInstallation;
+export const memoryPhaseOutputsSchemaInstallation={owner:'memory-phase-outputs',requires:[],prerequisites:[{owner:'memory',objects:[{type:'table',name:'memory_batches'},{type:'table',name:'memory_jobs'},{type:'table',name:'memory_batch_dependencies'}]},{owner:'execution',objects:[{type:'table',name:'jobs'}]}],install:memoryPhaseOutputsSchema} as const satisfies SchemaInstallation;
 
 function memoryPhaseOutputsSchema(db:DatabaseSync){
   db.exec(`CREATE TABLE IF NOT EXISTS memory_phase_outputs(
-   step_id TEXT PRIMARY KEY REFERENCES execution_steps(id) ON DELETE CASCADE,
+   step_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
    batch_id TEXT NOT NULL REFERENCES memory_batches(id) ON DELETE CASCADE,
    phase TEXT NOT NULL CHECK(phase IN ('extract','review')),input_hash TEXT NOT NULL,
    output_hash TEXT NOT NULL,json TEXT NOT NULL);
@@ -75,7 +75,7 @@ export class MemoryPhaseOutputs {
  }
  retryFailed(batchId:string,ownerAction:boolean,generation:string){
   let extractionFailure:ExecutionFailureReceipt|undefined;
-  for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.generation')=? AND state IN ('failed','blocked')").all(batchId,generation)){
+  for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.generation')=? AND state IN ('failed','blocked')").all(batchId,generation)){
    const id=String(row.id),failure=this.engine.failure(id);
    if(failure?.phase==='extract'&&failure.state==='failed'&&(!extractionFailure||failure.at>extractionFailure.at))extractionFailure=failure;
    this.engine.retry(id,ownerAction);
@@ -85,7 +85,7 @@ export class MemoryPhaseOutputs {
  /** A successful model transport can explicitly report incomplete evaluation.
   * An owner retry must re-review it, never replay that saved verdict forever. */
  retryReview(batchId:string,ownerAction:boolean){
-  for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')='review' AND state IN ('succeeded','failed','blocked')").all(batchId)){
+  for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')='review' AND state IN ('succeeded','failed','blocked')").all(batchId)){
    this.store.db.prepare('DELETE FROM memory_phase_outputs WHERE step_id=?').run(row.id);this.engine.retry(String(row.id),ownerAction);
   }
  }

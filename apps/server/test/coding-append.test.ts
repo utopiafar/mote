@@ -334,7 +334,7 @@ test('a paused archive source completes already accepted work without changing i
   sources.update('coding',{enabled:false});
   await runtime.tick();
   assert.equal(materials.list({query:'Generated Coding event 0'}).items.length,1);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='source.archive-group' AND state='succeeded'").get()!.n,1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='source.archive-group' AND state='succeeded'").get()!.n,1);
   await assert.rejects(sources.upsert('coding',event(1)),/paused/i);
   sources.update('coding',{enabled:true});
   await runtime.tick();

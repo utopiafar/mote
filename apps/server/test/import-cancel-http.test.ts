@@ -77,11 +77,11 @@ test('owner cancellation aborts import parsing, fences late results, survives re
  await setTimeout(3100);assert.equal(node.importServices.importTasks.has(id),false,'logical task is settled while physical parser is still held');
  const delayed=await node.app.inject({method:'POST',url:`/api/imports/${id}/retry`,headers});assert.equal(delayed.statusCode,409);assert.equal(delayed.json().error,'import_stopping');assert.equal((await get(id)).status,'cancelled');assert.equal(calls,1);
  await assert.rejects(node.imports.retry(id),{statusCode:409});assert.equal((await get(id)).status,'cancelled');
- release();await node.featureServices.executor.drain(node.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'imports.%'").all().map(row=>String(row.id)));
+ release();await node.featureServices.executor.drain(node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'imports.%'").all().map(row=>String(row.id)));
  for(let i=0;i<100&&node.imports.hasActiveWorker(id);i++)await setTimeout(10);assert.equal(node.imports.hasActiveWorker(id),false);
  assert.equal((await get(id)).status,'cancelled');assert.equal((await get(id)).preview,undefined);assert.equal(node.store.list().items.length,0);
  const file=cancelled.json().files[0];assert.equal(node.archivedFiles.read(file.id).toString(),'Generated original');
- await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();await node.featureServices.executor.tick();await node.featureServices.executor.drain(node.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'imports.%'").all().map(row=>String(row.id)));
+ await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();await node.featureServices.executor.tick();await node.featureServices.executor.drain(node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'imports.%'").all().map(row=>String(row.id)));
  assert.equal((await get(id)).status,'cancelled');assert.equal(calls,1);
  const retried=await node.app.inject({method:'POST',url:`/api/imports/${id}/retry`,headers});assert.equal(retried.statusCode,202);await wait(id,'awaiting_confirmation');assert.equal(calls,2);
  const previewCancel=await node.app.inject({method:'POST',url:`/api/imports/${id}/cancel`,headers});assert.equal(previewCancel.statusCode,409);assert.equal((await get(id)).status,'awaiting_confirmation');

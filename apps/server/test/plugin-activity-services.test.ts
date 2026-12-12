@@ -68,7 +68,7 @@ test('the activity projection reads the exact operation, attempt and usage recei
   const operationId='workflow:generated-operation',stepId=f.engine.enqueue(operationId,'fixture.processing',{jobId:'generated-job'});
   await f.engine.drain([stepId]);
   assert.equal(f.engine.get(stepId)!.attempts,1);
-  f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(stepId);
+  f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(stepId);
   await f.engine.drain([stepId]);
   const step=f.engine.get(stepId)!;
   assert.equal(step.state,'succeeded');assert.equal(step.attempts,2);

@@ -83,8 +83,8 @@ test('an explicitly retried import reports queued while another import is using 
  const target=await create('generated-target');await node.importServices.importTasks.get(target);assert.equal(node.imports.get(target).status,'failed');
  const occupying=await create('generated-blocker');await blockerStarted;
  const retry=await node.app.inject({method:'POST',url:`/api/imports/${target}/retry`,headers});assert.equal(retry.statusCode,202);
- const deadline=Date.now()+5000;while(Date.now()<deadline){const step=node.store.db.prepare("SELECT state FROM execution_steps WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);if(step?.state==='waiting')break;await setTimeout(10);}
- const step=node.store.db.prepare("SELECT state FROM execution_steps WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);
+ const deadline=Date.now()+5000;while(Date.now()<deadline){const step=node.store.db.prepare("SELECT state FROM jobs WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);if(step?.state==='waiting')break;await setTimeout(10);}
+ const step=node.store.db.prepare("SELECT state FROM jobs WHERE kind='imports.prepare' AND json_extract(input,'$.jobId')=?").get(target);
  assert.equal(step?.state,'waiting');const queued=node.imports.get(target);
  assert.equal(queued.status,'queued');assert.equal(queued.processingStatus,'archived');assert.equal(queued.error,undefined);
  release();await Promise.all([node.importServices.importTasks.get(occupying),node.importServices.importTasks.get(target)]);
