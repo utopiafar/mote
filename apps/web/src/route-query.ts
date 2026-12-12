@@ -19,7 +19,7 @@ export function validatedReturnTarget(candidate:string|null|undefined,pages:read
  const page=pages.find(entry=>(entry.route??entry.id)===route||entry.aliases?.includes(route));
  if(!page)return;
  const query=new URLSearchParams(queryText);
- const allowed=new Set(['origin','view','evidence','source','sourceId','kind','type','device','after','before','search','asOf','category','setup','provider','tab','work','question','insight','query','cursor','memory','selected','memoryCursor','history','deviceId','recordingTool','prepare']);
+ const allowed=new Set(['origin','view','evidence','source','sourceId','kind','type','device','after','before','search','asOf','category','setup','provider','tab','package','work','question','insight','query','cursor','memory','selected','memoryCursor','history','deviceId','recordingTool','prepare']);
  for(const [key,value] of query){
   if(!allowed.has(key)||query.getAll(key).length!==1)return;
   if(key==='selected'&&page.id!=='archive')return;
@@ -35,6 +35,7 @@ export function validatedReturnTarget(candidate:string|null|undefined,pages:read
   if(key==='recordingTool'){const reference=parseEvidenceRef(query.get('evidence')??'');if(page.id!=='archive'||reference?.kind!=='capture'||!recordingToolFromHash(candidate,reference.id))return;}
   if(key==='prepare'&&(page.id!=='settings'||!preparationTargetFromHash(candidate,query.get('category') as 'images'|'audio'|'documents')))return;
   if(key==='tab'&&!((page.id==='extensions'&&['installed','discover','memory'].includes(value))||(page.id==='agentView'&&value==='input')))return;
+  if(key==='package'&&page.id!=='extensions')return;
   if(key==='setup'&&(page.id!=='sources'||!['gmail','google','mcp','reference'].includes(value)))return;
   if(key==='provider'&&page.id!=='recordings')return;
   if(key==='work'&&page.id!=='activity')return;

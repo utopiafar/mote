@@ -15,9 +15,9 @@ export interface CliRuntimeActivationInput {
 export interface ActiveCliRuntime {
   readonly instanceId: string;
   readonly packageId: string;
-  readonly name: string;
+  name: string;
   readonly driver: CliRuntimeDriver;
-  readonly configuration: Readonly<Record<string, string | number | boolean>>;
+  configuration: Readonly<Record<string, string | number | boolean>>;
   readonly binding: CliRuntimeBinding;
   readonly gate: LaneConcurrencyGate;
   readonly controller: AbortController;
@@ -34,10 +34,19 @@ export type PluginCliRuntimeHost = {
   close(): Promise<void>;
 };
 
-const DEFAULT_CLI_CONCURRENCY = 2;
-const MAX_CLI_CONCURRENCY = 16;
+export const DEFAULT_CLI_CONCURRENCY = 2;
+export const MAX_CLI_CONCURRENCY = 16;
 const PROBE_TIMEOUT_MS = 15_000;
 const CATALOG_TIMEOUT_MS = 20_000;
+
+function nonConcurrencyConfiguration(configuration: Record<string, string | number | boolean>): Record<string, string | number | boolean> {
+  const normalized: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(configuration)) {
+    if (key === 'maxConcurrency' || value === '') continue;
+    normalized[key] = value;
+  }
+  return normalized;
+}
 
 function parseConcurrency(configuration: Record<string, string | number | boolean>): number {
   const raw = configuration.maxConcurrency;
@@ -92,11 +101,18 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
       existing &&
       !existing.controller.signal.aborted &&
       existing.packageId === input.packageId &&
-      existing.name === input.name &&
-      existing.driver.id === input.driver.id &&
-      isDeepStrictEqual(existing.configuration, input.configuration)
+      existing.driver.id === input.driver.id
     ) {
-      return;
+      if (existing.name === input.name && isDeepStrictEqual(existing.configuration, input.configuration)) {
+        return;
+      }
+      if (isDeepStrictEqual(nonConcurrencyConfiguration(existing.configuration), nonConcurrencyConfiguration(input.configuration))) {
+        existing.gate.configure(parseConcurrency(input.configuration));
+        existing.name = input.name;
+        existing.configuration = Object.freeze({...input.configuration});
+        this.notify();
+        return;
+      }
     }
     await this.deactivate(instanceId);
     const controller = new AbortController();

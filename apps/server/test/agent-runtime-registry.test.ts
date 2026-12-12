@@ -244,8 +244,21 @@ test('CliRuntimeHost respects maxConcurrency up to 16 and clamps higher values',
     buildInvocation(req) { return { command: process.execPath, args: ['-e', ''], cwd: req.cwd }; },
     parseStdoutLine() { return undefined; },
   });
-  await cliHost.activate('inst-8', { packageId: 'mote.test.cli', name: 'Cap 8', driver, configuration: { maxConcurrency: 8 } });
+  await cliHost.activate('inst-8', { packageId: 'mote.test.cli', name: 'Cap 8', driver, configuration: { executable: '/bin/cli', maxConcurrency: 8 } });
+  const initialBinding = cliHost.resolve('inst-8')!.binding;
   assert.equal(cliHost.resolve('inst-8')?.gate.snapshot().limit, 8);
+
+  // Hot-updating maxConcurrency or name keeps the active binding alive without aborting in-flight work.
+  await cliHost.activate('inst-8', { packageId: 'mote.test.cli', name: 'Cap 16', driver, configuration: { executable: '/bin/cli', maxConcurrency: 16 } });
+  assert.equal(cliHost.resolve('inst-8')?.gate.snapshot().limit, 16);
+  assert.equal(initialBinding.signal.aborted, false);
+  assert.doesNotThrow(() => initialBinding.assertCurrent());
+  assert.equal(cliHost.listActive().find(item => item.instanceId === 'inst-8')?.name, 'Cap 16');
+
+  // Changing executable still fences the previous binding cleanly.
+  await cliHost.activate('inst-8', { packageId: 'mote.test.cli', name: 'Cap 16', driver, configuration: { executable: '/bin/other-cli', maxConcurrency: 16 } });
+  assert.equal(initialBinding.signal.aborted, true);
+
   await cliHost.activate('inst-24', { packageId: 'mote.test.cli', name: 'Cap 24', driver, configuration: { maxConcurrency: 24 } });
   assert.equal(cliHost.resolve('inst-24')?.gate.snapshot().limit, 16);
 });

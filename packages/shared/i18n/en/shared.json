@@ -1250,5 +1250,6 @@
   "关键进展": "Milestone",
   "搜索点子": "Search ideas",
   "去聊": "Chat",
-  "重新整理": "Reorganize"
+  "重新整理": "Reorganize",
+  "最大并发 {0}": "Max concurrency {0}"
 }

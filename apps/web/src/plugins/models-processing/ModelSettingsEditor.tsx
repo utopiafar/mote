@@ -2,6 +2,7 @@ import {invalidateConfiguration} from '../../configuration-cache';
 import { readResource, resources } from '../../resource-cache';
 import { useUnsavedChanges } from '../../unsaved';
 import { moteText, getLocale } from '@mote/shared/i18n';
+import { pageHash } from '@mote/shared';
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ExternalLink, KeyRound, LoaderCircle, RotateCcw, Save, SlidersHorizontal, TestTube2 } from 'lucide-react';
 import { DEFAULT_MODEL_MAX_TOKENS, isLocalCliProtocol, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
@@ -256,7 +257,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
                 const instanceId = e.target.value;
                 const runtime = cliRuntimes.find(item => item.instanceId === instanceId);
                 change({ pluginInstanceId: instanceId, ...(runtime?.defaultModel && !draft.model ? { model: runtime.defaultModel } : {}) });
-            }}>{!cliRuntimes.length && <option value="">{moteText("暂无已启用的 CLI 插件")}</option>}{draft.pluginInstanceId && !cliRuntimes.some(item => item.instanceId === draft.pluginInstanceId) && <option value={draft.pluginInstanceId}>{draft.pluginInstanceId} · {moteText("未启用")}</option>}{cliRuntimes.map(runtime => <option key={runtime.instanceId} value={runtime.instanceId}>{runtime.name}</option>)}</select><small>{cliRuntimes.length ? moteText("使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。") : moteText("先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。")}</small></label>}
+            }}>{!cliRuntimes.length && <option value="">{moteText("暂无已启用的 CLI 插件")}</option>}{draft.pluginInstanceId && !cliRuntimes.some(item => item.instanceId === draft.pluginInstanceId) && <option value={draft.pluginInstanceId}>{draft.pluginInstanceId} · {moteText("未启用")}</option>}{cliRuntimes.map(runtime => <option key={runtime.instanceId} value={runtime.instanceId}>{runtime.name}</option>)}</select><small>{cliRuntimes.length ? moteText("使用插件中心已启用的本机 CLI 实例；停用后该连接会暂停可用。") : moteText("先在插件中心安装、核验并启用本机 CLI 插件，再回来选择连接与模型。")}{selectedCliRuntime && <> · <a className="text-button" href={pageHash('skills', {tab: 'installed', package: selectedCliRuntime.packageId})}>{moteText('配置插件并发与参数')}</a></>}</small></label>}
 
 
 

@@ -219,6 +219,9 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
                 val target = ui.card(card); ui.text(instance.name, NativeFontRole.SECTION, target)
                 ui.text(instance.scope + " · " + MoteI18n.text("配置版本 {0}", instance.revision), parent = target)
                 ui.text((if (instance.desired) MoteI18n.text("已选择启用") else MoteI18n.text("已选择停用")) + " · " + state(instance.observed), parent = target)
+                if (instance.configuration.has("maxConcurrency")) {
+                    ui.text(MoteI18n.text("最大并发 {0}", instance.configuration.opt("maxConcurrency") ?: ""), NativeFontRole.META, target)
+                }
                 capabilities(instance.capabilities, target); instance.issues.forEach { ui.text(it, parent = target) }
                 if ("configure" in instance.allowedActions) ui.button(MoteI18n.text("配置"), parent = target) { configuration(item, instance) }
                 // The instance command surface is delegated to the
@@ -305,7 +308,7 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
                 "text", "secret-reference", "number" -> {
                     val input = ui.field(field.label, if (initial.has(field.id)) initial.opt(field.id)?.toString().orEmpty() else "")
                     if (field.type == "number") input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
-                    reads[field.id] = { val text = input.text.toString(); if (field.type == "number" && text.isNotBlank()) text.toDoubleOrNull() ?: text else text }
+                    reads[field.id] = { val text = input.text.toString(); if (field.type == "number" && text.isNotBlank()) text.toLongOrNull() ?: text.toDoubleOrNull() ?: text else text }
                     if (field.type == "secret-reference") ui.text(MoteI18n.text("仅填写服务器保存的凭据引用，不填写凭据本身。") + if (instance?.secretStatus?.optBoolean(field.id) == true) " " + MoteI18n.text("服务器已配置凭据。") else "", NativeFontRole.META)
                 }
                 else -> ui.text(MoteI18n.text("此配置字段暂不支持：{0}", field.label))

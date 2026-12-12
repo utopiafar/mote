@@ -16,16 +16,20 @@ export function PluginConfiguration({api,item,instance,busy,onSave,guided=false}
  const models=useResource<ModelSettingsView>(api,fields.some(field=>field.type==='model-profile')?'/api/model-settings':null);
  function fieldControl(field:PluginConfigurationField){
   const value=values[field.id];
-  const update=(next:string|number|boolean)=>setValues(current=>({...current,[field.id]:next}));
+  const update=(next:string|number|boolean|undefined)=>setValues(current=>{
+   if(next===undefined){const copy={...current};delete copy[field.id];return copy;}
+   return {...current,[field.id]:next};
+  });
   if(field.type==='boolean')return <input type="checkbox" checked={value===true} onChange={event=>update(event.target.checked)} disabled={busy}/>;
   if(field.type==='select'||field.type==='model-profile'){
    const options=field.type==='model-profile'?(models.data?.profiles.map(profile=>({value:profile.id,label:profile.name}))??[]):field.options??[];
    return <select value={typeof value==='string'?value:''} required={field.required} disabled={busy||Boolean(field.type==='model-profile'&&models.loading)} onChange={event=>update(event.target.value)}><option value="">{moteText('选择')}</option>{options.map(option=><option key={option.value} value={option.value}>{option.label}</option>)}</select>;
   }
-  return <input type={field.type==='number'?'number':'text'} value={typeof value==='boolean'?'':value??''} required={field.required} disabled={busy} autoComplete="off" onChange={event=>update(field.type==='number'&&event.target.value!==''?Number(event.target.value):event.target.value)}/>;
+  return <input type={field.type==='number'?'number':'text'} min={field.type==='number'?field.min:undefined} max={field.type==='number'?field.max:undefined} step={field.type==='number'?field.step:undefined} value={typeof value==='boolean'?'':value??''} required={field.required} disabled={busy} autoComplete="off" onChange={event=>update(field.type==='number'?(event.target.value===''?undefined:Number(event.target.value)):event.target.value)}/>;
  }
+ const liveCliInstance=Boolean(instance?.desired&&instance.capabilities.some(cap=>cap.id.startsWith('agent.runtime')));
  return <form onSubmit={event=>{event.preventDefault();if(name.trim()&&scope.trim()&&configurationValid(fields,values))onSave({name:name.trim(),scope:scope.trim(),configuration:values});}}>
-  <p>{item.runtime==='worker'?moteText(guided?'保存仅写入配置。核验、启用和切换须另行操作。':'配置实例和资料范围后启用。当前记忆方案保留。'):moteText('保存后核验并启用。来源范围到数据来源管理。')}</p>
+  <p>{item.runtime==='worker'?moteText(guided?'保存仅写入配置。核验、启用和切换须另行操作。':'配置实例和资料范围后启用。当前记忆方案保留。'):liveCliInstance?moteText('仅修改名称或最大并发数将立即生效，不打断运行中的任务；若更改路径或配置目录，保存后需重新核验并启用。'):moteText('保存后核验并启用。来源范围到数据来源管理。')}</p>
   <div className="plugin-fields">{!guided&&<><label className="preference-field">{moteText('实例名称')}<input value={name} required maxLength={100} disabled={busy} onChange={event=>setName(event.target.value)}/></label><label className="preference-field">{moteText('资料范围')}<input value={scope} required disabled={busy} onChange={event=>setScope(event.target.value)}/><small>{moteText('由中央核验授权范围；填写范围不会授予新的数据权限。')}</small></label></>}
    {fields.map(field=><label className="preference-field" key={field.id}>{field.label}{fieldControl(field)}{field.description&&<small>{field.description}</small>}{field.type==='secret-reference'&&<small>{moteText('仅填写服务器保存的凭据引用，不填写凭据本身。')}{instance?.secretStatus[field.id]?' '+moteText('服务器已配置凭据。'):''}</small>}</label>)}
   </div>

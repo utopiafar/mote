@@ -75,6 +75,13 @@ function generatedApi(initial=state()){
    initial.plugins.revision++;
    return structuredClone(instance);
   }
+  if(path.startsWith('/api/plugin-instances/')&&method==='PATCH'){
+   const instance=initial.plugins.instances.find(value=>path.endsWith('/'+encodeURIComponent(value.id)))!;
+   assert.equal(body.expectedRevision,instance.revision);assert.equal(typeof body.operationId,'string');
+   instance.revision++;instance.name=body.name;instance.scope=body.scope;instance.configuration={...body.configuration};
+   initial.plugins.revision++;
+   return structuredClone(instance);
+  }
   if(path.startsWith('/api/plugin-builds/')){
    const build=initial.builds.find(value=>path.endsWith(encodeURIComponent(value.id)))!;
    assert.equal(body.expectedRevision,build.revision);
@@ -272,4 +279,65 @@ test('failed replacement keeps installed rollback build visible and draining pre
  const mounted2=await mount(t,f2.api);
  const drainingRows=[...mounted2.element.querySelectorAll<HTMLElement>('.skills-row')].filter(item=>item.textContent?.includes('本机 Qoder CLI'));
  assert.equal(drainingRows.length,2,'a draining predecessor stays visible alongside the active replacement');
+});
+
+test('SkillsPage exposes direct plugin settings entry to adjust enabled CLI maxConcurrency',async t=>{
+ const qoderPkg:PluginPackageView={
+  id:'mote.official.qoder-cli@deadbeef',name:'本机 Qoder CLI',version:'0.1.0',
+  source:{repository:'mote/official-qoder-cli',tag:'v0.1.0',commit:'d'.repeat(40),digest:'e'.repeat(64)},
+  runtime:'service',state:'installed',desired:true,observed:'installed',issues:[],instanceIds:['qoder-inst-1'],allowedActions:['configure'],
+  configurationSchema:[
+   {id:'executable',label:'qodercli 路径',type:'text',required:false},
+   {id:'maxConcurrency',label:'最大并发数',type:'number',required:false,min:1,max:16,step:1,description:'同时运行的 qodercli 任务上限（1–16，默认 2）'},
+  ],
+ };
+ const qoderInst:PluginInstanceView={
+  id:'qoder-inst-1',packageId:qoderPkg.id,name:'本机 Qoder CLI',revision:5,scope:'default',
+  configurationSchema:qoderPkg.configurationSchema!,configuration:{executable:'/usr/local/bin/qodercli',maxConcurrency:8},secretStatus:{},
+  capabilities:[{id:'agent.runtime',state:'verified'}],desired:true,observed:'ready',issues:[],allowedActions:['configure','disable'],
+ };
+ const fixture=generatedApi();
+ fixture.initial.plugins.packages=[qoderPkg];
+ fixture.initial.plugins.instances=[qoderInst];
+ const {element}=await mount(t,fixture.api);
+ const qoderRow=row(element,'package:'+qoderPkg.id);
+ assert.match(qoderRow.textContent!,/最大并发 8/);
+ const settingsBtn=control(qoderRow,'设置');
+ await act(async()=>{settingsBtn.click();await tick();});
+
+ const dialog=element.querySelector<HTMLElement>('[role="dialog"]')!;
+ assert.ok(dialog,'clicking settings opens configuration modal');
+ assert.match(dialog.textContent!,/仅修改名称或最大并发数将立即生效/);
+ const numberInput=dialog.querySelector<HTMLInputElement>('input[type="number"]')!;
+ assert.equal(numberInput.value,'8');
+ assert.equal(numberInput.min,'1');
+ assert.equal(numberInput.max,'16');
+
+ const setter=Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value')!.set!;
+ const saveBtn=control(dialog,'保存配置');
+ // Out-of-range value disables save button.
+ await act(async()=>{
+  setter.call(numberInput,'20');
+  numberInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  numberInput.dispatchEvent(new dom.window.Event('change',{bubbles:true}));
+  await tick();
+ });
+ assert.equal(saveBtn.disabled,true,'concurrency above 16 must disable save');
+
+ // Valid value 16 saves via PATCH and updates row display.
+ await act(async()=>{
+  setter.call(numberInput,'16');
+  numberInput.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  numberInput.dispatchEvent(new dom.window.Event('change',{bubbles:true}));
+  await tick();
+ });
+ assert.equal(saveBtn.disabled,false);
+ await act(async()=>{saveBtn.click();await tick();await tick();});
+
+ const patch=fixture.writes.find(w=>w.method==='PATCH'&&w.path==='/api/plugin-instances/qoder-inst-1');
+ assert.ok(patch,'sends PATCH /api/plugin-instances/:id');
+ assert.equal(patch.body.expectedRevision,5);
+ assert.equal(patch.body.configuration.maxConcurrency,16);
+ assert.equal(element.querySelector('[role="dialog"]'),null,'dialog closes after save');
+ assert.match(row(element,'package:'+qoderPkg.id).textContent!,/最大并发 16/);
 });

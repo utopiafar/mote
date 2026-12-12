@@ -48,7 +48,13 @@ export function configurationValid(fields:PluginConfigurationField[],values:Reco
   const value=values[field.id];
   if(field.required&&(value===undefined||value===''))return false;
   if(value===undefined||value==='')return true;
-  if(field.type==='number')return typeof value==='number'&&Number.isFinite(value);
+  if(field.type==='number'){
+   if(typeof value!=='number'||!Number.isFinite(value))return false;
+   if(field.min!==undefined&&value<field.min)return false;
+   if(field.max!==undefined&&value>field.max)return false;
+   if(field.step===1&&!Number.isInteger(value))return false;
+   return true;
+  }
   if(field.type==='boolean')return typeof value==='boolean';
   if(typeof value!=='string')return false;
   return field.type!=='select'||Boolean(field.options?.some(option=>option.value===value));

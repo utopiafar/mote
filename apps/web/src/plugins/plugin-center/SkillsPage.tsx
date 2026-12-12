@@ -1,20 +1,23 @@
-import {useEffect,useState} from 'react';
-import {Package,Plug,Plus,RefreshCw,Search} from 'lucide-react';
+import {useEffect,useRef,useState} from 'react';
+import {Package,Plug,Plus,RefreshCw,Search,Settings2,X} from 'lucide-react';
 import {moteText} from '@mote/shared/i18n';
-import {pageHash,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type ServerConfiguration} from '@mote/shared';
+import {pageHash,type PluginBuildView,type PluginCenterView,type PluginInstanceView,type PluginPackageView,type ServerConfiguration} from '@mote/shared';
 import {errorMessage,type Api} from '../../api';
+import {containDialogFocus} from '../../dialog-focus';
 import {webFeatures} from '../../features/registry';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
+import {confirmNavigation} from '../../unsaved';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
 import {pinnedPageIds,savePinnedPages,type PinnablePage} from './pinned-pages';
+import {PluginConfiguration} from './PluginConfiguration';
 
 export type SkillsPageProps={api:Api;pages?:readonly PinnablePage[]};
 
 type SkillRow={
   key:string;name:string;enabled:boolean;failed:boolean;
-  contributions:string[];pages:readonly PinnablePage[];instance?:PluginInstanceView;build?:PluginBuildView;
+  contributions:string[];pages:readonly PinnablePage[];pkg?:PluginPackageView;instance?:PluginInstanceView;build?:PluginBuildView;
 };
 
 const TRANSITIONING_INSTANCE_STATES=new Set(['checking','starting','draining','stopping','installing','queued']);
@@ -52,7 +55,10 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   const pluginResource=useResource<PluginCenterView>(api,'/api/plugins',pollMs),buildResource=useResource<PluginBuildView[]>(api,'/api/plugin-builds',pollMs);
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
   useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration']);
-  const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState('');
+  const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState('');
+  const [configureDialog,setConfigureDialog]=useState<{pkg:PluginPackageView;instance:PluginInstanceView}>();
+  const dialogRef=useRef<HTMLElement>(null),openerRef=useRef<HTMLElement|null>(null);
+  useEffect(()=>configureDialog&&dialogRef.current?containDialogFocus(dialogRef.current,openerRef.current):undefined,[configureDialog]);
   const view=pluginResource.data,builds=buildResource.data??[],pinned=pinnedPageIds(configuration.data);
   const transitioning=Boolean(
     busy||
@@ -64,14 +70,34 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   /** A page contribution keeps its declaring package ID even when an external
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);
-  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances'));
+  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings'));
 
-  async function command(key:string,path:string,init:RequestInit,after:()=>void){
+  async function command(key:string,path:string,init:RequestInit,after:()=>void,onSuccess?:()=>void){
     if(busy)return;
-    setBusy(key);setError('');
-    try{await api.request(path,init);after();}
+    setBusy(key);setError('');setNotice('');
+    try{await api.request(path,init);after();onSuccess?.();}
     catch(cause){setError(errorMessage(cause));after();}
     finally{setBusy('');}
+  }
+  function openConfigure(pkg:PluginPackageView,instance:PluginInstanceView,trigger?:HTMLElement){
+    if(!confirmNavigation())return;
+    openerRef.current=trigger??document.activeElement as HTMLElement;
+    setError('');setNotice('');
+    setConfigureDialog({pkg,instance});
+  }
+  function closeConfigure(){
+    if(!busy&&confirmNavigation())setConfigureDialog(undefined);
+  }
+  function saveConfigure(body:Record<string,unknown>){
+    if(!configureDialog)return;
+    const latest=view?.instances.find(item=>item.id===configureDialog.instance.id)??configureDialog.instance;
+    void command(
+      'configure:'+latest.id,
+      '/api/plugin-instances/'+encodeURIComponent(latest.id),
+      {method:'PATCH',body:JSON.stringify({...body,expectedRevision:latest.revision,operationId:crypto.randomUUID()})},
+      refreshPlugins,
+      ()=>{setConfigureDialog(undefined);setNotice(moteText('配置已保存。'));},
+    );
   }
   function toggleBuild(build:PluginBuildView){
     const selection=build.desired?null:{packageId:build.packageId,version:build.version||'1',configurationRevision:0};
@@ -119,10 +145,11 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
       const packagePages=contributedPages(pkg.id),connectors=(view?.sourceContributions??[]).filter(entry=>entry.packageId===pkg.id);
       const capabilities=instances.flatMap(entry=>entry.capabilities.map(capability=>capability.id));
       const contributions=contributionLabels(connectors.length,packagePages.length,capabilities,true);
+      if(typeof instance?.configuration.maxConcurrency==='number')contributions.push(moteText('最大并发 {0}',instance.configuration.maxConcurrency));
       if(tags[index])contributions.push(tags[index]!);
       return {key:'package:'+pkg.id,name:pkg.name,
         enabled:instance?instance.desired:false,failed:pkg.state==='failed',
-        contributions,pages:packagePages,instance};
+        contributions,pages:packagePages,pkg,instance};
     });
   });
   const buildRows:SkillRow[]=builds.filter(build=>!build.retired&&build.runtime==='host'&&Boolean(build.allowedActions?.includes('disable'))).map(build=>{
@@ -141,6 +168,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     <div className="page-heading split-heading"><div><h1>{moteText('插件与扩展')}</h1></div><button className="button subtle" onClick={()=>{window.location.hash=pageHash('skills',{tab:'discover'});}}><Plus size={16}/>{moteText('添加')}</button></div>
     <label className="skills-search"><Search size={16} aria-hidden="true"/><input aria-label={moteText('搜索插件与扩展')} placeholder={moteText('搜索插件与扩展')} value={query} onChange={event=>setQuery(event.target.value)}/></label>
     {error&&<p className="notice error" role="alert">{error}</p>}
+    {notice&&<p className="notice" role="status">{notice}</p>}
     <section className="skills-panel" aria-label={moteText('插件与能力')}>
       <div className="skills-panel-head"><h2>{moteText('插件与能力')}</h2><div className="skills-panel-links"><a className="text-button" href={pageHash('connections')}>{moteText('连接')}</a><a className="text-button" href={pageHash('skills',{tab:'installed'})}>{moteText('已安装插件')}</a></div></div>
       {pluginResource.error!==undefined&&<p className="notice error" role="alert">{errorMessage(pluginResource.error)}<button className="text-button" onClick={pluginResource.refresh}>{moteText('重试')}</button></p>}
@@ -161,11 +189,27 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
           </div>
           <div className="skills-row-actions">
             {row.failed&&<button className="text-button" disabled={Boolean(busy)} onClick={row.build?()=>retryBuild(row.build!):retryPackage}><RefreshCw size={14}/>{moteText('重试')}</button>}
+            {row.pkg&&row.instance&&row.instance.allowedActions.includes('configure')
+              ? <button type="button" className="button subtle skills-configure-button" aria-label={row.name+' · '+moteText('设置')} disabled={Boolean(busy)} onClick={event=>openConfigure(row.pkg!,row.instance!,event.currentTarget)}><Settings2 size={14} aria-hidden="true"/>{moteText('设置')}</button>
+              : row.pkg&&(row.pkg.configurationSchema?.length||row.instance?.configurationSchema?.length)
+                ? <a className="text-button" href={pageHash('skills',{tab:'installed',package:row.pkg.id})}>{moteText('设置')}</a>
+                : null}
             {action&&<button type="button" role="switch" className="skills-switch" aria-checked={row.enabled} aria-label={row.name} disabled={busy===('build:'+row.build?.id)||busy===('instance:'+row.instance?.id)||!allowed} onClick={()=>row.build?toggleBuild(row.build!):toggleInstance(row.instance!)}/>}
           </div>
         </article>;
       })}</div>
     </section>
+    {configureDialog&&(()=>{
+      const latest=view?.instances.find(item=>item.id===configureDialog.instance.id);
+      return <div className="modal-backdrop plugin-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget&&!busy)closeConfigure();}} onKeyDown={event=>{if(event.key==='Escape'&&!busy){event.stopPropagation();closeConfigure();}}}>
+        <section className="modal plugin-modal" role="dialog" aria-modal="true" aria-label={configureDialog.pkg.name+' · '+moteText('配置实例')} ref={dialogRef}>
+          <div className="section-heading"><h2>{configureDialog.pkg.name}</h2><button className="icon-button" aria-label={moteText('关闭详情')} disabled={Boolean(busy)} onClick={closeConfigure}><X size={20}/></button></div>
+          {error&&<p className="notice error" role="alert">{error}</p>}
+          {latest&&latest.revision!==configureDialog.instance.revision&&<p className="notice">{moteText('配置已被其他会话更新；当前草稿尚未覆盖服务器。')}<button className="text-button" disabled={Boolean(busy)} onClick={()=>{if(confirmNavigation())setConfigureDialog({...configureDialog,instance:latest});}}>{moteText('重新读取配置并丢弃草稿')}</button></p>}
+          <PluginConfiguration key={configureDialog.instance.id+':'+configureDialog.instance.revision} api={api} item={configureDialog.pkg} instance={configureDialog.instance} busy={Boolean(busy)} onSave={saveConfigure}/>
+        </section>
+      </div>;
+    })()}
   </div>;
 }
 
@@ -184,6 +228,7 @@ const skillsStyles=`
 .skills-row-main strong {display:block;font-size:var(--mote-font-body);overflow-wrap:anywhere;}
 .skills-row-main small {display:block;margin-top:4px;color:var(--mote-muted);font-size:var(--mote-font-meta);line-height:1.6;}
 .skills-row-actions {display:flex;align-items:center;gap:12px;}
+.skills-configure-button {display:inline-flex;align-items:center;gap:5px;padding:6px 10px;font-size:var(--mote-font-meta);}
 .skills-pins {display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:7px;font-size:var(--mote-font-meta);}
 .skills-pin {display:inline-flex;align-items:center;gap:8px;color:var(--mote-muted);}
 .skills-switch {position:relative;flex:none;width:44px;height:26px;padding:0;border:0;border-radius:999px;background:var(--mote-hair);cursor:pointer;}

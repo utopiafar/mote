@@ -470,6 +470,82 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   const runtimeAfterRestart = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
   assert.equal(runtimeAfterRestart.json.features.memory.configured, true);
 
+  // 7b. Enabled Qoder CLI exposes 'configure' with 1-16 bounds, supports hot maxConcurrency updates
+  // without dropping readiness, rejects out-of-range concurrency, and safely deactivates if executable changes.
+  const enabledPlugins = await api<{instances: {id: string; revision: number; desired: boolean; observed: string; allowedActions: string[]; configuration: Record<string, unknown>; configurationSchema: {id: string; min?: number; max?: number; step?: number}[]}[]}>('GET', '/api/plugins');
+  const liveInst = enabledPlugins.json.instances.find(i => i.id === readyInst.id)!;
+  assert.equal(liveInst.desired, true);
+  assert.equal(liveInst.observed, 'ready');
+  assert.ok(liveInst.allowedActions.includes('configure'), 'enabled CLI runtime should expose configure action');
+  assert.ok(liveInst.allowedActions.includes('disable'));
+  const concurrencyField = liveInst.configurationSchema.find(field => field.id === 'maxConcurrency');
+  assert.equal(concurrencyField?.min, 1);
+  assert.equal(concurrencyField?.max, 16);
+  assert.equal(concurrencyField?.step, 1);
+
+  const invalidConc = await api('PATCH', `/api/plugin-instances/${liveInst.id}`, {
+    name: '本机 Qoder CLI',
+    scope: 'default',
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 20},
+    expectedRevision: liveInst.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(invalidConc.status, 422);
+
+  const hotUpdated = await api<{id: string; revision: number; desired: boolean; observed: string; configuration: {maxConcurrency?: number}; allowedActions: string[]}>('PATCH', `/api/plugin-instances/${liveInst.id}`, {
+    name: '本机 Qoder CLI',
+    scope: 'default',
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 16},
+    expectedRevision: liveInst.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(hotUpdated.status, 200);
+  assert.equal(hotUpdated.json.desired, true);
+  assert.equal(hotUpdated.json.observed, 'ready');
+  assert.equal(hotUpdated.json.configuration.maxConcurrency, 16);
+  assert.ok(hotUpdated.json.allowedActions.includes('configure'));
+  const runtimeAfterHotUpdate = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+  assert.equal(runtimeAfterHotUpdate.json.features.memory.configured, true);
+
+  // Changing executable on an enabled CLI runtime safely deactivates it and requires re-verification.
+  const binaryChanged = await api<{id: string; revision: number; desired: boolean; observed: string; allowedActions: string[]}>('PATCH', `/api/plugin-instances/${hotUpdated.json.id}`, {
+    name: '本机 Qoder CLI',
+    scope: 'default',
+    configuration: {executable: loggedOutPath, maxConcurrency: 16},
+    expectedRevision: hotUpdated.json.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(binaryChanged.status, 200);
+  assert.equal(binaryChanged.json.desired, false);
+  assert.equal(binaryChanged.json.observed, 'configured');
+  assert.ok(binaryChanged.json.allowedActions.includes('check'));
+  await waitFor(async () => {
+    const rt = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+    return rt.json.features.memory.configured === false;
+  }, 'binary change fencing configured state');
+
+  // Re-restore logged-in executable, check and re-enable to also exercise explicit disable fencing.
+  const restored = await api<{id: string; revision: number}>('PATCH', `/api/plugin-instances/${binaryChanged.json.id}`, {
+    name: '本机 Qoder CLI',
+    scope: 'default',
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 16},
+    expectedRevision: binaryChanged.json.revision,
+    operationId: randomUUID(),
+  });
+  assert.equal(restored.status, 200);
+  await api('POST', `/api/plugin-instances/${restored.json.id}/check`, {expectedRevision: restored.json.revision, operationId: randomUUID()});
+  await waitFor(async () => {
+    const view = await api<{instances: {id: string; observed: string}[]}>('GET', '/api/plugins');
+    return view.json.instances.find(i => i.id === restored.json.id)?.observed === 'ready';
+  }, 'restored qoder-cli check');
+  const beforeReenable = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
+  const reenableInst = beforeReenable.json.instances.find(i => i.id === restored.json.id)!;
+  await api('POST', `/api/plugin-instances/${reenableInst.id}/enable`, {expectedRevision: reenableInst.revision, operationId: randomUUID()});
+  await waitFor(async () => {
+    const rt = await api<{features: {memory: {configured: boolean}}}>('GET', '/api/agent-runtime-settings');
+    return rt.json.features.memory.configured === true;
+  }, 're-enabled qoder-cli active');
+
   // 8. Disabling the plugin immediately fences the configured state on the running server.
   const beforeDisable = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
   const activeInst = beforeDisable.json.instances.find(i => i.id === readyInst.id)!;

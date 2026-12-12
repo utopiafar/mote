@@ -78,7 +78,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
  useEffect(()=>operationFeed(api).subscribe(()=>{}),[api]);
  const view=pluginResource.data,builds=buildResource.data??[],binding=bindingResource.data;
  const [bindingDenied,setBindingDenied]=useState<Api|undefined>(()=>deniedBindingApis.has(api)?api:undefined);
- const [selectedTab,setTab]=useHashChoice('tab',pluginTabFromHash),[selected,setSelected]=useState<string>(),[dialog,setDialog]=useState<Dialog>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[retry,setRetry]=useState<Intent>();
+ const [selectedTab,setTab]=useHashChoice('tab',pluginTabFromHash),[selected,setSelected]=useState<string|undefined>(()=>new URLSearchParams(window.location.hash.split('?')[1]??'').get('package')??undefined),[dialog,setDialog]=useState<Dialog>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[retry,setRetry]=useState<Intent>();
  const tab=mode==='memory'?'memory':selectedTab;
  const [showInventory,setShowInventory]=useState(false),[rhythmOpened,setRhythmOpened]=useState(false);
  const catalogGroups:readonly {id:PluginCatalogGroup;label:string}[]=[
@@ -87,7 +87,12 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
   {id:'agent-runtimes',label:moteText('推理插件')},
  ];
  const opener=useRef<HTMLElement|null>(null),identity=useRef(api),controller=useRef<AbortController|undefined>(undefined),busyRef=useRef(false);identity.current=api;
- useEffect(()=>{setSelected(undefined);setDialog(undefined);setBusy(false);busyRef.current=false;setError('');setNotice('');setRetry(undefined);setBindingDenied(deniedBindingApis.has(api)?api:undefined);return()=>controller.current?.abort();},[api]);
+ useEffect(()=>{setSelected(new URLSearchParams(window.location.hash.split('?')[1]??'').get('package')??undefined);setDialog(undefined);setBusy(false);busyRef.current=false;setError('');setNotice('');setRetry(undefined);setBindingDenied(deniedBindingApis.has(api)?api:undefined);return()=>controller.current?.abort();},[api]);
+ useEffect(()=>{
+  const syncFromHash=()=>{const pkg=new URLSearchParams(window.location.hash.split('?')[1]??'').get('package');if(pkg)setSelected(pkg);};
+  window.addEventListener('hashchange',syncFromHash);
+  return()=>window.removeEventListener('hashchange',syncFromHash);
+ },[]);
  useEffect(()=>{
   const denied=[pluginResource.error,bindingResource.error].some(cause=>cause instanceof ApiError&&[401,403,404,410].includes(cause.status));
   if(bindingResource.error instanceof ApiError&&[401,403,404,410].includes(bindingResource.error.status)){deniedBindingApis.add(api);setBindingDenied(api);}
@@ -103,7 +108,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
  const latestInstance=dialog?.kind==='configure'&&dialog.instance?view?.instances.find(instance=>instance.id===dialog.instance!.id):undefined;
  function open(next:Dialog,event?:HTMLElement){if(!confirmNavigation())return;opener.current=event??document.activeElement as HTMLElement;setDialog(next);setError('');setNotice('');setRetry(undefined);}
  function close(){if(!busy&&confirmNavigation())setDialog(undefined);}
- function refresh(){resources(api).invalidate(key=>key===pluginsPath||key==='/api/features'||key===buildsPath||key.startsWith('/api/plugin-builds')||key.startsWith('/api/plugin-instances')||key.startsWith('/api/memory-spaces')||key.startsWith('/api/operations'));}
+ function refresh(){resources(api).invalidate(key=>key===pluginsPath||key==='/api/features'||key===buildsPath||key.startsWith('/api/plugin-builds')||key.startsWith('/api/plugin-instances')||key.startsWith('/api/memory-spaces')||key.startsWith('/api/operations')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings'));}
  async function execute(intent:Intent){
   if(busyRef.current)return;const owner=api,signal=new AbortController();controller.current?.abort();controller.current=signal;busyRef.current=true;setBusy(true);setError('');setNotice('');setRetry(undefined);
   try{const value=await owner.request(intent.path,{method:intent.method,body:JSON.stringify(intent.body),signal:signal.signal});if(identity.current!==owner||signal.signal.aborted)return;refresh();setNotice(moteText('请求已登记，运行状态以中央返回为准。'));intent.after?.(value);}
@@ -156,7 +161,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
     {currentPackage.allowedActions.includes('uninstall')&&<button className="button subtle" disabled={busy} onClick={event=>open({kind:'uninstall',package:currentPackage},event.currentTarget)}>{moteText('卸载安装包')}</button>}
     {currentPackage.state==='restart-required'&&<p className="notice">{moteText('此包需要节点重启。当前页面不会重启服务器。')}</p>}
     <div className="section-heading"><h3>{moteText('配置实例')}</h3>{currentPackage.allowedActions.includes('configure')&&<button className="button subtle" disabled={busy} onClick={event=>open({kind:'configure',package:currentPackage},event.currentTarget)}><Settings2 size={15}/>{moteText('新增实例')}</button>}</div>
-    {view.instances.filter(instance=>instance.packageId===currentPackage.id).map(instance=><article className="plugin-instance" key={instance.id}><div className="section-heading"><div><h3>{instance.name}</h3><p>{instance.scope} · {moteText('配置版本 {0}',instance.revision)}</p></div><span className={'badge '+(instance.observed==='enabled'?'green':'muted')}>{instanceObservedLabel(instance)}</span></div><dl className="plugin-facts"><div><dt>{moteText('状态')}</dt><dd>{instance.desired?moteText('已选择启用'):moteText('已选择停用')} · {instanceObservedLabel(instance)}</dd></div>{instance.issues.length>0&&<div><dt>{moteText('阻塞原因')}</dt><dd>{instance.issues.map(blockerLabel).join(' · ')}</dd></div>}</dl>{hasRequiresBuild(instance.issues)&&<p className="notice" role="status">{moteText('需要重新构建（requires-build）')}</p>}<Capabilities items={instance.capabilities}/>{instance.issues.filter(issue=>!hasRequiresBuild([issue])).map((issue,index)=><p className="notice" key={index}>{blockerLabel(issue)}</p>)}<div className="plugin-actions">
+    {view.instances.filter(instance=>instance.packageId===currentPackage.id).map(instance=><article className="plugin-instance" key={instance.id}><div className="section-heading"><div><h3>{instance.name}</h3><p>{instance.scope} · {moteText('配置版本 {0}',instance.revision)}</p></div><span className={'badge '+(instance.observed==='enabled'||instance.observed==='ready'?'green':'muted')}>{instanceObservedLabel(instance)}</span></div><dl className="plugin-facts"><div><dt>{moteText('状态')}</dt><dd>{instance.desired?moteText('已选择启用'):moteText('已选择停用')} · {instanceObservedLabel(instance)}</dd></div>{typeof instance.configuration.maxConcurrency==='number'&&<div><dt>{moteText('最大并发数')}</dt><dd>{instance.configuration.maxConcurrency}</dd></div>}{instance.issues.length>0&&<div><dt>{moteText('阻塞原因')}</dt><dd>{instance.issues.map(blockerLabel).join(' · ')}</dd></div>}</dl>{hasRequiresBuild(instance.issues)&&<p className="notice" role="status">{moteText('需要重新构建（requires-build）')}</p>}<Capabilities items={instance.capabilities}/>{instance.issues.filter(issue=>!hasRequiresBuild([issue])).map((issue,index)=><p className="notice" key={index}>{blockerLabel(issue)}</p>)}<div className="plugin-actions">
      {instance.allowedActions.includes('configure')&&<button className="button subtle" disabled={busy} onClick={event=>open({kind:'configure',package:currentPackage,instance},event.currentTarget)}>{moteText('配置')}</button>}
      <PluginInstanceSurface instance={instance} busy={busy} command={command} stateLabel={packageStateLabel} labels={{scope:moteText('范围'),state:moteText('状态'),check:moteText('核验能力'),enable:moteText('启用'),disable:moteText('停用')}}/>
      {currentPackage.runtime==='service'&&view.sourceContributions?.some(entry=>entry.packageId===currentPackage.id)?<button className="text-button" onClick={()=>onPage('sources')}>{moteText('数据来源')}<ChevronRight size={14}/></button>:null}

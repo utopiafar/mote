@@ -12,7 +12,7 @@ export const pluginInstanceCommandSchema=z.object({id:pluginInstanceActionSchema
 export type CapabilityState='verified'|'unsupported'|'unknown';
 export type PluginCapability={id:string;state:CapabilityState;reason?:string};
 export type PluginSource={repository:string;tag:string;commit:string;digest:string};
-export type PluginConfigurationField={id:string;label:string;type:'text'|'number'|'boolean'|'select'|'model-profile'|'secret-reference';required?:boolean;options?:{value:string;label:string}[];description?:string};
+export type PluginConfigurationField={id:string;label:string;type:'text'|'number'|'boolean'|'select'|'model-profile'|'secret-reference';required?:boolean;options?:{value:string;label:string}[];description?:string;min?:number;max?:number;step?:number};
 export type PluginCatalogGroup='connectors'|'memory'|'outbound-processing'|'agent-runtimes';
 /** Mainline-signed fixed artifacts shown in the official catalog. GitHub free-form
  * install stays off this surface. */
