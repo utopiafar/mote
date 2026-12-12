@@ -11,7 +11,7 @@ import {z} from 'zod';
 import {sourceSchema,formatEvidenceRef} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import {Connections,ConnectionError,type ConnectionCredential} from './connections.js';
-import {appendVaryHeader,createFileThumbnails,etagMatches,negotiateThumbnailFormat,renderCaptureThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
+import {acquireFileThumbnails,appendVaryHeader,etagMatches,negotiateThumbnailFormat,renderCaptureThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 
 const rangeFields={
   after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),
@@ -32,11 +32,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   const {store,connections,credential,evidenceReader,deletion}=context;
   const timeline=new CaptureTimeline(store);
   registerDeviceLibrary(app,context);
-  const thumbnails=createFileThumbnails({
-    diskCache:store.directory
-      ?{directory:join(store.directory,'cache','thumbnails')}
-      :undefined,
-  });
+  const {thumbnails,release:releaseThumbnails}=acquireFileThumbnails(store.directory?join(store.directory,'cache','thumbnails'):undefined);
   const ownRecord=(req:FastifyRequest)=>{
     const id=z.string().uuid().parse((req.params as {id:string}).id);
     const record=id?evidenceReader.archivedEvidence([formatEvidenceRef('capture',id)],navigationScopeSchema.parse(req.query))[0]:undefined,c=credential(req);
@@ -138,7 +134,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async()=>renderCaptureThumbnail(store.image(record.id).bytes,format),controller.signal,()=>store.hasRetainedBlob(record.blobHash!));}
+      try{bytes=await thumbnails.get(cacheKey,async innerSignal=>renderCaptureThumbnail(store.image(record.id).bytes,format,innerSignal),controller.signal,()=>store.hasRetainedBlob(record.blobHash!));}
       finally{if(!controller.signal.aborted)ownImage(req);} // Re-check access and retention after asynchronous image processing for live requesters.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
@@ -148,5 +144,5 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     const record=ownRecord(req);
     return store.completeOcr(record.id,update.parse(req.body));
   });
-  app.addHook('onClose',async()=>{thumbnails.clear();});
+  app.addHook('onClose',async()=>{releaseThumbnails();});
 }
