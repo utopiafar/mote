@@ -142,7 +142,8 @@ function SourceConnectionConfig({api,source,catalog,onOpen,refresh,onSources}:{a
 }
 function ConnectorPanel({api,catalog,refresh,requested}:{api:Api;catalog:Record<string,unknown>|null;refresh:()=>Promise<void>;requested:string}){
  const setupPlugins=sourcePlugins.filter(plugin=>plugin.setup&&plugin.catalog?.setupChoice);
- return <div className="source-connectors">{!requested&&<div className="connector-provider-choice">{setupPlugins.map(plugin=><a key={plugin.setup!.id} href={'#/connections?setup='+plugin.setup!.id}>{plugin.catalog!.setupChoice!.title()}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a>)}</div>}{setupPlugins.map(plugin=><div key={plugin.setup!.id} hidden={requested!==plugin.setup!.id}>{plugin.setup!.render({api,catalog,refresh,requested:requested===plugin.setup!.id})}</div>)}</div>;
+ const activePlugin=requested?setupPlugins.find(plugin=>plugin.setup!.id===requested):undefined;
+ return <div className="source-connectors">{!requested&&<div className="connector-provider-choice">{setupPlugins.map(plugin=><a key={plugin.setup!.id} href={'#/connections?setup='+plugin.setup!.id}>{plugin.catalog!.setupChoice!.title()}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a>)}</div>}{activePlugin&&<div key={activePlugin.setup!.id}>{activePlugin.setup!.render({api,catalog,refresh,requested:true})}</div>}</div>;
 }
 function ReferenceEntry({ api, refresh }: {
     api: Api;

@@ -181,8 +181,72 @@ export async function readApiJson<T>(response:Response):Promise<T> {
   try{return await response.json() as T;}
   catch(error){if(error instanceof SyntaxError)throw new ApiError(moteText('中央响应格式无效，刷新后重试。'),response.status,undefined,'invalid_response');throw error;}
 }
+export const MAX_CONCURRENT_MEDIA_REQUESTS=2;
+export const MAX_CONCURRENT_BULK_REQUESTS=2;
+
+export function isAbortError(error:unknown):boolean{
+  return error instanceof DOMException&&error.name==='AbortError'||(error instanceof Error&&error.name==='AbortError');
+}
+
+type RequestLane='interactive'|'media'|'bulk';
+function classifyRequestLane(path:string,method:string):RequestLane{
+  if(method==='GET'){
+    if(/^\/api\/(?:files\/[^/?#]+\/thumbnail|capture-browser\/[^/?#]+\/image|captures\/[^/?#]+\/image)(?:\?|$)/.test(path))return 'media';
+    if(/^\/api\/(?:archived-files\/[^/?#]+\/content|export(?:-bundle)?|support-bundle|files\/[^/?#]+\/export)(?:\?|$)/.test(path))return 'bulk';
+  }
+  if(method==='PUT'&&/^\/api\/file-sync\/v1\/uploads\/[^/?#]+\/parts\//.test(path))return 'bulk';
+  return 'interactive';
+}
+
+function createLaneGate(limit:number){
+  let active=0;
+  const queue:{signal?:AbortSignal;enter:()=>void;abort:()=>void}[]=[];
+  const pump=()=>{
+    while(active<limit&&queue.length>0){
+      const next=queue.shift()!;
+      if(next.signal?.aborted)continue;
+      next.signal?.removeEventListener('abort',next.abort);
+      active++;
+      next.enter();
+    }
+  };
+  return {
+    acquire(signal?:AbortSignal):Promise<()=>void>{
+      if(signal?.aborted)return Promise.reject(signal.reason??new DOMException('Aborted','AbortError'));
+      const release=()=>{
+        let released=false;
+        return ()=>{
+          if(released)return;
+          released=true;
+          active=Math.max(0,active-1);
+          pump();
+        };
+      };
+      if(active<limit){
+        active++;
+        return Promise.resolve(release());
+      }
+      return new Promise<()=>void>((resolve,reject)=>{
+        const entry={
+          signal,
+          enter:()=>resolve(release()),
+          abort:()=>{
+            const idx=queue.indexOf(entry);
+            if(idx!==-1)queue.splice(idx,1);
+            reject(signal?.reason??new DOMException('Aborted','AbortError'));
+          },
+        };
+        signal?.addEventListener('abort',entry.abort,{once:true});
+        queue.push(entry);
+      });
+    },
+  };
+}
+
 export type ConditionalReadResult<T> = { status: 200; data: T; etag?: string } | { status: 304; etag?: string };
 export function createApi(connection: Connection, onUnauthorized?: () => void, isCurrentConnection: () => boolean = () => true) {
+  const mediaGate=createLaneGate(MAX_CONCURRENT_MEDIA_REQUESTS);
+  const bulkGate=createLaneGate(MAX_CONCURRENT_BULK_REQUESTS);
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await raw(path, init);
     try { return await readApiJson<T>(response); }
@@ -212,6 +276,9 @@ export function createApi(connection: Connection, onUnauthorized?: () => void, i
       throw new Error(moteText("管理请求必须使用当前服务的 API 路径。"));
     }
     const started=performance.now(),route=routeCategory(path),method=(init.method??'GET').toUpperCase();
+    const lane=classifyRequestLane(path,method);
+    const gate=lane==='media'?mediaGate:lane==='bulk'?bulkGate:undefined;
+    const release=gate?await gate.acquire(signal??undefined):undefined;
     log('api.request_started','debug',{route,method});
     let response:Response;
     try { response = await fetch(path, {
@@ -227,6 +294,7 @@ export function createApi(connection: Connection, onUnauthorized?: () => void, i
       },
     });
     } catch(error) { log('api.request_failed','warn',{route,method,errorName:safeErrorName(error),elapsedMs:performance.now()-started});throw error; }
+    finally { release?.(); }
     // A conditional read that is still current has no body. Callers that sent
     // If-None-Match own the reuse decision; an ordinary request never gets here.
     if (response.status === 304) return response;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, EyeOff, Plus, Receipt, Sparkles, Trash2 } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
@@ -8,7 +8,7 @@ import {
   type SpendingLedgerEntry,
   type SpendingLedgerSummaryResponse,
 } from '@mote/shared/spending-ledger';
-import { errorMessage, type Api } from '../../api';
+import { errorMessage, isAbortError, type Api } from '../../api';
 import { Loading } from '../../Loading';
 
 function browserTimeZone(): string {
@@ -70,23 +70,43 @@ export function SpendingLedgerPage({
   const [category, setCategory] = useState<SpendingCategory>('dining');
   const [itemSummary, setItemSummary] = useState('');
 
-  const load = useCallback(async () => {
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const analyzeControllerRef = useRef<AbortController | null>(null);
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     setLoading(true);
     setError('');
     try {
       const qs = new URLSearchParams({ from, to, tz });
-      const res = await api.request<SpendingLedgerSummaryResponse>(`/api/plugins/spending-ledger/summary?${qs}`);
+      const res = await api.request<SpendingLedgerSummaryResponse>(`/api/plugins/spending-ledger/summary?${qs}`, { signal: effectiveSignal });
+      if (effectiveSignal.aborted) return;
       setData(res);
     } catch (err) {
-      setError(errorMessage(err));
+      if (!effectiveSignal.aborted && !isAbortError(err)) setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+        if (!effectiveSignal.aborted) setLoading(false);
+      }
     }
   }, [api, from, to, tz]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => { controller.abort(); loadControllerRef.current?.abort(); };
+  }, [load]);
+
+  useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
   const runAnalyze = async () => {
+    analyzeControllerRef.current?.abort();
+    const controller = new AbortController();
+    analyzeControllerRef.current = controller;
     setAnalyzing(true);
     setError('');
     setNotice('');
@@ -94,14 +114,19 @@ export function SpendingLedgerPage({
       const res = await api.request<SpendingAnalyzeResponse>('/api/plugins/spending-ledger/analyze', {
         method: 'POST',
         body: JSON.stringify({ from, to, timeZone: tz, force: true }),
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setNotice(moteText('已完成账单识别'));
       if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
-      await load();
+      await load(controller.signal);
     } catch (err) {
-      setError(errorMessage(err));
+      if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
     } finally {
-      setAnalyzing(false);
+      if (analyzeControllerRef.current === controller) {
+        analyzeControllerRef.current = null;
+        if (!controller.signal.aborted) setAnalyzing(false);
+      }
     }
   };
 

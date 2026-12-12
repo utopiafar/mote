@@ -8,6 +8,8 @@ import {conversationTurnRoute} from './plugins/ask/conversation-origin';
 import {StructuredObservation} from './StructuredObservation';
 import {ImageProgress} from './ImageProgress';
 import {Loading,MoteMark} from './Loading';
+import {fetchCachedThumbnail} from './media-cache';
+import {useViewActive} from './view-activity';
 import {recordDescriptions} from './note-material-render';
 import {formatEvidenceRef,moteConversationSourceId,parseDeepLinkHash} from '@mote/shared';
 import {memorySourceRoute} from './memory-source-route';
@@ -148,41 +150,51 @@ export function AuthImage({
   full?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(full);
+  const viewActive = useViewActive();
+  const [inView, setInView] = useState(() => full || typeof IntersectionObserver === 'undefined');
   const [src, setSrc] = useState("");
   const [error, setError] = useState("");
   const hasImage = 'hasImage' in capture ? capture.hasImage : Boolean(capture.blobHash);
   const text = 'hasImage' in capture ? capture.textPreview ?? '' : capture.ocrText;
   const media = 'hasImage' in capture ? capture.media : capture.metadata?.media;
   useEffect(() => {
-    if (full || visible || !ref.current) return;
+    if (full) {
+      setInView(true);
+      return;
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const element = ref.current;
+    if (!element) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
+        setInView(entries.some((entry) => entry.isIntersecting));
       },
       { rootMargin: "120px" },
     );
-    observer.observe(ref.current);
+    observer.observe(element);
     return () => observer.disconnect();
-  }, [full, visible]);
+  }, [full]);
+  const shouldLoad = viewActive && (full || inView) && hasImage;
   useEffect(() => {
-    if (!visible || !hasImage) return;
+    if (!shouldLoad) {
+      setSrc("");
+      return;
+    }
     const controller = new AbortController();
     let url = "";
     let mounted = true;
     setError("");
     setSrc("");
-    void api
-      .raw(`/api/capture-browser/${encodeURIComponent(capture.id)}/image${full ? '' : '?thumbnail=1'}`, {
-        signal: controller.signal,
-        ...(full ? {} : { headers: { Accept: 'image/webp,image/*;q=0.8' } }),
-      })
-      .then((response) => response.blob())
+    const path = `/api/capture-browser/${encodeURIComponent(capture.id)}/image${full ? '' : '?thumbnail=1'}`;
+    const loadBlob = full
+      ? api.raw(path, { signal: controller.signal }).then((response) => response.blob())
+      : fetchCachedThumbnail(api, path, controller.signal);
+    void loadBlob
       .then((blob) => {
-        if (!mounted) return;
+        if (!mounted || controller.signal.aborted) return;
         url = URL.createObjectURL(blob);
         setSrc(url);
       })
@@ -194,7 +206,7 @@ export function AuthImage({
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [api, capture.id, hasImage, visible, full]);
+  }, [api, capture.id, shouldLoad, full]);
   return (
     <div
       ref={ref}

@@ -1,11 +1,13 @@
 import {formatEvidenceRef} from '@mote/shared';
 import { moteText } from '@mote/shared/i18n';
-import {useEffect,useId,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
 import {ArrowLeft,ArrowRight,Clock3,Layers3,RefreshCw} from 'lucide-react';
 import type {CaptureSession} from '@mote/shared';
 import {type Api,type Device,dateTime,errorMessage,queryString} from '../../api';
 import {captureDateRange,localDateInput} from '../../capture-presentation';
+import {fetchCachedThumbnail} from '../../media-cache';
 import {useResource} from '../../useResource';
+import {useViewActive} from '../../view-activity';
 import { LoadingText } from '../../Loading';
 
 type ImageRef={id:string;capturedAt:string;hasImage:boolean;appName:string};
@@ -39,10 +41,29 @@ export function CaptureSessions({api,devices,onOpen,revision}:{api:Api;devices:D
   </section>;
 }
 export function SessionImage({api,item,onOpen}:{api:Api;item:ImageRef;onOpen:(id:string)=>void}){
+  const ref=useRef<HTMLButtonElement>(null);
+  const viewActive=useViewActive();
+  const [inView,setInView]=useState(()=>typeof IntersectionObserver==='undefined');
   const [image,setImage]=useState<{owner:Api;id:string;url?:string;failed?:boolean}>();
   const current=item.hasImage&&image?.owner===api&&image.id===item.id?image:undefined,url=current?.url,failed=current?.failed;
-  useEffect(()=>{if(!item.hasImage)return;let disposed=false,owned='';const controller=new AbortController();
-    void api.raw(`/api/capture-browser/${item.id}/image?thumbnail=1`,{signal:controller.signal}).then(response=>response.blob()).then(blob=>{if(!disposed){owned=URL.createObjectURL(blob);setImage({owner:api,id:item.id,url:owned});}}).catch(()=>{if(!disposed)setImage({owner:api,id:item.id,failed:true});});
-    return()=>{disposed=true;controller.abort();if(owned)URL.revokeObjectURL(owned);};},[api,item.id,item.hasImage]);
-  return <button className="session-image" onClick={()=>onOpen(formatEvidenceRef('capture',item.id))}>{url?<img src={url} alt={moteText("{0} 截图", item.appName)} loading="lazy"/>:<span>{failed?moteText("预览加载失败，点击查看详情"):item.hasImage?moteText("加载预览…"):moteText("无图片 · 查看采样记录")}</span>}<small>{dateTime(item.capturedAt)}</small></button>;
+  useEffect(()=>{
+    if(!item.hasImage||typeof IntersectionObserver==='undefined'){setInView(true);return;}
+    const element=ref.current;
+    if(!element)return;
+    const observer=new IntersectionObserver(entries=>setInView(entries.some(entry=>entry.isIntersecting)),{rootMargin:'120px'});
+    observer.observe(element);
+    return()=>observer.disconnect();
+  },[item.hasImage]);
+  const shouldLoad=viewActive&&inView&&item.hasImage;
+  useEffect(()=>{
+    if(!shouldLoad){setImage(undefined);return;}
+    let disposed=false,owned='';
+    const controller=new AbortController();
+    const path=`/api/capture-browser/${encodeURIComponent(item.id)}/image?thumbnail=1`;
+    void fetchCachedThumbnail(api,path,controller.signal)
+      .then(blob=>{if(!disposed&&!controller.signal.aborted){owned=URL.createObjectURL(blob);setImage({owner:api,id:item.id,url:owned});}})
+      .catch(()=>{if(!disposed&&!controller.signal.aborted)setImage({owner:api,id:item.id,failed:true});});
+    return()=>{disposed=true;controller.abort();if(owned)URL.revokeObjectURL(owned);};
+  },[api,item.id,shouldLoad]);
+  return <button ref={ref} className="session-image" onClick={()=>onOpen(formatEvidenceRef('capture',item.id))}>{url?<img src={url} alt={moteText("{0} 截图", item.appName)} loading="lazy"/>:<span>{failed?moteText("预览加载失败，点击查看详情"):item.hasImage?moteText("加载预览…"):moteText("无图片 · 查看采样记录")}</span>}<small>{dateTime(item.capturedAt)}</small></button>;
 }
