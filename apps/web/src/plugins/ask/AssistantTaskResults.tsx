@@ -6,6 +6,7 @@ import type {Answer,Api} from '../../api';
 import {FeaturePanels} from '../../features/runtime';
 import {AssistantActionResults} from '../work/AssistantActionResults';
 import {ChatProgress} from './ChatProgress';
+import {useViewActive} from '../../view-activity';
 
 export type AssistantTaskResultItem={task:Pick<AssistantTaskRecord,'id'|'state'> & Partial<AssistantTaskRecord>;workId?:string;expectedRevision?:number;result?:Answer;error?:string;actionDrafts?:AssistantActionDraft[]};
 type Item=AssistantTaskResultItem;
@@ -31,6 +32,7 @@ export function AssistantTaskResults({api,conversationId,turnId,scope,refresh,re
  renderAnswer:(answer:Answer,open:(ref:string)=>void)=>ReactNode;onOpen:(ref:string)=>void;onFound:(items:Item[])=>void;
  footerTaskIds?:ReadonlySet<string>;
 }){
+ const viewActive=useViewActive();
  const scopeJson=JSON.stringify(scope);
  const path=`/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(turnId)}/assistant-tasks?${new URLSearchParams({scope:scopeJson})}`;
  const [snapshot,setSnapshot]=useState<{api:Api;path:string;items:Item[];error:boolean}>({api,path,items:[],error:false});
@@ -43,14 +45,30 @@ export function AssistantTaskResults({api,conversationId,turnId,scope,refresh,re
   return page.items;
  },[api,path]);
  useEffect(()=>{
-  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined;
-  const poll=async()=>{const version=++sequence.current;try{
-   const next=await read(controller.signal);if(controller.signal.aborted)return;
-   if(sequence.current===version){setSnapshot({api,path,items:next,error:false});if(next.length)onFound(next);}
-   timer=setTimeout(()=>void poll(),next.some(item=>item.task.state==='waiting'||item.task.state==='running')?2000:5000);
-  }catch{if(!controller.signal.aborted){if(sequence.current===version)setSnapshot({api,path,items:[],error:true});timer=setTimeout(()=>void poll(),5000);}}};
-  void poll();return()=>{controller.abort();openRequest.current?.abort();openRequest.current=null;if(timer)clearTimeout(timer);};
- },[api,path,read,refresh,onFound]);
+  if(!viewActive)return;
+  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,hidden=typeof document!=='undefined'&&document.hidden;
+  const schedule=(delayMs:number)=>{clearTimeout(timer);timer=undefined;if(!controller.signal.aborted&&(typeof document==='undefined'||!document.hidden))timer=setTimeout(()=>{timer=undefined;void poll();},delayMs);};
+  const poll=async()=>{
+   if(controller.signal.aborted)return;
+   const version=++sequence.current;
+   try{
+    const next=await read(controller.signal);if(controller.signal.aborted)return;
+    if(sequence.current===version){setSnapshot({api,path,items:next,error:false});if(next.length)onFound(next);}
+    schedule(next.some(item=>item.task.state==='waiting'||item.task.state==='running')?2000:15_000);
+   }catch{
+    if(!controller.signal.aborted){if(sequence.current===version)setSnapshot({api,path,items:[],error:true});schedule(15_000);}
+   }
+  };
+  const onVisibility=()=>{
+   if(typeof document==='undefined'||hidden===document.hidden)return;
+   hidden=document.hidden;
+   clearTimeout(timer);timer=undefined;
+   if(!hidden)void poll();
+  };
+  if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisibility);
+  void poll();
+  return()=>{controller.abort();openRequest.current?.abort();openRequest.current=null;clearTimeout(timer);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisibility);};
+ },[api,path,read,refresh,onFound,viewActive]);
  const open=(taskId:string,ref:string)=>{void (async()=>{
   openRequest.current?.abort();const controller=new AbortController(),version=++sequence.current;openRequest.current=controller;
   const active=()=>!controller.signal.aborted&&openRequest.current===controller&&sequence.current===version&&identity.current.api===api&&identity.current.path===path;

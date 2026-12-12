@@ -6,14 +6,53 @@ export class OperationFeed {
  private listeners=new Set<()=>void>();private controller?:AbortController;private timer?:ReturnType<typeof setTimeout>;private cursor=Number.MAX_SAFE_INTEGER;private error:unknown;
  constructor(private api:Api,private interval=1500){}
  getSnapshot=()=>this.error;
- subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.listeners.size===1)void this.poll();return()=>{this.listeners.delete(listener);if(!this.listeners.size){this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;}};};
- refresh=()=>{if(!this.listeners.size)return;this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;if(this.error!==undefined&&(typeof document==='undefined'||!document.hidden)){this.error=undefined;this.listeners.forEach(listener=>listener());}void this.poll();};
- private async poll(){if(!this.listeners.size)return;const controller=new AbortController();this.controller=controller;let delay=this.interval;
-  try{if(typeof document!=='undefined'&&document.hidden)return;const change=await this.api.request<OperationChanges>('/api/operations/changes?since='+this.cursor,{signal:controller.signal});if(controller.signal.aborted)return;
-   this.cursor=change.cursor;this.error=undefined;const ids=new Set(change.ids);if(change.reset||ids.size)resources(this.api).invalidate(key=>affectedResource(key,ids,change.reset));
+ private onVisibility=()=>{
+  if(!this.listeners.size)return;
+  if(typeof document!=='undefined'&&document.hidden){
+   clearTimeout(this.timer);this.timer=undefined;this.controller?.abort();this.controller=undefined;
+   return;
+  }
+  if(!this.controller&&!this.timer)this.timer=setTimeout(()=>{this.timer=undefined;void this.poll();},this.interval);
+ };
+ subscribe=(listener:()=>void)=>{
+  this.listeners.add(listener);
+  if(this.listeners.size===1){
+   if(typeof document!=='undefined')document.addEventListener('visibilitychange',this.onVisibility);
+   if(typeof document==='undefined'||!document.hidden)void this.poll();
+  }
+  return()=>{
+   this.listeners.delete(listener);
+   if(!this.listeners.size){
+    if(typeof document!=='undefined')document.removeEventListener('visibilitychange',this.onVisibility);
+    this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;
+   }
+  };
+ };
+ refresh=()=>{
+  if(!this.listeners.size)return;
+  this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;
+  if(this.error!==undefined&&(typeof document==='undefined'||!document.hidden)){this.error=undefined;this.listeners.forEach(listener=>listener());}
+  if(typeof document==='undefined'||!document.hidden)void this.poll();
+ };
+ private async poll(){
+  if(!this.listeners.size)return;
+  if(typeof document!=='undefined'&&document.hidden)return;
+  const controller=new AbortController();this.controller=controller;let delay=this.interval;
+  try{
+   const change=await this.api.request<OperationChanges>('/api/operations/changes?since='+this.cursor,{signal:controller.signal});
+   if(controller.signal.aborted)return;
+   this.cursor=change.cursor;this.error=undefined;const ids=new Set(change.ids);
+   if(change.reset||ids.size)resources(this.api).invalidate(key=>affectedResource(key,ids,change.reset));
    if(change.hasMore)delay=50;
-  }catch(error){if(!controller.signal.aborted){this.error=error;delay=3000;}}
-  finally{if(!controller.signal.aborted){this.listeners.forEach(listener=>listener());this.timer=setTimeout(()=>void this.poll(),delay);}}
+  }catch(error){
+   if(!controller.signal.aborted){this.error=error;delay=3000;}
+  }finally{
+   if(this.controller===controller)this.controller=undefined;
+   if(this.listeners.size&&!controller.signal.aborted){
+    this.listeners.forEach(listener=>listener());
+    if(typeof document==='undefined'||!document.hidden)this.timer=setTimeout(()=>{this.timer=undefined;void this.poll();},delay);
+   }
+  }
  }
 }
 const feeds=new WeakMap<Api,OperationFeed>();

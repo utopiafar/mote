@@ -54,6 +54,7 @@ import { ProviderFailure,type CaptureRecord,type QueryResult } from '@mote/share
 import { negotiateLocale } from '@mote/shared/i18n';
 import Fastify,{ type FastifyInstance,type FastifyReply,type FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
+import { performance, type EventLoopUtilization } from 'node:perf_hooks';
 import {isDeepStrictEqual,promisify} from 'node:util';
 import {brotliCompress,gzip,zstdCompress,constants as zlibConstants} from 'node:zlib';
 import { existsSync,readFileSync } from 'node:fs';
@@ -564,10 +565,25 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     reply.header('Content-Language', locale).header('Vary', 'Accept-Language');
     requestLocale.run(locale, done);
   });
-  app.addHook('onRequest',(req,reply,done)=>diagnostics.run(req.id,()=>{reply.header('X-Request-Id',req.id);diagnostics.record('request.started',{requestId:req.id,method:req.method as import('./diagnostics.js').EventFields['method'],route:routeName(req.routeOptions.url)},'debug');done();}));
+  const requestEventLoopStart=new WeakMap<FastifyRequest,EventLoopUtilization>();
+  const EVENT_LOOP_STALL_WARN_MS=100;
+  app.addHook('onRequest',(req,reply,done)=>diagnostics.run(req.id,()=>{
+    reply.header('X-Request-Id',req.id);
+    if(req.method==='GET'&&req.url.startsWith('/api/'))requestEventLoopStart.set(req,performance.eventLoopUtilization());
+    diagnostics.record('request.started',{requestId:req.id,method:req.method as import('./diagnostics.js').EventFields['method'],route:routeName(req.routeOptions.url)},'debug');
+    done();
+  }));
   app.addHook('onResponse',async(req,reply)=>{
     const routeTemplate=req.routeOptions.url;
     diagnostics.record('request.completed',{requestId:req.id,method:req.method as import('./diagnostics.js').EventFields['method'],route:routeName(routeTemplate),routeTemplate,statusCode:reply.statusCode,durationMs:reply.elapsedTime},reply.statusCode>=500?'error':reply.statusCode>=400?'warn':'info');
+    const eluStart=requestEventLoopStart.get(req);
+    if(eluStart){
+      requestEventLoopStart.delete(req);
+      const activeMs=performance.eventLoopUtilization(eluStart).active;
+      if(activeMs>=EVENT_LOOP_STALL_WARN_MS){
+        diagnostics.record('request.event_loop_stall',{requestId:req.id,method:'GET',route:routeName(routeTemplate),routeTemplate,statusCode:reply.statusCode,durationMs:reply.elapsedTime,delayMs:Math.round(activeMs)},'warn');
+      }
+    }
   });
   await app.register(cors,{origin:config.allowedOrigins,credentials:false});
   const validBearer=(req:{headers:{authorization?:string}})=>foundation.authorization.validOwnerBearer(req.headers.authorization);

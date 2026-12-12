@@ -1,13 +1,17 @@
 require('./fixture-background.cjs');
 require('./fixture-language.cjs');
-/** Real Chromium/Electron HTTP/1.1 E2E journey verifying that opening a cold
- * image-heavy Library view does not head-of-line block navigating to other lazy pages. */
+/** Real Chromium/Electron HTTP/1.1 E2E journey verifying end-to-end Central client anti-HoL guarantees:
+ * 1. Cold 16-image Library burst caps media lane concurrency (<= 2) and never blocks cold lazy page switches.
+ * 2. Concurrent 5 MiB async file streaming preserves exact SHA-256 while keeping /api/nav-state P95 < 200ms.
+ * 3. Opening a cold mote.file Material loads /source-view directly with zero redundant /read waterfall.
+ * 4. Revisiting the cold image session reuses the session Blob LRU with zero extra thumbnail requests.
+ * 5. Zero renderer console errors and zero server GET /api/* event-loop stalls (>= 100ms active ELU). */
 const {app,BrowserWindow}=require('electron');
-const {mkdtempSync,readFileSync,writeFileSync,rmSync}=require('node:fs');
+const {mkdtempSync,readFileSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {resolve,join}=require('node:path');
 const {spawn}=require('node:child_process');
-const {randomUUID}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const assert=require('node:assert/strict');
 
 const repo=resolve(__dirname,'..');
@@ -43,8 +47,8 @@ async function run(){
     try{conn=JSON.parse(readFileSync(connFile,'utf8'));return Boolean(conn.url&&conn.token);}catch{return false;}
   },'fixture server startup');
 
-  const {url,token}=conn;
-  const headers={Authorization:'Bearer '+token};
+  const {url,token,fileId,fileSha256,fileBytesLength,materialRef,materialParagraph}=conn;
+  const headers={Authorization:'Bearer '+token,'x-mote-ingress-version':'2'};
   const getMetrics=async()=>{const r=await fetch(url+'/api/fixture/metrics',{headers});assert.equal(r.status,200);return r.json();};
 
   win=new BrowserWindow({
@@ -58,38 +62,78 @@ async function run(){
   wc.on('console-message',(_e,level,message)=>{if(level>=3)consoleErrors.push(message);});
   const js=code=>wc.executeJavaScript(code);
 
+  // Journey 1: Cold 16-image view + immediate lazy page switches (Feed, Goals, Memory, Preferences).
   await win.loadURL(url);
   await js(`sessionStorage.setItem('mote.connection',${JSON.stringify(JSON.stringify({token,viewScope:randomUUID()}))});location.hash='#/library?view=segments';location.reload();`);
   await until(()=>js(`document.querySelector('[data-page="archive"][data-session="ready"]') && document.querySelectorAll('.session-card').length >= 1`),'Library segments ready');
 
-  // Open the 16-image session to trigger a cold thumbnail burst over real Chromium HTTP/1.1.
   await js(`document.querySelector('.session-card').click()`);
   await until(()=>js(`document.querySelectorAll('.session-image').length >= 10`),'16 cold session images mounted');
   await until(async()=>(await getMetrics()).mediaTotal>=1,'cold thumbnails started loading');
 
-  // Immediately navigate to a cold lazy page (#/feed) while thumbnails are still in flight.
-  const navStart=Date.now();
-  await js(`location.hash='#/feed'`);
-  await until(()=>js(`document.querySelector('[data-page="assistantFeed"][data-session="ready"]') && !document.querySelector('[data-page-loading]')`),'Feed lazy page rendered');
-  const navToFeedMs=Date.now()-navStart;
+  const measureNav=async(hash,pageId)=>{
+    const start=Date.now();
+    await js(`location.hash=${JSON.stringify(hash)}`);
+    await until(()=>js(`document.querySelector('[data-page=${JSON.stringify(pageId)}][data-session="ready"]') && !document.querySelector('[data-page-loading]')`),`${pageId} lazy page rendered`);
+    return Date.now()-start;
+  };
 
-  // Navigate to a second cold lazy page (#/goals).
-  const navGoalsStart=Date.now();
-  await js(`location.hash='#/goals'`);
-  await until(()=>js(`document.querySelector('[data-page="assistantGoals"][data-session="ready"]') && !document.querySelector('[data-page-loading]')`),'Goals lazy page rendered');
-  const navToGoalsMs=Date.now()-navGoalsStart;
+  const navToFeedMs=await measureNav('#/feed','assistantFeed');
+  const navToGoalsMs=await measureNav('#/goals','assistantGoals');
+  const navToMemoryMs=await measureNav('#/assistant/memory','assistantMemory');
+  const navToPreferencesMs=await measureNav('#/preferences','about');
 
   const metricsAfterNav=await getMetrics();
   assert.ok(metricsAfterNav.mediaPeak<=2,`expected Chromium media lane peak <= 2 concurrent thumbnails, got ${metricsAfterNav.mediaPeak}`);
   assert.ok(navToFeedMs<2500,`expected switching to cold Feed page < 2500ms during cold thumbnail burst, got ${navToFeedMs}ms`);
   assert.ok(navToGoalsMs<2500,`expected switching to cold Goals page < 2500ms, got ${navToGoalsMs}ms`);
+  assert.ok(navToMemoryMs<2500,`expected switching to cold Memory page < 2500ms, got ${navToMemoryMs}ms`);
+  assert.ok(navToPreferencesMs<2500,`expected switching to cold Preferences page < 2500ms, got ${navToPreferencesMs}ms`);
 
-  // Return to Library segments, wait for all visible-in-viewport thumbnails to finish loading, then leave and return to verify session LRU reuse.
+  // Journey 2: Concurrent 5 MiB async file streaming + rapid /api/nav-state & /api/storage-statistics reads.
+  const navStateLatencies=[];
+  const streamPromise=(async()=>{
+    const res=await fetch(`${url}/api/files/${encodeURIComponent(fileId)}/content`,{headers});
+    assert.equal(res.status,200);
+    const buf=Buffer.from(await res.arrayBuffer());
+    assert.equal(buf.length,fileBytesLength);
+    assert.equal(createHash('sha256').update(buf).digest('hex'),fileSha256);
+  })();
+  const concurrentReadsPromise=(async()=>{
+    const storageRes=await fetch(`${url}/api/storage-statistics`,{headers});
+    assert.equal(storageRes.status,200);
+    for(let i=0;i<8;i++){
+      const t0=performance.now();
+      const res=await fetch(`${url}/api/nav-state`,{headers});
+      assert.equal(res.status,200);
+      await res.text();
+      navStateLatencies.push(performance.now()-t0);
+    }
+  })();
+  await Promise.all([streamPromise,concurrentReadsPromise]);
+  navStateLatencies.sort((a,b)=>a-b);
+  const navStateP95Ms=Math.round(navStateLatencies[Math.min(navStateLatencies.length-1,Math.floor(navStateLatencies.length*0.95))]*10)/10;
+  assert.ok(navStateP95Ms<200,`expected concurrent /api/nav-state P95 < 200ms during 5 MiB stream, got ${navStateP95Ms}ms`);
+
+  // Journey 3: Cold mote.file Material detail loads /source-view directly without redundant /read waterfall.
+  const metricsBeforeMaterial=await getMetrics();
+  await js(`location.hash='#/library?view=materials&sourceId=hol-files-source'`);
+  await until(()=>js(`!!document.querySelector('[data-reference=${JSON.stringify(materialRef)}]')`),'seeded mote.file Material listed').catch(async err=>{
+    const diag=await js(`({hash:location.hash,page:document.querySelector('[data-page]')?.getAttribute('data-page'),refs:[...document.querySelectorAll('[data-reference]')].map(e=>e.getAttribute('data-reference')).slice(0,5),text:(document.body.textContent||'').slice(0,400)})`);
+    throw Error(err.message+' | dom='+JSON.stringify(diag));
+  });
+  await js(`document.querySelector('[data-reference=${JSON.stringify(materialRef)}]').click()`);
+  await until(()=>js(`(document.querySelector('.source-material-blocks')?.textContent||'').includes(${JSON.stringify(materialParagraph)})`),'source-view decoded paragraph rendered');
+  await delay(150);
+  const metricsAfterMaterial=await getMetrics();
+  assert.ok(metricsAfterMaterial.materialSourceViewCalls>metricsBeforeMaterial.materialSourceViewCalls,'expected /source-view to be called for mote.file detail');
+  assert.equal(metricsAfterMaterial.materialReadCalls,metricsBeforeMaterial.materialReadCalls,'expected zero redundant /read calls before toggling raw structure');
+
+  // Journey 4: Return to Library segments, settle visible thumbnails, leave and return to verify session Blob LRU reuse.
   await js(`location.hash='#/library?view=segments'`);
   await until(()=>js(`document.querySelectorAll('.session-card').length >= 1`),'return to segments');
   await js(`document.querySelector('.session-card').click()`);
   await until(()=>js(`document.querySelectorAll('.session-image img').length >= 6`),'visible thumbnails rendered in Chromium');
-  // Wait for the visible viewport's queued 2-at-a-time thumbnail wave to finish completely.
   let stableCount=0,prevCount=-1;
   await until(async()=>{
     const count=await js(`document.querySelectorAll('.session-image img').length`);
@@ -100,7 +144,6 @@ async function run(){
   const renderedCount=await js(`document.querySelectorAll('.session-image img').length`);
   const mediaTotalLoaded=(await getMetrics()).mediaTotal;
 
-  // Switch away and back; all visible thumbnails must come from session Blob LRU with ZERO additional fetches.
   await js(`location.hash='#/goals'`);
   await until(()=>js(`!!document.querySelector('[data-page="assistantGoals"][data-session="ready"]')`),'away to goals');
   await js(`location.hash='#/library?view=segments'`);
@@ -108,9 +151,12 @@ async function run(){
   await js(`document.querySelector('.session-card').click()`);
   await until(()=>js(`document.querySelectorAll('.session-image img').length >= ${renderedCount}`),'revisited thumbnails rendered');
   await delay(200);
-  const mediaTotalRevisit=(await getMetrics()).mediaTotal;
-  assert.equal(mediaTotalRevisit,mediaTotalLoaded,`expected revisit to reuse session LRU cache with zero extra requests (before=${mediaTotalLoaded}, after=${mediaTotalRevisit}, rendered=${renderedCount})`);
+  const finalMetrics=await getMetrics();
+  assert.equal(finalMetrics.mediaTotal,mediaTotalLoaded,`expected revisit to reuse session LRU cache with zero extra requests (before=${mediaTotalLoaded}, after=${finalMetrics.mediaTotal}, rendered=${renderedCount})`);
+
+  // Journey 5: Zero renderer console errors and zero server event-loop stalls across entire E2E run.
   assert.equal(consoleErrors.length,0,'unexpected renderer console errors: '+consoleErrors.join('; '));
+  assert.equal(finalMetrics.eventLoopStalls.length,0,'unexpected GET /api/* event-loop stalls: '+JSON.stringify(finalMetrics.eventLoopStalls));
 
   console.log(JSON.stringify({
     status:'passed',
@@ -118,9 +164,15 @@ async function run(){
     fixtureOnly:true,
     mediaPeak:metricsAfterNav.mediaPeak,
     mediaTotalLoaded,
-    mediaTotalRevisit,
+    mediaTotalRevisit:finalMetrics.mediaTotal,
     navToFeedMs,
     navToGoalsMs,
+    navToMemoryMs,
+    navToPreferencesMs,
+    navStateP95Ms,
+    materialSourceViewCalls:metricsAfterMaterial.materialSourceViewCalls-metricsBeforeMaterial.materialSourceViewCalls,
+    materialReadCalls:metricsAfterMaterial.materialReadCalls-metricsBeforeMaterial.materialReadCalls,
+    eventLoopStalls:finalMetrics.eventLoopStalls.length,
   }));
 }
 
