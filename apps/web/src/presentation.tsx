@@ -61,7 +61,10 @@ export function PresentationSurface({ navigation, toolbar, footer, children, hos
   const [container] = useState(() => document.createElement('div'));
   useLayoutEffect(() => {
     const root = document.documentElement;
-    const restoreTheme=applyAppearanceTheme(root,snapshot.theme,appearance.scheme);
+    let embedTheme: string | null = null;
+    try { embedTheme = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('mote.embed.theme') : null; } catch {}
+    const activeScheme = embedTheme === 'light' || embedTheme === 'dark' ? embedTheme : appearance.scheme;
+    const restoreTheme=applyAppearanceTheme(root,snapshot.theme,activeScheme);
     root.dataset.uiTheme = snapshot.theme.id;
     root.dataset.uiLayout = snapshot.layout.id;
     const previousThemeLabel=root.dataset.uiThemeLabel,previousLayoutLabel=root.dataset.uiLayoutLabel;

@@ -193,7 +193,7 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
          const isExpanded=Boolean(expanded[item.id]);
          return <article className="goals-row" data-item-id={item.id} data-kind={kind} key={item.id}>
            <div className="goals-row-line">
-             {item.dueText&&<q className="goals-due">{item.dueText}</q>}
+             {item.dueText&&<span className="goals-due">{item.dueText}</span>}
              <span className="goals-title">{item.title}</span>
            </div>
            <p className={`goals-recording-body${longBody&&!isExpanded?' is-clamped':''}`}>{item.body}</p>
