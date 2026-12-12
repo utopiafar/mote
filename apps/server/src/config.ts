@@ -133,8 +133,9 @@ function processingWithDefaults(value: unknown, media?: Partial<MediaConfigurati
   return { ...defaults, ...supplied, ...(settings && typeof settings === 'object' && !Array.isArray(settings) ? { settings: { ...defaults.settings, ...settings } } : {}) };
 }
 export function configDocumentDomains(): ConfigDomainRegistration[] {
-  const definition = (id: string, schema: z.ZodTypeAny, restartRequired: boolean, explicit: ConfigDomainRegistration['fields'] = []): ConfigDomainRegistration => {
-    const defaultValue = id === 'processing' ? defaultProcessingConfiguration() : schema.parse({});
+  const definition = (id: string, schema: z.ZodTypeAny, restartRequired: boolean, explicit: ConfigDomainRegistration['fields'] = [], persistedDefault?: unknown): ConfigDomainRegistration => {
+    const schemaDefault = id === 'processing' ? defaultProcessingConfiguration() : schema.parse({});
+    const defaultValue = persistedDefault !== undefined ? persistedDefault : schemaDefault;
     const fields = explicit.map(field => {
       const parent = explicit.filter(candidate => candidate.effect && field.path.startsWith(candidate.path + '.')).sort((a, b) => b.path.length - a.path.length)[0];
       return { ...field, effect: field.effect ?? parent?.effect ?? (restartRequired ? 'restart' : 'immediate') };
@@ -149,7 +150,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
       const parent = explicit.filter(field => path.startsWith(field.path + '.')).sort((a, b) => b.path.length - a.path.length)[0];
       fields.push({ path, effect: parent?.effect ?? (restartRequired ? 'restart' : 'immediate'), ...(parent?.sensitive ? { sensitive: true } : {}) });
     }
-    metadata(defaultValue, '');
+    metadata(schemaDefault, '');
     return { id, schema, defaultValue, restartRequired, fields,
       resolve: (value, document) => resolveDomainSecrets(id, id === 'processing' ? processingWithDefaults(value, mediaConfigSchema.parse(document?.media ?? {}))
         : id === 'diagnostics' && value && typeof value === 'object' ? { debug:false, traceEnabled: false, maxBytes: defaultLogMaxBytes((document?.server as { profile?: string } | undefined)?.profile), ...value } : value),
@@ -188,7 +189,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
       { path: 'defaultScreenProcessing', effect: 'next-admission' },
       { path: 'appProcessingRules', effect: 'next-admission' },
       { path: 'rulePacks', effect: 'immediate' },
-    ]),
+    ], {}),
     definition(memoryConfigDomain.id, memoryConfigDomain.schema, false, Object.keys(lifecycleSettingsSchema.parse({})).map(path => ({ path, effect: 'next-admission' as const }))),
     definition(conversationsConfigDomain.id, conversationsConfigDomain.schema, false, [{path:'multipleConversations',effect:'immediate'},{path:'context',effect:'next-request'}]),
     definition(uiConfigDomain.id, uiConfigDomain.schema, false, [{path:'pinnedPages',effect:'immediate'}]),
@@ -269,6 +270,8 @@ function normalizedDocument(saved: Record<string, unknown>, resolved: Record<str
   restore(saved, result);
   // Keep profile defaults derived, so unrelated saves do not turn them into overrides.
   for (const field of ['debug', 'maxBytes']) if (!Object.hasOwn((saved.diagnostics ?? {}) as object, field)) delete (result.diagnostics as Record<string, unknown>)[field];
+  // Keep built-in capturePolicy starter packs and exclusions derived until explicitly customized.
+  if (!saved.capturePolicy || (typeof saved.capturePolicy === 'object' && !Array.isArray(saved.capturePolicy) && !Object.keys(saved.capturePolicy).length)) result.capturePolicy = {};
   return result;
 }
 export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env): ConfigDocument {

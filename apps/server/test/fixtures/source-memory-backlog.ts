@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import type {buildApp} from '../../src/app.js';
+import {RANGE_SELECTION_PERSONAL_RECIPE} from '../../src/memory-range-selection-policy.js';
 
 type Central=Awaited<ReturnType<typeof buildApp>>;
 
 /** Real receipt -> Material -> automatic package/claim. Only scheduling is held;
  * originals, selection pins, recipes, frozen ranges and claims are production
  * objects. Each original is too large to share a 12,000-character package. */
-export async function seedSourceMemoryBacklog(node:Central,count=540){
+export async function seedSourceMemoryBacklog(node:Central,count=540,options:{review?:boolean}={}){
  const sourceId='generated-source-backlog',span='Generated recording range. ',text=span.repeat(261);
  node.sources.register({id:sourceId,name:'Generated source backlog',kind:'coding-agent',deviceId:'generated-source-device',platform:'import'});
+ if(options.review)node.memoryRecipeSettings.configure({sourceId,recipes:[RANGE_SELECTION_PERSONAL_RECIPE]});
  node.sourcePipelines.configure(sourceId,{settleSeconds:0});
  const receipts:string[]=[];
  for(let index=0;index<count;index++){

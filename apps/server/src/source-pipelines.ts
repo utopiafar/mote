@@ -322,7 +322,7 @@ export class SourcePipelineRuntime {
           this.enqueueWork(this.row(row.id)!);
         }
       }
-      rows=db.prepare("SELECT * FROM source_pipeline_work WHERE state IN ('pending','blocked','failed') ORDER BY updated_at LIMIT ?").all(limit) as WorkRow[];
+      rows=db.prepare("SELECT w.* FROM source_pipeline_work w LEFT JOIN execution_steps e ON e.id='source.archive-group:'||w.id||':'||w.generation WHERE w.state IN ('pending','blocked','failed') ORDER BY CASE WHEN e.state='running' THEN 0 ELSE 1 END, w.updated_at, w.rowid LIMIT ?").all(limit) as WorkRow[];
       for(const row of rows){
         const id=stepId(row.id,row.generation),step=this.engine.get(id);
         if(!step)this.enqueueWork(row);

@@ -1,5 +1,5 @@
 import {evidenceDeletionForAssembly} from '../plugins/evidence-deletion.js';
-import {capturePolicyForPlatform,capturePolicySchema,captureSchema,defaultCapturePolicy,rangeSchema,sourceSchema} from '@mote/shared';
+import {capturePolicyForPlatform,capturePolicySchema,captureSchema,rangeSchema,sourceSchema} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {assertExternalCaptures,assertCaptureAttachments} from '../capture-admission.js';
@@ -95,7 +95,7 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
       requireOwner(req);
       const body=capturePolicyResetSchema.parse(req.body??{});
       const expectedRevision=body.revision??configService.revision;
-      await configService.updateMany({capturePolicy:defaultCapturePolicy()},expectedRevision,true);
+      await configService.updateMany({capturePolicy:{}},expectedRevision,true);
       return policyPayload();
     });
     app.post('/api/captures',async(req,reply)=>{const input=captureSchema.parse(req.body),c=credential(req);assertExternalCaptures([input],!c);assertCaptureAttachments([input],files,c);if(c)connections.assertCapture(c,input);const result=await diagnostics.measure('ingest','capture',()=>ingress.capture(input,()=>{assertRequestActive(req);assertCaptureAttachments([input],files,c);if(c)connections.assertCapture(c,input);}),r=>({count:r.duplicate?0:1}));return reply.code(result.duplicate?200:201).send(result);});
