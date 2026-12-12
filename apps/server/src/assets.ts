@@ -6,7 +6,7 @@ import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsy
 import {rm} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
-import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,writeContentFile} from './private-storage.js';
+import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,readContentFileAsync,statPrivateFileAsync,writeContentFile} from './private-storage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {prepareAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine,type AssetPart} from './asset-part-metadata.js';
@@ -164,6 +164,17 @@ export class AssetStore {
   if(expected&&hashOf(bytes)!==expected)throw new StoreError('Asset checksum mismatch',500);
   return bytes;
  }
+ private async partAsync(asset:Asset,index:number,partChecksums?:readonly string[]){
+  const parent=join(this.directory,asset.hash);
+  const path=join(parent,String(index)),plain=path+'.plain';
+  const info=await statPrivateFileAsync(plain);
+  if(info&&info.size>FILE_PART_BYTES)throw new StoreError('Asset part exceeds request resources',500);
+  const bytes=await readContentFileAsync(path);
+  let expected=partChecksums?.[index];
+  if(expected===undefined&&!partChecksums&&asset.metadata_json){try{const parsed=JSON.parse(asset.metadata_json) as {partChecksums?:string[]};expected=parsed.partChecksums?.[index];}catch{}}
+  if(expected&&hashOf(bytes)!==expected)throw new StoreError('Asset checksum mismatch',500);
+  return bytes;
+ }
  private parsePartChecksums(asset:Asset):readonly string[]|undefined{
   if(!asset.metadata_json)return undefined;
   try{return (JSON.parse(asset.metadata_json) as {partChecksums?:string[]}).partChecksums;}catch{return undefined;}
@@ -182,6 +193,20 @@ export class AssetStore {
    }
    const checksums=this.parsePartChecksums(asset);
    for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=this.part(asset,part,checksums);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
+  }finally{release();}
+ }
+ async *bytesAsync(hash:string,start=0,end?:number):AsyncGenerator<Buffer>{
+  const asset=this.get(hash);end??=asset.bytes-1;
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
+  const release=this.holdRead(hash);
+  try{
+   if(asset.format==='blob'){
+    const raw=await readContentFileAsync(join(this.store.directory,'blobs',hash));
+    yield raw.subarray(start,end+1);
+    return;
+   }
+   const checksums=this.parsePartChecksums(asset);
+   for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=await this.partAsync(asset,part,checksums);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
   }finally{release();}
  }
  read(hash:string){const asset=this.get(hash);if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);const bytes=Buffer.concat([...this.bytes(hash)],asset.bytes);if(hashOf(bytes)!==hash)throw new StoreError('Asset checksum mismatch',500);return bytes;}

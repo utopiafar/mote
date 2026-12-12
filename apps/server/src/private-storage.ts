@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {closeSync,chmodSync,existsSync,fsyncSync,mkdirSync,openSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
+import {access,chmod,readFile,stat} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
 
@@ -56,6 +57,27 @@ export function readContentFile(path:string):Buffer {
   const plain=path+'.plain';
   if(existsSync(plain))return readFileSync(plain);
   throw new Error('Content object must use .plain format');
+}
+
+export async function readContentFileAsync(path:string):Promise<Buffer> {
+  let hasLegacyAes=false;
+  try {await access(path+'.aes');hasLegacyAes=true;}
+  catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  if(hasLegacyAes)throw new Error(LEGACY_ENCRYPTION_ERROR);
+  try {return await readFile(path+'.plain');}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error('Content object must use .plain format');
+    throw error;
+  }
+}
+
+export async function statPrivateFileAsync(path:string) {
+  let info;
+  try {info=await stat(path);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  if(!info.isFile())throw new Error('Private storage requires a file');
+  if((info.mode&0o777)!==0o600)try{await chmod(path,0o600);}catch{/* ignore chmod error on special FS */}
+  return info;
 }
 
 export function writeContentFile(path:string,bytes:Buffer) {

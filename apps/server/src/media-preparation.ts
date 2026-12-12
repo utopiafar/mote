@@ -100,10 +100,11 @@ export class MediaPreparation {
       endpoint===mediaRoleEndpoint(role,this.options.media)&&Boolean(job&&active(job.state)&&!job.controller.signal.aborted);
   }
   async status(role:MediaRole){
-    const before=this.model(role),health:ReturnType<typeof mediaModelHealth>=before.state==='ready'&&!this.unsupported(role)?await this.health(role):{ready:false};
+    const before=this.model(role),canBeReady=before.state==='ready'&&!this.unsupported(role)&&(this.options.runtime==='docker'||Boolean(this.owned(role)));
+    const health:ReturnType<typeof mediaModelHealth>=canBeReady?await this.health(role):{ready:false};
     // Read job and ownership AFTER health: cancellation/stop/configuration may
     // have completed while an authenticated response was still in flight.
-    const unsupported=this.unsupported(role),model=this.model(role),job=this.jobs.get(role),runtimeReady=!this.closing&&!unsupported&&model.state==='ready'&&model.version===before.version&&!this.stopping.has(role)&&health.ready&&(this.options.runtime==='docker'||Boolean(this.owned(role)));
+    const unsupported=this.unsupported(role),model=canBeReady?this.model(role):before,job=this.jobs.get(role),runtimeReady=!this.closing&&!unsupported&&model.state==='ready'&&model.version===before.version&&!this.stopping.has(role)&&health.ready&&(this.options.runtime==='docker'||Boolean(this.owned(role)));
     const preparationLost=job?.state==='prepared'&&model.state!=='ready',workerLost=job?.state==='ready'&&!runtimeReady;
     return {role,state:unsupported?'unsupported':preparationLost||workerLost?'failed':job?.state??(runtimeReady?'ready':'idle'),id:job?.id,startedAt:job?.startedAt,error:unsupported??(preparationLost?'model_install_failed':workerLost?'worker_unavailable':job?.error),runtime:this.options.runtime,runtimeReady,model,...(health.missingDependencies?{missingDependencies:health.missingDependencies}:{})};
   }

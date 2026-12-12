@@ -5,7 +5,7 @@ import {originalReferenceRoute,rememberOriginalReturn} from './ask-original-refe
 import {chatHref} from './chat-link';
 import {unsentDrafts,unsentImages} from './plugins/ask/chat-drafts';
 import {confirmNavigation} from './unsaved';
-import { useEffect,useRef,useState } from 'react';
+import { useEffect,useMemo,useRef,useState,useSyncExternalStore } from 'react';
 import {noteMaterialPage,noteAssetTarget,noteQuoteCaptureId,type NoteReadSpan} from './note-material-render';
 import {ArchivedFileButton} from './ArchivedFileButton';
 import {formatEvidenceRef,type ArchivedFile} from '@mote/shared';
@@ -18,6 +18,7 @@ import { useResource } from './useResource';
 import { FEATURE_INVENTORY_POLL_MS } from './resource-cache';
 import type { LibraryCatalogDescriptor } from '@mote/shared';
 import { FeatureActions, FeaturePanels, FeatureView } from './features/runtime';
+import { webFeatures } from './features/registry';
 import { AnswerMarkdown } from './plugins/ask/AnswerMarkdown';
 import { AttributionEditor, AttributionSummary, type AttributionContext } from './AttributionContext';
 import { memoryMaterialRoute } from './memory-source-route';
@@ -154,12 +155,28 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
     scope?: Scope;
 }) {
     const [sourceTools,setSourceTools]=useState<HTMLDivElement|null>(null);
+    const [showRaw,setShowRaw]=useState(false);
+    const [settled,setSettled]=useState(()=>material.coverage.state==='complete'&&!['pending','running'].includes(material.indexing?.state??''));
     const detailsButton=useRef<HTMLButtonElement>(null);
     const [offset, setOffset] = useState(()=>{const saved=window.history.state?.moteMaterialReturn;return saved?.ref===material.ref&&Number.isSafeInteger(saved.offset)&&saved.offset>=0?saved.offset:0;}), [tab, setTab] = useState('body'),[memberOffset,setMemberOffset]=useState(0), [indexBusy, setIndexBusy] = useState(false), [indexError, setIndexError] = useState('');
+    useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
+    const presentation = useResource<LibraryCatalogDescriptor>(api, agent ? null : '/api/library/descriptor', FEATURE_INVENTORY_POLL_MS);
+    const catalogTypes = presentation.data?.schemaVersion === 1 && Array.isArray(presentation.data.types) ? presentation.data.types : [];
+    const baseCatalog = catalogTypes.find(type => type.kind === material.kind && type.schemaVersion === material.schemaVersion);
+    const sourceViewRenderers = !agent && /^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.test(material.ref)
+        ? webFeatures.views('renderer', { kind: material.kind, schemaVersion: material.schemaVersion, representation: 'owner-material' }).filter(entry => !baseCatalog?.detail || entry.id === baseCatalog.detail)
+        : [];
+    const usesSourceView = sourceViewRenderers.length === 1 && sourceViewRenderers[0].id.startsWith('source-item.');
+    const pollMs = settled ? undefined : 5000;
     // Each range is pinned to the selected revision. Identity is also the React key.
     const scopeQuery = new URLSearchParams(scope).toString();
-    const read = useResource<ReadPage>(api, agent ? `/api/agent-view/material-read?ref=${encodeURIComponent(material.ref)}&offset=${offset}&${scopeQuery}` : `/api/materials/${encodeURIComponent(material.id)}/read?revision=${material.revision}&offset=${offset}&length=4000`, 5000);
-    const current = useResource<Material>(api, agent ? null : `/api/materials/${encodeURIComponent(material.id)}`, 5000);
+    const readPath = agent
+        ? `/api/agent-view/material-read?ref=${encodeURIComponent(material.ref)}&offset=${offset}&${scopeQuery}`
+        : usesSourceView && !showRaw
+            ? null
+            : `/api/materials/${encodeURIComponent(material.id)}/read?revision=${material.revision}&offset=${offset}&length=4000`;
+    const read = useResource<ReadPage>(api, readPath, pollMs);
+    const current = useResource<Material>(api, agent ? null : `/api/materials/${encodeURIComponent(material.id)}`, pollMs);
     const members = useResource<{
         items: {
             id: string;
@@ -174,14 +191,17 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
             name: string;
         }[];
     }>(api, !agent && tab === 'origin' ? '/api/sources' : null);
-    const presentation = useResource<LibraryCatalogDescriptor>(api, agent ? null : '/api/library/descriptor', FEATURE_INVENTORY_POLL_MS);
     const selected = current.error === undefined && current.data?.revision === material.revision ? current.data : read.error === undefined ? read.data?.material ?? material : material;
     const rebuilding = selected.coverage.reason === 'source_evidence_changed' || read.error instanceof ApiError && read.error.status === 409;
+    useEffect(()=>{
+        setSettled(!rebuilding&&selected.coverage.state==='complete'&&!['pending','running'].includes(selected.indexing?.state??''));
+    },[rebuilding,selected.coverage.state,selected.indexing?.state]);
     const historical = current.error === undefined && current.data && current.data.revision !== material.revision;
     const memorySource = !agent && !historical && current.error === undefined && current.data?.ref === material.ref ? current.data.memorySource : undefined;
     const codingContext = !agent && !historical && current.error === undefined && current.data?.ref === material.ref ? current.data.codingContext : undefined;
-    const catalog = (presentation.data?.schemaVersion === 1 && Array.isArray(presentation.data.types) ? presentation.data.types : []).find(type => type.kind === selected.kind && type.schemaVersion === selected.schemaVersion);
+    const catalog = catalogTypes.find(type => type.kind === selected.kind && type.schemaVersion === selected.schemaVersion);
     const ownerNote=!agent&&material.kind==='mote.note'&&material.schemaVersion===2;
+    const sourceToolsContext=useMemo(()=>({target:sourceTools,onRawChange:setShowRaw}),[sourceTools]);
     const failureInstance=useRef({});
     useEffect(()=>{if(read.error!==undefined||current.error!==undefined)onSavedOriginSettled?.(failureInstance.current);},[read.error,current.error,onSavedOriginSettled]);
     const openSavedOrigin=(ref:string)=>{if(onOpenSavedOrigin){if(readEvidenceRoute(window.location.hash)===material.ref)window.history.replaceState({...window.history.state,moteMaterialReturn:{ref:material.ref,offset}},'',window.location.href);onOpenSavedOrigin(ref);}else onOpen(ref);};
@@ -196,7 +216,8 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
     finally {
         setIndexBusy(false);
     } };
-    return <SourceMaterialToolsContext.Provider value={{target:sourceTools}}><article className={'panel panel-pad material-detail'+(ownerNote?' note-material-reader':'')}>{!agent&&!historical&&current.error===undefined&&current.data?.ref===material.ref&&read.error===undefined&&read.data?.material.ref===material.ref&&<><button type="button" className="button material-reader-acquaintance" onClick={()=>{if(!confirmNavigation())return;const draft=unsentDrafts.get(api);if((draft?.question||draft?.attachments.length||unsentImages.get(api)?.length)&&!window.confirm(moteText('有未保存的修改。离开并丢弃修改？')))return;unsentDrafts.delete(api);unsentImages.delete(api);window.location.hash=chatHref({kind:'material',ref:selected.ref.slice('material:'.length)});}}>{moteText('初次认识')}</button><a className="button material-reader-ask" href={originalReferenceRoute('material',selected.ref)} onClick={event=>{if(!confirmNavigation()){event.preventDefault();return;}rememberOriginalReturn(api,'material',selected.ref);}}>{moteText('围绕这份资料提问')}<ArrowUpRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></>}<header className="material-reader-heading">
+    const readReady = Boolean(read.data && read.data.material.ref === material.ref);
+    return <SourceMaterialToolsContext.Provider value={sourceToolsContext}><article className={'panel panel-pad material-detail'+(ownerNote?' note-material-reader':'')}>{!agent&&!historical&&!rebuilding&&current.error===undefined&&current.data?.ref===material.ref&&(usesSourceView||(read.error===undefined&&readReady))&&<><button type="button" className="button material-reader-acquaintance" onClick={()=>{if(!confirmNavigation())return;const draft=unsentDrafts.get(api);if((draft?.question||draft?.attachments.length||unsentImages.get(api)?.length)&&!window.confirm(moteText('有未保存的修改。离开并丢弃修改？')))return;unsentDrafts.delete(api);unsentImages.delete(api);window.location.hash=chatHref({kind:'material',ref:selected.ref.slice('material:'.length)});}}>{moteText('初次认识')}</button><a className="button material-reader-ask" href={originalReferenceRoute('material',selected.ref)} onClick={event=>{if(!confirmNavigation()){event.preventDefault();return;}rememberOriginalReturn(api,'material',selected.ref);}}>{moteText('围绕这份资料提问')}<ArrowUpRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></>}<header className="material-reader-heading">
         <div><h2>{selected.kind==='mote.state-series'&&selected.title==='device_event'?moteText('设备事件'):selected.title}</h2><p>{materialKind(selected.kind, catalog?.label)}{!ownerNote&&<> · {sourceDisplay(selected.origin.sourceId)}</>}{(selected.origin.lastAt??selected.origin.firstAt)&&<> · {dateTime((selected.origin.lastAt??selected.origin.firstAt)!)}</>}</p></div>
         <button ref={detailsButton} type="button" className="text-button reader-details-trigger"
             aria-haspopup="dialog" aria-expanded={tab==='origin'} aria-label={moteText('来源与处理')}
@@ -216,7 +237,7 @@ export function MaterialDetail({ api, material, onOpen, onOpenSavedOrigin, onSav
             {codingContext.requests.map(request=><div key={request.eventId}><button className="text-button" type="button" onClick={()=>onOpen(formatEvidenceRef('capture',request.id))}>{moteText('用户原文')}{request.recordedAt?' · '+dateTime(request.recordedAt):''}</button><blockquote>{request.quote}</blockquote></div>)}
         </details>}
     </section>}
-    {!rebuilding && read.error === undefined && current.error === undefined && read.data && read.data.material.ref===material.ref && <FeatureView catalog={catalog} api={api} onOpen={onOpen} value={{ ...selected, representation: agent ? 'markdown' : 'owner-material', text: read.data.text }} fallback={ownerNote?<NoteMaterialBody key={noteReaderKey(api,material.ref)} api={api} page={read.data} onOpen={onOpen} onOpenSavedOrigin={openSavedOrigin} onSavedOriginSettled={onSavedOriginSettled} offset={offset} onOffset={setOffset}/>:<><AnswerMarkdown onOpen={onOpen} answer={{ answer: read.data.text, runId: selected.ref, trace: [], citations: [] }}/><p className="fine-print">{moteText('从第 {0} 个字符开始', offset + 1)} · {read.data.textRange.total}</p><div className="processing-actions">{offset > 0 && <button className="button" onClick={() => setOffset(0)}>{moteText('返回第一页')}</button>}{read.data.textRange.nextOffset !== null && <button className="button" onClick={() => setOffset(read.data!.textRange.nextOffset!)}>{moteText('继续展开')}</button>}</div></>}/>}
+    {!rebuilding && read.error === undefined && current.error === undefined && (usesSourceView || readReady) && <FeatureView catalog={catalog} api={api} onOpen={onOpen} value={{ ...selected, representation: agent ? 'markdown' : 'owner-material', text: read.data?.text ?? '' }} fallback={!readReady ? <Loading/> : ownerNote?<NoteMaterialBody key={noteReaderKey(api,material.ref)} api={api} page={read.data!} onOpen={onOpen} onOpenSavedOrigin={openSavedOrigin} onSavedOriginSettled={onSavedOriginSettled} offset={offset} onOffset={setOffset}/>:<><AnswerMarkdown onOpen={onOpen} answer={{ answer: read.data!.text, runId: selected.ref, trace: [], citations: [] }}/><p className="fine-print">{moteText('从第 {0} 个字符开始', offset + 1)} · {read.data!.textRange.total}</p><div className="processing-actions">{offset > 0 && <button className="button" onClick={() => setOffset(0)}>{moteText('返回第一页')}</button>}{read.data!.textRange.nextOffset !== null && <button className="button" onClick={() => setOffset(read.data!.textRange.nextOffset!)}>{moteText('继续展开')}</button>}</div></>}/>}
     {!agent && <FeatureActions position="detail" catalog={catalog} api={api} onOpen={onOpen} value={{ ...selected, representation: 'owner-material', text: read.data?.text ?? '' }}/>}
     <ReaderDetails open={tab === 'origin'} opener={detailsButton} onClose={()=>setTab('body')}>
     <div className="reader-source-details"><div className="source-material-tools-target" ref={setSourceTools}/>    {memorySource?.status === 'ready' && <a className="button" href={memoryMaterialRoute(selected.ref)}>{moteText('仅从这份正式资料提取记忆')}</a>}
