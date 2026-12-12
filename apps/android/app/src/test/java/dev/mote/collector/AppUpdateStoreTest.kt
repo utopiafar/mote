@@ -83,22 +83,24 @@ class AppUpdateStoreTest {
         val profile = RuntimeProfile.DEV
         val staleApk = File(store.directory, "b".repeat(64) + ".apk").apply { writeText("old apk") }
         val stalePart = File(store.directory, "c".repeat(64) + ".part").apply { writeText("old part") }
+        val nextRun = maxOf(49L, store.installedVersionCode() - AppReleaseVerifier.DEV_VERSION_CODE_BASE + 1L)
+        val nextCode = AppReleaseVerifier.DEV_VERSION_CODE_BASE + nextRun
         val asset = AppReleaseAsset(
-            name = "mote-android-dev-arm64-0.0.92-build.49.apk",
-            url = "https://github.com/utopiafar/mote/releases/download/android-dev-49-abcdef012345/mote-android-dev-arm64-0.0.92-build.49.apk",
+            name = "mote-android-dev-arm64-0.0.92-build.$nextRun.apk",
+            url = "https://github.com/utopiafar/mote/releases/download/android-dev-$nextRun-abcdef012345/mote-android-dev-arm64-0.0.92-build.$nextRun.apk",
             size = 1024L,
             sha256 = "a".repeat(64),
             packageName = app.packageName,
-            versionCode = 1_000_000_049L,
-            versionName = "0.0.92-dev.49",
+            versionCode = nextCode,
+            versionName = "0.0.92-dev.$nextRun",
         )
         val keepPart = store.part(asset).apply { writeBytes(ByteArray(300)) }
         val release = AppRelease(
-            version = "0.0.92-dev.49",
+            version = "0.0.92-dev.$nextRun",
             channel = "dev",
             repository = "utopiafar/mote",
-            tag = "android-dev-49-abcdef012345",
-            notesUrl = "https://github.com/utopiafar/mote/releases/tag/android-dev-49-abcdef012345",
+            tag = "android-dev-$nextRun-abcdef012345",
+            notesUrl = "https://github.com/utopiafar/mote/releases/tag/android-dev-$nextRun-abcdef012345",
             assets = listOf(asset),
         )
         store.beginOperation("op-dev", "update")
