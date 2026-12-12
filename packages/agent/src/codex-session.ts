@@ -70,33 +70,28 @@ export class CodexSession {
   private usage?:TokenUsage;
   private turnError?:unknown;
   private usageInterrupted=false;
-  private imageSettlements=new Map<string,'true-pending'|'true'|'true-rejected'|'true-unknown'|'false'>();
+  private settledImages=new Set<string>();
   constructor(private options:Pick<AgentOptions,'model'|'contextWindow'|'reasoningEffort'|'serviceTier'|'agentTimeoutMs'|'codex'|'runModel'|'authorizeModelRequest'>,private toolCall:(name:string,args:unknown,callId:string,deliver:CodexToolDelivery)=>Promise<unknown>,private observe?:(event:AgentTraceEvent)=>void,private onUsage?:(usage:TokenUsage)=>void,private confirmImageDeliveryPort?:(token:string,delivered:boolean)=>unknown|Promise<unknown>,private assertImageDeliveryCurrent?:()=>void){this.budget=new ActiveExecutionBudget(options.agentTimeoutMs===undefined?DEFAULT_AGENT_EXECUTION_TIMEOUT_MS:options.agentTimeoutMs);}
 
   private providerError(details?:ProviderFailureDetails,diagnostic:FailureDiagnostics={source:'unknown'}){return new AgentProviderError(details,{...diagnostic,modelId:this.options.model});}
 
-  /** True is attempted at most once. A definitive non-2xx rejection allows one
-   * false fallback to release the Host reservation; a network-unknown true
-   * failure does not, because the writer may already have applied it. */
+  /** True is attempted at most once; a definitive rejection allows one false
+   * fallback, whereas an ambiguous transport error keeps the token settled. */
   private async settleImageDelivery(token:string,delivered:boolean){
-    const state=this.imageSettlements.get(token);
+    if(this.settledImages.has(token))return;
     if(delivered){
-      if(state==='true-pending'||state==='true'||state==='true-rejected'||state==='true-unknown'||state==='false')return;
-      this.imageSettlements.set(token,'true-pending');
-      try{this.assertImageDeliveryCurrent?.();}
-      catch(error){this.imageSettlements.set(token,'true-rejected');throw error;}
-      try{await this.confirmImageDeliveryPort?.(token,true);this.imageSettlements.set(token,'true');}
+      this.assertImageDeliveryCurrent?.();
+      this.settledImages.add(token);
+      try{await this.confirmImageDeliveryPort?.(token,true);}
       catch(error){
-        if(error instanceof ImageAcknowledgementRejected){this.imageSettlements.set(token,'true-rejected');throw error;}
-        this.imageSettlements.set(token,'true-unknown');
+        if(error instanceof ImageAcknowledgementRejected){this.settledImages.delete(token);throw error;}
         this.fail(error instanceof AgentProviderError?error:this.providerError(undefined,{...errorDiagnostics(error),stage:'tool'}));throw this.failure;
       }
       return;
     }
-    if(state==='true-pending'||state==='true'||state==='true-unknown'||state==='false')return;
-    this.imageSettlements.set(token,'false');
+    this.settledImages.add(token);
     try{await this.confirmImageDeliveryPort?.(token,false);}
-    catch{/* Preserve the original steer/ack failure; a false retry cannot become true. */}
+    catch{/* Preserve the original steer/ack failure. */}
   }
 
   async start(instructions:string,tools:CodexTool[],workspace?:string):Promise<void>{

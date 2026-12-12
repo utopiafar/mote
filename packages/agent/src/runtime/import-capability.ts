@@ -1,7 +1,8 @@
-import type {HarnessNotification} from '@deepseek-ai/dsh-sdk-client';
 import type {ImportHostMedia,ImportReviewDecision,TokenUsage,OpenCodeRequestUsage} from '@mote/shared';
 import {ImportTaskContractError,importSkillDescriptor,importTaskDescriptor,resolveImportRecordsPath} from '../tasks/import.js';
 import {AgentResponseError,type AgentOptions} from '../types.js';
+
+export type HarnessNotification = {method: string; params: Record<string, unknown>};
 
 /** One writable import execution, shared by every provider transport. The Host
  * owns the workspace and manifest validation; an implementation only returns a

@@ -1,5 +1,4 @@
 import {DEFAULT_MODEL_MAX_TOKENS,isLocalCliProtocol,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
-import {IMAGE_MAX_BYTES} from '@mote/shared';
 import {AgentConfigurationError, type AgentOptions} from '../types.js';
 
 const protocols: ModelProtocol[] = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server', 'cli-plugin'];
@@ -12,10 +11,6 @@ const defaults: Record<ModelProtocol, string> = {
   'anthropic-messages': 'https://api.anthropic.com',
   'google-generative-ai': 'https://generativelanguage.googleapis.com/v1beta',
 };
-// These providers document the newer Chat Completions output limit field.
-// MiniMax: https://platform.minimax.cn/docs/api-reference/text-chat-openai
-// Select by explicit provider configuration, never by model-name guessing.
-const completionTokenProviders = new Set(['openai', 'azure-openai', 'minimax']);
 const forbiddenHeaders = new Set(['host', 'content-length', 'content-type', 'connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'keep-alive', 'proxy-authorization', 'proxy-authenticate', 'accept-encoding']);
 const forbiddenBody = new Set([
   'model', 'messages', 'input', 'prompt', 'instructions', 'system', 'systeminstruction', 'contents',
@@ -118,38 +113,4 @@ export function modelConnection(options: ConnectionOptions) {
   const effort = options.reasoningEffort ?? (protocol === 'deepseek' ? 'high' : 'auto');
   const route = protocol === 'deepseek' ? 'deepseek-official' : protocol === 'google-generative-ai' ? 'google' : 'mote-model';
   return {protocol, baseUrl, effort, route};
-}
-
-/** Prevent upstream profile defaults from uploading additional host/session metadata. */
-export function harnessPrivacyEntries(): unknown[] {
-  return ['session-log-deepseek', 'plugin-package-inventory-deepseek'].map(id => ({id, disabled: true}));
-}
-
-/** Route selection is explicit protocol configuration, never semantic dispatch. */
-export function modelRuntimeEntries(options: ConnectionOptions): unknown[] {
-  if(options.protocol==='codex-app-server'||options.protocol==='cli-plugin')throw new AgentConfigurationError('Local CLI runtimes do not use the HTTP model runtime.');
-  const {protocol, baseUrl, effort, route} = modelConnection(options);
-  const capability = resolveModelCapabilities(options);
-  const maxTokens = capability.maxOutputTokens;
-  const requestTimeoutMs = options.requestTimeoutMs;
-  const model = {id: options.model!, name: options.model!, contextWindow: capability.contextWindow, maxTokens};
-  if (protocol === 'deepseek') return [{id: 'llm-deepseek', config: {
-    ...(effort === 'auto' ? {thinking: 'disabled'} : {thinking: effort === 'off' ? 'disabled' : 'enabled', reasoningEffort: effort}),
-    maxTokens, streamIdleTimeoutMs: Math.max(30_000, requestTimeoutMs ?? 30_000), baseURL: baseUrl,
-    models: [{...model, inputModalities: ['text', 'image']}],
-  }}];
-  return [
-    {id: 'llm-deepseek', disabled: true},
-    {insert: [{id: 'mote-llm', name: import.meta.resolve('@deepseek-ai/dsh-llm-pi-ai'), config: {providers: {
-      [route]: {
-        ...(protocol === 'google-generative-ai' ? {} : {api: protocol}),
-        apiKeyEnv: 'MOTE_MODEL_API_KEY', baseURL: baseUrl,
-        requestImageMaxBytes: IMAGE_MAX_BYTES,
-        models: [{...model, input: ['text','image'], reasoningEfforts: effort === 'auto' ? false : {off: null, low: 'low', high: 'high', max: 'max'}}],
-        ...(effort === 'auto' ? {} : {reasoning: effort}),
-        ...(protocol === 'openai-completions' ? {compat: {supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: effort !== 'auto', maxTokensField: completionTokenProviders.has(options.provider ?? '') ? 'max_completion_tokens' : 'max_tokens'}} : {}),
-        transport: 'sse', streamIdleTimeoutMs: Math.max(30_000, requestTimeoutMs ?? 30_000),
-      },
-    }}}]},
-  ];
 }

@@ -1,9 +1,7 @@
-import {AsyncResource} from 'node:async_hooks';
-import {createServer} from 'node:http';
-import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
-import {ProviderFailure,providerHttpFailure,errorDiagnostics,sanitizeFailureDiagnostics,safeUpstreamRequestId,normalizeOpenCodeRequestUsage,type FailureDiagnostics} from '@mote/shared';
-import {DEFAULT_MODEL_REQUEST_TIMEOUT_MS,OPENCODE_GO_PROVIDER} from '@mote/shared/models';
-import {AgentProviderError,type AgentOptions} from '../types.js';
+import {createHash} from 'node:crypto';
+import {errorDiagnostics,safeUpstreamRequestId,type FailureDiagnostics} from '@mote/shared';
+import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
+import type {AgentOptions} from '../types.js';
 import {createRequestBudget} from './request-budget.js';
 import {openCodeRequestMeasurement,type ObserveOpenCodeUsage} from './opencode-usage.js';
 
@@ -198,79 +196,4 @@ async function isContextOverflow(response:Response):Promise<boolean>{
     const codes=[value.code,value.error?.code,value.error?.type];
     return codes.some(code=>code==='context_length_exceeded'||code==='context_window_exceeded'||code==='input_too_large');
   }catch{return false;}finally{clearTimeout(timer);void reader.cancel().catch(()=>undefined);}
-}
-
-export function modelFailureReporter(transport:FetchTransport){
-  const configured=process.env.MOTE_MODEL_OBSERVER;if(!configured)return undefined;
-  const {url,token}=JSON.parse(configured) as {url:string;token:string};
-  return async(value:FailureReport)=>{const response=await transport(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(value),redirect:'error',signal:AbortSignal.timeout(5000)});await response.body?.cancel();if(!response.ok)throw Error('Host transport observer unavailable');};
-}
-
-export function openCodeUsageReporter(transport:FetchTransport):ObserveOpenCodeUsage|undefined {
-  const configured=process.env.MOTE_MODEL_OBSERVER;if(!configured)return;
-  const {usageUrl,token}=JSON.parse(configured) as {usageUrl?:string;token:string};
-  if(!usageUrl)return;
-  return async usage=>{
-    const response=await transport(usageUrl,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-      body:JSON.stringify(usage),redirect:'error',signal:AbortSignal.timeout(1000)});
-    await response.body?.cancel();
-  };
-}
-
-export function modelRequestAuthorization(transport:FetchTransport){
-  const configured=process.env.MOTE_MODEL_OBSERVER;if(!configured)return undefined;
-  const {authorizationUrl,token,authorizationTimeoutMs=DEFAULT_MODEL_REQUEST_TIMEOUT_MS}=JSON.parse(configured) as {authorizationUrl?:string;token:string;authorizationTimeoutMs?:number};
-  if(!authorizationUrl)return undefined;
-  return async(signal?:AbortSignal)=>{
-    // Original-evidence authorization shares the caller's request deadline.
-    const deadline=AbortSignal.timeout(authorizationTimeoutMs);
-    const response=await transport(authorizationUrl,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-      body:'{}',redirect:'error',signal:signal?AbortSignal.any([signal,deadline]):deadline});
-    await response.body?.cancel();
-    if(!response.ok)throw Error('Host model evidence authorization denied');
-  };
-}
-
-/** Host-private transport reporting. No body, endpoint or credential is accepted.
- * This is not registered as a model tool. The host owns subsequent retry. */
-export async function observeModelTransport(authorize?:()=>void|Promise<void>,authorizationTimeoutMs=DEFAULT_MODEL_REQUEST_TIMEOUT_MS,observeUsage?:ObserveOpenCodeUsage){
- const authorization=authorize?AsyncResource.bind(authorize):undefined;
- const reportUsage=observeUsage?AsyncResource.bind(observeUsage):undefined;
- const usageRequests=new Set<string>();
- const token=randomBytes(32).toString('hex');let reject!:(error:AgentProviderError)=>void;
- const failure=new Promise<never>((_,fail)=>reject=fail);void failure.catch(()=>{});
- const server=createServer(async(req,res)=>{
-  const auth=Buffer.from(req.headers.authorization??''),expected=Buffer.from('Bearer '+token);
-  if(req.method!=='POST'||!['/failure','/authorize',...(reportUsage?['/usage']:[])].includes(req.url??'')||auth.length!==expected.length||!timingSafeEqual(auth,expected)){res.writeHead(403).end();return;}
-  try{let text='';for await(const chunk of req){text+=chunk;if(Buffer.byteLength(text)>(req.url==='/usage'?2048:1024))throw Error();}const value=JSON.parse(text);
-   if(req.url==='/usage'){
-    const usage=normalizeOpenCodeRequestUsage(value);
-    if(!usage){res.writeHead(400).end();return;}
-    const sample=usage.modelRequestId+':'+usage.requestState;
-    if(!usageRequests.has(sample)){
-      usageRequests.add(sample);
-      try{await reportUsage?.(usage);}catch{/* Observation cannot stop the model. */}
-    }
-    res.writeHead(204).end();
-    return;
-   }
-   if(req.url==='/authorize'){
-    if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==0)throw Error();
-    try{await authorization?.();res.writeHead(200).end();}catch(error){res.writeHead(409).end();reject(error instanceof ProviderFailure?new AgentProviderError(error.details):new AgentProviderError({category:'blocked',code:'context_evidence_restricted'}));}return;
-   }
-   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['status','retryAfter','diagnostic'].includes(k))||!Number.isInteger(value.status)||value.status<0||value.status>599||value.status>0&&value.status<300||value.retryAfter!==undefined&&(typeof value.retryAfter!=='string'||value.retryAfter.length>128))throw Error();
-   res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');
-   const diagnostic=sanitizeFailureDiagnostics(value.diagnostic);
-   const source = value.status===0 ? 'transport' : diagnostic.source==='runtime' ? 'runtime' : 'http';
-   reject(new AgentProviderError(value.status===0?{category:'transient',code:'provider_network'}:providerHttpFailure(value.status,value.retryAfter),{
-     source,stage:'model',errorType:diagnostic.errorType,
-     ...(source==='http' ? {httpStatus:diagnostic.httpStatus??value.status,upstreamRequestId:diagnostic.upstreamRequestId}
-       : {code:diagnostic.code??'unknown'}),
-   }));
-  }catch{res.writeHead(400).end();}
- });
- server.requestTimeout=5000;server.headersTimeout=5000;
- await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',()=>{server.off('error',reject);resolve();});});
- const address=server.address();if(!address||typeof address==='string')throw Error('Transport observer unavailable');
- return {configuration:{url:'http://127.0.0.1:'+address.port+'/failure',authorizationUrl:'http://127.0.0.1:'+address.port+'/authorize',authorizationTimeoutMs,token,...(reportUsage?{usageUrl:'http://127.0.0.1:'+address.port+'/usage'}:{})},failure,close:()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());})};
 }

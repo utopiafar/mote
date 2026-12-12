@@ -28,27 +28,17 @@
     }
   },
   "scripts": {
-    "build": "tsc -b --stopBuildOnErrors && cp src/plugin.mjs dist/plugin.mjs && cp src/runtime/cli/mcp-stdio-relay.mjs dist/runtime/cli/mcp-stdio-relay.mjs",
+    "build": "tsc -b --stopBuildOnErrors && cp src/runtime/cli/mcp-stdio-relay.mjs dist/runtime/cli/mcp-stdio-relay.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/dsh": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-fs-local": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-llm-pi-ai": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-sdk-client": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-sdk-jsonrpc-server": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-skill": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-tool-fs": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-tool-skill": "0.2.0-rc.2",
     "@deepseek-ai/dsh-tools": "0.2.0-rc.2",
+    "@mote/plugin-api": "0.1.0",
     "@mote/shared": "0.1.0",
     "eventsource-parser": "3.1.1",
     "remark-parse": "11.0.0",
-    "unified": "11.0.5",
-    "@deepseek-ai/dsh-attachment-local": "0.2.0-rc.2",
-    "@mote/plugin-api": "0.1.0"
+    "unified": "11.0.5"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

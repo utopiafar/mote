@@ -1,5 +1,5 @@
 import type {TokenUsage} from '@mote/shared';
-import type {HarnessNotification} from '@deepseek-ai/dsh-sdk-client';
+import type {HarnessNotification} from './runtime/import-capability.js';
 import {reportProgress,reportTrace,type QueryInput} from './types.js';
 
 type Sample = Omit<TokenUsage,'requests'|'reportedRequests'>;
