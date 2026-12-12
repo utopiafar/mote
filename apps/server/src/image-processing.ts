@@ -94,10 +94,6 @@ export class ImageProcessing {
   this.engine=engine;this.inputs=processing.runtime.imageInputs;installImageSchema(store);
   this.disposeInputs=installImageInputs(store,processing.files,this.inputs);
   this.attachments=new ImageAttachmentIntake(store,processing.files);
-  const db=store.db;
-  db.exec(`CREATE TABLE IF NOT EXISTS image_backfills(id TEXT PRIMARY KEY,query TEXT NOT NULL,watermark INTEGER NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,queued INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'waiting');`);
-  db.exec(`CREATE TABLE IF NOT EXISTS image_backfill_items(batch_id TEXT NOT NULL REFERENCES image_backfills(id) ON DELETE CASCADE,position INTEGER NOT NULL,capture_id TEXT NOT NULL REFERENCES captures(id) ON DELETE CASCADE,intent_id TEXT,PRIMARY KEY(batch_id,position));`);
-  db.exec(`CREATE TABLE IF NOT EXISTS image_exclusions(capture_id TEXT PRIMARY KEY REFERENCES image_inputs(capture_id) ON DELETE CASCADE,hash TEXT NOT NULL,reason TEXT NOT NULL);`);
   this.unregister.push(engine.register({kind:'images.excluded',pool:'images.excluded',concurrency:()=>1,policy:EXECUTION_POLICIES.deterministic,timeoutMs:300000,
    validate:step=>this.exclusion(String(step.input.captureId))===step.input.reason,
    admit:()=>new ExecutionFailure('blocked',APPLEDOUBLE_REASON),execute:async()=>{throw new ExecutionFailure('blocked',APPLEDOUBLE_REASON);},commit:()=>{},
@@ -112,11 +108,41 @@ export class ImageProcessing {
    classify:classifyImageFailure,
   }));
  }
- owns(id:string){return Boolean(this.store.db.prepare('SELECT 1 FROM image_inputs WHERE capture_id=?').get(id));}
+ owns(id:string){return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${id}`));}
  mediaCallCurrent(call:MediaExecutionCall){const step=this.engine.get(call.stepId);return Boolean(step&&String(step.input.fingerprint)===call.generation&&this.valid(step));}
  modelConnections(){const connection=this.options.understanding?.selection().connection;return [...this.processing.modelConnections().filter(connection=>connection.id.endsWith(':image.http')),...(connection?[connection]:[])];}
- private row(id:string){return this.store.db.prepare('SELECT * FROM image_inputs WHERE capture_id=?').get(id) as ImageInputRow|undefined;}
- private exclusion(id:string){return this.store.db.prepare('SELECT x.reason FROM image_exclusions x JOIN image_inputs i ON i.capture_id=x.capture_id AND i.hash=x.hash WHERE x.capture_id=?').get(id)?.reason as string|undefined;}
+ private row(id:string){
+  const raw=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${id}`) as {metadata_json:string}|undefined;
+  return raw?JSON.parse(raw.metadata_json) as ImageInputRow:undefined;
+ }
+ private updateInput(id:string,patch:Partial<ImageInputRow>){
+  const current=this.row(id);if(!current)return;
+  const next={...current,...patch};
+  this.store.db.prepare("UPDATE item_artifacts SET current=?,metadata_json=?,updated_at=? WHERE id=? AND kind='image_input'").run(next.auto_eligible,JSON.stringify(next),new Date().toISOString(),`img_in:${id}`);
+ }
+ private upsertJob(captureId:string,jobKind:string,state:string,error:string|null=null,createdAt=Date.now(),autoEligible=1,ignoreConflict=false){
+  const nowIso=new Date().toISOString(),ts=String(createdAt).padStart(16,'0'),id=`pjob:${captureId}:${jobKind}`;
+  if(ignoreConflict){
+   this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_job',?,?,?,1,?,?)")
+    .run(id,captureId,jobKind,state,JSON.stringify({error,attempts:0,available_at:0,requested:0,auto_eligible:autoEligible,created_at:createdAt}),ts,nowIso);
+   return;
+  }
+  this.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   VALUES(?,?,'perception_job',?,?,?,1,?,?)
+   ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,metadata_json=json_set(metadata_json,'$.error',json_extract(excluded.metadata_json,'$.error')),updated_at=excluded.updated_at`)
+   .run(id,captureId,jobKind,state,JSON.stringify({error,attempts:0,available_at:0,requested:0,auto_eligible:autoEligible,created_at:createdAt}),ts,nowIso);
+ }
+ private getJob(captureId:string,jobKind:string):JobRow|undefined{
+  const row=this.store.db.prepare("SELECT item_id AS capture_id,revision AS kind,content_text AS state,metadata_json FROM item_artifacts WHERE id=? AND kind='perception_job'").get(`pjob:${captureId}:${jobKind}`) as {capture_id:string;kind:string;state:string;metadata_json:string}|undefined;
+  if(!row)return undefined;
+  const meta=JSON.parse(row.metadata_json) as {error?:string|null;attempts?:number;available_at?:number;auto_eligible?:number};
+  return {capture_id:row.capture_id,kind:row.kind,state:row.state,error:meta.error??null,attempts:meta.attempts??0,available_at:meta.available_at??0,auto_eligible:meta.auto_eligible??1};
+ }
+ private exclusion(id:string){
+  const input=this.row(id);if(!input?.hash)return undefined;
+  const row=this.store.db.prepare("SELECT content_text AS reason FROM item_artifacts WHERE id=? AND kind='image_exclusion' AND revision=?").get(`img_excl:${id}`,input.hash) as {reason:string}|undefined;
+  return row?.reason;
+ }
  /** Old imports and new synchronized files share this byte-format admission gate. */
  private excludeMetadata(row:ImageInputRow){
   if(this.exclusion(row.capture_id))return true;
@@ -127,16 +153,17 @@ export class ImageProcessing {
   if(!isAppleDouble(prefix,original.sizeBytes))return false;
   const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
   try{
-   db.prepare('INSERT OR REPLACE INTO image_exclusions VALUES(?,?,?)').run(row.capture_id,row.hash,APPLEDOUBLE_REASON);
+   const nowIso=new Date().toISOString();
+   db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_exclusion',?,?,'{}',1,?,?)").run(`img_excl:${row.capture_id}`,row.capture_id,row.hash,APPLEDOUBLE_REASON,nowIso,nowIso);
    // Retain failed attempts. Revoke unfinished leases before recording the
    // terminal exclusion as the only current operation membership.
    for(const step of this.engine.list({operationId:'image:'+row.capture_id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id,false);
    db.prepare('UPDATE jobs SET active=0 WHERE operation_id=? AND active=1').run('image:'+row.capture_id);
    linkOperationParent(this.store,'file:'+row.capture_id,'image:'+row.capture_id);
    this.engine.enqueue('image:'+row.capture_id,'images.excluded',{captureId:row.capture_id,hash:row.hash,reason:APPLEDOUBLE_REASON},{optional:true,generation:{slot:'exclusion',version:row.hash},initial:{state:'blocked',attempts:0,availableAt:0,error:APPLEDOUBLE_REASON}});
-   db.prepare('UPDATE image_inputs SET auto_eligible=0,understanding_enabled=0 WHERE capture_id=?').run(row.capture_id);
-   db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,'ocr','skipped',?,?) ON CONFLICT(capture_id,kind) DO UPDATE SET state='skipped',error=excluded.error").run(row.capture_id,Date.now(),APPLEDOUBLE_REASON);
-   db.prepare("UPDATE perception_jobs SET state='skipped',error=? WHERE capture_id=?").run(APPLEDOUBLE_REASON,row.capture_id);
+   this.updateInput(row.capture_id,{auto_eligible:0,understanding_enabled:0});
+   this.upsertJob(row.capture_id,'ocr','skipped',APPLEDOUBLE_REASON);
+   db.prepare("UPDATE item_artifacts SET content_text='skipped',metadata_json=json_set(metadata_json,'$.error',?) WHERE item_id=? AND kind='perception_job'").run(APPLEDOUBLE_REASON,row.capture_id);
    db.prepare("UPDATE file_jobs SET state='skipped',stage='archive',summary_state='skipped',error=?,auto_eligible=0 WHERE capture_id=?").run(APPLEDOUBLE_REASON,row.capture_id);
    if(own)db.exec('COMMIT');return true;
   }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
@@ -149,13 +176,13 @@ export class ImageProcessing {
   const service=applied.services.find(s=>s.id===applied.profile.serviceId);
   return {...saved,ocrEndpoint:service?.endpoint??'',ocrProcessorId:applied.profile.processorId,profileId:applied.profile.id};
  }
- view(){return {...(this.options.configService?{revision:this.options.configService.revision}:{}),settings:this.settings(),recent:this.store.db.prepare('SELECT j.capture_id AS id,j.kind,j.state,j.error,i.auto_eligible AS autoEligible FROM perception_jobs j JOIN image_inputs i ON i.capture_id=j.capture_id ORDER BY j.created_at DESC LIMIT 40').all(),jobs:this.store.db.prepare('SELECT j.kind,j.state,i.auto_eligible AS autoEligible,count(*) AS count FROM perception_jobs j JOIN image_inputs i ON i.capture_id=j.capture_id GROUP BY j.kind,j.state,i.auto_eligible').all(),inputs:this.inputs.list(),recipes:this.processing.runtime.imageRecipes.list(),backfills:this.store.db.prepare('SELECT id,state,queued,cursor,watermark FROM image_backfills ORDER BY rowid DESC LIMIT 20').all(),model:this.options.understanding?.selection(this.processing.imageConfiguration('', 'image/png').settings.analysisModel).receipt??null};}
+ view(){return {...(this.options.configService?{revision:this.options.configService.revision}:{}),settings:this.settings(),recent:this.store.db.prepare("SELECT j.item_id AS id,j.revision AS kind,j.content_text AS state,json_extract(j.metadata_json,'$.error') AS error,i.current AS autoEligible FROM item_artifacts j JOIN item_artifacts i ON i.id='img_in:'||j.item_id AND i.kind='image_input' WHERE j.kind='perception_job' ORDER BY j.created_at DESC LIMIT 40").all(),jobs:this.store.db.prepare("SELECT j.revision AS kind,j.content_text AS state,i.current AS autoEligible,count(*) AS count FROM item_artifacts j JOIN item_artifacts i ON i.id='img_in:'||j.item_id AND i.kind='image_input' WHERE j.kind='perception_job' GROUP BY j.revision,j.content_text,i.current").all(),inputs:this.inputs.list(),recipes:this.processing.runtime.imageRecipes.list(),backfills:this.store.db.prepare("SELECT item_id AS id,revision AS state,CAST(json_extract(metadata_json,'$.queued') AS INTEGER) AS queued,CAST(json_extract(metadata_json,'$.cursor') AS INTEGER) AS cursor,CAST(json_extract(metadata_json,'$.watermark') AS INTEGER) AS watermark FROM item_artifacts WHERE kind='image_backfill' ORDER BY rowid DESC LIMIT 20").all(),model:this.options.understanding?.selection(this.processing.imageConfiguration('', 'image/png').settings.analysisModel).receipt??null};}
  detail(id:string){
   const row=this.row(id);if(!row||!this.store.isCurrentEvidence(id))throw new StoreError('Image not found',404);
   const exists=(name:string)=>Boolean(this.store.db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
-  const products=this.store.db.prepare('SELECT id,name,kind,json FROM image_products WHERE capture_id=? AND current=1').all(id).map(p=>{const value=JSON.parse(String(p.json));return {id:String(p.id),name:String(p.name),kind:String(p.kind),text:p.kind==='ocr'?transcriptSchema.parse(value.payload).segments.map(s=>s.text).join('\n'):String(value.payload.text),generatedAt:value.generatedAt,evidence:value.evidence,regions:value.payload.regions};});
-  const jobs=this.store.db.prepare('SELECT kind AS name,state,error,attempts FROM perception_jobs WHERE capture_id=?').all(id);
-  const materials=exists('material_members')?this.store.db.prepare(`SELECT DISTINCT h.id,r.state FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision LEFT JOIN material_index_requests r ON r.material_id=h.id WHERE m.ref=? AND h.retired=0`).all('capture:'+id):[];
+  const products=this.store.db.prepare("SELECT id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,metadata_json AS json FROM item_artifacts WHERE item_id=? AND kind='image_product' AND current=1").all(id).map(p=>{const value=JSON.parse(String(p.json));return {id:String(p.id),name:String(p.name),kind:String(p.kind),text:p.kind==='ocr'?transcriptSchema.parse(value.payload).segments.map(s=>s.text).join('\n'):String(value.payload.text),generatedAt:value.generatedAt,evidence:value.evidence,regions:value.payload.regions};});
+  const jobs=this.store.db.prepare("SELECT revision AS name,content_text AS state,json_extract(metadata_json,'$.error') AS error,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(id);
+  const materials=exists('material_members')?this.store.db.prepare(`SELECT DISTINCT h.id,r.content_text AS state FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision LEFT JOIN item_artifacts r ON r.id='mat_idx:'||h.id AND r.kind='material_index_request' WHERE m.ref=? AND h.retired=0`).all('capture:'+id):[];
   const memory=exists('material_memory_requests')&&exists('memory_jobs')?materials.flatMap(m=>this.store.db.prepare('SELECT w.auto_authorized,w.error,j.json FROM material_memory_requests w LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE w.material_id=?').all(m.id).map(w=>{const job=w.json?JSON.parse(String(w.json)):undefined;return {state:job?.status??(w.auto_authorized?'waiting':'not_scheduled'),count:job?.memoryCount??job?.memoryIds?.length??0,error:w.error};})):[];
   let policy;try{policy=this.binding(row).applied;}catch{policy=row.policy_json?JSON.parse(row.policy_json):null;}
   return {id,exclusion:this.exclusion(id),wait:this.processing.imageProcessorWait(id),original:{state:this.original(row)?'ready':'unavailable',hash:row.hash,mimeType:row.mime},policy,automatic:Boolean(row.auto_eligible),understandingEnabled:Boolean(row.understanding_enabled&&this.settings().understandingEnabled),products,jobs,materials:materials.map(m=>({id:m.id,state:m.state??'pending'})),memory};
@@ -228,12 +255,12 @@ export class ImageProcessing {
   const db=this.store.db,row=this.row(id)!,semanticNames=new Set<string>(),ocrNames=new Set<string>();
   // This durable authority does not depend on installed recipe capabilities.
   // Reinstalling a missing stage cannot grant historical model work.
-  db.prepare('UPDATE image_inputs SET semantic_withdrawn=1 WHERE capture_id=?').run(id);
+  this.updateInput(id,{semantic_withdrawn:1});
   try{for(const stage of this.recipe(row).steps){
    if(stage.kind!=='ocr')semanticNames.add(stage.name);else ocrNames.add(stage.name);
-   db.prepare("INSERT OR IGNORE INTO perception_jobs(capture_id,kind,state,created_at,error,auto_eligible) VALUES(?,?,?,?,?,1)").run(id,stage.name,stage.kind==='ocr'?'waiting':'cancelled',Date.now(),stage.kind==='ocr'?null:'attribution_context_changed');
+   this.upsertJob(id,stage.name,stage.kind==='ocr'?'waiting':'cancelled',stage.kind==='ocr'?null:'attribution_context_changed',Date.now(),1,true);
   }}catch{/* Missing recipes remain unavailable; durable metadata still revokes known semantic steps. */}
-  for(const product of db.prepare("SELECT name FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").all(id))semanticNames.add(String(product.name));
+  for(const product of db.prepare("SELECT revision AS name FROM item_artifacts WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").all(id))semanticNames.add(String(product.name));
   for(const raw of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind IN ('images.understanding','images.derived')").all('image:'+id)){
    const step=this.engine.get(String(raw.id))!;semanticNames.add(String(step.input.name));
    if(!['succeeded','cancelled','stale'].includes(step.state)){
@@ -242,12 +269,12 @@ export class ImageProcessing {
     this.engine.cancel(step.id,false);
    }
   }
-  db.prepare("UPDATE image_products SET current=0 WHERE capture_id=? AND kind!='ocr' AND current=1").run(id);
-  for(const name of semanticNames)if(!ocrNames.has(name))db.prepare("UPDATE perception_jobs SET state='cancelled',error='attribution_context_changed' WHERE capture_id=? AND kind=?").run(id,name);
+  db.prepare("UPDATE item_artifacts SET current=0 WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").run(id);
+  for(const name of semanticNames)if(!ocrNames.has(name))db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','attribution_context_changed') WHERE id=? AND kind='perception_job'").run(`pjob:${id}:${name}`);
   this.projectFile(row);
  }
  private context(record:CaptureRecord){return {id:record.id,source:record.source,capturedAt:record.capturedAt,appName:record.appName,title:record.windowTitle,sourceVersion:record.provenance?{sourceId:record.provenance.sourceId,revision:record.provenance.revision,document:{contentRole:record.provenance.document?.contentRole,timeBasis:record.provenance.document?.timeBasis,recordedAt:record.provenance.document?.recordedAt,attachmentOf:record.provenance.document?.attachmentOf}}:undefined};}
- private product(id:string,name:string){return this.store.db.prepare('SELECT * FROM image_products WHERE capture_id=? AND name=? AND current=1 ORDER BY rowid DESC LIMIT 1').get(id,name);}
+ private product(id:string,name:string){return this.store.db.prepare("SELECT id,item_id AS capture_id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,content_text AS fingerprint,metadata_json AS json,current FROM item_artifacts WHERE item_id=? AND kind='image_product' AND revision=? AND current=1 ORDER BY rowid DESC LIMIT 1").get(id,name);}
  private inputPrivacy(row:ImageInputRow){
   if(!this.store.isCurrentEvidence(row.capture_id)||row.adapter==='mote.file-image'&&this.processing.files.readableFile(row.capture_id)!==row.capture_id)return;
   return fileExtractionPrivacy(this.processing.files,row.capture_id);
@@ -280,12 +307,12 @@ export class ImageProcessing {
  private project(step:ExecutionStep){
   const row=this.row(String(step.input.captureId));if(!row||row.generation!==step.input.generation)return;
   const state=step.state==='waiting'&&step.error==='image_processing_failed'?'failed':step.state;
-  this.store.db.prepare('UPDATE perception_jobs SET state=?,attempts=?,available_at=?,error=? WHERE capture_id=? AND kind=?').run(state,step.attempts,step.availableAt,step.error??null,row.capture_id,String(step.input.name));
+  this.store.db.prepare("UPDATE item_artifacts SET content_text=?,metadata_json=json_set(metadata_json,'$.attempts',?,'$.available_at',?,'$.error',?) WHERE id=? AND kind='perception_job'").run(state,step.attempts,step.availableAt,step.error??null,`pjob:${row.capture_id}:${String(step.input.name)}`);
   this.projectFile(row);
  }
  private projectFile(row:ImageInputRow){
   if(row.adapter!=='mote.file-image'||this.exclusion(row.capture_id))return;
-  const jobs=this.store.db.prepare('SELECT kind,state,error FROM perception_jobs WHERE capture_id=?').all(row.capture_id),ocr=jobs.find(j=>j.kind==='ocr');
+  const jobs=this.store.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(row.capture_id),ocr=jobs.find(j=>j.kind==='ocr');
   const state=jobs.some(j=>j.state==='running')?'running':jobs.some(j=>j.state==='failed')?'failed':jobs.some(j=>j.state==='blocked')?'blocked':jobs.some(j=>j.state==='waiting')?'waiting':jobs.length&&jobs.every(j=>['succeeded','cancelled'].includes(String(j.state)))?(jobs.some(j=>j.error==='cancelled')?'cancelled':'succeeded'):'waiting';
   const error=jobs.find(j=>j.error)?.error??null;
   this.store.db.prepare("UPDATE file_jobs SET state=?,stage=?,error=?,summary_state='blocked' WHERE capture_id=?").run(state,ocr?.state==='succeeded'?'understanding':'ocr',error,row.capture_id);
@@ -295,7 +322,7 @@ export class ImageProcessing {
  }
  private releaseCompletedSnapshotInputs(){
   if(this.store.db.isTransaction)return;
-  const rows=this.store.db.prepare("SELECT s.capture_id FROM file_snapshot_inputs s JOIN image_inputs i ON i.capture_id=s.capture_id JOIN file_jobs j ON j.capture_id=s.capture_id WHERE j.state='succeeded'").all();
+  const rows=this.store.db.prepare("SELECT s.item_id AS capture_id FROM item_artifacts s JOIN item_artifacts i ON i.id='img_in:'||s.item_id AND i.kind='image_input' JOIN file_jobs j ON j.capture_id=s.item_id WHERE s.kind='file_snapshot_input' AND j.state='succeeded'").all();
   for(const row of rows)this.processing.files.releaseSnapshotInput(String(row.capture_id));
  }
  private async refreshWorker(){
@@ -315,31 +342,31 @@ export class ImageProcessing {
   if(Date.now()-this.checkedAt>=5000)void this.refreshWorker();
   void this.attachments.prepare();this.backfillBatch();
   const ids:string[]=[],db=this.store.db;
-  const candidates=db.prepare(`SELECT i.rowid position,i.* FROM image_inputs i WHERE i.auto_eligible=1 AND (
-    NOT EXISTS(SELECT 1 FROM perception_jobs j WHERE j.capture_id=i.capture_id)
-    OR EXISTS(SELECT 1 FROM perception_jobs j WHERE j.capture_id=i.capture_id AND j.state IN ('waiting','blocked','failed','stale') AND j.attempts<4 AND j.available_at<=?)) AND i.rowid>? ORDER BY i.rowid LIMIT 200`);
+  const candidates=db.prepare(`SELECT i.rowid position,i.metadata_json FROM item_artifacts i WHERE i.kind='image_input' AND i.current=1 AND (
+    NOT EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job')
+    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','stale') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4 AND coalesce(CAST(json_extract(j.metadata_json,'$.available_at') AS INTEGER),0)<=?)) AND i.rowid>? ORDER BY i.rowid LIMIT 200`);
   let rows=candidates.all(Date.now(),this.prepareCursor);
   if(!rows.length&&this.prepareCursor){this.prepareCursor=0;rows=candidates.all(Date.now(),0);}
   for(const raw of rows){
    this.prepareCursor=Number(raw.position);
-   let row=raw as ImageInputRow;
+   let row=JSON.parse(String(raw.metadata_json)) as ImageInputRow;
    if(!this.inputPrivacy(row))continue;
    try{
     if(this.excludeMetadata(row))continue;
-    if(!row.policy_json){const selected=this.binding(row).applied;db.prepare('UPDATE image_inputs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(selected),row.capture_id);row={...row,policy_json:JSON.stringify(selected)};}
+    if(!row.policy_json){const selected=this.binding(row).applied;this.updateInput(row.capture_id,{policy_json:JSON.stringify(selected)});row={...row,policy_json:JSON.stringify(selected)};}
     if(row.adapter==='mote.capture-image'&&row.screen_mode==='archive'){
-     db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,'ocr','cancelled',?,'policy_archive_only') ON CONFLICT(capture_id,kind) DO UPDATE SET state='cancelled',error='policy_archive_only'").run(row.capture_id,Date.now());
+     this.upsertJob(row.capture_id,'ocr','cancelled','policy_archive_only');
      continue;
     }
     const binding=this.binding(row);
     if(binding.applied.profile.processorId==='archive'){
-     db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at) VALUES(?,'ocr','succeeded',?) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,Date.now());
+     this.upsertJob(row.capture_id,'ocr','succeeded',null);
      db.prepare("UPDATE file_jobs SET state='succeeded',stage='archive',error=NULL,summary_state='blocked',policy_json=? WHERE capture_id=?").run(row.policy_json,row.capture_id);continue;
     }
     const plan=this.recipe(row);
     const currentUnderstanding=this.options.understanding?.selection(binding.settings.analysisModel).fingerprint??'unconfigured';
     const understandingFingerprint=this.pinnedUnderstanding(row)??currentUnderstanding;
-    for(const obsolete of db.prepare('SELECT kind FROM perception_jobs WHERE capture_id=?').all(row.capture_id))if(!plan.steps.some(s=>s.name===obsolete.kind))db.prepare("UPDATE perception_jobs SET state='cancelled',error='not_scheduled' WHERE capture_id=? AND kind=?").run(row.capture_id,obsolete.kind);
+    for(const obsolete of db.prepare("SELECT revision AS kind FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(row.capture_id))if(!plan.steps.some(s=>s.name===obsolete.kind))db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','not_scheduled') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${String(obsolete.kind)}`);
     for(const stage of plan.steps){
      if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.generation===0){
       const captureRow=db.prepare('SELECT json FROM captures WHERE id=?').get(row.capture_id);
@@ -373,30 +400,31 @@ export class ImageProcessing {
         const json=JSON.stringify({payload:transcript,kind:'ocr',source:'client',generatedAt,input:{captureId:row.capture_id,hash:row.hash,mimeType:row.mime,revision:row.revision}});
         const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
         try{
-         db.prepare('UPDATE image_products SET current=0 WHERE capture_id=? AND name=?').run(row.capture_id,stage.name);
-         db.prepare('INSERT INTO image_products(id,capture_id,name,kind,fingerprint,json) VALUES(?,?,?,?,?,?)').run(productId,row.capture_id,stage.name,'ocr',clientFingerprint,json);
+         const nowIso=new Date().toISOString();
+         db.prepare("UPDATE item_artifacts SET current=0 WHERE item_id=? AND kind='image_product' AND revision=?").run(row.capture_id,stage.name);
+         db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_product',?,?,?,1,?,?)").run(productId,row.capture_id,stage.name,clientFingerprint,json,nowIso,nowIso);
          this.store.savePerception(row.capture_id,'ocr',{id:randomUUID(),fingerprint:clientFingerprint,text:canonicalText,transcript,inputHash:row.hash,engine:'client',engineVersion:'2',configRevision:this.settings().providerRevision,generatedAt},false);
          this.store.invalidateConversationAnswers([row.capture_id]);
-         db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible,error) VALUES(?,?,'succeeded',?,1,NULL) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,stage.name,Date.now());
+         this.upsertJob(row.capture_id,stage.name,'succeeded',null);
          db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(row.capture_id,'upsert',new Date().toISOString());
          if(own)db.exec('COMMIT');
         }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
        }else{
-        db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible,error) VALUES(?,?,'succeeded',?,1,NULL) ON CONFLICT(capture_id,kind) DO UPDATE SET state='succeeded',error=NULL").run(row.capture_id,stage.name,Date.now());
+        this.upsertJob(row.capture_id,stage.name,'succeeded',null);
        }
        continue;
       }
      }
-     if(stage.kind!=='ocr'&&this.semanticWithdrawn(row.capture_id)){db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,?,'cancelled',?,'attribution_context_changed') ON CONFLICT(capture_id,kind) DO UPDATE SET state='cancelled',error='attribution_context_changed'").run(row.capture_id,stage.name,Date.now());continue;}
-     db.prepare("INSERT OR IGNORE INTO perception_jobs(capture_id,kind,state,created_at,auto_eligible) VALUES(?,?,'waiting',?,1)").run(row.capture_id,stage.name,Date.now());
-     const job=db.prepare('SELECT * FROM perception_jobs WHERE capture_id=? AND kind=?').get(row.capture_id,stage.name) as JobRow;
+     if(stage.kind!=='ocr'&&this.semanticWithdrawn(row.capture_id)){this.upsertJob(row.capture_id,stage.name,'cancelled','attribution_context_changed');continue;}
+     this.upsertJob(row.capture_id,stage.name,'waiting',null,Date.now(),1,true);
+     const job=this.getJob(row.capture_id,stage.name)!;
      if(['succeeded','cancelled'].includes(job.state)||job.attempts>=4||job.available_at>Date.now())continue;
      if(stage.kind!=='ocr'&&understandingFingerprint!==currentUnderstanding){
       for(const prior of this.engine.list({operationId:'image:'+row.capture_id,limit:100}).items)if(prior.kind!=='images.ocr'&&prior.input.generation===row.generation&&!['succeeded','cancelled','stale'].includes(prior.state))this.engine.cancel(prior.id,true,'input_changed');
-      db.prepare("UPDATE perception_jobs SET state='cancelled',error='input_changed' WHERE capture_id=? AND kind=?").run(row.capture_id,stage.name);continue;
+      db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','input_changed') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${stage.name}`);continue;
      }
-     if(!settingsSchema.parse(this.settings()).enabled){db.prepare("UPDATE perception_jobs SET state='blocked',error='processing_disabled' WHERE capture_id=? AND kind=?").run(row.capture_id,stage.name);continue;}
-     if(!stage.dependsOn.every(name=>{const dependency=db.prepare('SELECT state FROM perception_jobs WHERE capture_id=? AND kind=?').get(row.capture_id,name);return dependency?.state==='succeeded'||stage.optionalDependencies?.includes(name)&&['blocked','failed','cancelled'].includes(String(dependency?.state));})){db.prepare("UPDATE perception_jobs SET state='blocked',error='dependency_failed' WHERE capture_id=? AND kind=?").run(row.capture_id,stage.name);continue;}
+     if(!settingsSchema.parse(this.settings()).enabled){db.prepare("UPDATE item_artifacts SET content_text='blocked',metadata_json=json_set(metadata_json,'$.error','processing_disabled') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${stage.name}`);continue;}
+     if(!stage.dependsOn.every(name=>{const dependency=this.getJob(row.capture_id,name);return dependency?.state==='succeeded'||stage.optionalDependencies?.includes(name)&&['blocked','failed','cancelled'].includes(String(dependency?.state));})){db.prepare("UPDATE item_artifacts SET content_text='blocked',metadata_json=json_set(metadata_json,'$.error','dependency_failed') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${stage.name}`);continue;}
      const fingerprint=this.fingerprint(row,stage),ownerIntentId=this.processing.modelIntent(row.capture_id,'image'),input={captureId:row.capture_id,...(ownerIntentId?{ownerIntentId}:{}),hash:row.hash,name:stage.name,generation:row.generation,fingerprint,understandingFingerprint,adapterVersion:this.inputs.get(row.adapter)?.version??'',stage:stage.stage};
      // Existing admitted tasks also retain their original full input fingerprint.
      // A changed configuration is not permission to enqueue replacement work.
@@ -410,7 +438,7 @@ export class ImageProcessing {
      ids.push(stepId);
     }
     this.projectFile(row);
-   }catch{db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error) VALUES(?,'ocr','blocked',?,'processor_unavailable') ON CONFLICT(capture_id,kind) DO UPDATE SET state='blocked',error='processor_unavailable'").run(row.capture_id,Date.now());this.projectFile(row);}
+   }catch{this.upsertJob(row.capture_id,'ocr','blocked','processor_unavailable');this.projectFile(row);}
   }
   return ids;
  }
@@ -424,9 +452,9 @@ export class ImageProcessing {
  private cachedOutput(step:ExecutionStep,row:ImageInputRow){
   if(!row.reuse_allowed)return;
   const target=this.inputPrivacy(row);if(!target)return;
-  const candidates=this.store.db.prepare(`SELECT p.capture_id,p.json,p.kind FROM image_products p
-   JOIN perception_jobs j ON j.capture_id=p.capture_id AND j.kind=p.name AND j.state='succeeded'
-   WHERE p.fingerprint=? AND p.current=1 AND (p.kind='ocr' OR p.capture_id=?)`).iterate(String(step.input.fingerprint),row.capture_id);
+  const candidates=this.store.db.prepare(`SELECT p.item_id AS capture_id,p.metadata_json AS json,json_extract(p.metadata_json,'$.kind') AS kind FROM item_artifacts p
+   JOIN item_artifacts j ON j.id='pjob:'||p.item_id||':'||p.revision AND j.kind='perception_job' AND j.content_text='succeeded'
+   WHERE p.kind='image_product' AND p.content_text=? AND p.current=1 AND (json_extract(p.metadata_json,'$.kind')='ocr' OR p.item_id=?)`).iterate(String(step.input.fingerprint),row.capture_id);
   for(const cached of candidates){
    const origin=this.row(String(cached.capture_id));if(!origin)continue;
    const privacy=this.inputPrivacy(origin);if(!privacy||privacy.fingerprint!==target.fingerprint||cached.capture_id!==row.capture_id&&(!privacy.reusable||!target.reusable))continue;
@@ -472,9 +500,10 @@ export class ImageProcessing {
   const row=this.row(String(step.input.captureId))!,result=raw as {payload:unknown;kind:string;[key:string]:unknown},db=this.store.db,id=randomUUID();
   // Reused products retain the computation receipt but bind to this independent
   // source observation. No context-sensitive product is shared by bytes alone.
-  const json=JSON.stringify({...result,generatedAt:new Date().toISOString(),input:{captureId:row.capture_id,hash:row.hash,mimeType:row.mime,revision:row.revision}});
-  db.prepare('UPDATE image_products SET current=0 WHERE capture_id=? AND name=?').run(row.capture_id,String(step.input.name));
-  db.prepare('INSERT INTO image_products(id,capture_id,name,kind,fingerprint,json) VALUES(?,?,?,?,?,?)').run(id,row.capture_id,String(step.input.name),result.kind,String(step.input.fingerprint),json);
+  const nowIso=new Date().toISOString();
+  const json=JSON.stringify({...result,generatedAt:nowIso,input:{captureId:row.capture_id,hash:row.hash,mimeType:row.mime,revision:row.revision}});
+  db.prepare("UPDATE item_artifacts SET current=0 WHERE item_id=? AND kind='image_product' AND revision=?").run(row.capture_id,String(step.input.name));
+  db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_product',?,?,?,1,?,?)").run(id,row.capture_id,String(step.input.name),String(step.input.fingerprint),json,nowIso,nowIso);
   this.processing.completeMediaStep(step.id);
   if(result.kind==='ocr'){
    const transcript=transcriptSchema.parse(result.payload),text=transcript.segments.map(s=>s.text).join('\n');
@@ -489,8 +518,8 @@ export class ImageProcessing {
   }
   this.store.invalidateConversationAnswers([row.capture_id]);
  }
- cancellation(id:string){return {canCancel:Boolean(this.store.db.prepare("SELECT 1 FROM perception_jobs WHERE capture_id=? AND state IN ('waiting','running','blocked','failed')").get(id)),wait:this.processing.imageProcessorWait(id)};}
- cancel(id:string,releaseInput=true){if(!this.owns(id))throw new StoreError('Image not found',404);if(this.exclusion(id))return {state:'skipped'};for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(!['succeeded','stale','cancelled'].includes(step.state))this.engine.cancel(step.id);this.store.db.prepare("UPDATE perception_jobs SET state='cancelled',error='cancelled' WHERE capture_id=? AND state!='succeeded'").run(id);this.projectFile(this.row(id)!);if(releaseInput&&this.row(id)!.adapter==='mote.file-image')this.processing.files.releaseSnapshotInput(id);return {state:'cancelled'};}
+ cancellation(id:string){return {canCancel:Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE item_id=? AND kind='perception_job' AND content_text IN ('waiting','running','blocked','failed')").get(id)),wait:this.processing.imageProcessorWait(id)};}
+ cancel(id:string,releaseInput=true){if(!this.owns(id))throw new StoreError('Image not found',404);if(this.exclusion(id))return {state:'skipped'};for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(!['succeeded','stale','cancelled'].includes(step.state))this.engine.cancel(step.id);this.store.db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','cancelled') WHERE item_id=? AND kind='perception_job' AND content_text!='succeeded'").run(id);this.projectFile(this.row(id)!);if(releaseInput&&this.row(id)!.adapter==='mote.file-image')this.processing.files.releaseSnapshotInput(id);return {state:'cancelled'};}
  retry(id:string,recompute=true,confirmUnknown=false){return this.retryImage(id,recompute,confirmUnknown,true);}
  private retryImage(id:string,recompute:boolean,confirmUnknown:boolean,rememberIntent:boolean){
   const row=this.row(id);if(!row||!this.store.isCurrentEvidence(id))throw new StoreError('Image not found',404);
@@ -511,49 +540,54 @@ export class ImageProcessing {
    changed=modelChanged||changedStages.length>0;
   }catch{changed=true;/* Retry may adopt a new policy even when the old service or recipe is unavailable. */}
   if(intentChanged){for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id);}else this.cancel(id,false);
-  this.store.db.prepare('UPDATE image_inputs SET semantic_withdrawn=0 WHERE capture_id=?').run(id);this.store.db.prepare('UPDATE image_inputs SET auto_eligible=1,generation=generation+?,reuse_allowed=?,policy_json=NULL,screen_mode=?,understanding_enabled=? WHERE capture_id=?').run(Number(recompute||intentChanged||changed),Number(!recompute),nextScreenMode,nextUnderstanding,id);
+  this.updateInput(id,{semantic_withdrawn:0,auto_eligible:1,generation:row.generation+Number(recompute||intentChanged||changed),reuse_allowed:Number(!recompute),policy_json:null,screen_mode:nextScreenMode,understanding_enabled:nextUnderstanding});
   // Explicit completion grants a fresh budget to the unfinished current plan.
   // Successful OCR and superseded generations keep their existing receipts.
   if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND json_extract(input,'$.generation')=? AND state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);
-  this.store.db.prepare("UPDATE perception_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=? AND (?=1 OR state!='succeeded' OR kind IN (SELECT value FROM json_each(?)))").run(id,Number(recompute),JSON.stringify(changedStages));return {queued:true};
+  this.store.db.prepare("UPDATE item_artifacts SET content_text='waiting',metadata_json=json_set(metadata_json,'$.attempts',0,'$.available_at',0,'$.error',NULL,'$.auto_eligible',1) WHERE item_id=? AND kind='perception_job' AND (?=1 OR content_text!='succeeded' OR revision IN (SELECT value FROM json_each(?)))").run(id,Number(recompute),JSON.stringify(changedStages));return {queued:true};
  }
  previewHistoricalOcr(raw:unknown={}){
   const query=historicalSchema.parse(raw),now=Date.now();for(const [token,entry] of this.previews)if(entry.expires<now)this.previews.delete(token);if(this.previews.size>=20)this.previews.delete(this.previews.keys().next().value!);
-  const watermark=Number(this.store.db.prepare('SELECT coalesce(max(rowid),0) n FROM image_inputs').get()!.n),filter=this.historicalFilter(query),count=Number(this.store.db.prepare(`SELECT count(*) n FROM image_inputs i JOIN captures c ON c.id=i.capture_id WHERE i.rowid<=? ${filter.sql}`).get(watermark,...filter.values)!.n),token=randomUUID();
+  const watermark=Number(this.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM item_artifacts WHERE kind='image_input'").get()!.n),filter=this.historicalFilter(query),count=Number(this.store.db.prepare(`SELECT count(*) n FROM item_artifacts i JOIN captures c ON c.id=i.item_id WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql}`).get(watermark,...filter.values)!.n),token=randomUUID();
   this.previews.set(token,{query,watermark,expires:now+600000});return {token,count,bounded:false,mode:query.mode};
  }
- private historicalFilter(query:z.infer<typeof historicalSchema>){const values:(string|number)[]=[],clauses:string[]=[];if(query.after){clauses.push('c.captured_at>=?');values.push(query.after);}if(query.before){clauses.push('c.captured_at<?');values.push(query.before);}if(query.sourceId){clauses.push('i.source_id=?');values.push(query.sourceId);}if(query.mode==='complete')clauses.push("(i.auto_eligible=0 OR NOT EXISTS(SELECT 1 FROM perception_jobs j WHERE j.capture_id=i.capture_id) OR EXISTS(SELECT 1 FROM perception_jobs j WHERE j.capture_id=i.capture_id AND j.state!='succeeded'))");return {sql:clauses.length?'AND '+clauses.join(' AND '):'',values};}
+ private historicalFilter(query:z.infer<typeof historicalSchema>){const values:(string|number)[]=[],clauses:string[]=[];if(query.after){clauses.push('c.captured_at>=?');values.push(query.after);}if(query.before){clauses.push('c.captured_at<?');values.push(query.before);}if(query.sourceId){clauses.push('i.revision=?');values.push(query.sourceId);}if(query.mode==='complete')clauses.push("(i.current=0 OR NOT EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job') OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text!='succeeded'))");return {sql:clauses.length?'AND '+clauses.join(' AND '):'',values};}
  /** Freeze the confirmation's targets before the host opens its manual scope.
   * This returns IDs, never authority; background work cannot call it to grant work. */
  historicalOcrTargets(raw:unknown):readonly string[]{
   const {token}=z.object({token:z.string().uuid()}).strict().parse(raw),preview=this.previews.get(token);
   if(!preview||preview.expires<Date.now())throw new StoreError('Image preview expired; refresh before processing',409);
-  if(!preview.captureIds){const filter=this.historicalFilter(preview.query);preview.captureIds=this.store.db.prepare(`SELECT i.capture_id FROM image_inputs i JOIN captures c ON c.id=i.capture_id WHERE i.rowid<=? ${filter.sql} ORDER BY i.rowid`).all(preview.watermark,...filter.values).map(row=>String(row.capture_id));}
+  if(!preview.captureIds){const filter=this.historicalFilter(preview.query);preview.captureIds=this.store.db.prepare(`SELECT i.item_id AS capture_id FROM item_artifacts i JOIN captures c ON c.id=i.item_id WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql} ORDER BY i.rowid`).all(preview.watermark,...filter.values).map(row=>String(row.capture_id));}
   return [...preview.captureIds];
  }
  processHistoricalOcr(raw:unknown){
   const captureIds=this.historicalOcrTargets(raw),{token}=z.object({token:z.string().uuid()}).strict().parse(raw),preview=this.previews.get(token)!,id=randomUUID(),db=this.store.db;
   const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
   try{
-   db.prepare('INSERT INTO image_backfills(id,query,watermark) VALUES(?,?,?)').run(id,JSON.stringify(preview.query),captureIds.length);
-   const insert=db.prepare('INSERT INTO image_backfill_items VALUES(?,?,?,?)');
+   const items:{position:number;capture_id:string;intent_id:string|null}[]=[];
    for(const [position,captureId] of captureIds.entries()){
     if(!this.store.isCurrentEvidence(captureId))continue;
     this.processing.rememberModelIntent(captureId,'image',this.options.modelAuthority,Boolean(this.options.modelAuthority||this.processing.modelAuthorityEnabled()));
     const intent=this.processing.modelIntent(captureId,'image');
-    insert.run(id,position+1,captureId,intent??null);
+    items.push({position:position+1,capture_id:captureId,intent_id:intent??null});
    }
+   const nowIso=new Date().toISOString();
+   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_backfill','waiting','',?,1,?,?)")
+    .run(`img_bf:${id}`,id,JSON.stringify({id,query:preview.query,watermark:captureIds.length,cursor:0,queued:0,state:'waiting',items}),nowIso,nowIso);
    if(own)db.exec('COMMIT');
   }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   this.previews.delete(token);return {queued:true,jobId:id};
  }
  private backfillBatch(){
-  for(const batch of this.store.db.prepare("SELECT * FROM image_backfills WHERE state='waiting' ORDER BY rowid LIMIT 1").all()){
-   const query=historicalSchema.parse(JSON.parse(String(batch.query))),rows=this.store.db.prepare('SELECT position,capture_id,intent_id FROM image_backfill_items WHERE batch_id=? AND position>? ORDER BY position LIMIT 200').all(batch.id,batch.cursor),db=this.store.db;
+  for(const rawBatch of this.store.db.prepare("SELECT id,metadata_json FROM item_artifacts WHERE kind='image_backfill' AND revision='waiting' ORDER BY rowid LIMIT 1").all() as {id:string;metadata_json:string}[]){
+   const batch=JSON.parse(rawBatch.metadata_json) as {id:string;query:unknown;watermark:number;cursor:number;queued:number;state:string;items:{position:number;capture_id:string;intent_id:string|null}[]};
+   const query=historicalSchema.parse(batch.query),rows=batch.items.filter(item=>item.position>batch.cursor).slice(0,200),db=this.store.db;
    db.exec('BEGIN IMMEDIATE');try{let queued=0;for(const item of rows){
     const id=String(item.capture_id);if(!this.store.isCurrentEvidence(id)||this.processing.modelIntent(id,'image')!==(item.intent_id===null?undefined:String(item.intent_id)))continue;
     try{if(this.retryImage(id,query.mode==='recompute',false,false).queued)queued++;}catch(error){if(!(error instanceof StoreError&&error.statusCode===409))throw error;}
-   }db.prepare('UPDATE image_backfills SET cursor=?,queued=queued+?,state=? WHERE id=?').run(rows.at(-1)?.position??batch.watermark,queued,rows.length<200?'succeeded':'waiting',batch.id);db.exec('COMMIT');}catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
+   }
+   const nextState=rows.length<200?'succeeded':'waiting',nextBatch={...batch,cursor:rows.at(-1)?.position??batch.watermark,queued:batch.queued+queued,state:nextState};
+   db.prepare("UPDATE item_artifacts SET revision=?,metadata_json=?,updated_at=? WHERE id=?").run(nextState,JSON.stringify(nextBatch),new Date().toISOString(),rawBatch.id);db.exec('COMMIT');}catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
   }
  }
  close(){return this.closing??=(async()=>{this.closed=true;this.processing.imageControl=undefined;await this.attachments.close();await Promise.all(this.unregister.splice(0).map(dispose=>dispose()));this.disposeInputs();await this.probe;})();}

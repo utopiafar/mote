@@ -58,7 +58,7 @@ export class FileEvidence {
  async read(id:string,offset:number,length:number){
   rangeSchema.parse({offset,length});const {capture,p,index}=this.current(id);
   if(index.mode==='catalog')return {status:'unavailable',reason:'catalog_only',location:p.uri};
-  const retained=this.sources.store.db.prepare('SELECT object_hash FROM file_snapshot_text WHERE capture_id=?').get(id);
+  const retained=this.sources.store.db.prepare("SELECT content_text AS object_hash FROM item_artifacts WHERE id=? AND kind='file_snapshot_text'").get(`fst:${id}`);
   if(!retained)return {status:'unavailable',reason:'central_text_unavailable',location:p.uri};
   const text=this.sources.store.assets.read(String(retained.object_hash)).toString('utf8').slice(offset,offset+length);
   const item={externalId:p.externalId+':excerpt:'+index.contentVersion+':'+offset+':'+length,revision:index.contentVersion,observedAt:capture.capturedAt,modifiedAt:p.modifiedAt,title:capture.windowTitle,text,kind:'file',layer:'snapshot',mimeType:'text/plain',document:{...p.document,fileIndex:{...index,coverage:'excerpt',status:'ready',offset,length:text.length,allowRead:false}}};

@@ -21,9 +21,9 @@ export async function readEvidenceImage(store:Store,files:FileStore|undefined,ar
   let currentOriginal=()=>true;
   const permitted=()=>{try{return authorize()===true&&currentOriginal();}catch{return false;}};
   if(!permitted())throw denied();
-  const attached=(id:string)=>Boolean(store.db.prepare(`SELECT 1 FROM capture_files f JOIN captures c ON c.id=f.capture_id
-    WHERE f.capture_id=? AND f.file_id=? AND EXISTS(SELECT 1 FROM json_each(c.json,'$.provenance.document.attachments') a
-      WHERE json_extract(a.value,'$.id')=f.file_id)`).get(input.id,id));
+  const attached=(id:string)=>Boolean(store.db.prepare(`SELECT 1 FROM item_artifacts f JOIN captures c ON c.id=f.item_id
+    WHERE f.kind='capture_file' AND f.item_id=? AND f.content_text=? AND EXISTS(SELECT 1 FROM json_each(c.json,'$.provenance.document.attachments') a
+      WHERE json_extract(a.value,'$.id')=f.content_text)`).get(input.id,id));
   let ref:string,mimeType:string,sizeBytes:number;
   if(input.attachmentId!==undefined){
     if(!/^[0-9a-f-]{36}$/.test(input.attachmentId)||!attached(input.attachmentId))throw denied();

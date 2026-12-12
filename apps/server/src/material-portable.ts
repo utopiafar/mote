@@ -48,7 +48,7 @@ function groupRows(rows:Portable[Name],key:(row:Portable[Name][number])=>string)
 
 export function portableMaterialEstimate(store:Store){
   const imports=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='import_owner_declarations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(json AS BLOB))),0) n FROM import_owner_declarations').get()!.n):0;
-  const contexts=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_context_declarations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(json AS BLOB))),0) n FROM source_context_declarations').get()!.n):0;
+  const contexts=Number(store.db.prepare("SELECT coalesce(sum(length(CAST(metadata_json AS BLOB))),0) n FROM item_artifacts WHERE kind='source_context_declaration'").get()!.n);
   const records=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(json AS BLOB))),0) n FROM record_context_declarations').get()!.n):0;
   if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get())return imports+contexts+records;
   const payload=Number(store.db.prepare('SELECT coalesce(sum(length(CAST(text AS BLOB))),0) n FROM material_block_payloads').get()!.n);
@@ -56,22 +56,52 @@ export function portableMaterialEstimate(store:Store){
     (SELECT asset_hash FROM material_blocks UNION SELECT asset_hash FROM material_block_versions)`).get()!.n);
   return payload+Math.ceil(assets*4/3)+imports+contexts+records;
 }
+function readPortableSection(db:Store['db'],name:Name):Portable[Name]{
+  if(name==='contexts')return db.prepare("SELECT item_id AS anchor_id,metadata_json AS json FROM item_artifacts WHERE kind='material_evidence_ctx' ORDER BY item_id").all() as Portable[Name];
+  if(name==='codingSnapshots')return db.prepare("SELECT item_id AS material_id,revision,json_extract(metadata_json,'$.archive_checkpoint') AS archive_checkpoint,json_extract(metadata_json,'$.append_epoch') AS append_epoch,json_extract(metadata_json,'$.head_count') AS head_count FROM item_artifacts WHERE kind='material_coding_snapshot' ORDER BY item_id,revision").all() as Portable[Name];
+  if(name==='indexing')return db.prepare("SELECT item_id AS material_id,current AS enabled FROM item_artifacts WHERE kind='material_index_request' ORDER BY item_id").all() as Portable[Name];
+  const columns=Object.keys(schemas[name].shape);
+  return db.prepare(`SELECT ${columns.join(',')} FROM ${tables[name]} ORDER BY ${keys[name].join(',')}`).all() as Portable[Name];
+}
+function findPortableRow(db:Store['db'],name:Name,row:Record<string,string|number|null>):Record<string,unknown>|undefined{
+  if(name==='contexts')return db.prepare("SELECT item_id AS anchor_id,metadata_json AS json FROM item_artifacts WHERE id=? AND kind='material_evidence_ctx'").get(`mat_ec:${row.anchor_id}`);
+  if(name==='codingSnapshots')return db.prepare("SELECT item_id AS material_id,revision,json_extract(metadata_json,'$.archive_checkpoint') AS archive_checkpoint,json_extract(metadata_json,'$.append_epoch') AS append_epoch,json_extract(metadata_json,'$.head_count') AS head_count FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${row.material_id}:${row.revision}`);
+  const columns=Object.keys(schemas[name].shape),where=keys[name].map(key=>key+'=?').join(' AND ');
+  return db.prepare(`SELECT ${columns.join(',')} FROM ${tables[name]} WHERE ${where}`).get(...keys[name].map(key=>row[key]));
+}
+function insertPortableSection(db:Store['db'],name:Name,rows:Portable[Name]){
+  const nowIso=new Date().toISOString();
+  if(name==='contexts'){
+    const stmt=db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_evidence_ctx','1','',?,1,?,?)");
+    for(const row of rows)stmt.run(`mat_ec:${row.anchor_id}`,row.anchor_id,row.json,nowIso,nowIso);
+    return;
+  }
+  if(name==='codingSnapshots'){
+    const stmt=db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_snapshot',?,'',?,1,?,?)");
+    for(const row of rows)stmt.run(`mat_cs:${row.material_id}:${row.revision}`,row.material_id,row.revision,JSON.stringify({archive_checkpoint:row.archive_checkpoint,append_epoch:row.append_epoch,head_count:row.head_count}),nowIso,nowIso);
+    return;
+  }
+  const columns=Object.keys(schemas[name].shape);
+  const insert=db.prepare(`INSERT OR IGNORE INTO ${tables[name]}(${columns.join(',')}) VALUES(${columns.map(()=>'?').join(',')})`);
+  for(const row of rows)insert.run(...columns.map(key=>row[key]));
+}
+
 export function exportPortableMaterials(store:Store):Portable|undefined{
   if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get()){
     const imports=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='capture_import_declarations'").get()&&store.db.prepare('SELECT 1 FROM capture_import_declarations LIMIT 1').get();
-    const contexts=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_context_declarations'").get()&&store.db.prepare('SELECT 1 FROM source_context_declarations LIMIT 1').get();
+    const contexts=store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_context_declaration' LIMIT 1").get();
     const records=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()&&store.db.prepare('SELECT 1 FROM record_context_declarations LIMIT 1').get();
     if(!imports&&!contexts&&!records)return undefined;
     new MaterialStore(store);
   }
   const body={version:1} as Omit<Portable,'checksum'>;
-  for(const name of names){const columns=Object.keys(schemas[name].shape);body[name]=store.db.prepare(`SELECT ${columns.join(',')} FROM ${tables[name]} ORDER BY ${keys[name].join(',')}`).all() as Portable[Name];}
+  for(const name of names)body[name]=readPortableSection(store.db,name);
   const assets=store.db.prepare('SELECT DISTINCT asset_hash hash FROM material_blocks WHERE asset_hash IS NOT NULL UNION SELECT DISTINCT asset_hash hash FROM material_block_versions WHERE asset_hash IS NOT NULL').all();
   body.assets=assets.map(row=>{const bytes=store.assets.read(String(row.hash));return {hash:String(row.hash),bytes:bytes.length,dataBase64:bytes.toString('base64')};});
   if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='capture_import_declarations'").get()){
     const importAttribution=new ImportAttributionStore(store).export();if(importAttribution.captures.length)body.importAttribution=importAttribution;
   }
-  if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_context_declarations'").get()){
+  if(store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_context_declaration' LIMIT 1").get()){
     const sourceContext=new SourceContextStore(store).export();if(sourceContext.declarations.length)body.sourceContext=sourceContext;
   }
   if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()){
@@ -194,9 +224,8 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
   for(const asset of portable.assets)store.assets.putParts([Buffer.from(asset.dataBase64,'base64')],asset.bytes,asset.hash).release();
   // Reject divergent immutable histories instead of overwriting destination proof.
   for(const name of names.filter(name=>!['heads','indexing'].includes(name))){
-    const columns=Object.keys(schemas[name].shape),where=keys[name].map(key=>key+'=?').join(' AND ');
     for(const row of portable[name]){
-      const prior=db.prepare(`SELECT ${columns.join(',')} FROM ${tables[name]} WHERE ${where}`).get(...keys[name].map(key=>row[key]));
+      const prior=findPortableRow(db,name,row);
       const immutable=(value:Record<string,unknown>)=>Object.fromEntries(Object.entries(value).filter(([key])=>!(name==='evidence'&&key==='invalidated')&&!(name==='blockVersions'&&key==='until_sequence')));
       if(prior&&digest(immutable(prior))!==digest(immutable(row)))throw new StoreError('Material archive conflicts with an immutable destination version',409);
       if(name==='blockVersions'&&prior?.until_sequence!==null&&row.until_sequence!==null&&prior&&prior.until_sequence!==row.until_sequence)throw new StoreError('Material archive contains divergent block histories',409);
@@ -205,7 +234,7 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
   }
   const insertedHeads=new Set<string>();
   for(const head of portable.heads){const prior=db.prepare('SELECT * FROM material_heads WHERE id=?').get(head.id);if(prior&&(prior.source_id!==head.source_id||prior.external_id!==head.external_id))throw new StoreError('Material archive source identity conflict',409);if(!prior){insertedHeads.add(String(head.id));const columns=Object.keys(schemas.heads.shape);db.prepare(`INSERT INTO material_heads(${columns.join(',')}) VALUES(${columns.map(()=>'?').join(',')})`).run(...columns.map(key=>head[key]));}}
-  for(const name of ['revisions','payloads','members','evidence','contexts','dependencies','blocks','blockVersions','codingSnapshots'] as Name[]){const columns=Object.keys(schemas[name].shape);const insert=db.prepare(`INSERT OR IGNORE INTO ${tables[name]}(${columns.join(',')}) VALUES(${columns.map(()=>'?').join(',')})`);for(const row of portable[name])insert.run(...columns.map(key=>row[key]));}
+  for(const name of ['revisions','payloads','members','evidence','contexts','dependencies','blocks','blockVersions','codingSnapshots'] as Name[])insertPortableSection(db,name,portable[name]);
   for(const head of portable.heads){
     const prior=db.prepare('SELECT sequence,revision FROM material_heads WHERE id=?').get(head.id)!;
     if(Number(head.sequence)>Number(prior.sequence)){
@@ -217,7 +246,7 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
     // Imported source pointers may already have been superseded at destination.
     for(const anchor of evidenceByMaterial.get(String(head.id))??[])if(!db.prepare('SELECT invalidated FROM material_evidence WHERE id=?').get(anchor.id)?.invalidated&&(anchor.invalidated===1||(dependencies.get(String(anchor.id))??[]).some(input=>!store.isCurrentEvidence(input))))store.invalidateMemoryEvidence(String(anchor.id));
     const current=db.prepare('SELECT retired FROM material_heads WHERE id=?').get(head.id)!,indexing=indexingByMaterial.get(head.id);
-    const enabled=insertedHeads.has(String(head.id))?indexing?.enabled:db.prepare('SELECT enabled FROM material_index_requests WHERE material_id=?').get(head.id)?.enabled;
+    const enabled=insertedHeads.has(String(head.id))?indexing?.enabled:db.prepare("SELECT current AS enabled FROM item_artifacts WHERE id=? AND kind='material_index_request'").get(`mat_idx:${head.id}`)?.enabled;
     materials.setSearchable(String(head.id),Boolean(enabled)&&current.retired===0);
   }
   return materials;

@@ -20,8 +20,8 @@ test('first capture intake has OCR, gallery, search, count and foreign-key const
  const image=await sharp({create:{width:12,height:8,channels:3,background:'#83a69b'}}).png().toBuffer();
  const input={id:randomUUID(),deviceId:'generated-device',deviceName:'Generated',platform:'macos',capturedAt:'2026-10-01T00:00:00.000Z',durationMs:1000,appId:'generated.schema',appName:'Generated schema intake',ocrText:'',source:'screen',privacy:{excluded:false,redacted:false,mode:'local'},imageBase64:image.toString('base64'),imageMime:'image/png'};
  await store.ingest(input);
- assert.equal(store.db.prepare('SELECT state FROM perception_jobs WHERE capture_id=?').get(input.id)?.state,'waiting');
- assert.equal(store.db.prepare('SELECT has_image FROM capture_gallery WHERE id=?').get(input.id)?.has_image,1);
+ assert.equal(store.db.prepare("SELECT content_text AS state FROM item_artifacts WHERE kind='perception_job' AND item_id=?").get(input.id)?.state,'waiting');
+ assert.equal(store.db.prepare('SELECT blob_hash IS NOT NULL AS has_image FROM captures WHERE id=?').get(input.id)?.has_image,1);
  assert.equal(store.search({query:'schema'}).some(item=>item.id===input.id),true);
  assert.equal((store.stats() as {captures:number;blobs:number}).captures,1);
  assert.equal((store.stats() as {captures:number;blobs:number}).blobs,1);
@@ -29,8 +29,8 @@ test('first capture intake has OCR, gallery, search, count and foreign-key const
  assert.throws(()=>store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run('generated-batch','missing-job',0,'{}'),/FOREIGN KEY/);
  assert.throws(()=>store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest) VALUES(?,?,?,?,?)').run('missing-capture','generated','item','1','{}'),/FOREIGN KEY/);
  store.delete(input.id);
- assert.equal(store.db.prepare('SELECT count(*) n FROM perception_jobs').get()?.n,0);
- assert.equal(store.db.prepare('SELECT count(*) n FROM capture_gallery').get()?.n,0);
+ assert.equal(store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='perception_job'").get()?.n,0);
+ assert.equal(store.db.prepare('SELECT count(*) n FROM captures WHERE blob_hash IS NOT NULL').get()?.n,0);
  assert.equal(store.search({query:'schema'}).length,0);
  assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
 });

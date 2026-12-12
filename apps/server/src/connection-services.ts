@@ -137,12 +137,12 @@ function buildConnectedDevices(reports:readonly DeviceRecord[],tokens:readonly T
   });
 }
 function readBuilds(store:Pick<Store,'db'>):BuildRecord[]{
-  return rows(store,'SELECT json FROM plugin_build_instances ORDER BY rowid').flatMap(row=>{
+  return rows(store,"SELECT metadata_json AS json FROM item_artifacts WHERE kind='plugin_build_instance' ORDER BY rowid").flatMap(row=>{
     try{return [JSON.parse(row.json) as BuildRecord];}catch{return [];}
   });
 }
 function readPluginRevision(store:Pick<Store,'db'>){
-  try{return Number((store.db.prepare('SELECT revision FROM plugin_center WHERE id=1').get() as {revision?:number}|undefined)?.revision??0);}catch{return 0;}
+  try{return Number((store.db.prepare("SELECT value FROM settings WHERE key='plugin-center-revision'").get() as {value?:string}|undefined)?.value??0);}catch{return 0;}
 }
 function everyLabel(intervalMs:number|undefined){
   if(!intervalMs||!Number.isFinite(intervalMs)||intervalMs<1000)return;

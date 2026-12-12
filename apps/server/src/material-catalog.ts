@@ -9,22 +9,17 @@ import {installSchemaPlan,schemaObjectsExist,type SchemaInstallation,type Schema
 import {materialHeadsPrerequisite} from './material-schema.js';
 
 const materialCatalogObjects=[
- {type:'table',name:'material_catalog_generation'},
  {type:'index',name:'material_catalog_order'},
- {type:'trigger',name:'material_catalog_insert'},
- {type:'trigger',name:'material_catalog_update'},
- {type:'trigger',name:'material_catalog_delete'},
 ] as const satisfies readonly SchemaObject[];
 export const materialCatalogSchemaInstallation={
  owner:'material-catalog',requires:[],prerequisites:[materialHeadsPrerequisite],install:materialCatalogSchema,
 } as const satisfies SchemaInstallation;
 function materialCatalogSchema(db:DatabaseSync){
- db.exec(`CREATE TABLE IF NOT EXISTS material_catalog_generation(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
-        INSERT OR IGNORE INTO material_catalog_generation VALUES(1,0);
-        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_heads(retired,COALESCE(last_at,first_at,updated_at) DESC,id DESC);
-        CREATE TRIGGER IF NOT EXISTS material_catalog_insert AFTER INSERT ON material_heads BEGIN UPDATE material_catalog_generation SET version=version+1; END;
-        CREATE TRIGGER IF NOT EXISTS material_catalog_update AFTER UPDATE ON material_heads BEGIN UPDATE material_catalog_generation SET version=version+1; END;
-        CREATE TRIGGER IF NOT EXISTS material_catalog_delete AFTER DELETE ON material_heads BEGIN UPDATE material_catalog_generation SET version=version+1; END;`);
+ db.exec(`DROP TRIGGER IF EXISTS material_catalog_insert;
+        DROP TRIGGER IF EXISTS material_catalog_update;
+        DROP TRIGGER IF EXISTS material_catalog_delete;
+        DROP TABLE IF EXISTS material_catalog_generation;
+        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_heads(retired,COALESCE(last_at,first_at,updated_at) DESC,id DESC);`);
 }
 
 const anchor=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).refine(value=>!value.includes('://')&&!value.startsWith('/'),'Presentation anchors cannot be URLs or paths');
@@ -51,11 +46,9 @@ export class MaterialCatalog {
   constructor(private materials:MaterialStore){}
   generation(){
     const db=this.materials.store.db;
-    // Catalog activation stays lazy. Database facts, rather than an instance
-    // flag, let the same handle recover after a caller rolls back its first use.
-    if(!schemaObjectsExist(db,materialCatalogObjects)||!db.prepare('SELECT 1 FROM material_catalog_generation WHERE id=1').get())
-      installSchemaPlan(db,[materialCatalogSchemaInstallation]);
-    return String(db.prepare('SELECT version FROM material_catalog_generation WHERE id=1').get()!.version);
+    if(!schemaObjectsExist(db,materialCatalogObjects))installSchemaPlan(db,[materialCatalogSchemaInstallation]);
+    const row=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u,COALESCE(SUM(sequence),0) s,COALESCE(SUM(retired),0) r FROM material_heads").get() as {n:number;u:string;s:number;r:number};
+    return `${row.n}:${row.u}:${row.s}:${row.r}`;
   }
   private seal(value:unknown){const payload=Buffer.from(JSON.stringify(value)).toString('base64url');return payload+'.'+createHmac('sha256',this.secret).update(payload).digest('base64url');}
   private open(cursor:string):{scope:string;generation:string;inner:string}{

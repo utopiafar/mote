@@ -10,7 +10,7 @@ export const taskEvidenceSchemaInstallation={
  prerequisites:[
   {owner:'capture',objects:[{type:'table',name:'captures'}]},
   {owner:'file',objects:[{type:'table',name:'file_chunks'}]},
-  {owner:'evidence-archive',objects:[{type:'table',name:'context_artifacts'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'item_artifacts'}]},
   {owner:'memory',objects:[{type:'table',name:'memories'}]},
  ],
  install:taskEvidenceSchema,
@@ -57,13 +57,16 @@ function taskEvidenceSchema(db:DatabaseSync){
   // Persisted triggers also protect maintenance/backup writers without a live
   // TaskRecords instance. Material retirement calls EvidenceStore's invalidation
   // entrypoint; its optional tables need not exist during vault installation.
-  for(const table of ['captures','file_chunks','context_artifacts','memories']){
-    const retire=table==='context_artifacts'?retireActiveTaskRecordsSql:retireTaskRecordsSql;
+  for(const table of ['captures','file_chunks','memories']){
     db.exec(`DROP TRIGGER IF EXISTS task_${table}_deleted;
     CREATE TRIGGER task_${table}_deleted BEFORE DELETE ON ${table} BEGIN
-      ${retire('SELECT task_id FROM task_evidence WHERE evidence_id=old.id')}
+      ${retireTaskRecordsSql('SELECT task_id FROM task_evidence WHERE evidence_id=old.id')}
     END;`);
   }
+  db.exec(`DROP TRIGGER IF EXISTS task_context_artifacts_deleted;
+  CREATE TRIGGER task_context_artifacts_deleted BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
+    ${retireActiveTaskRecordsSql('SELECT task_id FROM task_evidence WHERE evidence_id=old.id')}
+  END;`);
 }
 
 /** These are host disclosure receipts, never citations or processing grants.

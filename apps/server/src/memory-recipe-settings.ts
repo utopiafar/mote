@@ -23,10 +23,10 @@ export class MemoryRecipeSettings {
     installSchemaPlan(store.db,[memoryRecipeSettingsSchemaInstallation]);
     this.initializeDefaults();
   }
-  private stored(id:string){return this.store.db.prepare('SELECT json FROM memory_recipe_settings WHERE id=?').get(id);}
+  private stored(id:string){return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='memory_recipe_setting'").get('mrs:'+id);}
   private insert(id:string,selection:MemoryRecipeBinding[]){
-    const json=JSON.stringify(selection);
-    this.store.db.prepare('INSERT INTO memory_recipe_settings VALUES(?,NULL,?)').run(id,json);
+    const json=JSON.stringify(selection),now=new Date().toISOString();
+    this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,'','memory_recipe_setting','1','',?,1,?,?)").run('mrs:'+id,json,now,now);
   }
   private initializeDefaults(){
     const fresh=!this.stored('default'),current=this.strategies.resolve(SINGLE_PASS_PERSONAL_RECIPE).binding,
@@ -46,26 +46,26 @@ export class MemoryRecipeSettings {
   }
   private source(sourceId?:string){if(sourceId!==undefined&&!this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId))throw new StoreError('Source not found',404);}
   selection(sourceId?:string,scope?:MemoryRecipeDefaultScope):MemoryRecipeBinding[]{
-    const own=sourceId===undefined?undefined:this.store.db.prepare('SELECT json FROM memory_recipe_settings WHERE id=?').get(this.key(sourceId));
+    const own=sourceId===undefined?undefined:this.stored(this.key(sourceId));
     if(own)return bindingsSchema.parse(JSON.parse(String(own.json)));
     const setting=sourceId===undefined?this.key(undefined,scope):this.sourceDefault(sourceId);
-    return bindingsSchema.parse(JSON.parse(String(this.store.db.prepare('SELECT json FROM memory_recipe_settings WHERE id=?').get(setting)!.json)));
+    return bindingsSchema.parse(JSON.parse(String(this.stored(setting)!.json)));
   }
   enabled(sourceId:string,binding:MemoryRecipeBinding){
     const scope=memoryRecipeScope(binding);return this.selection(sourceId).some(selected=>memoryRecipeScope(selected)===scope);
   }
   available(binding:MemoryRecipeBinding){try{this.strategies.resolvePinned(binding);return true;}catch{return false;}}
-  view(sourceId?:string,scope?:MemoryRecipeDefaultScope){this.source(sourceId);const own=sourceId===undefined?undefined:this.store.db.prepare('SELECT json FROM memory_recipe_settings WHERE id=?').get(this.key(sourceId));return {sourceId:sourceId??null,...(scope?{scope}:{}),inherited:sourceId!==undefined&&!own,items:this.selection(sourceId,scope).map(binding=>({binding,available:this.available(binding)}))};}
+  view(sourceId?:string,scope?:MemoryRecipeDefaultScope){this.source(sourceId);const own=sourceId===undefined?undefined:this.stored(this.key(sourceId));return {sourceId:sourceId??null,...(scope?{scope}:{}),inherited:sourceId!==undefined&&!own,items:this.selection(sourceId,scope).map(binding=>({binding,available:this.available(binding)}))};}
   configure(raw:unknown){
     const input=z.object({sourceId:z.string().min(1).max(256).optional(),scope:defaultScopeSchema.optional(),recipes:selectionSchema.nullable()}).strict().refine(value=>!(value.sourceId&&value.scope),'Choose source or category defaults').refine(value=>value.sourceId!==undefined||value.scope!==undefined||value.recipes===null||value.recipes.length<=9,'General defaults allow at most nine recipes').parse(raw);this.source(input.sourceId);
     const db=this.store.db;db.exec('BEGIN IMMEDIATE');
     try{
-    if(input.recipes===null){if(input.sourceId===undefined)throw new StoreError('Only a source override can inherit defaults',400);this.store.db.prepare('DELETE FROM memory_recipe_settings WHERE id=?').run(this.key(input.sourceId));}
+    if(input.recipes===null){if(input.sourceId===undefined)throw new StoreError('Only a source override can inherit defaults',400);this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_recipe_setting'").run('mrs:'+this.key(input.sourceId));}
     else{
       let selected:MemoryRecipeBinding[];
       try{selected=input.recipes.map(ref=>this.strategies.resolve(ref).binding);}catch{throw new StoreError('Memory recipe is unavailable',409);}
-      const json=JSON.stringify(selected);
-      this.store.db.prepare('INSERT INTO memory_recipe_settings VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(this.key(input.sourceId,input.scope),input.sourceId??null,json);
+      const json=JSON.stringify(selected),now=new Date().toISOString();
+      this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_recipe_setting','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run('mrs:'+this.key(input.sourceId,input.scope),input.sourceId??'',json,now,now);
     }
       // Revocation is committed with enablement, so a crash between saving the
       // selection and cancelling a provider cannot resurrect old permission.

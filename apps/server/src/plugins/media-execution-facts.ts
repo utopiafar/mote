@@ -21,24 +21,21 @@ export class MediaExecutionCalls {
  private nonce:string;
  constructor(private store:Store){
   installSchemaPlan(store.db,[mediaExecutionCallsSchemaInstallation]);
-  store.registerStorage('media-processing',{
-    media_execution_calls:'length(CAST(input AS BLOB))+coalesce(length(CAST(fact AS BLOB)),0)+1024',
-    media_execution_instance:'length(CAST(nonce AS BLOB))+128',
-  });
-  store.db.prepare('INSERT OR IGNORE INTO media_execution_instance VALUES(1,?)').run(randomUUID()+randomUUID());
-  this.nonce=String(store.db.prepare('SELECT nonce FROM media_execution_instance WHERE id=1').get()!.nonce);
+  store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('media-execution-nonce',?)").run(randomUUID()+randomUUID());
+  this.nonce=String(store.db.prepare("SELECT value FROM settings WHERE key='media-execution-nonce'").get()!.value);
  }
  scope(stepId:string,generation:string,requestId:string){return sha256(JSON.stringify([this.nonce,stepId,generation,requestId]));}
  begin(input:{requestId:string;captureId:string;step:ExecutionStep;generation:string;configuration:string;stage:MediaStage}){
   const {requestId,captureId,step,generation,configuration,stage}=input;
   if(step.state!=='running'||!Number.isSafeInteger(step.attempts)||step.attempts<1)throw new StoreError('Media request needs a current execution attempt',409);
-  const scope=this.scope(step.id,generation,requestId),canonical=JSON.stringify(step.input),db=this.store.db;
-  db.prepare('INSERT INTO media_execution_calls(request_id,scope,capture_id,step_id,input,generation,configuration,stage,issued_attempt) VALUES(?,?,?,?,?,?,?,?,?)').run(requestId,scope,captureId,step.id,canonical,generation,configuration,stage,step.attempts);
+  const scope=this.scope(step.id,generation,requestId),canonical=JSON.stringify(step.input),db=this.store.db,nowIso=new Date().toISOString();
+  const row:Row={request_id:requestId,scope,capture_id:captureId,step_id:step.id,input:canonical,generation,configuration,stage,issued_attempt:step.attempts,supported:-1,fact:null,state:'issued'};
+  db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'media_execution_call','issued','',?,1,?,?)").run(`mec:${requestId}`,captureId,JSON.stringify(row),nowIso,nowIso);
   return this.get(requestId)!;
  }
- get(id:string){const row=this.store.db.prepare('SELECT * FROM media_execution_calls WHERE request_id=?').get(id) as Row|undefined;return row?view(row):undefined;}
- pending(){return (this.store.db.prepare("SELECT * FROM media_execution_calls WHERE state IN ('issued','cleanup') ORDER BY rowid").all() as Row[]).map(view);}
- support(id:string,supported:boolean){this.store.db.prepare("UPDATE media_execution_calls SET supported=? WHERE request_id=? AND state='issued'").run(Number(supported),id);}
+ get(id:string){const raw=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='media_execution_call'").get(`mec:${id}`) as {metadata_json:string}|undefined;return raw?view(JSON.parse(raw.metadata_json) as Row):undefined;}
+ pending(){return (this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='media_execution_call' AND revision IN ('issued','cleanup') ORDER BY rowid").all() as {metadata_json:string}[]).map(r=>view(JSON.parse(r.metadata_json) as Row));}
+ support(id:string,supported:boolean){this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.supported',?) WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(Number(supported),`mec:${id}`);}
  observe(id:string,value:MediaExecutionFact){
   const call=this.get(id),fact=mediaExecutionFact.parse(value);
   // A new worker incarnation cannot report the old call's outcome, but its
@@ -51,11 +48,11 @@ export class MediaExecutionCalls {
   // A terminal observation is monotonic, even when a subsequent read fails.
   if(call.fact&&['succeeded','failed'].includes(call.fact.state))return JSON.stringify(call.fact)===JSON.stringify(fact);
   const json=JSON.stringify(fact);
-  this.store.db.prepare('UPDATE media_execution_calls SET fact=?,supported=1 WHERE request_id=?').run(json,id);return true;
+  this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.fact',?,'$.supported',1) WHERE id=? AND kind='media_execution_call'").run(json,`mec:${id}`);return true;
  }
- settle(id:string){this.store.db.prepare("UPDATE media_execution_calls SET state='settled' WHERE request_id=? AND state='issued'").run(id);}
- cleanup(id:string){this.store.db.prepare("UPDATE media_execution_calls SET state='cleanup' WHERE request_id=?").run(id);}
- erased(id:string){this.store.db.prepare("DELETE FROM media_execution_calls WHERE request_id=? AND state='cleanup'").run(id);}
+ settle(id:string){this.store.db.prepare("UPDATE item_artifacts SET revision='settled',metadata_json=json_set(metadata_json,'$.state','settled') WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(`mec:${id}`);}
+ cleanup(id:string){this.store.db.prepare("UPDATE item_artifacts SET revision='cleanup',metadata_json=json_set(metadata_json,'$.state','cleanup') WHERE id=? AND kind='media_execution_call'").run(`mec:${id}`);}
+ erased(id:string){this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='media_execution_call' AND revision='cleanup'").run(`mec:${id}`);}
 }
 
 type Address={endpoint:string;apiKey:string;scope:string;requestId:string;signal:AbortSignal};

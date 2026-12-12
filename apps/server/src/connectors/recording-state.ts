@@ -3,11 +3,12 @@ import type {ArchivedFileStore} from '../archived-files.js';
 import type {RecordingMetadata} from './recordings.js';
 
 import {installSchemaPlan,type SchemaInstallation} from '../schema-installation.js';
+import {installUnifiedStorageSchema} from '../unified-storage.js';
 
 // The manifest's early media-only activation may precede ArchivedFileStore.
 // Its original forward foreign key is retained; the full state is activated later.
-export const recordingMediaSchemaInstallation={owner:'recording-media',requires:[],install:db=>{db.exec('CREATE TABLE IF NOT EXISTS recording_media(source_id TEXT NOT NULL,external_id TEXT NOT NULL,file_id TEXT NOT NULL REFERENCES archived_files(id) ON DELETE CASCADE,PRIMARY KEY(source_id,external_id))');}} as const satisfies SchemaInstallation;
-export const recordingSyncSchemaInstallation={owner:'recording-sync',requires:['recording-media'],prerequisites:[{owner:'archived-files',objects:[{type:'table',name:'archived_files'}]}],install:db=>{db.exec(`CREATE TABLE IF NOT EXISTS recording_exports(source_id TEXT NOT NULL,external_id TEXT NOT NULL,file_id TEXT NOT NULL REFERENCES archived_files(id) ON DELETE CASCADE,metadata TEXT NOT NULL,observed_at TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('empty','unsupported')),PRIMARY KEY(source_id,external_id)); CREATE TABLE IF NOT EXISTS recording_cursors(source_id TEXT PRIMARY KEY,epoch TEXT NOT NULL,scanned_until TEXT NOT NULL,full_at INTEGER NOT NULL);`);}} as const satisfies SchemaInstallation;
+export const recordingMediaSchemaInstallation={owner:'recording-media',requires:[],install:db=>{installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS recording_media;');}} as const satisfies SchemaInstallation;
+export const recordingSyncSchemaInstallation={owner:'recording-sync',requires:['recording-media'],install:db=>{installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS recording_exports; DROP TABLE IF EXISTS recording_cursors;');}} as const satisfies SchemaInstallation;
 export const recordingSchemaInstallations=[recordingMediaSchemaInstallation,recordingSyncSchemaInstallation] as const;
 
 
@@ -20,28 +21,40 @@ export function recordingState(store:Pick<Store,'db'|'isCurrentEvidence'>,archiv
  const {db}=store,isCurrentEvidence=store.isCurrentEvidence.bind(store);
  installSchemaPlan(db,recordingSchemaInstallations);
  return {
-  pipelineConfigured:(sourceId:string)=>Boolean(db.prepare('SELECT 1 FROM source_pipeline_config WHERE source_id=?').get(sourceId)),
-  memoryRecipeConfigured:(sourceId:string)=>Boolean(db.prepare('SELECT 1 FROM memory_recipe_settings WHERE source_id=?').get(sourceId)),
-  forgotten:(sourceId:string,id:string)=>Boolean(db.prepare('SELECT 1 FROM file_forgotten WHERE source_id=? AND external_id=?').get(sourceId,id)),
-  cursor:(sourceId:string,epoch:string)=>db.prepare('SELECT * FROM recording_cursors WHERE source_id=? AND epoch=?').get(sourceId,epoch) as {scanned_until:string;full_at:number}|undefined,
-  advanceCursor:(sourceId:string,epoch:string,scannedUntil:string,fullAt:number)=>{db.prepare('INSERT INTO recording_cursors VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET epoch=excluded.epoch,scanned_until=excluded.scanned_until,full_at=CASE WHEN excluded.full_at>0 THEN excluded.full_at ELSE recording_cursors.full_at END').run(sourceId,epoch,scannedUntil,fullAt);},
-  media:(sourceId:string,id:string)=>{const row=db.prepare('SELECT file_id FROM recording_media WHERE source_id=? AND external_id=?').get(sourceId,id);return row?String(row.file_id):undefined;},
+  pipelineConfigured:(sourceId:string)=>Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='source_pipeline_config'").get(`sp_cfg:${sourceId}`)),
+  memoryRecipeConfigured:(sourceId:string)=>Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='memory_recipe_setting' AND item_id=?").get(sourceId)),
+  forgotten:(sourceId:string,id:string)=>Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${id}`)),
+  cursor:(sourceId:string,epoch:string)=>{
+   const row=db.prepare("SELECT content_text AS scanned_until,CAST(json_extract(metadata_json,'$.full_at') AS INTEGER) AS full_at FROM item_artifacts WHERE id=? AND kind='recording_cursor' AND revision=?").get(`rec_cur:${sourceId}`,epoch) as {scanned_until:string;full_at:number}|undefined;
+   return row;
+  },
+  advanceCursor:(sourceId:string,epoch:string,scannedUntil:string,fullAt:number)=>{
+   const now=new Date().toISOString();
+   const prior=db.prepare("SELECT CAST(json_extract(metadata_json,'$.full_at') AS INTEGER) AS full_at FROM item_artifacts WHERE id=? AND kind='recording_cursor'").get(`rec_cur:${sourceId}`) as {full_at:number}|undefined;
+   const nextFullAt=fullAt>0?fullAt:(prior?.full_at??0);
+   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'recording_cursor',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`rec_cur:${sourceId}`,sourceId,epoch,scannedUntil,JSON.stringify({full_at:nextFullAt}),now,now);
+  },
+  media:(sourceId:string,id:string)=>{const row=db.prepare("SELECT content_text AS file_id FROM item_artifacts WHERE id=? AND kind='recording_media'").get(`rec_med:${sourceId}:${id}`);return row?String(row.file_id):undefined;},
   synced:(sourceId:string,id:string,backupAudio:boolean)=>{
    const head=db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(sourceId,id);
    if(!head||!isCurrentEvidence(String(head.capture_id)))return false;
-   if(backupAudio&&!db.prepare('SELECT 1 FROM recording_media WHERE source_id=? AND external_id=?').get(sourceId,id))return false;
+   if(backupAudio&&!db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='recording_media'").get(`rec_med:${sourceId}:${id}`))return false;
    return true;
   },
-  exportReceipt:(sourceId:string,id:string,fileId:string,metadata:RecordingMetadata,observedAt:string,state:'empty'|'unsupported')=>{db.prepare(`INSERT INTO recording_exports VALUES(?,?,?,?,?,'${state}') ON CONFLICT(source_id,external_id) DO UPDATE SET file_id=excluded.file_id,metadata=excluded.metadata,observed_at=excluded.observed_at,state=excluded.state`).run(sourceId,id,fileId,JSON.stringify(metadata),observedAt);},
-  dropExport:(sourceId:string,id:string)=>{db.prepare('DELETE FROM recording_exports WHERE source_id=? AND external_id=?').run(sourceId,id);},
-  publishMedia:(sourceId:string,id:string,fileId:string)=>{
-   db.prepare('INSERT OR REPLACE INTO recording_media VALUES(?,?,?)').run(sourceId,id,fileId);
-   const head=db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(sourceId,id);
-   if(head&&isCurrentEvidence(String(head.capture_id))){archives.attach(String(head.capture_id),[fileId]);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(String(head.capture_id),new Date().toISOString());}
+  exportReceipt:(sourceId:string,id:string,fileId:string,metadata:RecordingMetadata,observedAt:string,state:'empty'|'unsupported')=>{
+   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'recording_export',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,created_at=excluded.created_at,updated_at=excluded.updated_at")
+    .run(`rec_exp:${sourceId}:${id}`,sourceId,id,state,JSON.stringify({file_id:fileId,metadata:JSON.stringify(metadata)}),observedAt,observedAt);
   },
-  counts:(sourceId:string)=>({transcripts:Number(db.prepare('SELECT count(*) n FROM file_heads WHERE source_id=?').get(sourceId)!.n),audio:Number(db.prepare('SELECT count(*) n FROM recording_media WHERE source_id=?').get(sourceId)!.n),empty:Number(db.prepare("SELECT count(*) n FROM recording_exports WHERE source_id=? AND state='empty'").get(sourceId)!.n)}),
-  transcripts:(sourceId:string)=>db.prepare('SELECT h.external_id,h.capture_id,m.file_id FROM file_heads h LEFT JOIN recording_media m ON m.source_id=h.source_id AND m.external_id=h.external_id JOIN captures c ON c.id=h.capture_id WHERE h.source_id=? ORDER BY c.received_at DESC LIMIT 30').all(sourceId) as {external_id:string;capture_id:string;file_id:string|null}[],
-  exports:(sourceId:string)=>db.prepare('SELECT e.*,m.file_id AS audio_id FROM recording_exports e LEFT JOIN recording_media m ON m.source_id=e.source_id AND m.external_id=e.external_id WHERE e.source_id=? ORDER BY e.observed_at DESC LIMIT 30').all(sourceId) as {external_id:string;file_id:string;metadata:string;observed_at:string;state:'empty'|'unsupported';audio_id:string|null}[],
+  dropExport:(sourceId:string,id:string)=>{db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='recording_export'").run(`rec_exp:${sourceId}:${id}`);},
+  publishMedia:(sourceId:string,id:string,fileId:string)=>{
+   const now=new Date().toISOString();
+   db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'recording_media',?,?,'{}',1,?,?)").run(`rec_med:${sourceId}:${id}`,sourceId,id,fileId,now,now);
+   const head=db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(sourceId,id);
+   if(head&&isCurrentEvidence(String(head.capture_id))){archives.attach(String(head.capture_id),[fileId]);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(String(head.capture_id),now);}
+  },
+  counts:(sourceId:string)=>({transcripts:Number(db.prepare('SELECT count(*) n FROM file_heads WHERE source_id=?').get(sourceId)!.n),audio:Number(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='recording_media' AND item_id=?").get(sourceId)!.n),empty:Number(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='recording_export' AND item_id=? AND content_text='empty'").get(sourceId)!.n)}),
+  transcripts:(sourceId:string)=>db.prepare("SELECT h.external_id,h.capture_id,m.content_text AS file_id FROM file_heads h LEFT JOIN item_artifacts m ON m.id='rec_med:'||h.source_id||':'||h.external_id AND m.kind='recording_media' JOIN captures c ON c.id=h.capture_id WHERE h.source_id=? ORDER BY c.received_at DESC LIMIT 30").all(sourceId) as {external_id:string;capture_id:string;file_id:string|null}[],
+  exports:(sourceId:string)=>db.prepare("SELECT e.item_id AS source_id,e.revision AS external_id,json_extract(e.metadata_json,'$.file_id') AS file_id,json_extract(e.metadata_json,'$.metadata') AS metadata,e.updated_at AS observed_at,e.content_text AS state,m.content_text AS audio_id FROM item_artifacts e LEFT JOIN item_artifacts m ON m.id='rec_med:'||e.item_id||':'||e.revision AND m.kind='recording_media' WHERE e.kind='recording_export' AND e.item_id=? ORDER BY e.updated_at DESC LIMIT 30").all(sourceId) as {external_id:string;file_id:string;metadata:string;observed_at:string;state:'empty'|'unsupported';audio_id:string|null}[],
  };
 }
 export type RecordingState=ReturnType<typeof recordingState>;

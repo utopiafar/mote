@@ -449,7 +449,7 @@ export class ImportStore {
       let index=-1;for await(const record of this.validatedRecords(validated,signal)){
         index++;if(index<(job.recordsProcessed))continue;signal?.throwIfAborted();grant.assert();const fileIds=[...record.evidencePaths,...record.attachments].map(path=>job.inputs.find(input=>input.path===path)!.fileId);
         await this.sources.upsert(job.sourceId,record.item,()=>grant.assert(),result=>{
-          grant.assert();if(!result.duplicate&&job.imageProfileId)this.store.db.prepare('INSERT OR IGNORE INTO image_intake_overrides VALUES(?,?)').run(result.id,job.imageProfileId);this.files.attach(result.id,fileIds);
+          grant.assert();if(!result.duplicate&&job.imageProfileId){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_intake_override','1',?,'{}',1,?,?)").run(`img_ovr:${result.id}`,result.id,job.imageProfileId,nowIso,nowIso);}this.files.attach(result.id,fileIds);
           linkOperationParent(this.store,`import:${id}`,`capture:${result.id}`);linkOperationParent(this.store,`import:${id}`,`file:${result.id}`);
           if(result.duplicate)job.progress.duplicates++;else{this.attribution.bind(result.id,declaration);job.progress.imported++;job.captureIds.push(result.id);}
           job.recordsProcessed=index+1;job.progress.processed=job.recordsProcessed+(job.media?.filter(item=>item.captureId).length??0);this.save(job);

@@ -78,7 +78,7 @@ export class BackgroundModelAuthorization {
   private hasTable(name:string){
     return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   }
-  private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare('SELECT json FROM background_model_authorization WHERE id=1').get()!.json));}
+  private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='background-model-authorization'").get()!.value));}
   view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,...view}=this.state();return view;}
   private transaction<T>(write:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
   command(raw:unknown){
@@ -92,7 +92,7 @@ export class BackgroundModelAuthorization {
       else state.excludedSourceIds=[...input.excludedSourceIds!];
       state.revision++;state.lastOperation=input.operationId;state.lastCommand=encoded;
       const json=JSON.stringify(state);
-      this.store.db.prepare('UPDATE background_model_authorization SET json=? WHERE id=1').run(json);
+      this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(json);
       if(input.action==='stop')this.stopBatches?.();
       return state;
     });
@@ -286,12 +286,12 @@ export class BackgroundModelAuthorization {
     return undefined;
   }
   private hasPersistedOwnerIntent(id:string,identity?:string):boolean{
-    if(!this.hasTable('media_model_intents'))return false;
+    if(!this.hasTable('item_artifacts'))return false;
     if(identity!==undefined){
       const captureId=identity.startsWith('capture:')?identity.slice(8):identity;
-      return Boolean(this.store.db.prepare('SELECT 1 FROM media_model_intents WHERE intent_id=? AND capture_id=?').get(id,captureId));
+      return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='media_model_intent' AND content_text=? AND item_id=?").get(id,captureId));
     }
-    return Boolean(this.store.db.prepare('SELECT 1 FROM media_model_intents WHERE intent_id=?').get(id));
+    return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='media_model_intent' AND content_text=?").get(id));
   }
   workState(id:string):'missing'|'current'|'revoked'{
     if(this.closed)return 'revoked';

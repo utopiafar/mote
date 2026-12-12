@@ -34,7 +34,7 @@ export function fileExportEntries(files:FileStore,id:string,maxBytes=64*1024*102
     add('diarization.json',JSON.stringify(data,null,2));
     add('diarization.rttm',data.segments.map((s:any)=>`SPEAKER ${id} 1 ${(s.startMs/1000).toFixed(3)} ${((s.endMs-s.startMs)/1000).toFixed(3)} <NA> <NA> ${s.speaker} <NA> <NA>`).join('\n')+'\n');
     add('diarization.csv',[['start_ms','end_ms','speaker'],...data.segments.map((s:any)=>[s.startMs,s.endMs,s.speaker])].map(row=>row.map(csvCell).join(',')).join('\r\n'));
-    for(const asset of db.prepare('SELECT name FROM file_assets WHERE artifact_id=? ORDER BY name').all(diarization.id) as {name:string}[])add(asset.name,files.asset(id,diarization.id,asset.name).bytes);
+    for(const asset of db.prepare("SELECT json_extract(metadata_json,'$.name') AS name FROM item_artifacts WHERE item_id=? AND kind='file_asset' ORDER BY name").all(diarization.id) as {name:string}[])add(asset.name,files.asset(id,diarization.id,asset.name).bytes);
   }
   if(dialogue){
     add(moteText("带说话人_未校正完整记录.md"),markdown(dialogue.data.transcript,moteText("带说话人完整记录 · 未校正")));

@@ -1,17 +1,14 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 
-/** Vault-owned StorageLedger DDL. Keeps only the lightweight meter registry
- * table (no runtime per-table triggers and no shadow storage_ledger table). */
+/** Lightweight in-memory storage meter registry (no SQLite meter table or triggers). */
 export const storageLedgerSchemaInstallation={owner:'vault',requires:[],install:storageLedgerSchema} as const satisfies SchemaInstallation;
 export function storageLedgerSchema(db:DatabaseSync){
-  db.exec('CREATE TABLE IF NOT EXISTS storage_ledger_meters(name TEXT PRIMARY KEY,plugin TEXT NOT NULL,expression TEXT NOT NULL);');
-  // Automatically clean up legacy per-table triggers and shadow table on existing vaults.
   const legacyTriggers=db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'ledger_*' AND (name LIKE '%_insert' OR name LIKE '%_delete' OR name LIKE '%_update')").all() as {name:string}[];
   for(const {name} of legacyTriggers){
     if(identifier.test(name))db.exec(`DROP TRIGGER IF EXISTS "${name}"`);
   }
-  db.exec('DROP TABLE IF EXISTS storage_ledger;');
+  db.exec('DROP TABLE IF EXISTS storage_ledger; DROP TABLE IF EXISTS storage_ledger_meters;');
 }
 
 /** One registered table and the logical-byte expression its plugin declared. */
@@ -22,42 +19,34 @@ export type StorageMeters=Readonly<Record<string,string>>;
 
 const identifier=/^[a-z_][a-z0-9_]*$/;
 
-/** On-demand logical payload accounting without runtime write triggers.
- * Registrations persist in storage_ledger_meters so stopped/absent plugins still
- * have their retained rows counted on later reads and restarts. */
+/** On-demand logical payload accounting backed by an in-memory registry (zero SQLite overhead). */
 export class StorageLedger {
+  private meters=new Map<string,{plugin:string;expression:string}>();
   private cachedVersion='';
   private cachedTotals=new Map<string,number>();
   private cachedRows:{plugin:string;name:string;expression:string}[]=[];
-  /** `excluded` names remain metered (and stay readable via `tableBytes()`),
-   * while the vault decides which physical object stores are not logical payload. */
+
   constructor(private db:DatabaseSync,private excluded:readonly string[]=[],plan:readonly SchemaInstallation[]=[storageLedgerSchemaInstallation]) {
     installSchemaPlan(db,plan);
   }
-  /** Register or re-declare the tables one plugin owns. */
   register(plugin:string,meters:StorageMeters){this.registerAll({[plugin]:meters});}
-  /** Install several plugin declarations in one boundary. */
   registerAll(groups:Readonly<Record<string,StorageMeters>>){
-    const db=this.db,ownTransaction=!db.isTransaction;if(ownTransaction)db.exec('BEGIN IMMEDIATE');
-    try{
-      for(const [plugin,meters] of Object.entries(groups)){
-        if(typeof plugin!=='string'||!plugin.trim())throw Error('Storage meter plugin is required');
-        for(const [name,expression] of Object.entries(meters)){
-          if(!identifier.test(name)||typeof expression!=='string'||!expression.trim())throw Error('Invalid storage meter');
-          db.prepare('INSERT INTO storage_ledger_meters(name,plugin,expression) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET plugin=excluded.plugin,expression=excluded.expression').run(name,plugin,expression);
-        }
+    for(const [plugin,meters] of Object.entries(groups)){
+      if(typeof plugin!=='string'||!plugin.trim())throw Error('Storage meter plugin is required');
+      for(const [name,expression] of Object.entries(meters)){
+        if(!identifier.test(name)||typeof expression!=='string'||!expression.trim())throw Error('Invalid storage meter');
+        this.meters.set(name,{plugin,expression});
       }
-      if(ownTransaction)db.exec('COMMIT');
-    }catch(error){if(ownTransaction&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+    }
     this.cachedVersion='';
   }
-  /** Exact logical bytes for a single registered table, computed on demand. */
   tableBytes(name:string):number{
     if(!identifier.test(name))return 0;
-    const row=this.db.prepare('SELECT expression FROM storage_ledger_meters WHERE name=?').get(name) as {expression:string}|undefined;
-    if(!row)return 0;
+    const entry=this.meters.get(name);
+    if(!entry)return 0;
     if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))return 0;
-    return Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${name}"`).get() as {n:number}).n);
+    try{return Number((this.db.prepare(`SELECT COALESCE(SUM(${entry.expression}),0) AS n FROM "${name}"`).get() as {n:number}).n);}
+    catch{return 0;}
   }
   bytes(){
     const {rows,totals}=this.measureAll();
@@ -66,8 +55,6 @@ export class StorageLedger {
     for(const row of rows)if(!excluded.has(row.name))total+=totals.get(row.name)??0;
     return total;
   }
-  /** On-demand per-table accounting with its owning plugin, including plugins
-   * that are not active in this process. */
   breakdown():StorageMeterBreakdown{
     const {rows,totals}=this.measureAll();
     const excluded=new Set(this.excluded);
@@ -87,18 +74,16 @@ export class StorageLedger {
     return `${schema}:${data}:${changes}`;
   }
   private measureAll(){
-    // Never cache while inside an active transaction: SQLite's total_changes()
-    // is monotonic and does not decrease on ROLLBACK.
     const inTransaction=this.db.isTransaction;
     const key=inTransaction?'':this.versionKey();
     if(!inTransaction&&key===this.cachedVersion)return {rows:this.cachedRows,totals:this.cachedTotals};
-    const rows=this.db.prepare('SELECT plugin,name,expression FROM storage_ledger_meters ORDER BY plugin,name').all() as {plugin:string;name:string;expression:string}[];
+    const rows=[...this.meters.entries()].map(([name,{plugin,expression}])=>({plugin,name,expression})).sort((a,b)=>a.plugin.localeCompare(b.plugin)||a.name.localeCompare(b.name));
     const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
     const totals=new Map<string,number>();
     for(const row of rows){
       if(!identifier.test(row.name)||!tables.has(row.name)){totals.set(row.name,0);continue;}
-      const bytes=Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n);
-      totals.set(row.name,bytes);
+      try{totals.set(row.name,Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n));}
+      catch{totals.set(row.name,0);}
     }
     if(!inTransaction){this.cachedRows=rows;this.cachedTotals=totals;this.cachedVersion=key;}
     return {rows,totals};

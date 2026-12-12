@@ -55,10 +55,6 @@ export class AssistantTasks implements BatchProductProjection {
     const dependencies=taskEvidenceIds(store,{version:1,complete:true,ids});this.assertCurrent(dependencies);addTaskEvidence(store,task.id,dependencies);},
   });
   installSchemaPlan(store.db,[assistantTaskStorageSchemaInstallation]);
-  store.registerStorage('assistant-task-turns',{
-   assistant_task_turns:'length(CAST(task_id AS BLOB))+length(CAST(conversation_id AS BLOB))+length(CAST(turn_id AS BLOB))+length(CAST(scope_hash AS BLOB))+96',
-   assistant_task_scopes:'length(CAST(task_id AS BLOB))+length(CAST(scope_hash AS BLOB))+coalesce(length(CAST(snapshot_json AS BLOB)),0)+96',
-  });
   this.questions=new AssistantTaskQuestions(store,questions,contexts,id=>this.questionWork(id),(work,questionId,requestId,input)=>{
    const frozen=this.draft(work.task) as FrozenDraftTask&{card?:{cardId:string}};
    const origin=frozen.card?this.suggestionInput(this.cards.get(frozen.card.cardId,frozen.request.scope)):undefined;
@@ -139,7 +135,8 @@ export class AssistantTasks implements BatchProductProjection {
  }
  private scopeHash(scope:QueryScope){return sha256(canonicalRecipeJson(scope));}
  private saveScope(task:TaskRecord,scope:QueryScope,snapshot:string[]|null){
-  this.store.db.prepare('INSERT INTO assistant_task_scopes VALUES(?,?,?)').run(task.id,this.scopeHash(scope),snapshot===null?null:encodeMemoryPrivate(this.store,snapshot));
+  const now=new Date().toISOString();
+  this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_scope',?,'',?,1,?,?)").run('ats:'+task.id,task.id,this.scopeHash(scope),JSON.stringify({snapshot_json:snapshot===null?null:encodeMemoryPrivate(this.store,snapshot)}),now,now);
   this.steering?.registerTask(task);
  }
  private assertCurrent=(ids:readonly string[])=>{
@@ -253,13 +250,13 @@ export class AssistantTasks implements BatchProductProjection {
   return result();
  }
  private taskForOperation(operationId:string):TaskRecord|undefined{
-  const row=this.store.db.prepare("SELECT t.id FROM task_records t JOIN assistant_task_scopes s ON s.task_id=t.id WHERE t.operation_id=? AND t.kind='assistant.task'").get(operationId);
+  const row=this.store.db.prepare("SELECT t.id FROM task_records t JOIN item_artifacts s ON s.id='ats:'||t.id AND s.kind='assistant_task_scope' WHERE t.operation_id=? AND t.kind='assistant.task'").get(operationId);
   return row?this.tasks.get(String(row.id)):undefined;
  }
  private draft(task:TaskRecord):FrozenDraftTask{return this.tasks.input<FrozenDraftTask>(task.id,task.revision,this.assertCurrent);}
  private current(task:TaskRecord):boolean{
   if(task.state==='stale'||task.state==='cancelled')return false;
-  const scopeRow=this.store.db.prepare('SELECT snapshot_json FROM assistant_task_scopes WHERE task_id=?').get(task.id);
+  const scopeRow=this.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM item_artifacts WHERE id=? AND kind='assistant_task_scope'").get('ats:'+task.id);
   if(!scopeRow)return false;
   try{
    const frozen=this.tasks.input<FrozenDraftTask&{card?:{cardId:string};cardVersion?:string;matterId?:string|null;routine?:RoutineRef}>(task.id,task.revision,this.assertCurrent);
@@ -293,7 +290,7 @@ export class AssistantTasks implements BatchProductProjection {
     throw new StoreError('Task request ID was reused with different content',409);
    return;
   }
-  const latest=this.store.db.prepare('SELECT task_id,draft_revision FROM assistant_task_turns WHERE conversation_id=? AND turn_id=? ORDER BY draft_revision DESC LIMIT 1')
+  const latest=this.store.db.prepare("SELECT item_id AS task_id,CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER) AS draft_revision FROM item_artifacts WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.conversation_id')=? AND json_extract(metadata_json,'$.turn_id')=? ORDER BY draft_revision DESC LIMIT 1")
    .get(command.conversationId,command.turnId);
   const expected=latest?Number(latest.draft_revision)+1:command.expectedRevision===draft.revision?draft.revision:draft.revision+1;
   if(command.expectedRevision!==expected)throw new StoreError('Assistant draft changed; reload before continuing',409);
@@ -325,7 +322,7 @@ export class AssistantTasks implements BatchProductProjection {
   if(turn.result?.evidenceDependencies?.complete===false||turn.historyEvidenceDependencies?.complete===false)
    throw new StoreError('Assistant draft evidence lineage is incomplete',409);
   const task=this.acceptance.acceptDraft(request,{conversationId:command.conversationId,turnId:command.turnId,draftRevision:command.expectedRevision},evidenceIds,lineage,this.assertCurrent,
-   value=>{this.saveScope(value,request.scope,instruction?.archive?null:discovered!.snapshot);this.store.db.prepare('INSERT INTO assistant_task_turns VALUES(?,?,?,?,?)').run(value.id,command.conversationId,command.turnId,this.scopeHash(request.scope),command.expectedRevision);},
+   value=>{this.saveScope(value,request.scope,instruction?.archive?null:discovered!.snapshot);const now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_turn',?,?,?,1,?,?)").run('att:'+value.id,value.id,String(command.expectedRevision),this.scopeHash(request.scope),JSON.stringify({conversation_id:command.conversationId,turn_id:command.turnId,draft_revision:command.expectedRevision}),now,now);},
    (value,input)=>{this.batch().submit({operationId:value.operationId,requestId:input.requestId,items:[{question:input.goal,evidenceIds}]},
     {kind:'manual',identities:[],connections:instruction?[instruction.connection]:this.connections()});},instruction);
   return {requestId:request.requestId,revision:command.expectedRevision,taskId:task.id};
@@ -379,7 +376,7 @@ export class AssistantTasks implements BatchProductProjection {
  }
  valid(step:ExecutionStep){const task=this.taskForOperation(step.operationId);return !task||step.input.batchId===this.currentBatch(task.operationId)&&this.current(task);}
  private archivePins(taskId:string):BatchEvidence|undefined{
-  const row=this.store.db.prepare('SELECT snapshot_json FROM assistant_task_scopes WHERE task_id=?').get(taskId);
+  const row=this.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM item_artifacts WHERE id=? AND kind='assistant_task_scope'").get('ats:'+taskId);
   return typeof row?.snapshot_json==='string'?decodeMemoryPrivate<BatchEvidence>(this.store,row.snapshot_json):undefined;
  }
  frozenEvidence(step:ExecutionStep):BatchEvidence|undefined {
@@ -408,7 +405,7 @@ export class AssistantTasks implements BatchProductProjection {
     assertGrant();
     const dependencies=taskEvidenceIds(this.store,{version:1,complete:true,ids:evidenceIds});this.assertCurrent(dependencies);
     addTaskEvidence(this.store,task.id,dependencies);
-    if(!db.prepare('UPDATE assistant_task_scopes SET snapshot_json=? WHERE task_id=? AND snapshot_json IS NULL').run(encodeMemoryPrivate(this.store,pins),task.id).changes)
+    if(!db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.snapshot_json',?),updated_at=? WHERE id=? AND kind='assistant_task_scope' AND json_extract(metadata_json,'$.snapshot_json') IS NULL").run(encodeMemoryPrivate(this.store,pins),new Date().toISOString(),'ats:'+task.id).changes)
      throw new StoreError('Assistant task selection was already settled',409);
     db.exec('COMMIT');
    }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
@@ -503,7 +500,7 @@ export class AssistantTasks implements BatchProductProjection {
  }
  byTurn(conversationId:string,turnId:string,scope:QueryScope){
   const hash=this.scopeHash(scope);
-  const rows=this.store.db.prepare('SELECT task_id,draft_revision FROM assistant_task_turns WHERE conversation_id=? AND turn_id=? AND scope_hash=? ORDER BY draft_revision').all(conversationId,turnId,hash);
+  const rows=this.store.db.prepare("SELECT item_id AS task_id,CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER) AS draft_revision FROM item_artifacts WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.conversation_id')=? AND json_extract(metadata_json,'$.turn_id')=? AND content_text=? ORDER BY draft_revision").all(conversationId,turnId,hash);
   return {items:rows.map(row=>this.view(this.tasks.get(String(row.task_id)),Number(row.draft_revision)))};
  }
  private isMainConversation(conversationId:string):boolean{
@@ -514,16 +511,16 @@ export class AssistantTasks implements BatchProductProjection {
   const main=this.isMainConversation(conversationId);
   const rows=main
    ?this.store.db.prepare(`SELECT task_id,turn_id,card_id FROM (
-     SELECT link.task_id AS task_id,link.turn_id AS turn_id,NULL AS card_id,task.state AS state,task.updated_at AS updated_at,task.id AS id
-     FROM assistant_task_turns link JOIN task_records task ON task.id=link.task_id WHERE link.conversation_id=?
+     SELECT link.item_id AS task_id,json_extract(link.metadata_json,'$.turn_id') AS turn_id,NULL AS card_id,task.state AS state,task.updated_at AS updated_at,task.id AS id
+     FROM item_artifacts link JOIN task_records task ON task.id=link.item_id WHERE link.kind='assistant_task_turn' AND json_extract(link.metadata_json,'$.conversation_id')=?
      UNION ALL
      SELECT card.accepted_task_id AS task_id,NULL AS turn_id,card.id AS card_id,task.state AS state,task.updated_at AS updated_at,task.id AS id
      FROM assistant_cards card JOIN task_records task ON task.id=card.accepted_task_id
      WHERE card.accepted_task_id IS NOT NULL AND card.state!='stale' AND task.kind='assistant.task' AND task.state!='stale'
-      AND NOT EXISTS(SELECT 1 FROM assistant_task_turns existing WHERE existing.task_id=task.id)
+      AND NOT EXISTS(SELECT 1 FROM item_artifacts existing WHERE existing.id='att:'||task.id AND existing.kind='assistant_task_turn')
     ) ORDER BY (state IN ('waiting','running','blocked')) DESC,updated_at DESC,id DESC LIMIT 24`).all(conversationId)
-   :this.store.db.prepare(`SELECT link.task_id,link.turn_id,NULL AS card_id FROM assistant_task_turns link
-    JOIN task_records task ON task.id=link.task_id WHERE link.conversation_id=?
+   :this.store.db.prepare(`SELECT link.item_id AS task_id,json_extract(link.metadata_json,'$.turn_id') AS turn_id,NULL AS card_id FROM item_artifacts link
+    JOIN task_records task ON task.id=link.item_id WHERE link.kind='assistant_task_turn' AND json_extract(link.metadata_json,'$.conversation_id')=?
     ORDER BY (task.state IN ('waiting','running','blocked')) DESC,task.updated_at DESC,task.id DESC LIMIT 24`).all(conversationId);
   return {items:rows.reverse().flatMap<ConversationTaskStatus>(row=>{
    const task=this.tasks.get(String(row.task_id));
@@ -550,7 +547,7 @@ export class AssistantTasks implements BatchProductProjection {
   const db=this.store.db;
   db.exec('BEGIN IMMEDIATE');
   try{
-   const turnLinked=Boolean(db.prepare('SELECT 1 FROM assistant_task_turns WHERE conversation_id=? AND task_id=?').get(conversationId,taskId));
+   const turnLinked=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='assistant_task_turn' AND json_extract(metadata_json,'$.conversation_id')=?").get('att:'+taskId,conversationId));
    let task:TaskRecord;
    if(turnLinked){
     task=this.tasks.get(taskId);
@@ -579,7 +576,7 @@ export class AssistantTasks implements BatchProductProjection {
   }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
  }
  get(id:string,scope:QueryScope){
-  const row=this.store.db.prepare('SELECT scope_hash FROM assistant_task_scopes WHERE task_id=?').get(id);
+  const row=this.store.db.prepare("SELECT revision AS scope_hash FROM item_artifacts WHERE id=? AND kind='assistant_task_scope'").get('ats:'+id);
   if(!row)throw new StoreError('Assistant task not found',404);
   const task=this.tasks.get(id);if(task.kind!=='assistant.task')throw new StoreError('Assistant task not found',404);
   if(row.scope_hash!==this.scopeHash(scope)){
@@ -588,13 +585,13 @@ export class AssistantTasks implements BatchProductProjection {
    // tasks retain their original exact-scope read contract.
    const unrestricted=scope.kind==='all'&&Object.keys(scope).length===1;
    if(task.state==='stale'||task.state==='cancelled'){
-    if(!unrestricted||this.store.db.prepare('SELECT 1 FROM assistant_task_turns WHERE task_id=?').get(id))throw new StoreError('Assistant task not found',404);
+    if(!unrestricted||this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='assistant_task_turn'").get('att:'+id))throw new StoreError('Assistant task not found',404);
    }else{
     const frozen=this.tasks.input<{card?:{cardId:string}}>(id,task.revision,this.assertCurrent);
     if(!frozen.card||this.cards.get(frozen.card.cardId,scope).acceptedTaskId!==id)throw new StoreError('Assistant task not found',404);
    }
   }
-  const origin=this.store.db.prepare('SELECT draft_revision FROM assistant_task_turns WHERE task_id=?').get(id);
+  const origin=this.store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER) AS draft_revision FROM item_artifacts WHERE id=? AND kind='assistant_task_turn'").get('att:'+id);
   return this.view(task,origin?Number(origin.draft_revision):undefined);
  }
 }

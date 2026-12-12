@@ -137,7 +137,7 @@ export class EvidenceStore {
     this.db.exec('PRAGMA user_version=7');
     this.assets=new AssetStore(this);
     this.archive=new EvidenceArchive(this);
-    this.ledger=new StorageLedger(this.db,['blobs','file_blobs','file_objects'],vaultStorageLedgerInstallations);
+    this.ledger=new StorageLedger(this.db,['assets'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
     if(priorTable){
       retireLegacyExternalMemoryStorage(this.db);
@@ -171,9 +171,9 @@ export class EvidenceStore {
     return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;
   }
   private record(row:Row,metadataOnly=false,enabled?:boolean):CaptureRecord {
-    const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(json,'$.text','$.transcript')":"json"} json FROM perception_results WHERE capture_id=? AND kind='ocr' AND current=1`).get(row.id);
-    const jobs=row.blob_hash?this.db.prepare("SELECT kind,state,error FROM perception_jobs WHERE capture_id=? AND kind='ocr'").all(row.id).map(job=>({kind:job.kind,state:job.state,error:job.error})):[];
-    const snapshotIndex=this.db.prepare('SELECT json FROM file_snapshot_index WHERE capture_id=?').get(row.id);
+    const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript')":"metadata_json"} json FROM item_artifacts WHERE item_id=? AND kind='perception_result' AND revision='ocr' AND current=1`).get(row.id);
+    const jobs=row.blob_hash?this.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE item_id=? AND kind='perception_job' AND revision='ocr'").all(row.id).map(job=>({kind:job.kind,state:job.state,error:job.error})):[];
+    const snapshotIndex=this.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='file_snapshot_index'").get(`fsx:${row.id}`);
     return this.assembleRecord(row,metadataOnly,ocrRow?String(ocrRow.json):undefined,jobs,snapshotIndex?String(snapshotIndex.json):undefined,enabled??this.perceptionEnabled());
   }
   private records(rows:readonly Row[],metadataOnly=false):CaptureRecord[] {
@@ -185,15 +185,15 @@ export class EvidenceStore {
     const snapshotById=new Map<string,string>();
     const uniqueIds=[...new Set(rows.map(row=>row.id))];
     const blobRowIds=[...new Set(rows.filter(row=>Boolean(row.blob_hash)).map(row=>row.id))];
-    const ocrStmt=this.db.prepare(`SELECT capture_id,${metadataOnly?"json_remove(json,'$.text','$.transcript')":"json"} json FROM perception_results WHERE capture_id IN (SELECT value FROM json_each(?)) AND kind='ocr' AND current=1`);
-    const snapshotStmt=this.db.prepare('SELECT capture_id,json FROM file_snapshot_index WHERE capture_id IN (SELECT value FROM json_each(?))');
+    const ocrStmt=this.db.prepare(`SELECT item_id AS capture_id,${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript')":"metadata_json"} json FROM item_artifacts WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND revision='ocr' AND current=1`);
+    const snapshotStmt=this.db.prepare("SELECT item_id AS capture_id,metadata_json AS json FROM item_artifacts WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='file_snapshot_index'");
     for(let offset=0;offset<uniqueIds.length;offset+=500){
       const chunk=JSON.stringify(uniqueIds.slice(offset,offset+500));
       for(const row of ocrStmt.all(chunk))ocrById.set(String(row.capture_id),String(row.json));
       for(const row of snapshotStmt.all(chunk))snapshotById.set(String(row.capture_id),String(row.json));
     }
     if(blobRowIds.length){
-      const jobsStmt=this.db.prepare("SELECT capture_id,kind,state,error FROM perception_jobs WHERE capture_id IN (SELECT value FROM json_each(?)) AND kind='ocr'");
+      const jobsStmt=this.db.prepare("SELECT item_id AS capture_id,revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_job' AND revision='ocr'");
       for(let offset=0;offset<blobRowIds.length;offset+=500){
         const chunk=JSON.stringify(blobRowIds.slice(offset,offset+500));
         for(const row of jobsStmt.all(chunk)){
@@ -224,7 +224,7 @@ export class EvidenceStore {
     if(range.sources){clauses.push("json_extract(json,'$.source') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sources));}
     if(range.source) {clauses.push("json_extract(json,'$.source') = ?");values.push(range.source);}
     if(range.ocrStatus) {
-      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM perception_results pr WHERE pr.capture_id=captures.id AND pr.kind='ocr' AND pr.current=1) THEN 'completed' WHEN mote_ocr_status(json)='disabled' AND json_extract(json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM perception_jobs pj WHERE pj.capture_id=captures.id AND pj.kind='ocr') THEN (SELECT mote_central_ocr_status(pj.state,pj.error,COALESCE((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='perception-effective'),1)) FROM perception_jobs pj WHERE pj.capture_id=captures.id AND pj.kind='ocr') ELSE mote_ocr_status(json) END) = ?");
+      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_artifacts pr WHERE pr.item_id=captures.id AND pr.kind='perception_result' AND pr.revision='ocr' AND pr.current=1) THEN 'completed' WHEN mote_ocr_status(json)='disabled' AND json_extract(json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM item_artifacts pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='perception-effective'),1)) FROM item_artifacts pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(json) END) = ?");
       values.push(range.ocrStatus);
     }
     if(range.collection==='activity')clauses.push("json_extract(json,'$.privacy.collection') = 'activity'");
@@ -294,7 +294,7 @@ export class EvidenceStore {
         }
         if(isStateExtension(p.input,previous))return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
       }
-      const original=this.db.prepare('SELECT original_fingerprint FROM capture_ocr_receipts WHERE id=?').get(p.input.id) as {original_fingerprint:string}|undefined;
+      const original=this.db.prepare('SELECT original_fingerprint FROM captures WHERE id=?').get(p.input.id) as {original_fingerprint:string|null}|undefined;
       if(prior.fingerprint!==p.fingerprint && original?.original_fingerprint!==p.fingerprint){
         const previous=captureSchema.innerType().parse({...JSON.parse(prior.json),imageMime:prior.mime??undefined});
         const immutable=(input:CaptureInput)=>{const {imageBase64:_,ocr:_ocr,ocrText:_text,...fields}=input;return JSON.stringify(fields);};
@@ -304,7 +304,7 @@ export class EvidenceStore {
         const restoredPending=p.input.ocr?.status==='pending' && ['completed','failed'].includes(previous.ocr?.status??'')
           && p.hash===prior.blob_hash && immutable(p.input)===immutable(previous);
         if(!restoredPending)throw new StoreError('Event ID already exists with different content',409);
-        this.db.prepare('INSERT OR IGNORE INTO capture_ocr_receipts(id,original_fingerprint) VALUES(?,?)').run(p.input.id,p.fingerprint);
+        this.db.prepare('UPDATE captures SET original_fingerprint=COALESCE(original_fingerprint,?) WHERE id=?').run(p.fingerprint,p.input.id);
       }
       return {id:p.input.id,duplicate:true,blobHash:prior.blob_hash,indexingStatus:prior.index_status};
     }
@@ -321,7 +321,7 @@ export class EvidenceStore {
     const json=JSON.stringify(metadata);
     if(p.hash&&p.bytes) {
       this.writeBlob(p.hash,p.bytes);
-      this.db.prepare('INSERT OR IGNORE INTO blobs(hash,bytes,mime) VALUES(?,?,?)').run(p.hash,p.bytes.length,imageMime!);
+      this.db.prepare("INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at) VALUES(?,?,1,'blob',?,'{}',?) ON CONFLICT(hash) DO UPDATE SET mime=excluded.mime").run(p.hash,p.bytes.length,imageMime!,new Date().toISOString());
     }
     const status=this.options.embeddingEnabled&&hasIndexableCaptureText(p.input)?'pending':'text_ready';
     const receivedAt=p.receivedAt??new Date().toISOString();
@@ -390,7 +390,7 @@ export class EvidenceStore {
     const archivedFiles=new ArchivedFileStore(this),portableFiles=archivedFiles.preparePortable(archive.files??[]);
     const fileLinks=z.array(z.object({captureId:z.string().uuid(),fileId:z.string().uuid()}).strict()).max(100000).parse(archive.captureFiles??[]);
     const captureIds=new Set(prepared.map(p=>p.input.id)),fileIds=new Set(portableFiles.map(p=>p.file.id));
-    const knownFile=(id:string)=>fileIds.has(id)||Boolean(this.db.prepare('SELECT id FROM archived_files WHERE id=?').get(id));
+    const knownFile=(id:string)=>fileIds.has(id)||Boolean(this.db.prepare("SELECT id FROM items WHERE id=? AND kind='archived_file'").get(id));
     for(const link of fileLinks)if((!captureIds.has(link.captureId)&&!this.evidence([link.captureId]).length)||!knownFile(link.fileId))throw new StoreError('Portable attachment references a missing capture or file');
     if(archive.files!==undefined)for(const record of prepared){const document=record.input.provenance?.document;for(const id of [document?.fileId,...(document?.attachments??[]).map(a=>a.id)].filter((id):id is string=>Boolean(id))){if(!knownFile(id))throw new StoreError('Portable document references a missing original file');fileLinks.push({captureId:record.input.id,fileId:id});}}
     this.db.exec('BEGIN IMMEDIATE');
@@ -399,7 +399,7 @@ export class EvidenceStore {
       archivedFiles.restorePortable(portableFiles);
       const restored:string[]=[];for(const p of prepared){if(this.insert(p,false).duplicate)duplicates++;else{imported++;restored.push(p.input.id);}}
       for(const link of fileLinks)archivedFiles.attach(link.captureId,[link.fileId]);
-      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_inputs'").get())for(const id of restored){this.db.prepare('UPDATE image_inputs SET auto_eligible=0 WHERE capture_id=?').run(id);this.db.prepare("UPDATE image_attachment_intents SET state='cancelled' WHERE parent_id=?").run(id);}
+      for(const id of restored){this.db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.auto_eligible',0) WHERE id=? AND kind='image_input'").run(`img_in:${id}`);this.db.prepare("UPDATE item_artifacts SET content_text='cancelled' WHERE item_id=? AND kind='image_attachment_intent'").run(id);}
       for(const c of connections){const prior=this.db.prepare('SELECT json FROM source_connections WHERE id=?').get(c.id) as {json:string}|undefined;if(prior){const original=JSON.parse(prior.json);if(original.deviceId!==c.deviceId||original.kind!==c.kind)throw new StoreError('Source identity conflict',409);}else this.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(c.id,JSON.stringify({...c,enabled:false}));}
       for(const rawVersion of archive.sourceVersions??[]){const v=rawVersion as Record<string,unknown>;if(typeof v.capture_id!=='string'||typeof v.source_id!=='string'||typeof v.external_id!=='string'||typeof v.revision!=='string'||typeof v.hash!=='string'||!(/^[a-f0-9]{64}$/.test(v.hash)))throw new StoreError('Invalid source revision');const e=this.evidence([v.capture_id])[0];if(!e?.provenance||e.provenance.sourceId!==v.source_id||e.provenance.externalId!==v.external_id||e.provenance.revision!==v.revision||!this.db.prepare('SELECT id FROM source_connections WHERE id=?').get(v.source_id))throw new StoreError('Source revision evidence mismatch');const p=e.provenance;const {observedAt:_,...semantic}=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,modifiedAt:p.modifiedAt,title:e.windowTitle,text:p.deleted||p.layer==='reference'?'':e.ocrText,uri:p.uri,kind:e.source,layer:p.layer,mimeType:p.mimeType,calendar:p.calendar,deleted:p.deleted,metadata:p.metadata,document:p.document});if(sha256(JSON.stringify(semantic))!==v.hash)throw new StoreError('Source revision checksum mismatch');this.db.prepare('INSERT OR IGNORE INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(v.source_id,v.external_id,v.revision,v.capture_id,v.hash);}
       for(const rawHead of archive.sourceHeads??[]){const h=rawHead as Record<string,unknown>;if(typeof h.capture_id!=='string'||typeof h.source_id!=='string'||typeof h.external_id!=='string'||typeof h.observed_at!=='string'||!Number.isFinite(Date.parse(h.observed_at))||![0,1].includes(Number(h.deleted)))throw new StoreError('Invalid source pointer');const v=this.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND capture_id=?').get(h.source_id,h.external_id,h.capture_id);if(!v)throw new StoreError('Source pointer has no revision');const e=this.evidence([h.capture_id])[0];if(!e||Date.parse(h.observed_at)!==Date.parse(e.capturedAt)||Number(h.deleted)!==Number(e.provenance?.deleted))throw new StoreError('Source pointer metadata mismatch');const priorHead=this.db.prepare('SELECT capture_id,observed_at FROM source_heads WHERE source_id=? AND external_id=?').get(h.source_id,h.external_id) as {capture_id:string;observed_at:string}|undefined;if(priorHead&&Date.parse(priorHead.observed_at)===Date.parse(h.observed_at)&&priorHead.capture_id!==h.capture_id)throw new StoreError('Equal observation times contain conflicting source heads',409);const moved=this.db.prepare('INSERT INTO source_heads(source_id,external_id,capture_id,observed_at,deleted) VALUES(?,?,?,?,?) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,observed_at=excluded.observed_at,deleted=excluded.deleted WHERE excluded.observed_at>source_heads.observed_at').run(h.source_id,h.external_id,h.capture_id,new Date(h.observed_at).toISOString(),Number(h.deleted));if(moved.changes&&priorHead&&priorHead.capture_id!==h.capture_id){this.invalidateMemoryEvidence(priorHead.capture_id);if(h.deleted)this.invalidateConversationAnswers(this.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(h.source_id,h.external_id).map(row=>String(row.capture_id)),'retired');this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(priorHead.capture_id,new Date().toISOString());}}
@@ -407,15 +407,16 @@ export class EvidenceStore {
       for(const row of perceptionRows){
         const result=z.object({id:z.string().uuid(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),text:z.string().max(100000),inputHash:z.string(),engine:z.string().max(100),engineVersion:z.string().max(100),configRevision:z.string().max(128),generatedAt:z.string().datetime(),transcript:z.unknown()}).parse(JSON.parse(row.json));
         if(this.imageReference(row.capture_id)?.blobHash!==result.inputHash)throw new StoreError('Perception input mismatch');
-        const existing=this.db.prepare('SELECT json FROM perception_results WHERE id=?').get(result.id);
+        const existing=this.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='perception_result'").get(result.id);
         if(existing&&Object.entries(result).some(([key,value])=>JSON.stringify(JSON.parse(String(existing.json))[key])!==JSON.stringify(value)))throw new StoreError('Perception version conflict',409);
-        const current=row.current&&!this.db.prepare('SELECT 1 FROM perception_results WHERE capture_id=? AND kind=? AND current=1').get(row.capture_id,row.kind)?1:0;
-        this.db.prepare('INSERT OR IGNORE INTO perception_results VALUES(?,?,?,?,?,?)').run(result.id,row.capture_id,row.kind,result.fingerprint,JSON.stringify(result),current);
+        const current=row.current&&!this.db.prepare("SELECT 1 FROM item_artifacts WHERE item_id=? AND kind='perception_result' AND revision=? AND current=1").get(row.capture_id,row.kind)?1:0;
+        const nowIso=new Date().toISOString();
+        this.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result',?,?,?,?,?,?)").run(result.id,row.capture_id,row.kind,result.fingerprint,JSON.stringify(result),current,nowIso,nowIso);
         if(current){
-          this.db.prepare("UPDATE perception_jobs SET state='succeeded' WHERE capture_id=? AND kind=?").run(row.capture_id,row.kind);
+          this.db.prepare("UPDATE item_artifacts SET content_text='succeeded' WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${row.kind}`);
           const record=this.evidence([row.capture_id])[0];
-          this.db.prepare('DELETE FROM captures_trigram WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(row.capture_id);
-          this.db.prepare('INSERT INTO captures_trigram(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(row.capture_id,row.capture_id,searchText(record)+'\n'+(record.summary??''));
+          this.db.prepare("DELETE FROM items_fts WHERE item_id=? AND kind='capture'").run(row.capture_id);
+          this.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'capture','',?)").run(row.capture_id,searchText(record)+'\n'+(record.summary??''));
         }
       }
       const materials=restorePortableMaterials(this,portableMaterials);
@@ -552,7 +553,7 @@ export class EvidenceStore {
     const hashes=[...new Set(page.items.map(record=>record.blobHash).filter((hash):hash is string=>Boolean(hash)))];
     const blobBytes=new Map<string,number>();
     if(hashes.length){
-      const stmt=this.db.prepare('SELECT hash,bytes FROM blobs WHERE hash IN (SELECT value FROM json_each(?))');
+      const stmt=this.db.prepare('SELECT hash,bytes FROM assets WHERE hash IN (SELECT value FROM json_each(?))');
       for(const row of stmt.all(JSON.stringify(hashes)))blobBytes.set(String(row.hash),Number(row.bytes??0));
     }
     const items=page.items.map(record=>this.preview(record,blobBytes));
@@ -568,35 +569,36 @@ export class EvidenceStore {
   preview(record:CaptureRecord,blobBytes?:ReadonlyMap<string,number>):CapturePreview {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
       capturedAt:record.capturedAt,source:record.source,appId:record.appId,appName:record.appName,windowTitle:record.windowTitle.slice(0,300),
       ...(record.stateSeries?{stateSummary:{count:record.stateSeries.samples.length,lastAt:record.stateSeries.samples.at(-1)!.at}}:{}),durationMs:record.durationMs,hasImage:Boolean(record.blobHash),ocr:captureOcrState(record),
-      sizeBytes:Buffer.byteLength(record.ocrText)+(record.blobHash?(blobBytes?blobBytes.get(record.blobHash)??0:Number(this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(record.blobHash)?.bytes??0)):Number(record.provenance?.metadata?.file?.sizeBytes??0)),
+      sizeBytes:Buffer.byteLength(record.ocrText)+(record.blobHash?(blobBytes?blobBytes.get(record.blobHash)??0:Number(this.db.prepare('SELECT bytes FROM assets WHERE hash=?').get(record.blobHash)?.bytes??0)):Number(record.provenance?.metadata?.file?.sizeBytes??0)),
       ...(record.metadata?.media?{media:record.metadata.media}:{}),
       textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
   gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number}, albums:boolean) {
-    const filters=['captured_at>=?','captured_at<?',"(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=capture_gallery.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=capture_gallery.id AND h.deleted=0) OR id IN (SELECT capture_id FROM file_heads))"];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
+    const filters=["json_extract(json,'$.source')='screen'",'captured_at>=?','captured_at<?',"(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0) OR id IN (SELECT capture_id FROM file_heads))"];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
     if(range.deviceId){filters.push('device_id=?');args.push(range.deviceId);}
-    if(range.appId!==undefined){filters.push('app_id=?');args.push(range.appId);}
+    if(range.appId!==undefined){filters.push("COALESCE(json_extract(json,'$.appId'),'')=?");args.push(range.appId);}
     let cursor: {at:string;id:string}|{after:string;deviceId:string;appId:string}|undefined;
     if(range.cursor){
       try{cursor=(albums?z.object({after:z.string().datetime(),deviceId:z.string(),appId:z.string()}):z.object({at:z.string().datetime(),id:z.string().uuid()})).strict().parse(JSON.parse(Buffer.from(range.cursor,'base64url').toString()));}
       catch{throw new StoreError('Invalid album cursor');}
     }
-    const scope=`FROM capture_gallery WHERE ${filters.join(' AND ')}`;
+    const scope=`FROM captures WHERE ${filters.join(' AND ')}`;
     const totalCount=Number(this.db.prepare(`SELECT COUNT(*) AS n ${scope}`).get(...args)!.n);
     if(!albums){
       const position=cursor as {at:string;id:string}|undefined;
       const seek=position?' AND (captured_at<? OR (captured_at=? AND id<?))':'';
-      const rows=this.db.prepare(`SELECT id,device_id AS deviceId,captured_at AS capturedAt,app_id AS appId,app_name AS appName,has_image AS hasImage ${scope}${seek} ORDER BY captured_at DESC,id DESC LIMIT ?`).all(...args,...(position?[position.at,position.at,position.id]:[]),range.limit+1);
+      const rows=this.db.prepare(`SELECT id,device_id AS deviceId,captured_at AS capturedAt,COALESCE(json_extract(json,'$.appId'),'') AS appId,COALESCE(json_extract(json,'$.appName'),'') AS appName,blob_hash IS NOT NULL AS hasImage ${scope}${seek} ORDER BY captured_at DESC,id DESC LIMIT ?`).all(...args,...(position?[position.at,position.at,position.id]:[]),range.limit+1);
       const items=rows.slice(0,range.limit).map(row=>({...row,source:'screen',hasImage:Boolean(row.hasImage)}));
       const last=items.at(-1) as {capturedAt:string;id:string}|undefined;
       return {items,totalCount,nextCursor:rows.length>range.limit&&last?Buffer.from(JSON.stringify({at:last.capturedAt,id:last.id})).toString('base64url'):null};
     }
     const bucket="CAST(strftime('%s',captured_at) AS INTEGER)/900";
-    const group=`${scope} GROUP BY device_id,app_id,${bucket}`;
+    const appExpr="COALESCE(json_extract(json,'$.appId'),'')";
+    const group=`${scope} GROUP BY device_id,${appExpr},${bucket}`;
     const albumCount=Number(this.db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 ${group})`).get(...args)!.n);
     const position=cursor as {after:string;deviceId:string;appId:string}|undefined;
-    const seek=position?` HAVING (${bucket}<? OR (${bucket}=? AND (device_id>? OR (device_id=? AND app_id>?))))`:'';
+    const seek=position?` HAVING (${bucket}<? OR (${bucket}=? AND (device_id>? OR (device_id=? AND ${appExpr}>?))))`:'';
     const boundary=position?Math.floor(Date.parse(position.after)/900000):0;
-    const rows=this.db.prepare(`SELECT id,device_id AS deviceId,app_id AS appId,app_name AS appName,MIN(captured_at) AS firstAt,MAX(captured_at) AS capturedAt,COUNT(*) AS count,SUM(has_image) AS imageCount ${group}${seek} ORDER BY ${bucket} DESC,device_id,app_id LIMIT ?`).all(...args,...(position?[boundary,boundary,position.deviceId,position.deviceId,position.appId]:[]),range.limit+1);
+    const rows=this.db.prepare(`SELECT id,device_id AS deviceId,${appExpr} AS appId,COALESCE(json_extract(json,'$.appName'),'') AS appName,MIN(captured_at) AS firstAt,MAX(captured_at) AS capturedAt,COUNT(*) AS count,SUM(blob_hash IS NOT NULL) AS imageCount ${group}${seek} ORDER BY ${bucket} DESC,device_id,${appExpr} LIMIT ?`).all(...args,...(position?[boundary,boundary,position.deviceId,position.deviceId,position.appId]:[]),range.limit+1);
     const items=rows.slice(0,range.limit).map(row=>{const start=Math.floor(Date.parse(String(row.capturedAt))/900000)*900000;return {...row,after:new Date(start).toISOString(),before:new Date(start+900000).toISOString()};});
     const last=items.at(-1) as {after:string;deviceId:string;appId:string}|undefined;
     return {items,totalCount,albumCount,nextCursor:rows.length>range.limit&&last?Buffer.from(JSON.stringify({after:last.after,deviceId:last.deviceId,appId:last.appId})).toString('base64url'):null};
@@ -631,13 +633,14 @@ export class EvidenceStore {
     const previousText=searchText(before)+'\n'+(before.summary??'');
     const own=!this.db.isTransaction;if(own)this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('UPDATE perception_results SET current=0 WHERE capture_id=? AND kind=?').run(id,kind);
-      this.db.prepare('INSERT INTO perception_results(id,capture_id,kind,fingerprint,json) VALUES(?,?,?,?,?)').run(result.id,id,kind,result.fingerprint,JSON.stringify(result));
-      if(projectState)this.db.prepare("UPDATE perception_jobs SET state='succeeded',error=NULL WHERE capture_id=? AND kind=?").run(id,kind);
+      const nowIso=new Date().toISOString();
+      this.db.prepare("UPDATE item_artifacts SET current=0 WHERE item_id=? AND kind='perception_result' AND revision=?").run(id,kind);
+      this.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result',?,?,?,1,?,?)").run(result.id,id,kind,result.fingerprint,JSON.stringify(result),nowIso,nowIso);
+      if(projectState)this.db.prepare("UPDATE item_artifacts SET content_text='succeeded',metadata_json=json_set(metadata_json,'$.error',NULL) WHERE id=? AND kind='perception_job'").run(`pjob:${id}:${kind}`);
       const record=this.evidence([id])[0];
       if(searchText(record)+'\n'+(record.summary??'')!==previousText){
-      this.db.prepare('DELETE FROM captures_trigram WHERE rowid=(SELECT rowid FROM captures WHERE id=?)').run(id);
-      this.db.prepare('INSERT INTO captures_trigram(rowid,id,text) VALUES((SELECT rowid FROM captures WHERE id=?),?,?)').run(id,id,searchText(record)+'\n'+(record.summary??''));
+      this.db.prepare("DELETE FROM items_fts WHERE item_id=? AND kind='capture'").run(id);
+      this.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'capture','',?)").run(id,searchText(record)+'\n'+(record.summary??''));
       this.db.prepare("UPDATE captures SET index_status=?,embedding=NULL,embedding_model=NULL WHERE id=?").run(this.options.embeddingEnabled&&record.ocrText.trim()?'pending':'text_ready',id);
       this.invalidateMemoryEvidence(id);
       for(const operation of ['supersede','upsert'])this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,operation,new Date().toISOString());
@@ -662,7 +665,7 @@ export class EvidenceStore {
     const fingerprint=sha256(JSON.stringify({...metadata,blobHash:row.blob_hash}));
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT OR IGNORE INTO capture_ocr_receipts(id,original_fingerprint) VALUES(?,?)').run(id,row.fingerprint);
+      this.db.prepare('UPDATE captures SET original_fingerprint=COALESCE(original_fingerprint,?) WHERE id=?').run(row.fingerprint,id);
       this.db.prepare('UPDATE captures SET json=?,fingerprint=?,index_status=?,embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0 WHERE id=?')
         .run(json,fingerprint,this.options.embeddingEnabled&&update.ocrText.trim()?'pending':'text_ready',id);
       this.invalidateMemoryEvidence(id);
@@ -674,7 +677,7 @@ export class EvidenceStore {
     if(!range.query?.trim()){const page=this.list(range);return {...page,retrieval:{mode:'lexical' as const,degraded:false}};}
     const {cursor:_cursor,...scope}=range;
     const {where,values}=this.clauses(scope); const conjunction=where?' AND ':' WHERE ';
-    const lexical=textSearch(range.query,{id:'captures.id',text:"(mote_search_text(captures.json) || ' ' || coalesce(captures.summary,'') || ' ' || coalesce((SELECT group_concat(json_extract(json,'$.text'),' ') FROM perception_results WHERE capture_id=captures.id AND kind='ocr' AND current=1),''))",trigrams:'captures_trigram'});
+    const lexical=textSearch(range.query,{id:'captures.id',text:"(mote_search_text(captures.json) || ' ' || coalesce(captures.summary,'') || ' ' || coalesce((SELECT group_concat(json_extract(metadata_json,'$.text'),' ') FROM item_artifacts WHERE item_id=captures.id AND kind='perception_result' AND revision='ocr' AND current=1),''))",trigrams:'items_fts',kind:'capture'});
     let position:{t:string;id:string}|undefined;
     if(range.cursor){try{position=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(range.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid search cursor');}}
     const seek=position?` AND (context_at<? OR (context_at=? AND captures.id<?))`:'';
@@ -762,14 +765,14 @@ export class EvidenceStore {
   registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
   storageBreakdown():StorageMeterBreakdown{return this.ledger.breakdown();}
   stats() {
-    const counts=this.db.prepare("SELECT coalesce(sum(n),0) captures,coalesce(sum(n*has_image),0) imageCaptures,coalesce(sum(CASE WHEN source='activity' THEN n ELSE 0 END),0) activityEvents,coalesce(sum(CASE WHEN source='media' THEN n ELSE 0 END),0) mediaEvents FROM capture_counts").get() as {captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number};
+    const counts=this.db.prepare("SELECT COUNT(*) captures,COALESCE(SUM(blob_hash IS NOT NULL),0) imageCaptures,COALESCE(SUM(CASE WHEN json_extract(json,'$.source')='activity' THEN 1 ELSE 0 END),0) activityEvents,COALESCE(SUM(CASE WHEN json_extract(json,'$.source')='media' THEN 1 ELSE 0 END),0) mediaEvents FROM captures").get() as {captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number};
     const times={firstCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at LIMIT 1').get()?.captured_at??null,lastCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at DESC LIMIT 1').get()?.captured_at??null};
-    const blob=this.db.prepare('SELECT n blobs,bytes imageBytes FROM blob_counts WHERE id=1').get() as {blobs:number;imageBytes:number};
-    const indexing=this.db.prepare('SELECT index_status status,sum(n) count FROM capture_counts GROUP BY index_status HAVING sum(n)>0').all();
+    const blob=this.db.prepare('SELECT COUNT(*) blobs,COALESCE(SUM(bytes),0) imageBytes FROM assets WHERE hash IN (SELECT DISTINCT blob_hash FROM captures WHERE blob_hash IS NOT NULL)').get() as {blobs:number;imageBytes:number};
+    const indexing=this.db.prepare('SELECT index_status status,COUNT(*) count FROM captures GROUP BY index_status HAVING COUNT(*)>0').all();
     const physical=this.db.prepare("SELECT value FROM settings WHERE key='physical-storage-snapshot'").get();
     const snapshot=physical?JSON.parse(String(physical.value)):{bytes:0,asOf:null};
     const logicalBytes=this.logicalBytes();
-    const fileBytes=this.ledger.tableBytes('file_blobs'),assetBytes=this.ledger.tableBytes('assets');
+    const assetBytes=this.ledger.tableBytes('assets'),fileBytes=Number(this.db.prepare("SELECT COALESCE(SUM(a.bytes),0) AS n FROM assets a WHERE a.hash IN (SELECT DISTINCT asset_hash FROM items WHERE kind='archived_file' AND asset_hash IS NOT NULL)").get()!.n);
     return {...counts,...times,...blob,fileBytes,assetBytes,bytes:snapshot.bytes,asOf:snapshot.asOf,physicalPending:!snapshot.asOf,logicalBytes,indexing};
   }
   /** Measure physical disk usage synchronously (tests/CLI). */
@@ -800,19 +803,19 @@ export class EvidenceStore {
     return snapshot;
   }
   exportArchive(maxBytes:number) {
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_products'").get()&&this.db.prepare('SELECT 1 FROM image_products LIMIT 1').get())throw new StoreError(moteText('图片处理成果用 npm run backup 完整备份。JSON 导出不包含图片理解版本。'),409);
+    if(this.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='image_product' LIMIT 1").get())throw new StoreError(moteText('图片处理成果用 npm run backup 完整备份。JSON 导出不包含图片理解版本。'),409);
     if(this.db.prepare('SELECT 1 FROM file_versions LIMIT 1').get())throw new StoreError(moteText("文件归档用 npm run backup 完整备份。JSON 导出不包含文件原件和转写。"),409);
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_pipeline_bindings'").get()&&this.db.prepare('SELECT 1 FROM source_pipeline_bindings LIMIT 1').get())throw new StoreError('Source archives require a complete backup; portable JSON excludes them',409);
+    if(this.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_pipeline_binding' LIMIT 1").get())throw new StoreError('Source archives require a complete backup; portable JSON excludes them',409);
     const stats=this.stats() as {logicalBytes:number;captures:number};
     const archivedFiles=new ArchivedFileStore(this);
     // Portable v1 embeds a blob for EACH observation. Account for expanded repetitions before allocation.
-    const estimated=Number((this.db.prepare('SELECT COALESCE(SUM(length(CAST(c.json AS BLOB)) + 4 * ((COALESCE(b.bytes,0) + 2) / 3) + 240),0) AS n FROM captures c LEFT JOIN blobs b ON b.hash=c.blob_hash').get() as {n:number}).n)+archivedFiles.portableEstimate()+portableMaterialEstimate(this)+200;
+    const estimated=Number((this.db.prepare('SELECT COALESCE(SUM(length(CAST(c.json AS BLOB)) + 4 * ((COALESCE(b.bytes,0) + 2) / 3) + 240),0) AS n FROM captures c LEFT JOIN assets b ON b.hash=c.blob_hash').get() as {n:number}).n)+archivedFiles.portableEstimate()+portableMaterialEstimate(this)+200;
     if(estimated>maxBytes||stats.captures>20000)throw new StoreError('Archive too large for HTTP export; use npm run backup for a consistent database backup',413);
     const rows=this.db.prepare('SELECT * FROM captures ORDER BY captured_at,id').all() as unknown as Row[];
     const captures=rows.map(row=>{const c=JSON.parse(row.json);return {...c,receivedAt:row.received_at,...(row.blob_hash?{imageMime:row.mime,imageBase64:this.readBlob(row.blob_hash).toString('base64')}:{}),blobHash:row.blob_hash};});
     const memoryDeletions=this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletions'").get()?exportMemoryDeletions(this,{read:ids=>this.evidence([...ids])}):[];
     const memoryOriginalReleases=releasedMemoryOriginalsSchema.parse(this.db.prepare("SELECT id,json FROM memory_provider_evidence_revocations WHERE json_type(json,'$.releasedOriginal')='object'").all().map(row=>({id:String(row.id),release:JSON.parse(String(row.json)).releasedOriginal})));
-    const archive={materials:exportPortableMaterials(this),memoryDeletions,memoryOriginalReleases,todos:this.db.prepare('SELECT json,request_hash FROM todos ORDER BY id').all().map(row=>({...JSON.parse(String(row.json)),requestHash:row.request_hash})),perceptionResults:this.db.prepare("SELECT capture_id,kind,json,current FROM perception_results WHERE kind='ocr'").all(),version:2,exportedAt:new Date().toISOString(),captures,sources:(this.db.prepare('SELECT json FROM source_connections').all() as {json:string}[]).map(r=>JSON.parse(r.json)),sourceVersions:this.db.prepare('SELECT * FROM source_versions WHERE capture_id IN (SELECT id FROM captures)').all(),sourceHeads:this.db.prepare('SELECT * FROM source_heads WHERE capture_id IN (SELECT id FROM captures)').all(),memories:(this.db.prepare('SELECT json FROM memories').all() as {json:string}[]).map(r=>JSON.parse(r.json)),files:archivedFiles.exportPortable(),captureFiles:this.db.prepare('SELECT capture_id AS captureId,file_id AS fileId FROM capture_files ORDER BY capture_id,file_id').all()};
+    const archive={materials:exportPortableMaterials(this),memoryDeletions,memoryOriginalReleases,todos:this.db.prepare('SELECT json,request_hash FROM todos ORDER BY id').all().map(row=>({...JSON.parse(String(row.json)),requestHash:row.request_hash})),perceptionResults:this.db.prepare("SELECT item_id AS capture_id,revision AS kind,metadata_json AS json,current FROM item_artifacts WHERE kind='perception_result' AND revision='ocr'").all(),version:2,exportedAt:new Date().toISOString(),captures,sources:(this.db.prepare('SELECT json FROM source_connections').all() as {json:string}[]).map(r=>JSON.parse(r.json)),sourceVersions:this.db.prepare('SELECT * FROM source_versions WHERE capture_id IN (SELECT id FROM captures)').all(),sourceHeads:this.db.prepare('SELECT * FROM source_heads WHERE capture_id IN (SELECT id FROM captures)').all(),memories:(this.db.prepare('SELECT json FROM memories').all() as {json:string}[]).map(r=>JSON.parse(r.json)),files:archivedFiles.exportPortable(),captureFiles:this.db.prepare("SELECT item_id AS captureId,content_text AS fileId FROM item_artifacts WHERE kind='capture_file' ORDER BY item_id,content_text").all()};
     if(Buffer.byteLength(JSON.stringify(archive))>maxBytes)throw new StoreError('Expanded archive exceeds the export limit; use npm run backup',413);
     return archive;
   }
@@ -826,8 +829,11 @@ export class EvidenceStore {
     // Resolve lineage before capture cascades erase its formal anchors.
     if(this.db.prepare('SELECT 1 FROM captures WHERE id=?').get(id))this.invalidateMemoryEvidence(id,true,preserveDialogue,retainPublishedMemory);
     const result=this.db.prepare('DELETE FROM captures WHERE id=?').run(id);
-    if(result.changes)this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,'delete',new Date().toISOString());
-    if(result.changes)this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+    if(result.changes){
+      this.db.prepare("DELETE FROM item_artifacts WHERE item_id=? AND kind='capture_file'").run(id);
+      this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,'delete',new Date().toISOString());
+      this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+    }
     return {deleted:Number(result.changes)};
   }
   /** Physical reclamation is allowed only after the deletion transaction commits. */
@@ -868,11 +874,12 @@ export class EvidenceStore {
       statements.push(`UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id IN (SELECT conversation_id FROM conversation_turns WHERE ${condition});`,
         `UPDATE conversation_turns SET json=json_set(json,'$.evidenceStale',json('true')) WHERE ${condition};`);
     }
-    this.db.exec('SAVEPOINT context_history_lifecycle');
+    const own=!this.db.isTransaction;
+    this.db.exec(own?'BEGIN IMMEDIATE':'SAVEPOINT context_history_lifecycle');
     try{
-      this.db.exec(`DROP TRIGGER IF EXISTS context_history_invalidation;${statements.length?`CREATE TRIGGER context_history_invalidation BEFORE DELETE ON context_artifacts BEGIN ${statements.join('\n')} END;`:''}`);
-      this.db.exec('RELEASE context_history_lifecycle');
-    }catch(error){if(this.db.isTransaction){this.db.exec('ROLLBACK TO context_history_lifecycle; RELEASE context_history_lifecycle');}throw error;}
+      this.db.exec(`DROP TRIGGER IF EXISTS context_history_invalidation;${statements.length?`CREATE TRIGGER context_history_invalidation BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN ${statements.join('\n')} END;`:''}`);
+      this.db.exec(own?'COMMIT':'RELEASE context_history_lifecycle');
+    }catch(error){if(this.db.isTransaction){this.db.exec(own?'ROLLBACK':'ROLLBACK TO context_history_lifecycle; RELEASE context_history_lifecycle');}throw error;}
   }
   /** Ordinary revisions preserve dialogue. Destructive deletion/revocation
    * must opt in, including previously stale generations and their summaries. */
@@ -889,13 +896,14 @@ export class EvidenceStore {
     invalidateAssistantCardEvidence(this,evidenceIds,deleted);
     invalidateAssistantCommitmentEvidence(this,evidenceIds,deleted);
     for(const listener of this.evidenceInvalidationListeners)listener(evidenceIds,deleted);
-    const affected=(path:string,table:string)=>evidenceIds
+    const affectedCol=(path:string,table:string,col='json')=>evidenceIds
       ?(deleted===false
-        ?`EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value)`
-        :`(coalesce(json_extract(${table}.json,'${path}.version'),0)!=1 OR coalesce(json_extract(${table}.json,'${path}.complete'),0)!=1 OR EXISTS(SELECT 1 FROM json_each(${table}.json,'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value))`)
+        ?`EXISTS(SELECT 1 FROM json_each(${table}.${col},'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value)`
+        :`(coalesce(json_extract(${table}.${col},'${path}.version'),0)!=1 OR coalesce(json_extract(${table}.${col},'${path}.complete'),0)!=1 OR EXISTS(SELECT 1 FROM json_each(${table}.${col},'${path}.ids') d JOIN json_each(?) removed ON removed.value=d.value))`)
       :'1';
+    const affected=(path:string,table:string)=>affectedCol(path,table,'json');
     const parameters=evidenceIds?[JSON.stringify(evidenceIds)]:[];
-    if((deleted===true||evidenceIds===undefined)&&this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='working_memories'").get())this.db.prepare('DELETE FROM working_memories WHERE '+affected('$.evidenceDependencies','working_memories')).run(...parameters);
+    if(deleted===true||evidenceIds===undefined)this.db.prepare("DELETE FROM item_artifacts WHERE kind='working_memory' AND "+affectedCol('$.evidenceDependencies','item_artifacts','metadata_json')).run(...parameters);
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get()){
       for(const row of this.db.prepare('SELECT id,json FROM query_runs WHERE '+affected('$.evidenceDependencies','query_runs')).all(...parameters) as {id:string;json:string}[]){
         const run=JSON.parse(row.json);run.events=run.events.map(({message:_,...event}: {message?:string;[key:string]:unknown})=>event);
@@ -933,18 +941,17 @@ export class EvidenceStore {
     }
   }
   hasRetainedBlob(hash:string):boolean {
-    return Boolean(this.db.prepare('SELECT 1 FROM blobs WHERE hash=?').get(hash)&&this.db.prepare('SELECT 1 FROM captures WHERE blob_hash=? LIMIT 1').get(hash));
+    return Boolean(this.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(hash)&&this.db.prepare('SELECT 1 FROM captures WHERE blob_hash=? LIMIT 1').get(hash));
   }
   sweep() {
-    this.db.exec('DELETE FROM blobs WHERE hash NOT IN (SELECT blob_hash FROM captures WHERE blob_hash IS NOT NULL)');
-    const liveBlobs=new Set((this.db.prepare('SELECT hash FROM blobs').all() as {hash:string}[]).map(row=>row.hash));
-    purgeThumbnailCache(join(this.directory,'cache','thumbnails'),'b',liveBlobs);
     this.assets.sweep();
+    const liveBlobs=new Set((this.db.prepare('SELECT DISTINCT blob_hash AS hash FROM captures WHERE blob_hash IS NOT NULL').all() as {hash:string}[]).map(row=>row.hash));
+    purgeThumbnailCache(join(this.directory,'cache','thumbnails'),'b',liveBlobs);
   }
   pending(limit=10) {return this.records(this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT capture_id FROM file_versions) AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]);}
   indexCounts() {
     const result={pending:0,failed:0,indexed:0,textReady:0};
-    for(const row of this.db.prepare('SELECT index_status AS status,SUM(n) AS count FROM capture_counts GROUP BY index_status').all() as {status:string;count:number}[]) {
+    for(const row of this.db.prepare('SELECT index_status AS status,COUNT(*) AS count FROM captures GROUP BY index_status').all() as {status:string;count:number}[]) {
       if(row.status==='pending')result.pending=row.count;else if(row.status==='failed')result.failed=row.count;else if(row.status==='indexed')result.indexed=row.count;else if(row.status==='text_ready')result.textReady=row.count;
     }
     return result;
@@ -1006,7 +1013,6 @@ export function retireLegacyWordFtsAndFileUsage(store:EvidenceStore){
     for(const name of live.triggers)db.exec(`DROP TRIGGER IF EXISTS main.${name}`);
     if(live.staleTrigger){
       db.exec('DROP TRIGGER IF EXISTS main.file_chunk_trigram_update');
-      db.exec('CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;');
     }
     for(const table of LEGACY_WORD_FTS_AND_FILE_TABLES){
       if(!live.tables.has(table))continue;

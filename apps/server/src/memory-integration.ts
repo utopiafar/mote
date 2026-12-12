@@ -41,7 +41,7 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
 }){
   // Private host receipts contain identities only; an input grant or model-authored
   // trace can never manufacture one. Failed attempts retain their diagnostic gap.
-  memories.store.db.exec('CREATE TABLE IF NOT EXISTS memory_integration_deliveries(operation_id TEXT NOT NULL,inputs_hash TEXT NOT NULL,step_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,json TEXT NOT NULL,PRIMARY KEY(operation_id,inputs_hash))');
+  memories.store.db.exec('DROP TABLE IF EXISTS memory_integration_deliveries;');
   lifecycle.register({id:'consolidation',version:'2.0.0',stream:'memory',maxAttempts:3,async run(window,checkpoint,execution){
     if(window.checkpoint==='completed')return;
     let saved=window.checkpoint?checkpointSchema.parse(JSON.parse(window.checkpoint)):undefined;
@@ -82,9 +82,8 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
       const assertDelivered=(receipt:typeof delivery|undefined)=>{if(!receipt||receipt.version!==1||receipt.inputsHash!==inputsHash||receipt.memoryIds.some(id=>!candidates.some(card=>card.id===id))||receipt.evidenceIds.some(id=>!evidence.includes(id))||!receipt.memoryIds.length&&!receipt.evidenceIds.length)throw new ExecutionFailure('blocked','memory_integration_no_delivery');};
       const deliveryOperationId=`${execution?.operationId??window.id}:integration:${profile}`,deliveryStepId=execution?'lifecycle:'+window.id:null;
       const persistDelivery=()=>{
-        assertInputs();const db=memories.store.db,json=JSON.stringify(delivery);
-
-        db.prepare('INSERT INTO memory_integration_deliveries VALUES(?,?,?,?) ON CONFLICT(operation_id,inputs_hash) DO UPDATE SET step_id=excluded.step_id,json=excluded.json').run(deliveryOperationId,inputsHash,deliveryStepId,json);
+        assertInputs();const db=memories.store.db,json=JSON.stringify(delivery),now=new Date().toISOString();
+        db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_int_delivery',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`mid:${deliveryOperationId}:${inputsHash}`,deliveryOperationId,inputsHash,deliveryStepId??'',json,now,now);
       };
 
       const expected=Object.fromEntries(candidates.flatMap(m=>(m.evidence??[]).map(e=>[e.id,e.contentHash])));

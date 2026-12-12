@@ -40,7 +40,7 @@ test('a private record description survives restart and identical receipt retry 
   const f=fixture(t),input=capture();assert.equal((await f.ingress.capture(input)).duplicate,false);
   const raw=f.store.evidence([input.id])[0];assert.equal(raw.ocrText,input.ocrText);assert.equal(raw.metadata?.ownerDescription,undefined);
   assert.ok(!String(f.store.db.prepare('SELECT json FROM captures WHERE id=?').get(input.id)!.json).includes(description));
-  assert.ok(!String(f.store.db.prepare('SELECT text FROM captures_trigram WHERE id=?').get(input.id)!.text).includes(description));
+  assert.ok(!String(f.store.db.prepare("SELECT title||' '||body AS text FROM items_fts WHERE item_id=? AND kind='capture'").get(input.id)!.text).includes(description));
   assert.ok(!String(f.store.db.prepare('SELECT json FROM devices WHERE id=?').get(input.deviceId)!.json).includes(description));
   const context=f.materials.contextForEvidence(raw);assert.equal(context.ownerRelation,'unknown');assert.equal(context.basis,'default');assert.equal(context.recordContextStatements?.[0].description,description);
   assert.notEqual(memoryEvidenceFingerprint(raw),memoryEvidenceFingerprint({...raw,attributionContext:context}));

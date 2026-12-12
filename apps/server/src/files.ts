@@ -2,7 +2,7 @@ import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversa
 import {z} from 'zod';
 import {textSearch} from './text-search.js';
 import {randomUUID} from 'node:crypto';
-import {rmSync} from 'node:fs';
+import {existsSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
@@ -18,7 +18,8 @@ import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 
-type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null};
+type UploadPart={part:number;hash:string;bytes:number};
+type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
 type Version={capture_id:string;source_id:string;external_id:string;revision:string;manifest:string;object_hash:string|null};
 type Chunk={id:string;capture_id:string;artifact_id:string;start_ms:number|null;end_ms:number|null;text:string;metadata?:string};
 const activeChunks="a.current=1 AND NOT EXISTS (SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1 AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))";
@@ -67,7 +68,7 @@ export class FileStore {
     if(source.retention==='reference'&&input.item.layer!=='reference')throw new StoreError('This source accepts references only',409);
     if(!source.enabled)throw new StoreError('Source paused',409);
     if(source.retention!=='archive'&&input.item.layer==='original')throw new StoreError('Source must explicitly select original archive retention',409);
-    if(this.store.db.prepare('SELECT 1 FROM file_forgotten WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
+    if(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${input.sourceId}:${input.item.externalId}`))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
     const version=this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as {capture_id:string}|undefined;
     if(version&&!this.store.evidence([version.capture_id]).length)throw new StoreError('Revision was deleted',410);
   }
@@ -127,6 +128,16 @@ export class FileStore {
     return this.beginAdmitted(raw,authorize,admitUpload);
   }
   /** Continue an already admitted batch/recovery under its original grant. */
+  private uploadSessionPath(id:string){return join(this.uploads,`${id}.session.json`);}
+  private readUpload(id:string):Upload|undefined{const p=this.uploadSessionPath(id);if(!existsSync(p))return undefined;try{return JSON.parse(readFileSync(p,'utf8')) as Upload;}catch{return undefined;}}
+  private writeUpload(u:Upload){privateDirectory(this.uploads);writeFileSync(this.uploadSessionPath(u.id),JSON.stringify(u),{mode:0o600});}
+  private listUploads():Upload[]{
+    if(!existsSync(this.uploads))return [];
+    const out:Upload[]=[];
+    for(const name of readdirSync(this.uploads))if(name.endsWith('.session.json')){try{out.push(JSON.parse(readFileSync(join(this.uploads,name),'utf8')) as Upload);}catch{}}
+    return out;
+  }
+  private deleteUpload(id:string){rmSync(this.uploadSessionPath(id),{force:true});rmSync(join(this.uploads,id),{recursive:true,force:true});}
   private beginAdmitted(raw:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     this.assertOpen();
     const input=fileRevisionSchema.parse(raw);authorize(input.sourceId);this.allowed(input);
@@ -135,36 +146,32 @@ export class FileStore {
     const manifest=JSON.stringify(input),fingerprint=sha256(JSON.stringify([manifest,scopeVersion]));
     const committed=this.store.db.prepare('SELECT * FROM file_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as Version|undefined;
     if(committed){if(committed.manifest!==manifest)throw new StoreError('Revision content conflicts',409);if(!this.needsSnapshotInput(committed))return {uploadId:committed.capture_id,partBytes:FILE_PART_BYTES,parts:[],ack:{id:committed.capture_id,captureId:committed.capture_id,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:committed.object_hash,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:true}};}
-    const old=this.store.db.prepare('SELECT * FROM file_uploads WHERE fingerprint=?').get(fingerprint) as Upload|undefined;
+    const old=this.listUploads().find(u=>u.fingerprint===fingerprint);
     if(old){
       if(old.ack&&committed&&this.needsSnapshotInput(committed)){
-        this.store.db.prepare('DELETE FROM file_parts WHERE upload_id=?').run(old.id);
-        this.store.db.prepare('UPDATE file_uploads SET ack=NULL,created_at=? WHERE id=?').run(timestamp(),old.id);
+        old.parts={};old.ack=null;old.created_at=timestamp();
+        this.writeUpload(old);
         rmSync(join(this.uploads,old.id),{recursive:true,force:true});privateDirectory(join(this.uploads,old.id));
       }
       return this.upload(old.id,authorize);
     }
     if(input.sizeBytes>FILE_PART_BYTES)admitUpload?.();
-    const id=randomUUID(),db=this.store.db,own=!db.isTransaction;privateDirectory(join(this.uploads,id));
-    if(own)db.exec('BEGIN IMMEDIATE');
+    const id=randomUUID();privateDirectory(join(this.uploads,id));
     try{
       authorize(input.sourceId);this.allowed(input);this.sources.assertSyncScope(input.sourceId,scopeVersion);
-      db.prepare('INSERT INTO file_uploads(id,source_id,manifest,fingerprint,created_at) VALUES(?,?,?,?,?)').run(id,input.sourceId,manifest,fingerprint,timestamp());
-      db.prepare('INSERT INTO file_upload_scopes VALUES(?,?)').run(id,scopeVersion);
-      if(own)db.exec('COMMIT');
-    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');rmSync(join(this.uploads,id),{recursive:true,force:true});throw error;}
+      this.writeUpload({id,source_id:input.sourceId,manifest,fingerprint,created_at:timestamp(),ack:null,scope_version:scopeVersion,parts:{}});
+    }catch(error){this.deleteUpload(id);throw error;}
     return this.upload(id,authorize);
   }
   session(id:string,authorize:(sourceId:string)=>void):Upload{
-    const row=this.store.db.prepare('SELECT * FROM file_uploads WHERE id=?').get(id) as Upload|undefined;
+    const row=this.readUpload(id);
     if(!row)throw new StoreError('Upload session expired or missing',404);authorize(row.source_id);this.allowed(JSON.parse(row.manifest));
-    const scope=this.store.db.prepare('SELECT scope_version FROM file_upload_scopes WHERE upload_id=?').get(id);
-    if(!scope)throw new StoreError('Upload authorization is unavailable; begin a new admission under the current source scope',409);
-    this.sources.assertSyncScope(row.source_id,Number(scope.scope_version));return row;
+    if(!Number.isSafeInteger(row.scope_version))throw new StoreError('Upload authorization is unavailable; begin a new admission under the current source scope',409);
+    this.sources.assertSyncScope(row.source_id,Number(row.scope_version));return row;
   }
   upload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
     const row=this.session(id,authorize);if(!Number.isSafeInteger(afterPart)||afterPart< -1)throw new StoreError('Invalid upload receipt cursor');
-    const rows=this.store.db.prepare('SELECT part,hash,bytes FROM file_parts WHERE upload_id=? AND part>? ORDER BY part LIMIT ?').all(id,afterPart,FILE_PART_RECEIPTS+1),parts=rows.slice(0,FILE_PART_RECEIPTS);
+    const rows=Object.values(row.parts).filter(p=>p.part>afterPart).sort((a,b)=>a.part-b.part),parts=rows.slice(0,FILE_PART_RECEIPTS);
     return {uploadId:id,partBytes:FILE_PART_BYTES,parts,nextPart:rows.length>FILE_PART_RECEIPTS?Number(parts.at(-1)!.part):null,ack:row.ack?JSON.parse(row.ack):null};
   }
   /** Only a currently authorized file origin can grant reuse. Asset hashes on
@@ -172,8 +179,8 @@ export class FileStore {
   private reusable(input:FileRevision,authorize:(sourceId:string)=>void,captureId?:string){
     const db=this.store.db,source=this.sources.getSource(input.sourceId),hash=input.sha256!;
     const rows=db.prepare(`WITH candidates AS (
-      SELECT substr(owner,6) AS id FROM asset_references WHERE hash=? AND owner LIKE 'file:%'
-      UNION ALL SELECT substr(owner,16) AS id FROM asset_references WHERE hash=? AND owner LIKE 'snapshot-input:%'
+      SELECT capture_id AS id FROM file_versions WHERE object_hash=?
+      UNION SELECT item_id AS id FROM item_artifacts WHERE kind='file_snapshot_input' AND content_text=?
     ) SELECT v.capture_id,v.source_id FROM candidates r
       JOIN file_versions v ON v.capture_id=r.id
       JOIN source_connections s ON s.id=v.source_id
@@ -183,11 +190,10 @@ export class FileStore {
       WHERE (? IS NULL OR v.capture_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
         AND json_extract(v.manifest,'$.sha256')=? AND json_extract(v.manifest,'$.sizeBytes')=?
         AND json_extract(v.manifest,'$.item.layer')=?
-        AND (v.object_hash=? OR EXISTS(SELECT 1 FROM file_snapshot_inputs s WHERE s.capture_id=v.capture_id AND s.object_hash=?))`)
+        AND (v.object_hash=? OR EXISTS(SELECT 1 FROM item_artifacts s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
       .iterate(hash,hash,captureId??null,captureId??null,hash,input.sizeBytes,input.item.layer,hash,hash);
     for(const row of rows){
       const candidate=String(row.capture_id),sourceId=String(row.source_id);
-      // A denied origin must look exactly like an absent one to this request.
       try{authorize(sourceId);}catch(error){if(error&&typeof error==='object'&&'statusCode' in error&&(error.statusCode===403||error.statusCode===404))continue;throw error;}
       const origin=this.sources.getSource(sourceId);
       if(!origin.enabled||origin.retention!==source.retention||!fileAttachmentAvailable(this.store,candidate,true)||fileAttachmentParent(this.store,candidate,true)?.record.privacy.excluded)continue;
@@ -196,8 +202,6 @@ export class FileStore {
       return candidate;
     }
   }
-  /** Commit through the ordinary session and revision transaction; the hold
-   * keeps bytes alive while source/version/authorization are rechecked. */
   async reuse(id:string,authorize:(sourceId:string)=>void){
     this.assertOpen();
     return this.serialize('upload:'+id,async()=>{
@@ -205,8 +209,7 @@ export class FileStore {
       let input:FileRevision,candidate:string|undefined,release:(()=>void)|undefined;
       try{
         const row=this.session(id,authorize);if(row.ack){db.exec('COMMIT');return JSON.parse(row.ack);}
-        // Never bypass validation of bytes already submitted to this session.
-        if(db.prepare('SELECT 1 FROM file_parts WHERE upload_id=? LIMIT 1').get(id)){db.exec('COMMIT');return;}
+        if(Object.keys(row.parts).length){db.exec('COMMIT');return;}
         input=JSON.parse(row.manifest) as FileRevision;candidate=this.reusable(input,authorize);
         if(candidate)release=this.store.assets.hold(input.sha256!);
         db.exec('COMMIT');
@@ -215,15 +218,15 @@ export class FileStore {
       const hash=input.sha256!;let published=false;
       try{
         const check=()=>{
-          this.closing.signal.throwIfAborted();this.session(id,authorize);
-          if(db.prepare('SELECT 1 FROM file_parts WHERE upload_id=? LIMIT 1').get(id))throw new StoreError('Upload changed; retry commit',409);
+          this.closing.signal.throwIfAborted();const current=this.session(id,authorize);
+          if(Object.keys(current.parts).length)throw new StoreError('Upload changed; retry commit',409);
           if(!this.reusable(input,authorize,candidate))throw new StoreError('Reusable file is no longer available',409);
         };
         const ack=await this.revisionAdmitted(input,check,captureId=>{
           const value={id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:hash,sha256:hash,sizeBytes:input.sizeBytes,duplicate:false};
-          this.store.db.prepare('UPDATE file_uploads SET ack=? WHERE id=?').run(JSON.stringify(value),id);return value;
+          const u=this.readUpload(id);if(u){u.ack=JSON.stringify(value);this.writeUpload(u);}return value;
         });
-        this.store.db.prepare('UPDATE file_uploads SET ack=? WHERE id=?').run(JSON.stringify(ack),id);published=true;
+        const u=this.readUpload(id);if(u){u.ack=JSON.stringify(ack);this.writeUpload(u);}published=true;
         await rm(join(this.uploads,id),{recursive:true,force:true});return ack;
       }finally{release();if(!published)this.store.assets.sweep();}
     });
@@ -233,10 +236,11 @@ export class FileStore {
     const row=this.session(id,authorize);if(row.ack)throw new StoreError('Upload already committed',409);
     const input=JSON.parse(row.manifest) as FileRevision,n=Math.ceil(input.sizeBytes/FILE_PART_BYTES);
     if(!Number.isSafeInteger(part)||part<0||part>=n||!Number.isSafeInteger(part*FILE_PART_BYTES)||bytes.length!==Math.min(FILE_PART_BYTES,input.sizeBytes-part*FILE_PART_BYTES))throw new StoreError('Invalid file part size or offset');
-    const hash=sha256(bytes),prior=this.store.db.prepare('SELECT hash FROM file_parts WHERE upload_id=? AND part=?').get(id,part) as {hash:string}|undefined;
+    const hash=sha256(bytes),prior=row.parts[String(part)];
     if(prior){if(prior.hash!==hash)throw new StoreError('Part content conflicts',409);return {part,hash,bytes:bytes.length};}
-    const path=join(this.uploads,id,String(part));
-    writeContentFile(path,bytes);this.store.db.prepare('INSERT INTO file_parts VALUES(?,?,?,?)').run(id,part,hash,bytes.length);
+    const dir=join(this.uploads,id);privateDirectory(dir);
+    writeContentFile(join(dir,String(part)),bytes);
+    row.parts[String(part)]={part,hash,bytes:bytes.length};this.writeUpload(row);
     return {part,hash,bytes:bytes.length};
   }
   async close(){this.closed=true;this.admitting=false;this.closing.abort();await Promise.allSettled([...this.pending.values()]);}
@@ -276,22 +280,19 @@ export class FileStore {
     return this.serialize('upload:'+id,async()=>{
     const cancellation=AbortSignal.any([this.closing.signal,...(signal?[signal]:[])]);cancellation.throwIfAborted();
     const row=this.session(id,authorize);if(row.ack)return JSON.parse(row.ack);
-    const input=JSON.parse(row.manifest) as FileRevision,count=Number(this.store.db.prepare('SELECT count(*) n FROM file_parts WHERE upload_id=?').get(id)!.n);
-    if(count!==Math.ceil(input.sizeBytes/FILE_PART_BYTES))throw new StoreError('Upload is incomplete',409);
+    const input=JSON.parse(row.manifest) as FileRevision,parts=Object.values(row.parts).sort((a,b)=>a.part-b.part);
+    if(parts.length!==Math.ceil(input.sizeBytes/FILE_PART_BYTES))throw new StoreError('Upload is incomplete',409);
     const scopeVersion=this.sources.getSource(input.sourceId).syncScopeVersion??0;
-    // Forgetting may remove the session while preparation is running. Recheck
-    // its admitted identity under current authority before reporting its result.
     const validate=()=>{cancellation.throwIfAborted();authorize(input.sourceId);this.sources.assertSyncScope(input.sourceId,scopeVersion);this.allowed(input);this.session(id,authorize);};
-    const parts=this.store.db.prepare('SELECT part,hash,bytes FROM file_parts WHERE upload_id=? ORDER BY part').iterate(id) as Iterable<{part:number;hash:string;bytes:number}>;
     const hash=input.sha256!;
     const {release}=await this.store.assets.putUpload(join(this.uploads,id),parts,input.sizeBytes,hash,cancellation).catch(error=>{validate();throw error;});
     try{
     validate();
     const ack=await this.revisionAdmitted(input,sourceId=>{cancellation.throwIfAborted();authorize(sourceId);},(captureId)=>{
       const value={id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:hash,sha256:hash,sizeBytes:input.sizeBytes,duplicate:false};
-      this.store.db.prepare('UPDATE file_uploads SET ack=? WHERE id=?').run(JSON.stringify(value),id);return value;
+      const u=this.readUpload(id);if(u){u.ack=JSON.stringify(value);this.writeUpload(u);}return value;
     });
-    this.store.db.prepare('UPDATE file_uploads SET ack=? WHERE id=?').run(JSON.stringify(ack),id);await rm(join(this.uploads,id),{recursive:true,force:true});return ack;
+    const u=this.readUpload(id);if(u){u.ack=JSON.stringify(ack);this.writeUpload(u);}await rm(join(this.uploads,id),{recursive:true,force:true});return ack;
     }finally{release();}
   });}
   async revision(raw:unknown,authorize:(sourceId:string)=>void,onCommit?:(id:string)=>unknown):Promise<any>{
@@ -311,7 +312,8 @@ export class FileStore {
         if(onCommit&&this.needsSnapshotInput(prior)){
           const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
           try{
-            this.store.db.prepare('INSERT INTO file_snapshot_inputs VALUES(?,?,?) ON CONFLICT(capture_id) DO UPDATE SET object_hash=excluded.object_hash,expires=excluded.expires').run(prior.capture_id,input.sha256!,0);
+            const nowIso=new Date().toISOString();
+            this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,revision='0',updated_at=excluded.updated_at").run(`fsi:${prior.capture_id}`,prior.capture_id,input.sha256!,nowIso,nowIso);
             // Resupply never undoes an explicit cancellation. A retry clears that state separately.
             const resumed=this.store.db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND error='snapshot_input_expired' AND state='blocked'").run(prior.capture_id);
             if(resumed.changes)this.snapshotInputResupplied?.(prior.capture_id);
@@ -350,13 +352,12 @@ export class FileStore {
         const previousFile=this.store.db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
         if(!input.item.deleted&&previousFile&&previousFile.capture_id!==captureId)this.store.invalidateMemoryEvidence(previousFile.capture_id);
         const hash=input.item.deleted||input.item.layer!=='original'?null:input.sha256??null;
-        if(hash)this.store.db.prepare('INSERT OR IGNORE INTO file_objects VALUES(?,?,?)').run(hash,input.sizeBytes,Math.ceil(input.sizeBytes/FILE_PART_BYTES));
         this.store.db.prepare('INSERT INTO file_versions VALUES(?,?,?,?,?,?)').run(captureId,input.sourceId,input.item.externalId,input.item.revision,JSON.stringify(input),hash);
         // File predecessors establish order even when a device clock moves backwards.
         this.store.db.prepare('UPDATE source_heads SET capture_id=?,observed_at=?,deleted=? WHERE source_id=? AND external_id=?').run(captureId,input.item.observedAt,Number(input.item.deleted),input.sourceId,input.item.externalId);
         if(input.item.deleted)this.store.db.prepare('UPDATE file_heads SET origin_missing=1 WHERE source_id=? AND external_id=?').run(input.sourceId,input.item.externalId);
         else this.store.db.prepare('INSERT INTO file_heads VALUES(?,?,?,0) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,origin_missing=0').run(input.sourceId,input.item.externalId,captureId);
-        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot')this.store.db.prepare('INSERT INTO file_snapshot_inputs VALUES(?,?,?)').run(captureId,input.sha256,0);
+        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot'){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?)").run(`fsi:${captureId}`,captureId,input.sha256,nowIso,nowIso);}
         if(input.sha256&&!input.item.deleted)this.store.db.prepare('INSERT INTO file_jobs(capture_id) VALUES(?)').run(captureId);
   }
   private needsSnapshotInput(v:Version){
@@ -364,15 +365,15 @@ export class FileStore {
     if(input.item.layer!=='snapshot'||!input.sha256||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)return false;
     const job=this.store.db.prepare('SELECT state,error,config_revision FROM file_jobs WHERE capture_id=?').get(v.capture_id);
     if(!job||['succeeded','cancelled'].includes(String(job.state)))return false;
-    if(this.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(v.capture_id))return false;
+    if(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${v.capture_id}`))return false;
     if(job.state==='blocked'&&job.error==='snapshot_input_expired')return true;
     // A crash after extraction publication can finish the pipeline using its durable artifact.
-    return !this.store.db.prepare("SELECT 1 FROM file_steps s JOIN file_artifacts a ON a.id=s.artifact_id WHERE s.capture_id=? AND s.step='extract' AND s.state='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(v.capture_id,job.config_revision);
+    return !this.store.db.prepare("SELECT 1 FROM item_artifacts s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${v.capture_id}:extract`,job.config_revision);
   }
   /** Deterministic transport requests only; clients reapply their current source/privacy grants. */
   snapshotRecovery(sourceId:string){
     const source=this.sources.getSource(sourceId);if(!source.enabled||source.retention!=='snapshot')return {items:[]};
-    const rows=this.store.db.prepare("SELECT v.* FROM file_versions v JOIN file_heads h ON h.capture_id=v.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.source_id=? AND h.origin_missing=0 AND json_extract(v.manifest,'$.item.layer')='snapshot' AND json_extract(v.manifest,'$.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_snapshot_inputs i WHERE i.capture_id=v.capture_id) AND (j.state='waiting' OR j.state='blocked' AND j.error='snapshot_input_expired') ORDER BY v.rowid LIMIT 200").all(sourceId) as Version[];
+    const rows=this.store.db.prepare("SELECT v.* FROM file_versions v JOIN file_heads h ON h.capture_id=v.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.source_id=? AND h.origin_missing=0 AND json_extract(v.manifest,'$.item.layer')='snapshot' AND json_extract(v.manifest,'$.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM item_artifacts i WHERE i.id='fsi:'||v.capture_id AND i.kind='file_snapshot_input') AND (j.state='waiting' OR j.state='blocked' AND j.error='snapshot_input_expired') ORDER BY v.rowid LIMIT 200").all(sourceId) as Version[];
     return {items:rows.filter(v=>this.needsSnapshotInput(v)).map(v=>{const m=JSON.parse(v.manifest) as FileRevision;return {captureId:v.capture_id,externalId:v.external_id,revision:v.revision,sha256:m.sha256!,sizeBytes:m.sizeBytes,observedAt:m.item.observedAt};})};
   }
   beginSnapshotRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
@@ -392,7 +393,7 @@ export class FileStore {
       return {id:a.id,kind:a.kind,createdAt:a.created_at,...data,...(receipt?{reuse:receipt}:{}),...(output?{output:{type:output.type}}:{}),...(transcript?{durationMs:transcript.durationMs,segments:transcript.segments.length,warnings:transcript.warnings}:segments?{segments:Array.isArray(segments)?segments.length:segments}:{})};
     }):[];
     let rawJob=db.prepare('SELECT state,stage,attempts,error,summary_state,available_at AS availableAt,config_revision AS inputVersion FROM file_jobs WHERE capture_id=?').get(id) as ({state:string;stage:string;attempts:number;error:string|null;summary_state:string;availableAt:number;inputVersion:string|null}|undefined);
-    const rawSteps=includeArtifacts?db.prepare('SELECT step,processor,version,fingerprint,state,attempts,error,updated_at AS updatedAt FROM file_steps WHERE capture_id=? ORDER BY rowid').all(id) as {step:string;processor:string;version:string;fingerprint:string;state:string;attempts:number;error:string|null;updatedAt:string}[]:[];
+    const rawSteps=includeArtifacts?db.prepare("SELECT revision AS step,json_extract(metadata_json,'$.processor') AS processor,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.fingerprint') AS fingerprint,content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts,json_extract(metadata_json,'$.error') AS error,updated_at AS updatedAt FROM item_artifacts WHERE kind='file_step' AND item_id=? ORDER BY rowid").all(id) as {step:string;processor:string;version:string;fingerprint:string;state:string;attempts:number;error:string|null;updatedAt:string}[]:[];
     // The execution receipt is authoritative even when a program handler was
     // not registered during restart/recovery. Read mirrors are never replayed.
     let summaryExecution:ExecutionEnvelope|undefined,summaryAvailableAt:number|undefined;
@@ -458,14 +459,15 @@ export class FileStore {
   }
   saveAsset(artifactId:string,name:string,mime:string,bytes:Buffer){
     if(!/^speaker_samples\/SPEAKER_[0-9]{1,5}\.wav$/.test(name)||bytes.length>768*1024)throw new StoreError('Invalid artifact asset');
-    const asset=this.store.assets.put(bytes),hash=asset.hash;
+    const asset=this.store.assets.put(bytes),hash=asset.hash,now=timestamp();
     try{
-    this.store.db.prepare('INSERT OR IGNORE INTO file_objects VALUES(?,?,?)').run(hash,bytes.length,1);
-    this.store.db.prepare('INSERT INTO file_assets VALUES(?,?,?,?)').run(artifactId,name,mime,hash);
+    this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_asset',?,?,1,?,?)")
+      .run(`file-asset:${artifactId}:${name}`,artifactId,name,JSON.stringify({name,mime,objectHash:hash}),now,now);
     }finally{asset.release();}
   }
   asset(captureId:string,artifactId:string,name:string){
-    this.version(captureId);const row=this.store.db.prepare('SELECT f.object_hash,f.mime FROM file_assets f JOIN file_artifacts a ON a.id=f.artifact_id WHERE a.capture_id=? AND a.id=? AND f.name=?').get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
+    this.version(captureId);
+    const row=this.store.db.prepare("SELECT json_extract(ia.metadata_json,'$.objectHash') AS object_hash,json_extract(ia.metadata_json,'$.mime') AS mime FROM item_artifacts ia JOIN file_artifacts a ON a.id=ia.item_id WHERE a.capture_id=? AND a.id=? AND ia.kind='file_asset' AND ia.content_text=?").get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
     if(!row||!/^[a-f0-9]{64}$/.test(row.object_hash))throw new StoreError('Asset not found',404);
     return {mime:row.mime,bytes:this.store.assets.read(row.object_hash)};
   }
@@ -494,10 +496,10 @@ export class FileStore {
     for(const bytes of this.store.assets.bytes(v.object_hash,start,end)){this.version(id);yield bytes;}
   }
   /** Host-only temporary input; query original tools continue to use bytes(). */
-  *processingBytes(id:string){const v=this.version(id);if(v.object_hash){yield* this.bytes(id);return;}const input=this.store.db.prepare('SELECT object_hash FROM file_snapshot_inputs WHERE capture_id=?').get(id);if(!input)throw new StoreError('Snapshot processing input unavailable',410);for(const bytes of this.store.assets.bytes(String(input.object_hash))){if((!this.sources.getSource(v.source_id).enabled||this.sources.getSource(v.source_id).retention==='reference')||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)throw new StoreError('Snapshot source or version changed',409);yield bytes;}}
-  releaseSnapshotInput(id:string){if(this.store.db.prepare('DELETE FROM file_snapshot_inputs WHERE capture_id=?').run(id).changes)this.store.assets.sweep();}
-  publishSnapshotIndex(id:string,total:number,length:number,parser:string,partial=false,warnings:string[]=[]){const capture=this.store.evidence([id])[0];if(!capture?.provenance?.document?.fileIndex)return;const index={...capture.provenance.document.fileIndex,status:'ready',parser,totalCharacters:total,length,coverage:total>length||partial?'lightweight':total?'full':'none',...(warnings.length?{warnings}:{} )};this.store.db.prepare('INSERT INTO file_snapshot_index VALUES(?,?) ON CONFLICT(capture_id) DO UPDATE SET json=excluded.json').run(id,JSON.stringify(index));this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
-  saveSnapshotText(id:string,text:string){const index=JSON.parse(this.version(id).manifest).item.document?.fileIndex;if(!index?.allowRead)return;const asset=this.store.assets.put(Buffer.from(text));try{this.store.db.prepare('INSERT OR REPLACE INTO file_snapshot_text VALUES(?,?)').run(id,asset.hash);}finally{asset.release();}}
+  *processingBytes(id:string){const v=this.version(id);if(v.object_hash){yield* this.bytes(id);return;}const input=this.store.db.prepare("SELECT content_text AS object_hash FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`);if(!input)throw new StoreError('Snapshot processing input unavailable',410);for(const bytes of this.store.assets.bytes(String(input.object_hash))){if((!this.sources.getSource(v.source_id).enabled||this.sources.getSource(v.source_id).retention==='reference')||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)throw new StoreError('Snapshot source or version changed',409);yield bytes;}}
+  releaseSnapshotInput(id:string){if(this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").run(`fsi:${id}`).changes)this.store.assets.sweep();}
+  publishSnapshotIndex(id:string,total:number,length:number,parser:string,partial=false,warnings:string[]=[]){const capture=this.store.evidence([id])[0];if(!capture?.provenance?.document?.fileIndex)return;const index={...capture.provenance.document.fileIndex,status:'ready',parser,totalCharacters:total,length,coverage:total>length||partial?'lightweight':total?'full':'none',...(warnings.length?{warnings}:{} )};const nowIso=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_index','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fsx:${id}`,id,JSON.stringify(index),nowIso,nowIso);this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,nowIso);}
+  saveSnapshotText(id:string,text:string){const index=JSON.parse(this.version(id).manifest).item.document?.fileIndex;if(!index?.allowRead)return;const asset=this.store.assets.put(Buffer.from(text));try{const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_text','1',?,'{}',1,?,?)").run(`fst:${id}`,id,asset.hash,nowIso,nowIso);}finally{asset.release();}}
   stream(id:string,start=0,end?:number){return Readable.from(this.bytes(id,start,end));}
   chunks(id:string,offset=0,limit=100){return [...this.preferredChunks(id,offset,Math.min(limit,200))];}
   /** Internal full transcript passes walk the preferred chunks in one order. */
@@ -605,7 +607,7 @@ export class FileStore {
     if(args.sourceIds!==undefined){clauses.push("json_extract(r.json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
     for(const [key,column] of [['appId',"json_extract(r.json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_at'],['before','r.context_at'],['sourceId',"json_extract(r.json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
     if(args.cursor){let p:{t:string;id:string};try{p=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid file search cursor');}clauses.push('(r.context_at<? OR (r.context_at=? AND c.id<?))');values.push(p.t,p.t,p.id);}
-    const lexical=textSearch(args.query!,{id:'c.id',text:'c.text',trigrams:'file_chunks_trigram'}),limit=Math.max(1,Math.min(args.limit??30,200));
+    const lexical=textSearch(args.query!,{id:'c.id',text:'c.text',trigrams:'items_fts',kind:'file_chunk'}),limit=Math.max(1,Math.min(args.limit??30,200));
     const rows:(Chunk & {context_at:string})[]=[];
     for(const value of this.store.db.prepare(`SELECT c.*,r.context_at AS context_at FROM file_chunks c,file_artifacts a,file_heads h,captures r WHERE ${clauses.join(' AND ')} AND ${lexical.sql} ORDER BY r.context_at DESC,c.id DESC`).iterate(...values,...lexical.values)){
       const row=value as unknown as Chunk & {context_at:string};if(!fileAttachmentAvailable(this.store,row.capture_id))continue;rows.push(row);if(rows.length>limit)break;
@@ -635,10 +637,10 @@ export class FileStore {
     return this.captureForEvidence(id)??(this.store.db.prepare('SELECT l.parent_id FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=? LIMIT 1').get(id)?.parent_id as string|undefined);
   }
   syncHead(sourceId:string,externalId:string){
-    return {revision:this.syncRevision(sourceId,externalId),forgotten:!!this.store.db.prepare('SELECT 1 FROM file_forgotten WHERE source_id=? AND external_id=?').get(sourceId,externalId)};
+    return {revision:this.syncRevision(sourceId,externalId),forgotten:!!this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)};
   }
   allowAgain(sourceId:string,externalId:string){
-    this.store.db.prepare('DELETE FROM file_forgotten WHERE source_id=? AND external_id=?').run(sourceId,externalId);return {allowed:true};
+    this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_forgotten'").run(`ffg:${sourceId}:${externalId}`);return {allowed:true};
   }
   remove(id:string){return this.removeOriginal(id,true,false,true);}
   /** Owner history deletion keeps future revisions under their existing grant. */
@@ -654,29 +656,20 @@ export class FileStore {
       const version=retired?{source_id:retired.sourceId,external_id:retired.externalId}:released?{source_id:String(released.source_id),external_id:String(released.external_id)}:this.version(id);
       if(!preserveDialogue)forgetRetiredConversationRoots(this.store,{file:{sourceId:version.source_id,externalId:version.external_id}},retainPublishedMemory);
       if(!retainPublishedMemory)this.store.revokeReleasedMemory({file:{sourceId:version.source_id,externalId:version.external_id}});
-      if(forgetFuture)db.prepare('INSERT OR IGNORE INTO file_forgotten VALUES(?,?)').run(version.source_id,version.external_id);
-      uploads=db.prepare("SELECT id,manifest FROM file_uploads WHERE source_id=? AND json_extract(manifest,'$.item.externalId')=?").all(version.source_id,version.external_id) as {id:string;manifest:string}[];
-      // Reuse the immutable version ledger's existing missing-capture guard for
-      // exactly the revisions already admitted when history was deleted.
+      if(forgetFuture){const nowIso=new Date().toISOString();db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_forgotten',?,'','{}',1,?,?)").run(`ffg:${version.source_id}:${version.external_id}`,version.source_id,version.external_id,nowIso,nowIso);}
+      uploads=this.listUploads().filter(u=>u.source_id===version.source_id&&(JSON.parse(u.manifest) as FileRevision).item.externalId===version.external_id);
       const staged=[...uploads.map(row=>JSON.parse(row.manifest) as FileRevision),...this.admittedRevisions].filter(input=>input.sourceId===version.source_id&&input.item.externalId===version.external_id);
       for(const input of staged){const {observedAt,...semantic}=input.item;db.prepare('INSERT OR IGNORE INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(input.sourceId,input.item.externalId,input.item.revision,randomUUID(),sha256(JSON.stringify(semantic)));}
       ids=db.prepare('SELECT capture_id FROM file_versions WHERE source_id=? AND external_id=?').all(version.source_id,version.external_id) as {capture_id:string}[];
       for(const row of ids)this.store.deleteInTransaction(row.capture_id,preserveDialogue,retainPublishedMemory);
-      for(const row of uploads)db.prepare('DELETE FROM file_uploads WHERE id=?').run(row.id);
       db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
-    for(const row of uploads)rmSync(join(this.uploads,row.id),{recursive:true,force:true});
+    for(const row of uploads)this.deleteUpload(row.id);
     this.store.collectDeletedEvidence();this.sweep();return {deleted:ids.length};
   }
   sweep(){
-    // A partial upload or retained processing input can be the only remaining
-    // copy. Successful processing/cancellation releases its own input; an ACK
-    // permits reclaiming only the completed transport session.
-    // Switching to reference explicitly revokes snapshot content. A pause or
-    // elapsed time alone does not revoke its retained input or parsed body.
-    for(const table of ['file_snapshot_inputs','file_snapshot_text'])this.store.db.exec(`DELETE FROM ${table} WHERE capture_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')`);
-    for(const u of this.store.db.prepare('SELECT id FROM file_uploads WHERE ack IS NOT NULL').all() as {id:string}[]){rmSync(join(this.uploads,u.id),{recursive:true,force:true});this.store.db.prepare('DELETE FROM file_uploads WHERE id=?').run(u.id);}
-    this.store.db.exec('DELETE FROM file_objects WHERE hash NOT IN (SELECT object_hash FROM file_versions WHERE object_hash IS NOT NULL UNION SELECT object_hash FROM file_assets)');
+    this.store.db.exec("DELETE FROM item_artifacts WHERE kind IN ('file_snapshot_input','file_snapshot_text') AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
+    for(const u of this.listUploads())if(u.ack)this.deleteUpload(u.id);
     this.store.assets.sweep();
   }
 }

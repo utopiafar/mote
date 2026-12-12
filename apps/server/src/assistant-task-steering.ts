@@ -24,13 +24,12 @@ export class AssistantTaskSteering {
  private readonly controls=new ConversationRuntimeControls();
  private readonly selections=new Map<string,{registrationId:string;profileId?:string;model?:string}>();
  private readonly proofs=new WeakMap<QueryResult,Proof>();
- constructor(private readonly store:Store,private readonly conversations:ConversationRepository,private readonly owner:AssistantTaskSteeringOwner,private readonly authority:AssistantTaskSteeringAuthority){
-  store.registerStorage('assistant-task-runtime',{assistant_task_runtime:'length(CAST(task_id AS BLOB))+length(CAST(input_hash AS BLOB))+coalesce(length(CAST(profile_id AS BLOB)),0)+coalesce(length(CAST(model_id AS BLOB)),0)+coalesce(length(CAST(configuration_fingerprint AS BLOB)),0)+96'});
- }
- private runtimePin(id:string){return this.store.db.prepare('SELECT input_hash,profile_id,model_id,configuration_fingerprint FROM assistant_task_runtime WHERE task_id=?').get(id) as RuntimePin|undefined;}
+ constructor(private readonly store:Store,private readonly conversations:ConversationRepository,private readonly owner:AssistantTaskSteeringOwner,private readonly authority:AssistantTaskSteeringAuthority){}
+ private runtimePin(id:string){return this.store.db.prepare("SELECT revision AS input_hash,json_extract(metadata_json,'$.profile_id') AS profile_id,json_extract(metadata_json,'$.model_id') AS model_id,json_extract(metadata_json,'$.configuration_fingerprint') AS configuration_fingerprint FROM item_artifacts WHERE id=? AND kind='assistant_task_runtime'").get('atr:'+id) as RuntimePin|undefined;}
  registerTask(task:TaskRecord){
   if(!this.store.db.isTransaction||task.kind!=='assistant.task'||task.state!=='waiting')throw new StoreError('Assistant task runtime marker requires its acceptance transaction',409);
-  this.store.db.prepare('INSERT INTO assistant_task_runtime(task_id,input_hash) VALUES(?,?)').run(task.id,this.inputHash(task.id));
+  const now=new Date().toISOString();
+  this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_runtime',?,'','{\"profile_id\":null,\"model_id\":null,\"configuration_fingerprint\":null}',1,?,?)").run('atr:'+task.id,task.id,this.inputHash(task.id),now,now);
  }
  private inputHash(id:string){return String(this.store.db.prepare("SELECT request_hash FROM task_records WHERE id=? AND kind='assistant.task' AND input_json IS NOT NULL").get(id)?.request_hash??'');}
  private transaction<T>(write:()=>T):T{
@@ -96,7 +95,7 @@ export class AssistantTaskSteering {
     input.assertContextAuthority?.();selection.assertCurrent();const current=this.owner.work(task.id),saved=this.runtimePin(task.id);
     if(current.task.revision!==task.revision||!this.authority.isCurrentGrant(stepId!,String(step.fence))||!saved||saved.input_hash!==this.inputHash(task.id))throw new StoreError('Assistant task selection admission expired',409);
     if(saved.profile_id){if(saved.profile_id!==selection.modelProfileId||saved.model_id!==selection.modelOverride||saved.configuration_fingerprint!==selection.configurationFingerprint)throw new ExecutionFailure('blocked','assistant_task_model_changed');}
-    else this.store.db.prepare('UPDATE assistant_task_runtime SET profile_id=?,model_id=?,configuration_fingerprint=? WHERE task_id=? AND profile_id IS NULL').run(selection.modelProfileId,selection.modelOverride,selection.configurationFingerprint,task.id);
+    else this.store.db.prepare("UPDATE item_artifacts SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_task_runtime' AND json_extract(metadata_json,'$.profile_id') IS NULL").run(JSON.stringify({profile_id:selection.modelProfileId,model_id:selection.modelOverride,configuration_fingerprint:selection.configurationFingerprint}),new Date().toISOString(),'atr:'+task.id);
    });
   }
   const before=input.assertContextAuthority;

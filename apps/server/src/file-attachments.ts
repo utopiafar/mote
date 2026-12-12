@@ -15,7 +15,7 @@ const parentStatements=new WeakMap<Store,StatementSync>();
 /** Storage fact only: callers still check current evidence, attachment lineage
  * and the expected hash. A retained snapshot remains available until release. */
 export function fileProcessingObjectHash(store:Store,captureId:string):string|undefined {
- const row=store.db.prepare(`SELECT coalesce(v.object_hash,(SELECT object_hash FROM file_snapshot_inputs s WHERE s.capture_id=v.capture_id)) AS hash FROM file_versions v WHERE v.capture_id=?`).get(captureId);
+ const row=store.db.prepare(`SELECT coalesce(v.object_hash,(SELECT content_text FROM item_artifacts s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input')) AS hash FROM file_versions v WHERE v.capture_id=?`).get(captureId);
  return typeof row?.hash==='string'?row.hash:undefined;
 }
 
@@ -26,8 +26,8 @@ export function fileAttachmentParent(store:Store,id:string,metadataOnly=false):{
  if(!statement){statement=store.db.prepare(`SELECT p.id,a.id file_id FROM file_versions v
   JOIN file_evidence_links l ON l.capture_id=v.capture_id
   JOIN captures p ON p.id=l.parent_id
-  JOIN capture_files f ON f.capture_id=p.id
-  JOIN archived_files a ON a.id=f.file_id AND a.hash=v.object_hash
+  JOIN item_artifacts f ON f.item_id=p.id AND f.kind='capture_file'
+  JOIN items a ON a.id=f.content_text AND a.kind='archived_file' AND a.asset_hash=v.object_hash
   WHERE v.capture_id=? AND json_extract(v.manifest,'$.item.document.attachmentOf.captureId')=p.id
    AND json_extract(v.manifest,'$.item.document.attachmentOf.fileId')=a.id
    AND v.source_id=json_extract(p.json,'$.provenance.sourceId')
@@ -83,7 +83,7 @@ export class FileAttachments {
    const record=store.evidence([parentId])[0],p=record?.provenance;
    if(!p)throw new StoreError('Attachment parent is unavailable',404);authorize(p.sourceId);
    if(!store.isCurrentEvidence(parentId)||p.deleted||p.document?.attachmentOf||!p.document?.attachments?.some(a=>a.id===fileId)||
-    !store.db.prepare('SELECT 1 FROM capture_files WHERE capture_id=? AND file_id=?').get(parentId,fileId))throw new StoreError('Attachment relationship is unavailable',404);
+    !store.db.prepare("SELECT 1 FROM item_artifacts WHERE item_id=? AND kind='capture_file' AND content_text=?").get(parentId,fileId))throw new StoreError('Attachment relationship is unavailable',404);
    return record;
   };
   const record=parent(),p=record.provenance!,original=this.archived.get(fileId);

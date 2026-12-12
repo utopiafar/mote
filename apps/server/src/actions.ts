@@ -360,7 +360,7 @@ export class Actions {
     const ranges:{id:string;offset:number;length:number}[]=[],cues:unknown[]=[],refs:{id:string;revision:string}[]=[];
     if(this.options.semanticArtifacts)this.store.archive.aggregate(32);
     for(const job of jobs){
-      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM context_artifacts a JOIN artifact_inputs i ON i.artifact_id=a.id WHERE i.observation_id=? AND a.kind='segment' AND json_extract(a.json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
+      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id')=? AND json_extract(a.metadata_json,'$.kind')='segment' AND json_extract(a.metadata_json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
       if(!row){ranges.push({id:job.id,offset:job.offset,length:job.length});continue;}
       const ids=await this.options.semanticArtifacts!([String(row.id)],operationId,'lifecycle'),artifact=ids.map(id=>this.store.archive.get(id)).find(a=>a?.kind==='semantic'&&a.metadata.productsVersion===1);
       if(!artifact)throw new StoreError('Unified semantic input is not ready',409);

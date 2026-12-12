@@ -146,12 +146,12 @@ export class AssistantChangeFeed {
     DELETE FROM assistant_change_work WHERE capture_id=old.id;
     DELETE FROM assistant_change_log WHERE kind='original' AND identity='capture:'||old.id;
    END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_archive_forget BEFORE DELETE ON source_archive_groups BEGIN
-    ${retireTaskRecordsSql("SELECT task_id FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash)")}
-    ${retireTaskRecordsSql("SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash) AND started_batch IS NOT NULL")}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash) AND started_batch IS NOT NULL)")}
-    DELETE FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash);
-    DELETE FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash;
+   CREATE TRIGGER IF NOT EXISTS assistant_change_archive_forget BEFORE DELETE ON items WHEN old.kind='source_archive_group' BEGIN
+    ${retireTaskRecordsSql("SELECT task_id FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id)")}
+    ${retireTaskRecordsSql("SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id) AND started_batch IS NOT NULL")}
+    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id) AND started_batch IS NOT NULL)")}
+    DELETE FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id);
+    DELETE FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id;
    END;
    CREATE TRIGGER IF NOT EXISTS assistant_change_source_forget BEFORE DELETE ON source_connections BEGIN
     ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE source_id=old.id')}
@@ -176,14 +176,14 @@ export class AssistantChangeFeed {
    const isSource=identity.startsWith('source:');
    const checkpoint=isSource?(()=>{try{const parsed=JSON.parse(identity.slice(7));return Array.isArray(parsed)?String(parsed[1]??''):undefined;}catch{return undefined;}})():undefined;
    if(eligible&&(identity.startsWith('capture:')||isSource)){
-    const objectId=isSource&&checkpoint?db.prepare('SELECT group_hash FROM source_archive_groups WHERE source_id=? AND checkpoint=? LIMIT 1').get(disclosure.sourceId,checkpoint)?.group_hash??null:null;
-    const previousRevision=isSource&&checkpoint?db.prepare('SELECT h.revision FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id WHERE g.source_id=? AND g.checkpoint=? LIMIT 1').get(disclosure.sourceId,checkpoint)?.revision??null:null;
+    const objectId=isSource&&checkpoint?db.prepare("SELECT external_id AS group_hash FROM items WHERE kind='source_archive_group' AND source_id=? AND revision=? LIMIT 1").get(disclosure.sourceId,checkpoint)?.group_hash??null:null;
+    const previousRevision=isSource&&checkpoint?db.prepare("SELECT h.revision FROM material_heads h JOIN items g ON g.kind='source_archive_group' AND g.source_id=h.source_id AND g.title=h.external_id WHERE g.source_id=? AND g.revision=? LIMIT 1").get(disclosure.sourceId,checkpoint)?.revision??null:null;
     db.prepare(`INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at)
      SELECT 'original',?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM assistant_change_log WHERE kind='original' AND identity=?)`)
      .run(identity,disclosure.sourceId,objectId,previousRevision,Date.now(),identity);
    }
    if(isSource&&checkpoint){
-    const materialIds=db.prepare('SELECT h.id FROM material_heads h JOIN source_archive_groups g ON g.source_id=h.source_id AND g.group_key=h.external_id WHERE g.source_id=? AND g.checkpoint=?').all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
+    const materialIds=db.prepare("SELECT h.id FROM material_heads h JOIN items g ON g.kind='source_archive_group' AND g.source_id=h.source_id AND g.title=h.external_id WHERE g.source_id=? AND g.revision=?").all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
     if(materialIds.length){
      const idsJson=JSON.stringify(materialIds);
      const taskRows=db.prepare('SELECT task_id,started_batch FROM assistant_change_work WHERE root!=? AND material_id IN (SELECT value FROM json_each(?))').all(identity,idsJson) as {task_id:string;started_batch:string|null}[];
@@ -215,14 +215,14 @@ export class AssistantChangeFeed {
  }
  private snapshot(root:string,sourceId:string,captureId:string|null,materialIdValue:string|null,previousRevision:string|null):AssistantChangeInput|undefined{
   if(!captureId){const checkpoint=JSON.parse(root.slice('source:'.length)) as [string,string];
-   if(!this.store.db.prepare('SELECT 1 FROM source_archive_groups WHERE source_id=? AND checkpoint=?').get(sourceId,checkpoint[1]))return;}
+   if(!this.store.db.prepare("SELECT 1 FROM items WHERE kind='source_archive_group' AND source_id=? AND revision=?").get(sourceId,checkpoint[1]))return;}
   const capture=captureId?this.store.evidence([captureId])[0]:undefined;
   if(captureId&&(!capture||!this.store.isCurrentEvidence(captureId)||capture.provenance?.deleted||capture.provenance?.layer==='derived'))return;
   let material=materialIdValue?this.materials.get(materialIdValue):undefined;
   if(material&&captureId&&!this.store.db.prepare("SELECT 1 FROM material_members WHERE material_id=? AND revision=? AND kind='capture' AND ref=?").get(material.id,material.revision,'capture:'+captureId))material=undefined;
   if(material&&!captureId){
    const checkpoint=JSON.parse(root.slice('source:'.length)) as [string,string];
-   if(!this.store.db.prepare('SELECT 1 FROM source_pipeline_work WHERE source_id=? AND archive_checkpoint=? AND material_ref=?').get(sourceId,checkpoint[1],material.ref))material=undefined;
+   if(!this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_pipeline_work' AND item_id=? AND json_extract(metadata_json,'$.archive_checkpoint')=? AND content_text=?").get(sourceId,checkpoint[1],material.ref))material=undefined;
   }
   const artifacts=(material?.artifacts??[]).map(({key,state,reason})=>({key,state,...(reason?{reason}:{})}));
   const extracted=artifacts.find(item=>item.key==='extracted-text');
@@ -244,7 +244,7 @@ export class AssistantChangeFeed {
    }else key=sha256(JSON.stringify(['capture',captureId]));
   }else{
    if(!row.object_id)return;
-   const group=this.store.db.prepare('SELECT group_key,checkpoint FROM source_archive_groups WHERE source_id=? AND group_hash=?').get(sourceId,row.object_id);
+   const group=this.store.db.prepare("SELECT title AS group_key,revision AS checkpoint FROM items WHERE id=? AND kind='source_archive_group'").get(`sa_grp:${sourceId}:${row.object_id}`);
    if(!group||sourceModelIdentity(sourceId,String(group.checkpoint))!==root)return;
    key=sha256(JSON.stringify(['archive',sourceId,row.object_id]));materialIdValue=materialId(sourceId,String(group.group_key));
   }

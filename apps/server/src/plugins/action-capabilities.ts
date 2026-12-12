@@ -10,21 +10,18 @@ import type {Connections,ConnectionCredential} from '../connections.js';
 /** Owner control plane; installing a plugin or saving a draft never authorizes execution. */
 export class ActionCapabilities {
  readonly inputs:ActionInputScope;
- constructor(private store:ConstructorParameters<typeof ActionInputScope>[0],private sources:SourceStore,private connections:Connections,private providers:()=>ActionPluginProvider[]=()=>[]){this.inputs=new ActionInputScope(store,sources);installSchemaPlan(store.db,[actionCapabilitiesSchemaInstallation]);store.registerStorage('actions-services',{
-  action_device_capabilities:'length(CAST(json AS BLOB))+length(CAST(device_id AS BLOB))+128',
-  action_capability_grants:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+256',
-  action_capability_drafts:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+128',
-  action_capability_commands:'length(CAST(receipt AS BLOB))+length(CAST(id AS BLOB))+length(CAST(fingerprint AS BLOB))+128',
-});}
+ constructor(private store:ConstructorParameters<typeof ActionInputScope>[0],private sources:SourceStore,private connections:Connections,private providers:()=>ActionPluginProvider[]=()=>[]){this.inputs=new ActionInputScope(store,sources);installSchemaPlan(store.db,[actionCapabilitiesSchemaInstallation]);}
  private active(connectionId:string){return this.connections.inventory().items.some(item=>item.id===connectionId&&!item.revokedAt&&(!item.expiresAt||Date.parse(item.expiresAt)>Date.now()));}
- private read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):T|undefined{const row=this.store.db.prepare(`SELECT json FROM ${table} WHERE ${table==='action_device_capabilities'?'device_id':'id'}=?`).get(key);return row?JSON.parse(String(row.json)):undefined;}
+ private kindKey(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants'){return table==='action_device_capabilities'?{kind:'action_dev_cap',prefix:'adc:'}:table==='action_capability_drafts'?{kind:'action_cap_draft',prefix:'acd:'}:{kind:'action_cap_grant',prefix:'acg:'};}
+ private read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):T|undefined{const {kind,prefix}=this.kindKey(table);const row=this.store.db.prepare('SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind=?').get(prefix+key,kind);return row?JSON.parse(String(row.json)):undefined;}
+ private upsertArtifact(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string,json:string){const {kind,prefix}=this.kindKey(table),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,'1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(prefix+key,key,kind,json,now,now);}
  private command<T>(kind:string,input:{operationId:string;expectedRevision:number},work:()=>T):T{
   const db=this.store.db,fingerprint=sha256(JSON.stringify([kind,input]));db.exec('BEGIN IMMEDIATE');
-  try{const prior=db.prepare('SELECT fingerprint,receipt FROM action_capability_commands WHERE id=?').get(input.operationId);
+  try{const prior=db.prepare("SELECT revision AS fingerprint,content_text AS receipt FROM item_artifacts WHERE id=? AND kind='action_cap_cmd'").get('acc:'+input.operationId);
    if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Capability operation identity conflicts with its original request',409);db.exec('COMMIT');return JSON.parse(String(prior.receipt));}
    if(input.expectedRevision===Number.MAX_SAFE_INTEGER)throw new StoreError('Capability revision is exhausted',503);
-   const result=work(),receipt=JSON.stringify(result);
-   db.prepare('INSERT INTO action_capability_commands VALUES(?,?,?)').run(input.operationId,fingerprint,receipt);db.exec('COMMIT');return result;
+   const result=work(),receipt=JSON.stringify(result),now=new Date().toISOString();
+   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'action_cap_cmd',?,?,'{}',1,?,?)").run('acc:'+input.operationId,input.operationId,fingerprint,receipt,now,now);db.exec('COMMIT');return result;
   }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
  }
  declare(raw:unknown,credential:ConnectionCredential){const input=actionDeviceDeclarationSchema.parse(raw);this.connections.assertOwnDevice(credential,input);
@@ -33,11 +30,11 @@ export class ActionCapabilities {
    if((prior?.revision??0)!==input.expectedRevision)throw new StoreError('Device capability declaration changed; refresh before retrying',409);
    const {operationId:_,expectedRevision:__,...fields}=input,value={...fields,revision:input.expectedRevision+1,connectionId:credential.id,declaredAt:new Date().toISOString(),connectionActive:true};
    const json=JSON.stringify(value);
-   this.store.db.prepare('INSERT INTO action_device_capabilities VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET json=excluded.json').run(input.deviceId,json);return value;
+   this.upsertArtifact('action_device_capabilities',input.deviceId,json);return value;
   });
  }
  declaration(deviceId:string){const value=this.read<ActionDeviceCapability>('action_device_capabilities',deviceId);return value?{...value,connectionActive:this.active(value.connectionId)}:undefined;}
- declarations():ActionDeviceCapability[]{return this.store.db.prepare('SELECT json FROM action_device_capabilities ORDER BY device_id').all().map(row=>JSON.parse(String(row.json)) as ActionDeviceCapability).map(value=>({...value,connectionActive:this.active(value.connectionId)}));}
+ declarations():ActionDeviceCapability[]{return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_dev_cap' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionDeviceCapability).map(value=>({...value,connectionActive:this.active(value.connectionId)}));}
  private centralProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='central-connector');}
  private deviceProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='device');}
  private centralProvider(target:CentralConnectorActionTarget){return this.centralProviders().find(provider=>provider.identity.packageId===target.packageId&&provider.identity.instanceId===target.instanceId&&provider.identity.instanceRevision===target.instanceRevision&&provider.capability.id===target.capabilityId&&provider.capability.version===target.capabilityVersion&&provider.calendarId===target.calendarId);}
@@ -77,7 +74,7 @@ export class ActionCapabilities {
  deviceProjection(deviceId:string){return this.capabilityProjections(deviceId).find(value=>value.id===calendarManageCapability.id&&value.version===calendarManageCapability.version)??null;}
  inventory(){
   const grants=this.grants().map(grant=>({...grant,available:this.available(grant)}));
-  return {providers:this.providers(),grants,sources:this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:this.capabilityProjections(),declarations:this.declarations(),drafts:this.store.db.prepare('SELECT json FROM action_capability_drafts ORDER BY id').all().map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
+  return {providers:this.providers(),grants,sources:this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:this.capabilityProjections(),declarations:this.declarations(),drafts:this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_cap_draft' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
  }
  saveDraft(raw:unknown){const input=actionCapabilityDraftSchema.parse(raw);return this.command('draft',input,()=>{
   const prior=this.read<ActionCapabilityDraft>('action_capability_drafts',input.id);if((prior?.revision??0)!==input.expectedRevision||prior?.state==='revoked')throw new StoreError('Capability draft changed; refresh before retrying',409);
@@ -88,14 +85,14 @@ export class ActionCapabilities {
   }
   for(const identity of input.inputs.sources)if(!this.inputs.valid(identity))throw new StoreError('Action input source identity changed',409);
   const {operationId:_,expectedRevision:__,...fields}=input,at=new Date().toISOString(),value:ActionCapabilityDraft={...fields,revision:input.expectedRevision+1,state:'draft',executionEnabled:false,createdAt:prior?.createdAt??at,updatedAt:at};
-  const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO action_capability_drafts VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(input.id,json);return value;
+  const json=JSON.stringify(value);this.upsertArtifact('action_capability_drafts',input.id,json);return value;
  });}
  revokeDraft(id:string,raw:unknown){const input=actionCapabilityCommandSchema.parse(raw);return this.command('revoke:'+id,input,()=>{
   const prior=this.read<ActionCapabilityDraft>('action_capability_drafts',id);if(!prior)throw new StoreError('Capability draft not found',404);if(prior.revision!==input.expectedRevision)throw new StoreError('Capability draft changed; refresh before retrying',409);
-  const value={...prior,revision:prior.revision+1,state:'revoked' as const,updatedAt:new Date().toISOString()};this.store.db.prepare('UPDATE action_capability_drafts SET json=? WHERE id=?').run(JSON.stringify(value),id);return value;
+  const value={...prior,revision:prior.revision+1,state:'revoked' as const,updatedAt:new Date().toISOString()};this.upsertArtifact('action_capability_drafts',id,JSON.stringify(value));return value;
  });}
  grant(id:string){return this.read<ActionGrant>('action_capability_grants',id);}
- grants():ActionGrant[]{return this.store.db.prepare('SELECT json FROM action_capability_grants ORDER BY id').all().map(row=>JSON.parse(String(row.json)));}
+ grants():ActionGrant[]{return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_cap_grant' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)));}
  private pluginAvailable(identity:ActionPluginIdentity){return this.providers().some(provider=>JSON.stringify(provider.identity)===JSON.stringify(identity));}
  private centralScopeValid(grant:ActionGrant){const provider=this.centralProvider({executionLocation:'central-connector',packageId:grant.plugin.packageId,instanceId:grant.plugin.instanceId,instanceRevision:grant.plugin.instanceRevision,capabilityId:grant.capability.id,capabilityVersion:grant.capability.version,...(grant.target.calendarId?{calendarId:grant.target.calendarId}:{})});return !!provider&&JSON.stringify(provider.identity)===JSON.stringify(grant.plugin)&&provider.capability.id===grant.capability.id&&provider.capability.version===grant.capability.version;}
  /** Owner authorization remains scoped even while the target device is offline
@@ -133,12 +130,12 @@ export class ActionCapabilities {
   const at=new Date().toISOString();
   const value:ActionGrant={...draft,id:input.id,draftId:draft.id,draftRevision:draft.revision,revision:input.expectedRevision+1,plugin:input.plugin,connectionId,inputCursor:Number(this.store.db.prepare('SELECT COALESCE(MAX(seq),0) seq FROM changes').get()!.seq),state:'active',executionEnabled:true,createdAt:previous?.createdAt??at,updatedAt:at};
   if(!this.available(value))throw new StoreError('Plugin, device declaration, or source scope changed; review before authorizing',409);
-  const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO action_capability_grants VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(value.id,json);return value;
+  const json=JSON.stringify(value);this.upsertArtifact('action_capability_grants',value.id,json);return value;
  });}
  revokeGrant(id:string,raw:unknown){const input=actionCapabilityCommandSchema.parse(raw);return this.command('revoke-grant:'+id,input,()=>{
   const previous=this.grant(id);if(!previous)throw new StoreError('Action grant not found',404);if(previous.revision!==input.expectedRevision)throw new StoreError('Action grant changed; refresh before revoking',409);
   const value={...previous,revision:previous.revision+1,state:'revoked' as const,executionEnabled:false,updatedAt:new Date().toISOString()};
-  this.store.db.prepare('UPDATE action_capability_grants SET json=? WHERE id=?').run(JSON.stringify(value),id);return value;
+  this.upsertArtifact('action_capability_grants',id,JSON.stringify(value));return value;
  });}
 
 }

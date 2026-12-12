@@ -1,40 +1,44 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 
-export const fileSchemaInstallation={owner:'file',requires:['capture','source'],install:fileSchema} as const satisfies SchemaInstallation;
+export const fileSchemaInstallation={owner:'file',requires:['capture','source','unified-storage'],install:fileSchema} as const satisfies SchemaInstallation;
 
 /** Files own immutable versions, processing state and links to their evidence. */
 export function fileSchema(db:DatabaseSync){db.exec(`
  CREATE TABLE IF NOT EXISTS file_evidence_links(parent_id TEXT NOT NULL,capture_id TEXT NOT NULL,PRIMARY KEY(parent_id,capture_id));
       CREATE INDEX IF NOT EXISTS file_evidence_links_capture ON file_evidence_links(capture_id,parent_id);
- CREATE TABLE IF NOT EXISTS file_objects(hash TEXT PRIMARY KEY,bytes INTEGER NOT NULL,parts INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS file_versions(capture_id TEXT PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,source_id TEXT NOT NULL,external_id TEXT NOT NULL,revision TEXT NOT NULL,manifest TEXT NOT NULL,object_hash TEXT REFERENCES file_objects(hash));
- -- The existing expires column is persisted but no longer controls retention.
- -- Input release follows successful processing or explicit cancellation.
- CREATE TABLE IF NOT EXISTS file_snapshot_inputs(capture_id TEXT PRIMARY KEY REFERENCES file_versions(capture_id) ON DELETE CASCADE,object_hash TEXT NOT NULL,expires INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS file_snapshot_text(capture_id TEXT PRIMARY KEY REFERENCES file_versions(capture_id) ON DELETE CASCADE,object_hash TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS file_snapshot_index(capture_id TEXT PRIMARY KEY REFERENCES file_versions(capture_id) ON DELETE CASCADE,json TEXT NOT NULL);
+ DROP TABLE IF EXISTS file_objects;
+ CREATE TABLE IF NOT EXISTS file_versions(capture_id TEXT PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,source_id TEXT NOT NULL,external_id TEXT NOT NULL,revision TEXT NOT NULL,manifest TEXT NOT NULL,object_hash TEXT);
+ DROP TABLE IF EXISTS file_snapshot_inputs;
+ DROP TABLE IF EXISTS file_snapshot_text;
+ DROP TABLE IF EXISTS file_snapshot_index;
  CREATE TABLE IF NOT EXISTS file_heads(source_id TEXT NOT NULL,external_id TEXT NOT NULL,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,origin_missing INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source_id,external_id));
  CREATE UNIQUE INDEX IF NOT EXISTS file_revision_identity ON file_versions(source_id,external_id,revision);
  CREATE INDEX IF NOT EXISTS file_head_capture ON file_heads(capture_id);
- CREATE TABLE IF NOT EXISTS file_forgotten(source_id TEXT NOT NULL,external_id TEXT NOT NULL,PRIMARY KEY(source_id,external_id));
- CREATE TABLE IF NOT EXISTS file_uploads(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,manifest TEXT NOT NULL,fingerprint TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,ack TEXT);
- CREATE TABLE IF NOT EXISTS file_upload_scopes(upload_id TEXT PRIMARY KEY REFERENCES file_uploads(id) ON DELETE CASCADE,scope_version INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS file_parts(upload_id TEXT NOT NULL REFERENCES file_uploads(id) ON DELETE CASCADE,part INTEGER NOT NULL,hash TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(upload_id,part));
+ DROP TABLE IF EXISTS file_forgotten;
+ DROP TABLE IF EXISTS file_parts;
+ DROP TABLE IF EXISTS file_upload_scopes;
+ DROP TABLE IF EXISTS file_uploads;
  CREATE TABLE IF NOT EXISTS file_jobs(capture_id TEXT PRIMARY KEY REFERENCES file_versions(capture_id) ON DELETE CASCADE,state TEXT NOT NULL DEFAULT 'waiting',stage TEXT NOT NULL DEFAULT 'transcribe',attempts INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL DEFAULT 0,error TEXT,config_revision TEXT,summary_state TEXT NOT NULL DEFAULT 'waiting',policy_json TEXT,auto_eligible INTEGER NOT NULL DEFAULT 1,reuse_allowed INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS file_artifacts(id TEXT PRIMARY KEY,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,kind TEXT NOT NULL,created_at TEXT NOT NULL,config_revision TEXT NOT NULL,json TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS file_chunks(id TEXT PRIMARY KEY,artifact_id TEXT NOT NULL REFERENCES file_artifacts(id) ON DELETE CASCADE,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,start_ms REAL,end_ms REAL,text TEXT NOT NULL,embedding TEXT,embedding_model TEXT,index_error TEXT,metadata TEXT NOT NULL DEFAULT '{}',ordinal INTEGER);
  CREATE INDEX IF NOT EXISTS file_chunk_capture ON file_chunks(capture_id);
- CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_trigram USING fts5(id UNINDEXED,text,tokenize='trigram');
- CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_trigram_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM file_chunks_trigram WHERE id=OLD.id; INSERT INTO file_chunks_trigram VALUES(NEW.id,NEW.text); END;
-
-
+ DROP TRIGGER IF EXISTS file_chunk_trigram_insert;
+ DROP TRIGGER IF EXISTS file_chunk_trigram_delete;
+ DROP TRIGGER IF EXISTS file_chunk_trigram_update;
+ DROP TABLE IF EXISTS file_chunks_trigram;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text); END;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM items_fts WHERE item_id=OLD.id AND kind='file_chunk'; END;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM items_fts WHERE item_id=OLD.id AND kind='file_chunk'; INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text); END;
  CREATE INDEX IF NOT EXISTS file_artifact_capture_kind ON file_artifacts(capture_id,kind,current);
- CREATE TABLE IF NOT EXISTS file_steps(capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,step TEXT NOT NULL,processor TEXT NOT NULL,version TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,artifact_id TEXT,error TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(capture_id,step));
- CREATE TABLE IF NOT EXISTS file_assets(artifact_id TEXT NOT NULL REFERENCES file_artifacts(id) ON DELETE CASCADE,name TEXT NOT NULL,mime TEXT NOT NULL,object_hash TEXT NOT NULL REFERENCES file_objects(hash),PRIMARY KEY(artifact_id,name));
- CREATE TABLE IF NOT EXISTS file_reviews(id TEXT PRIMARY KEY,capture_id TEXT NOT NULL REFERENCES file_versions(capture_id) ON DELETE CASCADE,artifact_id TEXT NOT NULL REFERENCES file_artifacts(id) ON DELETE CASCADE,kind TEXT NOT NULL,status TEXT NOT NULL,json TEXT NOT NULL,created_at TEXT NOT NULL);
+ DROP TABLE IF EXISTS file_steps;
+ DROP TABLE IF EXISTS file_assets;
+ DROP TABLE IF EXISTS file_reviews;
+ CREATE TRIGGER IF NOT EXISTS file_version_artifacts_cascade AFTER DELETE ON file_versions BEGIN
+  DELETE FROM item_artifacts WHERE item_id=old.capture_id AND kind IN ('file_diarization_override','file_config_snapshot','file_summary_page','file_semantic_withdrawal','file_semantic_call','file_snapshot_input','file_snapshot_text','file_snapshot_index','file_step','file_review','media_model_intent','file_coverage');
+ END;
+ CREATE TRIGGER IF NOT EXISTS file_artifact_reviews_cascade AFTER DELETE ON file_artifacts BEGIN
+  DELETE FROM item_artifacts WHERE kind='file_review' AND revision=old.id;
+ END;
  `);
-
 }

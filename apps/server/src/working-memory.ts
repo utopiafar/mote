@@ -16,7 +16,7 @@ type CompactTurn=NonNullable<QueryInput['taskContext']>['turns'][number];
 export class WorkingMemory {
   private active=new Map<string,Promise<void>>();
   private readonly sourceContexts:SourceContextStore;
-  constructor(private store:Store,private conversations:Conversations){this.sourceContexts=new SourceContextStore(store);store.db.exec('CREATE TABLE IF NOT EXISTS working_memories(id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,json TEXT NOT NULL)');store.installContextHistoryInvalidation();}
+  constructor(private store:Store,private conversations:Conversations){this.sourceContexts=new SourceContextStore(store);const own=!store.db.isTransaction;if(own)store.db.exec('BEGIN IMMEDIATE');try{store.db.exec("DROP TABLE IF EXISTS working_memories; CREATE TRIGGER IF NOT EXISTS working_memories_conv_delete AFTER DELETE ON conversations BEGIN DELETE FROM item_artifacts WHERE id='wm:'||old.id AND kind='working_memory'; END;");if(own)store.db.exec('COMMIT');}catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}store.installContextHistoryInvalidation();}
   private state(id:string):ContextState {
     const row=this.store.db.prepare("SELECT coalesce(json_extract(json,'$.workingContextStartSeq'),0) start_seq,coalesce(json_extract(json,'$.workingContextVersion'),0) version FROM conversations WHERE id=?").get(id);
     if(!row)throw new StoreError('Conversation not found',404);
@@ -30,7 +30,7 @@ export class WorkingMemory {
       const next={startSeq:Number(row.next_seq),version:state.version+1};
       const old=String(db.prepare('SELECT json FROM conversations WHERE id=?').get(id)!.json);
       const json=JSON.stringify({...JSON.parse(old),workingContextStartSeq:next.startSeq,workingContextVersion:next.version});
-      db.prepare('DELETE FROM working_memories WHERE id=?').run(id);
+      db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='working_memory'").run(`wm:${id}`);
       db.prepare('UPDATE conversations SET json=? WHERE id=?').run(json,id);
       db.exec('RELEASE reset_working_context');return next;
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO reset_working_context; RELEASE reset_working_context');}throw error;}
@@ -43,16 +43,16 @@ export class WorkingMemory {
     return sha256(JSON.stringify([startSeq,coveredThroughSeq,conversation.turns.filter(turn=>turn.seq>=startSeq&&turn.seq<=coveredThroughSeq)]));
   }
   get(conversation:Conversation):Summary|undefined {
-    const row=this.store.db.prepare('SELECT json FROM working_memories WHERE id=?').get(conversation.id);if(!row)return;
+    const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='working_memory'").get(`wm:${conversation.id}`);if(!row)return;
     const json=String(row.json),summary=JSON.parse(json) as Summary,state=this.state(conversation.id);
     if(summary.contextVersion!==state.version||!Number.isSafeInteger(summary.coveredThroughSeq)||summary.coveredThroughSeq<state.startSeq||!sourceContextDependenciesCurrent(this.sourceContexts,summary.sourceContextDependencies)){
-      this.store.db.prepare('DELETE FROM working_memories WHERE id=? AND json=?').run(conversation.id,json);return;
+      this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='working_memory' AND metadata_json=?").run(`wm:${conversation.id}`,json);return;
     }
     if(summary.fingerprint!==this.fingerprint(conversation,state.startSeq,summary.coveredThroughSeq)){
       // A caller may hold an older snapshot while another writer has already
       // advanced the summary. Never delete a valid newer prefix in that case.
       const current=this.conversations.get(conversation.id);
-      if(summary.fingerprint!==this.fingerprint(current,state.startSeq,summary.coveredThroughSeq))this.store.db.prepare('DELETE FROM working_memories WHERE id=? AND json=?').run(conversation.id,json);
+      if(summary.fingerprint!==this.fingerprint(current,state.startSeq,summary.coveredThroughSeq))this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='working_memory' AND metadata_json=?").run(`wm:${conversation.id}`,json);
       return;
     }
     return summary;
@@ -183,10 +183,11 @@ export class WorkingMemory {
       const db=this.store.db;db.exec('SAVEPOINT commit_working_summary');
       try{
         assertSourceContextDependencies(this.sourceContexts,sourceContextDependencies);
-        const row=db.prepare('SELECT json FROM working_memories WHERE id=?').get(conversation.id),actual=row?String(row.json):undefined;
+        const row=db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='working_memory'").get(`wm:${conversation.id}`),actual=row?String(row.json):undefined;
         if(!db.prepare('SELECT 1 FROM conversations WHERE id=?').get(conversation.id)||JSON.stringify(previous)!==actual||this.state(conversation.id).version!==state.version||this.commitFingerprint(this.conversations.get(conversation.id),state.startSeq,coveredThroughSeq)!==commitFingerprint)throw new StoreError('Conversation changed while compacting',409);
-        const json=JSON.stringify({text:summaryText,coveredThroughSeq,contextVersion:state.version,generatedAt:new Date().toISOString(),fingerprint,evidenceDependencies,...(sourceContextDependencies.length?{sourceContextDependencies}:{})} satisfies Summary);
-        db.prepare('INSERT INTO working_memories VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(conversation.id,json);
+        const now=new Date().toISOString();
+        const json=JSON.stringify({text:summaryText,coveredThroughSeq,contextVersion:state.version,generatedAt:now,fingerprint,evidenceDependencies,...(sourceContextDependencies.length?{sourceContextDependencies}:{})} satisfies Summary);
+        db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'working_memory','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`wm:${conversation.id}`,conversation.id,json,now,now);
         db.exec('RELEASE commit_working_summary');
       }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO commit_working_summary; RELEASE commit_working_summary');}throw error;}
     };

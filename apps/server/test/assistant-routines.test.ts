@@ -161,7 +161,8 @@ test('a failure after enqueue rolls back receipt, task and due advancement befor
  const failure=t.mock.method(f.node.batchProcessing,'submit',(...args:Parameters<typeof original>)=>{original(...args);throw Error('Generated crash before commit');});
  assert.throws(()=>f.node.assistantRoutines.admit(due),/Generated crash/);failure.mock.restore();
  assert.equal(f.node.assistantRoutines.get(rule.id).nextDue,rule.nextDue);
- for(const table of ['assistant_routine_occurrences','assistant_task_scopes'])assert.equal(f.node.store.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n,0,table);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_routine_occurrences').get()!.n,0,'assistant_routine_occurrences');
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='assistant_task_scope'").get()!.n,0,'assistant_task_scope');
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind IN ('assistant.task','batch','batch.item')").get()!.n,0);
  await f.restart();
  // Startup's existing poll may already have admitted the due occurrence.

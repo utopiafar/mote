@@ -114,7 +114,9 @@ export function installAssistantCards(store:Store){
   feedback_seq INTEGER NOT NULL REFERENCES assistant_card_feedback(seq) ON DELETE CASCADE,source_id TEXT NOT NULL,
   PRIMARY KEY(feedback_seq,source_id));
  CREATE INDEX IF NOT EXISTS assistant_card_feedback_context_source ON assistant_card_feedback_context(source_id,feedback_seq);`);
- for(const table of ['captures','file_chunks','context_artifacts','memories'])db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_cards_${table}_deleted BEFORE DELETE ON ${table} BEGIN ${retirementStatements('evidence_id=old.id').join(';')}; END;`);
+ for(const table of ['captures','file_chunks','memories'])db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_cards_${table}_deleted BEFORE DELETE ON ${table} BEGIN ${retirementStatements('evidence_id=old.id').join(';')}; END;`);
+ db.exec(`DROP TRIGGER IF EXISTS assistant_cards_context_artifacts_deleted;
+ CREATE TRIGGER assistant_cards_context_artifacts_deleted BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN ${retirementStatements('evidence_id=old.id').join(';')}; END;`);
  db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_cards_memory_changed AFTER UPDATE OF json ON memories WHEN new.json IS NOT old.json BEGIN
   UPDATE assistant_cards SET state=CASE WHEN (id,current_version) IN (SELECT card_id,version FROM assistant_card_evidence WHERE evidence_id=new.id) THEN 'stale' ELSE state END,
    revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (

@@ -76,7 +76,7 @@ test('invalid capabilities, missing scope choices and changed source or device d
 
 test('revoked device connections cannot declare or anchor a new owner draft and storage failure rolls back both record and command',async t=>{
  const f=await fixture(t),paired=await f.pair();assert.equal((await f.app.inject({method:'POST',url:'/api/device-action-capabilities',headers:headers(paired.token),payload:declaration()})).statusCode,200);
- const recover=rejectSqliteWrites(f.store,'action_capability_commands');
+ const recover=rejectSqliteWrites(f.store,'item_artifacts');
  const input=draft(),save=()=>f.app.inject({method:'PUT',url:'/api/action-capability-drafts',headers:headers(),payload:input});assert.equal((await save()).statusCode,500);recover();assert.equal((await save()).statusCode,200,'failed transaction does not consume operation identity');
  await f.connections.revoke(paired.credentialId);
  assert.equal((await f.app.inject({method:'GET',url:'/api/device-action-capabilities',headers:headers(paired.token)})).statusCode,401);

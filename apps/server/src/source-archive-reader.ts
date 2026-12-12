@@ -59,7 +59,7 @@ export class SourceArchiveRawReader implements RawReader {
     try{return this.access.mayReadGroup(sourceId,group)===true;}catch{return false;}
   }
   private sourceId(sourceHash:string):string|undefined {
-    for(const row of this.store.db.prepare('SELECT source_id FROM source_archive_sizes').all()){
+    for(const row of this.store.db.prepare("SELECT source_id FROM items WHERE kind='source_archive_source'").all()){
       const candidate=String(row.source_id);if(archiveHash(candidate)===sourceHash)return candidate;
     }
   }
@@ -88,7 +88,7 @@ export class SourceArchiveRawReader implements RawReader {
     if(!Number.isSafeInteger(limit)||limit<1)return {status:'limit_exceeded',maxItems:MAX_RAW_PAGE_ITEMS};
     if(limit>MAX_RAW_PAGE_ITEMS)return {status:'limit_exceeded',maxItems:MAX_RAW_PAGE_ITEMS};
     const collection=parseCollection(request.collectionRef);
-    if(!collection||!this.allowedSource(collection.sourceId)||!this.allowedGroup(collection.sourceId,collection.group)||!this.store.db.prepare('SELECT 1 FROM source_archive_sizes WHERE source_id=?').get(collection.sourceId)||!this.archive.hasSource(collection.sourceId))return {status:'unavailable'};
+    if(!collection||!this.allowedSource(collection.sourceId)||!this.allowedGroup(collection.sourceId,collection.group)||!this.archive.hasSource(collection.sourceId))return {status:'unavailable'};
     if(request.seek&&(!Number.isSafeInteger(request.seek.offset)||request.seek.offset<0||!Number.isSafeInteger(request.seek.appendEpoch)||request.seek.appendEpoch<0||request.cursor))return {status:'invalid_cursor'};
     const cursor=request.cursor?parseCursor(request.cursor):undefined;
     if(request.cursor&&!cursor||cursor&&cursor.collectionRef!==request.collectionRef)return {status:'invalid_cursor'};

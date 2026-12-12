@@ -48,7 +48,7 @@ export class NavStateReader {
       ['matters',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'))],
       ['memory',composite(db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"))],
       ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(json,'$.updatedAt')) AS latest FROM source_connections"))],
-      ['plugins',scalar(db.prepare('SELECT COALESCE(MAX(revision),0) AS value FROM plugin_center WHERE id=1'))],
+      ['plugins',scalar(db.prepare("SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM settings WHERE key='plugin-center-revision'"))],
     ]);
     this.connections=db.prepare("SELECT EXISTS(SELECT 1 FROM source_connections WHERE COALESCE(json_extract(json,'$.enabled'),1)=1 AND json_extract(json,'$.status.state') IN ('permission_required','error')) AS value");
   }
