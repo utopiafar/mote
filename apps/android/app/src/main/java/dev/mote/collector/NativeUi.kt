@@ -468,36 +468,98 @@ fun Context.declarativePluginView(
     onItem: ((String, org.json.JSONObject) -> Unit)? = null,
 ): LinearLayout {
     val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    val tv = { value: String -> TextView(this).apply { MoteUi.textColor(this, NativeColorRole.INK); setText(value) } }
+    fun surfaceCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = MoteUi.shape(this@declarativePluginView, NativeColorRole.SURFACE, NativeRadiusRole.CONTAINER, outline = true)
+    }.also { body.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(10) }) }
+    fun sectionHeading(title: String) {
+        body.addView(TextView(this).apply {
+            text = title
+            MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+            MoteUi.textColor(this, NativeColorRole.INK)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(12); bottomMargin = moteDp(6) })
+    }
+    fun hairline(parent: LinearLayout) {
+        parent.addView(View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.HAIR) }, LinearLayout.LayoutParams(-1, moteDp(1).coerceAtLeast(1)))
+    }
     for (component in spec.components) when (component) {
-        is dev.mote.collector.plugins.DeclarativeNode.Status -> body.addView(tv(component.textKey?.let(label) ?: component.state.name.lowercase()))
+        is dev.mote.collector.plugins.DeclarativeNode.Status -> {
+            val card = surfaceCard()
+            card.addView(TextView(this).apply {
+                text = component.textKey?.let(label) ?: component.state.name.lowercase()
+                MoteUi.type(this, NativeFontRole.SUPPORT)
+                MoteUi.textColor(this, if (component.state == dev.mote.collector.plugins.DeclarativeState.ERROR) NativeColorRole.DANGER else NativeColorRole.MUTED)
+                setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12))
+            })
+        }
         is dev.mote.collector.plugins.DeclarativeNode.Listing -> {
+            val heading = label(component.itemKey)
+            if (heading.isNotBlank() && heading != component.itemKey) sectionHeading(heading)
+            val card = surfaceCard()
             val items = data.optJSONArray(component.itemKey) ?: org.json.JSONArray()
-            if (items.length() == 0) body.addView(tv(label("empty")))
+            if (items.length() == 0) {
+                card.addView(TextView(this).apply {
+                    text = label("empty")
+                    MoteUi.type(this, NativeFontRole.SUPPORT)
+                    MoteUi.textColor(this, NativeColorRole.MUTED)
+                    setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12))
+                })
+            }
             for (i in 0 until items.length()) {
                 val row = items.optJSONObject(i) ?: continue
-                val rowView = tv(component.fields.joinToString(" · ") { f -> label(f.labelKey ?: f.key) + " " + row.opt(f.key)?.toString() })
-                if (onItem != null) {
-                    rowView.isClickable = true
-                    rowView.isFocusable = true
-                    rowView.contentDescription = component.fields.joinToString(" · ") { f -> label(f.labelKey ?: f.key) + " " + row.opt(f.key)?.toString() }
-                    rowView.setOnClickListener { if (!busy()) onItem(component.itemKey, row) }
+                if (i > 0) hairline(card)
+                val summary = component.fields.joinToString(" · ") { f -> label(f.labelKey ?: f.key) + " " + (row.opt(f.key)?.takeUnless { it === org.json.JSONObject.NULL }?.toString() ?: "—") }
+                val rowView = TextView(this).apply {
+                    text = summary
+                    MoteUi.type(this, NativeFontRole.ACTION)
+                    MoteUi.textColor(this, NativeColorRole.INK)
+                    setLineSpacing(moteDp(2).toFloat(), 1f)
+                    setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12))
+                    if (onItem != null) {
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = summary
+                        background = MoteUi.clickable(this@declarativePluginView, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTROL, outline = false)
+                        setOnClickListener { if (!busy()) onItem(component.itemKey, row) }
+                    }
                 }
-                body.addView(rowView)
+                card.addView(rowView, LinearLayout.LayoutParams(-1, -2))
             }
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Detail -> for (f in component.fields)
-            body.addView(tv(label(f.labelKey ?: f.key) + " " + (data.opt(f.key)?.toString() ?: "—")))
+        is dev.mote.collector.plugins.DeclarativeNode.Detail -> {
+            val card = surfaceCard()
+            component.fields.forEachIndexed { index, f ->
+                if (index > 0) hairline(card)
+                val value = data.opt(f.key)?.takeUnless { it === org.json.JSONObject.NULL }?.toString()?.takeIf(String::isNotBlank) ?: "—"
+                card.addView(TextView(this).apply {
+                    text = label(f.labelKey ?: f.key) + " " + value
+                    MoteUi.type(this, NativeFontRole.ACTION)
+                    MoteUi.textColor(this, NativeColorRole.INK)
+                    setPadding(moteDp(14), moteDp(11), moteDp(14), moteDp(11))
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
         is dev.mote.collector.plugins.DeclarativeNode.Form -> {
+            val card = surfaceCard().apply { setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12)) }
             val inputs = component.fields.map { f ->
-                if (f.input == "boolean") CheckBox(this).apply { text = label(f.labelKey ?: f.key); body.addView(this) } to f
-                else EditText(this).apply { hint = label(f.labelKey ?: f.key); if (f.input == "number") inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL; body.addView(this) } to f
+                if (f.input == "boolean") CheckBox(this).apply {
+                    text = label(f.labelKey ?: f.key)
+                    MoteUi.type(this, NativeFontRole.ACTION)
+                    MoteUi.textColor(this, NativeColorRole.INK)
+                    card.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(8) })
+                } to f
+                else MoteUi.field(EditText(this).apply {
+                    hint = label(f.labelKey ?: f.key)
+                    if (f.input == "number") inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                }).also {
+                    card.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(8) })
+                } to f
             }
             component.submitCommand?.let { command ->
                 // The same android-free dispatch the JVM tests exercise:
                 // Ready is the only path to onCommand, Rejected marks the
                 // offending control, Busy reads nothing and submits nothing.
-                body.addView(Button(this).apply { text = label(command); isEnabled = !busy(); setOnClickListener {
+                card.addView(MoteUi.button(Button(this).apply { text = label(command); isEnabled = !busy(); setOnClickListener {
                     when (val outcome = dev.mote.collector.plugins.DeclarativeSubmit.dispatch(component.fields, { f ->
                         inputs.firstOrNull { it.second === f }?.first?.let { view ->
                             if (f.input == "boolean") (view as CheckBox).isChecked else (view as EditText).text.toString()
@@ -510,10 +572,10 @@ fun Context.declarativePluginView(
                         }
                         dev.mote.collector.plugins.FormSubmit.Busy -> Unit
                     }
-                } })
+                } }, primary = true), LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(4) })
             }
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Action -> body.addView(Button(this).apply {
+        is dev.mote.collector.plugins.DeclarativeNode.Action -> body.addView(MoteUi.button(Button(this).apply {
             text = component.labelKey?.let(label) ?: component.command
             isEnabled = !busy()
             // Actions share the same production gate (zero-field dispatch).
@@ -521,7 +583,7 @@ fun Context.declarativePluginView(
                 if (dev.mote.collector.plugins.DeclarativeSubmit.dispatch(emptyList(), { null }, busy) is dev.mote.collector.plugins.FormSubmit.Ready)
                     onCommand(component.command, org.json.JSONObject())
             }
-        })
+        }), LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(8); bottomMargin = moteDp(8) })
     }
     return body
 }

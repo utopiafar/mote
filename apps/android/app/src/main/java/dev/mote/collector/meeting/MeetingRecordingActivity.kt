@@ -44,13 +44,15 @@ class MeetingRecordingActivity : MoteActivity() {
         val content = moteDetailPage(title = MoteI18n.text("本机会议录音"))
         SecondaryUi.text(content, MoteI18n.text("一场一记 · 由你开始和结束"), muted = true)
         SecondaryUi.text(content, MoteI18n.text("同时录制麦克风与系统内录；日常随手语音记录可在记录页点击麦克风。"), muted = true)
-        state = SecondaryUi.text(content, "", heading = true)
-        summary = SecondaryUi.text(content, "", muted = true)
-        val actions = SecondaryUi.actions(content)
-        start = SecondaryUi.action(actions, MoteI18n.text("开始会议录音"), primary = true) { begin() }
-        stop = SecondaryUi.action(actions, MoteI18n.text("结束并入库")) { MeetingRecordingService.stop(this) }
-        SecondaryUi.action(actions, MoteI18n.text("上传本机录音")) { MeetingRecordingUploadWorker.schedule(this); summary.text = MoteI18n.text("已尝试上传本机会议录音。") }
-        SecondaryUi.action(actions, MoteI18n.text("麦克风与系统音频权限")) { openPermissions() }
+        val statusCard = SecondaryUi.column(content, card = true)
+        state = SecondaryUi.text(statusCard, "", heading = true)
+        summary = SecondaryUi.text(statusCard, "", muted = true)
+        val primaryActions = SecondaryUi.actions(statusCard)
+        start = SecondaryUi.action(primaryActions, MoteI18n.text("开始会议录音"), primary = true) { begin() }
+        stop = SecondaryUi.action(primaryActions, MoteI18n.text("结束并入库")) { MeetingRecordingService.stop(this) }
+        val secondaryActions = SecondaryUi.actions(content)
+        SecondaryUi.action(secondaryActions, MoteI18n.text("上传本机录音")) { MeetingRecordingUploadWorker.schedule(this); summary.text = MoteI18n.text("已尝试上传本机会议录音。") }
+        SecondaryUi.action(secondaryActions, MoteI18n.text("麦克风与系统音频权限")) { openPermissions() }
         SecondaryUi.text(content, MoteI18n.text("只有点击开始后才会录音；不会按日历或日程自动开始。第一次开始时先告知在场的人。结束后音频进入中央已有转写，不会与记录页的语音附件或飞书妙记、钉钉闪记合并。"), muted = true)
         last = SecondaryUi.text(content, "", muted = true)
         sessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; content.addView(sessions)

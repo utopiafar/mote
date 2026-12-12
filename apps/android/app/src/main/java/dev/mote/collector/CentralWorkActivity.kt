@@ -78,18 +78,21 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
             }
             val page = result.getOrThrow()
             clear("list:$state:$cursor")
-            text(MoteI18n.text("活动"), NativeFontRole.TITLE_MOBILE)
             val filters = LinearLayout(ui)
-            listOf("active" to "进行中", "attention" to "需要处理", "completed" to "最近完成").forEach { (key, label) ->
-                val action = button(MoteI18n.text(label), parent = filters) {
+            val tabs = listOf("active" to "进行中", "attention" to "需要处理", "completed" to "最近完成")
+            tabs.forEachIndexed { index, (key, label) ->
+                val selected = state == key
+                val action = button(MoteI18n.text(label), primary = selected, parent = filters) {
                     state = key; cursor = 0; previous.clear(); list()
                 }
-                action.isSelected = state == key
-                MoteUi.textColor(action, if (state == key) NativeColorRole.ACCENT else NativeColorRole.MUTED)
-                action.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                action.setPadding(0, ui.moteDp(MoteTheme.spaceInline), 0, ui.moteDp(MoteTheme.spaceInline))
+                action.isSelected = selected
+                action.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    marginStart = ui.moteDp(if (index == 0) 0 else 4)
+                    marginEnd = ui.moteDp(if (index == tabs.lastIndex) 0 else 4)
+                }
+                action.setPadding(ui.moteDp(6), ui.moteDp(MoteTheme.spaceInline), ui.moteDp(6), ui.moteDp(MoteTheme.spaceInline))
             }
-            body.addView(filters)
+            body.addView(filters, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.moteDp(10) })
             button(MoteI18n.text("刷新")) { list() }
             val items = page.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) text(MoteI18n.text(when (state) { "active" -> "目前没有正在进行的工作"; "attention" -> "目前没有需要处理的工作"; else -> "这里会显示已完成的工作" }))

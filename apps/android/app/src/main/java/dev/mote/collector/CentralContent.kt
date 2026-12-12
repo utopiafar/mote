@@ -28,13 +28,14 @@ internal data class AskEvidence(val id: String, val label: String?)
 internal class CentralContent(
     private val activity: MoteActivity,
     state: Bundle?,
-    initialPage: String = "ask",
+    private val initialPage: String = "ask",
     private val openLocalPage: ((String) -> Unit)? = null,
     private val embeddedActions: Boolean = false,
     private val openCalendar: (() -> Unit)? = null,
 ) : ContextWrapper(activity) {
     internal val hostsGoalsTab = initialPage == AssistantPlugin.GOALS_ROUTE && openLocalPage != null
-    private val hostsAssistantTab = initialPage in setOf(AssistantPlugin.FEED_ROUTE, AssistantPlugin.IDEAS_ROUTE) && openLocalPage != null
+    private val hostsAssistantTab = initialPage in setOf(AssistantPlugin.FEED_ROUTE, AssistantPlugin.IDEAS_ROUTE, AssistantPlugin.GOALS_ROUTE) && openLocalPage != null
+    private val hostsAskTab = initialPage == "ask" && openLocalPage != null
 
     fun openCaptureReader(origin: String, row: org.json.JSONObject, conversationId: String?, returnScroll: Int? = null, workMemory: WorkMemoryReference? = null, citationExcerpt: String? = null) {
         val restore = if (conversationId != null && returnScroll != null) ReaderReturn(origin, accessGeneration, revision, conversationId, returnScroll) else null
@@ -413,12 +414,16 @@ internal class CentralContent(
     }
     private fun updateBackButton() {
         clearAssistantTabAction()
-        backButton.visibility = View.VISIBLE
+        val hideRootBack = pageHistory.isEmpty() && (
+            (hostsAskTab && page == "ask") ||
+            (hostsAssistantTab && page == initialPage)
+        )
+        backButton.visibility = if (hideRootBack) View.GONE else View.VISIBLE
         addAction.visibility = View.GONE
         val ask = page == "ask"
         (backButton.layoutParams as LinearLayout.LayoutParams).width = moteDp(if (ask) 48 else 44)
         headerBar.minimumHeight = moteDp(if (ask) 48 else if (page == "memories") 56 else 66)
-        headerBar.setPadding(moteDp(if (ask) 6 else 12), 0, moteDp(if (ask) 6 else 12), 0)
+        headerBar.setPadding(moteDp(if (ask && hideRootBack) 16 else if (ask) 6 else 12), 0, moteDp(if (ask) 6 else 12), 0)
         headerDivider.visibility = if (page == "memories" || embeddedActions) View.GONE else View.VISIBLE
         title.tag = "central-title"
         moreAction.tag = if (page == "insights") "insight-more" else null
@@ -450,8 +455,11 @@ internal class CentralContent(
     internal fun readerDock(dock: View) {
         composer.removeAllViews(); composer.addView(dock, LinearLayout.LayoutParams(-1, -2)); composer.visibility = View.VISIBLE
     }
-    internal fun restoreAskHeader() {
+    internal fun restoreAskHeader(hasConversation: Boolean = false) {
         updateCollectionBar()
+        val hideRootBack = hostsAskTab && page == "ask" && pageHistory.isEmpty() && !hasConversation
+        backButton.visibility = if (hideRootBack) View.GONE else View.VISIBLE
+        headerBar.setPadding(moteDp(if (hideRootBack) 16 else 6), 0, moteDp(6), 0)
         title.text = MoteI18n.text("聊天")
         title.visibility = View.VISIBLE
         headerDivider.visibility = View.GONE
@@ -598,11 +606,16 @@ internal class CentralContent(
         collectionBar.visibility = View.VISIBLE
         val scope = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         scope.addView(TextView(this).apply {
-            text = MoteI18n.text("资料库"); MoteUi.type(this, NativeFontRole.META); MoteUi.textColor(this, NativeColorRole.ACCENT)
-            background = MoteUi.shape(this@CentralContent, NativeColorRole.TINT, 8); setPadding(moteDp(12), moteDp(8), moteDp(12), moteDp(8))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        scope.addView(MoteUi.button(Button(this).apply { text = MoteI18n.text("本机保留"); setOnClickListener { localPage("LIBRARY") } }))
-        collectionBar.addView(scope)
+            text = MoteI18n.text("资料库"); MoteUi.type(this, NativeFontRole.ACTION, medium = true); MoteUi.textColor(this, NativeColorRole.ACCENT)
+            gravity = Gravity.CENTER; minHeight = moteDp(40)
+            background = MoteUi.shape(this@CentralContent, NativeColorRole.TINT, NativeRadiusRole.CONTROL, outline = false)
+            setPadding(moteDp(14), moteDp(8), moteDp(14), moteDp(8))
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = moteDp(8) })
+        scope.addView(MoteUi.button(Button(this).apply {
+            text = MoteI18n.text("本机保留"); minHeight = moteDp(40); minimumHeight = moteDp(40)
+            setOnClickListener { localPage("LIBRARY") }
+        }))
+        collectionBar.addView(scope, LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(8); bottomMargin = moteDp(8) })
         val entries = MoteNavigation.libraryBrowsePages.mapNotNull { id -> CentralScreens.pages.find { it.first == id } }
         collectionBar.addView(Spinner(this).apply {
             contentDescription = MoteI18n.text("资料类型")
@@ -612,7 +625,8 @@ internal class CentralContent(
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { if (entries[position].first != page) navigate(entries[position].first) }
             }
-        }, LinearLayout.LayoutParams(-1, moteDp(48)))
+        }, LinearLayout.LayoutParams(-1, moteDp(46)))
+        MoteUi.styleSelects(collectionBar)
     }
     private fun connectionButton(label: String = "连接设置") = button(MoteI18n.text(label)) {
         if (openLocalPage != null) localPage("CONNECTION")

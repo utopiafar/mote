@@ -995,8 +995,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     init {
         parent.addView(root)
         screen.clearBack()
-        ui.detailTitle(MoteI18n.text("目标"))
-        ui.goalAdd { if (valid() && !task.busy) create() }
+        ui.assistantTabHeader(MoteI18n.text("目标"), MoteGlyph.PLUS, MoteI18n.text("新建目标")) { if (valid() && !task.busy) create() }
         ui.goalsRevisionChanged = { revision ->
             val previous = latestRevision
             latestRevision = revision
@@ -1176,7 +1175,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
         task.close()
         picker?.dismiss()
         editor?.dismiss()
-        ui.goalAdd(null)
+        ui.clearAssistantTabAction()
         (root.parent as? ViewGroup)?.removeView(root)
     }
 }

@@ -293,6 +293,8 @@ internal class LibrarySourceBar(
         orientation = VERTICAL
         addView(HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(activity.moteDp(20))
             contentDescription = MoteI18n.text("来源")
             addView(choices)
         }, LayoutParams(-1, -2))

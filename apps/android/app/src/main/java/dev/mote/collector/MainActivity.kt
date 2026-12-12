@@ -2447,7 +2447,7 @@ class MainActivity : MoteActivity() {
         MoteNavigation.tabId(page.name)?.let { selectedTabId = it }
         if (::tabBar.isInitialized) tabBar.select(selectedTabId)
         if (::statusStrip.isInitialized) statusStrip.setTab(if (page in dailyTabPages) MoteNavigation.tabId(page.name) else null)
-        val designHeader = page in setOf(Page.MANAGE, Page.SETTINGS, Page.CONNECTION, Page.SERVICES, Page.LIBRARY)
+        val designHeader = page in setOf(Page.MANAGE, Page.SETTINGS, Page.CONNECTION, Page.SERVICES, Page.LIBRARY, Page.NOTIFICATIONS)
         val centralOwned = page == Page.ASK || page == Page.ACTIVITY || (page in centralTabPages && page !in placeholderTabs)
         homeHeader.visibility = if (centralOwned) View.GONE else View.VISIBLE
         headerTitle.text = page.title

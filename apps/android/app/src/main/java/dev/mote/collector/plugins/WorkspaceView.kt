@@ -265,7 +265,7 @@ object WorkspaceLabels {
         "project" to "项目", "person" to "人物", "travel" to "旅行", "reading" to "阅读",
         "title" to "标题", "goal" to "目标", "statement" to "内容", "state" to "状态", "deadline" to "期限",
         "summary" to "内容", "observedAt" to "观察时间", "occurredAt" to "发生时间", "recordedAt" to "记录时间",
-        "memory" to "记忆", "commitments" to "承诺", "files" to "文件", "source" to "来源",
+        "memory" to "记忆", "memories" to "记忆", "matters" to "事项", "commitments" to "承诺", "progress" to "最近进展", "files" to "文件", "evidence" to "证据", "source" to "来源",
         "extraction" to "提取", "semantic" to "语义理解", "embedding" to "向量索引", "original" to "原件",
         "reason" to "原因",
         "pause" to "暂停", "resume" to "恢复", "archive" to "归档事项", "refresh" to "刷新", "submit" to "保存",

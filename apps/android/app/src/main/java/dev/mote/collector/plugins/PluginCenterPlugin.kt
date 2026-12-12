@@ -104,7 +104,6 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
             ui.text(MoteI18n.text("自动记忆"), NativeFontRole.TITLE_MOBILE)
             memory(); schedulePoll(); return
         }
-        ui.text(MoteI18n.text("扩展"), NativeFontRole.TITLE_MOBILE)
         ui.button(MoteI18n.text("刷新")) { load() }
         val tabs = listOf("discover" to MoteI18n.text("官方目录"), "installed" to MoteI18n.text("已安装"))
         val select = Spinner(ui).apply {

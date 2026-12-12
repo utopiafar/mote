@@ -107,7 +107,7 @@ open class RecordEditorActivity : MoteActivity() {
         header.addView(clearButton)
         save = MoteComponents.button(this, MoteI18n.text("保存"), MoteUi.ButtonRole.PRIMARY) { submit() }
         MoteUi.type(save, 13, medium = true)
-        NativePresentationStyles.bind(save, "record-save") { (it as Button).apply { minWidth = moteDp(58); minimumWidth = minWidth; minHeight = moteDp(34); minimumHeight = minHeight; setPadding(moteDp(12), 0, moteDp(12), 0) } }
+        NativePresentationStyles.bind(save, "record-save") { (it as Button).apply { minWidth = moteDp(58); minimumWidth = minWidth; minHeight = moteDp(40); minimumHeight = minHeight; setPadding(moteDp(14), 0, moteDp(14), 0) } }
         header.addView(save, LinearLayout.LayoutParams(-2, -2).apply { marginStart = moteDp(6) })
         root.header(header)
 

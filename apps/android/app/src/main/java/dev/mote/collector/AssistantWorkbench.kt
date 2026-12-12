@@ -80,7 +80,6 @@ internal class AssistantWorkbench(private val screens: CentralScreens) {
     private fun show() {
         val body = body() ?: return
         body.removeAllViews()
-        ui.text(MoteI18n.text("工作台"), NativeFontRole.TITLE_MOBILE, body)
         ui.text(label("limited"), NativeFontRole.META, body)
         load()
     }
@@ -116,8 +115,6 @@ internal class AssistantWorkbench(private val screens: CentralScreens) {
 
     private fun render(body: LinearLayout) {
         body.removeAllViews()
-        ui.text(MoteI18n.text("工作台"), NativeFontRole.TITLE_MOBILE, body)
-        ui.text(label("limited"), NativeFontRole.META, body)
         renderTemplates(body)
         val view = current
         if (view == null) {
@@ -126,6 +123,7 @@ internal class AssistantWorkbench(private val screens: CentralScreens) {
             return
         }
         renderTarget(body, view)
+        ui.text(label("limited"), NativeFontRole.META, body).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
         notice?.let { ui.text(it, parent = body) }
         body.addView(ui.declarativePluginView(
             view.spec,
