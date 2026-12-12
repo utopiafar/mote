@@ -199,4 +199,22 @@ class NativeAskPluginTest {
         assertEquals("Generated following message", local.first(origin, main)?.text)
     }
 
+    @Test fun freshContextClearsStoredScopeAndAdmissionCarriesSelectedModelOverride() = temporary { directory ->
+        val conversation = UUID.randomUUID().toString()
+        val evidence = UUID.randomUUID().toString()
+        val controller = NativeAskController(storage(directory))
+        controller.restore()
+        controller.attachConversation(conversation)
+        assertTrue(controller.selectEvidence(evidence, only = true, label = "旧证据"))
+        assertTrue(controller.setFreshContext(true))
+        assertTrue(controller.freshContext())
+        controller.restoreScope(JSONObject().put("scope", JSONObject().put("kind", "selection").put("evidenceIds", JSONArray().put(evidence))))
+        controller.state.put("modelProfileId", "profile-eco").put("modelOverride", "efficient")
+        val body = requireNotNull(controller.admission("测试新上下文和模型", "Asia/Shanghai"))
+        assertEquals("all", body.getJSONObject("scope").getString("kind"))
+        assertFalse(body.has("anchorEvidenceIds"))
+        assertEquals("profile-eco", body.getString("modelProfileId"))
+        assertEquals("efficient", body.getString("modelOverride"))
+    }
+
 }

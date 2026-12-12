@@ -347,40 +347,51 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         send = input.send
         voice = input.voice
 
-        if (!conversation) {
-            val meta = LinearLayout(ui).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }.also(compose::addView)
-            fun action(label: String, description: String = label): TextView = TextView(ui).apply {
-                text = label; contentDescription = MoteI18n.text(description); MoteUi.type(this, NativeFontRole.META); MoteUi.textColor(this, NativeColorRole.MUTED)
-                isFocusable = true; minHeight = ui.moteDp(48); gravity = android.view.Gravity.CENTER; setPadding(ui.moteDp(8), 0, ui.moteDp(8), 0)
-            }
-            val modelRow = action(MoteI18n.text("本次模型"), "本次模型").apply {
-                moteDisclosureGlyph(expanded = false, gapDp = 4)
-            }
-            meta.addView(modelRow, LinearLayout.LayoutParams(-2, ui.moteDp(48)))
-            modelRow.setOnClickListener { modelBoxVisibility(label = modelRow) }
-            val box = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
-            modelBox = box
-            compose.addView(box, LinearLayout.LayoutParams(-1, -2))
-            val profiles = modelSettings.optJSONArray("profiles") ?: JSONArray()
-            val storedProfile = askState.optString("modelProfileId")
-            val knownProfiles = (0 until profiles.length()).map { profiles.getJSONObject(it).getString("id") }
-            val missingSelection = storedProfile.isNotBlank() && storedProfile !in knownProfiles
-            val ids = listOf("") + knownProfiles + if (missingSelection) listOf(storedProfile) else emptyList()
-            val names = listOf(MoteI18n.text("跟随功能默认")) + (0 until profiles.length()).map { profiles.getJSONObject(it).getString("name") } + if (missingSelection) listOf(storedProfile) else emptyList()
-            ui.text(MoteI18n.text("模型预设"), NativeFontRole.SUPPORT, box)
-            preset = Spinner(ui).apply {
-                adapter = MoteUi.choiceAdapter(ui, names); setSelection(ids.indexOf(askState.optString("modelProfileId")).coerceAtLeast(0))
-                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) { askState.put("modelProfileId", ids[position]); persistAsk() }
-                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-                }
-            }.also(box::addView)
-            model = ui.field(MoteI18n.text("模型 ID（留空跟随预设）"), askState.optString("modelOverride"), parent = box).apply { filters = arrayOf(InputFilter.LengthFilter(512)) }
-            watch(model!!) { askState.put("modelOverride", model!!.text.toString()); persistAsk() }
-        } else {
-            modelBox = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
-            preset = null; model = null
+        val meta = LinearLayout(ui).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }.also(compose::addView)
+        fun action(label: String, description: String = label): TextView = TextView(ui).apply {
+            text = label; contentDescription = MoteI18n.text(description); MoteUi.type(this, NativeFontRole.META); MoteUi.textColor(this, NativeColorRole.MUTED)
+            isFocusable = true; minHeight = ui.moteDp(48); gravity = android.view.Gravity.CENTER; setPadding(ui.moteDp(8), 0, ui.moteDp(8), 0)
         }
+        val modelRow = action(MoteI18n.text("本次模型"), "本次模型").apply {
+            tag = "ask-model-toggle"
+            moteDisclosureGlyph(expanded = false, gapDp = 4)
+        }
+        meta.addView(modelRow, LinearLayout.LayoutParams(-2, ui.moteDp(48)))
+        modelRow.setOnClickListener { modelBoxVisibility(label = modelRow) }
+        val freshRow = action(MoteI18n.text("新上下文"), "新上下文").apply {
+            tag = "ask-fresh-context"
+            fun syncTone() {
+                val active = ask.freshContext()
+                isSelected = active
+                MoteUi.textColor(this, if (active) NativeColorRole.ACCENT else NativeColorRole.MUTED)
+            }
+            syncTone()
+            setOnClickListener {
+                if (ui.isWorking) return@setOnClickListener
+                if (ask.setFreshContext(!ask.freshContext())) {
+                    syncTone()
+                    updateScope()
+                } else {
+                    ui.notice(MoteI18n.text("先等待当前回答完成，或停止回答"))
+                }
+            }
+        }
+        meta.addView(freshRow, LinearLayout.LayoutParams(-2, ui.moteDp(48)).apply { marginStart = ui.moteDp(4) })
+        if (conversation) {
+            val searchRow = action(MoteI18n.text("搜索聊天"), "搜索聊天").apply {
+                tag = "ask-chat-search"
+                setOnClickListener { if (!ui.isWorking) openChatSearch() }
+            }
+            meta.addView(searchRow, LinearLayout.LayoutParams(-2, ui.moteDp(48)).apply { marginStart = ui.moteDp(4) })
+        }
+        val box = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
+        modelBox = box
+        compose.addView(box, LinearLayout.LayoutParams(-1, -2))
+        ui.text(MoteI18n.text("模型预设"), NativeFontRole.SUPPORT, box)
+        preset = Spinner(ui).also(box::addView)
+        bindModelProfiles()
+        model = ui.field(MoteI18n.text("模型 ID（留空跟随预设）"), askState.optString("modelOverride"), parent = box).apply { filters = arrayOf(InputFilter.LengthFilter(512)) }
+        watch(model!!) { askState.put("modelOverride", model!!.text.toString()); persistAsk() }
         renderAskImages()
         retryRun = ui.button(MoteI18n.text("重试同一请求"), parent = compose) {
             if (ask.hasPending()) submitAsk() else submitLocalMessage(allowRejected = true)
@@ -446,11 +457,113 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         offlineNotice?.visibility = android.view.View.GONE
     }
     private var modelBox: LinearLayout? = null
+    private fun bindModelProfiles() {
+        val spinner = preset ?: return
+        val profiles = modelSettings.optJSONArray("profiles") ?: JSONArray()
+        val storedProfile = askState.optString("modelProfileId")
+        val knownProfiles = (0 until profiles.length()).map { profiles.getJSONObject(it).getString("id") }
+        val missingSelection = storedProfile.isNotBlank() && storedProfile !in knownProfiles
+        val ids = listOf("") + knownProfiles + if (missingSelection) listOf(storedProfile) else emptyList()
+        val names = listOf(MoteI18n.text("跟随功能默认")) + (0 until profiles.length()).map { profiles.getJSONObject(it).getString("name") } + if (missingSelection) listOf(storedProfile) else emptyList()
+        spinner.onItemSelectedListener = null
+        spinner.adapter = MoteUi.choiceAdapter(ui, names)
+        spinner.setSelection(ids.indexOf(storedProfile).coerceAtLeast(0))
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                askState.put("modelProfileId", ids[position])
+                persistAsk()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+    }
+
     private fun modelBoxVisibility(label: TextView) {
         val box = modelBox ?: return
         val show = box.visibility != android.view.View.VISIBLE
         box.visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
         label.moteDisclosureGlyph(show, gapDp = 4)
+        if (show && modelSettings.optJSONArray("profiles") == null && !ui.isWorking) {
+            val api = client
+            ui.work("", { runCatching { RuntimeStatusReceipt.parse(api.get("/api/agent-runtime-settings"))?.saved }.getOrNull() }) { loaded ->
+                if (loaded != null) {
+                    modelSettings = loaded
+                    bindModelProfiles()
+                }
+            }
+        }
+    }
+
+    private data class ChatSearchHit(val turnId: String, val excerpt: String, val createdAt: String)
+    private data class ChatSearchOutcome(val hits: List<ChatSearchHit>, val mergedConversation: JSONObject)
+
+    private fun openChatSearch() {
+        val head = lastConversation ?: return
+        val conversationId = head.optString("id").takeIf(String::isNotBlank) ?: return
+        val input = MoteUi.field(EditText(ui).apply {
+            setSingleLine()
+            filters = arrayOf(InputFilter.LengthFilter(200))
+            hint = MoteI18n.text("搜索聊天")
+        })
+        MoteDialogBuilder(ui).setTitle(MoteI18n.text("搜索聊天")).setView(input)
+            .setNegativeButton(MoteI18n.text("取消"), null)
+            .setPositiveButton(MoteI18n.text("搜索")) { _, _ ->
+                val term = input.text.toString().trim()
+                if (term.isEmpty()) return@setPositiveButton
+                val api = client
+                ui.work(MoteI18n.text("正在搜索…"), { runCatching { searchConversation(api, head, conversationId, term) } }) { result ->
+                    result.onFailure { ui.notice(MoteI18n.text("搜索失败")) }.onSuccess { outcome ->
+                        if (outcome.hits.isEmpty()) {
+                            ui.notice(MoteI18n.text("没有匹配的消息"))
+                            return@onSuccess
+                        }
+                        val labels = outcome.hits.map { hit ->
+                            val time = hit.createdAt.takeIf(String::isNotBlank)?.let(MemoryDetailPanel::displayTime)
+                            if (time != null) "${hit.excerpt}\n$time" else hit.excerpt
+                        }.toTypedArray()
+                        MoteDialogBuilder(ui).setTitle(MoteI18n.text("搜索聊天"))
+                            .setItems(labels) { _, which ->
+                                val chosen = outcome.hits[which]
+                                lastConversation = outcome.mergedConversation
+                                renderConversation(outcome.mergedConversation)
+                                messages?.post {
+                                    val targetView = messages?.findViewWithTag<View>("ask-answer:${chosen.turnId}")
+                                        ?: messages?.findViewWithTag<View>("ask-turn:${chosen.turnId}")
+                                    targetView?.let { view ->
+                                        ui.restoreContentScroll(view.top)
+                                    }
+                                }
+                            }
+                            .setNegativeButton(MoteI18n.text("关闭"), null)
+                            .show()
+                    }
+                }
+            }.show()
+    }
+
+    private fun searchConversation(api: CentralClient, head: JSONObject, conversationId: String, query: String): ChatSearchOutcome {
+        val needle = query.lowercase()
+        val hits = mutableListOf<ChatSearchHit>()
+        var merged = JSONObject(head.toString())
+        val seenCursors = mutableSetOf<String>()
+        var page = head
+        while (hits.size < 20) {
+            val turns = page.optJSONArray("turns") ?: JSONArray()
+            for (index in turns.length() - 1 downTo 0) {
+                val turn = turns.getJSONObject(index)
+                val questionText = turn.optString("question")
+                val answerText = if (turn.optBoolean("evidenceDeleted")) "" else turn.optJSONObject("result")?.optString("answer").orEmpty()
+                val source = listOf(questionText, answerText).firstOrNull { it.lowercase().contains(needle) } ?: continue
+                val start = source.lowercase().indexOf(needle)
+                val excerpt = source.substring((start - 30).coerceAtLeast(0), (start + needle.length + 70).coerceAtMost(source.length))
+                hits.add(ChatSearchHit(turn.getString("id"), excerpt, turn.optString("createdAt")))
+                if (hits.size >= 20) break
+            }
+            val cursor = next(page) ?: break
+            if (hits.size >= 20 || !seenCursors.add(cursor)) break
+            page = api.get("/api/conversations/" + encode(conversationId) + "?limit=20&cursor=" + encode(cursor))
+            merged = runCatching { ConversationPaging.merge(merged, page) }.getOrDefault(merged)
+        }
+        return ChatSearchOutcome(hits, merged)
     }
 
     private fun askBusy() = ask.busy()
@@ -772,7 +885,9 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             val sentAt = runCatching { java.time.Instant.parse(turn.optString("createdAt")).toEpochMilli() }.getOrDefault(0L)
             while (receipts.firstOrNull()?.let { it.at <= sentAt } == true) renderCaptureReceipt(target, receipts.removeFirst())
             val turnId = turn.getString("id")
+            val beforeBubble = target.childCount
             questionBubble(target, turn.getString("question"), turn.optJSONArray("attachments"))
+            if (target.childCount > beforeBubble) target.getChildAt(beforeBubble).tag = "ask-turn:$turnId"
             val details = chatDetails[turnId]
             val presentation = ask.readTurn(turn)
             presentation.notice?.let { ui.text(it, NativeFontRole.SUPPORT, target) }

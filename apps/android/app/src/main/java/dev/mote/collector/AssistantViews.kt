@@ -145,8 +145,16 @@ internal class AssistantTaskView(
     current: () -> Boolean,
     open: (AssistantOpen) -> Unit,
 ) : AssistantPanel(activity, current, open, api.scope) {
+    private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val pollTick = Runnable { if (allowed()) refresh() }
+
+    private fun stopPoll() {
+        pollHandler.removeCallbacks(pollTick)
+    }
+
     override fun refresh() {
         enter()
+        stopPoll()
         var task: AssistantTask? = null
         var questions = emptyList<AssistantQuestionLink>()
         work({
@@ -160,12 +168,38 @@ internal class AssistantTaskView(
             label(value.goal ?: MoteI18n.text("任务状态"), role = NativeFontRole.SECTION)
             label(AssistantPresentation.task(value))
             value.answer?.let { label(it) }
+            if (value.state == "completed" && value.citations.isNotEmpty()) {
+                label(MoteI18n.text("引用依据"), role = NativeFontRole.SECTION)
+                proof(value.citations, this)
+            }
+            if (value.state == "completed" && value.actionDrafts.isNotEmpty()) {
+                label(MoteI18n.text("建议操作"), role = NativeFontRole.SECTION)
+                val group = MoteComponents.group(activity).also(::addView)
+                value.actionDrafts.forEachIndexed { index, draft ->
+                    if (index > 0) group.addView(MoteComponents.divider(activity))
+                    group.addView(MoteComponents.row(activity, title = draft.title.ifBlank { draft.kind },
+                        subtitle = draft.status.takeIf(String::isNotBlank)))
+                }
+            }
             button("刷新") { refresh() }
             for (question in questions) {
                 label(question.title)
                 button("需要补充") { launch(AssistantOpen.Question(question.id, question.workId, api.scope)) }
             }
+            if (value.state in setOf("waiting", "running")) {
+                pollHandler.postDelayed(pollTick, 3000L)
+            }
         }
+    }
+
+    override fun pause() {
+        stopPoll()
+        super.pause()
+    }
+
+    override fun close() {
+        stopPoll()
+        super.close()
     }
 }
 

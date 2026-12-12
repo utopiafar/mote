@@ -14,7 +14,9 @@ internal sealed interface AdvancedWebTarget {
     }
     data class Models(val preparation: Preparation) : AdvancedWebTarget
     data class ChatAbout(val kind: Kind, val id: String) : AdvancedWebTarget {
-        enum class Kind(val wire: String) { CARD("card"), QUESTION("question") }
+        enum class Kind(val wire: String) {
+            CARD("card"), QUESTION("question"), MATTER("matter"), COMMITMENT("commitment"), EVIDENCE("evidence"), TODO("todo"),
+        }
         init { require(MoteLink.uuidId(id) == id) }
     }
     data class PluginPage(val route: String, val label: String) : AdvancedWebTarget {

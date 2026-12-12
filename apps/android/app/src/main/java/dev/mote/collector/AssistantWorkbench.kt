@@ -40,6 +40,13 @@ internal class AssistantWorkbench(private val screens: CentralScreens) {
         notice = null
     }
 
+    fun selectPerson(id: String) {
+        require(MoteLink.uuidId(id) == id)
+        template = WorkspaceTemplate.PERSON
+        target = id
+        notice = null
+    }
+
     fun mount(body: LinearLayout) {
         container = body
         current = null

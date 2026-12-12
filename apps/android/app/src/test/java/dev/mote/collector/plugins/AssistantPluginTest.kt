@@ -129,4 +129,57 @@ class AssistantPluginTest {
         assertEquals("已收口第一轮改动", item.progressSummary)
         assertEquals(progressEvId, item.progressEvidenceId)
     }
+
+    @Test fun goalsMattersRoutinesAndMatterCommandsUseExactOwnerEndpoints() {
+        val routineId = "70000000-0000-4000-8000-000000000007"
+        val posts = mutableListOf<Pair<String, JSONObject>>()
+        val routineJson = JSONObject()
+            .put("id", routineId)
+            .put("revision", 3)
+            .put("enabled", true)
+            .put("goal", "每周五汇总进度")
+            .put("scope", JSONObject().put("kind", "all"))
+            .put("nextDue", "2026-12-18T09:00:00Z")
+            .put("schedule", JSONObject()
+                .put("revision", 1)
+                .put("timeZone", "Asia/Shanghai")
+                .put("trigger", JSONObject().put("kind", "weekly").put("weekday", 5).put("localTime", "09:00")))
+        val matterJson = JSONObject()
+            .put("id", matterId)
+            .put("revision", 5)
+            .put("goal", "整理年底复盘")
+            .put("template", "reading")
+            .put("evidenceIds", JSONArray().put(goalId))
+        val api = AssistantGoals({ path ->
+            when {
+                path.startsWith("/api/assistant/matters") -> JSONObject().put("items", JSONArray().put(matterJson)).put("nextCursor", JSONObject.NULL)
+                path.startsWith("/api/assistant/routines") -> JSONObject().put("items", JSONArray().put(routineJson)).put("nextCursor", JSONObject.NULL)
+                else -> goals("complete")
+            }
+        }) { path, body ->
+            posts += path to body
+            if (path == "/api/assistant/routines/$routineId") {
+                JSONObject(routineJson.toString()).put("enabled", body.getBoolean("enabled")).put("revision", 4)
+            } else JSONObject()
+        }
+
+        val matters = api.matters()
+        assertEquals("整理年底复盘", matters[matterId]?.goal)
+        assertEquals(WorkspaceTemplate.READING, matters[matterId]?.template)
+        assertEquals(1, matters[matterId]?.evidenceCount)
+
+        val routines = api.routines()
+        assertEquals(1, routines.size)
+        assertTrue(routines.single().enabled)
+        val toggled = api.toggleRoutine(routines.single())
+        assertFalse(toggled.enabled)
+        assertEquals(4L, toggled.revision)
+
+        api.matterCommand(JSONObject().put("type", "pause").put("matterId", matterId).put("expectedRevision", 5))
+        assertEquals("/api/assistant/routines/$routineId", posts[0].first)
+        assertEquals(3L, posts[0].second.getLong("expectedRevision"))
+        assertFalse(posts[0].second.getBoolean("enabled"))
+        assertEquals("/api/assistant/matter-commands", posts[1].first)
+        assertEquals("pause", posts[1].second.getString("type"))
+    }
 }
