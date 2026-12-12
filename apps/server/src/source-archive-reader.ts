@@ -48,6 +48,7 @@ export type SourceArchiveRawAccess={
 /** Archive adapter. A mandatory policy checks source and group before any payload is returned. */
 export class SourceArchiveRawReader implements RawReader {
   private readonly batches=new Map<string,SourceItem[]>();
+  private readonly sourceIds=new Map<string,string>();
   private lastRead?:{ref:string;bytes:Buffer};
   constructor(private readonly store:Store,private readonly archive:SourceArchive,
     private readonly access:SourceArchiveRawAccess) {}
@@ -59,8 +60,12 @@ export class SourceArchiveRawReader implements RawReader {
     try{return this.access.mayReadGroup(sourceId,group)===true;}catch{return false;}
   }
   private sourceId(sourceHash:string):string|undefined {
+    const cached=this.sourceIds.get(sourceHash);
+    if(cached)return cached;
     for(const row of this.store.db.prepare("SELECT source_id FROM items WHERE kind='source_archive_source'").all()){
-      const candidate=String(row.source_id);if(archiveHash(candidate)===sourceHash)return candidate;
+      const candidate=String(row.source_id),hash=archiveHash(candidate);
+      this.sourceIds.set(hash,candidate);
+      if(hash===sourceHash)return candidate;
     }
   }
   async read(ref:RawRef,request:RawReadRequest):Promise<RawReadResult> {

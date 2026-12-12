@@ -53,6 +53,8 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS items_kind_occurred ON items(kind,occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_source_ext ON items(source_id,external_id) WHERE source_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_asset ON items(asset_hash) WHERE asset_hash IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_kind_source ON items(kind,source_id,revision);
+    CREATE INDEX IF NOT EXISTS items_archive_group_heads ON items(source_id,body_text) WHERE kind='source_archive_head';
 
     CREATE TABLE IF NOT EXISTS item_artifacts(
       id TEXT PRIMARY KEY,
