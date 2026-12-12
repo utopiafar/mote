@@ -1,0 +1,261 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, EyeOff, Plus, Receipt, Sparkles, Trash2 } from 'lucide-react';
+import { moteText } from '@mote/shared/i18n';
+import {
+  SPENDING_CATEGORIES,
+  type SpendingAnalyzeResponse,
+  type SpendingCategory,
+  type SpendingLedgerEntry,
+  type SpendingLedgerSummaryResponse,
+} from '@mote/shared/spending-ledger';
+import { errorMessage, type Api } from '../../api';
+import { Loading } from '../../Loading';
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  } catch {
+    return 'Asia/Shanghai';
+  }
+}
+
+function localToday(tz: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const y = parts.find(p => p.type === 'year')?.value ?? '2026';
+  const m = parts.find(p => p.type === 'month')?.value ?? '01';
+  const d = parts.find(p => p.type === 'day')?.value ?? '01';
+  return `${y}-${m}-${d}`;
+}
+
+function shiftDate(dateStr: string, delta: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + delta));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+function categoryLabel(category: SpendingCategory): string {
+  switch (category) {
+    case 'dining': return moteText('餐饮');
+    case 'shopping': return moteText('购物');
+    case 'transport': return moteText('交通');
+    case 'digital': return moteText('数码与软件');
+    case 'entertainment': return moteText('娱乐');
+    case 'groceries': return moteText('日用生鲜');
+    case 'bills': return moteText('账单缴费');
+    case 'travel': return moteText('差旅');
+    case 'health': return moteText('健康医疗');
+    default: return moteText('其他');
+  }
+}
+
+export function SpendingLedgerPage({
+  api,
+  onOpen,
+}: {
+  api: Api;
+  onOpen: (ref: string) => void;
+}) {
+  const tz = useMemo(() => browserTimeZone(), []);
+  const today = useMemo(() => localToday(tz), [tz]);
+  const [from, setFrom] = useState(() => shiftDate(today, -29));
+  const [to, setTo] = useState(today);
+  const [data, setData] = useState<SpendingLedgerSummaryResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const [merchant, setMerchant] = useState('');
+  const [amount, setAmount] = useState('');
+  const [category, setCategory] = useState<SpendingCategory>('dining');
+  const [itemSummary, setItemSummary] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const qs = new URLSearchParams({ from, to, tz });
+      const res = await api.request<SpendingLedgerSummaryResponse>(`/api/plugins/spending-ledger/summary?${qs}`);
+      setData(res);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [api, from, to, tz]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const runAnalyze = async () => {
+    setAnalyzing(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.request<SpendingAnalyzeResponse>('/api/plugins/spending-ledger/analyze', {
+        method: 'POST',
+        body: JSON.stringify({ from, to, timeZone: tz, force: true }),
+      });
+      setNotice(moteText('已完成账单识别'));
+      if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const addManualEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(amount);
+    if (!merchant.trim() || !Number.isFinite(num) || num <= 0) return;
+    setError('');
+    try {
+      await api.request('/api/plugins/spending-ledger/entries', {
+        method: 'POST',
+        body: JSON.stringify({ date: to, merchant: merchant.trim(), amount: num, currency: 'CNY', category, itemSummary: itemSummary.trim() }),
+      });
+      setMerchant('');
+      setAmount('');
+      setItemSummary('');
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const updateStatus = async (entry: SpendingLedgerEntry, status: SpendingLedgerEntry['status']) => {
+    try {
+      await api.request(`/api/plugins/spending-ledger/entries/${encodeURIComponent(entry.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const removeEntry = async (id: string) => {
+    try {
+      await api.request(`/api/plugins/spending-ledger/entries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  return (
+    <div className="page-shell spending-plugin-page">
+      <style>{`
+        .spending-plugin-page { max-width: 1080px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 18px; }
+        .sp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+        .sp-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
+        .sp-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .sp-controls input, .sp-form input, .sp-form select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); color: inherit; }
+        .sp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+        .sp-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); }
+        .sp-card small { color: var(--muted, #64748b); display: block; margin-bottom: 4px; }
+        .sp-card strong { font-size: 20px; }
+        .sp-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .sp-list { display: flex; flex-direction: column; gap: 10px; }
+        .sp-row { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .sp-row.ignored { opacity: 0.55; }
+        .sp-meta { font-size: 12px; color: var(--muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+      `}</style>
+
+      <header className="sp-head">
+        <div>
+          <h1><Receipt size={20} />{moteText('消费账本')}</h1>
+          <small className="muted">{moteText('基于订单页面、支付通知与笔记自动汇总消费流水，支持核对与手动记账')}</small>
+        </div>
+        <div className="sp-controls">
+          <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
+          <span>—</span>
+          <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
+          <button type="button" className="primary-button" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
+            <Sparkles size={15} />{analyzing ? moteText('识别中…') : moteText('AI 识别账单')}
+          </button>
+        </div>
+      </header>
+
+      {error && <div className="banner error">{error}</div>}
+      {notice && <div className="banner">{notice}</div>}
+
+      <form className="sp-card sp-form" onSubmit={e => void addManualEntry(e)}>
+        <input type="text" placeholder={moteText('商户名称')} value={merchant} onChange={e => setMerchant(e.target.value)} required />
+        <input type="number" step="0.01" min="0.01" placeholder={moteText('金额')} value={amount} onChange={e => setAmount(e.target.value)} required style={{ width: 110 }} />
+        <select value={category} onChange={e => setCategory(e.target.value as SpendingCategory)} aria-label={moteText('分类')}>
+          {SPENDING_CATEGORIES.map(c => <option key={c} value={c}>{categoryLabel(c)}</option>)}
+        </select>
+        <input type="text" placeholder={moteText('商品或备注（可选）')} value={itemSummary} onChange={e => setItemSummary(e.target.value)} style={{ flex: 1, minWidth: 160 }} />
+        <button type="submit" className="secondary-button"><Plus size={14} />{moteText('手动记账')}</button>
+      </form>
+
+      {loading && !data ? <Loading /> : data && (
+        <>
+          <section className="sp-cards">
+            {data.totalsByCurrency.length > 0 ? data.totalsByCurrency.map(item => (
+              <div key={item.currency} className="sp-card">
+                <small>{moteText('总支出')} ({item.currency})</small>
+                <strong>{item.currency} {item.total.toFixed(2)}</strong>
+              </div>
+            )) : (
+              <div className="sp-card">
+                <small>{moteText('总支出')}</small>
+                <strong>0.00</strong>
+              </div>
+            )}
+            <div className="sp-card">
+              <small>{moteText('有效笔数')}</small>
+              <strong>{data.entries.filter(e => e.status !== 'ignored').length}</strong>
+            </div>
+            <div className="sp-card">
+              <small>{moteText('最高分类')}</small>
+              <strong>{data.byCategory[0] ? `${categoryLabel(data.byCategory[0].category)} (${data.byCategory[0].total.toFixed(0)})` : '—'}</strong>
+            </div>
+          </section>
+
+          <section className="sp-list">
+            {data.entries.length === 0 ? (
+              <div className="sp-card muted">{moteText('该时间段暂无消费记录。')}</div>
+            ) : data.entries.map(entry => (
+              <article key={entry.id} className={`sp-row${entry.status === 'ignored' ? ' ignored' : ''}`}>
+                <div>
+                  <strong>{entry.merchant}</strong> {entry.itemSummary && <span>· {entry.itemSummary}</span>}
+                  <div className="sp-meta">
+                    <span>{entry.date}</span>
+                    <span>{categoryLabel(entry.category)}</span>
+                    {entry.channel && <span>{entry.channel}</span>}
+                    <span>{entry.status === 'confirmed' ? moteText('已确认') : entry.status === 'ignored' ? moteText('已忽略') : moteText('待核对')}</span>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <strong>{entry.currency} {entry.amount.toFixed(2)}</strong>
+                  {entry.evidenceId && (
+                    <button type="button" className="text-button" onClick={() => onOpen(`capture:${entry.evidenceId}`)}>
+                      {moteText('查看证据')}
+                    </button>
+                  )}
+                  {entry.status !== 'confirmed' && (
+                    <button type="button" className="text-button" aria-label={moteText('确认')} onClick={() => void updateStatus(entry, 'confirmed')}>
+                      <Check size={14} />
+                    </button>
+                  )}
+                  {entry.status !== 'ignored' && (
+                    <button type="button" className="text-button" aria-label={moteText('忽略')} onClick={() => void updateStatus(entry, 'ignored')}>
+                      <EyeOff size={14} />
+                    </button>
+                  )}
+                  <button type="button" className="text-button" aria-label={moteText('移除')} onClick={() => void removeEntry(entry.id)}>
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </article>
+            ))}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

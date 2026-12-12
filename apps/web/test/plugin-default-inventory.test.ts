@@ -16,6 +16,7 @@ const expectedPages = [
   'search', 'ask', 'vault', 'statistics', 'sourceCatalog', 'sources',
   'lark', 'imports', 'activity', 'actions', 'processing', 'extensions', 'usage', 'usageStatistics', 'insights',
   'settings', 'archive', 'connections', 'deviceConnections', 'developer', 'climate-map',
+  'browsing-footprint', 'spending-ledger', 'time-allocation',
 ];
 const expectedCollections = ['materials', 'records', 'segments', 'sources', 'files', 'activity', 'media', 'coding-status'];
 const expectedHomes = ['agent-view'];
