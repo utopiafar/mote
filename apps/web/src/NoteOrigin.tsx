@@ -2,6 +2,7 @@ import type {Api,Capture} from './api';
 import {moteText} from '@mote/shared/i18n';
 import {formatEvidenceRef} from '@mote/shared';
 import {useResource} from './useResource';
+import {useViewActive} from './view-activity';
 import {useEffect,useRef,useState} from 'react';
 import {readOriginTurn,conversationTurnRoute,type OriginTurn} from './plugins/ask/conversation-origin';
 import {AnswerMarkdown} from './plugins/ask/AnswerMarkdown';
@@ -12,11 +13,13 @@ export function NoteOrigin({api,capture,onOpen,onSettled}:{api:Api;capture:Captu
  return <section className="note-origin"><h3>{moteText(origin.kind==='conversation'?'引用原文':'分享内容')}</h3>{origin.kind==='conversation'&&origin.conversationId&&origin.messageIds?.length===1?<ConversationOrigin key={capture.id+origin.conversationId+origin.messageIds[0]} api={api} conversationId={origin.conversationId} turnId={origin.messageIds[0]} text={origin.text??''} onOpen={onOpen} onSettled={onSettled}/>:origin.text&&<pre>{origin.text}</pre>}{origin.app&&<small>{origin.app}</small>}{origin.url&&<p><code>{origin.url}</code></p>}</section>;
 }
 export function ConversationOrigin({api,conversationId,turnId,text,onOpen,onSettled,fallbackText=text}:{api:Api;conversationId:string;turnId:string;text:string;onOpen:(ref:string)=>void;onSettled?:(instance:object)=>void;fallbackText?:string}){
+ const viewActive=useViewActive();
  const [state,setState]=useState<{owner:Api;turn?:OriginTurn;failed?:boolean}>(),[revision,retry]=useState(0);
  const [citationError,setCitationError]=useState(''),pendingCitation=useRef<AbortController|null>(null),instance=useRef({});
  const latest=useRef({api,conversationId,turnId,text,turn:undefined as OriginTurn|undefined,onOpen});
  useEffect(()=>{setCitationError('');return()=>{pendingCitation.current?.abort();pendingCitation.current=null;};},[api,conversationId,turnId,text]);
  useEffect(()=>{
+  if(!viewActive)return;
   const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,reading=false,again=false,hidden=document.hidden;
   setState(undefined);
   function schedule(){clearTimeout(timer);if(!controller.signal.aborted&&!document.hidden)timer=setTimeout(()=>{if(!document.hidden)void read();},5000);}
@@ -30,7 +33,7 @@ export function ConversationOrigin({api,conversationId,turnId,text,onOpen,onSett
   function visibility(){if(hidden===document.hidden)return;hidden=document.hidden;clearTimeout(timer);if(hidden)again=false;else void read();}
   document.addEventListener('visibilitychange',visibility);
   void read();return()=>{controller.abort();clearTimeout(timer);document.removeEventListener('visibilitychange',visibility);};
- },[api,conversationId,turnId,revision]);
+ },[api,conversationId,turnId,revision,viewActive]);
  const current=state?.owner===api?state:undefined,turn=current?.turn;
  useEffect(()=>{if(current)onSettled?.(instance.current);},[current,onSettled]);
  // Only split the preserved snapshot when the exact stable-ID source still matches.

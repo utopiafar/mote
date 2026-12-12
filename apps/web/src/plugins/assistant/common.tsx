@@ -15,7 +15,9 @@ export function assistantHref(kind:'matter'|'routine'|'commitment',id:string,ret
 }
 export function useAssistantRead<T>(api:Api,path:string|null,revision?:unknown){
  // Details never render a prior visit's cached evidence while checking access.
- const read=useResource<T>(api,path,3000,revision,undefined,true);
+ // Navigation revisions, visibility changes, and window focus still refresh immediately.
+ const pollMs=revision!==undefined?15_000:10_000;
+ const read=useResource<T>(api,path,pollMs,revision,undefined,true);
  const validity=useRef({api,path,failed:false});
  if(validity.current.api!==api||validity.current.path!==path)validity.current={api,path,failed:false};
  if(read.error!==undefined)validity.current.failed=true;
@@ -55,7 +57,7 @@ export function ScopePreview({scope}:{scope:QueryScope}){
  </div>;
 }
 export function BackgroundStatus({api}:{api:Api}){
- const read=useResource<{authorization:{state:'on'|'off';excludedSourceIds:string[]}}>(api,'/api/model-authorization',3000);useForegroundResources(api,['/api/model-authorization']);
+ const read=useResource<{authorization:{state:'on'|'off';excludedSourceIds:string[]}}>(api,'/api/model-authorization',15_000);useForegroundResources(api,['/api/model-authorization']);
  return <aside className="assistant-background"><strong>{moteText('后台模型处理')}</strong>
   {read.error!==undefined||!read.data?<ReadState read={read}/>:<><p role="status">{moteText(read.data.authorization.state==='on'?'后台模型已开启':'后台模型已关闭')}</p>
    {read.data.authorization.excludedSourceIds.length>0&&<p>{moteText('部分来源已排除在后台模型处理之外。')}</p>}</>}

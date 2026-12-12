@@ -12,6 +12,7 @@ import {connectionsHref} from '../agent-access/routes';
 import {servicesPath} from './connection-services';
 import {DeveloperAccess} from './DeveloperAccess';
 import { Loading } from '../../Loading';
+import { useViewActive } from '../../view-activity';
 const readAccess=(hash:string)=>new URLSearchParams(hash.split('?')[1]??'').get('connection');
 type Credential = {
     id: string;
@@ -92,6 +93,7 @@ export function Connections({ api, serverUrl, devices, mode = 'chatbot', embedde
     mode?: 'device' | 'chatbot';
     embedded?: boolean;
 }) {
+    const viewActive = useViewActive();
     const [endpoint, setEndpoint] = useState(serverUrl);
     const [label, setLabel] = useState(moteText(mode === 'device' ? '我的新设备' : '我的 AI 助手'));
     const [deviceId, setDeviceId] = useState(() => mode === 'device' ? pairingDeviceId(embedded) : '');
@@ -141,16 +143,25 @@ export function Connections({ api, serverUrl, devices, mode = 'chatbot', embedde
         return () => { mounted.current = false; active.current?.abort(); };
     }, [api, serverUrl, mode, embedded]);
     useEffect(()=>{
-        if(mode!=='chatbot')return;
-        let alive=true;const controller=new AbortController();
+        if(mode!=='chatbot'||!viewActive)return;
+        let alive=true,timer:ReturnType<typeof setTimeout>|undefined,hidden=typeof document!=='undefined'&&document.hidden;
+        const controller=new AbortController();
+        const schedule=()=>{clearTimeout(timer);timer=undefined;if(alive&&!controller.signal.aborted&&!hidden)timer=setTimeout(()=>{timer=undefined;void read();},5000);};
         const read=async()=>{
+            if(!alive||controller.signal.aborted)return;
             try{const result=await api.request<{items:OAuthRequest[]}>('/api/connections/mcp/oauth/requests',{signal:controller.signal});if(alive)setOauthRequests(Array.isArray(result.items)?result.items.filter(item=>item&&typeof item.id==='string'&&typeof item.clientName==='string'&&typeof item.redirectUri==='string'&&typeof item.write==='boolean'&&typeof item.expiresAt==='string'):[]);}
             catch{if(alive)setOauthRequests([]);}
+            finally{schedule();}
         };
+        const onVisibility=()=>{
+            if(typeof document==='undefined'||hidden===document.hidden)return;
+            hidden=document.hidden;clearTimeout(timer);timer=undefined;
+            if(!hidden)void read();
+        };
+        if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisibility);
         void read();
-        const timer=setInterval(()=>{if(!document.hidden)void read();},5000);
-        return ()=>{alive=false;controller.abort();clearInterval(timer);};
-    },[api,mode]);
+        return ()=>{alive=false;controller.abort();clearTimeout(timer);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisibility);};
+    },[api,mode,viewActive]);
     useEffect(() => {
         const configured = (configuration.data?.domains?.find(domain=>domain.id==='server')?.effective as {publicUrl?:unknown}|undefined)?.publicUrl;
         if (typeof configured === 'string' && configured) {
