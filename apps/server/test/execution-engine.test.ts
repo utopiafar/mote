@@ -314,3 +314,35 @@ test('in-memory resource locks serialize cross-pool steps and legacy execution_r
  assert.deepEqual(crossStarted,['engine1','engine2']);assert.equal(second.get(c2)!.state,'succeeded');
  void dir;
 });
+
+test('dependency blocking propagates transitively via jobs_waiting_deps partial index and handles cycles without scanning failed jobs',async t=>{
+ const {store,engine}=await fixture(t);
+ const plan=(store.db.prepare("EXPLAIN QUERY PLAN SELECT id,depends_on FROM jobs WHERE state='waiting' AND depends_on!='[]'").all() as Array<{detail:string}>).map(r=>r.detail);
+ assert.ok(plan.some(d=>d.includes('jobs_waiting_deps')),plan.join('; '));
+
+ const ran:string[]=[];
+ engine.register({kind:'dep.step',pool:'dep-pool',concurrency:()=>1,validate:()=>true,execute:async step=>{ran.push(step.id);return null;},commit:()=>{}});
+
+ const failedParent=engine.enqueue('op-fail','dep.step',{},{id:'dep-failed-parent'});
+ store.db.prepare("UPDATE jobs SET state='failed',error='boom' WHERE id=?").run(failedParent);
+ const mid=engine.enqueue('op-fail','dep.step',{},{id:'dep-mid',dependencies:[failedParent]});
+ const leaf=engine.enqueue('op-fail','dep.step',{},{id:'dep-leaf',dependencies:[mid]});
+ const cycA=engine.enqueue('op-cyc','dep.step',{},{id:'dep-cyc-a',dependencies:['dep-cyc-b']});
+ const cycB=engine.enqueue('op-cyc','dep.step',{},{id:'dep-cyc-b',dependencies:[cycA]});
+ const okStep=engine.enqueue('op-ok','dep.step',{},{id:'dep-ok'});
+
+ await engine.drain([okStep]);
+ assert.equal(engine.get(mid)!.state,'blocked');
+ assert.equal(engine.get(mid)!.error,'dependency_failed');
+ assert.equal(engine.get(leaf)!.state,'blocked');
+ assert.equal(engine.get(leaf)!.error,'dependency_failed');
+ assert.equal(engine.get(cycA)!.state,'waiting','isolated waiting cycle without failed parent stays waiting');
+ assert.equal(engine.get(cycB)!.state,'waiting');
+ assert.equal(engine.get(okStep)!.state,'succeeded');
+ assert.deepEqual(ran,[okStep]);
+
+ store.db.prepare("UPDATE jobs SET depends_on=? WHERE id=?").run(JSON.stringify([cycB,failedParent]),cycA);
+ await engine.tick();
+ assert.equal(engine.get(cycA)!.state,'blocked');
+ assert.equal(engine.get(cycB)!.state,'blocked');
+});
