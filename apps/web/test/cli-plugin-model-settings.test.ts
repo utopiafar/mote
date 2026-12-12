@@ -117,6 +117,9 @@ test('ModelSettingsEditor lists enabled CLI plugins and renders friendly quick m
   // HTTP API key section must be hidden for local CLI plugin.
   assert.equal(d.querySelector('select[aria-label="API key 操作"]'), null);
   assert.equal(d.querySelector<HTMLInputElement>('input[aria-label="模型名称"]')!.value, 'efficient');
+  const pluginSettingsLink = Array.from(d.querySelectorAll<HTMLAnchorElement>('a')).find(a => a.textContent?.includes('配置插件并发与参数'));
+  assert.ok(pluginSettingsLink, 'should render direct link to CLI plugin concurrency settings');
+  assert.match(pluginSettingsLink.getAttribute('href') ?? '', /tab=installed&package=mote\.official\.qoder-cli/);
 
   // Wait for debounced catalog probe to populate friendly quick model picker.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });

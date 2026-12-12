@@ -2,8 +2,9 @@ import {actionPluginCapabilitySchema,type ActionPluginProvider,type CentralConne
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
-import type {PluginBuildView,PluginCenterView,PluginInstanceView,PluginPackageView,PluginCapability} from '@mote/shared';
+import type {PluginBuildView,PluginCenterView,PluginConfigurationField,PluginInstanceView,PluginPackageView,PluginCapability} from '@mote/shared';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {GitHubPluginReleases,type PluginManifest,type ResolvedPluginRelease} from './plugin-release.js';
 import {memoryControlCommandSchema} from './memory-automation.js';
@@ -17,7 +18,7 @@ import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext
 import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
 import {assertServicePackageSupported,cliDriverFromModule,connectorFromModule,isAgentRuntimeCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,outboundExportFromModule,processingPluginFromModule,servicePackageSurfaces,unsupportedServiceContributions,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
-import type {PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
+import {MAX_CLI_CONCURRENCY,type PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import type {ProcessingPluginHost} from './plugins/processing-plugin-host.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import type {ConnectorActivation} from './connectors/types.js';
@@ -164,7 +165,7 @@ export class PluginCenter {
   view():PluginCenterView{
     const records=this.buildRecords(),instances=records.filter(record=>record.kind==='instance'&&!record.retired).map(record=>this.instanceView(record.instance!.view.id)),
       packages=records.filter(record=>record.kind==='package'&&!record.retired).map(record=>record.package!);
-    return {revision:this.revision(),installation:{supported:true,runtime:'service',restartRequired:false},packages:packages.map(pkg=>({...pkg.view,configurationSchema:pkg.manifest.configuration,instanceIds:instances.filter(instance=>instance.packageId===pkg.view.id).map(instance=>instance.id),allowedActions:pkg.view.state==='installed'?['configure',...(!instances.some(instance=>instance.packageId===pkg.view.id&&(instance.desired||this.references(instance.id).length))?['uninstall' as const]:[])]:pkg.view.state==='failed'?['uninstall']:[]})),instances,builds:this.buildViews(),catalog:officialPluginCatalog(),sourceContributions:this.sourceContributions(packages,instances)};
+    return {revision:this.revision(),installation:{supported:true,runtime:'service',restartRequired:false},packages:packages.map(pkg=>({...pkg.view,configurationSchema:this.normalizedConfigurationSchema(pkg),instanceIds:instances.filter(instance=>instance.packageId===pkg.view.id).map(instance=>instance.id),allowedActions:pkg.view.state==='installed'?['configure',...(!instances.some(instance=>instance.packageId===pkg.view.id&&(instance.desired||this.references(instance.id).length))?['uninstall' as const]:[])]:pkg.view.state==='failed'?['uninstall']:[]})),instances,builds:this.buildViews(),catalog:officialPluginCatalog(),sourceContributions:this.sourceContributions(packages,instances)};
   }
   hostCapabilities(){return {
     connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
@@ -220,9 +221,32 @@ export class PluginCenter {
     this.saveInstance(instance);
     return true;
   }
+  private isCliRuntimeManifest(manifest:PluginManifest):boolean {
+    const surfaces=servicePackageSurfaces(manifest);
+    return manifest.runtime==='service'&&surfaces.agent&&!surfaces.ingress&&!surfaces.processing&&manifest.capabilities.some(isAgentRuntimeCapability);
+  }
+  private normalizedConfigurationSchema(pkg:StoredPackage):PluginConfigurationField[]{
+    const isCli=this.isCliRuntimeManifest(pkg.manifest);
+    return pkg.manifest.configuration.map(field=>{
+      if(!isCli||field.id!=='maxConcurrency'||field.type!=='number')return {...field};
+      const description=field.description?field.description.replace(/1[–-]4/g,`1–${MAX_CLI_CONCURRENCY}`):undefined;
+      return {...field,...(description!==undefined?{description}:{}),min:1,max:MAX_CLI_CONCURRENCY,step:1};
+    });
+  }
+  private nonConcurrencyConfiguration(configuration:Record<string,string|number|boolean>):Record<string,string|number|boolean>{
+    const normalized:Record<string,string|number|boolean>={};
+    for(const [key,value] of Object.entries(configuration)){
+      if(key==='maxConcurrency'||value==='')continue;
+      normalized[key]=value;
+    }
+    return normalized;
+  }
   instanceView(id:string):PluginInstanceView{const record=this.instanceBuild(id),instance=this.instance(id),{view,stepId}=instance,references=this.references(id),pending=stepId&&['waiting','running'].includes(this.executor.get(stepId)?.state??'');
-    if(!record||record.retired)return {...view,desired:false,observed:'disabled',issues:references,allowedActions:[]};
-    return {...view,issues:[...view.issues,...references],allowedActions:pending?[]:[...(!view.desired&&!references.length?['configure' as const,'check' as const]:[]),...(view.desired?['disable' as const]:!view.issues.length&&this.instanceChecked(instance)?['enable' as const]:[])]};
+    const pkg=this.packageBuild(view.packageId)?.package;
+    const schema=pkg?this.normalizedConfigurationSchema(pkg):view.configurationSchema;
+    if(!record||record.retired)return {...view,configurationSchema:schema,desired:false,observed:'disabled',issues:references,allowedActions:[]};
+    const liveCli=Boolean(pkg&&view.desired&&view.observed==='ready'&&!references.length&&this.isCliRuntimeManifest(pkg.manifest));
+    return {...view,configurationSchema:schema,issues:[...view.issues,...references],allowedActions:pending?[]:[...((!view.desired&&!references.length)||liveCli?['configure' as const]:[]),...(!view.desired&&!references.length?['check' as const]:[]),...(view.desired?['disable' as const]:!view.issues.length&&this.instanceChecked(instance)?['enable' as const]:[])]};
   }
   /** Only installed, checked, enabled instances and built-in cloud connectors
    * with an explicit write scope supply execution declarations. */
@@ -271,9 +295,11 @@ export class PluginCenter {
   }
   private secretValue(value:string){return (this.resolveSecretReference??resolvePluginSecretReference)(value);}
   private validateConfiguration(manifest:PluginManifest,configuration:Record<string,string|number|boolean>,complete=false){
+    const isCli=this.isCliRuntimeManifest(manifest);
     if(Object.keys(configuration).some(key=>!manifest.configuration.some(field=>field.id===key)))throw new StoreError('Unknown plugin configuration field');
     for(const field of manifest.configuration){const value=configuration[field.id];if(value===undefined||value===''){if(complete&&field.required)throw new StoreError('A required plugin configuration value is missing');continue;}
       if(field.type==='number'?typeof value!=='number':field.type==='boolean'?typeof value!=='boolean':typeof value!=='string')throw new StoreError('Invalid plugin configuration value');
+      if(isCli&&field.id==='maxConcurrency'&&field.type==='number'&&(typeof value!=='number'||!Number.isInteger(value)||value<1||value>MAX_CLI_CONCURRENCY))throw new StoreError(`Max concurrency must be an integer between 1 and ${MAX_CLI_CONCURRENCY}`,422);
       if(field.type==='select'&&!field.options?.some(option=>option.value===value))throw new StoreError('Invalid plugin configuration option');
       if(field.type==='model-profile'&&!this.configurationAllowed?.(field,value))throw new StoreError('The referenced model profile or secret is unavailable');
       if(field.type==='secret-reference'&&!this.configurationAllowed?.(field,value)&&!(manifest.runtime==='service'&&this.secretValue(String(value))!==undefined))throw new StoreError('The referenced model profile or secret is unavailable');
@@ -293,17 +319,37 @@ export class PluginCenter {
     }
     return {configuration,secrets};
   }
-  configure(id:string|undefined,raw:unknown){const input=instanceSchema.extend({packageId:z.string().min(1).optional()}).parse(raw);if(!id&&!input.packageId)throw new StoreError('Choose an installed plugin package');let resultId=id;
+  configure(id:string|undefined,raw:unknown){const input=instanceSchema.extend({packageId:z.string().min(1).optional()}).parse(raw);if(!id&&!input.packageId)throw new StoreError('Choose an installed plugin package');let resultId=id,serviceLifecycle:'hot-cli'|'deactivate'|undefined;
     const applied=this.command(id?'configure:'+id:'create',input,()=>id?this.instance(id).view.revision:this.revision(),()=>{
       if(id&&(!this.instanceBuild(id)||this.instanceBuild(id)!.retired))throw new StoreError('Plugin instance is uninstalled',409);
       const existing=id?this.instance(id):undefined,packageId=existing?.view.packageId??input.packageId!;if(!this.packageBuild(packageId)||this.packageBuild(packageId)!.retired)throw new StoreError('Plugin package is uninstalled',409);const pkg=this.package(packageId);if(pkg.view.state!=='installed')throw new StoreError('Wait for plugin installation to complete',409);
-      if(existing&&(existing.view.desired||this.references(id!).length))throw new StoreError('Disable and migrate the instance before configuring it',409);
-      this.validateConfiguration(pkg.manifest,input.configuration);resultId=id??input.operationId;
+      const liveCli=Boolean(existing&&existing.view.desired&&existing.view.observed==='ready'&&!this.references(id!).length&&this.isCliRuntimeManifest(pkg.manifest));
+      if(existing&&((existing.view.desired&&!liveCli)||this.references(id!).length))throw new StoreError('Disable and migrate the instance before configuring it',409);
+      const sameCliTarget=Boolean(liveCli&&existing&&input.scope===existing.view.scope&&isDeepStrictEqual(this.nonConcurrencyConfiguration(existing.view.configuration),this.nonConcurrencyConfiguration(input.configuration)));
+      this.validateConfiguration(pkg.manifest,input.configuration,sameCliTarget);resultId=id??input.operationId;
+      const sanitizedInput=Object.fromEntries(Object.entries(input.configuration).filter(([,value])=>value!==''));
+      const configuration=Object.fromEntries(Object.entries(sanitizedInput).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type!=='secret-reference'));
+      const persistedConfiguration={...configuration,...Object.fromEntries(Object.entries(sanitizedInput).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type==='secret-reference'))};
+      const secretStatus=Object.fromEntries(pkg.manifest.configuration.filter(field=>field.type==='secret-reference').map(field=>[field.id,Boolean(sanitizedInput[field.id])]));
+      const configurationSchema=this.normalizedConfigurationSchema(pkg);
+      if(sameCliTarget&&existing){
+        this.saveInstance({configurationId:input.operationId,view:{id:resultId!,packageId:pkg.view.id,name:input.name,scope:input.scope,revision:existing.view.revision+1,configurationSchema,configuration:persistedConfiguration,secretStatus,capabilities:existing.view.capabilities,desired:true,observed:'ready',issues:[],allowedActions:[]}});
+        serviceLifecycle='hot-cli';
+        return;
+      }
       const capabilities:PluginCapability[]=pkg.manifest.capabilities.map(capability=>({id:capability,state:'unknown',reason:'Requires a capability check'}));
-      const configuration=Object.fromEntries(Object.entries(input.configuration).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type!=='secret-reference'));
       // Only opaque references are persisted, never plaintext credentials.
-      this.saveInstance({configurationId:input.operationId,view:{id:resultId!,packageId:pkg.view.id,name:input.name,scope:input.scope,revision:(existing?.view.revision??0)+1,configurationSchema:pkg.manifest.configuration,configuration:{...configuration,...Object.fromEntries(Object.entries(input.configuration).filter(([key])=>pkg.manifest.configuration.find(field=>field.id===key)?.type==='secret-reference'))},secretStatus:Object.fromEntries(pkg.manifest.configuration.filter(field=>field.type==='secret-reference').map(field=>[field.id,Boolean(input.configuration[field.id])])),capabilities,desired:false,observed:'configured',issues:[],allowedActions:[]}});
-    });return this.instanceView(resultId??input.operationId);
+      this.saveInstance({configurationId:input.operationId,view:{id:resultId!,packageId:pkg.view.id,name:input.name,scope:input.scope,revision:(existing?.view.revision??0)+1,configurationSchema,configuration:persistedConfiguration,secretStatus,capabilities,desired:false,observed:'configured',issues:[],allowedActions:[]}});
+      if(liveCli){
+        this.admissionChanged?.(resultId!,false);
+        serviceLifecycle='deactivate';
+      }
+    });
+    if(applied&&resultId){
+      if(serviceLifecycle==='hot-cli')void this.hotUpdateCliRuntimeInstance(resultId).catch(()=>{});
+      else if(serviceLifecycle==='deactivate')void this.deactivateServiceInstance(resultId).catch(()=>{});
+    }
+    return this.instanceView(resultId??input.operationId);
   }
   action(id:string,kind:'check'|'enable'|'disable',raw:unknown){const input=memoryControlCommandSchema.parse(raw);
     let retired:string[]=[],serviceLifecycle:'activate'|'deactivate'|undefined;
@@ -615,6 +661,20 @@ export class PluginCenter {
     }
     if(retired.length)this.notifyRetiredInstances(retired);
   }
+  private hotUpdateCliRuntimeInstance(instanceId:string){
+    return this.queueServiceLifecycle(instanceId,async()=>{
+      if(!this.accepting||!this.cliRuntimeHost||this.instanceBuild(instanceId)?.retired)return;
+      const current=this.instance(instanceId);
+      if(!current.view.desired||current.view.observed!=='ready')return;
+      const pkg=this.packageForInstance(instanceId);
+      if(!this.isCliRuntimeManifest(pkg.manifest))return;
+      assertServicePackageSupported(pkg.manifest);
+      this.releases.verifyInstalled(pkg.directory!,pkg.view.source.digest,pkg.manifest);
+      const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
+      const driver=cliDriverFromModule(module);
+      await this.cliRuntimeHost.activate(instanceId,{packageId:pkg.view.id,name:current.view.name||pkg.manifest.name,driver,configuration:{...current.view.configuration}});
+    });
+  }
   private deactivateServiceInstance(instanceId:string){
     this.fenceProcessing(instanceId);
     return this.queueServiceLifecycle(instanceId,()=>this.stopServiceInstance(instanceId));
@@ -685,7 +745,7 @@ export class PluginCenter {
       observed,blockers:native&&record.observed==='active'&&!live?['activation_unavailable']:record.blockers,operationId:record.operationId,active,
       restartRequired:record.observed==='restart_required',version:record.version??pkg?.manifest.version??this.builds.get(record.packageId+'@'+(record.version??'1.0.0'))?.version??'',
       name:instance?.name??pkg?.manifest.name??id,runtime:worker?(pkg?.manifest.runtime??'worker'):'host',source:pkg?.view.source??null,
-      configuration:instance?.configuration??{},configurationSchema:instance?.configurationSchema??pkg?.manifest.configuration??[],
+      configuration:instance?.configuration??{},configurationSchema:pkg?this.normalizedConfigurationSchema(pkg):(instance?.configurationSchema??[]),
       capabilities:instance?.capabilities??[],issues:instance?.issues??record.blockers,allowedActions:instance?.allowedActions??[],package:record.kind==='package'};
   }
   buildViews(){return this.control.builds().map(value=>this.unifiedBuildView(value,value.id));}

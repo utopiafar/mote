@@ -3282,5 +3282,9 @@
   "试听后填写名称。": "Enter names after listening.",
   "同步识别其他录音同名声纹": "Apply to matching voiceprints across recordings",
   "手动精修": "Manual refine",
-  "移除热词": "Remove"
+  "移除热词": "Remove",
+  "配置插件并发与参数": "Configure plugin concurrency & settings",
+  "最大并发数": "Max concurrency",
+  "仅修改名称或最大并发数将立即生效，不打断运行中的任务；若更改路径或配置目录，保存后需重新核验并启用。": "Changing only the name or max concurrency takes effect immediately without interrupting running tasks; changing the executable path or config directory requires re-checking and re-enabling after saving.",
+  "配置已保存。": "Configuration saved."
 }
