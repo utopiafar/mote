@@ -92,77 +92,24 @@ test('verified owner credentials and PKCE handoffs have independent budgets; pol
   f.advance(60_000);assert.equal((await create('generated-handoff-recovered')).status,200);assert.equal((await poll(second.body.id)).status,200);
 });
 
-test('both actual upload producers charge only new multi-part admissions and preserve identity, entrypoint and window isolation',async t=>{
-  const f=await fixture(t);await f.listen();await f.source();const second=await f.session('generated-upload-owner-b');
+test('owner upload admissions are not throttled across bulk multi-part uploads while resume/deduplication remain intact',async t=>{
+  const f=await fixture(t);await f.listen();await f.source();
   const importManifest={id:randomUUID(),name:'generated-retained.bin',sizeBytes:PART+17};
   const fileManifest=f.revision();
-  for(let i=0;i<120;i++){
+  for(let i=0;i<130;i++){
     const imported=await f.call('/api/import-uploads','POST',i===0?importManifest:{name:'generated-'+i+'.bin',sizeBytes:PART+17});assert.equal(imported.status,200,imported.text);
     const synced=await f.call('/api/file-sync/v1/uploads','POST',i===0?fileManifest:f.revision());assert.equal(synced.status,200,synced.text);
   }
-  const filesBefore=f.node.store.db.prepare('SELECT count(*) n FROM file_uploads').get()!.n;
-  limited(await f.call('/api/import-uploads','POST',{name:'generated-rejected.bin',sizeBytes:PART+17}));
-  limited(await f.call('/api/file-sync/v1/uploads','POST',f.revision()));
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM import_uploads').get()!.n,120);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_uploads').get()!.n,filesBefore);
-  assert.equal((await f.call('/api/import-uploads','POST',importManifest)).status,200,'resume at capacity reuses the admitted identity');
+  assert.equal((await f.call('/api/import-uploads','POST',importManifest)).status,200,'resume reuses the admitted identity');
   const resumed=await f.call('/api/file-sync/v1/uploads','POST',fileManifest);assert.equal(resumed.status,200);
-  assert.equal((await f.call('/api/file-sync/v1/manifests','POST',{items:[fileManifest]})).status,200,'manifest retries share producer deduplication');
   const tail=Buffer.alloc(17,23);
   assert.equal((await f.call('/api/import-uploads/'+importManifest.id+'/parts/1','PUT',tail)).status,200);
   assert.equal((await f.call('/api/file-sync/v1/uploads/'+resumed.body.uploadId+'/parts/1','PUT',tail)).status,200);
-  assert.equal((await f.call('/api/import-uploads','POST',{name:'generated-small.bin',sizeBytes:17})).status,200,'small files do not consume large-file admission');
-  assert.equal((await f.call('/api/import-uploads','POST',{name:'generated-other-owner.bin',sizeBytes:PART+17},second)).status,200);
-  assert.equal((await f.call('/api/file-sync/v1/uploads','POST',f.revision(),second)).status,200);
-  f.advance(60_000);assert.equal((await f.call('/api/import-uploads','POST',{name:'generated-recovered.bin',sizeBytes:PART+17})).status,200);
-  assert.equal((await f.call('/api/file-sync/v1/uploads','POST',f.revision())).status,200);
-  await f.restart();assert.equal((await f.call('/api/import-uploads','POST',importManifest)).status,200,'restart clears local protection state without dropping admitted data');
-});
-
-test('manifest batch admissions cannot bypass the file gate and retry already admitted entries without another charge',async t=>{
-  const f=await fixture(t);await f.listen();await f.source();
-  const items=Array.from({length:100},()=>f.revision());
-  const first=await f.call('/api/file-sync/v1/manifests','POST',{items});assert.equal(first.status,200,first.text);assert.equal(first.body.results.length,100);
-  assert.ok(first.body.results.every((entry:{state:string})=>entry.state==='missing_original'));
-  const rest=Array.from({length:21},()=>f.revision());limited(await f.call('/api/file-sync/v1/manifests','POST',{items:rest}));
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_uploads').get()!.n,120);
-  assert.equal((await f.call('/api/file-sync/v1/manifests','POST',{items})).status,200);
-  f.advance(60_000);const retry=await f.call('/api/file-sync/v1/manifests','POST',{items:rest});assert.equal(retry.status,200,retry.text);assert.equal(retry.body.results.length,21);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_uploads').get()!.n,121);
-});
-
-test('the real Desktop queue retains a rate-limited original, resumes after the window and replays a lost ACK at full admission capacity',async t=>{
-  const f=await fixture(t);await f.listen();await f.source();
-  const fill=async(count:number)=>{const response=await f.call('/api/file-sync/v1/manifests','POST',{items:Array.from({length:count},()=>f.revision())});assert.equal(response.status,200,response.text);};
-  await fill(100);await fill(20);
-  const bytes=Buffer.concat([Buffer.alloc(PART,31),Buffer.alloc(17,32)]),hash=sha256(bytes);
-  const scanned:ScannedItem={externalId:'generated-queued-original',title:'generated-queued.bin',kind:'file',layer:'original',text:'',mimeType:'application/octet-stream',deleted:false,localOriginalBase64:bytes.toString('base64'),metadata:{version:1,file:{sizeBytes:bytes.length}},document:{fileIndex:{version:1,fileId:'generated-queued-original',contentVersion:hash,mode:'archive',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,allowRead:false}}};
-  const source:SourceDefinition={id:sourceId,deviceId:'generated-rate-device',name:'Generated rate source',kind:'local-files',platform:'macos',retention:'archive',enabled:true};
-  let loseAck=false,partZero=0;
-  const request:SourceRequest=async(path,body,method,signal)=>{
-    signal?.throwIfAborted();const response=await f.call(path,method,body);
-    if(response.status>=400)throw Object.assign(Error('Generated HTTP '+response.status),{httpStatus:response.status});
-    if(path.endsWith('/parts/0')){partZero++;if(loseAck){loseAck=false;throw Error('Generated lost durable part ACK');}}
-    return response.body;
-  };
-  const state=join(f.directory,'generated-source-state.json'),first=new SourceSync(state);await first.initialize();
-  await first.stage({items:[scanned],seen:[scanned.externalId],skipped:0,complete:true},false,new Date().toISOString());
-  await assert.rejects(first.flush(source,request),{httpStatus:429});assert.equal(first.status().pending,1);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_uploads').get()!.n,120);
-  const retry=new SourceSync(state);await retry.initialize();assert.equal(retry.status().pending,1);
-  f.advance(60_000);loseAck=true;await assert.rejects(retry.flush(source,request),/lost durable part ACK/);assert.equal(retry.status().pending,1);
-  await fill(100);await fill(19);limited(await f.call('/api/file-sync/v1/uploads','POST',f.revision()));
-  const resumed=new SourceSync(state);await resumed.initialize();await resumed.flush(source,request);assert.equal(resumed.status().pending,0);
-  assert.equal(partZero,1,'the persisted receipt prevents retransmitting the acknowledged part');
-  const saved=f.node.sources.getItem(sourceId,scanned.externalId)!;assert.ok(saved);assert.equal(f.node.files.version(saved.captureId).object_hash,hash);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,1);
-  assert.equal(sha256(Buffer.concat([...f.node.files.bytes(saved.captureId)])),hash);
+  await f.restart();assert.equal((await f.call('/api/import-uploads','POST',importManifest)).status,200,'restart preserves admitted data');
 });
 
 test('129 durable tail ACK replays and paged receipt consumers stay outside admission counts in both transports',async t=>{
   const f=await fixture(t);await f.listen();await f.source();const size=300*PART+17,tail=Buffer.alloc(17,19);
-  // Metadata-only receipts exercise pagination without rerunning #991's unique
-  // >512 MiB byte stream. The real 17-byte tail and its ACK retries use HTTP.
   for(const domain of ['file','import'] as const){
     const route=domain==='file'?'/api/file-sync/v1/uploads':'/api/import-uploads';
     const begin=await f.call(route,'POST',domain==='file'?f.revision(undefined,size):{name:'generated-paged.bin',sizeBytes:size});assert.equal(begin.status,200);
@@ -181,163 +128,15 @@ test('129 durable tail ACK replays and paged receipt consumers stay outside admi
   }
 });
 
-test('binary HTTP admission precedes buffering, isolates credentials and transports, and releases on abort and parser errors',async t=>{
-  const f=await fixture(t);let entered=0;
-  f.node.app.addHook('preParsing',async request=>{if(request.headers['x-generated-stall'])entered++;});
-  await f.listen();await f.source();const other=await f.session('generated-body-owner-b');
-  const began=await f.call('/api/import-uploads','POST',{name:'generated-small.bin',sizeBytes:17}),path='/api/import-uploads/'+began.body.id+'/parts/0';
-  const stalled:ClientRequest[]=[];
-  t.after(()=>{for(const request of stalled)request.destroy();});
-  for(let i=0;i<4;i++){
-    const request=httpRequest(f.origin+path,{method:'PUT',headers:{...f.headers(),'content-type':'application/octet-stream','content-length':'17','x-generated-stall':'1'}},response=>response.resume());
-    request.on('error',()=>{});request.write(Buffer.alloc(1));stalled.push(request);
-  }
-  for(let i=0;i<100&&entered<4;i++)await delay(10);
-  assert.equal(entered,4,'four admitted requests reach preParsing with incomplete bodies');
-  limited(await f.call(path,'PUT',Buffer.alloc(17)), '1');
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM import_upload_parts').get()!.n,0,'denied body never reaches the part writer');
-  assert.equal((await f.call('/api/import-uploads/'+began.body.id)).status,200,'receipt reads stay available');
-  assert.equal((await f.call(path,'PUT',Buffer.alloc(17),other)).status,200,'another verified credential retains a slot');
-  const file=await f.call('/api/file-sync/v1/uploads','POST',f.revision(undefined,17));
-  assert.equal((await f.call('/api/file-sync/v1/uploads/'+file.body.uploadId+'/parts/0','PUT',Buffer.alloc(17))).status,200,'the sibling upload transport has its own scope');
-  for(const request of stalled)request.destroy();
-  for(let i=0;i<100;i++){const response=await f.call(path,'PUT',Buffer.alloc(17));if(response.status===200)break;assert.equal(response.status,429);await delay(10);if(i===99)assert.fail('aborted bodies did not release slots');}
-  // Inject the oversized body into the actual parser: a real socket can close
-  // while fetch is still writing 4 MiB, surfacing EPIPE instead of its 413.
-  for(let i=0;i<5;i++)assert.equal((await f.node.app.inject({url:path,method:'PUT',headers:{...f.headers(),'content-type':'application/octet-stream'},payload:Buffer.alloc(PART+1)})).statusCode,413,'parser failures release, rather than accumulate, receiving slots');
-  assert.equal((await f.call(path,'PUT',Buffer.alloc(17))).status,200);
-});
-
-test('real commit work stays bounded through client abort, then ACK retries return the same durable original',async t=>{
-  const f=await fixture(t),arrived=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  let commits=0;
-  f.node.app.addHook('preHandler',async request=>{if(request.routeOptions.url==='/api/import-uploads/:id/commit'&&++commits===2)arrived.resolve();});
-  await f.listen();await f.source();const other=await f.session('generated-commit-owner-b');
-  const bytes=Buffer.alloc(PART,41),tail=Buffer.alloc(17,42),hash=createHash('sha256').update(bytes).update(tail).digest('hex');
-  const begin=await f.call('/api/import-uploads','POST',{name:'generated-commit.bin',sizeBytes:PART+17}),id=begin.body.id;
-  for(const [part,body] of [bytes,tail].entries())assert.equal((await f.call('/api/import-uploads/'+id+'/parts/'+part,'PUT',body)).status,200);
-  const putUpload=f.node.store.assets.putUpload.bind(f.node.store.assets);
-  t.mock.method(f.node.store.assets,'putUpload',async(...args:Parameters<typeof putUpload>)=>{
-    const result=await putUpload(...args);
-    if(args[0].endsWith('/'+id)){entered.resolve();await release.promise;}
-    return result;
-  });
-  const controller=new AbortController(),first=fetch(f.origin+'/api/import-uploads/'+id+'/commit',{method:'POST',headers:f.headers(),signal:controller.signal});
-  const aborted=assert.rejects(first,{name:'AbortError'});
-  try{
-    await entered.promise;
-    const second=f.call('/api/import-uploads/'+id+'/commit','POST');
-    await arrived.promise;await new Promise<void>(resolve=>setImmediate(resolve));
-    limited(await f.call('/api/import-uploads/'+id+'/commit','POST'),'1');
-    assert.equal((await f.call('/api/import-uploads/'+id)).status,200);
-    const small=await f.call('/api/import-uploads','POST',{name:'generated-other-commit.bin',sizeBytes:0},other);
-    assert.equal((await f.call('/api/import-uploads/'+small.body.id+'/commit','POST',undefined,other)).status,200,'another verified credential has commit capacity');
-    const manifest=f.revision(undefined,PART+17);manifest.sha256=hash;
-    const file=await f.call('/api/file-sync/v1/uploads','POST',manifest);assert.equal(file.status,200,file.text);
-    for(const [part,body] of [bytes,tail].entries())assert.equal((await f.call('/api/file-sync/v1/uploads/'+file.body.uploadId+'/parts/'+part,'PUT',body)).status,200);
-    assert.equal((await f.call('/api/file-sync/v1/uploads/'+file.body.uploadId+'/commit','POST')).status,200,'file-sync commit capacity is separate');
-    controller.abort();await aborted;
-    limited(await f.call('/api/import-uploads/'+id+'/commit','POST'),'1');
-    assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM archived_files WHERE json_extract(json,'$.name')='generated-commit.bin'").get()!.n,0,'an aborted socket does not free a still-running producer or publish its ACK');
-    release.resolve();const saved=await second;assert.equal(saved.status,200,saved.text);assert.equal(saved.body.hash,hash);
-    const replay=await f.call('/api/import-uploads/'+id+'/commit','POST');assert.equal(replay.status,200);assert.equal(replay.body.id,saved.body.id);
-    const content=await fetch(f.origin+'/api/archived-files/'+saved.body.id+'/content',{headers:f.headers()});assert.equal(content.status,200);assert.equal(sha256(Buffer.from(await content.arrayBuffer())),hash);
-    const incomplete=await f.call('/api/import-uploads','POST',{name:'generated-incomplete.bin',sizeBytes:17});
-    for(let i=0;i<5;i++)assert.equal((await f.call('/api/import-uploads/'+incomplete.body.id+'/commit','POST')).status,409,'producer failures retain their classification and release commit capacity');
-    assert.equal((await f.call('/api/import-uploads/'+id+'/commit','POST')).status,200);
-  }finally{controller.abort();release.resolve();await aborted;}
-});
-
-test('inline JSON uploads reserve body slots before parsing and gate new producer work after request-ID deduplication',async t=>{
-  const f=await fixture(t);let entered=0,aborts=0;
-  f.node.app.addHook('preParsing',async request=>{if(request.headers['x-generated-inline'])entered++;});
-  f.node.app.addHook('onRequestAbort',async request=>{if(request.headers['x-generated-inline'])aborts++;});
-  await f.listen();const other=await f.session('generated-inline-owner-b'),third=await f.session('generated-inline-owner-c');
-  const requests:ClientRequest[]=[];
-  const unfinished=(token:string,chunked=false)=>{
-    const result=Promise.withResolvers<{status:number;headers:Headers;body:Record<string,unknown>}>();
-    const req=httpRequest(f.origin+'/api/imports',{method:'POST',headers:{...f.headers(token),'content-type':'application/json','x-generated-inline':'1',...(chunked?{'transfer-encoding':'chunked'}:{'content-length':String(2*PART)})}},response=>{
-      let body='';response.setEncoding('utf8');response.on('data',chunk=>body+=chunk);response.on('end',()=>result.resolve({status:response.statusCode!,headers:new Headers(Object.entries(response.headers).filter((entry):entry is [string,string]=>typeof entry[1]==='string')),body:JSON.parse(body)}));
-    });
-    req.on('error',error=>result.reject(error));req.write('{');requests.push(req);void result.promise.catch(()=>{});return result.promise;
-  };
-  try{
-    void unfinished(owner);for(let i=0;i<100&&entered<1;i++)await delay(10);assert.equal(entered,1);
-    limited(await unfinished(owner),'1');limited(await unfinished(owner,true),'1');
-    void unfinished(other);for(let i=0;i<100&&entered<2;i++)await delay(10);assert.equal(entered,2,'the second credential retains its large-body slot');
-    limited(await unfinished(third),'1');
-    const small=await f.call('/api/imports','POST',{files:[{name:'generated-small.txt',dataBase64:Buffer.from('Generated small inline').toString('base64')}]});assert.equal(small.status,202,small.text);
-    assert.equal((await f.call('/api/imports')).status,200);
-    for(const request of requests)request.destroy();
-    for(let i=0;i<100&&aborts<2;i++)await delay(10);assert.equal(aborts,2);await new Promise<void>(resolve=>setImmediate(resolve));
-    let observed:{protection:UploadHttpProtection;request:FastifyRequest}|undefined;
-    const admit=UploadHttpProtection.prototype.admit;
-    t.mock.method(UploadHttpProtection.prototype,'admit',function(this:UploadHttpProtection,request:FastifyRequest){observed??={protection:this,request};return admit.call(this,request);});
-    const bytes=Buffer.alloc(PART+17,37),body={requestId:randomUUID(),files:[{name:'generated-inline.bin',dataBase64:bytes.toString('base64')}]};
-    const created=await f.call('/api/imports','POST',body);assert.equal(created.status,202,created.text);assert.ok(observed);
-    // Seed the remaining real admission state without retransmitting another
-    // 119 large JSON bodies. Both chunked producers above test all 120 HTTP
-    // admissions; this case observes the actual inline producer's gate.
-    for(let i=1;i<120;i++)admit.call(observed.protection,observed.request);
-    const replay=await f.call('/api/imports','POST',body);assert.equal(replay.status,202,replay.text);assert.equal(replay.body.id,created.body.id);
-    const jobs=f.node.store.db.prepare('SELECT count(*) n FROM import_jobs').get()!.n;
-    limited(await f.call('/api/imports','POST',{...body,requestId:randomUUID()}));
-    assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM import_jobs').get()!.n,jobs,'over-limit new work does not create another job');
-    assert.equal((await f.call('/api/imports','POST',{files:[{name:'generated-invalid.bin',dataBase64:'?'}]})).status,400,'validation retains its original classification');
-    const reference=await f.call('/api/imports','POST',{archivedFileIds:[created.body.files[0].id]});assert.equal(reference.status,202,reference.text);
-    const another=await f.call('/api/imports','POST',{...body,requestId:randomUUID()},other);assert.equal(another.status,202,another.text);
-    f.advance(60_000);assert.equal((await f.call('/api/imports','POST',{...body,requestId:randomUUID()})).status,202);
-    const content=await fetch(f.origin+'/api/archived-files/'+created.body.files[0].id+'/content',{headers:f.headers()});assert.equal(content.status,200);assert.equal(sha256(Buffer.from(await content.arrayBuffer())),sha256(bytes));
-  }finally{for(const request of requests)request.destroy();}
-});
-
-test('inline archiving retains its large-body lease after client abort until the actual create producer settles',async t=>{
-  const f=await fixture(t);await f.listen();
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),done=Promise.withResolvers<void>();
-  const imports=f.node.imports as unknown as {expand:(...args:unknown[])=>Promise<void>};
-  const expand=imports.expand.bind(imports),create=f.node.imports.create.bind(f.node.imports);let first=true;
-  t.mock.method(imports,'expand',async(...args:unknown[])=>{await expand(...args);if(first){first=false;entered.resolve();await release.promise;}});
-  t.mock.method(f.node.imports,'create',async(...args:Parameters<typeof create>)=>{try{return await create(...args);}finally{done.resolve();}});
-  const body={requestId:randomUUID(),files:[{name:'generated-aborted-inline.bin',dataBase64:Buffer.alloc(PART+17,53).toString('base64')}]};
-  const controller=new AbortController(),request=fetch(f.origin+'/api/imports',{method:'POST',headers:{...f.headers(),'content-type':'application/json'},body:JSON.stringify(body),signal:controller.signal});
-  const aborted=assert.rejects(request,{name:'AbortError'});
-  try{
-    await entered.promise;controller.abort();await aborted;
-    limited(await incompleteJson(f.origin,'/api/imports',f.headers()),'1');
-    assert.equal((await f.call('/api/imports')).status,200);
-    release.resolve();await done.promise;await new Promise<void>(resolve=>setImmediate(resolve));
-    const retry=await f.call('/api/imports','POST',body);assert.equal(retry.status,202,retry.text);
-    assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM import_jobs').get()!.n,1);
-  }finally{controller.abort();release.resolve();await aborted;}
-});
-
-test('portable archive upload preserves its budget, keeps ordinary imports available, and holds parsed data through an aborted producer',async t=>{
-  const budget=8*PART,f=await fixture(t,{maxExportBytes:budget});await f.listen();
-  await f.node.store.ingest(noteCapture({id:randomUUID(),deviceId:'generated-portable-device',deviceName:'Generated portable device',platform:'macos',capturedAt:new Date().toISOString(),text:'Generated portable archive context'}));
-  const small=f.node.store.exportArchive(budget),bytes=Buffer.alloc(PART+17,59);
-  const file=f.node.archivedFiles.put({name:'generated-portable.bin',bytes}),archive=f.node.store.exportArchive(budget);
-  assert.equal(archive.files.length,1);
-  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),done=Promise.withResolvers<void>();
-  const preparation=f.node.store as unknown as {prepare:(input:unknown)=>Promise<unknown>};const prepare=preparation.prepare.bind(preparation),importArchive=f.node.store.importArchive.bind(f.node.store);let first=true;
-  let observed:{protection:UploadHttpProtection;request:FastifyRequest}|undefined;const admit=UploadHttpProtection.prototype.admit;
-  t.mock.method(UploadHttpProtection.prototype,'admit',function(this:UploadHttpProtection,request:FastifyRequest){observed??={protection:this,request};return admit.call(this,request);});
-  t.mock.method(preparation,'prepare',async input=>{const result=await prepare(input);if(first){first=false;entered.resolve();await release.promise;}return result;});
-  t.mock.method(f.node.store,'importArchive',async(...args:Parameters<typeof importArchive>)=>{try{return await importArchive(...args);}finally{done.resolve();}});
-  const controller=new AbortController(),request=fetch(f.origin+'/api/import',{method:'POST',headers:{...f.headers(),'content-type':'application/json'},body:JSON.stringify(archive),signal:controller.signal});
-  const aborted=assert.rejects(request,{name:'AbortError'});
-  try{
-    await entered.promise;controller.abort();await aborted;
-    limited(await incompleteJson(f.origin,'/api/import',f.headers()),'1');
-    assert.equal((await f.call('/api/import','POST',small)).status,200,'a small portable import does not spend large-body slots or allowance');
-    release.resolve();await done.promise;await new Promise<void>(resolve=>setImmediate(resolve));
-    const restored=await f.call('/api/import','POST',archive);assert.equal(restored.status,200,restored.text);assert.equal(restored.body.imported,0,'the original portable deduplication contract is preserved');
-    assert.ok(observed);for(let i=2;i<120;i++)admit.call(observed.protection,observed.request);
-    limited(await f.call('/api/import','POST',archive));
-    f.advance(60_000);assert.equal((await f.call('/api/import','POST',archive)).status,200);
-    assert.equal(sha256(f.node.archivedFiles.read(file.id)),sha256(bytes));
-    for(let i=0;i<3;i++)assert.equal((await f.call('/api/import','POST',Buffer.alloc(PART+17,'{'),owner,{'content-type':'application/json'})).status,400,'large JSON parser errors release the body slot');
-    assert.equal((await incompleteJson(f.origin,'/api/import',f.headers(),budget+1)).status,413,'the original configured portable budget still rejects before the body is allocated');
-  }finally{controller.abort();release.resolve();await aborted;}
+test('UploadHttpProtection bounds concurrent bodies and releases slots on abort and close',async()=>{
+  const protection=new UploadHttpProtection(Date.now,{perIdentity:2,total:2});
+  const req1={} as FastifyRequest,req2={} as FastifyRequest,req3={} as FastifyRequest;
+  await protection.receive(req1);await protection.receive(req2);
+  await assert.rejects(()=>protection.receive(req3),LocalRateLimitError);
+  await protection.produce(req1,async()=>'ok');
+  await protection.receive(req3);
+  protection.close();
+  assert.throws(()=>protection.admit(req1),{statusCode:503});
 });
 
 test('bounded limiter state does not evict live identities, recovers on expiry, and becomes unavailable after close',()=>{

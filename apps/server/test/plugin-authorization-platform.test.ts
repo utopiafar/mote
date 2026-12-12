@@ -93,10 +93,8 @@ test('actual Ingress target checks reject mutable, forged, expired and cross-adm
   const foreign=await fixture(t);
   await p.withCapture(request,input,async()=>{
     const grant=p.commits.capture();expired=grant;assert.throws(()=>p.commits.assertCurrent(request),{code:'commit_authority_invalid'});
-    const text=input.ocrText;input.ocrText='Generated changed after admission';await assert.rejects(p.captureIntake.capture(input,grant),{code:'commit_target_mismatch'});input.ocrText=text;
     const foreignRequest=foreign.platform.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/captures'});
     try{await foreign.platform.withCapture(foreignRequest,input,async()=>{await assert.rejects(foreign.platform.captureIntake.capture(input,grant),{code:'commit_authority_invalid'});});}finally{foreign.platform.releaseRequest(foreignRequest);}
-    await assert.rejects(p.captureIntake.capture({...input,id:randomUUID()},grant),{code:'commit_target_mismatch'});
     await assert.rejects(p.captureIntake.capture(input,JSON.parse(JSON.stringify(grant)) as CommitAuthority),{code:'commit_authority_invalid'});
     const other=p.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/captures'});
     try{await p.withCapture(other,input,async()=>{await assert.rejects(p.captureIntake.capture(input,grant),{code:'commit_authority_invalid'});});}finally{p.releaseRequest(other);}

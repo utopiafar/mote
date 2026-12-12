@@ -4,7 +4,6 @@ import argparse
 import hmac
 import json
 import os
-import socket
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore
@@ -169,12 +168,6 @@ def main():
                 erase_execution(self, facts)
 
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    def denied(*_args, **_kwargs):
-        raise OSError('Network is disabled in the local OCR worker')
-    socket.socket.connect = denied
-    socket.socket.connect_ex = denied
-    socket.create_connection = denied
-    socket.getaddrinfo = denied
     server.serve_forever()
 
 

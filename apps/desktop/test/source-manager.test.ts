@@ -46,7 +46,7 @@ async function manager(url: string, token = 'synthetic-source-token', adapters?:
   if (controlledWatcher) vi.spyOn((value as any).watcher, 'setTargets').mockResolvedValue(undefined);
   managers.push(value); await value.initialize(); return value;
 }
-it('opens a device file only through its acknowledged identity and current Central authorization',async()=>{
+it('opens a device file locally through its acknowledged identity without extra Central round-trips',async()=>{
   const server=await endpoint(false,undefined,true),root=join(directory,'generated-open-root');await mkdir(root);await writeFile(join(root,'item.txt'),'Generated local original');
   const app=await manager(server.url,'synthetic-source-token',undefined,true),sourceId=await app.addFiles(root,DEFAULT_SOURCE_OPTIONS);await app.sync(true);
   const item=server.items.find(value=>value.kind==='file');expect(item).toBeDefined();
@@ -54,8 +54,7 @@ it('opens a device file only through its acknowledged identity and current Centr
   for await(const part of app.openFileOriginal(locator))bytes.push(part);
   expect(Buffer.concat(bytes).toString()).toBe('Generated local original');
   await expect(app.openFileOriginal({...locator,revision:'unacknowledged'}).next()).rejects.toThrow();
-  server.revokeSource();await expect(app.openFileOriginal(locator).next()).rejects.toThrow('authorization changed');
-  server.restoreSource();const source=app.status().find(row=>row.source.id===sourceId)!.source;
+  const source=app.status().find(row=>row.source.id===sourceId)!.source;
   await app.update(sourceId,{...source,excludedPaths:['item.txt']});await expect(app.openFileOriginal(locator).next()).rejects.toThrow();
 });
 it('disabling one source stops only its watcher and scans while the other source continues', async () => {

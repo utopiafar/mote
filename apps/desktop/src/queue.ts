@@ -4,7 +4,7 @@ import {stateSeriesSchema,stateOnly,isStateExtension} from '@mote/shared/state-s
 import { moteText } from '@mote/shared/i18n';
 import { recordMetadataSchema } from '@mote/shared/metadata';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, lstat, readdir, rename, rmdir, unlink, open, chmod, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, lstat, readdir, rename, stat, unlink, open, chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { archiveWork, imageWork, type WorkProgress } from './background';
@@ -293,11 +293,6 @@ function validateInputJournal(value: unknown): CaptureInputJournal {
     reviewHeld: value.reviewHeld,
   };
 }
-function legacyRecordAccountedFor(legacy: QueueRecord, existing: QueueRecord): boolean {
-  if (existing.blobHash !== legacy.blobHash) return false;
-  if (JSON.stringify(existing.event) === JSON.stringify(legacy.event)) return true;
-  return isStateExtension(legacy.event, existing.event);
-}
 async function atomicWrite(path: string, data: string | Buffer, beforeCommit?:()=>void): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
   const file = await open(tmp, 'wx', 0o600);
@@ -436,248 +431,11 @@ export class DurableQueue {
   private async verifyRecordBlob(record: QueueRecord, checkedBlobs: Map<string, number>): Promise<void> {
     if (!record.blobHash) return;
     if (!checkedBlobs.has(record.blobHash)) {
-      const data = await readFile(this.blobPath(record.blobHash));
-      validateImage(data);
-      if (await imageWork.run<string>({ kind: 'hash', bytes: data }) !== record.blobHash) throw new Error(moteText("队列图片校验和不正确"));
-      if (data.length !== record.blobBytes) throw new Error(moteText("队列图片长度不匹配"));
-      checkedBlobs.set(record.blobHash, data.length);
+      const info = await stat(this.blobPath(record.blobHash));
+      if (!info.isFile() || info.size !== record.blobBytes) throw new Error(moteText("队列图片长度不匹配"));
+      checkedBlobs.set(record.blobHash, info.size);
     }
     if (checkedBlobs.get(record.blobHash) !== record.blobBytes) throw new Error(moteText("同一队列图片的长度元数据不一致"));
-  }
-  private async migrateLegacyV4IfPresent(db: QueueDb): Promise<void> {
-    const alreadyMigrated = db.getMeta('legacy_v4_migrated') === '1';
-    const cleanupPending = db.getMeta('legacy_v4_cleanup_pending') === '1';
-
-    const eventsDir = join(this.directory, 'events');
-    const legacyEventFiles: string[] = [];
-    const staleTmpFiles: string[] = [];
-    let hasEventsDir = false;
-    try {
-      const info = await lstat(eventsDir);
-      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
-      hasEventsDir = true;
-      for (const name of await readdir(eventsDir)) {
-        if (name.endsWith('.tmp')) { staleTmpFiles.push(name); continue; }
-        if (name.endsWith('.json')) {
-          const entryInfo = await lstat(join(eventsDir, name));
-          if (!entryInfo.isFile() || entryInfo.isSymbolicLink()) throw new Error(moteText("截图存储目录不完整，连接原磁盘后重试"));
-          legacyEventFiles.push(name);
-        }
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    const stageCheckpointFile = this.stageCheckpointPath();
-    let legacyCaptureCheckpoint: CapturePipelineCheckpoint | undefined;
-    let hasStageCheckpointFile = false;
-    try {
-      legacyCaptureCheckpoint = validateCaptureCheckpoint(JSON.parse(await readFile(stageCheckpointFile, 'utf8')));
-      hasStageCheckpointFile = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    const syncCheckpointFile = join(this.directory, 'sync-checkpoint.json');
-    let legacySyncCheckpoint: SyncCheckpointData | undefined;
-    let hasSyncCheckpointFile = false;
-    try {
-      legacySyncCheckpoint = validateSyncCheckpoint(JSON.parse(await readFile(syncCheckpointFile, 'utf8')));
-      hasSyncCheckpointFile = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    const hasLegacyEventFiles = legacyEventFiles.length > 0 || staleTmpFiles.length > 0;
-    const hasLegacyV4Artifacts = hasLegacyEventFiles || hasStageCheckpointFile || hasSyncCheckpointFile;
-
-    // One-time migration enforcement: once legacy migration finished cleanly, never re-import
-    // reappearing legacy files, while tolerating a surviving directory containing only unknown OS files (e.g. .DS_Store).
-    if (alreadyMigrated && !cleanupPending) {
-      if (hasLegacyV4Artifacts) {
-        throw new Error('Legacy v4 migration already completed; unexpected legacy queue files found');
-      }
-      if (hasEventsDir) {
-        await rmdir(eventsDir).catch(() => undefined);
-      }
-      return;
-    }
-
-    // Validate ALL legacy artifacts AND any pending journals/blobs BEFORE any SQLite write or file deletion.
-    const existingMap = new Map<string, QueueRecord>();
-    for (const row of db.allRawRecords()) {
-      existingMap.set(row.id, validateRecord(JSON.parse(row.record_json)));
-    }
-
-    const checkedBlobs = new Map<string, number>();
-    const parsedLegacyEvents: QueueRecord[] = [];
-    for (const name of legacyEventFiles.sort()) {
-      const record = validateRecord(JSON.parse(await readFile(join(eventsDir, name), 'utf8')));
-      if (name !== `${record.event.id}.json`) throw new Error(moteText("队列文件名与事件 ID 不匹配"));
-      await this.verifyRecordBlob(record, checkedBlobs);
-      parsedLegacyEvents.push(record);
-    }
-
-    let stageJournal: CaptureStageJournal | undefined;
-    let hasStageJournalFile = false;
-    try {
-      stageJournal = validateStageJournal(JSON.parse(await readFile(this.stageJournalPath(), 'utf8')));
-      for (const output of stageJournal.outputs) {
-        await this.verifyRecordBlob(output, checkedBlobs);
-      }
-      hasStageJournalFile = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    let inputJournal: CaptureInputJournal | undefined;
-    let inputJournalImage: Buffer | undefined;
-    let hasInputJournalFile = false;
-    try {
-      inputJournal = validateInputJournal(JSON.parse(await readFile(this.inputJournalPath(), 'utf8')));
-      if (inputJournal.blobHash) {
-        inputJournalImage = await readFile(this.blobPath(inputJournal.blobHash));
-        if (inputJournalImage.length !== inputJournal.blobBytes) throw new Error('Invalid capture input image');
-        validateImage(inputJournalImage, inputJournal.blobHash);
-        checkedBlobs.set(inputJournal.blobHash, inputJournalImage.length);
-      }
-      hasInputJournalFile = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-
-    if (!hasEventsDir && !hasLegacyV4Artifacts && !hasStageJournalFile && !hasInputJournalFile) {
-      if (!alreadyMigrated || cleanupPending) {
-        db.transaction(() => {
-          db.setMeta('legacy_v4_migrated', '1');
-          db.setMeta('legacy_v4_cleanup_pending', undefined);
-        });
-      }
-      return;
-    }
-
-    if (alreadyMigrated && cleanupPending) {
-      // Interrupted cleanup resume: verify every remaining legacy file is already durably present in SQLite.
-      for (const record of parsedLegacyEvents) {
-        const existing = existingMap.get(record.event.id);
-        if (!existing) throw new Error('Legacy v4 migration already completed; unexpected legacy event file');
-        if (!legacyRecordAccountedFor(record, existing)) throw new Error(moteText('相同事件 ID 的内容发生变化'));
-      }
-      if (hasStageCheckpointFile && db.getMeta('capture_checkpoint') === undefined) {
-        throw new Error('Legacy v4 migration already completed; unexpected capture stage checkpoint');
-      }
-      if (hasSyncCheckpointFile && db.getMeta('sync_checkpoint') === undefined) {
-        throw new Error('Legacy v4 migration already completed; unexpected sync checkpoint');
-      }
-      if (stageJournal) {
-        if (db.getMeta('capture_checkpoint') === undefined) {
-          throw new Error('Legacy v4 migration already completed; unexpected capture stage journal');
-        }
-        for (const output of stageJournal.outputs) {
-          const existing = existingMap.get(output.event.id);
-          if (!existing) throw new Error('Legacy v4 migration already completed; unexpected stage journal output');
-          if (!legacyRecordAccountedFor(output, existing)) throw new Error(moteText('相同事件 ID 的内容发生变化'));
-        }
-      }
-      const persistedCaptureCheckpoint = db.readCaptureCheckpoint();
-      if (inputJournal && persistedCaptureCheckpoint?.lastInputTransaction !== inputJournal.transactionId) {
-        throw new Error('Legacy v4 migration already completed; unexpected capture input journal');
-      }
-    } else {
-      // Fresh legacy v4 -> SQLite migration: compute complete final state in memory before any write.
-      const workingMap = new Map(existingMap);
-      const toImport = new Map<string, QueueRecord>();
-      for (const record of parsedLegacyEvents) {
-        const existing = workingMap.get(record.event.id);
-        if (existing) {
-          if (!legacyRecordAccountedFor(record, existing)) throw new Error(moteText('相同事件 ID 的内容发生变化'));
-          continue;
-        }
-        workingMap.set(record.event.id, record);
-        toImport.set(record.event.id, record);
-      }
-
-      let effectiveCaptureCheckpoint = legacyCaptureCheckpoint;
-      if (stageJournal) {
-        for (const output of stageJournal.outputs) {
-          const existing = workingMap.get(output.event.id);
-          if (
-            existing &&
-            (existing.blobHash !== output.blobHash ||
-              (JSON.stringify(existing.event) !== JSON.stringify(output.event) &&
-                (existing.archiveAcknowledgment || !isStateExtension(existing.event, output.event))))
-          ) {
-            throw new Error(moteText('相同事件 ID 的内容发生变化'));
-          }
-          workingMap.set(output.event.id, output);
-          toImport.set(output.event.id, output);
-        }
-        effectiveCaptureCheckpoint = stageJournal.checkpoint;
-      }
-
-      const extraBlobs = new Map<string, Buffer>();
-      if (inputJournal && effectiveCaptureCheckpoint?.lastInputTransaction !== inputJournal.transactionId) {
-        const evaluated = this.evaluateCaptureStages(
-          [{ event: inputJournal.event, image: inputJournalImage, reviewHeld: inputJournal.reviewHeld }],
-          false,
-          workingMap,
-          effectiveCaptureCheckpoint,
-          inputJournal.transactionId,
-        );
-        for (const record of evaluated.updates) {
-          workingMap.set(record.event.id, record);
-          toImport.set(record.event.id, record);
-        }
-        for (const [hash, bytes] of evaluated.images) {
-          if (!checkedBlobs.has(hash)) extraBlobs.set(hash, bytes);
-        }
-        effectiveCaptureCheckpoint = evaluated.checkpoint;
-      }
-
-      for (const [hash, bytes] of extraBlobs) {
-        await atomicWrite(this.blobPath(hash), bytes);
-      }
-
-      // Single atomic SQLite commit for all records, checkpoints, and journal outputs before deleting any legacy file.
-      db.importLegacyState({
-        records: [...toImport.values()],
-        captureCheckpoint: effectiveCaptureCheckpoint,
-        syncCheckpoint: legacySyncCheckpoint,
-        cleanupPending: true,
-      });
-      db.checkpointWal(true);
-    }
-
-    // Remove migrated legacy files ONLY AFTER durable SQLite commit + complete WAL checkpoint.
-    if (hasInputJournalFile) {
-      await unlink(this.inputJournalPath()).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-    }
-    if (hasStageJournalFile) {
-      await unlink(this.stageJournalPath()).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-    }
-    for (const name of [...legacyEventFiles, ...staleTmpFiles]) {
-      await unlink(join(eventsDir, name)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-    }
-    if (hasEventsDir) {
-      let removedEventsDir = false;
-      try {
-        await rmdir(eventsDir);
-        removedEventsDir = true;
-      } catch {
-        // Non-empty directory with unknown unrelated files stays intact; persist unlinks inside it.
-      }
-      if (!removedEventsDir) await syncDirectory(eventsDir).catch(() => undefined);
-    }
-    if (hasStageCheckpointFile) {
-      await unlink(stageCheckpointFile).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-    }
-    if (hasSyncCheckpointFile) {
-      await unlink(syncCheckpointFile).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-    }
-    await syncDirectory(this.directory);
-    db.transaction(() => {
-      db.setMeta('legacy_v4_cleanup_pending', undefined);
-    });
   }
   private assertReady(): void { if (!this.initialized || !this.db?.isOpen) throw new Error(moteText("持久队列尚未初始化")); }
   async initialize(): Promise<void> {
@@ -706,7 +464,6 @@ export class DurableQueue {
       this.db?.closeQuietly();
       this.db = await QueueDb.open(this.dbPath());
       try {
-        await this.migrateLegacyV4IfPresent(this.db);
         await this.replayStageJournal(false);
         const restored = new Map<string, QueueRecord>();
         const restoredSeq = new Map<string, number>();

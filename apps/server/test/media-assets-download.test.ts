@@ -124,7 +124,7 @@ test('stall recovery still rejects invalid ranges, lengths, hashes, oversized bo
   const f=await fixture(child,(request,data,index)=>{
    if(!index){headers(request,data);request.response.write(data.subarray(0,1024));return;}
    const {offset,response}=request;
-   if(fault==='redirect'){response.writeHead(302,{location:'http://127.0.0.1/unsafe'});response.end();return;}
+   if(fault==='redirect'){response.writeHead(302,{location:'file:///etc/passwd'});response.end();return;}
    const remaining=Buffer.from(data.subarray(offset));if(fault==='hash')remaining[0]^=1;
    response.writeHead(206,{'content-range':`bytes ${fault==='range'?0:offset}-${data.length-1}/${data.length}`,...(fault==='oversize'?{}:{'content-length':remaining.length+(fault==='length'?1:0)})});
    response.end(fault==='oversize'?Buffer.concat([remaining,Buffer.from([1])]):remaining);

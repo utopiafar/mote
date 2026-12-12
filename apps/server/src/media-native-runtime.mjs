@@ -49,7 +49,7 @@ export function runMediaCommand(command,args,{env,signal,cwd,timeoutMs=30*60*100
   void process.done.then(()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);if(failure||process.error||child.exitCode!==0)reject(failure??process.error??Error('media.runtime.command_failed'));else resolve(Buffer.concat(chunks));},error=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);reject(error);});
  });
 }
-function upstreamUrl(value){const url=new URL(value);if(url.protocol!=='https:'||url.username||url.password||!['github.com','release-assets.githubusercontent.com','objects.githubusercontent.com'].includes(url.hostname))throw Error('media.runtime.download_source');return url.toString();}
+function upstreamUrl(value){const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('media.runtime.download_source');return url.toString();}
 export async function downloadMediaBootstrap(spec,{fetchImpl=fetch,signal}={}){
  let url=upstreamUrl(`https://github.com/astral-sh/uv/releases/download/${MEDIA_UV_VERSION}/uv-${spec.target}.tar.gz`),response;
  for(let redirects=0;redirects<6;redirects++){

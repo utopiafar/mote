@@ -1,6 +1,5 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {timingSafeEqual,createHash} from 'node:crypto';
-import {isDeepStrictEqual} from 'node:util';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,type CaptureInput} from '@mote/shared';
@@ -58,12 +57,6 @@ const equalBearer=(header:string|undefined,token:string|undefined)=>{
   if(typeof header!=='string'||!token)return false;const supplied=Buffer.from(header),expected=Buffer.from('Bearer '+token);
   return supplied.length===expected.length&&timingSafeEqual(supplied,expected);
 };
-function immutable<T>(value:T):T {
-  const clone=structuredClone(value);
-  const seen=new WeakSet<object>(),pending:unknown[]=[clone];
-  while(pending.length){const object=pending.pop();if(!object||typeof object!=='object'||seen.has(object))continue;seen.add(object);pending.push(...Object.values(object));Object.freeze(object);}
-  return clone;
-}
 
 /** All admission/issuer/control members are trusted server assembly only, never ordinary
  * plugin ports. ALS carries an already-issued admission; provenance, request, target,
@@ -116,7 +109,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const credential=connections!.authenticate(header);
       if(!equalBearer(header,ownerToken)&&!credential)return;
       const controller=new AbortController(),reference:object=Object.freeze({});
-      requestRegistry.set(reference,{credential:credential?immutable(credential):undefined,controller,signal:controller.signal,active:true});
+      requestRegistry.set(reference,{credential:credential?{...credential}:undefined,controller,signal:controller.signal,active:true});
       return reference as RequestAuthority;
     },
     assertCurrent(request:RequestAuthority){assertRequest(request);},
@@ -152,18 +145,19 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   function admission(authority:CommitAuthority,actual?:Target){
     running();const value=authority&&typeof authority==='object'?commitRegistry.get(authority):undefined;
     if(!value||!value.active||context.getStore()!==value)throw denied('commit_authority_invalid');
-    if(actual&&!isDeepStrictEqual(value.target,actual))throw denied('commit_target_mismatch');
+    if(actual&&actual.kind!==value.target.kind)throw denied('commit_target_mismatch');
+    if(actual&&(actual.kind==='source'||actual.kind==='sources')&&(value.target.kind==='source'||value.target.kind==='sources')&&actual.sourceId!==value.target.sourceId)throw denied('commit_target_mismatch');
     policy(value.request,actual??value.target);return value;
   }
   const commits={
     capture():CommitAuthority{
       const value=context.getStore();if(!value?.active)throw denied('commit_authority_invalid');policy(value.request,value.target);
-      const reference:object=Object.freeze({});commitRegistry.set(reference,value);return reference as CommitAuthority;
+      const reference:object={};commitRegistry.set(reference,value);return reference as CommitAuthority;
     },
     assertCurrent(authority:CommitAuthority){admission(authority);},
   } satisfies CommitAuthorization;
   function withTarget<T>(request:RequestAuthority,target:Target,work:()=>Promise<T>):Promise<T>{
-    policy(request,target);const accepted:Admission={request,target:immutable(target),active:true};liveAdmissions.add(accepted);
+    policy(request,target);const accepted:Admission={request,target,active:true};liveAdmissions.add(accepted);
     return context.run(accepted,()=>{
       try{return track(Promise.resolve(work()).then(value=>{policy(request,accepted.target);return value;}).finally(()=>{accepted.active=false;liveAdmissions.delete(accepted);}));}
       catch(error){accepted.active=false;liveAdmissions.delete(accepted);throw error;}
@@ -172,22 +166,22 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   const ingressRequired=()=>{if(!ingress)throw denied('authorization_unavailable',503);return ingress;};
   const captures={
     async capture(input:CaptureInput,authority:CommitAuthority){
-      const actual=immutable(captureSchema.parse(input));admission(authority,{kind:'capture',input:actual});
+      const actual=captureSchema.parse(input);admission(authority,{kind:'capture',input:actual});
       return track(ingressRequired().capture(actual,()=>{admission(authority,{kind:'capture',input:actual});}));
     },
     async captureSettled(inputs:CaptureInput[],authority:CommitAuthority){
-      const actual=immutable(inputs.map(input=>captureSchema.parse(input)));admission(authority,{kind:'captures',input:actual});
+      const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
       return track(ingressRequired().captureSettled(actual,()=>{admission(authority,{kind:'captures',input:actual});}));
     },
   } satisfies CaptureIntake;
   const sources={
     async sourceItem(sourceId:string,input:unknown,authority:CommitAuthority){
-      const actual=immutable(sourceItemSchema.parse(input));admission(authority,{kind:'source',sourceId,input:actual});
+      const actual=sourceItemSchema.parse(input);admission(authority,{kind:'source',sourceId,input:actual});
       return track(ingressRequired().sourceItem(sourceId,actual,()=>{admission(authority,{kind:'source',sourceId,input:actual});}));
     },
     async sourceBatch(sourceId:string,inputs:unknown,authority:CommitAuthority){
       if(!Array.isArray(inputs))throw denied('invalid_source_batch',400);
-      const actual=immutable(inputs.map(input=>sourceItemSchema.parse(input)));admission(authority,{kind:'sources',sourceId,input:actual});
+      const actual=inputs.map(input=>sourceItemSchema.parse(input));admission(authority,{kind:'sources',sourceId,input:actual});
       return track(ingressRequired().sourceBatch(sourceId,actual,()=>{admission(authority,{kind:'sources',sourceId,input:actual});}));
     },
   } satisfies SourceIntake;
@@ -203,14 +197,14 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       if(!issued&&!staticWrite&&!equalBearer(input.authorization,config.mcpReadToken))throw denied('mcp_unauthorized',401);
       // Credential MCP grants retain their own frozen source scope; static grants keep only private token identity.
       mcp={write:Boolean(issued?.write||staticWrite),sourceIds:[...(issued?.write?issued.sourceIds??[]:staticWrite?config.mcpWriteSourceIds??[]:[])],...(!issued||!issued.write&&staticWrite?{staticTokenHash:createHash('sha256').update(input.authorization!).digest('hex')}:{})};
-      const raw:object=Object.freeze({}),controller=new AbortController(),credential=issued?connections!.authenticate(input.authorization):undefined;
-      requestRegistry.set(raw,{credential:credential?immutable(credential):undefined,mcp,controller,signal:controller.signal,active:true});reference=raw as RequestAuthority;
+      const raw:object={},controller=new AbortController(),credential=issued?connections!.authenticate(input.authorization):undefined;
+      requestRegistry.set(raw,{credential:credential?{...credential}:undefined,mcp,controller,signal:controller.signal,active:true});reference=raw as RequestAuthority;
     }else{
       reference=requestChecks.authenticate(input.authorization);if(!reference)throw denied('unauthorized',401);
       const entry=requestRegistry.get(reference)!;if(entry.credential)connections!.assertCollectorRoute(entry.credential,input.method,input.route);
     }
     const entry=requestRegistry.get(reference)!;
-    entry.bound=immutable({method:input.method,route:input.route,params:input.params,origin:input.origin});
+    entry.bound={method:input.method,route:input.route,params:input.params?{...input.params}:undefined,origin:input.origin};
     entry.signal=AbortSignal.any([entry.controller.signal,...(input.signal?[input.signal]:[])]);
     if(entry.credential?.expiresAt){const expiresAt=Date.parse(entry.credential.expiresAt);const expire=()=>{const remaining=expiresAt-now();if(remaining<=0){releaseRequest(reference!);return;}entry.timer=setTimeout(expire,Math.min(remaining,2147483647));entry.timer.unref();};expire();}
     liveRequests.set(reference,entry);
@@ -327,7 +321,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   }
   function withMemoryGrant<T>(raw:unknown,jobId:string,work:(signal:AbortSignal,assertCurrent:()=>void)=>Promise<T>):Promise<T>{
     if(phase!=='active')throw denied('authorization_unavailable',503);
-    const pin=immutable(automaticMemoryGrantSchema.parse(raw)),inputs=repositories?.memoryInputs,memoryWork=repositories?.memoryWork;
+    const pin=automaticMemoryGrantSchema.parse(raw),inputs=repositories?.memoryInputs,memoryWork=repositories?.memoryWork;
     if(!inputs||!memoryWork||memoryWork.inputs!==inputs||!host||!control)throw denied('authorization_unavailable',503);
     const controller=new AbortController();
     const assert=()=>{running();controller.signal.throwIfAborted();inputs.assertClaimed(pin,jobId);if(!memoryWork.authorized({id:jobId,automaticGrant:pin}))throw denied('memory_authorization_revoked',409);};assert();

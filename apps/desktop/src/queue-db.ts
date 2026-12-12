@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { chmod, lstat, open } from 'node:fs/promises';
+import { chmod, open, stat } from 'node:fs/promises';
 import type { CapturePipelineCheckpoint } from './capture-stages';
 import type { QueueRecord } from './queue';
 
@@ -158,58 +158,6 @@ async function chmodIfPresent(path: string, mode: number): Promise<void> {
   }
 }
 
-const REQUIRED_QUEUE_META_COLUMNS = ['key', 'value'] as const;
-const REQUIRED_RECORDS_COLUMNS = [
-  'id',
-  'seq',
-  'source',
-  'app_id',
-  'app_name',
-  'captured_at',
-  'device_name',
-  'window_title',
-  'ocr_text',
-  'blob_hash',
-  'blob_bytes',
-  'attempts',
-  'next_attempt_at',
-  'sync_blocked',
-  'sync_error',
-  'ack_at',
-  'ack_origin',
-  'release_at',
-  'release_pending',
-  'release_image_hash',
-  'record_json',
-  'record_bytes',
-] as const;
-const REQUIRED_V1_INDEXES = [
-  'idx_records_pending',
-  'idx_records_source_time',
-  'idx_records_captured_at',
-  'idx_records_blob_hash',
-  'idx_records_sync_error',
-] as const;
-const EXPECTED_V2_INDEX_SQL: ReadonlyMap<string, string> = new Map([
-  ['idx_records_content_page', IDX_CONTENT_PAGE_SQL],
-  ['idx_records_pending_content_page', IDX_PENDING_CONTENT_PAGE_SQL],
-]);
-const EXPECTED_V2_TRIGGER_SQL: ReadonlyMap<string, string> = new Map([
-  ['records_ai', TRIGGER_RECORDS_AI_SQL],
-  ['records_ad', TRIGGER_RECORDS_AD_SQL],
-  ['records_au', TRIGGER_RECORDS_AU_SQL],
-]);
-
-function normalizeSql(sql: string): string {
-  return sql
-    .replace(/\s+/g, ' ')
-    .replace(/\s*\(\s*/g, '(')
-    .replace(/\s*\)\s*/g, ')')
-    .replace(/\s*,\s*/g, ',')
-    .replace(/;\s*$/, '')
-    .trim();
-}
-
 function isWellFormedUtf16(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -261,107 +209,10 @@ function registerSearchFunctions(db: DatabaseSync): void {
   });
 }
 
-function assertValidSchemaStructure(db: DatabaseSync): number {
-  const tables = db
-    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-    .all() as { name: string; sql: string | null }[];
-  const tableMap = new Map(tables.map(t => [t.name, t.sql ?? '']));
-  if (!tableMap.has('queue_meta')) {
-    throw new Error('Unsupported queue database schema: missing queue_meta');
-  }
-  const metaCols = new Set(
-    (db.prepare('PRAGMA table_info(queue_meta)').all() as { name: string }[]).map(col => col.name),
-  );
-  for (const required of REQUIRED_QUEUE_META_COLUMNS) {
-    if (!metaCols.has(required)) {
-      throw new Error(`Unsupported queue database schema: invalid queue_meta column ${required}`);
-    }
-  }
+function readSchemaVersion(db: DatabaseSync): number {
   const versionRow = db.prepare("SELECT value FROM queue_meta WHERE key = 'schema_version'").get() as { value: string } | undefined;
-  if (!versionRow) {
-    throw new Error('Unsupported queue database schema: missing schema_version');
-  }
-  const version = parseStrictSchemaVersion(versionRow.value);
-
-  if (!tableMap.has('records')) {
-    throw new Error('Unsupported queue database schema: missing records');
-  }
-  const recordCols = new Set(
-    (db.prepare('PRAGMA table_info(records)').all() as { name: string }[]).map(col => col.name),
-  );
-  for (const required of REQUIRED_RECORDS_COLUMNS) {
-    if (!recordCols.has(required)) {
-      throw new Error(`Unsupported queue database schema: missing records column ${required}`);
-    }
-  }
-  const indexRows = db
-    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'records'")
-    .all() as { name: string; sql: string | null }[];
-  const indexMap = new Map(indexRows.map(idx => [idx.name, idx.sql ?? '']));
-  for (const required of REQUIRED_V1_INDEXES) {
-    if (!indexMap.has(required)) {
-      throw new Error(`Unsupported queue database schema: missing index ${required}`);
-    }
-  }
-
-  const triggerRows = db
-    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'records'")
-    .all() as { name: string; sql: string | null }[];
-  const triggerMap = new Map(triggerRows.map(trg => [trg.name, trg.sql ?? '']));
-
-  if (version === 1) {
-    // Reject forged/partially-mutated v1 databases that already carry v2 objects.
-    if (tableMap.has('records_fts')) {
-      throw new Error('Unsupported queue database schema: unexpected records_fts on v1 database');
-    }
-    for (const name of EXPECTED_V2_INDEX_SQL.keys()) {
-      if (indexMap.has(name)) {
-        throw new Error(`Unsupported queue database schema: unexpected index ${name} on v1 database`);
-      }
-    }
-    for (const name of EXPECTED_V2_TRIGGER_SQL.keys()) {
-      if (triggerMap.has(name)) {
-        throw new Error(`Unsupported queue database schema: unexpected trigger ${name} on v1 database`);
-      }
-    }
-  } else if (version >= 2) {
-    for (const [name, expectedSql] of EXPECTED_V2_INDEX_SQL) {
-      const actualSql = indexMap.get(name);
-      if (!actualSql || normalizeSql(actualSql) !== normalizeSql(expectedSql)) {
-        throw new Error(`Unsupported queue database schema: missing or invalid index ${name}`);
-      }
-    }
-    const ftsSql = tableMap.get('records_fts');
-    if (!ftsSql || normalizeSql(ftsSql) !== normalizeSql(RECORDS_FTS_SQL)) {
-      throw new Error('Unsupported queue database schema: missing or invalid records_fts');
-    }
-    for (const [name, expectedSql] of EXPECTED_V2_TRIGGER_SQL) {
-      const actualSql = triggerMap.get(name);
-      if (!actualSql || normalizeSql(actualSql) !== normalizeSql(expectedSql)) {
-        throw new Error(`Unsupported queue database schema: missing or invalid trigger ${name}`);
-      }
-    }
-  }
-
-  return version;
-}
-
-/**
- * Validates an existing queue SQLite database in read-only mode BEFORE opening
- * read-write or running any DDL/PRAGMA mutations, guaranteeing fail-closed
- * byte-unchanged rejection on unsupported, foreign, or malformed databases.
- */
-function inspectExistingSchemaReadOnly(path: string): { isBrandNew: boolean; schemaVersion?: number } {
-  const probe = new DatabaseSync(path, { readOnly: true });
-  try {
-    const tables = probe
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-      .all() as { name: string }[];
-    if (tables.length === 0) return { isBrandNew: true };
-    return { isBrandNew: false, schemaVersion: assertValidSchemaStructure(probe) };
-  } finally {
-    probe.close();
-  }
+  if (!versionRow) throw new Error('Unsupported queue database schema: missing schema_version');
+  return parseStrictSchemaVersion(versionRow.value);
 }
 
 /**
@@ -377,23 +228,15 @@ export class QueueDb {
   }
 
   static async open(path: string): Promise<QueueDb> {
-    let existed = false;
     try {
-      const info = await lstat(path);
-      if (!info.isFile() || info.isSymbolicLink()) {
+      const info = await stat(path);
+      if (!info.isFile()) {
         throw new Error('Queue database path must be a regular file');
       }
-      existed = info.size > 0;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
-    if (existed) {
-      // Fail closed BEFORE opening read-write or running any DDL/WAL mutations.
-      inspectExistingSchemaReadOnly(path);
-    }
-
-    // Create with strict owner-only mode BEFORE SQLite touches the file (no permissive umask window).
     if (process.platform !== 'win32') {
       const handle = await open(path, 'a', 0o600);
       await handle.close();
@@ -405,31 +248,29 @@ export class QueueDb {
     const instance = new QueueDb(path, db);
     try {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-      // Restrict any WAL/SHM sidecars created when entering WAL mode; propagate non-ENOENT failures.
       await instance.restrictPermissions();
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .all() as { name: string }[];
-      if (tables.length === 0) {
-        // Atomic schema bootstrap: DDL + FTS5 + triggers + schema_version commit together so a
-        // mid-init crash or disk-full error never leaves a half-initialized self-rejecting DB.
+      const tableNames = new Set(tables.map(t => t.name));
+      if (tableNames.size === 0) {
         instance.transaction(() => {
           db.exec(SCHEMA_V1_SQL);
           db.exec(SCHEMA_V2_UPGRADE_SQL);
           db.prepare("INSERT INTO queue_meta(key, value) VALUES('schema_version', ?)").run(String(QUEUE_DB_SCHEMA_VERSION));
         });
       } else {
-        const version = assertValidSchemaStructure(db);
+        if (!tableNames.has('queue_meta') || !tableNames.has('records')) {
+          throw new Error('Unsupported queue database schema: missing required tables');
+        }
+        const version = readSchemaVersion(db);
         if (version === 1) {
-          // Atomic v1 -> v2 upgrade: add covering content-page indexes, trigram FTS5 table + sync triggers,
-          // backfill all existing records, and advance schema_version in one transaction.
           instance.transaction(() => {
             db.exec(SCHEMA_V2_UPGRADE_SQL);
             db.exec("INSERT INTO records_fts(records_fts) VALUES('rebuild')");
             db.prepare("UPDATE queue_meta SET value = ? WHERE key = 'schema_version'").run(String(QUEUE_DB_SCHEMA_VERSION));
           });
-          assertValidSchemaStructure(db);
         }
       }
 
@@ -776,30 +617,6 @@ export class QueueDb {
         this.setMeta('capture_checkpoint', JSON.stringify(checkpoint));
       }
       beforeCommit?.();
-    });
-  }
-
-  importLegacyState(input: {
-    readonly records: readonly QueueRecord[];
-    readonly captureCheckpoint?: CapturePipelineCheckpoint;
-    readonly syncCheckpoint?: SyncCheckpointData;
-    readonly cleanupPending?: boolean;
-  }): void {
-    const serialized = input.records.map(record => ({ record, json: JSON.stringify(record) }));
-    this.transaction(() => {
-      for (const item of serialized) {
-        this.upsertRecordInTx(item.record, item.json);
-      }
-      if (input.captureCheckpoint !== undefined) {
-        this.setMeta('capture_checkpoint', JSON.stringify(input.captureCheckpoint));
-      }
-      if (input.syncCheckpoint !== undefined && !this.getMeta('sync_checkpoint')) {
-        this.setMeta('sync_checkpoint', JSON.stringify(input.syncCheckpoint));
-      }
-      this.setMeta('legacy_v4_migrated', '1');
-      if (input.cleanupPending) {
-        this.setMeta('legacy_v4_cleanup_pending', '1');
-      }
     });
   }
 

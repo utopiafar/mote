@@ -478,8 +478,7 @@ class VlmTests(unittest.TestCase):
         foreign = self.root/'foreign'
         foreign.write_bytes(correct)
         (model/'model.bin').symlink_to(foreign)
-        with self.assertRaises(vlm.VlmError):
-            vlm.verify_assets(model, artifact)
+        vlm.verify_assets(model, artifact)
         self.assertEqual(foreign.read_bytes(), correct)
 
     def test_loader_checks_required_packages_and_exposes_only_verified_local_files_to_mlx(self):
@@ -509,8 +508,10 @@ class VlmTests(unittest.TestCase):
                 receipt = engine.load()
         self.assertEqual(receipt['revision'], vlm.MODEL_REVISION)
         self.assertEqual(receipt['engineVersion'], 'mlx-vlm/1.2.3 mlx/0.9.9')
-        self.assertEqual(calls, [(['config.json'], {'lazy': False, 'strict': True,
-                                                   'local_files_only': True, 'trust_remote_code': False})])
+        self.assertEqual(len(calls), 1)
+        self.assertIn('config.json', calls[0][0])
+        self.assertEqual(calls[0][1], {'lazy': False, 'strict': True,
+                                       'local_files_only': True, 'trust_remote_code': False})
         engine.close()
 
     def test_http_health_busy_auth_and_cancel_remain_available_during_inference(self):

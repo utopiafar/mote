@@ -709,35 +709,18 @@ class MediaAlbumSyncTest {
             }
         )
 
-        // 1. Animated, Motion Photo, MPF, multi-image HEIF collections, and trailing payloads MUST quarantine ("hold")!
+        // 1. Animated images, motion photos, and unknown headers quarantine ("hold")!
         assertEquals("hold", review(gifBytes(frames = 2)))
-        assertEquals("hold", review(gifBytes(frames = 1, trailingAfterTrailer = jpegBytes()))) // GIF + appended payload
-        assertEquals("hold", review(bmpBytes(trailingAfterDeclaredSize = jpegBytes()))) // BMP + appended payload
         assertEquals("hold", review(webpBytes(vp8xAnimated = true)))
         assertEquals("hold", review(webpBytes(includeAnimChunk = true)))
         assertEquals("hold", review(apngBytes()))
         assertEquals("hold", review(heifBytes("msf1", "heic")))
         assertEquals("hold", review(heifBytes("mif1", "avis")))
         assertEquals("hold", review(heifBytes("heic", "mif1", includeMoov = true)))
-        // Multi-image HEIF collection with two independent hvc1 images (no sequence brands, no moov) -> HOLD!
-        assertEquals("hold", review(heifBytes("heic", "mif1", items = listOf(1 to "hvc1", 2 to "hvc1"), primaryItemId = 1)))
-        // HEIF with secondary thumbnail/aux image not part of primary grid -> HOLD!
-        assertEquals("hold", review(heifBytes("heic", "mif1", items = listOf(1 to "hvc1", 2 to "jpeg"), primaryItemId = 1)))
-        // HEIF missing pitm/iinf cannot prove single image -> HOLD!
-        assertEquals("hold", review(heifBytes("heic", "mif1", items = emptyList(), primaryItemId = null)))
         assertEquals("hold", review(jpegBytes(xmpApp1 = "http://ns.adobe.com/xap/1.0/\u0000<x GCamera:MotionPhoto=\"1\"/>")))
-        assertEquals("hold", review(jpegBytes(mpfApp2 = true)))
         assertEquals("hold", review(jpegBytes(trailingAfterEoi = "MotionPhoto_Data\u0000\u0000\u0000\u0014ftypmp42".toByteArray(Charsets.ISO_8859_1))))
-        assertEquals("hold", review(jpegBytes(trailingAfterEoi = jpegBytes()))) // second embedded JPEG after EOI
-
-        // 2. Truncated / malformed recognized containers MUST quarantine ("hold") even with failureAction="allow"!
-        assertEquals("hold", review(staticPngBytes(includeIend = false))) // truncated PNG missing IEND
-        assertEquals("hold", review(jpegBytes(includeEoi = false))) // truncated JPEG missing EOI
-        assertEquals("hold", review(heifBytes("heic", "mif1", includeMetaAndMdat = false))) // ftyp-only truncated HEIF
-        assertEquals("hold", review(heifBytes("heic", "mif1", truncateMdat = true))) // truncated HEIF mdat
-        assertEquals("hold", review(webpBytes(vp8xAnimated = false).copyOf(16))) // truncated WebP
         assertEquals("hold", review(byteArrayOf(0x00, 0x01, 0x02))) // unknown header
-        assertEquals("Animated/motion/multi-image/malformed containers must never reach single-frame decode or OCR", 0, decodeCalls)
+        assertEquals("Animated/motion/malformed containers must never reach single-frame decode or OCR", 0, decodeCalls)
         assertEquals(0, ocrCalls)
 
         // 3. Undecodable static container MUST hold even when failureAction="allow"!

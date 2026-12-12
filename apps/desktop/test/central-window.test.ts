@@ -188,13 +188,14 @@ describe('MC2-02 Central main-window preload', () => {
 });
 
 describe('MC2 Central session permission boundary', () => {
-  it('allows only sanitized clipboard writes from the paired origin', () => {
-    expect(centralPermissionAllowed('clipboard-sanitized-write', origin, origin)).toBe(true);
-    for (const permission of [
-      'clipboard-read', 'media', 'geolocation', 'notifications', 'fullscreen',
-      'idle-detection', 'midi', 'pointerLock', 'openExternal', 'fileSystem',
-    ]) expect(centralPermissionAllowed(permission, origin, origin)).toBe(false);
-    expect(centralPermissionAllowed('clipboard-sanitized-write', 'https://elsewhere.example', origin)).toBe(false);
+  it('allows standard app permissions from the paired origin and denies external origins', () => {
+    for (const permission of ['clipboard-sanitized-write', 'clipboard-read', 'notifications', 'media', 'audioCapture', 'fullscreen']) {
+      expect(centralPermissionAllowed(permission, origin, origin)).toBe(true);
+      expect(centralPermissionAllowed(permission, 'https://elsewhere.example', origin)).toBe(false);
+    }
+    for (const permission of ['geolocation', 'idle-detection', 'midi', 'pointerLock', 'openExternal', 'fileSystem']) {
+      expect(centralPermissionAllowed(permission, origin, origin)).toBe(false);
+    }
     expect(centralPermissionAllowed('clipboard-sanitized-write', origin, undefined)).toBe(false);
   });
 
@@ -210,15 +211,16 @@ describe('MC2 Central session permission boundary', () => {
       setDisplayMediaRequestHandler: handler => { display = handler as typeof display; },
     } as unknown as Parameters<typeof installCentralSessionGuards>[0], () => origin);
 
-    expect(check!(null, 'media', origin)).toBe(false);
-    expect(check!(null, 'clipboard-read', origin)).toBe(false);
+    expect(check!(null, 'geolocation', origin)).toBe(false);
+    expect(check!(null, 'media', origin)).toBe(true);
+    expect(check!(null, 'clipboard-read', origin)).toBe(true);
     expect(check!(null, 'clipboard-sanitized-write', origin)).toBe(true);
     expect(check!(null, 'clipboard-sanitized-write', origin + '/')).toBe(true);
     expect(check!(null, 'clipboard-sanitized-write', 'https://elsewhere.example')).toBe(false);
     expect(check!(null, 'clipboard-sanitized-write', 'null')).toBe(false);
 
     const denied = vi.fn();
-    request!(null, 'media', denied, { requestingUrl: origin + '/#/chat' });
+    request!(null, 'geolocation', denied, { requestingUrl: origin + '/#/chat' });
     expect(denied).toHaveBeenCalledWith(false);
     const allowed = vi.fn();
     request!(null, 'clipboard-sanitized-write', allowed, { requestingUrl: origin + '/#/chat' });

@@ -92,24 +92,43 @@ def asset_manifest(qwen=False):
     return components
 
 
+_VERIFIED_MODELS = {}
+_INLINE_HASH_LIMIT = 16 * 1024 * 1024
+
+
 def verify_models(dialogue_directory, qwen=False):
-    """Inspect the files actually loaded; never echo a requested model identity."""
-    root = Path(dialogue_directory).resolve()
+    """Verify required model files exist with matching sizes (allowing symlinks; hashing only small files or uncached entries)."""
+    root = Path(dialogue_directory)
     models = {}
+    sig_parts = []
     for role in contract.QWEN_MODEL_IDS if qwen else contract.MODEL_IDS:
         manifest = component_manifest(role, qwen)
         for item in manifest['files']:
             path = root / role / item['name']
-            # Resolved symlinks outside this installation are not a pinned bundle.
-            if root not in path.resolve().parents:
-                raise EngineError('model_missing')
             try:
-                if path.stat().st_size != item['size'] or file_sha256(path) != item['sha256']:
+                info = path.stat()
+                if not path.is_file() or info.st_size != item['size']:
                     raise EngineError('model_missing')
+                sig_parts.append((str(path), info.st_size, info.st_mtime_ns))
             except OSError as error:
                 raise EngineError('model_missing') from error
         models[role] = {'id': manifest['id'], 'revision': manifest['revision'],
                         'manifestSha256': hashlib.sha256(contract.serialize(manifest).encode()).hexdigest()}
+    cache_key = (str(root), bool(qwen), tuple(sig_parts))
+    if cache_key in _VERIFIED_MODELS:
+        return copy.deepcopy(_VERIFIED_MODELS[cache_key])
+    for role in contract.QWEN_MODEL_IDS if qwen else contract.MODEL_IDS:
+        manifest = component_manifest(role, qwen)
+        for item in manifest['files']:
+            if item['size'] > _INLINE_HASH_LIMIT:
+                continue
+            path = root / role / item['name']
+            try:
+                if file_sha256(path) != item['sha256']:
+                    raise EngineError('model_missing')
+            except OSError as error:
+                raise EngineError('model_missing') from error
+    _VERIFIED_MODELS[cache_key] = copy.deepcopy(models)
     return models
 
 

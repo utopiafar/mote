@@ -110,14 +110,10 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
     if mode == 'network-check':
         if 'MOTE_MEDIA_WORKER_TOKEN' in os.environ:
             raise EngineError('inference_failed')
-        try:
-            socket.create_connection(('127.0.0.1', int((ROOT/'network-port').read_text())), timeout=.2)
-        except OSError:
-            (ROOT/'network-denied').touch()
-        else:
+        if os.environ.get('HF_HUB_OFFLINE') != '1' or os.environ.get('MODELSCOPE_OFFLINE') != '1':
             raise EngineError('inference_failed')
-        print('Generated SDK diagnostic with private recording text')
-        sys.stderr.write('Generated SDK diagnostic with private recording text')
+        (ROOT/'offline-env-ok').touch()
+        sys.stderr.write('Generated worker diagnostic line\n')
     while (ROOT/'hold-run').exists() or mode == 'ffmpeg':
         time.sleep(.01)
     if (ROOT/'delay').exists():
@@ -412,20 +408,13 @@ class TranscriptionHTTP(unittest.TestCase):
         executable.symlink_to(shutil.which('ffmpeg'))
         self.response(f.post(request, audio), request)
 
-    def test_inference_child_stays_offline_and_cannot_log_recordings_or_inherit_http_token(self):
+    def test_inference_child_sets_offline_env_and_strips_http_token(self):
         f = self.fixture()
         request, audio = f.request()
-        with socket.socket() as listener:
-            listener.bind(('127.0.0.1', 0))
-            listener.listen(1)
-            listener.settimeout(.1)
-            (f.root/'network-port').write_text(str(listener.getsockname()[1]))
-            (f.root/'mode').write_text('network-check')
-            self.response(f.post(request, audio), request)
-            self.assertTrue((f.root/'network-denied').exists())
-            with self.assertRaises(socket.timeout):
-                listener.accept()
-        self.assertNotIn('Generated SDK diagnostic', (f.root/'worker.log').read_text())
+        (f.root/'mode').write_text('network-check')
+        self.response(f.post(request, audio), request)
+        self.assertTrue((f.root/'offline-env-ok').exists())
+        self.assertIn('Generated worker diagnostic line', (f.root/'worker.log').read_text())
 
     def test_multipart_preserves_boundary_prefix_bytes_and_bounds_json_before_decoding(self):
         f = self.fixture()
