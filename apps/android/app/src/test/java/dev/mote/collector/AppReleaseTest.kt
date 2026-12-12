@@ -9,93 +9,197 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
-import java.security.KeyPairGenerator
-import java.security.Signature
-import java.util.Base64
 
 class AppReleaseTest {
-    private fun manifest() = JSONObject().put("schemaVersion", 1).put("component", "android").put("version", "0.5.0").put("channel", "stable").put("repository", "utopiafar/mote").put("tag", "android-v0.5.0")
-        .put("publishedAt", "2026-09-13T00:00:00Z").put("notesUrl", "https://github.com/utopiafar/mote/releases/tag/android-v0.5.0")
-        .put("assets", JSONArray().put(JSONObject().put("component", "android").put("platform", "android").put("arch", "arm64").put("format", "apk")
-            .put("name", "mote.apk").put("url", "https://github.com/utopiafar/mote/releases/download/android-v0.5.0/mote.apk").put("size", 100)
-            .put("sha256", "a".repeat(64)).put("packageName", "dev.mote.collector").put("versionCode", 6).put("certificateSha256", "b".repeat(64))))
-        .put("images", JSONArray())
-    private fun envelope(payload: JSONObject): ByteArray {
-        val bytes = payload.toString().toByteArray(); val signer = Signature.getInstance("SHA256withRSA"); signer.initSign(keys.private); signer.update(bytes)
-        return JSONObject().put("schemaVersion", 1).put("keyId", AppReleaseVerifier.KEY_ID).put("payload", Base64.getEncoder().encodeToString(bytes)).put("signature", Base64.getEncoder().encodeToString(signer.sign())).toString().toByteArray()
-    }
-    private fun grouped(version: String = "0.5.0"): JSONObject = manifest().put("component", "android").put("version", version).put("tag", "android-v$version")
-        .put("notesUrl", "https://github.com/utopiafar/mote/releases/tag/android-v$version").apply {
-            getJSONArray("assets").getJSONObject(0).put("url", "https://github.com/utopiafar/mote/releases/download/android-v$version/mote.apk")
-        }
-    private fun feed(tag: String, draft: Boolean = false, preview: Boolean = false) = JSONObject().put("tag_name", tag).put("draft", draft).put("prerelease", preview)
-    @Test fun componentReleasePinsAndroidTagAndRejectsOtherSignedStreams() {
-        val bytes = envelope(grouped())
-        assertEquals("android-v0.5.0", AppReleaseVerifier.verify(bytes, pem, UpdateConfig(), "0.5.0", "android-v0.5.0").tag)
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(bytes, pem, UpdateConfig(), "0.5.0", "v0.5.0") }
-        for (other in listOf("central", "desktop")) {
-            assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(envelope(grouped().put("component", other)), pem, UpdateConfig()) }
-            val mixed = grouped().apply { getJSONArray("assets").put(JSONObject().put("component", other).put("platform", "source").put("arch", "all").put("format", "tar.gz")) }
-            assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(envelope(mixed), pem, UpdateConfig()) }
-        }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(envelope(grouped().put("images", JSONArray().put(JSONObject().put("component", "server").put("image", "ghcr.io/utopiafar/mote@sha256:" + "a".repeat(64))))), pem, UpdateConfig()) }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(envelope(manifest().apply { remove("component") }), pem, UpdateConfig()) }
-    }
-    @Test fun paginatedFeedSelectsOnlyAndroidAndPrefersComponentTagsOverLegacy() {
-        val first = JSONArray(); repeat(100) { first.put(feed("desktop-v9.0.$it")) }
-        val second = JSONArray().put(feed("central-v8.0.0")).put(feed("v99.0.0")).put(feed("android-v0.5.0")).put(feed("android-v0.6.0")).put(feed("android-v9.0.0", draft = true))
-            .put(feed("android-v1.0.0-rc.1", preview = true))
+    private val sampleHash = "a".repeat(64)
+
+    private fun githubRelease(
+        tag: String,
+        assetName: String,
+        size: Long = 60_000_000L,
+        digest: Any? = "sha256:$sampleHash",
+        draft: Boolean = false,
+        prerelease: Boolean = false,
+        repository: String = "utopiafar/mote",
+        state: String = "uploaded",
+        downloadUrl: String = "https://github.com/$repository/releases/download/$tag/$assetName",
+    ): JSONObject = JSONObject()
+        .put("tag_name", tag)
+        .put("draft", draft)
+        .put("prerelease", prerelease)
+        .put("assets", JSONArray().put(
+            JSONObject()
+                .put("name", assetName)
+                .put("size", size)
+                .put("state", state)
+                .put("browser_download_url", downloadUrl)
+                .apply { if (digest != null) put("digest", digest) }
+        ))
+
+    @Test fun devFeedSelectsHighestRunAndRejectsProdOrMismatchedDevAssets() {
+        val page = JSONArray()
+            .put(githubRelease("android-v0.0.99", "mote-android-arm64-0.0.99.apk", prerelease = false))
+            .put(githubRelease("desktop-dev-99-abcdef012345", "mote-desktop-macos-dev-arm64-0.0.92.zip", prerelease = true))
+            .put(githubRelease("android-dev-46-275c533fe529", "mote-android-dev-arm64-0.0.92-build.46.apk", prerelease = true))
+            .put(githubRelease("android-dev-48-bc2219de4d4b", "mote-android-dev-arm64-0.0.92-build.48.apk", size = 62_573_141L, prerelease = true))
+            .put(githubRelease("android-dev-49-aaaaaaaaaaaa", "mote-android-dev-arm64-0.0.92-build.49.apk", draft = true, prerelease = true))
+            .put(githubRelease("android-dev-50-bbbbbbbbbbbb", "mote-android-dev-arm64-0.0.92-build.50.apk", prerelease = false))
+            .put(githubRelease("android-dev-51-cccccccccccc", "mote-android-dev-arm64-0.0.92-build.50.apk", prerelease = true))
+            .put(githubRelease("android-dev-52-dddddddddddd", "mote-android-arm64-0.0.92.apk", prerelease = true))
         val requested = mutableListOf<String>()
-        val network = UpdateNetwork(open = { url -> requested.add(url.toString()); Fake(url, when {url.host != "api.github.com" -> envelope(grouped("0.6.0")); url.query.endsWith("page=1") -> first.toString().toByteArray(); else -> second.toString().toByteArray()}, 200) })
-        val raw = network.check(UpdateConfig()); assertEquals("0.6.0", network.selectedVersion); assertEquals("android-v0.6.0", network.selectedTag)
-        assertEquals("android-v0.6.0", AppReleaseVerifier.verify(raw, pem, UpdateConfig(), network.selectedVersion, network.selectedTag).tag)
-        assertEquals(3, requested.size); assertTrue(requested.last().contains("/android-v0.6.0/")); assertFalse(requested.any { it.endsWith("/latest") })
+        val network = UpdateNetwork(open = { url -> requested.add(url.toString()); Fake(url, page.toString().toByteArray(), 200) })
+        val release = network.check(UpdateConfig(channel = "dev"))
+        assertEquals("android-dev-48-bc2219de4d4b", release.tag)
+        assertEquals("0.0.92-dev.48", release.version)
+        assertEquals("dev", release.channel)
+        assertEquals("android-dev-48-bc2219de4d4b", network.selectedTag)
+        assertEquals("0.0.92-dev.48", network.selectedVersion)
+        val asset = release.asset(AppReleaseVerifier.DEV_PACKAGE_NAME)!!
+        assertNull(release.asset(AppReleaseVerifier.PROD_PACKAGE_NAME))
+        assertEquals("mote-android-dev-arm64-0.0.92-build.48.apk", asset.name)
+        assertEquals(1_000_000_048L, asset.versionCode)
+        assertEquals("0.0.92-dev.48", asset.versionName)
+        assertEquals(62_573_141L, asset.size)
+        assertEquals(sampleHash, asset.sha256)
+        assertEquals(listOf("https://api.github.com/repos/utopiafar/mote/releases?per_page=100&page=1"), requested)
     }
-    @Test fun feedsRejectRetiredUnifiedTagsAndHaveABoundedPageLimit() {
+
+    @Test fun devFeedOrdersByMonotonicRunEvenAcrossBaseVersions() {
+        val page = JSONArray()
+            .put(githubRelease("android-dev-48-bc2219de4d4b", "mote-android-dev-arm64-0.1.0-build.48.apk", prerelease = true))
+            .put(githubRelease("android-dev-49-0f26fc1ef2f3", "mote-android-dev-arm64-0.0.92-build.49.apk", prerelease = true))
+        val network = UpdateNetwork(open = { url -> Fake(url, page.toString().toByteArray(), 200) })
+        val release = network.check(UpdateConfig(channel = "dev"))
+        assertEquals("android-dev-49-0f26fc1ef2f3", release.tag)
+        assertEquals(1_000_000_049L, release.asset(AppReleaseVerifier.DEV_PACKAGE_NAME)!!.versionCode)
+    }
+
+    @Test fun paginatedStableFeedSelectsOnlyProdAndroidReleasesAndSkipsLegacyOrDev() {
+        val first = JSONArray()
+        repeat(100) { first.put(githubRelease("desktop-v9.0.$it", "mote-desktop-macos-arm64-9.0.$it.zip")) }
+        val second = JSONArray()
+            .put(githubRelease("central-v8.0.0", "mote-server-8.0.0.tar.gz"))
+            .put(githubRelease("v99.0.0", "mote-android-arm64-99.0.0.apk"))
+            .put(githubRelease("android-dev-99-abcdef012345", "mote-android-dev-arm64-0.9.0-build.99.apk", prerelease = true))
+            .put(githubRelease("android-v0.0.89", "mote-android-dev-arm64-0.0.89.apk", prerelease = true))
+            .put(githubRelease("android-v0.5.0", "mote-android-arm64-0.5.0.apk"))
+            .put(githubRelease("android-v0.6.0", "mote-android-arm64-0.6.0.apk"))
+            .put(githubRelease("android-v9.0.0", "mote-android-arm64-9.0.0.apk", draft = true))
+            .put(githubRelease("android-v1.0.0-beta.1", "mote-android-arm64-1.0.0-beta.1.apk", prerelease = true))
         val requested = mutableListOf<String>()
-        val legacy = UpdateNetwork(open = { url -> requested.add(url.toString()); Fake(url, if (url.host == "api.github.com") JSONArray().put(feed("desktop-v9.0.0")).put(feed("v0.5.0")).toString().toByteArray() else envelope(manifest()), 200) })
-        assertEquals("not_found", assertThrows(UpdateFailure::class.java) { legacy.check(UpdateConfig()) }.code)
-        assertEquals(1, requested.size); assertTrue(requested.single().contains("api.github.com"))
-        val full = JSONArray(); repeat(100) { full.put(feed("central-v8.0.$it")) }; var pages = 0
+        val network = UpdateNetwork(open = { url ->
+            requested.add(url.toString())
+            val body = if (url.query.endsWith("page=1")) first else second
+            Fake(url, body.toString().toByteArray(), 200)
+        })
+        val release = network.check(UpdateConfig(channel = "stable"))
+        assertEquals("0.6.0", release.version)
+        assertEquals("android-v0.6.0", release.tag)
+        assertEquals("mote-android-arm64-0.6.0.apk", release.asset(AppReleaseVerifier.PROD_PACKAGE_NAME)!!.name)
+        assertNull(release.asset(AppReleaseVerifier.DEV_PACKAGE_NAME))
+        assertEquals(2, requested.size)
+        assertFalse(requested.any { it.endsWith("/latest") || it.endsWith("mote-release.json") })
+    }
+
+    @Test fun previewFeedSelectsHighestSemverAcrossBetaAndStableProdReleases() {
+        val page = JSONArray()
+            .put(githubRelease("android-dev-99-abcdef012345", "mote-android-dev-arm64-9.0.0-build.99.apk", prerelease = true))
+            .put(githubRelease("android-v0.0.89", "mote-android-dev-arm64-0.0.89.apk", prerelease = true))
+            .put(githubRelease("android-v0.6.0-beta.2", "mote-android-arm64-0.6.0-beta.2.apk", prerelease = true))
+            .put(githubRelease("android-v0.6.0-beta.10", "mote-android-arm64-0.6.0-beta.10.apk", prerelease = true))
+            .put(githubRelease("desktop-v9.0.0-beta.1", "mote-desktop-macos-arm64-9.0.0-beta.1.zip", prerelease = true))
+            .put(githubRelease("android-v0.5.0", "mote-android-arm64-0.5.0.apk", prerelease = false))
+            .put(githubRelease("android-v0.7.0-beta.1", "mote-android-arm64-0.7.0-beta.1.apk", draft = true, prerelease = true))
+        val network = UpdateNetwork(open = { url -> Fake(url, page.toString().toByteArray(), 200) })
+        val beta = network.check(UpdateConfig(channel = "preview"))
+        assertEquals("0.6.0-beta.10", beta.version)
+        assertEquals("android-v0.6.0-beta.10", beta.tag)
+
+        // When 0.6.0 stable ships after 0.6.0-beta.10, preview graduates cleanly to 0.6.0.
+        page.put(githubRelease("android-v0.6.0", "mote-android-arm64-0.6.0.apk", prerelease = false))
+        val graduated = UpdateNetwork(open = { url -> Fake(url, page.toString().toByteArray(), 200) }).check(UpdateConfig(channel = "preview"))
+        assertEquals("0.6.0", graduated.version)
+        assertEquals("android-v0.6.0", graduated.tag)
+    }
+
+    @Test fun feedsRejectRetiredUnifiedTagsUntrustedDownloadUrlsAndRespectPageLimit() {
+        val badUrl = githubRelease("android-v0.6.0", "mote-android-arm64-0.6.0.apk", downloadUrl = "https://example.com/mote-android-arm64-0.6.0.apk")
+        val badDigest = githubRelease("android-v0.6.0", "mote-android-arm64-0.6.0.apk", digest = "md5:1234")
+        val legacy = JSONArray()
+            .put(githubRelease("desktop-v9.0.0", "mote-desktop-macos-arm64-9.0.0.zip"))
+            .put(githubRelease("v0.5.0", "mote-android-arm64-0.5.0.apk"))
+            .put(badUrl)
+            .put(badDigest)
+        val network = UpdateNetwork(open = { url -> Fake(url, legacy.toString().toByteArray(), 200) })
+        assertEquals("not_found", assertThrows(UpdateFailure::class.java) { network.check(UpdateConfig()) }.code)
+
+        val full = JSONArray(); repeat(100) { full.put(githubRelease("central-v8.0.$it", "mote-server-8.0.$it.tar.gz")) }
+        var pages = 0
         val bounded = UpdateNetwork(open = { url -> pages++; Fake(url, full.toString().toByteArray(), 200) })
-        assertEquals("not_found", assertThrows(UpdateFailure::class.java) { bounded.check(UpdateConfig()) }.code); assertEquals(10, pages)
+        assertEquals("not_found", assertThrows(UpdateFailure::class.java) { bounded.check(UpdateConfig()) }.code)
+        assertEquals(10, pages)
     }
-    @Test fun previewFeedOrdersOnlyMatchingAndroidPrereleasesAndPinsTheirSignedTag() {
-        val page = JSONArray().put(feed("android-v0.6.0-rc.2", preview = true)).put(feed("android-v0.6.0-rc.10", preview = true))
-            .put(feed("desktop-v9.0.0-rc.1", preview = true)).put(feed("android-v1.0.0")).put(feed("android-v0.7.0-rc.1", draft = true, preview = true))
-        val network = UpdateNetwork(open = { url -> Fake(url, if (url.host == "api.github.com") page.toString().toByteArray() else envelope(grouped("0.6.0-rc.10").put("channel", "preview")), 200) })
-        val config = UpdateConfig(channel = "preview"); val raw = network.check(config)
-        assertEquals("0.6.0-rc.10", network.selectedVersion); assertEquals("android-v0.6.0-rc.10", network.selectedTag)
-        assertEquals(network.selectedTag, AppReleaseVerifier.verify(raw, pem, config, network.selectedVersion, network.selectedTag).tag)
+
+    @Test fun storedCandidateRoundTripsAndRejectsChannelOrRepositoryMismatch() {
+        val devJson = githubRelease("android-dev-48-bc2219de4d4b", "mote-android-dev-arm64-0.0.92-build.48.apk", prerelease = true)
+        val devConfig = UpdateConfig(channel = "dev")
+        val release = AppReleaseVerifier.parseGitHubRelease(devJson, devConfig)!!
+        val bytes = release.toJson().toString().toByteArray(Charsets.UTF_8)
+        assertEquals(release, AppReleaseVerifier.parseStoredCandidate(bytes, devConfig))
+        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.parseStoredCandidate(bytes, UpdateConfig(channel = "stable")) }
+        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.parseStoredCandidate(bytes, UpdateConfig(repository = "other/mote", channel = "dev")) }
+        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.parseStoredCandidate(ByteArray(AppReleaseVerifier.MAX_CANDIDATE + 1), devConfig) }
+
+        val tamperedUrl = release.toJson().apply {
+            getJSONArray("assets").getJSONObject(0).put("url", "https://example.com/evil.apk")
+        }.toString().toByteArray(Charsets.UTF_8)
+        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.parseStoredCandidate(tamperedUrl, devConfig) }
     }
-    @Test fun signedRawPayloadIsAuthenticatedBeforeTrustingAssets() {
-        val bytes = envelope(manifest()); val verified = AppReleaseVerifier.verify(bytes, pem, UpdateConfig())
-        assertEquals(6L, verified.asset("dev.mote.collector")!!.versionCode); assertNull(verified.asset("dev.mote.collector.dev"))
-        val forged = JSONObject(String(bytes)).put("payload", Base64.getEncoder().encodeToString(manifest().put("version", "9.0.0").toString().toByteArray()))
-        assertEquals("manifest_signature", assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(forged.toString().toByteArray(), pem, UpdateConfig()) }.code)
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(JSONObject(String(bytes)).put("keyId", "remote-supplied-key").toString().toByteArray(), pem, UpdateConfig()) }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(bytes, pem, UpdateConfig("untrusted/mirror")) }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(bytes, pem, UpdateConfig(channel = "preview")) }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(bytes, pem, UpdateConfig(), "0.6.0") }
+
+    @Test fun profileChannelDefaultsAndVersionComparisonsAreConsistent() {
+        assertEquals("dev", UpdateConfig.defaultChannel(RuntimeProfile.DEV, "0.0.92-dev.48"))
+        assertEquals("dev", UpdateConfig.normalizeChannel("stable", RuntimeProfile.DEV, "0.0.92-dev.48"))
+        assertEquals("dev", UpdateConfig.normalizeChannel("preview", RuntimeProfile.DEV, "0.0.92-dev.48"))
+        assertEquals("stable", UpdateConfig.defaultChannel(RuntimeProfile.PROD, "0.0.92"))
+        assertEquals("preview", UpdateConfig.defaultChannel(RuntimeProfile.PROD, "0.1.0-beta.1"))
+        assertEquals("preview", UpdateConfig.normalizeChannel("preview", RuntimeProfile.PROD, "0.0.92"))
+        assertEquals("stable", UpdateConfig.normalizeChannel("dev", RuntimeProfile.PROD, "0.0.92"))
+        assertEquals("preview", UpdateConfig.normalizeChannel("dev", RuntimeProfile.PROD, "0.1.0-beta.1"))
+
+        val dev48 = AppReleaseVerifier.parseGitHubRelease(
+            githubRelease("android-dev-48-bc2219de4d4b", "mote-android-dev-arm64-0.0.92-build.48.apk", prerelease = true),
+            UpdateConfig(channel = "dev"),
+        )!!
+        val devAsset = dev48.asset(AppReleaseVerifier.DEV_PACKAGE_NAME)!!
+        assertTrue(AppReleaseVerifier.isNewer(dev48, devAsset, "0.0.92-dev.47", 1_000_000_047L))
+        assertTrue(AppReleaseVerifier.isNewer(dev48, devAsset, "0.0.92-dev", 103L))
+        assertFalse(AppReleaseVerifier.isNewer(dev48, devAsset, "0.0.92-dev.48", 1_000_000_048L))
+        assertFalse(AppReleaseVerifier.isNewer(dev48, devAsset, "0.0.92-dev.49", 1_000_000_049L))
+
+        val prod93 = AppReleaseVerifier.parseGitHubRelease(
+            githubRelease("android-v0.0.93", "mote-android-arm64-0.0.93.apk"),
+            UpdateConfig(channel = "stable"),
+        )!!
+        val prodAsset = prod93.asset(AppReleaseVerifier.PROD_PACKAGE_NAME)!!
+        assertTrue(AppReleaseVerifier.isNewer(prod93, prodAsset, "0.0.92", 103L))
+        assertFalse(AppReleaseVerifier.isNewer(prod93, prodAsset, "0.0.93", 104L))
+        assertFalse(AppReleaseVerifier.isNewer(prod93, prodAsset, "0.0.94", 105L))
     }
-    @Test fun schemaRejectsDuplicateIdentityWrongHostsAndNonIntegerVersion() {
-        val wrongHost = manifest().apply { getJSONArray("assets").getJSONObject(0).put("url", "https://example.com/mote.apk") }
-        val duplicate = manifest().apply { getJSONArray("assets").put(JSONObject(getJSONArray("assets").getJSONObject(0).toString()).put("name", "other.apk").put("url", "https://github.com/utopiafar/mote/releases/download/android-v0.5.0/other.apk")) }
-        val fraction = manifest().apply { getJSONArray("assets").getJSONObject(0).put("versionCode", 6.5) }
-        for (value in listOf(wrongHost, duplicate, fraction, manifest().put("publicKey", pem), manifest().put("tag", "v0.6.0")))
-            assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(envelope(value), pem, UpdateConfig()) }
-        assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(ByteArray(AppReleaseVerifier.MAX_MANIFEST + 1), pem, UpdateConfig()) }
-    }
+
     @Test fun semverPrereleaseOrderingAndStrictRepository() {
         assertTrue(AppReleaseVerifier.compareVersions("0.5.0", "0.5.0-rc.10") > 0)
         assertTrue(AppReleaseVerifier.compareVersions("0.5.0-rc.10", "0.5.0-rc.2") > 0)
         assertTrue(AppReleaseVerifier.compareVersions("0.5.0-alpha-beta.2", "0.5.0-alpha-beta.1") > 0)
         assertFalse(AppReleaseVerifier.validVersion("0.5.0-01")); assertFalse(AppReleaseVerifier.validVersion("01.5.0"))
         assertThrows(UpdateFailure::class.java) { UpdateConfig("owner/repo/../../other").validate() }
+        assertThrows(UpdateFailure::class.java) { UpdateConfig(channel = "nightly").validate() }
+        UpdateConfig(channel = "dev").validate()
     }
+
     @Test fun truncatedDownloadResumesExactlyAndRejectsChecksumOrUnsafeRedirect() {
         val directory = Files.createTempDirectory("update-fixture").toFile(); val part = java.io.File(directory, "fixture.part")
-        val body = "合成应用下载字节，不是APK".repeat(100).toByteArray(); val hash = SourceRules.hash(String(body)); val asset = AppReleaseAsset("mote.apk", "https://github.com/utopiafar/mote/releases/download/android-v0.5.0/mote.apk", body.size.toLong(), hash, "dev.mote.collector", 6, "b".repeat(64))
+        val body = "合成应用下载字节，不是APK".repeat(100).toByteArray(); val hash = SourceRules.hash(String(body))
+        val asset = AppReleaseAsset("mote.apk", "https://github.com/utopiafar/mote/releases/download/android-v0.5.0/mote.apk", body.size.toLong(), hash, "dev.mote.collector", 6, "b".repeat(64), "0.5.0")
         val first = body.copyOfRange(0, 50)
         try {
             assertThrows(IOException::class.java) { UpdateNetwork(open = { Fake(it, first, 200, mapOf("Content-Length" to body.size.toString())) }).download(asset, part) {} }
@@ -109,28 +213,27 @@ class AppReleaseTest {
             for (url in listOf("http://github.com/path", "https://github.com:8443/path", "https://secret@github.com/path", "https://api.github.com.evil.test/path")) assertThrows(UpdateFailure::class.java) { UpdateNetwork.validateUrl(URL(url)) }
         } finally { directory.deleteRecursively() }
     }
-    @Test fun deeplyNestedUnsignedReleaseMetadataStopsBeforeFetchingTheManifest() {
+
+    @Test fun deeplyNestedUnsignedReleaseMetadataIsRejectedCleanly() {
         val nested = "[".repeat(64) + "0" + "]".repeat(64)
-        val metadata = """{"draft":false,"prerelease":false,"tag_name":"android-v0.5.0","untrusted":$nested}""".toByteArray()
+        val metadata = """[{"draft":false,"prerelease":false,"tag_name":"android-v0.5.0","untrusted":$nested}]""".toByteArray()
         val requested = mutableListOf<String>()
         val network = UpdateNetwork(open = { url -> requested.add(url.toString()); Fake(url, metadata, 200) })
         assertEquals("response", assertThrows(UpdateFailure::class.java) { network.check(UpdateConfig()) }.code)
         assertEquals(listOf("https://api.github.com/repos/utopiafar/mote/releases?per_page=100&page=1"), requested)
     }
-    @Test fun oversizedNestingInUnsignedManifestIsRejectedAsAnOrdinaryUpdateFailure() {
+
+    @Test fun oversizedNestingInStoredCandidateIsRejectedAsAnOrdinaryUpdateFailure() {
         val nested = "[".repeat(20000) + "0" + "]".repeat(20000)
-        val raw = """{"schemaVersion":$nested,"keyId":"${AppReleaseVerifier.KEY_ID}","payload":"","signature":""}""".toByteArray()
-        assertEquals("manifest", assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.verify(raw, pem, UpdateConfig()) }.code)
+        val raw = """{"schemaVersion":$nested}""".toByteArray()
+        assertEquals("manifest", assertThrows(UpdateFailure::class.java) { AppReleaseVerifier.parseStoredCandidate(raw, UpdateConfig()) }.code)
     }
+
     private class Fake(url: URL, val bytes: ByteArray, val status: Int, val headers: Map<String, String> = emptyMap()) : HttpURLConnection(url) {
         override fun connect() = Unit; override fun disconnect() = Unit; override fun usingProxy() = false
         override fun getResponseCode() = status
         override fun getInputStream() = ByteArrayInputStream(bytes)
         override fun getHeaderField(name: String) = headers[name]
         override fun getContentLengthLong() = headers["Content-Length"]?.toLong() ?: -1
-    }
-    companion object {
-        private val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(3072) }.generateKeyPair()
-        private val pem = "-----BEGIN PUBLIC KEY-----\n" + Base64.getEncoder().encodeToString(keys.public.encoded) + "\n-----END PUBLIC KEY-----"
     }
 }

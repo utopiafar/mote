@@ -1,6 +1,6 @@
 # 更新与回退
 
-Central、macOS、Android独立更新。Desktop/Android Dev从对应Dev Pre-release下载ZIP/APK；Central Dev使用Actions Artifact。Beta/正式版下载对应组件Prod附件。当前不发布签名更新清单或GHCR镜像，具体产物见[发布](releasing.md)。
+Central、macOS、Android独立更新。Android 可在应用内「应用更新」直接检测 GitHub Releases、自动下载并触发系统安装确认（Dev 检测 `android-dev-*`，正式版检测 `android-vX.Y.Z`，预览版检测 `android-vX.Y.Z-beta.N` 及更高正式版），校验 SHA-256、APK 签名、同证书、包名与递增 versionCode；Desktop Dev 从对应 Dev Pre-release 下载 ZIP，Central Dev 使用 Actions Artifact。具体产物见[发布](releasing.md)。
 
 ## 格式与资料
 
