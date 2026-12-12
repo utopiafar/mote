@@ -1,4 +1,4 @@
-import {createContext,useContext,useState} from 'react';
+import {createContext,useContext,useEffect,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {moteText} from '@mote/shared/i18n';
 import {collectedMaterialVersions,sourceItemKinds} from '@mote/shared';
@@ -25,13 +25,22 @@ function formatTimeMeta(item:Item):string{
   if(item.startMs===0&&item.endMs===0)return '';
   return recordingClock(item.startMs);
 }
-export const SourceMaterialToolsContext=createContext<{target:HTMLElement|null}|undefined>(undefined);
+export const SourceMaterialToolsContext=createContext<{target:HTMLElement|null;onRawChange?:(raw:boolean)=>void}|undefined>(undefined);
 export function SourceMaterialView({api,value,fallback,onOpen}:ViewProps){
   const tools=useContext(SourceMaterialToolsContext);
   const [position,setPosition]=useState<Position>({block:0,offset:0}),[history,setHistory]=useState<Position[]>([]),[raw,setRaw]=useState(false);
+  const [needsPoll,setNeedsPoll]=useState(false);
   const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(value.ref);
-  const page=useResource<Page>(api,match&&!raw?`/api/materials/${match[1]}/source-view?`+new URLSearchParams({revision:match[2],block:String(position.block),offset:String(position.offset),length:'4000'}):null,5000);
+  const page=useResource<Page>(api,match&&!raw?`/api/materials/${match[1]}/source-view?`+new URLSearchParams({revision:match[2],block:String(position.block),offset:String(position.offset),length:'4000'}):null,needsPoll?5000:undefined);
   const pending=page.error instanceof ApiError&&page.error.status===409&&page.error.code==='conflict';
+  useEffect(()=>{
+    const state=page.data?.material?.coverage?.state;
+    setNeedsPoll(Boolean(pending||state==='pending'||state==='partial'));
+  },[pending,page.data]);
+  useEffect(()=>{
+    tools?.onRawChange?.(raw);
+    return ()=>{tools?.onRawChange?.(false);};
+  },[tools,raw]);
   const go=(next:Position)=>{setHistory(old=>[...old,position]);setPosition(next);};
   if(!match)return <>{fallback}</>;
   const structureControl=<button className="button subtle" aria-expanded={raw} onClick={()=>setRaw(!raw)}>{raw?moteText('返回阅读视图'):moteText('查看原始结构')}</button>;

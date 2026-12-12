@@ -83,7 +83,8 @@ export class ArchivedFileStore {
   }
   read(id:string):Buffer {return this.store.assets.read(this.get(id).hash);}
   *bytes(id:string){const file=this.get(id);for(const part of this.store.assets.bytes(file.hash)){this.get(id);yield part;}}
-  stream(id:string){return Readable.from(this.bytes(id));}
+  async *bytesAsync(id:string){const file=this.get(id);for await(const part of this.store.assets.bytesAsync(file.hash)){this.get(id);yield part;}}
+  stream(id:string){return Readable.from(this.bytesAsync(id));}
 
   attach(captureId:string,fileIds:string[]):void {
     if(!this.store.evidence([captureId]).length)throw new StoreError('Attachment evidence is missing',409);

@@ -48,10 +48,18 @@ const taskStatus={
  * feedback is also the sole writer for a bulk dismissal. */
 export class AssistantIdeas{
  private readonly records:TaskRecords;
+ private countCache?:{versionKey:string;count:number;expiresAt:number};
  constructor(private readonly store:EvidenceStore,private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>,
   private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>,private readonly tasks:Pick<AssistantTasks,'get'>,
   private readonly reader:EvidenceReader){
   this.records=new TaskRecords(store);
+ }
+ private dbVersionKey():string{
+  const db=this.store.db;
+  const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
+  const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
+  const changes=Number((db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
+  return `${schema}:${data}:${changes}`;
  }
 
  private snapshot<T>(read:()=>T):T{
@@ -118,13 +126,13 @@ export class AssistantIdeas{
   }
  }
 
- private read(scope:QueryScope,now:number,includeStarted=false){
+ private read(scope:QueryScope,now:number,includeStarted=false,onSnoozedUntil?:(at:number)=>void){
   const mine:IdeaItem[]=[],yours:IdeaItem[]=[],started:StartedIdea[]=[];
   const canIgnoreAll=unfiltered(scope);
   const questionSeen={watermark:0,items:[] as Array<{id:string;revision:number}>,operationIds:new Set<string>()};
   const clarifications=[...this.questionIdeas(scope,questionSeen)];
   let watermark=0;
-  for(const card of this.cards.ideaCandidates(scope,now,{includeStarted})){
+  for(const card of this.cards.ideaCandidates(scope,now,{includeStarted,onSnoozedUntil})){
    if(card.taskId){
     const item=this.startedIdea(card,scope,questionSeen.operationIds);
     if(item)started.push(item);
@@ -153,10 +161,20 @@ export class AssistantIdeas{
  }
 
  count():number{
-  return this.snapshot(()=>{
-   const {mine,yours}=this.read(all,Date.now());
+  const db=this.store.db,now=Date.now();
+  if(!db.isTransaction){
+   const key=this.dbVersionKey();
+   if(this.countCache&&this.countCache.versionKey===key&&now<this.countCache.expiresAt)return this.countCache.count;
+  }
+  let nextSnooze=Infinity;
+  const total=this.snapshot(()=>{
+   const {mine,yours}=this.read(all,now,false,at=>{if(at<nextSnooze)nextSnooze=at;});
    return mine.length+yours.length;
   });
+  if(!db.isTransaction){
+   this.countCache={versionKey:this.dbVersionKey(),count:total,expiresAt:Math.min(nextSnooze,now+30_000)};
+  }
+  return total;
  }
 
  ignoreAll({upToSeq,upToQuestionAt,viewRevision}:IdeasIgnoreAllInput):IdeasIgnoreAllResult{

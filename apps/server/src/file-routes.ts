@@ -75,7 +75,7 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     let start=0,end=manifest.sizeBytes-1;const range=req.headers.range;
     if(range){const match=/^bytes=(\d*)-(\d*)$/.exec(range);if(!match||(!match[1]&&!match[2]))throw new StoreError('Invalid byte range',416);if(!match[1])start=Math.max(0,manifest.sizeBytes-Number(match[2]));else{start=Number(match[1]);if(match[2])end=Math.min(end,Number(match[2]));}if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start>=manifest.sizeBytes)throw new StoreError('Invalid byte range',416);reply.code(206).header('Content-Range',`bytes ${start}-${end}/${manifest.sizeBytes}`);}
     const mime=manifest.item.mimeType?.startsWith('audio/')?manifest.item.mimeType:'application/octet-stream';
-    const bytes=function*(){for(const part of files.bytes(currentId,start,end)){fileAccess(req);yield part;}};
+    const bytes=async function*(){for await(const part of files.bytesAsync(currentId,start,end)){fileAccess(req);yield part;}};
     return reply.header('Accept-Ranges','bytes').header('Content-Length',Math.max(0,end-start+1)).header('Content-Disposition',`${mime==='application/octet-stream'||(req.query as {download?:string}).download==='1'?'attachment':'inline'}; filename*=UTF-8''${encodeURIComponent(manifest.item.title??'').replace(/'/g,'%27')}`).type(mime).send(Readable.from(bytes()));
   });
   app.get('/api/files/:id/thumbnail',async(req,reply)=>{

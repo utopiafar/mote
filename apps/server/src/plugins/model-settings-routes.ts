@@ -4,8 +4,32 @@ import {codexModels} from '../model-catalog.js';
 import {modelProfileIdSchema,type ModelSettingsStore} from '../model-settings.js';
 import {sendConditionalJson} from '../http-etag.js';
 export function registerModelSettingsRoutes(app:FastifyInstance,modelSettings:ModelSettingsStore,codex:Parameters<typeof codexModels>[1]){
+  const CODEX_CATALOG_FRESH_MS=60_000,CODEX_CATALOG_STALE_MS=300_000;
   let codexCatalogPending:ReturnType<typeof codexModels>|undefined;
-  app.get('/api/model-settings/codex-models',async()=>codexCatalogPending??=codexModels(undefined,codex).finally(()=>{codexCatalogPending=undefined;}));
+  let codexCatalogCached:{value:Awaited<ReturnType<typeof codexModels>>;fetchedAt:number}|undefined;
+  let closed=false;
+  app.addHook('onClose',async()=>{closed=true;codexCatalogCached=undefined;});
+  const fetchCodexCatalog=()=>{
+    if(codexCatalogPending)return codexCatalogPending;
+    const run=codexModels(undefined,codex).then(value=>{
+      if(!closed)codexCatalogCached={value,fetchedAt:Date.now()};
+      return value;
+    }).finally(()=>{if(codexCatalogPending===run)codexCatalogPending=undefined;});
+    codexCatalogPending=run;
+    return run;
+  };
+  app.get('/api/model-settings/codex-models',async req=>{
+    const force=(req.query as {refresh?:string}|undefined)?.refresh==='1';
+    const now=Date.now();
+    if(!force&&codexCatalogCached&&now-codexCatalogCached.fetchedAt<CODEX_CATALOG_FRESH_MS){
+      return codexCatalogCached.value;
+    }
+    if(!force&&codexCatalogCached&&now-codexCatalogCached.fetchedAt<CODEX_CATALOG_STALE_MS){
+      void fetchCodexCatalog().catch(()=>{});
+      return codexCatalogCached.value;
+    }
+    return fetchCodexCatalog();
+  });
   app.get('/api/model-settings/profiles/:id/models',async req=>modelSettings.profileModels(z.object({id:modelProfileIdSchema}).parse(req.params).id));
   app.post('/api/model-settings/models',{bodyLimit:65536},async req=>modelSettings.models(req.body));
   app.get('/api/model-settings',async(request,reply)=>sendConditionalJson(request,reply,modelSettings.view()));

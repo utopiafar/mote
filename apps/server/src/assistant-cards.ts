@@ -442,7 +442,7 @@ export class AssistantCards {
  }
  /** Use the current publication's sequence so a new version is outside the
   * watermark of a page that only saw its predecessor. */
- ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false}={}):IdeaCard[]{
+ ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,onSnoozedUntil}:{upToSeq?:number;includeStarted?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
   return this.transaction(()=>{
    const db=this.store.db,items:IdeaCard[]=[];
@@ -467,7 +467,13 @@ export class AssistantCards {
      // A hidden decision cannot make a handled card actionable again.
      if(decisions.get(row.id)?.n!==feedback.length||feedback.some(({action})=>action!=='later'))continue;
      const later=feedback.at(-1);
-     if(later&&(!later.until||now<Date.parse(later.until)))continue;
+     if(later){
+      const until=later.until?Date.parse(later.until):NaN;
+      if(!later.until||now<until){
+       if(Number.isFinite(until)&&until>now)onSnoozedUntil?.(until);
+       continue;
+      }
+     }
     }
     items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
      body:visible.body.body,taskId,startable:!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence).taskScope!==null});

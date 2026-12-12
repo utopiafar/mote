@@ -38,6 +38,35 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
       if(archiveUploads.largeJsonBody(req))archiveUploads.admit(req);
       return diagnostics.measure('ingest','import',()=>store.importArchive(req.body),r=>({count:r.imported}));
     }));
-    app.get('/api/storage-statistics',async()=>{const types=new Map((store.db.prepare("SELECT object_hash,MIN(json_extract(manifest,'$.item.mimeType')) AS mime FROM file_versions WHERE object_hash IS NOT NULL GROUP BY object_hash").all() as {object_hash:string;mime:string}[]).map(r=>[r.object_hash,r.mime]));const report=await storageStatistics([config.dataDir],path=>path.startsWith(files.objects+'/')?types.get(path.slice(files.objects.length+1).split('/')[0])??'original':undefined);return {...report,logical:store.storageBreakdown()};});
+    const STORAGE_STATS_FRESH_MS=15_000,STORAGE_STATS_STALE_MS=60_000;
+    let cachedReport:{value:Awaited<ReturnType<typeof storageStatistics>>;fetchedAt:number}|undefined;
+    let pendingReport:Promise<Awaited<ReturnType<typeof storageStatistics>>>|undefined;
+    let closed=false;
+    app.addHook('onClose',async()=>{closed=true;cachedReport=undefined;});
+    const measureStorage=()=>{
+      if(pendingReport)return pendingReport;
+      const run=(async()=>{
+        const types=new Map((store.db.prepare("SELECT object_hash,MIN(json_extract(manifest,'$.item.mimeType')) AS mime FROM file_versions WHERE object_hash IS NOT NULL GROUP BY object_hash").all() as {object_hash:string;mime:string}[]).map(r=>[r.object_hash,r.mime]));
+        const report=await storageStatistics([config.dataDir],path=>path.startsWith(files.objects+'/')?types.get(path.slice(files.objects.length+1).split('/')[0])??'original':undefined);
+        if(!closed)cachedReport={value:report,fetchedAt:Date.now()};
+        return report;
+      })().finally(()=>{if(pendingReport===run)pendingReport=undefined;});
+      pendingReport=run;
+      return run;
+    };
+    app.get('/api/storage-statistics',async req=>{
+      const force=(req.query as {refresh?:string}|undefined)?.refresh==='1';
+      const now=Date.now();
+      let report:Awaited<ReturnType<typeof storageStatistics>>;
+      if(!force&&cachedReport&&now-cachedReport.fetchedAt<STORAGE_STATS_FRESH_MS){
+        report=cachedReport.value;
+      }else if(!force&&cachedReport&&now-cachedReport.fetchedAt<STORAGE_STATS_STALE_MS){
+        report=cachedReport.value;
+        void measureStorage().catch(()=>{});
+      }else{
+        report=await measureStorage();
+      }
+      return {...report,logical:store.storageBreakdown()};
+    });
   }});
 }

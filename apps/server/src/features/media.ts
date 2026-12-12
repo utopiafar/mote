@@ -53,11 +53,16 @@ export interface MediaModelsFeatureDependencies {
 export function mediaModelsFeature(dependencies:MediaModelsFeatureDependencies):FeatureRoute {
   return Object.freeze({id:'mote.media',mount(app:FastifyInstance){
     const media=mediaRuntimeSettings(dependencies.media),mediaAssets=dependencies.mediaAssets;
-    app.get('/api/media-models',async()=>{
+    let pendingView:Promise<ReturnType<typeof mediaModelsViewSchema.parse>>|undefined;
+    const computeView=async()=>{
       const status=mediaAssets.statuses(),token=media.workerToken;
       const probe=async(url:string)=>{if(!token)return null;try{const response=await fetch(url,{headers:{Authorization:`Bearer ${token}`},redirect:'error',signal:AbortSignal.timeout(1200)});return response.ok?await response.json():null;}catch{return null;}};
       const ocrHealth=new URL(media.ocrEndpoint),asrHealth=new URL(media.asrEndpoint);ocrHealth.pathname='/health';asrHealth.pathname='/health';
-      const [ocr,dialogue]=dependencies.runtimeStatus?[null,null]:await Promise.all([status.ocr.state==='ready'?probe(ocrHealth.toString()):null,status.dialogue.state==='ready'?probe(asrHealth.toString()):null]);
+      const probedRoles=new Set<MediaRole>();
+      const [ocr,dialogue]=dependencies.runtimeStatus?[null,null]:await Promise.all([
+        status.ocr.state==='ready'?(probedRoles.add('ocr'),probe(ocrHealth.toString())):null,
+        status.dialogue.state==='ready'?(probedRoles.add('dialogue'),probedRoles.add('speaker-wespeaker'),probe(asrHealth.toString())):null,
+      ]);
       // A still-running old Whisper worker cannot describe this FunASR
       // installation. Keep it unavailable instead of advertising its old
       // faster_whisper/sherpa dependencies as requirements of the new model.
@@ -72,12 +77,24 @@ export function mediaModelsFeature(dependencies:MediaModelsFeatureDependencies):
       };
       if(dependencies.runtimeStatus)await Promise.all(mediaRoleSchema.options.map(async role=>{
         if(status[role].state!=='ready'){runtime[role]={runtimeReady:false};return;}
+        probedRoles.add(role);
         try{
           const parsed=z.object({runtimeReady:z.boolean(),missingDependencies:mediaModelStatusSchema.shape.missingDependencies}).strict().safeParse(await dependencies.runtimeStatus!(role));
           runtime[role]=parsed.success?parsed.data:{runtimeReady:false};
         }catch{runtime[role]={runtimeReady:false};}
       }));
-      return mediaModelsViewSchema.parse(Object.fromEntries(mediaRoleSchema.options.map(role=>[role,{...mediaAssets.status(role),...runtime[role],runtimeReady:mediaAssets.ready(role)&&runtime[role].runtimeReady===true&&!(runtime[role].missingDependencies?.length)}])));
+      // Re-verify asset readiness after async probes only for roles that awaited external health;
+      // unprobed roles reuse their already-read status without redundant statSync scans.
+      return mediaModelsViewSchema.parse(Object.fromEntries(mediaRoleSchema.options.map(role=>{
+        const current=probedRoles.has(role)?mediaAssets.status(role):status[role];
+        return [role,{...current,...runtime[role],runtimeReady:current.state==='ready'&&runtime[role].runtimeReady===true&&!(runtime[role].missingDependencies?.length)}];
+      })));
+    };
+    app.get('/api/media-models',async()=>{
+      if(pendingView)return pendingView;
+      const run=computeView().finally(()=>{if(pendingView===run)pendingView=undefined;});
+      pendingView=run;
+      return run;
     });
     app.post('/api/media-models/:role/install',async(req,reply)=>{const {role}=z.object({role:mediaRoleSchema}).strict().parse(req.params);const {source}=z.object({source:z.enum(['auto','official','mirror']).default('auto')}).strict().parse(req.body??{});return reply.code(202).send(mediaAssets.install(role,source));});
     app.post('/api/media-models/:role/cancel',async(req)=>{const {role}=z.object({role:mediaRoleSchema}).strict().parse(req.params);z.object({}).strict().parse(req.body??{});return mediaAssets.cancel(role);});
