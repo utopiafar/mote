@@ -275,6 +275,7 @@ export const goalRecordingDetailsSchema=z.object({
   kind:z.enum(['plan','topic']),
   recordedAt:timestamp,
   dueText:pageText(80).optional(),
+  caveat:pageText(80).optional(),
   lastProgress:goalProgressSchema.required({evidenceId:true}).optional(),
 }).strict();
 
@@ -282,6 +283,7 @@ export const goalRecordingItemSchema=goalRecordingDetailsSchema.extend({
   id:z.string().uuid(),
   title:pageText(500),
   body:pageText(8000),
+  sourceLabel:pageText(80).optional(),
   evidenceId:z.string().uuid(),
   revision:recordRevision,
 }).strict();

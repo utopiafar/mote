@@ -377,7 +377,6 @@
   "交互问答并发": "Interactive query concurrency",
   "后台 Agent 并发": "Background agent concurrency",
   "不可用日历：{0}（可取消选择）": "Unavailable calendar: {0} (deselect to remove)",
-  "待做议题": "Open topics",
   "操作未完成，重试": "Action incomplete. Please retry.",
   "日程执行范围授权": "Calendar execution scope",
   "授权资料来源": "Authorized input sources",

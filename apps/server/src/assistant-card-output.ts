@@ -32,7 +32,7 @@ export type AssistantCheckIssue=string|{
 
 /** Only static schema/protocol-owned keys may be named in feedback so private
  * model-authored keys can never be echoed into repair prompts or traces. */
-const KNOWN_SCHEMA_KEYS=new Set('answer citationIds draft reason cards commitments recordingItems activities action cardId relatedCardIds title body reminderReason feed category subject gist matterId codingNextStep request evidence id offset length quote workEvidenceIndex evidenceIndex commitmentId kind occurredAt summary changes direction dueText progress update memories coverage capacity saturated sourceTime actor status basis uncertainty ref memoryCandidates workRecords events actionCues'.split(' '));
+const KNOWN_SCHEMA_KEYS=new Set('answer citationIds draft reason cards commitments recordingItems activities action cardId relatedCardIds title body reminderReason feed category subject gist matterId codingNextStep request evidence id offset length quote workEvidenceIndex evidenceIndex commitmentId kind occurredAt summary changes direction dueText caveat progress update memories coverage capacity saturated sourceTime actor status basis uncertainty ref memoryCandidates workRecords events actionCues'.split(' '));
 
 function pickClosestUnionBranch(unionErrors:readonly z.ZodError[]):z.ZodError|undefined {
  let best:z.ZodError|undefined;

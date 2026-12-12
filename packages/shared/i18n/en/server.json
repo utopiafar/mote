@@ -223,5 +223,7 @@
   "配置已发生变化，刷新后重试。": "The configuration changed. Refresh and retry.",
   "回答已保存到这份资料。相关范围将重新提取并校验。": "Your answer was saved for this material. Its affected ranges will be extracted and validated again.",
   "本机 Qoder CLI": "Local Qoder CLI",
-  "通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）": "Run tasks and imports via the locally signed-in qodercli without forwarding credentials (official runtime plugin)."
+  "通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）": "Run tasks and imports via the locally signed-in qodercli without forwarding credentials (official runtime plugin).",
+  "飞书妙记": "Feishu Minutes",
+  "钉钉听记": "DingTalk Minutes"
 }

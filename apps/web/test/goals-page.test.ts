@@ -154,18 +154,26 @@ const group=(d:Document,id:string)=>d.querySelector<HTMLElement>('.goals-group[d
 
 test('recording goals keep separate links for the original and recent progress',async t=>{
   const state=base(),progressId=randomUUID();
-  state.recordings=[{matterId:ids.home,item:{id:randomUUID(),kind:'plan',title:'Generated reading plan',body:'The recording sets aside time to read.',
-    dueText:'周末',recordedAt:at,evidenceId:ids.evidence,revision:2,
+  const longBody='The recording sets aside time to read every evening after work so the whole specification can be digested without rushing through any core chapter or appendix.';
+  state.recordings=[{matterId:ids.home,item:{id:randomUUID(),kind:'plan',title:'Generated reading plan',body:longBody,
+    dueText:'周末',sourceLabel:'飞书妙记',caveat:'术语名待确认',recordedAt:at,evidenceId:ids.evidence,revision:2,
     lastProgress:{summary:'Generated first chapter read.',at:'2026-11-21T02:00:00Z',evidenceId:progressId}}}];
   const ui=await fixture(t,state);await ui.render();
   const row=group(ui.d,'matter:'+ids.home)?.querySelector<HTMLElement>('[data-kind="plan"]');
   assert.ok(row);
   assert.equal(row.querySelector('.goals-due')?.textContent,'周末');
+  assert.equal(row.querySelector('.goals-caveat')?.textContent,'注：术语名待确认');
+  assert.ok(row.querySelector('.goals-recording-body')?.classList.contains('is-clamped'));
   assert.equal(row.querySelectorAll('a').length,0);
   const progress=row.querySelector('[data-recording-source="progress"]');
   const original=row.querySelector('[data-recording-source="original"]');
   assert.ok(progress&&original);
   assert.match(progress.textContent??'',/最近进展.*first chapter/);
+  assert.match(original.textContent??'',/飞书妙记/);
+  await clickIn(original,'展开');
+  assert.equal(row.querySelector('.goals-recording-body')?.classList.contains('is-clamped'),false);
+  await clickIn(original,'收起');
+  assert.equal(row.querySelector('.goals-recording-body')?.classList.contains('is-clamped'),true);
   await clickIn(progress,'查看原文');
   await clickIn(original,'查看原文');
   assert.deepEqual(ui.opened,['capture:'+progressId,'capture:'+ids.evidence]);

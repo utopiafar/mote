@@ -54,6 +54,7 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [addOpen,setAddOpen]=useState(false);
   const [draft,setDraft]=useState<Draft>(emptyDraft);
   const [edit,setEdit]=useState<Edit>();
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
   const [busy,setBusy]=useState(false);
   const [commandError,setCommandError]=useState('');
   const request=useRef<AbortController|null>(null);
@@ -188,18 +189,24 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
        <h3>{moteText(label)}</h3>
        {items.map(item=>{
          const progress=item.lastProgress;
+         const longBody=item.body.length>110;
+         const isExpanded=Boolean(expanded[item.id]);
          return <article className="goals-row" data-item-id={item.id} data-kind={kind} key={item.id}>
            <div className="goals-row-line">
              {item.dueText&&<q className="goals-due">{item.dueText}</q>}
              <span className="goals-title">{item.title}</span>
            </div>
+           <p className={`goals-recording-body${longBody&&!isExpanded?' is-clamped':''}`}>{item.body}</p>
            {progress&&<p className="goals-progress" data-recording-source="progress">
              <span className="goals-progress-label">{moteText('最近进展')}</span>
              <time dateTime={progress.at}>{ago(progress.at)}</time><span> · {progress.summary}</span>
              {progress.evidenceId!==item.evidenceId&&<button type="button" className="text-button" onClick={()=>onOpen('capture:'+progress.evidenceId)}>{moteText('查看原文')}</button>}
            </p>}
-           <p className="goals-progress" data-recording-source="original">
-             <time dateTime={item.recordedAt}>{ago(item.recordedAt)}</time><span> · {item.body}</span>
+           <p className="goals-progress goals-recording-meta" data-recording-source="original">
+             <time dateTime={item.recordedAt}>{ago(item.recordedAt)}</time>
+             {item.sourceLabel&&<span> · {item.sourceLabel}</span>}
+             {item.caveat&&<span className="goals-caveat">{moteText('注：{0}',item.caveat)}</span>}
+             {longBody&&<button type="button" className="text-button" onClick={()=>setExpanded(current=>({...current,[item.id]:!current[item.id]}))}>{isExpanded?moteText('收起'):moteText('展开')}</button>}
              <button type="button" className="text-button" onClick={()=>onOpen('capture:'+item.evidenceId)}>{moteText('查看原文')}</button>
            </p>
          </article>;
@@ -313,6 +320,11 @@ a.goals-group-title:hover { text-decoration:underline; text-underline-offset:4px
 .goals-inferred { display:inline-flex; align-items:center; gap:3px; padding:1px 7px; border:1px solid var(--mote-hair); border-radius:var(--mote-radius-pill); background:var(--mote-background); color:var(--mote-muted); font:inherit; font-size:var(--mote-font-meta); cursor:pointer; }
 .goals-inferred:hover { color:var(--mote-danger); border-color:var(--mote-danger); }
 .goals-progress { grid-column:1; margin:0; color:var(--mote-muted); font-size:var(--mote-font-meta); overflow-wrap:anywhere; }
+.goals-recording-body { grid-column:1; margin:0; color:var(--mote-muted); font-size:var(--mote-font-body); line-height:1.55; overflow-wrap:anywhere; }
+.goals-recording-body.is-clamped { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.goals-recording-meta { display:flex; align-items:center; flex-wrap:wrap; gap:4px 6px; }
+.goals-recording-meta .text-button { margin-left:4px; }
+.goals-caveat { display:inline-flex; align-items:center; padding:1px 8px; border:1px solid color-mix(in srgb,var(--mote-danger) 45%,var(--mote-border)); border-radius:var(--mote-radius-pill); color:var(--mote-danger); font-size:var(--mote-font-meta); line-height:1.4; }
 .goals-progress .text-button { margin-left:6px; font-size:var(--mote-font-meta); }
 .goals-progress-label { color:var(--mote-ink); margin-inline-end:8px; }
 .goals-follow { grid-column:1; display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:2px 0 0; color:var(--mote-muted); font-size:var(--mote-font-meta); }

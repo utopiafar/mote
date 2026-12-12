@@ -911,7 +911,51 @@ internal data class GoalRow(
     }
 }
 
-internal data class GoalGroup(val title: String?, val matterId: String?, val template: WorkspaceTemplate?, val sections: List<List<GoalRow>>)
+internal data class GoalRecordingRow(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val body: String,
+    val recordedAt: String,
+    val evidenceId: String,
+    val revision: Long,
+    val dueText: String?,
+    val sourceLabel: String?,
+    val caveat: String?,
+    val progressSummary: String?,
+    val progressAt: String?,
+    val progressEvidenceId: String?,
+) {
+    companion object {
+        fun read(row: JSONObject): GoalRecordingRow {
+            val json = AssistantJson
+            val progress = row.optJSONObject("lastProgress")
+            return GoalRecordingRow(
+                id = json.id(row),
+                kind = json.state(row, "kind", setOf("plan", "topic")),
+                title = json.string(row, "title"),
+                body = json.string(row, "body"),
+                recordedAt = json.string(row, "recordedAt"),
+                evidenceId = json.id(row, "evidenceId"),
+                revision = json.revision(row),
+                dueText = json.optional(row, "dueText"),
+                sourceLabel = json.optional(row, "sourceLabel"),
+                caveat = json.optional(row, "caveat"),
+                progressSummary = progress?.let { json.string(it, "summary") },
+                progressAt = progress?.let { json.string(it, "at") },
+                progressEvidenceId = progress?.takeIf { it.has("evidenceId") }?.let { json.id(it, "evidenceId") },
+            )
+        }
+    }
+}
+
+internal data class GoalGroup(
+    val title: String?,
+    val matterId: String?,
+    val template: WorkspaceTemplate?,
+    val sections: List<List<GoalRow>>,
+    val recordingItems: List<GoalRecordingRow> = emptyList(),
+)
 
 internal data class GoalsSnapshot(val revision: String, val groups: List<GoalGroup>) {
     fun apply(row: GoalRow, change: GoalChange): GoalsSnapshot = copy(groups = groups.map { group ->
@@ -922,7 +966,7 @@ internal data class GoalsSnapshot(val revision: String, val groups: List<GoalGro
                 GoalChange.UNCHANGED -> item
             }
         } })
-    }.filter { group -> group.matterId != null || group.sections.any { it.isNotEmpty() } })
+    }.filter { group -> group.matterId != null || group.recordingItems.isNotEmpty() || group.sections.any { it.isNotEmpty() } })
 }
 
 internal enum class GoalChange { REMOVED, FOLLOWED, UNCHANGED }
@@ -935,11 +979,14 @@ internal class AssistantGoals(private val get: (String) -> JSONObject, private v
             val key = value.getJSONObject("key")
             val kind = AssistantJson.state(key, "kind", setOf("matter", "person", "none"))
             val sections = listOf("theirs", "mine", "unconfirmed").map { AssistantJson.rows(value, it, GoalRow::read) }
+            val recordingItems = if (value.has("recordingItems") && !value.isNull("recordingItems")) {
+                AssistantJson.rows(value, "recordingItems", GoalRecordingRow::read)
+            } else emptyList()
             when (kind) {
                 "matter" -> GoalGroup(AssistantJson.string(key, "title"), AssistantJson.id(key),
-                    WorkspaceTemplate.from(AssistantJson.optional(key, "template") ?: "project").also { require(it != WorkspaceTemplate.PERSON) }, sections)
-                "person" -> GoalGroup(AssistantJson.string(key, "name"), null, null, sections)
-                else -> GoalGroup(null, null, null, sections)
+                    WorkspaceTemplate.from(AssistantJson.optional(key, "template") ?: "project").also { require(it != WorkspaceTemplate.PERSON) }, sections, recordingItems)
+                "person" -> GoalGroup(AssistantJson.string(key, "name"), null, null, sections, recordingItems)
+                else -> GoalGroup(null, null, null, sections, recordingItems)
             }
         }
         return GoalsSnapshot(AssistantJson.string(view, "revision"), groups)
@@ -988,6 +1035,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     private var readPending = false
     private var editor: android.app.Dialog? = null
     private var picker: android.app.Dialog? = null
+    private val expandedRecordings = mutableSetOf<String>()
     private val tabs = MoteComponents.MoteSegmented(ui, listOf("matter" to "按事项", "person" to "按人")) { selected ->
         select(GoalGrouping.entries.first { it.wire == selected })
     }
@@ -1071,7 +1119,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
 
     private fun render() {
         rows.removeAllViews()
-        val groups = snapshot?.groups.orEmpty().filter { group -> group.sections.any { it.isNotEmpty() } }
+        val groups = snapshot?.groups.orEmpty().filter { group -> group.recordingItems.isNotEmpty() || group.sections.any { it.isNotEmpty() } }
         if (groups.isEmpty()) label(rows, MoteI18n.text("没有待办"), NativeFontRole.BODY)
         val keys = listOf(MoteI18n.text("等别人"), MoteI18n.text("我要做"), MoteI18n.text("待确认"))
         for (group in groups) {
@@ -1088,6 +1136,13 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
                     }
                 }
             }
+            for ((kind, titleKey) in listOf("plan" to "待办", "topic" to "待做议题")) {
+                val items = group.recordingItems.filter { it.kind == kind }
+                if (items.isNotEmpty()) {
+                    label(card, MoteI18n.text(titleKey), NativeFontRole.META)
+                    items.forEach { item -> card.addView(MoteComponents.divider(ui)); renderRecordingRow(card, item) }
+                }
+            }
             group.sections.forEachIndexed { index, items ->
                 if (items.isNotEmpty()) {
                     label(card, keys[index], NativeFontRole.META)
@@ -1095,6 +1150,47 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
                 }
             }
         }
+    }
+
+    private fun renderRecordingRow(card: LinearLayout, item: GoalRecordingRow) {
+        val body = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; tag = "goal-recording:${item.id}" }
+        card.addView(body)
+        item.dueText?.let { label(body, it, NativeFontRole.META, NativeColorRole.ACCENT) }
+        label(body, item.title, NativeFontRole.ROW, NativeColorRole.INK)
+        val longBody = item.body.length > 110
+        val expanded = item.id in expandedRecordings
+        label(body, item.body, NativeFontRole.BODY, NativeColorRole.MUTED).apply {
+            if (longBody && !expanded) {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+        }
+        item.progressSummary?.let { summary ->
+            val at = item.progressAt?.let(MemoryDetailPanel::displayTime)
+            val prefix = listOfNotNull(MoteI18n.text("最近进展"), at).joinToString(" · ")
+            label(body, "$prefix · $summary", NativeFontRole.META, NativeColorRole.MUTED)
+            item.progressEvidenceId?.takeIf { it != item.evidenceId }?.let { progressEv ->
+                action(body, "查看原文") { if (valid()) screen.openWorkEvidence("capture:$progressEv") }
+            }
+        }
+        val metaParts = listOfNotNull(MemoryDetailPanel.displayTime(item.recordedAt).takeIf { it.isNotBlank() }, item.sourceLabel)
+        if (metaParts.isNotEmpty()) {
+            label(body, metaParts.joinToString(" · "), NativeFontRole.META, NativeColorRole.MUTED)
+        }
+        item.caveat?.let { note ->
+            label(body, MoteI18n.text("注：{0}", note), NativeFontRole.META, NativeColorRole.WARNING).apply {
+                tag = "goal-recording-caveat:${item.id}"
+            }
+        }
+        val footer = LinearLayout(ui).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+        if (longBody) {
+            action(footer, if (expanded) "收起" else "展开") {
+                if (expanded) expandedRecordings.remove(item.id) else expandedRecordings.add(item.id)
+                render()
+            }
+        }
+        action(footer, "查看原文") { if (valid()) screen.openWorkEvidence("capture:${item.evidenceId}") }
+        body.addView(footer)
     }
 
     private fun renderRow(card: LinearLayout, row: GoalRow) {
