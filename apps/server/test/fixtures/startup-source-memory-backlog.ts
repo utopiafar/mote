@@ -36,7 +36,7 @@ if(mode==='seed'){
  const node=await buildApp(configurationFromFile(configFile),{backgroundWorker:false,webRoot,agent});
  try{
   await node.app.ready();await authorizeFixtureModels(node);
-  const {ids,receipts,text,sourceId}=await seedSourceMemoryBacklog(node);
+  const {ids,receipts,text,sourceId}=await seedSourceMemoryBacklog(node,540,{review:true});
   // Reproduce saved work that has not yet had a native transport allowance.
   // Reopening it must measure the real native request/review envelope while
   // retaining the entire frozen job catalog and all source claims.
