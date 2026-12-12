@@ -2052,5 +2052,14 @@
   "其他设备": "Other devices",
   "扫描": "Scan",
   "待传": "Queued",
-  "上传": "Upload"
+  "上传": "Upload",
+  "修改后需要重启中央生效": "Restart Central to apply changes",
+  "在浏览器中打开": "Open in browser",
+  "无法加载中央页面，请检查连接后重试。": "Could not load the Central page. Check the connection and retry.",
+  "请先在连接页重新登录中央": "Sign in to Central again in Connections first",
+  "中央地址无效": "Invalid Central address",
+  "管理连接器与授权": "Manage connectors & authorization",
+  "已启用的中央插件页可直接在应用内打开，或固定到菜单。": "Enabled Central plugin pages open directly in the app and can be pinned to the menu.",
+  "固定到菜单": "Pin to menu",
+  "Agent 运行时": "Agent runtimes"
 }

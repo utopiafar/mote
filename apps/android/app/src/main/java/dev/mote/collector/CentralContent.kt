@@ -428,7 +428,7 @@ internal class CentralContent(
         title.tag = "central-title"
         moreAction.tag = if (page == "insights") "insight-more" else null
         settingsAction.visibility = if (ask || page == "insights" || page == "memories") View.GONE else View.VISIBLE
-        moreAction.visibility = if (ask || page == "memories") View.GONE else View.VISIBLE
+        moreAction.visibility = if ((ask || page == "memories") && (hostsAskTab || hostsAssistantTab || embeddedActions)) View.GONE else View.VISIBLE
         memoryFilterAction.visibility = View.GONE
     }
     internal fun hostActivity(): MoteActivity = activity
@@ -709,7 +709,8 @@ internal class CentralContent(
         is AdvancedWebTarget.Recording -> MoteI18n.text(when(target.tool) { AdvancedWebTarget.RecordingTool.SPEAKERS -> "说话人试听与命名"; AdvancedWebTarget.RecordingTool.COMPARE -> "原文对照"; AdvancedWebTarget.RecordingTool.RAW -> "查看原始转写" })
         is AdvancedWebTarget.Models -> MoteI18n.text("中心本机处理") + " · " + MoteI18n.text(if(target.preparation == AdvancedWebTarget.Preparation.AUDIO) "录音" else "图片") + if(target.preparation == AdvancedWebTarget.Preparation.OCR) " · OCR" else if(target.preparation == AdvancedWebTarget.Preparation.IMAGE) " · InternVL" else ""
         is AdvancedWebTarget.ChatAbout -> MoteI18n.text("回答")
-    } + " · Web"
+        is AdvancedWebTarget.PluginPage -> target.label
+    }
     internal fun openAdvancedWeb(target: AdvancedWebTarget) {
         val selected = CentralAccess.resolve(this); check(selected.server == server && server.isNotBlank()) { MoteI18n.text("登录会话已变更，重新打开中央页面") }
         val access = webAccess(selected); val visit = advancedWeb.begin(access, target, readVisit())
@@ -719,7 +720,10 @@ internal class CentralContent(
                 requireNotNull(selected.client).post("/api/login/ticket", request)
             }
         }, allowSessionChange = true) { result -> when(result) {
-            is AdvancedWebResult.Ready -> result.launch({ webAccess() }, visit) { url -> advancedWeb.cancel(); startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+            is AdvancedWebResult.Ready -> result.launch({ webAccess() }, visit) { url ->
+                advancedWeb.cancel()
+                CentralPluginWebActivity.launch(activity, target.hash(), advancedWebLabel(target), url)
+            }
             is AdvancedWebResult.LoginRequired -> {
                 check(visit() && webAccess() == result.access) { MoteI18n.text("登录会话已变更，重新打开中央页面") }
                 advancedWeb.retain(result, visit); applyAccess(CentralAccess.resolve(this))

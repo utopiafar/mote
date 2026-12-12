@@ -5,7 +5,9 @@ import type { QueryResult } from '@mote/shared';
 import {
   TIME_ALLOCATION_BUILD_ID,
   TIME_ALLOCATION_CATEGORIES,
+  TIME_ALLOCATION_PAGE_ID,
   TIME_ALLOCATION_PLUGIN_ID,
+  TIME_ALLOCATION_ROUTE,
   type TimeAllocationAnalyzeResponse,
   type TimeAllocationSummaryResponse,
 } from '@mote/shared/time-allocation';
@@ -69,6 +71,7 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
     name: () => moteText('时间分配'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [{ pageId: TIME_ALLOCATION_PAGE_ID, route: `#/${TIME_ALLOCATION_ROUTE}`, label: () => moteText('时间分配'), group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();

@@ -430,6 +430,7 @@ function App() {
   const importReturnLabel=returningImport?readPage(returningImport.hash)==='archive'&&(!new URLSearchParams(returningImport.hash.split('?')[1]??'').get('view')||new URLSearchParams(returningImport.hash.split('?')[1]??'').get('view')==='materials')?'我的资料':'返回':'资料库';
   const importNavigation={label:importReturnLabel,leave:()=>{if(!confirmNavigation())return;if(returningImport){allowedImportHash.current=returningImport.hash;history.back();}else{allowedImportHash.current=pageHash('library',{view:'materials'});window.location.hash=allowedImportHash.current;}}};
   const pageLabel=page==='ask'&&new URLSearchParams(routeHash.split('?')[1]??'').has('question')?moteText('需要你补充'):pageLabels[page]??(page==='extensions'?moteText('自动记忆与插件'):undefined);
+  const mobileEmbed=typeof document!=='undefined'&&document.documentElement.dataset.embed==='mobile';
   const workspaceReady=Boolean(connection&&verified);
   useEffect(()=>{if(!notesAvailable)setQuickNoteApi(null);},[notesAvailable]);
   const openQuickNote=useCallback(()=>{if(!webFeatures.page('notes')){setNotice(moteText('当前服务未提供此入口'));return;}if(api&&verified)setQuickNoteApi(api);else setShowConnect(true);},[api,verified]);
@@ -438,8 +439,8 @@ function App() {
     <NavStateContext.Provider value={navState.value}>
     <QuickNoteContext.Provider value={openQuickNote}>
     <PresentationSurface
-      navigation={()=> workspaceReady ? <WorkspaceSidebar groups={navigation} page={page} onPage={onPage} api={api}/> : null }
-      toolbar={workspaceReady &&
+      navigation={()=> workspaceReady && !mobileEmbed ? <WorkspaceSidebar groups={navigation} page={page} onPage={onPage} api={api}/> : null }
+      toolbar={workspaceReady && !mobileEmbed &&
         <header className="topbar">
           <WorkspaceMenu groups={navigation} page={page} onPage={onPage} pageLabel={pageLabel??moteText('更多')} api={api}/>
           <span className="breadcrumb"><strong>{pageLabel??moteText("当前服务未提供此入口")}</strong></span>

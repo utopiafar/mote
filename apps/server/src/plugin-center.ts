@@ -689,6 +689,26 @@ export class PluginCenter {
       capabilities:instance?.capabilities??[],issues:instance?.issues??record.blockers,allowedActions:instance?.allowedActions??[],package:record.kind==='package'};
   }
   buildViews(){return this.control.builds().map(value=>this.unifiedBuildView(value,value.id));}
+  uiPages(){
+    const pages:Array<{pageId:string;packageId:string;buildId:string;label:string;route:string;group:'insight'|'connector'|'system'|'custom';pinnable:boolean;enabled:boolean}>=[];
+    for(const plugin of this.bundledPlugins.values()){
+      if(!plugin.pages?.length)continue;
+      const enabled=plugin.isActive();
+      for(const page of plugin.pages){
+        pages.push({
+          pageId:page.pageId,
+          packageId:plugin.packageId,
+          buildId:plugin.id,
+          label:typeof page.label==='function'?page.label():page.label,
+          route:page.route,
+          group:page.group,
+          pinnable:page.pinnable??true,
+          enabled,
+        });
+      }
+    }
+    return pages;
+  }
   async selectBuild(id:string,raw:unknown){
     const input=memoryControlCommandSchema.extend({selection:z.object({packageId:z.string().min(1),version:z.string().min(1),configurationRevision:z.number().int().nonnegative()}).strict().nullable()}).strict().parse(raw);
     const prior=this.control.build(id) as StoredBuild|undefined;
@@ -961,12 +981,20 @@ export class PluginCenter {
 /** Compiled distribution fact with the successful activation's exact lease
  * binding, never a configuration claim or a not-yet-loaded provider. H04 still
  * validates the binding's actual availability at each installation. */
+export interface BundledPluginPage {
+  readonly pageId:string;
+  readonly route:string;
+  readonly label:string|(()=>string);
+  readonly group:'insight'|'connector'|'system'|'custom';
+  readonly pinnable?:boolean;
+}
 export interface BundledPluginRegistration {
   readonly id:string;
   readonly packageId:string;
   readonly name:string|(()=>string);
   readonly version:string;
   readonly defaultEnabled:boolean;
+  readonly pages?:readonly BundledPluginPage[];
   isActive():boolean;
   enable():Promise<void>|void;
   disable():Promise<void>|void;

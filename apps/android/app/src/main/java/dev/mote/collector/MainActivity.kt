@@ -93,6 +93,9 @@ class MainActivity : MoteActivity() {
     private lateinit var tabBar: MoteTabBar
     private lateinit var navigationCatalog: MoteNavCatalog
     private var navBadges = NavBadges()
+    private var pluginPagesSnapshot: CentralPluginPagesSnapshot? = null
+    private var pluginPagesOrigin = ""
+    private var pluginPagesGeneration = -1L
     private var selectedTabId = MoteNavigation.initialTabId()
     private var lastTabPage = Page.ASK
     private val badgeGate = TabReadGate(steadyMs = 30_000, maxBackoffMs = 120_000)
@@ -401,6 +404,11 @@ class MainActivity : MoteActivity() {
         val items = navigationCatalog.manage { it.packageId in navPackages() }
         val syncLabel = latestPhoneSync?.takeIf { it.stage != PhoneSyncStage.CONFIRMED && it.connected || it.tone == PhoneSyncTone.WARN }?.pillLabel
         val statusLabels = if (syncLabel != null) mapOf("connections" to syncLabel) else emptyMap()
+        val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
+        val hasCentral = selection?.client != null
+        val activePluginPages = if (hasCentral && selection != null && selection.server == pluginPagesOrigin && selection.generation == pluginPagesGeneration) {
+            pluginPagesSnapshot?.quickAccessPages().orEmpty()
+        } else emptyList()
         MoteManageMenu(this) { item ->
             when (ManageDestination.forNavId(item.id)) {
                 ManageDestination.MEMORY -> showPage(Page.MEMORY)
@@ -408,7 +416,14 @@ class MainActivity : MoteActivity() {
                 ManageDestination.SETTINGS -> showPage(Page.SETTINGS)
                 null -> Unit
             }
-        }.show(items, navBadges, statusLabels)
+        }.show(
+            items = items,
+            badges = navBadges,
+            statusLabels = statusLabels,
+            pluginPages = activePluginPages,
+            onOpenPluginPage = { pluginPage -> CentralPluginWebActivity.launch(this, pluginPage.route, pluginPage.label) },
+            onOpenExtensions = if (hasCentral) ({ openCentral("plugins") }) else null,
+        )
     }
 
     private fun openPhoneSyncSheet() {
@@ -474,7 +489,16 @@ class MainActivity : MoteActivity() {
         if (!force && !badgeGate.due(now)) return
         val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
         val client = selection?.client
-        if (client == null) { badgeGate.failure(now, null); return }
+        if (client == null) {
+            if (pluginPagesSnapshot != null) {
+                pluginPagesSnapshot = null
+                pluginPagesOrigin = ""
+                pluginPagesGeneration = -1L
+                CentralPluginWebActivity.clearWebSession()
+            }
+            badgeGate.failure(now, null)
+            return
+        }
         badgeGate.adopt(selection.generation, selection.server)
         val at = SystemClock.elapsedRealtime()
         if (badgeLoading || !badgeGate.due(at)) return
@@ -482,6 +506,7 @@ class MainActivity : MoteActivity() {
         val stamp = badgeGate.begin(at)
         statusExecutor.execute {
             val result = runCatching { client.get("/api/nav-state") }
+            val pagesResult = runCatching { CentralPluginPagesSnapshot.parse(client.get("/api/ui/plugin-pages")) }.getOrNull()
             handler.post {
                 badgeLoading = false
                 if (isDestroyed || isFinishing) return@post
@@ -490,6 +515,11 @@ class MainActivity : MoteActivity() {
                 result.onSuccess { state ->
                     badgeGate.success(end)
                     if (badgeGate.current(stamp)) {
+                        if (pagesResult != null) {
+                            pluginPagesSnapshot = pagesResult
+                            pluginPagesOrigin = selection.server
+                            pluginPagesGeneration = selection.generation
+                        }
                         navBadges = NavBadgeRules.read(state, navBadges)
                         renderBadges()
                         if (resumed) state.optJSONObject("revisions")?.let { revisions ->
@@ -747,6 +777,15 @@ class MainActivity : MoteActivity() {
                 ).apply { tag = "menu:" + entry.label })
             }
         }
+        val centralConnected = runCatching { CentralAccess.resolve(this).client != null }.getOrDefault(false)
+        if (centralConnected) {
+            val centralGroup = group("central-manage")
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("插件与扩展")) { openCentral("plugins") })
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("模型配置")) { CentralPluginWebActivity.launch(this, "#/${CentralPageRoutes.models}", MoteI18n.text("模型配置")) })
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("后台处理")) { CentralPluginWebActivity.launch(this, "#/system/processing", MoteI18n.text("后台处理")) })
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("使用统计")) { CentralPluginWebActivity.launch(this, "#/system/usage", MoteI18n.text("使用统计")) })
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("存储与备份")) { CentralPluginWebActivity.launch(this, "#/system/vault", MoteI18n.text("存储与备份")) })
+        }
         renderSettingsSummaries()
     }
 
@@ -1001,11 +1040,19 @@ class MainActivity : MoteActivity() {
             button(MoteI18n.text("连接"), true, parent = remoteHost) { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) }
             return
         }
-        val server = selection.server.trimEnd('/')
         ConnectionServicesSection(this, remoteHost, client, localDeviceId = settings.deviceId) {
-            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(server + "/#/" + CentralPageRoutes.connections))) }
-                .onFailure { toast(MoteI18n.text("无法打开中央页面")) }
+            CentralPluginWebActivity.launch(this, "#/" + CentralPageRoutes.connections, MoteI18n.text("连接"))
         }.load()
+        val actionsGroup = menuGroup(16)
+        addGroupRow(actionsGroup, settingsOption(MoteI18n.text("管理连接器与授权")) {
+            CentralPluginWebActivity.launch(this, "#/" + CentralPageRoutes.connections, MoteI18n.text("连接"))
+        })
+        addGroupRow(actionsGroup, settingsOption(MoteI18n.text("连接设备")) {
+            CentralPluginWebActivity.launch(this, "#/connections/pair", MoteI18n.text("连接设备"))
+        })
+        addGroupRow(actionsGroup, settingsOption(MoteI18n.text("AI 接入")) {
+            CentralPluginWebActivity.launch(this, "#/connections/ai-access", MoteI18n.text("AI 接入"))
+        })
     }
 
     private fun quickPhoneSync(): PhoneSyncView = PhoneSyncPresentation.project(PhoneSyncFacts(

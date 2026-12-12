@@ -299,11 +299,27 @@ internal fun manageRows(items: List<MoteNavItem>, badges: NavBadges): List<MoteM
 
 /** The "m" sheet: memory, skills, connections and settings, with their plugin-owned dots. */
 internal class MoteManageMenu(private val activity: Activity, private val onSelect: (MoteNavItem) -> Unit) {
-    fun show(items: List<MoteNavItem>, badges: NavBadges, statusLabels: Map<String, String> = emptyMap()) {
+    fun show(
+        items: List<MoteNavItem>,
+        badges: NavBadges,
+        statusLabels: Map<String, String> = emptyMap(),
+        pluginPages: List<CentralPluginPage> = emptyList(),
+        onOpenPluginPage: (CentralPluginPage) -> Unit = {},
+        onOpenExtensions: (() -> Unit)? = null,
+    ) {
         if (items.isEmpty()) return
         val dialog = android.app.Dialog(activity)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        dialog.setContentView(buildView(activity, manageRows(items, badges), statusLabels) { item -> dialog.dismiss(); onSelect(item) }.apply { tag = "mote-manage-menu" })
+        val content = buildView(
+            context = activity,
+            rows = manageRows(items, badges),
+            statusLabels = statusLabels,
+            pluginPages = pluginPages,
+            onOpenPluginPage = { page -> dialog.dismiss(); onOpenPluginPage(page) },
+            onOpenExtensions = onOpenExtensions?.let { open -> { dialog.dismiss(); open() } },
+            onSelect = { item -> dialog.dismiss(); onSelect(item) },
+        ).apply { tag = "mote-manage-menu" }
+        dialog.setContentView(content)
         dialog.setCanceledOnTouchOutside(true)
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -317,9 +333,20 @@ internal class MoteManageMenu(private val activity: Activity, private val onSele
 
     companion object {
         fun buildView(context: Context, rows: List<MoteManageRow>, onSelect: (MoteNavItem) -> Unit): LinearLayout =
-            buildView(context, rows, emptyMap(), onSelect)
+            buildView(context, rows, emptyMap(), emptyList(), {}, null, onSelect)
 
         fun buildView(context: Context, rows: List<MoteManageRow>, statusLabels: Map<String, String>, onSelect: (MoteNavItem) -> Unit): LinearLayout =
+            buildView(context, rows, statusLabels, emptyList(), {}, null, onSelect)
+
+        fun buildView(
+            context: Context,
+            rows: List<MoteManageRow>,
+            statusLabels: Map<String, String>,
+            pluginPages: List<CentralPluginPage>,
+            onOpenPluginPage: (CentralPluginPage) -> Unit,
+            onOpenExtensions: (() -> Unit)?,
+            onSelect: (MoteNavItem) -> Unit,
+        ): LinearLayout =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(context.moteDp(8), context.moteDp(8), context.moteDp(8), context.moteDp(24))
@@ -357,6 +384,46 @@ internal class MoteManageMenu(private val activity: Activity, private val onSele
                         }, LinearLayout.LayoutParams(context.moteDp(8), context.moteDp(8)).apply { marginEnd = context.moteDp(10) })
                         addView(MoteComponents.icon(context, MoteGlyph.CHEV, NativeColorRole.MUTED, 16), LinearLayout.LayoutParams(context.moteDp(16), context.moteDp(16)))
                     }, LinearLayout.LayoutParams(-1, context.moteDp(56)))
+                }
+                if (pluginPages.isNotEmpty() || onOpenExtensions != null) {
+                    addView(MoteComponents.divider(context))
+                    addView(TextView(context).apply {
+                        text = MoteI18n.text("扩展")
+                        MoteUi.type(this, NativeFontRole.META, medium = true)
+                        MoteUi.textColor(this, NativeColorRole.MUTED)
+                        setPadding(context.moteDp(12), context.moteDp(10), context.moteDp(12), context.moteDp(4))
+                    })
+                    pluginPages.forEach { pluginPage ->
+                        addView(LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
+                            minimumHeight = context.moteDp(52); setPadding(context.moteDp(12), 0, context.moteDp(12), 0)
+                            isFocusable = true; isClickable = true
+                            tag = "menu-plugin:${pluginPage.pageId}"
+                            background = MoteUi.clickable(context, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
+                            setOnClickListener { onOpenPluginPage(pluginPage) }
+                            addView(MoteComponents.icon(context, MoteGlyph.BOLT, NativeColorRole.ACCENT, 18), LinearLayout.LayoutParams(context.moteDp(20), context.moteDp(20)).apply { marginEnd = context.moteDp(14) })
+                            addView(TextView(context).apply {
+                                text = pluginPage.label; MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK)
+                            }, LinearLayout.LayoutParams(0, -2, 1f))
+                            addView(MoteComponents.icon(context, MoteGlyph.CHEV, NativeColorRole.MUTED, 16), LinearLayout.LayoutParams(context.moteDp(16), context.moteDp(16)))
+                        }, LinearLayout.LayoutParams(-1, context.moteDp(52)))
+                    }
+                    onOpenExtensions?.let { open ->
+                        if (pluginPages.isNotEmpty()) addView(MoteComponents.divider(context))
+                        addView(LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
+                            minimumHeight = context.moteDp(52); setPadding(context.moteDp(12), 0, context.moteDp(12), 0)
+                            isFocusable = true; isClickable = true
+                            tag = "menu:扩展与插件"
+                            background = MoteUi.clickable(context, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
+                            setOnClickListener { open() }
+                            addView(MoteComponents.icon(context, MoteGlyph.PLUG, NativeColorRole.INK, 18), LinearLayout.LayoutParams(context.moteDp(20), context.moteDp(20)).apply { marginEnd = context.moteDp(14) })
+                            addView(TextView(context).apply {
+                                text = MoteI18n.text("插件与扩展"); MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK)
+                            }, LinearLayout.LayoutParams(0, -2, 1f))
+                            addView(MoteComponents.icon(context, MoteGlyph.CHEV, NativeColorRole.MUTED, 16), LinearLayout.LayoutParams(context.moteDp(16), context.moteDp(16)))
+                        }, LinearLayout.LayoutParams(-1, context.moteDp(52)))
+                    }
                 }
             }
     }

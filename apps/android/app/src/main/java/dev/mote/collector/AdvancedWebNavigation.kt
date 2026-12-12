@@ -17,10 +17,14 @@ internal sealed interface AdvancedWebTarget {
         enum class Kind(val wire: String) { CARD("card"), QUESTION("question") }
         init { require(MoteLink.uuidId(id) == id) }
     }
+    data class PluginPage(val route: String, val label: String) : AdvancedWebTarget {
+        init { require(CentralPluginPagesSnapshot.isSafeHashRoute(route)) { "Invalid plugin route" } }
+    }
     fun hash(): String = when (this) {
         is Recording -> "#/" + CentralPageRoutes.library + "?evidence=" + URLEncoder.encode("capture:$id", "UTF-8") + "&recordingTool=" + tool.query
         is Models -> "#/" + CentralPageRoutes.models + "?category=" + preparation.category + "&prepare=" + preparation.role
         is ChatAbout -> "#/" + CentralPageRoutes.chat + "?about=" + URLEncoder.encode("${kind.wire}:$id", "UTF-8")
+        is PluginPage -> route
     }
 }
 
@@ -90,6 +94,7 @@ internal object AdvancedWebNavigation {
         active()
         val code = response.optString("code")
         require(Regex("[A-Za-z0-9_-]{43}").matches(code)) { MoteI18n.text("中央响应格式无效，刷新后重试") }
-        return AdvancedWebResult.Ready(selected, "$publicUrl&loginTicket=$code", clock, deadline)
+        val sep = if ('?' in publicUrl) '&' else '?'
+        return AdvancedWebResult.Ready(selected, "$publicUrl${sep}loginTicket=$code", clock, deadline)
     }
 }

@@ -2180,3 +2180,5 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
     animation:loading-in 1ms steps(1,end) var(--mote-motion-loading-delay) both !important;
   }
 }
+:root[data-embed="mobile"] .app-shell { grid-template-columns:minmax(0,1fr); }
+:root[data-embed="mobile"] .app-shell > .main > .content { padding:14px 16px 32px; max-width:100%; }

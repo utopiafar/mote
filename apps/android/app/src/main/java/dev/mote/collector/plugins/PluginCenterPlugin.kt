@@ -7,6 +7,8 @@ import android.view.View
 import android.widget.*
 import dev.mote.collector.CentralClient
 import dev.mote.collector.CentralFailure
+import dev.mote.collector.CentralPluginPagesSnapshot
+import dev.mote.collector.CentralPluginWebActivity
 import dev.mote.collector.CentralScreens
 import dev.mote.collector.MoteI18n
 import dev.mote.collector.MoteUi
@@ -24,6 +26,7 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
     private val body get() = screens.body
     private val api get() = PluginControlClient(screens.client)
     private var inventory: PluginInventory? = null
+    private var pluginPages: CentralPluginPagesSnapshot? = null
     private var binding: MemoryBinding? = null
     private var tab = "discover"
     private var memoryOnly = false
@@ -35,7 +38,7 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
     private var poll: Runnable? = null
 
     fun close() { poll?.let(handler::removeCallbacks); poll = null }
-    fun clearPrivateState() { close(); inventory = null; binding = null; pending = null; retryPanel = null; listVisible = false }
+    fun clearPrivateState() { close(); inventory = null; pluginPages = null; binding = null; pending = null; retryPanel = null; listVisible = false }
     fun resume() { if (listVisible && inventory != null) load() }
     fun show() { clearPrivateState(); memoryOnly = false; memoryBack = null; if (tab == "memory") tab = "discover"; ui.detailTitle(MoteI18n.text("扩展")); load() }
     fun showMemory(back: () -> Unit) { clearPrivateState(); memoryOnly = true; memoryBack = back; tab = "memory"; ui.detailTitle(MoteI18n.text("自动记忆")); load() }
@@ -63,9 +66,16 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
         }
     }
     private fun load() {
-        close(); screens.clearBack(); val control = api
-        ui.work(MoteI18n.text("正在读取…"), { runCatching { control.inventory() to if (tab == "memory") control.binding() else null } }) { result ->
-            result.onSuccess { (packages, memory) -> inventory = packages; binding = memory; render() }
+        close(); screens.clearBack(); val control = api; val rawClient = screens.client
+        ui.work(MoteI18n.text("正在读取…"), {
+            runCatching {
+                val inv = control.inventory()
+                val pages = runCatching { CentralPluginPagesSnapshot.parse(rawClient.get("/api/ui/plugin-pages")) }.getOrNull()
+                val mem = if (tab == "memory") control.binding() else null
+                Triple(inv, pages, mem)
+            }
+        }) { result ->
+            result.onSuccess { (packages, pages, memory) -> inventory = packages; pluginPages = pages; binding = memory; render() }
                 .onFailure { failure -> readFailure(failure) }
         }
     }
@@ -143,6 +153,30 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
     }
     private fun installed() {
         val data = inventory ?: return
+        val pagesSnapshot = pluginPages
+        if (pagesSnapshot != null && pagesSnapshot.enabledPages().isNotEmpty()) {
+            ui.text(MoteI18n.text("插件页面"), NativeFontRole.SECTION)
+            ui.text(MoteI18n.text("已启用的中央插件页可直接在应用内打开，或固定到菜单。"), NativeFontRole.META)
+            pagesSnapshot.enabledPages().forEach { page ->
+                val card = ui.card()
+                ui.text(page.label, NativeFontRole.ROW, card)
+                val pinned = pagesSnapshot.isPinned(page.pageId)
+                val row = LinearLayout(ui).apply { orientation = LinearLayout.HORIZONTAL }
+                card.addView(row)
+                ui.button(MoteI18n.text("打开"), true, card) {
+                    CentralPluginWebActivity.launch(ui.hostActivity(), page.route, page.label)
+                }.apply { tag = "plugin-page-open:${page.pageId}" }
+                if (page.pinnable) {
+                    ui.button(if (pinned) MoteI18n.text("取消固定") else MoteI18n.text("固定到菜单"), false, card) {
+                        val rawClient = screens.client
+                        val payload = pagesSnapshot.togglePinnedPayload(page.pageId)
+                        ui.work(MoteI18n.text("正在保存…"), { runCatching { rawClient.put("/api/configuration/ui", payload) } }) { res ->
+                            res.onSuccess { load() }.onFailure { readFailure(it) }
+                        }
+                    }.apply { tag = "plugin-page-pin:${page.pageId}" }
+                }
+            }
+        }
         ui.text(MoteI18n.text("安装包、配置实例和当前方案分别管理。"))
         val builds = data.builds.filter { !it.retired }
         val optional = builds.filter { it.runtime == "host" && "disable" in it.allowedActions }
@@ -213,6 +247,7 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
         if (data.catalog.isEmpty()) ui.text(MoteI18n.text("当前没有可安装的官方制品。"))
         val groups = listOf(
             "connectors" to MoteI18n.text("连接器"),
+            "agent-runtimes" to MoteI18n.text("Agent 运行时"),
             "memory" to MoteI18n.text("Memory 方案"),
             "outbound-processing" to MoteI18n.text("出站与处理"),
         )

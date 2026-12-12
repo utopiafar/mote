@@ -1211,5 +1211,11 @@
   "事项": "Matters",
   "展开": "Expand",
   "待做议题": "Open topics",
-  "注：{0}": "Note: {0}"
+  "注：{0}": "Note: {0}",
+  "插件与扩展": "Plugins & extensions",
+  "后台处理": "Background processing",
+  "使用统计": "Usage statistics",
+  "存储与备份": "Storage and backup",
+  "连接设备": "Connect device",
+  "取消固定": "Unpin"
 }
