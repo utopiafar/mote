@@ -71,6 +71,15 @@ export interface FactWindow {
   readonly facts: readonly NormalizedFact[];
 }
 
+export interface DurationFact {
+  readonly capturedAt: string;
+  readonly source: 'activity' | 'media';
+  readonly platform: string;
+  readonly appId: string;
+  readonly appName: string;
+  readonly durationMs: number;
+}
+
 export interface FactRangeSummary {
   readonly after: string;
   readonly before: string;
@@ -227,7 +236,8 @@ export class FactStreamReader {
       .prepare(`SELECT c.id FROM captures c ${where} ORDER BY c.captured_at ASC, c.id ASC LIMIT ?`)
       .all(...params, limit) as { id: string }[];
     if (!rows.length) return [];
-    const ids = rows.map(row => row.id).filter(id => this.store.isCurrentEvidence(id));
+    const current = this.store.currentEvidenceIds(rows.map(row => row.id));
+    const ids = rows.map(row => row.id).filter(id => current.has(id));
     if (!ids.length) return [];
     const records = this.store.evidence(ids);
     const byId = new Map(records.map(record => [record.id, record]));
@@ -237,6 +247,56 @@ export class FactStreamReader {
       if (record) result.push(normalizeCaptureFact(record));
     }
     return result;
+  }
+
+  /** Lightweight single-pass duration facts for activity/media summaries without loading screen/page OCR payloads. */
+  *durationFacts(args: { after: string; before: string }): Generator<DurationFact> {
+    const stmt = this.store.db.prepare(`
+      SELECT
+        c.captured_at,
+        json_extract(c.json, '$.source') AS source,
+        json_extract(c.json, '$.platform') AS platform,
+        json_extract(c.json, '$.appId') AS app_id,
+        json_extract(c.json, '$.appName') AS app_name,
+        json_extract(c.json, '$.durationMs') AS duration_ms,
+        json_extract(c.json, '$.stateSeries.samples') AS samples_json
+      FROM captures c
+      WHERE c.captured_at >= ? AND c.captured_at < ?
+        AND json_extract(c.json, '$.source') IN ('activity', 'media')
+        AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id = c.id)
+          OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id = c.id AND h.deleted = 0))
+      ORDER BY c.captured_at ASC, c.id ASC
+    `);
+    for (const raw of stmt.iterate(args.after, args.before)) {
+      const row = raw as {
+        captured_at: string;
+        source: 'activity' | 'media';
+        platform: string | null;
+        app_id: string | null;
+        app_name: string | null;
+        duration_ms: number | null;
+        samples_json: string | null;
+      };
+      let durationMs = Math.max(0, Number(row.duration_ms ?? 0));
+      if (row.samples_json) {
+        try {
+          const samples = JSON.parse(row.samples_json) as Array<{ durationMs?: number }>;
+          if (Array.isArray(samples) && samples.length) {
+            durationMs = samples.reduce((sum, s) => sum + Math.max(0, Number(s?.durationMs ?? 0)), 0);
+          }
+        } catch {
+          // fall back to scalar durationMs
+        }
+      }
+      yield {
+        capturedAt: row.captured_at,
+        source: row.source,
+        platform: row.platform ?? '',
+        appId: row.app_id ?? '',
+        appName: row.app_name ?? '',
+        durationMs,
+      };
+    }
   }
 
   windows(args: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number } = {}): FactWindow[] {

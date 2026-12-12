@@ -240,21 +240,22 @@ export class AssistantCards {
   if(!visible)throw new StoreError('Assistant card not found',404);
   return visible;
  }
- private acceptedTask(row:CardRow,scope:QueryScope){
+ private acceptedTask(row:CardRow,scope:QueryScope,review?:ReviewEvidence){
   if(!row.accepted_task_id)return null;
   const task=this.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(row.accepted_task_id);
   if(!task||task.state==='stale')return null;
   const ids=this.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=? ORDER BY evidence_id').all(row.accepted_task_id).map(value=>String(value.evidence_id));
-  return this.valid(ids,scope)?row.accepted_task_id:null;
+  return this.valid(ids,scope,false,[],review)?row.accepted_task_id:null;
  }
  /** A suggestion lends only its complete retained lineage to a new task. The
   * feed scope is a disclosure filter, never a request to read the whole feed.
   * Resolve canonical originals/anchors without browsing unrelated Materials. */
- private taskInput(row:CardRow,snapshot:VersionRow,ids:string[]){
+ private taskInput(row:CardRow,snapshot:VersionRow,ids:string[],review?:ReviewEvidence){
   if(row.kind!=='suggestion'||row.state==='stale'||snapshot.stale)return {taskScope:null,taskEvidence:[]};
   const records=this.reader.memories.readCurrentEvidence(ids).sort((a,b)=>a.id.localeCompare(b.id));
   const taskScope:QueryScope={kind:'selection',evidenceIds:records.map(record=>record.id)};
-  if(!records.length||!this.valid(ids,taskScope))return {taskScope:null,taskEvidence:[]};
+  const taskReview:ReviewEvidence|undefined=review?{current:review.current,historical:review.historical,checks:review.checks}:undefined;
+  if(!records.length||!this.valid(ids,taskScope,false,[],taskReview))return {taskScope:null,taskEvidence:[]};
   return {taskScope,taskEvidence:records.map(record=>({id:record.id,title:record.windowTitle||record.appName||'',
    ...(record.provenance?.sourceId?{sourceId:record.provenance.sourceId}:{}),deviceId:record.deviceId,at:record.capturedAt}))};
  }
@@ -377,12 +378,15 @@ export class AssistantCards {
   const label=raw?.trim();
   return label?label.slice(0,80):undefined;
  }
+ private reviewEvidence(scope:QueryScope):ReviewEvidence{
+  return {current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set()},
+   selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
+ }
  openRecordingItems(scope:QueryScope,limit:number):Array<GoalRecordingItem&{matterId:string|null}>{
   return this.transaction(()=>{
    const items:Array<GoalRecordingItem&{matterId:string|null}>=[];
    const sources=new Map(this.reader.sources.listSources().map(source=>[source.id,source.name]));
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),
-    selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
+   const evidence=this.reviewEvidence(scope);
    for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
     if(row.kind!=='topic'||row.state!=='open')continue;
     const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
@@ -401,13 +405,13 @@ export class AssistantCards {
  }
  /** Find when the current run of reminder proposals began. An inaccessible
   * previous version cannot be used to infer a new reminder. */
- private notificationTiming(id:string,scope:QueryScope,current:VersionRow){
+ private notificationTiming(id:string,scope:QueryScope,current:VersionRow,review?:ReviewEvidence){
   let origin=current.created_at,before=current.seq;
   for(;;){
    const versions=this.store.db.prepare('SELECT * FROM assistant_card_versions WHERE card_id=? AND seq<? ORDER BY seq DESC LIMIT 100').all(id,before) as VersionRow[];
    if(!versions.length)break;
    for(const previous of versions){
-    const visible=this.visibleVersion(previous,scope);if(!visible)return null;
+    const visible=this.visibleVersion(previous,scope,false,review);if(!visible)return null;
     if(!visible.body.reminderReason)return {origin,currentVersionAt:current.created_at};
     origin=previous.created_at;before=previous.seq;
    }
@@ -420,14 +424,15 @@ export class AssistantCards {
   const scope=queryScopeSchema.parse(rawScope);
   return this.transaction(()=>{
    const candidates:NotificationCandidate[]=[];
+   const evidence=this.reviewEvidence(scope);
    const decisionCount=this.store.db.prepare("SELECT count(*) AS n FROM assistant_card_feedback WHERE card_id=? AND action IN ('later','ignore','never_remind')");
-   for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100)){
+   for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
     const snapshot=this.versionRow(row.id,row.current_version);
-    const visible=snapshot&&this.visibleVersion(snapshot,scope,true),reason=visible?.body.reminderReason;
+    const visible=snapshot&&this.visibleVersion(snapshot,scope,true,evidence),reason=visible?.body.reminderReason;
     if(!visible||!reason||!this.feedEligible(row,visible.body))continue;
-    const timing=this.notificationTiming(row.id,scope,visible.snapshot);
+    const timing=this.notificationTiming(row.id,scope,visible.snapshot,evidence);
     if(!timing)continue;
-    const feedback=this.visibleFeedback(row.id,scope).map(({item})=>item).filter(({action})=>action==='later'||action==='ignore'||action==='never_remind');
+    const feedback=this.visibleFeedback(row.id,scope,evidence).map(({item})=>item).filter(({action})=>action==='later'||action==='ignore'||action==='never_remind');
     // A hidden decision cannot authorize another reminder.
     if(decisionCount.get(row.id)?.n!==feedback.length)continue;
     candidates.push({id:row.id,revision:row.revision,title:visible.body.title,reason,state:row.state,readAt:row.read_at,feedback,...timing});
@@ -448,13 +453,12 @@ export class AssistantCards {
        OR (?=1 AND c.state!='stale' AND c.accepted_task_id IS NOT NULL))
     ORDER BY v.seq DESC`).all(upToSeq,Number(includeStarted)) as (CardRow&{kind:IdeaCard['kind']})[];
    const decisions=db.prepare("SELECT count(*) AS n FROM assistant_card_feedback WHERE card_id=? AND action IN ('later','ignore','never_remind')");
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),
-    selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
+   const evidence=this.reviewEvidence(scope);
    for(const row of rows){
     const snapshot=this.versionRow(row.id,row.current_version);
     const visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
     if(!visible||!this.feedEligible(row,visible.body))continue;
-    const taskId=this.acceptedTask(row,scope);
+    const taskId=this.acceptedTask(row,scope,evidence);
     if(row.accepted_task_id){
      if(!taskId)continue;
     }else{
@@ -466,7 +470,7 @@ export class AssistantCards {
      if(later&&(!later.until||now<Date.parse(later.until)))continue;
     }
     items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
-     body:visible.body.body,taskId,startable:!taskId&&this.taskInput(row,visible.snapshot,visible.ids).taskScope!==null});
+     body:visible.body.body,taskId,startable:!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence).taskScope!==null});
    }
    return items;
   });
@@ -580,7 +584,7 @@ export class AssistantCards {
    if(selected.cursor)before=this.cursorRow(selected.cursor,selected.scope).seq;
    const scope=selected.scope;
    if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return {items:[],nextCursor:null};
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
+   const evidence=this.reviewEvidence(scope);
    const found:{row:CardRow;visible:VisibleVersion}[]=[];
    for(const row of this.feedRows(before,selected.limit+1,scope,evidence.selection)){
     const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
@@ -664,7 +668,7 @@ export class AssistantCards {
    if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return empty;
    const kinds=query.kinds?new Set(query.kinds):undefined,includeDiscovery=Boolean(kinds?.has('discovery')),
     cardKinds=kinds&&new Set<string>([...kinds].filter(kind=>kind!=='discovery'));
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
+   const evidence=this.reviewEvidence(scope);
    const candidates:{row:CardRow;visible:VisibleVersion;fields:FeedFields}[]=[];
    if(cardKinds===undefined||cardKinds.size>0){
     for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){

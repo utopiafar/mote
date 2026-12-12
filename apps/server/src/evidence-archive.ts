@@ -35,6 +35,17 @@ export class EvidenceArchive {
     const own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');
     try{
+      const captureCols=db.prepare('PRAGMA table_info(captures)').all() as {name:string}[];
+      if(!captureCols.some(col=>col.name==='observation_key'))db.exec('ALTER TABLE captures ADD COLUMN observation_key TEXT');
+      const existingInsert=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='context_observation_insert'").get() as {sql?:string}|undefined;
+      if(existingInsert?.sql&&!existingInsert.sql.includes('observation_key')){
+        db.exec(`
+          DROP TRIGGER IF EXISTS context_observation_insert;
+          DROP TRIGGER IF EXISTS context_observation_delete;
+          DROP TRIGGER IF EXISTS context_observation_update;
+          DROP TRIGGER IF EXISTS context_evidence_change;
+        `);
+      }
       db.exec(`
         DROP TRIGGER IF EXISTS dirty_created;
         DROP TRIGGER IF EXISTS dirty_changed;
@@ -51,23 +62,27 @@ export class EvidenceArchive {
         DROP TABLE IF EXISTS context_observations;
         DROP TABLE IF EXISTS context_contents;
 
+        CREATE INDEX IF NOT EXISTS captures_observation_key ON captures(observation_key,captured_at,id);
+
         CREATE TRIGGER IF NOT EXISTS context_observation_insert AFTER INSERT ON captures BEGIN
+          UPDATE captures SET observation_key=mote_observation_key(new.json) WHERE id=new.id;
           DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND item_id=mote_observation_key(new.json);
           ${upsertDirty('mote_observation_key(new.json)')}
         END;
         CREATE TRIGGER IF NOT EXISTS context_observation_delete BEFORE DELETE ON captures BEGIN
-          ${upsertDirty('mote_observation_key(old.json)')}
+          ${upsertDirty('COALESCE(old.observation_key,mote_observation_key(old.json))')}
           DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=old.id);
         END;
         CREATE TRIGGER IF NOT EXISTS context_observation_update AFTER UPDATE OF json ON captures WHEN new.json!=old.json BEGIN
+          UPDATE captures SET observation_key=mote_observation_key(new.json) WHERE id=new.id;
           DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=new.id);
-          ${upsertDirty('mote_observation_key(old.json)')}
+          ${upsertDirty('COALESCE(old.observation_key,mote_observation_key(old.json))')}
           ${upsertDirty('mote_observation_key(new.json)')}
         END;
         CREATE TRIGGER IF NOT EXISTS context_evidence_change AFTER INSERT ON changes WHEN new.operation='supersede' BEGIN
           DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=new.id);
           INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-            SELECT 'ctx_dirty:'||mote_observation_key(c.json),mote_observation_key(c.json),'ctx_dirty','1','','{}',1,CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT),CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT)
+            SELECT 'ctx_dirty:'||COALESCE(c.observation_key,mote_observation_key(c.json)),COALESCE(c.observation_key,mote_observation_key(c.json)),'ctx_dirty','1','','{}',1,CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT),CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT)
             FROM captures c WHERE c.id=new.id
             ON CONFLICT(id) DO UPDATE SET revision=CAST(CAST(revision AS INTEGER)+1 AS TEXT),content_text='',updated_at=excluded.updated_at;
         END;
@@ -86,6 +101,9 @@ export class EvidenceArchive {
           DELETE FROM items_fts WHERE item_id=old.id AND kind='artifact';
         END;
       `);
+      if(db.prepare('SELECT 1 FROM captures WHERE observation_key IS NULL LIMIT 1').get()){
+        db.exec('UPDATE captures SET observation_key=mote_observation_key(json) WHERE observation_key IS NULL');
+      }
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
     store.installContextHistoryInvalidation();
@@ -100,12 +118,14 @@ export class EvidenceArchive {
     const db=this.store.db,groups=db.prepare("SELECT item_id AS group_key,CAST(revision AS INTEGER) AS generation FROM item_artifacts WHERE kind='ctx_dirty' AND content_text='' AND (? IS NULL OR CAST(updated_at AS INTEGER)<=?) LIMIT ?").all(settledBefore??null,settledBefore??null,Math.min(100,Math.max(1,limit))) as {group_key:string;generation:number}[];
     for(const group of groups){
       // A 5-minute bucket may contain a replay burst: page on identity, bound every artifact.
-      const ids=db.prepare('SELECT id FROM captures WHERE mote_observation_key(json)=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
+      const ids=db.prepare('SELECT id FROM captures WHERE observation_key=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
       if(ids.length>1000){db.prepare("UPDATE item_artifacts SET content_text='group_member_limit' WHERE id=? AND kind='ctx_dirty' AND revision=?").run(`ctx_dirty:${group.group_key}`,String(group.generation));continue;}
+      const currentSet=this.store.currentEvidenceIds(ids.map(row=>String(row.id)));
+      const orderedIds=ids.map(row=>String(row.id)).filter(id=>currentSet.has(id));
+      const recordsById=new Map(this.store.evidence(orderedIds).map(record=>[record.id,record]));
       const parts:CaptureRecord[][]=[];let part:CaptureRecord[]=[],characters=0;const texts=new Set<string>();
-      for(const row of ids){
-        if(!this.store.isCurrentEvidence(String(row.id)))continue;
-        const record=this.store.evidence([String(row.id)])[0];if(!record)continue;
+      for(const id of orderedIds){
+        const record=recordsById.get(id);if(!record)continue;
         // Field pages have a dedicated, original-preserving Material organizer.
         if(record.metadata?.uiPage?.version===3)continue;
         const text=record.ocrText;
@@ -121,7 +141,7 @@ export class EvidenceArchive {
         // concurrent intake, correction or deletion must keep this group dirty
         // instead of publishing a stale subset (and waking downstream models).
         const current=db.prepare("SELECT CAST(revision AS INTEGER) AS generation,content_text AS error FROM item_artifacts WHERE id=? AND kind='ctx_dirty'").get(`ctx_dirty:${group.group_key}`) as {generation:number;error:string}|undefined;
-        const currentIds=db.prepare('SELECT id FROM captures WHERE mote_observation_key(json)=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
+        const currentIds=db.prepare('SELECT id FROM captures WHERE observation_key=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
         if(!current||current.generation!==group.generation||current.error!==''||
           ids.length!==currentIds.length||ids.some((row,index)=>row.id!==currentIds[index].id)){
           db.exec('ROLLBACK');continue;

@@ -134,29 +134,77 @@ export class UsageStatistics {
 
   summary(range:Range):UsageStatisticsSummary {
     const days=dates(range),window=days.length?{after:days[0].after,before:days.at(-1)!.before}:undefined;
-    const tools=window?this.store.db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM item_artifacts
-      WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`).all(window.after,window.before)
-      .map(row=>({name:String(row.name),calls:Number(row.calls),failures:Number(row.failures)})):[];
-    return {total:this.counts(window),days:days.map(({day,after,before})=>({day,...this.counts({after,before})})),tools};
-  }
-
-  private counts(window:Window|undefined):UsageStatisticsCounts {
-    const captures=emptyCaptureCounts(),db=this.store.db;
     const unknown:MeasuredCount={value:null,partial:true};
-    if(!window)return {captures,turns:0,turnFailures:0,processingFailures:0,toolCalls:unknown,toolFailures:unknown};
-    const {after,before}=window;
-    for(const row of db.prepare(`SELECT ${captureKind} AS kind,count(*) AS total FROM captures
-      WHERE captured_at>=? AND captured_at<? AND ${visibleCapture} GROUP BY kind`).all(after,before))captures[row.kind as UsageCaptureKind]=Number(row.total);
-    const turns=db.prepare(`SELECT count(*) AS total,sum(${turnState}='failed') AS failed FROM conversation_turns t
-      WHERE ${turnAt}>=? AND ${turnAt}<?`).get(after,before)!;
-    const processingFailures=Number(db.prepare(`SELECT count(*) AS n ${processingFrom} AND ${processingAt}>=? AND ${processingAt}<?`).get(after,before)!.n);
-    const beforeCoverage=window.before<=this.startedAt;
-    const attempts=beforeCoverage?undefined:db.prepare(`SELECT count(*) AS total,sum(revision='failed') AS failed,
-      sum(revision IN ('running','unknown')) AS unknown FROM item_artifacts WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<?`).get(after,before);
-    const gap=window.after<this.startedAt||Boolean(this.missingSince&&this.missingUntil&&window.before>this.missingSince&&window.after<=this.missingUntil);
-    const toolCalls=attempts?{value:Number(attempts.total),partial:gap}:unknown;
-    const toolFailures=attempts?{value:Number(attempts.failed??0),partial:gap||Boolean(attempts.unknown)}:unknown;
-    return {captures,turns:Number(turns.total),turnFailures:Number(turns.failed??0),processingFailures,toolCalls,toolFailures};
+    if(!window){
+      return {total:{captures:emptyCaptureCounts(),turns:0,turnFailures:0,processingFailures:0,toolCalls:unknown,toolFailures:unknown},days:[],tools:[]};
+    }
+    const db=this.store.db;
+    const tools=db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM item_artifacts
+      WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`).all(window.after,window.before)
+      .map(row=>({name:String(row.name),calls:Number(row.calls),failures:Number(row.failures)}));
+    const bucketParam=JSON.stringify(days.map((d,idx)=>({idx,after:d.after,before:d.before})));
+    const bucketCte="WITH b(idx,after_at,before_at) AS (SELECT CAST(json_extract(value,'$.idx') AS INTEGER),json_extract(value,'$.after'),json_extract(value,'$.before') FROM json_each(?))";
+    const daily=days.map(d=>({
+      day:d.day,after:d.after,before:d.before,captures:emptyCaptureCounts(),
+      turns:0,turnFailures:0,processingFailures:0,toolTotal:0,toolFailed:0,toolUnknown:0,
+    }));
+    for(const row of db.prepare(`${bucketCte} SELECT b.idx,${captureKind} AS kind,count(*) AS total
+      FROM b CROSS JOIN captures ON captures.captured_at>=b.after_at AND captures.captured_at<b.before_at
+      WHERE ${visibleCapture} GROUP BY b.idx,kind`).all(bucketParam)){
+      daily[Number(row.idx)]!.captures[row.kind as UsageCaptureKind]=Number(row.total);
+    }
+    for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(${turnState}='failed') AS failed
+      FROM b CROSS JOIN conversation_turns t ON ${turnAt}>=b.after_at AND ${turnAt}<b.before_at
+      GROUP BY b.idx`).all(bucketParam)){
+      const entry=daily[Number(row.idx)]!;
+      entry.turns=Number(row.total);
+      entry.turnFailures=Number(row.failed??0);
+    }
+    for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS n
+      FROM b CROSS JOIN jobs e ON e.failure_json IS NOT NULL AND ${processingAt}>=b.after_at AND ${processingAt}<b.before_at
+      JOIN captures ON captures.id=substr(e.operation_id,7)
+      WHERE e.kind IN ('images.ocr','images.understanding','images.derived')
+        AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
+        AND json_extract(e.failure_json,'$.category') IN ('permanent','transient')
+        AND coalesce(json_extract(e.failure_json,'$.admissionWaiting'),0)=0
+        AND coalesce(json_extract(e.failure_json,'$.executionStarted'),1)=1
+      GROUP BY b.idx`).all(bucketParam)){
+      daily[Number(row.idx)]!.processingFailures=Number(row.n);
+    }
+    const windowBeforeCoverage=window.before<=this.startedAt;
+    if(!windowBeforeCoverage){
+      for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(a.revision='failed') AS failed,
+        sum(a.revision IN ('running','unknown')) AS unknown
+        FROM b CROSS JOIN item_artifacts a ON a.kind='usage_tool_attempt' AND a.created_at>=b.after_at AND a.created_at<b.before_at
+        GROUP BY b.idx`).all(bucketParam)){
+        const entry=daily[Number(row.idx)]!;
+        entry.toolTotal=Number(row.total);
+        entry.toolFailed=Number(row.failed??0);
+        entry.toolUnknown=Number(row.unknown??0);
+      }
+    }
+    const totalCaptures=emptyCaptureCounts();
+    let totalTurns=0,totalTurnFailures=0,totalProcessingFailures=0,totalToolCalls=0,totalToolFailures=0,totalToolUnknown=0;
+    const hasGap=(w:Window)=>w.after<this.startedAt||Boolean(this.missingSince&&this.missingUntil&&w.before>this.missingSince&&w.after<=this.missingUntil);
+    const daySummaries=daily.map(entry=>{
+      for(const kind of usageCaptureKinds)totalCaptures[kind]+=entry.captures[kind];
+      totalTurns+=entry.turns;totalTurnFailures+=entry.turnFailures;totalProcessingFailures+=entry.processingFailures;
+      totalToolCalls+=entry.toolTotal;totalToolFailures+=entry.toolFailed;totalToolUnknown+=entry.toolUnknown;
+      const beforeCoverage=entry.before<=this.startedAt;
+      const gap=hasGap(entry);
+      return {
+        day:entry.day,captures:entry.captures,turns:entry.turns,turnFailures:entry.turnFailures,processingFailures:entry.processingFailures,
+        toolCalls:beforeCoverage?unknown:{value:entry.toolTotal,partial:gap},
+        toolFailures:beforeCoverage?unknown:{value:entry.toolFailed,partial:gap||entry.toolUnknown>0},
+      };
+    });
+    const windowGap=hasGap(window);
+    const total:UsageStatisticsCounts={
+      captures:totalCaptures,turns:totalTurns,turnFailures:totalTurnFailures,processingFailures:totalProcessingFailures,
+      toolCalls:windowBeforeCoverage?unknown:{value:totalToolCalls,partial:windowGap},
+      toolFailures:windowBeforeCoverage?unknown:{value:totalToolFailures,partial:windowGap||totalToolUnknown>0},
+    };
+    return {total,days:daySummaries,tools};
   }
 
   day(date:string,timeZone:string,query:PageQuery&{kind?:UsageActivityKind}):UsageStatisticsPage<UsageActivity> {

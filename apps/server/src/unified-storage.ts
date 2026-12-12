@@ -69,6 +69,7 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     );
     CREATE INDEX IF NOT EXISTS item_artifacts_item ON item_artifacts(item_id,kind,current);
     CREATE INDEX IF NOT EXISTS item_artifacts_kind ON item_artifacts(kind,updated_at DESC);
+    CREATE INDEX IF NOT EXISTS item_artifacts_kind_created ON item_artifacts(kind,created_at DESC);
 
     CREATE TABLE IF NOT EXISTS item_chunks(
       id TEXT PRIMARY KEY,

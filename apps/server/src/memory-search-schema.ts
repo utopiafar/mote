@@ -13,6 +13,8 @@ export const memorySearchSchemaInstallation={
 } as const satisfies SchemaInstallation;
 
 function memoryIndex(db:DatabaseSync){
+    const existingUpdate=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_fts_unified_update'").get() as {sql?:string}|undefined;
+    if(existingUpdate?.sql&&!existingUpdate.sql.includes('OF json'))db.exec('DROP TRIGGER IF EXISTS memories_fts_unified_update;');
     db.exec(`CREATE INDEX IF NOT EXISTS memories_context_priority ON memories(json_extract(json,'$.contextPriority')) WHERE json_extract(json,'$.contextPriority') IS NOT NULL;
       DROP TRIGGER IF EXISTS memories_fts_insert;
       DROP TRIGGER IF EXISTS memories_fts_delete;
@@ -24,7 +26,7 @@ function memoryIndex(db:DatabaseSync){
         UPDATE memory_provider_evidence_revocations SET json=json_remove(json,'$.releasedOriginal.memoryFingerprints.'||old.id)
         WHERE json_extract(json,'$.releasedOriginal.memoryFingerprints.'||old.id) IS NOT NULL;
       END;
-      CREATE TRIGGER IF NOT EXISTS memories_fts_unified_update AFTER UPDATE ON memories BEGIN DELETE FROM items_fts WHERE item_id=old.id AND kind='memory'; INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'memory',COALESCE(json_extract(new.json,'$.title'),''),COALESCE(json_extract(new.json,'$.statement'),'')||' '||COALESCE(json_extract(new.json,'$.uncertainty'),'')); END;
+      CREATE TRIGGER IF NOT EXISTS memories_fts_unified_update AFTER UPDATE OF json ON memories WHEN new.json!=old.json BEGIN DELETE FROM items_fts WHERE item_id=old.id AND kind='memory'; INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'memory',COALESCE(json_extract(new.json,'$.title'),''),COALESCE(json_extract(new.json,'$.statement'),'')||' '||COALESCE(json_extract(new.json,'$.uncertainty'),'')); END;
 `);
 }
 

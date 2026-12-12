@@ -167,6 +167,8 @@ export class MaterialStore {
   private evidenceAnchorsStatement?:StatementSync;
   private snapshotEvidenceStatement?:StatementSync;
   private codingEvidenceStatement?:StatementSync;
+  private snapshotEvidenceMetaStatement?:StatementSync;
+  private codingEvidenceMetaStatement?:StatementSync;
   index?:MaterialIndexRuntime;
   onContextChanged?:(materialId:string,cause?:'attribution'|'derived')=>void;
   /** Trusted host event journal hook. It runs inside the publication
@@ -211,7 +213,14 @@ export class MaterialStore {
   isHostDerived(sourceId:string,externalId:string){
     const ref=materialId(sourceId,externalId);return Boolean(this.derivation(ref));
   }
-  private derivedAllowed(material:MaterialRecord){const derivation=this.derivation(material.ref);return !derivation||Boolean(this.derivedRead?.(material,derivation));}
+  private derivedAllowed(material:MaterialRecord){
+    const cached=this.readScope?.derivedAllowed.get(material.ref);
+    if(cached!==undefined)return cached;
+    const derivation=this.derivation(material.ref);
+    const allowed=!derivation||Boolean(this.derivedRead?.(material,derivation));
+    this.readScope?.derivedAllowed.set(material.ref,allowed);
+    return allowed;
+  }
   private assertDerivedRead(material:MaterialRecord){if(!this.derivedAllowed(material))throw new StoreError('Derived Material context is no longer available',409);}
 
   /** The current manifest owns overrides; source prose never enters this resolver. */
@@ -452,7 +461,12 @@ export class MaterialStore {
     this.store.db.prepare("DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id') IN (SELECT value FROM json_each(?)))").run(JSON.stringify(batch));
   }
   private codingLayout(id:string,revision:string):boolean {
-    return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${revision}`));
+    const key=`${id}:${revision}`;
+    const cached=this.readScope?.codingLayout.get(key);
+    if(cached!==undefined)return cached;
+    const coding=Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${revision}`));
+    this.readScope?.codingLayout.set(key,coding);
+    return coding;
   }
   private anchor(id:string,revision:string,blockId:string):string {
     const value=hash(JSON.stringify([id,revision,blockId]));
@@ -637,8 +651,8 @@ export class MaterialStore {
   requirementsForEvidence(ref:string,ids:readonly string[]):string[] {
     const material=this.get(ref);
     if(!material||this.get(material.id)?.ref!==material.ref||!ids.length)throw new StoreError('Selected Material evidence is unavailable',409);
-    const current=new Set(this.evidenceIds(ref));
-    if(ids.some(id=>!current.has(id)||!this.isCurrentEvidence(id)))throw new StoreError('Selected Material evidence changed',409);
+    const current=new Set(this.evidenceIds(ref)),active=this.currentEvidenceIds(ids);
+    if(ids.some(id=>!current.has(id)||!active.has(id)))throw new StoreError('Selected Material evidence changed',409);
     const blocks=new Set(this.store.db.prepare('SELECT block_id FROM material_evidence WHERE material_id=? AND id IN (SELECT value FROM json_each(?))')
       .all(material.id,JSON.stringify(ids)).map(row=>String(row.block_id)));
     const outputs=(material.artifacts??[]).filter(output=>output.state==='ready'&&output.blockIds?.some(id=>blocks.has(id)));
@@ -663,7 +677,7 @@ export class MaterialStore {
   }
   /** includeRetired is only for host archive proof validation; product readers
    * always use the default visibility and retirement fences. */
-  evidence(ids:string[],includeRetired=false):CaptureRecord[]{
+  evidence(ids:string[],includeRetired=false,metadataOnly=false):CaptureRecord[]{
     if(!ids.length)return [];
     const db=this.store.db;
     const anchors=(this.evidenceAnchorsStatement??=db.prepare('SELECT id,material_id,revision,block_id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?))'))
@@ -683,14 +697,26 @@ export class MaterialStore {
     }
     // Read only the approved anchors. Each batch uses the same revision and
     // block identity as the individual reads, including retained Coding blocks.
-    const snapshots=snapshotIds.length?(this.snapshotEvidenceStatement??=db.prepare(`SELECT e.id,p.text,NULL locator,c.metadata_json evidence_context
-      FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
-      CROSS JOIN material_blocks b ON b.material_id=e.material_id AND b.revision=e.revision AND b.block_id=e.block_id
-      JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`)).all(JSON.stringify(snapshotIds)) as EvidenceBlockRow[]:[];
-    const codingRows=codingIds.length?(this.codingEvidenceStatement??=db.prepare(`SELECT e.id,p.text,b.locator,c.metadata_json evidence_context
-      FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
-      CROSS JOIN material_block_versions b ON b.material_id=e.material_id AND b.from_revision=e.revision AND b.block_id=e.block_id AND b.anchor_id=e.id
-      JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`)).all(JSON.stringify(codingIds)) as EvidenceBlockRow[]:[];
+    const snapshots=snapshotIds.length?(metadataOnly
+      ?(this.snapshotEvidenceMetaStatement??=db.prepare(`SELECT e.id,'' text,NULL locator,c.metadata_json evidence_context
+        FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
+        CROSS JOIN material_blocks b ON b.material_id=e.material_id AND b.revision=e.revision AND b.block_id=e.block_id
+        LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+      :(this.snapshotEvidenceStatement??=db.prepare(`SELECT e.id,p.text,NULL locator,c.metadata_json evidence_context
+        FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
+        CROSS JOIN material_blocks b ON b.material_id=e.material_id AND b.revision=e.revision AND b.block_id=e.block_id
+        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+    ).all(JSON.stringify(snapshotIds)) as EvidenceBlockRow[]:[];
+    const codingRows=codingIds.length?(metadataOnly
+      ?(this.codingEvidenceMetaStatement??=db.prepare(`SELECT e.id,'' text,NULL locator,c.metadata_json evidence_context
+        FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
+        CROSS JOIN material_block_versions b ON b.material_id=e.material_id AND b.from_revision=e.revision AND b.block_id=e.block_id AND b.anchor_id=e.id
+        LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+      :(this.codingEvidenceStatement??=db.prepare(`SELECT e.id,p.text,b.locator,c.metadata_json evidence_context
+        FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
+        CROSS JOIN material_block_versions b ON b.material_id=e.material_id AND b.from_revision=e.revision AND b.block_id=e.block_id AND b.anchor_id=e.id
+        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+    ).all(JSON.stringify(codingIds)) as EvidenceBlockRow[]:[];
     const blocks=new Map([...snapshots,...codingRows].map(row=>[row.id,row]));
     return ids.flatMap(id=>{
     const entry=selected.get(id),block=blocks.get(id);if(!entry||!block)return [];
@@ -701,8 +727,8 @@ export class MaterialStore {
     // A material's range is not a block's authored/recording/event time. Only
     // the organizer can declare that context; captured prose cannot supply it.
     const document=context?.document??{timeBasis:'unknown',contentRole:'other'};
-    const messages=coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
-    return [{id,attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
+    const messages=!metadataOnly&&coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
+    return [{id,attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:metadataOnly?'':block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
   });}
   private currentEvidenceRow(id:string){return (this.currentEvidenceStatement??=this.store.db.prepare(currentEvidenceSelection+' WHERE e.id=?')).get(id) as CurrentEvidenceRow|undefined;}
   isCurrentEvidence(id:string){return currentEvidenceAllowed(this.currentEvidenceRow(id));}
@@ -724,7 +750,12 @@ export class MaterialStore {
       OR EXISTS(SELECT 1 FROM material_block_versions b WHERE b.material_id=e.material_id AND b.anchor_id=e.id
         AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?))) LIMIT 1`)).get(id,revision,sequence,sequence));
   }
-  private head(id:string):HeadRow|undefined{return (this.headStatement??=this.store.db.prepare('SELECT * FROM material_heads WHERE id=?')).get(id) as HeadRow|undefined;}
+  private head(id:string):HeadRow|undefined{
+    if(this.readScope?.heads.has(id))return this.readScope.heads.get(id);
+    const row=(this.headStatement??=this.store.db.prepare('SELECT * FROM material_heads WHERE id=?')).get(id) as HeadRow|undefined;
+    this.readScope?.heads.set(id,row);
+    return row;
+  }
   private version(id:string,revision:string):RevisionRow|undefined{return (this.versionStatement??=this.store.db.prepare('SELECT revision,sequence,manifest,created_at AS version_created_at,text_length,block_count,member_count,asset_count,draft_hash FROM material_revisions WHERE material_id=? AND revision=?')).get(id,revision) as RevisionRow|undefined;}
   private record(head:HeadRow,row:RevisionRow,open=true):MaterialRecord {
     const {derivation:_,codingRelations:__,...manifest}=JSON.parse(row.manifest) as Omit<MaterialDraft,'blocks'|'members'>&{derivation?:MaterialDerivation};
@@ -739,20 +770,21 @@ export class MaterialStore {
       createdAt:head.created_at,updatedAt:row.version_created_at,blockCount:row.block_count,memberCount:row.member_count,
       textLength:row.text_length,assetCount:row.asset_count,indexing:this.indexStatus(head.id)};
   }
-  private readMetadata?:Map<string,MaterialRecord|undefined>;
+  private readScope?:{heads:Map<string,HeadRow|undefined>;records:Map<string,MaterialRecord|undefined>;derivedAllowed:Map<string,boolean>;codingLayout:Map<string,boolean>};
   /** A synchronous host read shares formal metadata, never a later request or
    * publication fence. finally also clears it before any returned promise runs. */
   withReadMetadata<T>(read:()=>T):T {
-    const prior=this.readMetadata;this.readMetadata??=new Map();
-    try{return read();}finally{this.readMetadata=prior;}
+    const prior=this.readScope;
+    this.readScope??={heads:new Map(),records:new Map(),derivedAllowed:new Map(),codingLayout:new Map()};
+    try{return read();}finally{this.readScope=prior;}
   }
   get(ref:string):MaterialRecord|undefined {
-    if(this.readMetadata?.has(ref))return this.readMetadata.get(ref);
+    if(this.readScope?.records.has(ref))return this.readScope.records.get(ref);
     const {id,revision}=parseMaterialRef(ref),head=this.head(id);
     const row=head&&!head.retired?this.version(id,revision??head.revision):undefined;
     const result=head&&row&&row.sequence>=head.min_visible_sequence?this.record(head,row):undefined;
-    if(result&&row?.revision===head?.revision){this.readMetadata?.set(id,result);this.readMetadata?.set(result.ref,result);}
-    this.readMetadata?.set(ref,result);return result;
+    if(result&&row?.revision===head?.revision){this.readScope?.records.set(id,result);this.readScope?.records.set(result.ref,result);}
+    this.readScope?.records.set(ref,result);return result;
   }
   /** Private permission checks need current representation metadata, not owner
    * declarations or import statements decrypted for model context. */

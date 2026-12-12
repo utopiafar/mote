@@ -17,6 +17,7 @@ import {privateDirectory,writeContentFile} from './private-storage.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
+import {scopeRecords} from './evidence-scope-record.js';
 
 type UploadPart={part:number;hash:string;bytes:number};
 type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
@@ -580,8 +581,25 @@ export class FileStore {
         AND (json_extract(s.json,'$.retention')!='reference' OR json_extract(v.manifest,'$.item.layer')='reference')
         AND (sh.deleted=0 OR h.origin_missing=1 AND sh.deleted=1 AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.capture_id AND missing.source_id=v.source_id AND missing.external_id=v.external_id))`).get(id));
   }
-  evidence(ids:string[]){
+  evidence(ids:string[],metadataOnly=false){
     if(!ids.length)return [];
+    if(metadataOnly){
+      const rows=this.store.db.prepare("SELECT c.id,c.capture_id,c.artifact_id,c.start_ms,c.end_ms,'' AS text,c.metadata FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1")
+        .all(JSON.stringify([...new Set(ids)])) as Chunk[];
+      const byId=new Map(rows.map(row=>[row.id,row]));
+      const ordered=ids.flatMap(id=>{const row=byId.get(id);return row?[row]:[];});
+      if(!ordered.length)return [];
+      const parentIds=[...new Set(ordered.map(c=>c.capture_id))];
+      const parents=new Map(scopeRecords(this.store,parentIds).map(record=>[record.id,record]));
+      const versions=new Map<string,Version>();
+      return ordered.flatMap(c=>{
+        const record=parents.get(c.capture_id);
+        if(!record)return [];
+        let version=versions.get(c.capture_id);
+        if(!version){version=this.version(c.capture_id);versions.set(c.capture_id,version);}
+        return [this.chunkRecord(c,{},record,version)];
+      });
+    }
     const rows=this.store.db.prepare('SELECT c.* FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1')
       .all(JSON.stringify([...new Set(ids)])) as Chunk[];
     const byId=new Map(rows.map(row=>[row.id,row]));
