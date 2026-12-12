@@ -1402,7 +1402,7 @@ h1 { font-family:inherit;font-weight:600;letter-spacing:-.8px; }
 .segmented-nav {display:flex;align-items:center;gap:5px;padding:5px;background:var(--mote-background);border:1px solid var(--mote-hair);border-radius:var(--mote-radius-container);width:fit-content;max-width:100%;flex-wrap:wrap;}
 .segmented-nav button {padding:10px 18px;font-size:var(--mote-font-action);color:var(--mote-muted);border-radius:var(--mote-radius-control);min-height:40px;}
 .segmented-nav button.active {background:var(--mote-surface);color:var(--mote-accent);box-shadow:none;font-weight:600;}
-.back-link {display:flex;align-items:center;gap:7px;font-size:var(--mote-font-action);color:var(--mote-accent);margin:0 0 20px;padding:4px 0;min-height:32px;}
+.back-link {display:flex;align-items:center;gap:7px;width:fit-content;font-size:var(--mote-font-action);color:var(--mote-accent);text-decoration:none;margin:0 0 20px;padding:4px 0;min-height:32px;}
 .session-lifetime-control {display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:18px 0;border-block:1px solid var(--mote-divider);margin:20px 0;}
 .session-lifetime-control>span {display:flex;flex-direction:column;gap:7px;font-size:var(--mote-font-body);color:var(--mote-ink);}
 .session-lifetime-control small {font-size:var(--mote-font-meta);line-height:1.75;color:var(--mote-muted);}

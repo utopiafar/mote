@@ -67,3 +67,20 @@ test('secondary buttons are borderless fill controls and shapes come from the de
     }
   }
 });
+
+test('device pairing and device workspace styles stay loaded and suppress duplicate outer back links', () => {
+  const workspace = read('workspace.css');
+  for (const selector of [
+    '.device-pair-workspace',
+    '.device-pair-center',
+    '.device-pair-choices',
+    '.device-pair-choice',
+    '.final-devices',
+    '.content[data-page=deviceConnections]>.workspace-tools',
+  ]) {
+    assert.ok(workspace.includes(selector), `workspace.css missing ${selector}`);
+  }
+  const backLink = rules(read('styles.css')).find(rule => rule.selector === '.back-link');
+  assert.ok(backLink, 'styles.css missing .back-link');
+  assert.match(backLink.body, /text-decoration\s*:\s*none/);
+});

@@ -359,7 +359,7 @@ export function Connections({ api, serverUrl, devices, mode = 'chatbot', embedde
       {revokingCredential&&<AccessRevocation key={revokingCredential.id} label={revokingCredential.label} calendar={revokingCredential.scope==='mcp-calendar'} busy={!!busy} cancel={()=>setRevoking('')} confirm={()=>revoke(revokingCredential.id)}/>}
     </section>;
     return <section className="connections device-pair-workspace" aria-labelledby={embedded ? undefined : 'connections-title'}>
-    {!embedded && <><a className="back-link" href={pageHash('library')}><ArrowLeft size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('资料库')}</a><div className="page-heading"><h1 id="connections-title">{moteText('连接设备')}</h1></div></>}
+    {!embedded && <><a className="back-link" href={pageHash('library')}><ArrowLeft size={14} aria-hidden="true"/>{moteText('资料库')}</a><div className="page-heading"><h1 id="connections-title">{moteText('连接设备')}</h1></div></>}
     <div className="device-pair-center"><div><strong>{moteText('中央')}</strong><small>{invite&&!pairEditing?invite.invitation.serverUrl:endpoint}</small></div><span>{(invite&&!pairEditing?invite.scope:deviceScope)==='collector'?moteText('独立采集器 · 仅同步本设备'):moteText('完整客户端权限')}</span></div>
     {Boolean(error||inventoryResource.error||configuration.error)&&<div className="notice error" role="alert">{error||errorMessage(inventoryResource.error||configuration.error)}</div>}{message&&<div className="notice" role="status">{message}</div>}
     {(!invite||pairEditing)&&<form className="device-pair-form" onSubmit={event=>{event.preventDefault();createInvitation();}}>
