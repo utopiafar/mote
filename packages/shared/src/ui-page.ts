@@ -70,6 +70,7 @@ export const uiNamedFieldRuleSchema = uiFieldRuleSchema.extend({
   childPath:z.array(z.number().int().min(0).max(4095)).max(24).optional(),
   source: z.enum(['text', 'description', 'state']).default('text'),
   cardinality: z.enum(['one', 'many']).default('one'),
+  prefixHorizontalSide: z.boolean().optional(),
 });
 export const uiNamedRuleSchema = z.object({
   ...ruleBase, formatVersion: z.literal(3), appVersion: ruleAppVersion, kind: nonblank(100),
@@ -91,6 +92,34 @@ export type UiMode = z.infer<typeof uiModeSchema>;
 export type UiRule = z.infer<typeof uiRuleSchema>;
 export type UiSelector = z.infer<typeof uiSelectorSchema>;
 const boundsSchema = z.object({x: z.number().finite(), y: z.number().finite(), width: z.number().positive(), height: z.number().positive()}).strict();
+export type UiBounds = z.infer<typeof boundsSchema>;
+export type HorizontalAlignmentSide = 'left' | 'right' | 'center';
+/**
+ * Deterministic horizontal alignment relative to a container/viewport.
+ * Preserves left-vs-right layout direction (e.g. chat messages) strictly from geometry.
+ */
+export function horizontalAlignmentSide(bounds: UiBounds, container: UiBounds): HorizontalAlignmentSide | undefined {
+  if (!Number.isFinite(container.width) || container.width <= 0) return undefined;
+  if (bounds.width / container.width >= 0.72) return 'center';
+  const centerRatio = (bounds.x + bounds.width / 2 - container.x) / container.width;
+  const leftGap = (bounds.x - container.x) / container.width;
+  const rightGap = (container.x + container.width - (bounds.x + bounds.width)) / container.width;
+  if (centerRatio <= 0.42 && leftGap + 0.08 < rightGap) return 'left';
+  if (centerRatio >= 0.58 && rightGap + 0.08 < leftGap) return 'right';
+  return 'center';
+}
+export function snapshotViewportBounds(nodes: readonly { bounds: UiBounds }[]): UiBounds | undefined {
+  if (!nodes.length) return undefined;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of nodes) {
+    if (n.bounds.x < minX) minX = n.bounds.x;
+    if (n.bounds.y < minY) minY = n.bounds.y;
+    if (n.bounds.x + n.bounds.width > maxX) maxX = n.bounds.x + n.bounds.width;
+    if (n.bounds.y + n.bounds.height > maxY) maxY = n.bounds.y + n.bounds.height;
+  }
+  const width = maxX - minX, height = maxY - minY;
+  return width > 0 && height > 0 ? { x: minX, y: minY, width, height } : undefined;
+}
 const nodeBase = {id: short, resourceId: z.string().max(300), role: z.string().max(300), bounds: boundsSchema};
 export const uiNodeSchema = z.object({...nodeBase, parentId: short.optional(), childIndex: z.number().int().min(0).max(4095).optional(), text: z.string().max(32000), description: z.string().max(32000).optional(), state: z.string().max(1000).optional()}).strict();
 export const uiSnapshotSchema = z.object({
@@ -176,6 +205,7 @@ function extractNamedPages(snapshot:UiSnapshot,rule:UiNamedRule,at:string):UiPag
  const under=(node:UiSnapshot['nodes'][number],root?:string)=>{let n:typeof node|undefined=node;for(let i=0;n&&i<1024;i++){if(n.id===root||!root)return true;n=n.parentId?byId.get(n.parentId):undefined;}return false;};
  const regions=rule.region?nodes.filter(n=>matchesUi(n,rule.region!)):[];if(rule.region&&regions.length!==1)return [];
  const region=regions[0];
+ const containerBounds=region?.bounds??snapshotViewportBounds(nodes);
  const roots=rule.repeat?nodes.filter(n=>under(n,region?.id)&&matchesUi(n,rule.repeat!)&&(!rule.repeatParent||n.parentId&&byId.get(n.parentId)&&matchesUi(byId.get(n.parentId)!,rule.repeatParent))&&(!rule.repeatSubtreeHash||hash(n.id)===rule.repeatSubtreeHash)):[region];
  const result:UiPageV3[]=[];
  for(const root of roots.slice(0,16)){
@@ -184,7 +214,14 @@ function extractNamedPages(snapshot:UiSnapshot,rule:UiNamedRule,at:string):UiPag
    let target:UiSnapshot['nodes'][number]|undefined=root;for(const index of field.childPath??[]){target=target?children(target.id).find(c=>c.childIndex===index):undefined;}
    let selected=nodes.filter(n=>under(n,root?.id)&&under(n,region?.id)&&(!field.childPath||target?.id===n.id)&&matchesUi(n,field.select));
    if(field.ancestor)selected=selected.filter(n=>{let parent=n.parentId?byId.get(n.parentId):undefined;for(let i=0;parent&&i<32;i++){if(matchesUi(parent,field.ancestor!))return true;if(parent.id===root?.id)break;parent=parent.parentId?byId.get(parent.parentId):undefined;}return false;});
-   const source=field.source;const values=selected.map(n=>source==='description'?n.description:source==='state'?n.state:n.text).filter((v):v is string=>Boolean(v?.trim()));
+   const source=field.source;
+   const values=selected.map(n=>{
+    const raw=source==='description'?n.description:source==='state'?n.state:n.text;
+    if(!raw?.trim())return undefined;
+    if(!field.prefixHorizontalSide||!containerBounds)return raw;
+    const side=horizontalAlignmentSide(n.bounds,containerBounds);
+    return side?`[${side}] ${raw}`:raw;
+   }).filter((v):v is string=>Boolean(v?.trim()));
    if(field.cardinality==='one'&&values.length!==1){if(field.required)failed=true;continue;}
    const accepted: {text:string;source:typeof source}[]=[];
    for(const value of values){if(accepted.length>=64||count>=128||budget<=0){clipped=true;break;}let end=Math.min(value.length,32000,budget);if(end<value.length&&end>0&&/[\uD800-\uDBFF]/.test(value[end-1]))end--;const text=value.slice(0,end);if(text.length<value.length)clipped=true;if(!text.trim()){clipped=true;break;}accepted.push({text,source});count++;budget-=text.length;}

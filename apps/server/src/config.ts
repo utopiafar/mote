@@ -3,7 +3,7 @@ import { resolve, join, isAbsolute, dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { conversationSettingsSchema } from '@mote/shared';
+import { conversationSettingsSchema, capturePolicySchema } from '@mote/shared';
 import { parseConfigDocument as parseYaml, readConfigDocument as readYaml, isConfigSecretPath, serializeConfigDocument } from '@mote/shared/config-file';
 import { modelDomainSchema, modelsConfigDomain } from './model-settings.js';
 import { executionConfigSchema, diagnosticsConfigSchema, executionConfigDomain, diagnosticsConfigDomain } from './execution-settings.js';
@@ -117,6 +117,7 @@ export const conversationsConfigDomain = Object.freeze({id:'conversations',schem
 export const notificationsConfigDomain = Object.freeze({id:'notifications',schema:notificationSettingsSchema}) satisfies ConfigDomainReference<typeof notificationSettingsSchema>;
 export const actionsConfigDomain = Object.freeze({id:'actions',schema:actionsRuntimeSettingsSchema}) satisfies ConfigDomainReference<typeof actionsRuntimeSettingsSchema>;
 export const perceptionConfigDomain = Object.freeze({id:'perception',schema:perceptionConfigurationSchema}) satisfies ConfigDomainReference<typeof perceptionConfigurationSchema>;
+export const capturePolicyConfigDomain = Object.freeze({id:'capturePolicy',schema:capturePolicySchema}) satisfies ConfigDomainReference<typeof capturePolicySchema>;
 export const processingConfigDomain = Object.freeze({id:'processing',schema:processingConfigurationSchema}) satisfies ConfigDomainReference<typeof processingConfigurationSchema>;
 export const workflowConfigDomain = Object.freeze({id:'workflows',schema:workflowConfigurationSchema}) satisfies ConfigDomainReference<typeof workflowConfigurationSchema>;
 export const memoryConfigDomain = Object.freeze({id:'memory',schema:lifecycleSettingsSchema}) satisfies ConfigDomainReference<typeof lifecycleSettingsSchema>;
@@ -177,6 +178,17 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(mediaConfigDomain.id, mediaConfigDomain.schema, true, [{ path: 'workerToken', sensitive: true }]),
     definition(processingConfigDomain.id, processingConfigDomain.schema, false, [{ path: 'settings.apiKey', sensitive: true }, { path: 'settings.localWorkerApiKey', sensitive: true }, { path: 'policy.services.*.apiKey', sensitive: true }, { path: 'settings', effect: 'next-request' }, { path: 'policy', effect: 'next-request' }]),
     definition(perceptionConfigDomain.id, perceptionConfigDomain.schema, false, [{ path: 'enabled', effect: 'immediate' }, { path: 'concurrency', effect: 'next-admission' }, { path: 'providerRevision', effect: 'next-request' }, { path: 'allowExternalProcessing', effect: 'next-request' }, { path: 'allowQueryImages', effect: 'next-request' }, { path: 'understandingEnabled', effect: 'next-request' }]),
+    definition(capturePolicyConfigDomain.id, capturePolicyConfigDomain.schema, false, [
+      { path: 'version', effect: 'immediate' },
+      { path: 'excludedApps', effect: 'immediate' },
+      { path: 'dualCaptureApps', effect: 'immediate' },
+      { path: 'adaptiveScreenshot', effect: 'immediate' },
+      { path: 'captureCadence', effect: 'immediate' },
+      { path: 'notificationFilter', effect: 'immediate' },
+      { path: 'defaultScreenProcessing', effect: 'next-admission' },
+      { path: 'appProcessingRules', effect: 'next-admission' },
+      { path: 'rulePacks', effect: 'immediate' },
+    ]),
     definition(memoryConfigDomain.id, memoryConfigDomain.schema, false, Object.keys(lifecycleSettingsSchema.parse({})).map(path => ({ path, effect: 'next-admission' as const }))),
     definition(conversationsConfigDomain.id, conversationsConfigDomain.schema, false, [{path:'multipleConversations',effect:'immediate'},{path:'context',effect:'next-request'}]),
     definition(uiConfigDomain.id, uiConfigDomain.schema, false, [{path:'pinnedPages',effect:'immediate'}]),

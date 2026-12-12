@@ -67,6 +67,12 @@
       "require": "./dist/capture-sessions.js",
       "default": "./dist/capture-sessions.js"
     },
+    "./capture-policy": {
+      "types": "./dist/capture-policy.d.ts",
+      "import": "./dist/capture-policy.js",
+      "require": "./dist/capture-policy.js",
+      "default": "./dist/capture-policy.js"
+    },
     "./i18n": {
       "types": "./dist/i18n.d.ts",
       "import": "./dist/i18n.js",

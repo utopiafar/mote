@@ -2,6 +2,7 @@ export * from './usage.js';
 export * from './opencode-usage.js';
 export * from './usage-statistics.js';
 export * from './ui-page.js';
+export * from './capture-policy.js';
 import {uiPageText} from './ui-page.js';
 import { z } from 'zod';
 import {platformSchema,provenanceSchema} from './sources.js';

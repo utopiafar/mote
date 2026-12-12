@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import sharp from 'sharp';
-import {ProviderFailure} from '@mote/shared';
+import {ProviderFailure,defaultCapturePolicy} from '@mote/shared';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -47,7 +47,7 @@ async function fixture(t:import('node:test').TestContext){
  let ocrCalls=0,visualCalls=0,empty=false,failVisual=false;
  processing.runtime.registry.get('image.http').process=async()=>{ocrCalls++;return {durationMs:0,segments:empty?[]:[{startMs:0,endMs:0,text:'Generated third-party article: I resigned.'}]};};
  const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,memoryWork);
- const images=new ImageProcessing(store,processing,engine,{materials,understanding:{selection:()=>({fingerprint:'fixture-model-1',configured:true,receipt:{model:'fixture'}}),run:async input=>{visualCalls++;if(failVisual)throw Error('Generated visual failure');const image=await input.readImage({id:input.record.id});assert.equal(image.imageView!.original.sha256,input.original.hash);return {text:'A third-party article says its author resigned. The owner is not identified as that author.',regions:[]};}}});
+ const images=new ImageProcessing(store,processing,engine,{materials,capturePolicy:{...defaultCapturePolicy(),defaultScreenProcessing:'ocr_and_vlm'},understanding:{selection:()=>({fingerprint:'fixture-model-1',configured:true,receipt:{model:'fixture'}}),run:async input=>{visualCalls++;if(failVisual)throw Error('Generated visual failure');const image=await input.readImage({id:input.record.id});assert.equal(image.imageView!.original.sha256,input.original.hash);return {text:'A third-party article says its author resigned. The owner is not identified as that author.',regions:[]};}}});
  const organizer=new MaterialOrganizerRuntime(store,materials,[],engine,memoryWork);
  const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#aabbcc'}}).png().toBuffer();
  for(const id of ['generated-import','generated-sync','generated-parent'])sources.register({id,name:id,kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
@@ -554,7 +554,7 @@ test('typed agent failures classify specifically instead of falling back to imag
 
 
 test('production image intake enters the existing automatic Memory pipeline once and exposes the zero-memory outcome',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-image-memory-app-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+ const directory=mkdtempSync(join(tmpdir(),'mote-image-memory-app-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},capturePolicy:{defaultScreenProcessing:'ocr_and_vlm'},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let visual=0,extractions=0;
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{
   if(input.directImages?.length){visual++;await reader.readImage!({id:input.directImages[0].id});return {answer:JSON.stringify({text:'Generated chart from a third-party reference; owner authorship is unknown.',regions:[]}),citations:[],trace:[],runId:randomUUID()};}
@@ -713,7 +713,7 @@ test('corrected input with missing pinned recipe remains semantically withdrawn 
 });
 
 test('owner source ownerRelation update preserves completed image understanding without automatic rerun while explicit retry and new images adopt it',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-image-source-context-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+ const directory=mkdtempSync(join(tmpdir(),'mote-image-source-context-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},capturePolicy:{defaultScreenProcessing:'ocr_and_vlm'},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let visual=0;const seenRelations:string[]=[];
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{visual++;seenRelations.push(String((input.taskContext?.imageEvidence as {attributionContext?:{ownerRelation?:string}}|undefined)?.attributionContext?.ownerRelation??'unknown'));await reader.readImage!({id:input.directImages![0].id});return {answer:JSON.stringify({text:'Generated source interpretation',regions:[]}),citations:[],trace:[],runId:randomUUID()};}})});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});await node.app.ready();
@@ -777,7 +777,7 @@ test('AppleDouble detection requires the binary signature, version and bounded e
 });
 
 for(const withdrawal of ['delete','source-context'] as const)test(`queued image ${withdrawal} prevents a provider call and a synthetic usage receipt`,{timeout:20000},async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-image-admission-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,llmConcurrency:1,agentConcurrency:2},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+ const directory=mkdtempSync(join(tmpdir(),'mote-image-admission-')),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-image-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,llmConcurrency:1,agentConcurrency:2},capturePolicy:{defaultScreenProcessing:'ocr_and_vlm'},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'',allowUnauthenticatedLocal:true,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  let entered!:()=>void,release!:()=>void,queued!:()=>void,imageCalls=0;
  const occupied=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve),waiting=new Promise<void>(resolve=>queued=resolve);
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader,host)=>({configured:true,close:async()=>{},query:async input=>{

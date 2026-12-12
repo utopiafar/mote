@@ -15,7 +15,7 @@ import {isStateExtension,samples as stateSamples} from '@mote/shared/state-serie
 import { moteText } from './i18n.js';
 import {textSearch} from './text-search.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
-import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSchema,type FilePolicy} from '@mote/shared';
+import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
 import {retireLegacyExternalMemoryStorage} from './plugins/memory-private-storage.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
@@ -92,6 +92,14 @@ export class EvidenceStore {
     // Install the existing wait policy before any access to the vault schema.
     this.db.exec('PRAGMA busy_timeout=5000');
     this.db.function('mote_image_device_hash',{deterministic:true},value=>sha256(JSON.stringify(String(value))));
+    this.db.function('mote_screen_image_mode',{deterministic:true},(raw,platform,appId)=>{
+      try{
+        const policy=raw===null?defaultCapturePolicy():capturePolicySchema.parse(JSON.parse(String(raw)));
+        return resolveScreenImageProcessing(policy,{platform:String(platform??''),appId:String(appId??'')});
+      }catch{
+        return defaultCapturePolicy().defaultScreenProcessing;
+      }
+    });
     this.db.function('mote_image_policy',{deterministic:true},(raw,sourceId,mime,override)=>{
       if(raw===null)return null;
       const saved=JSON.parse(String(raw)) as {revision:string;policy:FilePolicy},rule=override?{sourceId:String(sourceId),type:String(mime),profileId:String(override)}:resolveFileRule(saved.policy,String(sourceId),String(mime)),profile=saved.policy.profiles.find(p=>p.id===rule.profileId);
