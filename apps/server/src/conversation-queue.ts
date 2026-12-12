@@ -9,7 +9,7 @@ import {safeError} from './diagnostics.js';
 import {StoreError} from './evidence-store.js';
 import type {ConversationMessage} from './conversations.js';
 import type {QueryRunDependencies} from './plugins/query-runs.js';
-import type {DelegatedQueryRuns} from './delegated-query-runs.js';
+import type {QueryRuns} from './query-runs.js';
 
 /** Convert a persisted product scope to the existing query input. An explicit
  * empty intersection stays empty, and no source list becomes a bulk prompt. */
@@ -44,7 +44,7 @@ export class ConversationQueue {
   private suspended=new Set<string>();
   private scheduled=false;
   private closed=true;
-  constructor(private readonly dependencies:QueryRunDependencies,private readonly runs:DelegatedQueryRuns){}
+  constructor(private readonly dependencies:QueryRunDependencies,private readonly runs:QueryRuns){}
 
   start(){this.closed=false;this.wake();}
   close(){this.closed=true;}
@@ -141,7 +141,7 @@ export class ConversationQueue {
       if(!message.runId)message=conversations.attachRun(message.id,message.id,{expectedVersion:message.version});
       if(message.status==='queued')message=conversations.running(message.id,{expectedVersion:message.version});
       const id=message.runId!;
-      if(!store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(id)){
+      if(!store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(id)||!this.runs.isActive(id)&&this.runs.get(id).status==='running'){
         const input=conversationQueryInput(this.dependencies,message);
         await modelAuthorizationHost.control.run('owner-query:'+id,async()=>{if(this.closed)return;this.runs.start(id,input);});
         if(this.closed)return;

@@ -86,7 +86,7 @@ test('Memory resume retains its receipt without bypassing a current source model
  assert.equal(f.node.memories.readEvidence([original.id]).length,1,'ordinary original reading remains available');
  await f.publish();await f.queue();const job=f.jobs()[0];assert.ok(job);const running=f.node.memoryPipeline.run(job.id);
  try{
-  const waiting=()=>f.node.store.db.prepare("SELECT state,error,attempts FROM execution_steps WHERE operation_id=? AND kind='memory.batch'").all('memory:'+job.id);
+  const waiting=()=>f.node.store.db.prepare("SELECT state,error,attempts FROM jobs WHERE operation_id=? AND kind='memory.batch'").all('memory:'+job.id);
   const deadline=Date.now()+5000;while(!waiting().some(step=>step.state==='waiting'&&step.error==='background_model_authorization_required')&&Date.now()<deadline)await wait(10);
   assert.ok(waiting().some(step=>step.state==='waiting'&&step.error==='background_model_authorization_required'&&step.attempts===0),'the actual batch retains a permission wait without spending an attempt');
   const grants=f.node.store.db.prepare('SELECT authorized,revoked_at FROM memory_input_authorizations WHERE capture_id=?').all(original.id);

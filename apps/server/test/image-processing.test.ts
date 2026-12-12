@@ -64,11 +64,11 @@ test('explicit image completion renews a historical failed budget and preserves 
  const f=await fixture(t),id=await f.upload();f.failVisual();await f.images.tick();
  const step=f.engine.list({operationId:'image:'+id}).items.find(s=>s.kind==='images.understanding')!;
  assert.equal(step.state,'failed');assert.equal(step.error,'image_processing_failed');
- f.store.db.prepare("UPDATE execution_steps SET attempts=4,recovery_deadline=? WHERE id=?").run(Date.now()-1,step.id);
+ f.store.db.prepare("UPDATE jobs SET attempts=4,recovery_deadline=? WHERE id=?").run(Date.now()-1,step.id);
  const beforeTick=f.calls();await f.engine.tick();assert.equal(f.engine.get(step.id)!.state,'failed');assert.deepEqual(f.calls(),beforeTick,'upgrading scheduling policy never reopens a historical failure');
  const original=f.images.detail(id).original,ocr=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id),before=f.calls();
  f.failVisual(false);f.images.retry(id,false);
- const retry=f.store.db.prepare('SELECT attempts,recovery_deadline FROM execution_steps WHERE id=?').get(step.id)!;
+ const retry=f.store.db.prepare('SELECT attempts,recovery_deadline FROM jobs WHERE id=?').get(step.id)!;
  assert.equal(retry.attempts,0);assert.equal(retry.recovery_deadline,0);
  await f.images.tick();await f.organize();
  assert.equal(f.engine.get(step.id)!.state,'succeeded');assert.equal(f.calls().ocr,before.ocr);assert.equal(f.calls().visual,before.visual+1);
@@ -84,7 +84,7 @@ test('file image OCR shares a managed worker cooldown and preserves every origin
  for(const color of ['#ff0000','#00ff00','#0000ff']){const bytes=await sharp({create:{width:16,height:16,channels:3,background:color}}).png().toBuffer();ids.push(await f.upload('generated-import',undefined,'image/png',bytes));hashes.push(sha256(bytes));}
  await f.images.tick();assert.equal(calls,1);
  const waiting=f.engine.list({kind:'images.ocr',limit:100}).items;assert.equal(waiting.length,3);assert.ok(waiting.every(step=>step.state==='waiting'&&step.attempts===0));
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_processor_waits').get()!.n,0,'a definite pre-execution rejection has no unknown issued call');
+ assert.equal(f.processing.imageProcessorWait(ids[0]),null,'a definite pre-execution rejection has no unknown issued call');
  t.mock.timers.tick(5001);await f.images.tick();assert.equal(calls,4);
  assert.ok(f.engine.list({kind:'images.ocr',limit:100}).items.every(step=>step.state==='succeeded'&&step.attempts===1));
  for(let index=0;index<ids.length;index++)assert.equal(f.images.detail(ids[index]).original.hash,hashes[index]);
@@ -149,7 +149,7 @@ test('released snapshot images request transport recovery and release recovered 
  f.files.releaseSnapshotInput(ack.id);await f.images.tick();
  assert.deepEqual(f.calls(),{ocr:0,visual:0});assert.equal(f.files.detail(ack.id).job.error,'snapshot_input_expired');
  assert.equal(f.files.snapshotRecovery('generated-snapshot').items[0].captureId,ack.id);
- const recovery=f.files.beginSnapshotRecovery(ack.id,()=>{});f.files.part(recovery.uploadId,0,f.bytes,()=>{});const restored=await f.files.commit(recovery.uploadId,()=>{});assert.equal(restored.id,ack.id);assert.equal(f.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE operation_id=? AND kind='files.pipeline'").get('file:'+ack.id)!.n,0,'image resupply remains owned by the image pipeline');assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions WHERE source_id=?').get('generated-snapshot')!.n,1);
+ const recovery=f.files.beginSnapshotRecovery(ack.id,()=>{});f.files.part(recovery.uploadId,0,f.bytes,()=>{});const restored=await f.files.commit(recovery.uploadId,()=>{});assert.equal(restored.id,ack.id);assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='files.pipeline'").get('file:'+ack.id)!.n,0,'image resupply remains owned by the image pipeline');assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions WHERE source_id=?').get('generated-snapshot')!.n,1);
  await f.images.tick();await f.organize();assert.deepEqual(f.calls(),{ocr:1,visual:1});assert.equal(f.files.detail(ack.id).job.state,'succeeded');
  assert.equal(f.files.snapshotRecovery('generated-snapshot').items.length,0);assert.equal(f.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(ack.id),undefined);
  assert.equal(f.files.detail(ack.id).hasOriginal,false);assert.throws(()=>[...f.files.bytes(ack.id)],{statusCode:404});assert.throws(()=>f.store.assets.get(hash),{statusCode:404});
@@ -766,7 +766,7 @@ test('AppleDouble admission skips new and legacy failed images, preserves histor
  }
  assert.equal(f.engine.get(old)!.state,'failed');assert.equal(f.engine.get(old)!.attempts,1);assert.equal(operations.detail('image:'+legacy).steps.find(s=>s.id===old)!.current,false);
  await f.organize();for(const id of [legacy,fresh])assert.equal(f.store.db.prepare('SELECT understanding_enabled FROM image_inputs WHERE capture_id=?').get(id)!.understanding_enabled,0);
- const total=f.store.db.prepare('SELECT count(*) n FROM execution_steps').get()!.n;await f.images.tick();assert.equal(f.store.db.prepare('SELECT count(*) n FROM execution_steps').get()!.n,total);
+ const total=f.store.db.prepare('SELECT count(*) n FROM jobs').get()!.n;await f.images.tick();assert.equal(f.store.db.prepare('SELECT count(*) n FROM jobs').get()!.n,total);
  await f.images.close();const restarted=new ImageProcessing(f.store,f.processing,f.engine);try{await restarted.tick();assert.deepEqual(restarted.retry(legacy),{queued:false});assert.equal(operations.detail('file:'+legacy).operation.state,'skipped');assert.deepEqual(f.calls(),{ocr:0,visual:0});}finally{await restarted.close();}
 });
 

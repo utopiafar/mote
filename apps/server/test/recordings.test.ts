@@ -44,7 +44,7 @@ async function fixture(t:import('node:test').TestContext,createProvider?:(direct
  }}};
  node=await buildApp(config,deps);await node.app.ready();await authorizeFixtureModels(node);
  const request=async(method:'GET'|'POST'|'PUT'|'DELETE',suffix='',payload?:unknown)=>{const res=await node.app.inject({method,url:'/api/connectors/'+activeProvider.id+'-recordings'+suffix,headers:{authorization:'Bearer '+config.privateCredential!.token},...(payload?{payload}:{})});assert.equal(res.statusCode,200,res.body);return res.json();};
- const flush=async()=>{for(let n=0;n<30;n++){const steps=node.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE ? AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all('recording.'+activeProvider.id+'.%',Date.now()) as {id:string}[];if(!steps.length)break;await node.executor.drain(steps.map(s=>s.id));}await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);};
+ const flush=async()=>{for(let n=0;n<30;n++){const steps=node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE ? AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all('recording.'+activeProvider.id+'.%',Date.now()) as {id:string}[];if(!steps.length)break;await node.executor.drain(steps.map(s=>s.id));}await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);};
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  return {get node(){return node;},config,directory,state,calls,models,request,flush,async connect(){await request('POST','/connect');return request('PUT','/selection',selection);},async restart(){await node.app.close();node=await buildApp(config,deps);await node.app.ready();},async memory(){await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);await Promise.all(node.memoryPipeline.list().filter(j=>['queued','running'].includes(j.status)).map(j=>node.memoryPipeline.run(j.id)));}};
 }
@@ -123,15 +123,15 @@ test('metadata rate limits wait across restart, recover without owner retry and 
   transcript:async()=>({rawText:raw,transcript:feishuTranscript(raw,5000)}),media:async()=>({mimeType:'audio/wav',bytes:wav}),
  }));
  const before=Date.now();await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,start:'2026-09-10T00:00:00Z'});await f.flush();
- const row=()=>f.node.store.db.prepare("SELECT id,operation_id,state,attempts,error,available_at FROM execution_steps WHERE kind='recording.feishu.metadata' ORDER BY rowid DESC LIMIT 1").get()!;
+ const row=()=>f.node.store.db.prepare("SELECT id,operation_id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.metadata' ORDER BY rowid DESC LIMIT 1").get()!;
  const waiting=row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.failed,0);
  await f.restart();await f.flush();assert.equal(row().available_at,waiting.available_at);assert.equal(row().attempts,1);assert.equal(metadataCalls,1,'restart respects the retained delay');
  // Advance only this generated receipt's eligibility after verifying the durable delay.
- f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();
+ f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();
  assert.equal(row().state,'succeeded');assert.equal(row().attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);assert.equal((await f.request('GET')).counts.audio,1);assert.equal(f.models.length,0);
  const completed=await f.node.app.inject({method:'GET',url:'/api/operations/'+waiting.operation_id,headers:{authorization:'Bearer '+f.config.privateCredential!.token}});assert.equal(completed.statusCode,200);assert.equal(completed.json().operation.state,'succeeded');
  remaining=10;await f.request('POST','/sync');await f.flush();const repeated=row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
- for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
+ for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
  const calls=metadataCalls;await f.flush();assert.equal(metadataCalls,calls,'exhausted acquisition does not retry forever');assert.equal((await f.request('GET')).counts.failed,1);assert.equal((await f.request('GET')).counts.transcripts,1);assert.equal((await f.request('GET')).counts.audio,1);
 });
 
@@ -141,7 +141,7 @@ test('recording intake produces complete material and Memory, bypasses ASR, pres
  assert.equal(head.document?.recordedAt,'2026-09-20T00:00:00Z');assert.notEqual(head.observedAt,head.document?.recordedAt);
  const material=f.node.materials.list({sourceId:source.id}).items[0];assert.equal(material.coverage.state,'complete');assert.equal(f.node.materials.input(material.ref,['extracted-text'])?.ready,true);
  assert.equal(f.node.store.db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(head.captureId)?.state,'succeeded');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind LIKE 'file.process%'").get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file.process%'").get()!.n,0);
  await f.memory();assert.ok(f.models.length>0);const jobs=f.node.memoryPipeline.list().map(j=>f.node.memoryPipeline.get(j.id));assert.ok(jobs.every(j=>j.status==='completed'));assert.ok(jobs.flatMap(j=>j.memoryIds).length>0);
  const modelCount=f.models.length,mediaCount=f.calls.filter(c=>c.phase==='media').length;
  await f.request('POST','/sync');await f.flush();await f.memory();assert.equal(f.node.sources.history(source.id,'r1').length,1);assert.equal(f.models.length,modelCount);assert.equal(f.calls.filter(c=>c.phase==='media').length,mediaCount);
@@ -325,12 +325,12 @@ test('typed native transcript throttling survives restart, recovers automaticall
    default:return '{}';
   }
  });});
- const row=()=>f.node.store.db.prepare("SELECT id,state,attempts,error,available_at FROM execution_steps WHERE kind='recording.feishu.transcript' ORDER BY rowid DESC LIMIT 1").get()!;
+ const row=()=>f.node.store.db.prepare("SELECT id,state,attempts,error,available_at FROM jobs WHERE kind='recording.feishu.transcript' ORDER BY rowid DESC LIMIT 1").get()!;
  const before=Date.now();await f.request('POST','/connect');await f.request('PUT','/selection',{...selection,start:'2026-09-10T00:00:00Z'});await f.flush();const waiting=row();assert.equal(waiting.state,'waiting');assert.equal(waiting.error,'recording_rate_limited');assert.equal(waiting.attempts,1);assert.ok(Number(waiting.available_at)>=before+60000);assert.equal((await f.request('GET')).counts.audio,1);
  await f.restart();await f.flush();assert.equal(row().available_at,waiting.available_at);assert.equal((await readFile(log,'utf8')).trim().split('\n').length,1);
- f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();await f.memory();assert.equal(row().state,'succeeded');assert.equal(row().attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);const models=f.models.length;
+ f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(waiting.id);await f.flush();await f.memory();assert.equal(row().state,'succeeded');assert.equal(row().attempts,2);assert.equal((await f.request('GET')).counts.transcripts,1);const models=f.models.length;
  await writeFile(control,JSON.stringify({remaining:10,type:'rate'}));await f.request('POST','/sync');await f.flush();const repeated=row();assert.equal(repeated.state,'waiting');assert.equal(repeated.attempts,1);
- for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
+ for(let attempt=2;attempt<=3;attempt++){f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(repeated.id);await f.flush();assert.equal(row().attempts,attempt);assert.equal(row().state,attempt===3?'failed':'waiting');assert.equal(row().error,'recording_rate_limited');}
  const calls=(await readFile(log,'utf8')).trim().split('\n').length;await f.flush();assert.equal((await readFile(log,'utf8')).trim().split('\n').length,calls);
  await writeFile(control,JSON.stringify({remaining:10,type:'unknown'}));await f.request('POST','/retry');await f.flush();assert.equal(row().state,'failed');assert.equal(row().attempts,1);assert.equal(row().error,'recording_provider_failed');await f.memory();assert.equal(f.models.length,models);assert.equal((await f.request('GET')).counts.audio,1);
 });

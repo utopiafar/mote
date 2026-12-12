@@ -57,7 +57,7 @@ async function fixture(t:import('node:test').TestContext){
 }
 
 test('A1-28: audio received while off keeps its original and is transcribed once when the switch opens',async t=>{
- const f=await fixture(t),id=await f.upload(),due=()=>{f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(id);};
+ const f=await fixture(t),id=await f.upload(),due=()=>{f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('file:'+id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(id);};
  assert.equal(f.files.detail(id).hasOriginal,true);await f.processing.tick();assert.equal(f.requests.length,0);
  f.command('on');due();await f.processing.tick();
  assert.equal(f.requests.length,1);assert.deepEqual(f.requests[0].bytes,audio);assert.equal(f.files.detail(id).job?.state,'succeeded');assert.equal(f.files.chunks(id)[0].ocrText,transcript.segments[0].text);
@@ -91,7 +91,7 @@ test('stop fences late ASR and only an explicit same-original owner confirmation
  const f=await fixture(t);f.command('on');const id=await f.upload(),barrier=f.hold(),tick=f.processing.tick();await barrier.started;f.command('stop');barrier.release();await tick;
  assert.equal(f.requests.length,1);assert.equal(f.files.chunks(id).length,0);assert.equal(f.files.detail(id).hasOriginal,true);
  assert.equal(f.processing.cancellation(id).wait,'unknown');
- f.command('on');f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(id);await f.processing.tick();
+ f.command('on');f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('file:'+id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(id);await f.processing.tick();
  assert.equal(f.requests.length,1,'an unknown media outcome is never resent automatically after reopening');
  assert.throws(()=>f.processing.retry(id,'transcribe',false,true));
  await assert.rejects(f.manual('unrelated-original',()=>f.processing.retry(id,'transcribe',false,true)));
@@ -102,7 +102,7 @@ test('stop fences late ASR and only an explicit same-original owner confirmation
 });
 
 test('A1-28/A1-29: audio received while off and after a media connection replacement is transcribed once',async t=>{
- const f=await fixture(t),due=()=>{f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind LIKE 'files.%'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();};
+ const f=await fixture(t),due=()=>{f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind LIKE 'files.%'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();};
  f.command('off');const gap=await f.upload();await f.processing.tick();assert.equal(f.requests.length,0);assert.equal(f.files.detail(gap).hasOriginal,true);
  const approved=f.processing.modelConnections(),config=f.processing.configurationSnapshot();config.policy.services.find(s=>s.id==='asr-api')!.apiKey='generated-replacement-secret';f.processing.update({revision:f.processing.view().revision,...config});assert.notDeepEqual(f.processing.modelConnections(),approved);
  f.command('on');due();await f.processing.tick();assert.equal(f.requests.length,1);assert.deepEqual(f.requests[0].bytes,audio);assert.equal(f.files.chunks(gap)[0].ocrText,transcript.segments[0].text,'a replaced media connection needs no new confirmation');
@@ -118,7 +118,7 @@ test('deterministic text extraction needs no approval while summary inherits the
 });
 
 test('A1-25: image OCR sends the exact bytes of an original received while off',async t=>{
- const f=await fixture(t),images=await f.imageProcessor(),bytes=await sharp({create:{width:4,height:4,channels:3,background:'#ffee00'}}).png().toBuffer(),due=(id:string)=>{f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('image:'+id);f.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(id);};
+ const f=await fixture(t),images=await f.imageProcessor(),bytes=await sharp({create:{width:4,height:4,channels:3,background:'#ffee00'}}).png().toBuffer(),due=(id:string)=>{f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('image:'+id);f.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(id);};
  const denied=await f.upload(bytes,'image/png');await images.tick();assert.equal(f.requests.length,0);assert.equal(f.files.detail(denied).hasOriginal,true);
  f.command('on');due(denied);await images.tick();assert.equal(f.requests.length,1);assert.equal(f.requests[0].path,'/ocr');assert.deepEqual(f.requests[0].bytes,bytes);assert.ok(images.detail(denied).products.some(p=>p.kind==='ocr'));
 });
@@ -168,7 +168,7 @@ for(const action of ['off','stop'] as const)test(`${action} during VLM pixel pro
  assert.equal(images.detail(id).products.some(product=>product.kind==='understanding'),action==='off');
  await images.tick();assert.equal(calls,1,'refresh must neither resend a completed VLM job nor resurrect stopped work');
  const gapBytes=await sharp({create:{width:4,height:4,channels:3,background:'#994488'}}).png().toBuffer(),gap=await f.upload(gapBytes,'image/png');await images.tick();assert.equal(calls,1);assert.equal(f.files.detail(gap).hasOriginal,true);
- f.command('on');f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('image:'+gap);f.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(gap);await images.tick();assert.equal(calls,2,'the reopened switch backfills the gap once');assert.ok(images.detail(gap).products.some(product=>product.kind==='understanding'));
+ f.command('on');f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('image:'+gap);f.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(gap);await images.tick();assert.equal(calls,2,'the reopened switch backfills the gap once');assert.ok(images.detail(gap).products.some(product=>product.kind==='understanding'));
 });
 
 

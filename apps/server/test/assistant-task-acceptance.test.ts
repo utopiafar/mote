@@ -99,12 +99,12 @@ test('an enqueue failure rolls back the task, real batch, card link and matter e
  const f=await fixture(t),id=await f.note(),scope={kind:'selection' as const,evidenceIds:[id]};
  const matter=f.node.featureServices.assistantMatters.command({type:'create',requestId:randomUUID(),goal:'Generated matter',scope,evidenceIds:[id]},f.authority());
  const cardId=randomUUID(),card=f.publish(cardId,matter.id,id,scope),request={requestId:randomUUID(),goal:'Generated owner goal',scope};
- const before=f.node.store.db.prepare('SELECT count(*) AS n FROM execution_steps').get()!.n;
+ const before=f.node.store.db.prepare('SELECT count(*) AS n FROM jobs').get()!.n;
  assert.throws(()=>f.accept().acceptSuggestion(request,{cardId,expectedRevision:card.revision},f.authority(),f.current,(task,input)=>{
   f.enqueue([id])(task,input);throw Error('Generated enqueue failure');
  }),/Generated enqueue failure/);
  assert.equal(f.node.store.db.prepare('SELECT count(*) AS n FROM task_records').get()!.n,0);
- assert.equal(f.node.store.db.prepare('SELECT count(*) AS n FROM execution_steps').get()!.n,before);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) AS n FROM jobs').get()!.n,before);
  assert.deepEqual(f.node.featureServices.assistantCards.get(cardId,scope),card);
  assert.deepEqual(f.node.featureServices.assistantMatters.get(matter.id),matter);
  assert.throws(()=>f.accept().acceptSuggestion(request,{cardId,expectedRevision:card.revision},f.authority(),f.current,()=>{}),{statusCode:409});

@@ -70,7 +70,7 @@ async function supplied(input:QueryInput,reader:ContextReader){
  assert.ok(records.every(record=>!record.ocrText.includes(toolSecret)));return records;
 }
 function manualJob(node:Node,ids:string[],workPackage:MemoryWorkPackage={id:'generated-explicit-coding',goal:'Inspect every selected Coding range',instruction:'Preserve original attribution and each target context'}){return node.memoryPipeline.create({evidenceIds:ids,recipes:[{id:'mote.personal-memory',version:'5'}],contextTime,timeZone:'Asia/Shanghai',batchCharacters:12000,workPackage});}
-function preparationConfig(node:Node){const rows=node.store.db.prepare("SELECT json FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").all();assert.ok(rows.length);return rows.map(row=>{const config=JSON.parse(String(row.json)).config;assert.ok(JSON.stringify(config).length<=16000,'host transport keeps its existing bound');assert.equal(config.memoryWork,undefined,'private work metadata resolves through the host');assert.equal(config.candidatePolicy,undefined,'model policy is not copied into transport config');assert.equal(config.memoryPreparation,true);assert.match(config.generationContract,/^[a-f0-9]{64}$/);return config;});}
+function preparationConfig(node:Node){const rows=node.store.db.prepare("SELECT payload_json AS json FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").all();assert.ok(rows.length);return rows.map(row=>{const config=JSON.parse(String(row.json)).config;assert.ok(JSON.stringify(config).length<=16000,'host transport keeps its existing bound');assert.equal(config.memoryWork,undefined,'private work metadata resolves through the host');assert.equal(config.candidatePolicy,undefined,'model policy is not copied into transport config');assert.equal(config.memoryPreparation,true);assert.match(config.generationContract,/^[a-f0-9]{64}$/);return config;});}
 
 test('large Coding work metadata resolves from a generation handle while transport retains its existing bound',{timeout:15000},async t=>{
  const workPackage={id:'generated-large-coding-package',goal:'Generated goal '+'.'.repeat(1900),instruction:'Generated instruction '+'.'.repeat(3900)};let understanding=0,resolvedSize=0;
@@ -207,7 +207,7 @@ test(`a queued Memory coordinator observes a rejected Coding preparation in the 
  });
  const source=await receive(node),job=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(manualJob(node,source.ids).id));
  const batch=job.batches[0],engine=node.executor,db=node.store.db;
- const child=String(db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(batch.id)!.id);
+ const child=String(db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(batch.id)!.id);
  assert.equal(engine.get(child)?.error,'invalid_model_output');
  const originalFailure=engine.failure(child)!;
  assert.equal(originalFailure.causeCode,'unsupported_source_time');assert.ok(originalFailure.runId);
@@ -216,14 +216,12 @@ test(`a queued Memory coordinator observes a rejected Coding preparation in the 
  engine.configurePool('memory.batch',{concurrency:{background:()=>1,interactive:()=>1},lane:()=>'background'});
  engine.retry(batch.id,false);
  const waitCode=scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending';
- db.prepare("UPDATE execution_steps SET error=? WHERE id=?").run(waitCode,batch.id);
- db.prepare('DELETE FROM execution_failures WHERE step_id=?').run(batch.id);
+ db.prepare("UPDATE jobs SET error=?,failure_json=NULL WHERE id=?").run(waitCode,batch.id);
  engine.project(batch.id);
- if(scenario==='changed generation')db.prepare("UPDATE processing_jobs SET json=json_set(json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child);
+ if(scenario==='changed generation')db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.config.generationContract',?) WHERE id=?").run('0'.repeat(64),child);
  if(scenario==='active sibling'){
   const sibling=randomUUID();
-  db.prepare("INSERT INTO processing_jobs(id,lane,state,json) SELECT ?,lane,'waiting',json_set(json,'$.id',?) FROM processing_jobs WHERE id=?").run(sibling,sibling,child);
-  db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,input,state,available_at,created_at,updated_at) SELECT ?,operation_id,kind,pool,json_set(input,'$.jobId',?),'waiting',?,created_at,updated_at FROM execution_steps WHERE id=?").run(sibling,sibling,Date.now()+60000,child);
+  db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,available_at,payload_json,created_at,updated_at) SELECT ?,operation_id,kind,pool,json_set(input,'$.jobId',?),'waiting',?,json_set(payload_json,'$.id',?),created_at,updated_at FROM jobs WHERE id=?").run(sibling,sibling,Date.now()+60000,sibling,child);
  }
  const first=deferred(),release=deferred();let parentAtOtherClaim:string|undefined;
  const unregister=engine.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
@@ -255,7 +253,7 @@ for(const [failure,code] of [[()=>Error('Generated unknown preparation failure')
  });
  const fixture=await receive(node),created=manualJob(node,fixture.ids),failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  assert.equal(failed.status,'failed');assert.equal(failed.errorCode,code);assert.equal(understanding,1);
- const child=node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").get()!;
+ const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get()!;
  assert.equal(node.executor.get(String(child.id))?.state,'failed');
  assert.equal(node.executor.failure(String(child.id))?.code,code);
  if(code==='provider_timeout')assert.equal(node.executor.failure(String(child.id))?.causeCode,'deadline_exceeded');
@@ -270,7 +268,7 @@ for(const [failure,code] of [[()=>Error('Generated unknown preparation failure')
  assert.equal(accepted.statusCode,202,accepted.body);
  const completed=await node.memoryPipeline.run(created.id);
  assert.equal(completed.status,'completed');assert.equal(understanding,2);assert.equal(review,1);
- assert.equal(node.executor.get(String(child.id))?.state,'succeeded');assert.equal(node.store.db.prepare('SELECT count(*) n FROM processing_jobs').get()!.n,1);
+ assert.equal(node.executor.get(String(child.id))?.state,'succeeded');assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL").get()!.n,1);
  await node.workflows.tick();assert.equal(understanding,2,'the successful preparation remains reusable');
 });
 
@@ -299,7 +297,7 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
  while(Date.now()<deadline&&node.memoryPipeline.get(created.id).batches[0]?.errorCode!=='rate_limited')await wait(20);
  const [batch]=node.memoryPipeline.get(created.id).batches;
  assert.equal(batch.errorCode,'rate_limited');
- const child=node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(batch.id);
+ const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(batch.id);
  assert.ok(child);
  const old=node.executor.get(String(child.id))!;
  assert.equal(old.state,'waiting');
@@ -312,7 +310,7 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
 
  // Restore the durable projection created when the parent yields before its
  // child receives the quota response. The child and its original pin remain.
- node.store.db.prepare("UPDATE execution_steps SET error='semantic_processing_pending' WHERE id=?").run(batch.id);
+ node.store.db.prepare("UPDATE jobs SET error='semantic_processing_pending' WHERE id=?").run(batch.id);
  node.store.db.prepare("UPDATE memory_batches SET json=json_remove(json_set(json,'$.errorCode','semantic_processing_pending'),'$.availableAt') WHERE id=?").run(batch.id);
  if(savedFallback){
   const selected=node.modelSettings.select('memory',fallbackId);
@@ -362,7 +360,7 @@ test('a failed Codex startup in a saved Coding tail retains its cause and retrie
  const failed=await withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
  assert.equal(failed.status,'failed');assert.equal(failed.completedBatches,1);assert.equal(failed.batches[1].errorCode,'provider_failed');
  assert.equal(failed.batches[1].stage,'understanding');
- const child=String(node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.parentGrant.stepId')=?").get(failed.batches[1].id)!.id),receipt=node.executor.failure(child)!;
+ const child=String(node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.parentGrant.stepId')=?").get(failed.batches[1].id)!.id),receipt=node.executor.failure(child)!;
  assert.equal(receipt.code,'provider_failed');assert.equal(receipt.causeCode,'ENOENT');assert.equal(receipt.executionStarted,false);
  assert.ok(nativeRunId);assert.equal(receipt.runId,nativeRunId);
  assert.equal(failed.failureReceipt!.runId,nativeRunId);assert.equal(failed.failureReceipt!.causeStepId,child);assert.equal(failed.failureReceipt!.causeCode,'ENOENT');assert.equal(failed.failureReceipt!.causeState,'failed');assert.equal(failed.failureReceipt!.phase,'understanding');
@@ -516,7 +514,7 @@ test('revoking the parent Memory grant during understanding prevents semantic an
  await started.promise;node.memoryPipeline.cancel(created.id);release.resolve();const job=await running;
  assert.equal(job.status,'cancelled');await node.workflows.tick();
  assert.equal(node.store.archive.page({kind:'semantic'}).items.length,0);assert.equal(node.memories.list().length,0);assert.equal(calls,1);
- const children=node.store.db.prepare("SELECT json FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").all();
+ const children=node.store.db.prepare("SELECT payload_json AS json FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").all();
  assert.ok(children.length);assert.ok(children.every(row=>{const child=JSON.parse(String(row.json));return child.parentGrant&&child.outputs.length===0;}));
  // Revoking publication returns before the issued producer unwinds. Observe
  // its real ledger finish, rather than assuming the cancelled parent drained it.
@@ -608,21 +606,21 @@ test(`a queued Coding child keeps authority and a retained product resumes its M
  const holder=node.workflows.enqueue([{name:'holder',processor:'generated.pool-holder',materialInputs:[{ref:f.material.ref,offset:0,length:100}]}]);
  const holding=node.executor.drain([holder.holder]);await entered.promise;
  const created=manualJob(node,f.ids),running=withFixtureOwnerModelWork(node,()=>node.memoryPipeline.run(created.id));
- for(let n=0;n<100&&!node.store.db.prepare("SELECT 1 FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").get();n++)await new Promise(r=>setTimeout(r,10));
+ for(let n=0;n<100&&!node.store.db.prepare("SELECT 1 FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get();n++)await new Promise(r=>setTimeout(r,10));
  assert.equal(node.memoryPipeline.get(created.id).status,'queued');assert.equal(understanding,0);
  const batch=node.memoryPipeline.get(created.id).batches[0],db=node.store.db;
- db.prepare("UPDATE execution_steps SET available_at=? WHERE id=? AND state='waiting'").run(Date.now()+60000,batch.id);
- const child=node.store.db.prepare("SELECT id FROM processing_jobs WHERE json_extract(json,'$.processor')='mote.coding-conversation-understanding'").get()!;
+ db.prepare("UPDATE jobs SET available_at=? WHERE id=? AND state='waiting'").run(Date.now()+60000,batch.id);
+ const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get()!;
  assert.equal(node.executor.get(String(child.id))!.state,'waiting');release.resolve();await holding;await node.workflows.tick();
  for(let n=0;n<100&&node.executor.get(String(child.id))!.state==='running';n++)await new Promise(r=>setTimeout(r,10));
  assert.equal(node.executor.get(String(child.id))!.state,'succeeded','waiting parent must not cause input_changed');
- const artifact=db.prepare("SELECT json_extract(json,'$.outputs[0]') id FROM processing_jobs WHERE id=?").get(child.id)!.id;
+ const artifact=db.prepare("SELECT json_extract(payload_json,'$.outputs[0]') id FROM jobs WHERE id=?").get(child.id)!.id;
  assert.equal(typeof artifact,'string');assert.ok(node.store.archive.revision(String(artifact)));
- if(scenario==='missing output')db.prepare("UPDATE processing_jobs SET json=json_insert(json,'$.outputs[#]',?) WHERE id=?").run('generated-missing-artifact',child.id);
+ if(scenario==='missing output')db.prepare("UPDATE jobs SET payload_json=json_insert(payload_json,'$.outputs[#]',?) WHERE id=?").run('generated-missing-artifact',child.id);
  const claimed=deferred(),unblock=deferred();let collected:unknown;
  const unregister=node.executor.register({kind:'generated.normal-memory-work',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
   execute:async()=>{collected=db.prepare("SELECT json_extract(json,'$.artifactRefs[0].id') id FROM memory_batches WHERE id=?").get(batch.id)?.id;claimed.resolve();await unblock.promise;},commit:()=>{}});
- db.prepare("UPDATE execution_steps SET available_at=0,error=? WHERE id=? AND state='waiting'").run(scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id);
+ db.prepare("UPDATE jobs SET available_at=0,error=? WHERE id=? AND state='waiting'").run(scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id);
  node.executor.enqueue('generated-normal-operation','generated.normal-memory-work',{});
  try{
   void node.executor.tick();await claimed.promise;

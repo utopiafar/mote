@@ -99,7 +99,7 @@ test('real SQLite execution writes one admitted receipt and keeps diagnostic, do
   assert.equal(assembly.usage.operation('generated-cancelled-operation').items.length,0);
   assert.equal(f.store.db.prepare('SELECT count(*) count FROM model_usage').get()!.count,1);
   const leaseId=engine.enqueue('generated-lease-operation','generated.lease',{});
-  f.store.db.prepare("UPDATE execution_steps SET state='running',attempts=1,lease_until=0 WHERE id=?").run(leaseId);
+  f.store.db.prepare("UPDATE jobs SET state='running',attempts=1,lease_until=0 WHERE id=?").run(leaseId);
   await engine.tick();
   assert.equal(assembly.usage.operation('generated-lease-operation').items.length,0,'an interrupted lease is not model usage');
 

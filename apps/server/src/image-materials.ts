@@ -74,7 +74,7 @@ export function imageMaterialProjection(store:Store,id:string):ImageMaterialProj
  const products=store.db.prepare('SELECT id,name,kind,json FROM image_products WHERE capture_id=? AND current=1 ORDER BY rowid').all(id) as ImageMaterialSnapshot['products'];
  // Step names are plugin-defined; active execution membership pins stage kind
  // even when it failed before publishing a product.
- const stages=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='execution_steps'").get()?store.db.prepare("SELECT m.slot AS name,substr(s.kind,8) AS kind FROM execution_operation_steps m JOIN execution_steps s ON s.id=m.step_id WHERE m.operation_id=? AND m.active=1 AND s.kind LIKE 'images.%'").all('image:'+id):[];
+ const stages=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='jobs'").get()?store.db.prepare("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'images.%'").all('image:'+id):[];
  const kinds=new Map(stages.map(row=>[String(row.name),String(row.kind)]));
  const jobs=store.db.prepare('SELECT kind,state,error FROM perception_jobs WHERE capture_id=?').all(id).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
  const settings=store.db.prepare("SELECT value FROM settings WHERE key='perception-effective'").get();

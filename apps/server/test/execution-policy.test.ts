@@ -22,7 +22,7 @@ test('repeated busy responses survive the historical four-attempt span and resta
  f.engine.register(handler);const id=f.engine.enqueue('generated:audio','generated',{});
  for(let n=0;n<8;n++){
   await f.engine.drain([id]);assert.equal(f.engine.get(id)!.state,'waiting');assert.equal(f.engine.get(id)!.attempts,0);
-  assert.equal(f.engine.failure(id)!.category,'waiting');assert.equal(f.store.db.prepare('SELECT recovery_deadline FROM execution_steps WHERE id=?').get(id)!.recovery_deadline,0);
+  assert.equal(f.engine.failure(id)!.category,'waiting');assert.equal(f.store.db.prepare('SELECT recovery_deadline FROM jobs WHERE id=?').get(id)!.recovery_deadline,0);
   const prior=calls;await f.engine.drain([id]);assert.equal(calls,prior,'the persisted busy delay must prevent another request');f.advance(2000);
   if(n===3){await f.restart();f.engine.register(handler);}
  }
@@ -37,7 +37,7 @@ test('host cooldown for an unavailable provider waits without spending the actua
 test('a capacity admission wait retires an old elapsed recovery deadline and revalidates cancellation and input',async t=>{
  const f=fixture(t);let available=false,current=true,calls=0;
  f.engine.register({...base,validate:()=>current,admit:()=>available?undefined:new ExecutionFailure('waiting','rate_limited',2000),execute:async()=>{calls++;}});
- const id=f.engine.enqueue('generated:old-deadline','generated',{});f.store.db.prepare('UPDATE execution_steps SET recovery_deadline=1 WHERE id=?').run(id);
+ const id=f.engine.enqueue('generated:old-deadline','generated',{});f.store.db.prepare('UPDATE jobs SET recovery_deadline=1 WHERE id=?').run(id);
  await f.engine.drain([id]);assert.equal(f.engine.get(id)!.attempts,0);f.advance(100*86400000);await f.restart();
  f.engine.register({...base,validate:()=>current,execute:async()=>{calls++;}});current=false;await f.engine.drain([id]);assert.equal(f.engine.get(id)!.state,'stale');assert.equal(calls,0);
  current=true;const cancelled=f.engine.enqueue('generated:cancelled','generated',{});f.engine.cancel(cancelled);available=true;await f.engine.drain([cancelled]);assert.equal(f.engine.get(cancelled)!.state,'cancelled');assert.equal(calls,0);
@@ -73,7 +73,7 @@ test('a healed child prerequisite resumes while an unresolved unknown-call guard
 test('safe temporary call failures retain their count across a long wait without a generic recovery deadline',async t=>{
  const f=fixture(t);let calls=0;const handler={...base,execute:async()=>{calls++;throw new ProviderFailure({category:'transient',code:'provider_unavailable',retryAfterMs:1000,executionStarted:false});}};
  f.engine.register(handler);const id=f.engine.enqueue('generated:long-recovery','generated',{});await f.engine.drain([id]);f.advance(100*86400000);await f.restart();f.engine.register(handler);await f.engine.drain([id]);
- assert.equal(calls,2);assert.equal(f.engine.get(id)!.state,'waiting');assert.equal(f.engine.get(id)!.attempts,2);assert.equal(f.store.db.prepare('SELECT recovery_deadline FROM execution_steps WHERE id=?').get(id)!.recovery_deadline,0);
+ assert.equal(calls,2);assert.equal(f.engine.get(id)!.state,'waiting');assert.equal(f.engine.get(id)!.attempts,2);assert.equal(f.store.db.prepare('SELECT recovery_deadline FROM jobs WHERE id=?').get(id)!.recovery_deadline,0);
 });
 
 test('an explicit zero retry delay for a real temporary failure retains its finite execution budget',async t=>{

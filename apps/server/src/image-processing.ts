@@ -131,7 +131,7 @@ export class ImageProcessing {
    // Retain failed attempts. Revoke unfinished leases before recording the
    // terminal exclusion as the only current operation membership.
    for(const step of this.engine.list({operationId:'image:'+row.capture_id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id,false);
-   db.prepare('UPDATE execution_operation_steps SET active=0 WHERE operation_id=? AND active=1').run('image:'+row.capture_id);
+   db.prepare('UPDATE jobs SET active=0 WHERE operation_id=? AND active=1').run('image:'+row.capture_id);
    linkOperationParent(this.store,'file:'+row.capture_id,'image:'+row.capture_id);
    this.engine.enqueue('image:'+row.capture_id,'images.excluded',{captureId:row.capture_id,hash:row.hash,reason:APPLEDOUBLE_REASON},{optional:true,generation:{slot:'exclusion',version:row.hash},initial:{state:'blocked',attempts:0,availableAt:0,error:APPLEDOUBLE_REASON}});
    db.prepare('UPDATE image_inputs SET auto_eligible=0,understanding_enabled=0 WHERE capture_id=?').run(row.capture_id);
@@ -169,7 +169,7 @@ export class ImageProcessing {
   this.savedSettings=structuredClone(next);this.publishSettings();
  }
  private completeSettings(next:PerceptionConfiguration){
-  for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'images.%' AND state IN ('waiting','running','blocked','failed')").all()){
+  for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'images.%' AND state IN ('waiting','running','blocked','failed')").all()){
    const step=this.engine.get(String(row.id));if(!step||step.kind==='images.excluded')continue;
    let external=false;
    if(step.kind==='images.ocr')try{const image=this.row(String(step.input.captureId));const endpoint=image&&this.binding(image).settings.imageEndpoint;external=Boolean(endpoint&&!['localhost','127.0.0.1','[::1]'].includes(new URL(endpoint).hostname));}catch{external=true;}
@@ -180,9 +180,9 @@ export class ImageProcessing {
  /** Freeze the intake model with the first admitted stage, including while OCR
   * is unfinished. Only a host-controlled explicit retry selects a new plan. */
  private pinnedUnderstanding(row:ImageInputRow):string|undefined {
-  const pin=this.store.db.prepare(`SELECT json_extract(e.input,'$.understandingFingerprint') fingerprint FROM execution_steps e
-   JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1
-   AND json_extract(e.input,'$.generation')=? AND json_extract(e.input,'$.understandingFingerprint') IS NOT NULL ORDER BY e.rowid LIMIT 1`).get('image:'+row.capture_id,row.generation);
+  const pin=this.store.db.prepare(`SELECT json_extract(input,'$.understandingFingerprint') fingerprint FROM jobs
+   WHERE operation_id=? AND active=1
+   AND json_extract(input,'$.generation')=? AND json_extract(input,'$.understandingFingerprint') IS NOT NULL ORDER BY rowid LIMIT 1`).get('image:'+row.capture_id,row.generation);
   return pin?String(pin.fingerprint):undefined;
  }
  configure(raw:unknown){
@@ -234,7 +234,7 @@ export class ImageProcessing {
    db.prepare("INSERT OR IGNORE INTO perception_jobs(capture_id,kind,state,created_at,error,auto_eligible) VALUES(?,?,?,?,?,1)").run(id,stage.name,stage.kind==='ocr'?'waiting':'cancelled',Date.now(),stage.kind==='ocr'?null:'attribution_context_changed');
   }}catch{/* Missing recipes remain unavailable; durable metadata still revokes known semantic steps. */}
   for(const product of db.prepare("SELECT name FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").all(id))semanticNames.add(String(product.name));
-  for(const raw of db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind IN ('images.understanding','images.derived')").all('image:'+id)){
+  for(const raw of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind IN ('images.understanding','images.derived')").all('image:'+id)){
    const step=this.engine.get(String(raw.id))!;semanticNames.add(String(step.input.name));
    if(!['succeeded','cancelled','stale'].includes(step.state)){
     // Cancellation is part of the correction transaction. Immediate local abort
@@ -304,7 +304,7 @@ export class ImageProcessing {
    const token=this.media.workerToken;
    const check=async()=>{if(!token)return false;const url=new URL(this.media.ocrEndpoint);url.pathname='/health';try{const value=await requestLocalJson(url,{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(1200),limit:4096,requireOfflineExecution:false}) as {ocr?:boolean};return value.ocr===true;}catch{return false;}};
    this.workerReady=await (this.options.probeOcr??check)().catch(()=>false);this.checkedAt=Date.now();
-   if(this.workerReady&&!this.closed)for(const job of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind='images.ocr' AND error='ocr_worker_unavailable' AND state='waiting'").all())this.engine.retry(String(job.id),false);
+   if(this.workerReady&&!this.closed)for(const job of this.store.db.prepare("SELECT id FROM jobs WHERE kind='images.ocr' AND error='ocr_worker_unavailable' AND state='waiting'").all())this.engine.retry(String(job.id),false);
   })().finally(()=>{this.probe=undefined;});return this.probe;
  }
  /** Stop admitting newly discovered image work; accepted steps may still drain. */
@@ -441,7 +441,7 @@ export class ImageProcessing {
   }
  }
  private async executeAuthorized(step:ExecutionStep,signal:AbortSignal,assertCurrent:()=>void){
-  const fence=String(this.store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(step.id)?.fence??'');
+  const fence=String(this.store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)?.fence??'');
   const row=this.row(String(step.input.captureId))!,original=this.original(row)!;
   signal.throwIfAborted();assertCurrent();const cached=this.cachedOutput(step,row);if(cached)return cached;
   const plan=this.recipe(row),stage=this.processing.runtime.imageRecipes.get(step.input.stage as {id:string;version:string}),rawRecord=this.store.evidence([row.capture_id])[0];
@@ -514,7 +514,7 @@ export class ImageProcessing {
   this.store.db.prepare('UPDATE image_inputs SET semantic_withdrawn=0 WHERE capture_id=?').run(id);this.store.db.prepare('UPDATE image_inputs SET auto_eligible=1,generation=generation+?,reuse_allowed=?,policy_json=NULL,screen_mode=?,understanding_enabled=? WHERE capture_id=?').run(Number(recompute||intentChanged||changed),Number(!recompute),nextScreenMode,nextUnderstanding,id);
   // Explicit completion grants a fresh budget to the unfinished current plan.
   // Successful OCR and superseded generations keep their existing receipts.
-  if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT e.id FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.active=1 AND json_extract(e.input,'$.generation')=? AND e.state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);
+  if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND json_extract(input,'$.generation')=? AND state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);
   this.store.db.prepare("UPDATE perception_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=? AND (?=1 OR state!='succeeded' OR kind IN (SELECT value FROM json_each(?)))").run(id,Number(recompute),JSON.stringify(changedStages));return {queued:true};
  }
  previewHistoricalOcr(raw:unknown={}){

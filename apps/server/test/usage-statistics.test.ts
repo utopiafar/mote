@@ -92,9 +92,8 @@ test('failure details retain known retry outcomes and do not count interrupted d
   const captureId=randomUUID();
   await node.store.ingest({id:captureId,deviceId:'generated-device',deviceName:'Generated device',platform:'android',capturedAt:date,durationMs:0,source:'screen',ocrText:'Generated capture'});
   const stepId=randomUUID();
-  node.store.db.prepare(`INSERT INTO execution_steps(id,operation_id,kind,pool,input,state,attempts,created_at,updated_at)
-    VALUES(?,?,'images.ocr','images.ocr','{}','succeeded',2,?,?)`).run(stepId,`image:${captureId}`,now-20,now);
-  node.store.db.prepare('INSERT INTO execution_failures VALUES(?,?)').run(stepId,JSON.stringify({at:date,state:'waiting',category:'transient',code:'worker_offline',attempt:1}));
+  node.store.db.prepare(`INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,failure_json,created_at,updated_at)
+    VALUES(?,?,'images.ocr','images.ocr','{}','succeeded',2,?,?,?)`).run(stepId,`image:${captureId}`,JSON.stringify({at:date,state:'waiting',category:'transient',code:'worker_offline',attempt:1}),now-20,now);
   const range={from:day,to:day,timeZone:'UTC'};
   const data=await node.get<UsageStatisticsSummary>('',range);
   assert.equal(data.total.toolCalls.value,2);

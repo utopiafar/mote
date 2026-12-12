@@ -19,7 +19,7 @@ test('fresh epoch 7 installs final schema and refuses an old epoch without chang
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()!.value,'7');
  assert.equal(node.store.db.prepare('PRAGMA user_version').get()!.user_version,7);
- for(const [table,column] of [['execution_steps','recovery_deadline'],['material_blocks','anchor_id'],['file_jobs','policy_json'],['memory_deletion_dependencies','lineage_keys'],['material_memory_requests','scope']])assert.ok(node.store.db.prepare(`PRAGMA table_info(${table})`).all().some(row=>row.name===column),table+'.'+column);
+ for(const [table,column] of [['jobs','recovery_deadline'],['material_blocks','anchor_id'],['file_jobs','policy_json'],['memory_deletion_dependencies','lineage_keys'],['material_memory_requests','scope']])assert.ok(node.store.db.prepare(`PRAGMA table_info(${table})`).all().some(row=>row.name===column),table+'.'+column);
  assert.ok(node.store.db.prepare("SELECT sql FROM sqlite_master WHERE name='material_block_payload_delete'").get()!.sql.includes('material_block_versions'));
  node.store.db.prepare("INSERT INTO settings(key,value) VALUES('generated-preserved','yes')").run();node.store.db.prepare("UPDATE settings SET value='2' WHERE key='backend_epoch'").run();
  assert.throws(()=>new Store(directory),/epoch|backend/i);

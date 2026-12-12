@@ -213,6 +213,6 @@ test('three actual Memory jobs prepare large context grants through the bridge w
  assert.equal(node.materials.get(material.id)!.ref,material.ref,'no organizer revision drift occurred after admission');
  assert.ok(done.every(job=>job.status==='completed'),JSON.stringify(done.map(job=>({status:job.status,error:job.errorCode,batches:job.batches.map(batch=>({status:batch.status,error:batch.errorCode}))}))));assert.equal(calls.length,6,'each exact job extracts and independently reviews once; transitions='+JSON.stringify(transitions));
  for(const job of done){assert.equal(job.totalBatches,1);assert.equal(job.batches[0].attempts,1);assert.equal(job.batches[0].coverage!.length,80);}
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE operation_id IN (SELECT 'memory:'||value FROM json_each(?)) AND error='interrupted'").get(JSON.stringify(jobs.map(job=>job.id)))!.n,0);
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id IN (SELECT 'memory:'||value FROM json_each(?)) AND error='interrupted'").get(JSON.stringify(jobs.map(job=>job.id)))!.n,0);
  assert.equal(transitions.some(step=>step.error==='interrupted'),false,'historical interruptions cannot disappear behind the final projection: '+JSON.stringify(transitions));
 });

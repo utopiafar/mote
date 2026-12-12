@@ -200,7 +200,7 @@ test('a source with 31 originals reaches the production provider without seeding
   const id=await main(node),turn=await post(node,id,'Generated source-only request',headers,{kind:'selection',sourceIds:['generated-bulk-source']});
   assert.equal((await settled(node,id,turn.message.id)).status,'completed');assert.equal(requests.length,1);
   assert.match(requests[0],/Generated source-only request/);assert.doesNotMatch(requests[0],/GENERATED_BULK_TITLE|GENERATED_BULK_BODY|generated-bulk-path/);
-  const payload=node.delegation.journal.payload<{prepared:QueryInput}>('query:'+turn.message.id);
+  const payload=node.queryRuns.payload<{prepared:QueryInput}>('query:'+turn.message.id);
   assert.equal(payload.prepared.evidenceIds,undefined);assert.equal(payload.prepared.processingEvidence,undefined);assert.equal(payload.prepared.hostToolSelection,undefined,'ordinary on-demand retrieval remains available');
 });
 
@@ -331,7 +331,7 @@ test('deleting a conversation during a query does not recreate its turn',async t
   const entered=signal(),release=signal();const f=await fixture(t,async()=>{entered.release();await release.promise;return result('Generated deleted conversation answer');});t.after(()=>release.release());
   const id=await main(f.node),turn=await post(f.node,id,'Generated delete while running');await entered.promise;
   new Conversations(f.node.store).delete(id);release.release();
-  await until(()=>{const work=f.node.delegation.get('query:'+turn.message.id);return work.status==='stale'||work.status==='cancelled'||work.status==='failed'?work.status:undefined;},'deleted query to stop');
+  await until(()=>!f.node.queryRuns.isActive(turn.message.id)?true:undefined,'deleted query to stop');
   assert.equal((await f.node.app.inject({url:`/api/conversations/${id}`,headers})).statusCode,404);
   const listed=JSON.stringify(new Conversations(f.node.store).list());assert.doesNotMatch(listed,/Generated deleted conversation answer|Generated delete while running/);
 });

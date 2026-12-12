@@ -59,7 +59,7 @@ test('unchanged authorization-wait wakes do not rewrite jobs or reorder Activity
  await node.materialOrganizer.tick();await node.sourcePipelines.tick();node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,20),20);
  const jobs=node.memoryPipeline.list(30);assert.equal(jobs.length,20);
- const waiting=()=>node.store.db.prepare("SELECT state,error,attempts,available_at FROM execution_steps WHERE kind='memory.batch'").all();
+ const waiting=()=>node.store.db.prepare("SELECT state,error,attempts,available_at FROM jobs WHERE kind='memory.batch'").all();
  const deadline=Date.now()+10000;
  while(Date.now()<deadline){const steps=waiting();if(steps.length===20&&steps.every(step=>step.state==='waiting'&&step.error==='background_model_authorization_required'))break;await delay(20);}
  assert.equal(waiting().length,20);assert.ok(waiting().every(step=>step.state==='waiting'&&step.error==='background_model_authorization_required'&&step.attempts===0&&Number(step.available_at)>Date.now()));
@@ -448,7 +448,7 @@ test('recovery retries interrupted batches and commits memory with its checkpoin
   await pipeline.close();
   store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','running') WHERE id=?").run(job.id);
   store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','running') WHERE job_id=?").run(job.id);
-  store.db.prepare("UPDATE execution_steps SET state='running',lease_until=1,fence='generated-crashed-grant',recovery_deadline=0 WHERE id=?").run(batch.id);
+  store.db.prepare("UPDATE jobs SET state='running',lease_until=1,fence='generated-crashed-grant',recovery_deadline=0 WHERE id=?").run(batch.id);
   pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async input=>{assert.equal(input.timeZone,'Asia/Shanghai');return result(a.id);}}});t.after(()=>pipeline.close());
   assert.equal(pipeline.get(job.id).timeZone,'Asia/Shanghai');
   await pipeline.engine.tick();assert.equal(pipeline.get(job.id).status,'queued');assert.equal(pipeline.get(job.id).batches[0].status,'pending');assert.equal(pipeline.engine.get(batch.id)?.error,'awaiting_activation');
@@ -673,7 +673,7 @@ test('400 generated days imported individually and in batches share one durable 
   const a=pipeline.create({evidenceIds:ids.slice(0,200)}),b=pipeline.create({evidenceIds:ids.slice(200)});
   const completed=await Promise.all([pipeline.run(a.id),pipeline.run(b.id)]);t.signal.throwIfAborted();assert.ok(completed.every(job=>job.status==='completed'));
   assert.equal(calls.length,800);assert.equal(peak,3);assert.ok(calls.slice(0,6).includes(a.id)&&calls.slice(0,6).includes(b.id));
-  assert.equal(store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='memory.batch' AND state='succeeded'").get()!.n,800);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='memory.batch' AND state='succeeded'").get()!.n,800);
   assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,800);
   assert.equal(pipeline.create({evidenceIds:ids}).totalBatches,0);
  })();

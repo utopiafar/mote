@@ -60,7 +60,6 @@ for(const stage of ['semantic grouping','summary'] as const)test(`the real Centr
  await new Promise<void>(resolve=>setTimeout(resolve,1100));
  assert.equal(gate.snapshot().waiting,1,'model admission outlives the configured file transport deadline');assert.equal(calls,0);
  assert.equal(node.processing.cancellation(id).wait,'running');
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM file_processor_waits WHERE state='unknown'").get()!.n,0);
  assert.equal(node.executor.list({operationId:'file:'+id,limit:100}).items.filter(step=>step.state==='failed').length,0);
  held.resolve();await blocker;await processing;
  const detail=node.files.detail(id);assert.equal(detail.job.state,'succeeded');assert.equal(calls,1);assert.equal(asrCalls,1);assert.equal(diarizeCalls,stage==='semantic grouping'?1:0);

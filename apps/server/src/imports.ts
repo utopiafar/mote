@@ -21,7 +21,7 @@ import {installSchemaPlan} from './schema-installation.js';
 import {importIntakeOverridesSchemaInstallation,importJobsSchemaInstallation,importCreateRequestsSchemaInstallation} from './import-schema.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionGrant,type ExecutionStep} from './execution-engine.js';
 import {executionEnvelope} from '@mote/shared/execution';
-import {linkOperationParent,publishOperationChange,publishStepOperationChanges,readOperationProgress} from './operation-projection.js';
+import {linkOperationParent,publishOperationChange,publishStepOperationChanges,readOperationProgress,removeOperationMembership} from './operation-projection.js';
 import {validBase64} from './base64.js';
 import {ImportIntakeRegistry,installImportIntake} from './import-intake.js';
 import {FileStore} from './files.js';
@@ -67,7 +67,7 @@ export class ImportStore {
   private creationJobs=new Set<Promise<ImportJob>>();
   private unregister:Array<()=>void|Promise<void>>=[];
   private phaseWaiters=new Map<string,Set<()=>void>>();
-  private isScheduled(id:string){return Boolean(this.store.db.prepare("SELECT 1 FROM execution_steps WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running') LIMIT 1").get(id));}
+  private isScheduled(id:string){return Boolean(this.store.db.prepare("SELECT 1 FROM jobs WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running') LIMIT 1").get(id));}
   readonly directory:string;
   private readonly attribution:ImportAttributionStore;
   constructor(public store:Store,public files:ArchivedFileStore,public sources:SourceStore,private runtime:ImportRuntime={}) {
@@ -91,7 +91,7 @@ export class ImportStore {
       if(!z.string().uuid().safeParse(row.id).success||job.id!==row.id)throw new StoreError('Invalid import job identity in the database',500);
       const workspace=join(this.directory,row.id),relocated=job.workspace!==workspace;job.workspace=workspace;
       // Do not disturb a live in-process import step.
-      if(!relocated&&store.db.prepare("SELECT id FROM execution_steps WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state='running'").all(job.id).some(r=>this.executor.isActiveStep(String(r.id))))continue;
+      if(!relocated&&store.db.prepare("SELECT id FROM jobs WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state='running'").all(job.id).some(r=>this.executor.isActiveStep(String(r.id))))continue;
       let missingOriginals=false;
       try{job.inputs=job.files.map(file=>{const original=files.get(file.id);return {fileId:original.id,path:join(workspace,'inputs',archiveRelativePath(original.relativePath))};});}
       catch{missingOriginals=true;job.inputs=[];job.blockedArchive=true;const warning='Some archived originals are missing from this restored vault. Upload the original files again to analyze them.';if(!job.warnings.includes(warning))job.warnings=[...job.warnings,warning].slice(-200);}
@@ -99,7 +99,7 @@ export class ImportStore {
       if(job.status!=='completed'&&(relocated||missingPreview)){
         // The saved workspace/preview is intentionally absent from a backup.
         // Retire its runnable phases before admitting a new reviewed generation.
-        for(const row of store.db.prepare("UPDATE execution_steps SET state='stale',error='restored_preview_required',fence=NULL,lease_until=0,updated_at=? WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running','blocked') RETURNING id").all(Date.now(),job.id))publishStepOperationChanges(store.db,String(row.id));
+        for(const row of store.db.prepare("UPDATE jobs SET state='stale',error='restored_preview_required',fence=NULL,lease_until=0,updated_at=? WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running','blocked') RETURNING id").all(Date.now(),job.id))publishStepOperationChanges(store.db,String(row.id));
         delete job.resourceWait;job.preparationRevision=job.preparationRevision+1;job.status=job.status==='cancelled'?'cancelled':job.blockedArchive?'failed':'queued';job.processingStatus=job.blockedArchive?'blocked':'archived';job.failurePhase='prepare';job.preview=undefined;job.dispositions=undefined;job.reviewDecision=undefined;job.reviewGate=undefined;job.manifestHash=undefined;
         job.progress={total:0,processed:0,imported:0,duplicates:0};
         job.recordsProcessed=0;if(job.media)job.media=job.media.map(({captureId,processing,searchable,memory,...item})=>item);
@@ -474,7 +474,7 @@ export class ImportStore {
     const id=this.phaseId(job,phase);return this.executor.enqueue(`import:${job.id}`,`imports.${phase}`,{jobId:job.id,phase},{id,generation:{slot:phase,version:id},initial:{state,attempts:['running','succeeded','failed'].includes(state)?1:0,availableAt:0,error},...(phase==='commit'?{dependencies:[this.phaseId(job,'prepare')]}:{})});
   }
   private restoreOperation(job:InternalJob){
-    for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state='running'").all(job.id))if(!this.executor.isActiveStep(String(row.id)))this.executor.fail(String(row.id),'interrupted');
+    for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state='running'").all(job.id))if(!this.executor.isActiveStep(String(row.id)))this.executor.fail(String(row.id),'interrupted');
     const state=job.status==='awaiting_confirmation'||job.status==='completed'||job.failurePhase==='import'?'succeeded':job.status==='cancelled'?'cancelled':job.status==='failed'?'failed':'blocked';
     this.admitPhase(job,'prepare',state,state==='blocked'?(job.status==='needs_configuration'?'model_unconfigured':job.status==='unsupported'?'unsupported_format':'awaiting_activation'):state==='failed'?'import_failed':undefined);
     if(job.status==='awaiting_confirmation'||job.status==='completed'||job.failurePhase==='import')this.admitPhase(job,'commit',job.status==='completed'?'succeeded':job.status==='cancelled'?'cancelled':job.status==='failed'?'failed':'blocked',job.status==='failed'?'import_failed':job.status==='completed'?undefined:'awaiting_confirmation');
@@ -542,7 +542,7 @@ export class ImportStore {
     // Completed records are durable; a late cancel must not undo their commit.
     if(job.status==='completed'||job.status==='cancelled')return this.public(job);
     if(!['queued','preparing','importing'].includes(job.status))throw new StoreError('Only an active import can be cancelled',409);
-    const steps=this.store.db.prepare("SELECT id FROM execution_steps WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running','blocked')").all(id);
+    const steps=this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running','blocked')").all(id);
     if(!steps.length){const phase=job.failurePhase==='import'?'commit':'prepare';steps.push({id:this.admitPhase(job,phase,'blocked','awaiting_activation')});}
     for(const step of steps)this.executor.cancel(String(step.id));
     const current=this.load(id);current.status='cancelled';current.processingStatus='blocked';current.error=undefined;this.save(current);
@@ -551,7 +551,7 @@ export class ImportStore {
   async retry(id:string):Promise<ImportJob>{const job=this.load(id);return job.failurePhase==='import'?this.confirm(id,true):this.prepare(id,true);}
   stop(){
     if(this.closing)return this.closing;this.closed=true;this.lifetime.abort();
-    const ids=this.store.db.prepare("SELECT e.id FROM execution_steps e JOIN import_jobs j ON j.id=json_extract(e.input,'$.jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')").all().map(row=>String(row.id));
+    const ids=this.store.db.prepare("SELECT e.id FROM jobs e JOIN import_jobs j ON j.id=json_extract(e.input,'$.jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')").all().map(row=>String(row.id));
     for(const id of ids){const step=this.executor.get(id)!,job=this.load(String(step.input.jobId));if(this.executor.closed&&step.state==='waiting'&&job.resourceWait){const waiters=this.phaseWaiters.get(id);this.phaseWaiters.delete(id);for(const resolve of waiters??[])resolve();continue;}if(this.executor.closed){if(['waiting','running'].includes(step.state))this.executor.fail(id,'interrupted');}else this.executor.cancel(id);}
     this.closing=(async()=>{try{await Promise.all(this.unregister.map(unregister=>unregister()));await this.executor.drain(ids);await Promise.allSettled([...this.creationJobs]);}finally{if(this.ownsExecutor)await this.executor.close();}})();return this.closing;
   }
@@ -568,8 +568,7 @@ export class ImportStore {
         db.prepare('DELETE FROM source_connections WHERE id=?').run(job.sourceId);db.exec('COMMIT');
       }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     }
-    const removedOps=this.store.db.prepare('DELETE FROM execution_operation_steps WHERE operation_id=?').run(`import:${id}`).changes;this.store.db.prepare('DELETE FROM operation_parents WHERE parent_id=?').run(`import:${id}`);
-    if(removedOps)publishOperationChange(this.store,`import:${id}`);
+    removeOperationMembership(this.store,`import:${id}`);
     this.store.db.prepare('DELETE FROM import_jobs WHERE id=?').run(id);this.attribution.pruneUnbound(id);rmSync(job.workspace,{recursive:true,force:true});
     const retained=new Set(otherJobs.flatMap(other=>other.files.map(file=>file.id))),removed=this.files.removeUnreferenced(job.files.map(file=>file.id),retained);
     return {deleted:true,captures,files:removed.files,bytes:removed.bytes,retainedSharedSource};

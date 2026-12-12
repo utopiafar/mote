@@ -138,7 +138,7 @@ export class AssistantChangeFeed {
    CREATE TRIGGER IF NOT EXISTS assistant_change_material_forget BEFORE DELETE ON material_heads BEGIN
     ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE material_id=old.id')}
     ${retireTaskRecordsSql('SELECT started_batch FROM assistant_change_work WHERE material_id=old.id AND started_batch IS NOT NULL')}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM execution_steps e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE material_id=old.id AND started_batch IS NOT NULL)")}
+    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE material_id=old.id AND started_batch IS NOT NULL)")}
     DELETE FROM assistant_change_work WHERE material_id=old.id;
     DELETE FROM assistant_change_log WHERE kind='material' AND identity=old.id;
    END;
@@ -149,14 +149,14 @@ export class AssistantChangeFeed {
    CREATE TRIGGER IF NOT EXISTS assistant_change_archive_forget BEFORE DELETE ON source_archive_groups BEGIN
     ${retireTaskRecordsSql("SELECT task_id FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash)")}
     ${retireTaskRecordsSql("SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash) AND started_batch IS NOT NULL")}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM execution_steps e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash) AND started_batch IS NOT NULL)")}
+    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash) AND started_batch IS NOT NULL)")}
     DELETE FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash);
     DELETE FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.group_hash;
    END;
    CREATE TRIGGER IF NOT EXISTS assistant_change_source_forget BEFORE DELETE ON source_connections BEGIN
     ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE source_id=old.id')}
     ${retireTaskRecordsSql('SELECT started_batch FROM assistant_change_work WHERE source_id=old.id AND started_batch IS NOT NULL')}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM execution_steps e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE source_id=old.id AND started_batch IS NOT NULL)")}
+    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE source_id=old.id AND started_batch IS NOT NULL)")}
     DELETE FROM assistant_change_work WHERE source_id=old.id;
     DELETE FROM assistant_change_log WHERE source_id=old.id;
    END;
@@ -192,7 +192,7 @@ export class AssistantChangeFeed {
       retire.add(item.task_id);
       if(item.started_batch){
        retire.add(item.started_batch);
-       for(const step of db.prepare("SELECT json_extract(input,'$.itemId') AS id FROM execution_steps WHERE kind='batch.item' AND json_extract(input,'$.batchId')=?").all(item.started_batch))if(step.id)retire.add(String(step.id));
+       for(const step of db.prepare("SELECT json_extract(input,'$.itemId') AS id FROM jobs WHERE kind='batch.item' AND json_extract(input,'$.batchId')=?").all(item.started_batch))if(step.id)retire.add(String(step.id));
       }
      }
      if(retire.size)db.prepare(retireTaskRecordsSql('SELECT value FROM json_each(?)')).run(JSON.stringify([...retire]));

@@ -42,7 +42,7 @@ for(const feature of ['query','insight'] as const)for(const mode of ['worker-bus
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversations').get()!.n,feature==='query'?1:0);
  assert.equal(calls,mode==='worker-busy'?2:1);assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversation_turns').get()!.n,feature==='query'?1:0);assert.equal(node.store.db.prepare('SELECT count(*) n FROM insights').get()!.n,feature==='insight'?1:0);
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM model_usage').get()!.n,calls);assert.equal(node.store.db.prepare("SELECT count(*) n FROM model_usage WHERE json_extract(json,'$.status')='completed'").get()!.n,1);
- await node.executor.tick();assert.equal(calls,mode==='worker-busy'?2:1);assert.equal(node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE operation_id=? AND state='succeeded'").get(operationId)!.n,1);
+ await node.executor.tick();assert.equal(calls,mode==='worker-busy'?2:1);assert.equal(node.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND state='succeeded'").get(operationId)!.n,1);
 });
 
 test('a cooldown reported while the actual model gate is occupied creates no unissued usage receipt',async t=>{

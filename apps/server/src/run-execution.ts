@@ -30,7 +30,7 @@ export class RunExecution {
    timeoutMs:step=>typeof step.input.timeoutMs==='number'?step.input.timeoutMs:null,
    validate:step=>this.pending.has(String(step.input.runId))&&(this.callbacks.exists?.(String(step.input.runId))??true),
    execute:async(step,signal)=>{const id=String(step.input.runId),pending=this.pending.get(id)!;
-    const fence=String(store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(step.id)?.fence??'');
+    const fence=String(store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)?.fence??'');
     const commit=<T>(write:()=>T):T=>{signal.throwIfAborted();const db=store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{if(!fence||!this.engine.isCurrentGrant(step.id,fence))throw new StoreError('Run execution grant expired',409);const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}};
     try{return await withExecutionCancellation(signal,()=>pending.work(signal,{signal,operationId:step.operationId,jobId:id,commit}));}
     catch(error){if(!signal.aborted&&!capacityWaiting(error)){try{commit(()=>this.callbacks.failure(id,error));}catch{/* A revoked/deleted run cannot write failure history. */}}throw error;}

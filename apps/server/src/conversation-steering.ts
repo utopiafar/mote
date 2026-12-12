@@ -3,7 +3,7 @@ import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import type {QueryRunDependencies} from './plugins/query-runs.js';
 import type {QueryRuntime} from './plugins/query-runtime.js';
-import type {DelegationRuntime} from './delegation-runtime.js';
+import type {QueryRuns} from './query-runs.js';
 import type {ConversationMessage,ConversationSteering} from './conversations.js';
 import {conversationInputIdentity} from './conversations.js';
 import {scopeContainsHistory} from './query-scope.js';
@@ -36,22 +36,20 @@ export function acceptedConversationAmendments(dependencies:QueryRunDependencies
 /** One phase of an existing durable query. Semantic disposition uses the
  * selected authorized model; waiting returns to the existing ExecutionEngine.
  * Nothing here holds a model slot while another work item is running. */
-export function createConversationSteering(dependencies:QueryRunDependencies,runtime:DelegationRuntime,queryRuntime:QueryRuntime){
-  const {store,conversations,executor,assertModelEvidence}=dependencies;
+export function createConversationSteering(dependencies:QueryRunDependencies,getRuns:()=>QueryRuns,queryRuntime:QueryRuntime){
+  const {conversations,assertModelEvidence}=dependencies;
   return async(input:QueryInput,execute:(input:QueryInput)=>Promise<QueryResult>,reprepare:()=>Promise<QueryInput>)=>{
     const perform=async(prepared:QueryInput)=>{
       try{return await execute(prepared);}
       catch(error){if(error instanceof StoreError&&error.statusCode===409&&(error as StoreError&{code?:string}).code==='native_application_busy')throw new ExecutionFailure('waiting','native_application_busy',1000);throw error;}
     };
-    // Research children share the operation id and lane, but only the actual
-    // Host coordinator owns this control channel and receives owner input.
-    if(!input.hostControlChannel||input.executionLane==='background'||input.skill||input.responseMode&&input.responseMode!=='answer')return perform(input);
+    if(input.executionLane==='background'||input.skill||input.responseMode&&input.responseMode!=='answer')return perform(input);
     const operationId=input.traceContext?.operationId,id=operationId?.startsWith('query:')?operationId.slice(6):undefined;
     const initial=id&&conversations.messageForRun(id);
     if(!initial)return perform(input);
-    const work=runtime.get('query:'+id),stepId=work.id+':coordinator:'+work.revision,fence=String(store.db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(stepId)?.fence??'');
+    const runs=getRuns(),work=runs.getWork('query:'+id),token=runs.currentToken(id)??'';
     const assertCurrent=()=>{
-      input.signal?.throwIfAborted();if(!fence||!executor.isCurrentGrant(stepId,fence))throw new StoreError('Conversation steering admission expired',409);
+      input.signal?.throwIfAborted();if(!token||!runs.isCurrentRun(id,token))throw new StoreError('Conversation steering admission expired',409);
       const current=conversations.message(initial.id);if(current.status!=='running'||current.runId!==id)throw new StoreError('Conversation steering message changed',409);
       assertModelEvidence(input);return current;
     };
@@ -59,9 +57,9 @@ export function createConversationSteering(dependencies:QueryRunDependencies,run
       if(candidate.id===initial.id||candidate.conversationId!==initial.conversationId||candidate.seq>=initial.seq||candidate.status!=='running'||!candidate.runId||candidate.disposition?.kind!=='independent'||!visibleScope(initial,candidate))return false;
       if(dependencies.modelAuthorizationHost.control.workState('owner-query:'+candidate.runId)==='revoked')return false;
       try{
-        const saved=runtime.journal.payload<{prepared?:QueryInput;configurationFingerprint?:string}>('query:'+candidate.runId),prepared=saved.prepared;if(!prepared)return false;
+        const saved=runs.payload<{prepared?:QueryInput;configurationFingerprint?:string}>('query:'+candidate.runId),prepared=saved.prepared;if(!prepared)return false;
         if(prepared.modelProfileId!==input.modelProfileId||prepared.modelOverride!==input.modelOverride)return false;
-        if(!saved.configurationFingerprint||saved.configurationFingerprint!==runtime.journal.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)return false;
+        if(!saved.configurationFingerprint||saved.configurationFingerprint!==runs.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)return false;
         assertModelEvidence(prepared);queryRuntime.controls.get('query:'+candidate.runId)?.current();return true;
       }catch{return false;}
     };
@@ -72,7 +70,7 @@ export function createConversationSteering(dependencies:QueryRunDependencies,run
     }
     if(!message.disposition){
       const candidates=conversations.pendingHeads({parallel:true}).filter(compatible);
-      const tasks=dependencies.taskSteering?.candidates(message,input,runtime.journal.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)??[];
+      const tasks=dependencies.taskSteering?.candidates(message,input,runs.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint)??[];
       if(!candidates.length&&!tasks.length){conversations.disposition(message.id,{kind:'independent'});return perform(input);}
       const question=JSON.stringify({task:'mote.conversation-disposition',instruction:'Decide whether this owner message supplements/corrects one listed current work item, or is an independent request. Interpret meaning from the actual message, visible conversation and work. Do not classify by keywords. Return answer as one JSON object: {kind:"independent"}; for a query candidate {kind:"supplement",targetMessageId:exact candidate id,reply:brief acknowledgement}; for an assistant.task candidate {kind:"task-supplement",targetTaskId:exact candidate id,reply:brief acknowledgement}. Keep the acknowledgement neutral and tentative; never claim a queued continuation has already been applied. Choose only a listed identity; no tools, actions or citations.',message:{id:message.id,question:message.question,scope:message.scope},candidates:[...candidates.map(candidate=>({kind:'query',id:candidate.id,runId:candidate.runId,version:candidate.version,question:candidate.question,status:candidate.status})),...tasks.map(({reference:_,...metadata})=>metadata)]});
       const parse=(result:QueryResult)=>decisionSchema.parse(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')));
@@ -109,7 +107,7 @@ export function createConversationSteering(dependencies:QueryRunDependencies,run
     const decision=message.disposition!;if(decision.kind==='independent')return perform(input);
     if(decision.kind==='task-supplement'){
       if(!dependencies.taskSteering)throw new ExecutionFailure('blocked','assistant_task_unavailable');
-      return dependencies.taskSteering.apply(message,input,assertCurrent,runtime.journal.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint,(profileId,model,fingerprint)=>{
+      return dependencies.taskSteering.apply(message,input,assertCurrent,runs.payload<{configurationFingerprint?:string}>(work.id).configurationFingerprint,(profileId,model,fingerprint)=>{
         const profile=dependencies.modelSettings.select('chat',profileId);
         if(modelConfiguration(profile.id,{...profile.settings,model},dependencies.modelSettings.view().revision).fingerprint!==fingerprint)throw new StoreError('Assistant task model selection changed',409);
       });

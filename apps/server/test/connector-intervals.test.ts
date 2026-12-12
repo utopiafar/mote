@@ -157,7 +157,7 @@ test('recording autoSync resumes a failed discovery on the next wake instead of 
  let discoveries=0;
  const provider=generatedRecording();provider.discover=async()=>{discoveries++;if(discoveries<3)throw new ConnectorError('lark_command_failed',502);return {ids:[]};};
  const connector=new RecordingConnector(ctx,provider);t.after(()=>connector.close());
- const rows=()=>ctx.store.db.prepare("SELECT id,state,attempts FROM execution_steps WHERE kind='recording.generated.discover'").all() as {id:string;state:string;attempts:number}[];
+ const rows=()=>ctx.store.db.prepare("SELECT id,state,attempts FROM jobs WHERE kind='recording.generated.discover'").all() as {id:string;state:string;attempts:number}[];
  await connector.init();await connector.connect();await connector.select({enabled:true,start:'2026-09-01T00:00:00Z',end:'2026-09-02T00:00:00Z',autoSync:true,backupAudio:true});await connector.drain();
  assert.equal(discoveries,1);assert.deepEqual(rows().map(row=>[row.state,row.attempts]),[['failed',1]]);
  assert.equal(connector.status().counts.failed,1);

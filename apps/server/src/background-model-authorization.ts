@@ -179,8 +179,8 @@ export class BackgroundModelAuthorization {
     return state.state!=='on'||!roots.length||roots.some(root=>!this.eligible(root,state));
   }
   private claimAlive(workId:string):boolean{
-    if(workId.startsWith('batch:')&&this.hasTable('execution_steps')){
-      return Boolean(this.store.db.prepare("SELECT 1 FROM execution_steps WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(workId.slice('batch:'.length)));
+    if(workId.startsWith('batch:')&&this.hasTable('jobs')){
+      return Boolean(this.store.db.prepare("SELECT 1 FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(workId.slice('batch:'.length)));
     }
     if(workId.startsWith('automatic-memory:')&&this.hasTable('memory_jobs')){
       return Boolean(this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(workId.slice('automatic-memory:'.length)));
@@ -225,9 +225,9 @@ export class BackgroundModelAuthorization {
   private saveStepOverride(stepId:string,value:string){
     if(!this.hasTable('settings'))return;
     const overrides=this.readStepOverrides();
-    if(this.hasTable('execution_steps')){
-      const active=new Set(this.store.db.prepare("SELECT id FROM execution_steps WHERE state IN ('waiting','running','blocked','failed')").all().map(row=>String(row.id)));
-      const exists=new Set(this.store.db.prepare('SELECT id FROM execution_steps').all().map(row=>String(row.id)));
+    if(this.hasTable('jobs')){
+      const active=new Set(this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('waiting','running','blocked','failed')").all().map(row=>String(row.id)));
+      const exists=new Set(this.store.db.prepare('SELECT id FROM jobs').all().map(row=>String(row.id)));
       for(const [id,entry] of Object.entries(overrides)){
         if(id===stepId)continue;
         if(entry.startsWith('batch:')){if(!exists.has(id))delete overrides[id];}
@@ -298,9 +298,9 @@ export class BackgroundModelAuthorization {
     const work=this.works.get(id);
     if(work){try{this.assert(work);return 'current';}catch{return 'revoked';}}
     if(id.startsWith('owner-')||id.startsWith('onboarding:')||id.startsWith('model-probe:')||id.startsWith('generated-manual:')||this.hasPersistedOwnerIntent(id))return 'current';
-    if(id.startsWith('batch:')&&this.hasTable('execution_steps')){
+    if(id.startsWith('batch:')&&this.hasTable('jobs')){
       const batchId=id.slice('batch:'.length);
-      const row=this.store.db.prepare("SELECT json_extract(input,'$.automatic') AS automatic,state FROM execution_steps WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(batchId);
+      const row=this.store.db.prepare("SELECT json_extract(input,'$.automatic') AS automatic,state FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND json_extract(input,'$.batchId')=? LIMIT 1").get(batchId);
       if(!row)return 'missing';
       if(Number(row.automatic)===1){
         if(row.state==='cancelled')return 'revoked';
@@ -469,8 +469,8 @@ export class BackgroundModelAuthorization {
     if(!this.store.db.isTransaction)return;
     const work=this.works.get(workId);if(!work)return;
     let info=step;
-    if(!info&&this.hasTable('execution_steps')){
-      const row=this.store.db.prepare('SELECT kind,operation_id FROM execution_steps WHERE id=?').get(stepId);
+    if(!info&&this.hasTable('jobs')){
+      const row=this.store.db.prepare('SELECT kind,operation_id FROM jobs WHERE id=?').get(stepId);
       if(row)info={kind:String(row.kind),operationId:String(row.operation_id)};
     }
     if(!info||isBatchStepKind(info.kind)||isBuiltinManualStep(info))return;
@@ -492,8 +492,8 @@ export class BackgroundModelAuthorization {
   stepAuthority(stepId:string){
     const existing=this.stepWorks.get(stepId);
     if(existing&&this.works.has(existing))return existing;
-    if(!this.hasTable('execution_steps'))return undefined;
-    const row=this.store.db.prepare('SELECT id,operation_id,kind,input FROM execution_steps WHERE id=?').get(stepId);
+    if(!this.hasTable('jobs'))return undefined;
+    const row=this.store.db.prepare('SELECT id,operation_id,kind,input FROM jobs WHERE id=?').get(stepId);
     if(!row)return undefined;
     let input:Record<string,unknown>={};
     try{input=JSON.parse(String(row.input));}catch{}

@@ -55,7 +55,7 @@ async function fixture(t:TestContext){
   await node.materialOrganizer.tick(10);await node.sourcePipelines.tick(10);
  };
  const dispatch=async()=>{assert.ok(await node.sourcePipelines.drainMemory(node.memoryPipeline,true)>=1);};
- const membership=(id:string)=>node.store.db.prepare('SELECT step_id,active,optional,slot,generation FROM execution_operation_steps WHERE operation_id=? ORDER BY step_id').all(id);
+ const membership=(id:string)=>node.store.db.prepare('SELECT id AS step_id,active,optional,slot,generation FROM jobs WHERE operation_id=? ORDER BY id').all(id);
  const manual=(question:string)=>{const profile=node.modelSettings.select('chat');return node.batchProcessing.submit({operationId:'workflow:'+randomUUID(),requestId:randomUUID(),items:[{question,evidenceIds:[originals[0]]}]},{kind:'manual',identities:[],connections:[agentModelConnection({kind:'profile',id:profile.id},profile.settings)]});};
  const memoryCommand=async(kind:'pause'|'resume'|'stop')=>{const current=(await node.app.inject({url:'/api/memory-spaces/default/binding',headers})).json();return post('/api/memory-spaces/default/binding/'+kind,{expectedRevision:current.revision,operationId:randomUUID()});};
  return {get node(){return node;},calls,control,originals,post,detail,jobs,tick,inputs,dispatch,membership,manual,memoryCommand,

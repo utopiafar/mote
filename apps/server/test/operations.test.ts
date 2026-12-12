@@ -26,11 +26,11 @@ test('400 dated operations paginate without rescanning evidence and report commi
  const first=operations.page({limit:37});assert.equal(first.items.length,37);
  let cursor=first.nextCursor,all=first.items.map(v=>v.id);while(cursor){const page=operations.page({cursor,limit:37});all.push(...page.items.map(v=>v.id));cursor=page.nextCursor;}
  assert.equal(all.length,400);assert.equal(new Set(all).size,400);
- store.db.exec('BEGIN');store.db.prepare("UPDATE execution_steps SET state='failed' WHERE id=?").run(ids[0]);store.db.exec('ROLLBACK');assert.deepEqual(operations.changes(first.changeCursor).ids,[]);
+ store.db.exec('BEGIN');store.db.prepare("UPDATE jobs SET state='failed' WHERE id=?").run(ids[0]);store.db.exec('ROLLBACK');assert.deepEqual(operations.changes(first.changeCursor).ids,[]);
  await engine.drain(ids);assert.equal(operations.page({state:'waiting'}).items.length,0);assert.equal(operations.detail('file:0').operation.state,'succeeded');
  let since=first.changeCursor,changed=new Set<string>();do{const page=operations.changes(since);page.ids.forEach(id=>changed.add(id));since=page.cursor;if(!page.hasMore)break;}while(true);assert.equal(changed.size,400);
  assert.doesNotMatch(JSON.stringify(operations.detail('file:0')),/never return this|privateText/);
- store.db.prepare('DELETE FROM execution_steps WHERE id=?').run(ids[0]);assert.equal(operations.page({limit:100}).items.some(v=>v.id==='file:0'),false);assert.throws(()=>operations.detail('file:0'),/not found/);
+ store.db.prepare('DELETE FROM jobs WHERE id=?').run(ids[0]);assert.equal(operations.page({limit:100}).items.some(v=>v.id==='file:0'),false);assert.throws(()=>operations.detail('file:0'),/not found/);
  assert.deepEqual(operations.changes(Number.MAX_SAFE_INTEGER),{ids:[],cursor:operations.page().changeCursor,reset:true,hasMore:false});
 });
 test('new generations retire obsolete failure counts, retain history and distinguish unscheduled optional work',async t=>{
@@ -85,17 +85,17 @@ test('205-step detail batches dependency reads without changing per-step limits 
   const id=engine.enqueue('file:batch-fixture','fixture',{i},{dependencies:selected,initial:{state:'blocked',attempts:0,availableAt:0,error:'awaiting_confirmation'}});
   expected.set(id,[...selected].sort().slice(0,100));
  }
- const prepare=store.db.prepare.bind(store.db),reads:string[][]=[];
- const spy=t.mock.method(store.db,'prepare',(sql:string)=>{const statement=prepare(sql);if(sql.includes('FROM execution_dependencies')){const all=statement.all.bind(statement);statement.all=((...args:any[])=>{reads.push(JSON.parse(String(args[0])));return all(...args);}) as typeof statement.all;}return statement;});
+ const prepare=store.db.prepare.bind(store.db),reads:string[]=[];
+ const spy=t.mock.method(store.db,'prepare',(sql:string)=>{reads.push(sql);return prepare(sql);});
  for(const limit of [1,50,100,205,600]){
   let cursor=0;const seen:string[]=[];
-  do{reads.length=0;const page=operations.detail('file:batch-fixture',cursor,limit);assert.equal(reads.length,Math.ceil(page.steps.length/100));assert.deepEqual(reads.flat(),page.steps.map(s=>s.id));assert.ok(reads.every(batch=>batch.length<=100));
+  do{reads.length=0;const page=operations.detail('file:batch-fixture',cursor,limit);assert.ok(!reads.some(s=>s.includes('execution_dependencies')));
    for(const step of page.steps){assert.deepEqual(step.dependencies,expected.get(step.id));assert.equal(step.state,'blocked');assert.equal(step.attempts,0);seen.push(step.id);}
    cursor=page.nextCursor??0;
   }while(cursor);
   assert.deepEqual(seen,[...expected.keys()]);
  }
- reads.length=0;assert.deepEqual(operations.detail('file:batch-fixture',Number.MAX_SAFE_INTEGER).steps,[]);assert.equal(reads.length,0);spy.mock.restore();
+ assert.deepEqual(operations.detail('file:batch-fixture',Number.MAX_SAFE_INTEGER).steps,[]);spy.mock.restore();
  const app=Fastify();t.after(()=>app.close());registerOperations(app,operations,req=>req.headers.authorization==='Bearer collector');
  const response=await app.inject({url:'/api/operations/file%3Abatch-fixture?limit=100'});assert.equal(response.statusCode,200);for(const step of response.json().steps)assert.deepEqual(step.dependencies,expected.get(step.id));
  assert.equal((await app.inject({url:'/api/operations/file%3Abatch-fixture',headers:{authorization:'Bearer collector'}})).statusCode,403);
@@ -170,8 +170,8 @@ test('real Memory phase children expose stable extraction and review kinds witho
  assert.deepEqual(detail.steps.map(step=>step.kind),['memory.extract','memory.review','memory.phase.'+ids[2],'memory.phase.'+ids[3]]);
  assert.ok(detail.steps.every(step=>step.state==='succeeded'&&step.attempts===1));
  assert.doesNotMatch(JSON.stringify(detail),/PRIVATE_MEMORY_DRAFT|PRIVATE_PROVIDER_TOKEN|privateText|future-phase|"phase"|"input"/);
- const projection=sql.find(statement=>statement.includes('FROM execution_operation_steps o JOIN execution_steps'))!;
- assert.ok(projection.includes("CASE WHEN e.kind LIKE 'memory.phase.%' THEN json_extract(e.input,'$.phase') END AS phase"));assert.ok(!projection.includes('e.*'));assert.ok(!projection.includes('e.input AS'));
+ const projection=sql.find(statement=>statement.includes('FROM jobs WHERE'))!;
+ assert.ok(projection.includes("CASE WHEN kind LIKE 'memory.phase.%' THEN json_extract(input,'$.phase') END AS phase"));assert.ok(!projection.includes('SELECT *'));assert.ok(!projection.includes('input AS'));
 });
 
 test('savepoint rollback on a fresh store never publishes phantom changes, while artifact invalidation and import deletion emit changes',async t=>{

@@ -47,7 +47,7 @@ for(const change of ['revision','delete','attachment'] as const)test(`a source-i
  else await new FileAttachments(files).prepare(parent.id,original.id,{mimeType:'text/plain'},()=>{});
  release();await running;
  const id=materialId('generated','parent');assert.equal(materials.get(id),undefined,'the old in-flight snapshot must not publish');
- assert.ok(store.db.prepare("SELECT 1 FROM execution_steps WHERE kind='material.organizer' AND state='stale'").get());
+ assert.ok(store.db.prepare("SELECT 1 FROM jobs WHERE kind='material.organizer' AND state='stale'").get());
  await organizers.tick(200);
  if(change==='revision')assert.match(materials.read(id).text,/Generated current revision/);
  else if(change==='attachment')assert.equal(materials.get(id)!.memberCount,2);
@@ -68,18 +68,18 @@ test('restart repairs legacy organizer membership without rerunning successful o
  const operation=new Operations(store).page({kind:'material-organizer'}).items[0]!;
  await organizers.close();await organizers.executor.close();
  // Reproduce the old read model: every generation was counted as current.
- const old=store.db.prepare('SELECT id FROM execution_steps WHERE operation_id=? ORDER BY created_at,id LIMIT 1').get(operation.id)!;
- store.db.prepare("UPDATE execution_steps SET state='stale',error='input_changed' WHERE id=?").run(old.id);
- store.db.prepare("UPDATE execution_operation_steps SET slot='',generation='',active=1 WHERE operation_id=?").run(operation.id);
+ const old=store.db.prepare('SELECT id FROM jobs WHERE operation_id=? ORDER BY created_at,id LIMIT 1').get(operation.id)!;
+ store.db.prepare("UPDATE jobs SET state='stale',error='input_changed' WHERE id=?").run(old.id);
+ store.db.prepare("UPDATE jobs SET slot='',generation='',active=1 WHERE operation_id=?").run(operation.id);
  assert.equal(new Operations(store).detail(operation.id).operation.state,'stale');
- const receipts=store.db.prepare('SELECT id,state,attempts,input FROM execution_steps ORDER BY id').all(),revision=materials.get(materialId('generated','legacy'))!.revision;
+ const receipts=store.db.prepare('SELECT id,state,attempts,input FROM jobs ORDER BY id').all(),revision=materials.get(materialId('generated','legacy'))!.revision;
  const reopened=new Store(store.directory),currentMaterials=new MaterialStore(reopened),restarted=new MaterialOrganizerRuntime(reopened,currentMaterials);
  try{
   const detail=new Operations(reopened).detail(operation.id);
   assert.equal(detail.operation.state,'succeeded');assert.equal(detail.steps.filter(step=>step.current).length,1);
   assert.equal(detail.steps.find(step=>step.id===old.id)!.current,false);
   await restarted.tick();
-  assert.deepEqual(reopened.db.prepare('SELECT id,state,attempts,input FROM execution_steps ORDER BY id').all(),receipts);
+  assert.deepEqual(reopened.db.prepare('SELECT id,state,attempts,input FROM jobs ORDER BY id').all(),receipts);
   assert.equal(currentMaterials.get(materialId('generated','legacy'))!.revision,revision);
  }finally{await restarted.close();await restarted.executor.close();reopened.close();}
 });

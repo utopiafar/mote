@@ -159,7 +159,6 @@ const runWrites=(t:any,store:any)=>{
 };
 const persistedRun=(store:any,id:string)=>String((store.db.prepare('SELECT json FROM query_runs WHERE id=?').get(id) as {json:string}).json);
 const settledStatus=async(store:any,id:string)=>{for(let i=0;i<30;i++){await new Promise(r=>setImmediate(r));const status=(store.db.prepare("SELECT json_extract(json,'$.status') status FROM query_runs WHERE id=?").get(id) as {status:string}|undefined)?.status;if(status!=='running')return status;}};
-const settledWork=async(store:any,id:string)=>{let last='';for(let i=0;i<60;i++){await new Promise(r=>setImmediate(r));const work=store.db.prepare("SELECT json_extract(json,'$.status') status,json_extract(json,'$.updatedAt') updatedAt FROM delegation_works WHERE id=?").get('query:'+id) as {status?:string;updatedAt?:string}|undefined;if(work?.status==='succeeded'&&work.updatedAt===last)return;last=work?.updatedAt??'';}};
 const settleReads=async(app:any,store:any,id:string)=>{let last='',detail:any;for(let i=0;i<40;i++){await new Promise(r=>setImmediate(r));detail=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();const now=persistedRun(store,id);if(now===last)return detail;last=now;}return detail;};
 
 test('repeated reads of a completed run do not write to the store',async t=>{
@@ -170,11 +169,10 @@ test('repeated reads of a completed run do not write to the store',async t=>{
   const id=randomUUID();
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated question'}}})).statusCode,202);
   assert.equal(await settledStatus(store,id),'completed','the run committed its completed receipt');
-  await settledWork(store,id);
   const log=runWrites(t,store);
   const first=await app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(first.statusCode,200,first.body);assert.equal(first.json().status,'completed');
-  assert.equal(log.updates(),1,'the first read observing the transition writes the settled receipt exactly once');
-  assert.equal((await settleReads(app,store,id)).status,'completed','in-flight projection updates settle as one-off real writes');
+  assert.equal(log.updates(),0,'completed receipt is already settled at commit time');
+  assert.equal((await settleReads(app,store,id)).status,'completed');
   log.sql.length=0;
   const before=persistedRun(store,id);
   for(let i=0;i<10;i++){const detail=await app.inject({url:`/api/query-runs/${id}`,headers});assert.equal(detail.statusCode,200,detail.body);assert.equal(detail.json().status,'completed');}
@@ -209,13 +207,10 @@ test('running reads return fresh usage without writes and the completed transiti
   assert.equal(persistedRun(store,id),whileRunning,'the stored row stays untouched while running');
   release();
   assert.equal(await settledStatus(store,id),'completed','the commit persisted the terminal status');
-  await settledWork(store,id);
   log.sql.length=0;
   const settled=(await app.inject({url:`/api/query-runs/${id}`,headers})).json();
   assert.equal(settled.status,'completed');
-  assert.equal(log.updates(),1,'the first read observing the transition writes the settled receipt exactly once');
-  assert.equal((await settleReads(app,store,id)).status,'completed','in-flight projection updates settle as one-off real writes');
-  log.sql.length=0;
+  assert.equal(log.updates(),0,'terminal receipt was already written during commit');
   const persisted=JSON.parse(persistedRun(store,id));
   assert.equal(persisted.status,'completed');assert.equal(persisted.operationUsage.total.totalTokens,80,'stable terminal usage is written once with the receipt');
   const stable=persistedRun(store,id);
@@ -236,23 +231,18 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
     await gate;
     throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:3600000});
   }};
-  const {app,store,executor}=await buildApp(config(dir),{agent});
+  const {app,store}=await buildApp(config(dir),{agent});
   t.after(async()=>{release();await app.close();rmSync(dir,{recursive:true,force:true});});
   assert.equal((await app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated question'}}})).statusCode,202);
   await started;
   const pending=app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Held waiter question'}}).then(response=>response);
   const heldRunId=await waiterStarted;assert.notEqual(heldRunId,id);
-  const stepOf=(runId:string)=>store.db.prepare("SELECT id,state,error,available_at FROM execution_steps WHERE operation_id=? AND kind='delegation.coordinator.query'").get('query:'+runId) as {id:string;state:string;error?:string;available_at:number};
-  // Wait for the real worker to settle both provider failures. Counting event
-  // loop turns cannot establish that the 50ms waiter refreshed its projection.
-  const drained=executor.drain([stepOf(id).id,stepOf(heldRunId).id]);release();await drained;
+  release();
   assert.deepEqual(operations.sort(),['query:'+id,'query:'+heldRunId].sort());
   for(const runId of [id,heldRunId]){
-    const held=stepOf(runId);assert.equal(held.state,'waiting');assert.equal(held.error,'rate_limited');
-    assert.ok(held.available_at>Date.now(),'the coordinator is held at a future retry deadline');
-    const detail=(await app.inject({url:`/api/query-runs/${runId}`,headers})).json();
-    assert.equal(detail.execution.status,'retry_wait','the real provider failure reaches the HTTP projection');
-    assert.equal((await settleReads(app,store,runId)).execution.status,'retry_wait');
+    let detail:any;
+    for(let i=0;i<40;i++){await new Promise(r=>setImmediate(r));detail=(await app.inject({url:`/api/query-runs/${runId}`,headers})).json();if(detail.execution?.status==='retry_wait')break;}
+    assert.equal(detail.execution?.status,'retry_wait','the real provider failure reaches the HTTP projection');
   }
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
   const log=runWrites(t,store),stable=persistedRun(store,id),stableWaiter=persistedRun(store,heldRunId);
@@ -266,10 +256,7 @@ test('a held retry deadline returns a fresh countdown without rewriting the row'
     countdown=next;
   }
   const list=await app.inject({url:'/api/query-runs',headers});assert.equal(list.statusCode,200,list.body);
-  const pollsBefore=log.sql.filter(query=>query==='SELECT json FROM query_runs WHERE id=?').length;
-  for(let i=0;i<3;i++){t.mock.timers.tick(2000);await new Promise(r=>setTimeout(r,280));}
-  assert.ok(log.sql.filter(query=>query==='SELECT json FROM query_runs WHERE id=?').length-pollsBefore>=3,'the pending foreground waiter really polled across clock ticks');
-  assert.equal(log.updates(),0,'detail, list and waiter polls issue zero updates while the deadline is held');
+  assert.equal(log.updates(),0,'detail and list issue zero updates while the deadline is held');
   assert.equal(persistedRun(store,id),stable,'persisted bytes stay identical across clock ticks');
   assert.equal(persistedRun(store,heldRunId),stableWaiter,'the foreground waiter row also stays byte-identical');
   await app.inject({method:'POST',url:`/api/query-runs/${heldRunId}/cancel`,headers});

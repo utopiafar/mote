@@ -1,7 +1,7 @@
 import {modelPrompt} from './model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {InsightRuns} from './insight-runs.js';
-import {linkOperationParent} from './operation-projection.js';
+import {hasOperationParent,linkOperationParent} from './operation-projection.js';
 import type {QueryInput} from '@mote/agent';
 import {ProviderFailure,type QueryResult} from '@mote/shared';
 import {MemoryLifecycle} from './memory-lifecycle.js';
@@ -68,7 +68,7 @@ export function registerMemoryExtensions({integrationSettings,lifecycle,store,fi
       // Only the window's finite typed recovery decision can replace its own
       // failed observation. Keep that receipt terminal; startup/parent replay,
       // cancellation and unclassified outcomes cannot authorize a new call.
-      const childId='insight:'+prior.id,replayable=prior.status==='failed'&&execution?.recovery==='transient'&&pipeline.engine.failure(childId)?.category==='transient'&&store.db.prepare('SELECT 1 FROM operation_parents WHERE parent_id=? AND child_id=?').get(execution.operationId,childId);
+      const childId='insight:'+prior.id,replayable=prior.status==='failed'&&execution?.recovery==='transient'&&pipeline.engine.failure(childId)?.category==='transient'&&hasOperationParent(store,execution.operationId,childId);
       if(!replayable)throw new ExecutionFailure('permanent',prior.error?.code??(prior.status==='cancelled'?'insight_cancelled':'insight_failed'));
     }catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}}
     const id=randomUUID(),prompt=modelPrompt('scheduledInsight');

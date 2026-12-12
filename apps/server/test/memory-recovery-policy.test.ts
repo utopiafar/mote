@@ -45,7 +45,7 @@ for(const phase of ['extract','review'] as const)test(`a terminal generic ${phas
  const pipeline=fixtureMemoryPipeline({...f,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{extracts++;if(phase==='extract')fail();return empty();},review:async()=>{reviews++;return fail();}}});t.after(()=>pipeline.close());
  const job=pipeline.create({evidenceIds:[f.record.id]}),done=await pipeline.run(job.id);
  assert.equal(done.status,'failed');assert.equal(done.batches[0].errorCode,'provider_failed');assert.equal(extracts,1);assert.equal(reviews,phase==='review'?1:0);
- const receipt=f.store.db.prepare("SELECT f.json FROM execution_failures f JOIN execution_steps e ON e.id=f.step_id WHERE e.operation_id=? AND e.kind LIKE 'memory.phase.%' AND json_extract(e.input,'$.phase')=?").get('memory:'+job.id,phase);
+ const receipt=f.store.db.prepare("SELECT failure_json AS json FROM jobs WHERE operation_id=? AND kind LIKE 'memory.phase.%' AND json_extract(input,'$.phase')=? AND failure_json IS NOT NULL").get('memory:'+job.id,phase);
  assert.ok(receipt);const failure=JSON.parse(String(receipt.json));assert.equal(failure.executionStarted,false);assert.equal(failure.runId,runId);assert.equal(failure.causeCode,'service_tier_mismatch');assert.equal(failure.category,'permanent');assert.equal(failure.attempt,1);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });

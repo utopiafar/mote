@@ -105,7 +105,7 @@ test('a component epoch change during processing blocks the old output and a new
   release();await running;
   const blocked=node.workflows.engine.get(id)!;
   assert.equal(blocked.state,'blocked',blocked.error);
-  const row=node.store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(id)!;
+  const row=node.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(id)!;
   assert.deepEqual(JSON.parse(String(row.json)).outputs,[],'the retired component cannot commit');
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,0);
   node.workflows.retry(id);await node.processingServices.tick();

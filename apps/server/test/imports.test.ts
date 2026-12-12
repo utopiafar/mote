@@ -16,7 +16,7 @@ const item=(externalId='fixture-1')=>({externalId,revision:'v1',observedAt:'2026
 function fixture(t:any,runtime:ImportRuntime={}){const directory=mkdtempSync(join(tmpdir(),'mote-import-')),store=new Store(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store),imports=new ImportStore(store,files,sources,runtime),cleanup:Array<()=>Promise<void>>=[];t.after(async()=>{for(const close of cleanup.reverse())await close();await imports.stop();store.close();rmSync(directory,{recursive:true,force:true});});return {directory,store,files,sources,imports,cleanup};}
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(done=>{resolve=done;});return {promise,resolve};}
 function runningStep(store:Store,kind:'imports.prepare'|'imports.commit',jobId:string){
- const row=store.db.prepare("SELECT id FROM execution_steps WHERE kind=? AND json_extract(input,'$.jobId')=? AND state='running'").get(kind,jobId) as {id:string}|undefined;
+ const row=store.db.prepare("SELECT id FROM jobs WHERE kind=? AND json_extract(input,'$.jobId')=? AND state='running'").get(kind,jobId) as {id:string}|undefined;
  assert.ok(row,`Expected running ${kind} step`);return row.id;
 }
 function revoke(imports:ImportStore,stepId:string){(imports as unknown as {executor:{cancel:(id:string)=>void}}).executor.cancel(stepId);}

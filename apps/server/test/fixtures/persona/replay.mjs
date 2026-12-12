@@ -182,7 +182,7 @@ export async function replayDataset(directory, { runDirectory, liveModel = false
             await request('PUT', '/api/connectors/' + provider + '-recordings/selection', { enabled: true, start: persona.period.start, end: persona.period.end, autoSync: false, backupAudio: true });
         }
         for (let round = 0; round < 30; round++) {
-            const steps = node.store.db.prepare("SELECT id FROM execution_steps WHERE kind LIKE 'recording.%' AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all(Date.now());
+            const steps = node.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'recording.%' AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all(Date.now());
             if (!steps.length)
                 break;
             await node.executor.drain(steps.map(s => s.id));

@@ -129,7 +129,7 @@ for(const mutation of ['correct','forget','source-version','privacy-revoke'] as 
   else f.node.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(original.id);
  }finally{release();}
  let run=f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=f.node.queryRuns.get(id);}
- assert.notEqual(run.status,'completed',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);assert.equal(f.node.delegation.result('query:'+id),undefined);
+ assert.notEqual(run.status,'completed',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
  assert.equal(f.node.featureServices.evidenceReader.currentMemoryLeadsAllowed([{id:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,contextPriority:'standing',status:'published',tier:memory.tier,createdAt:memory.createdAt,admission:{scope:memory.admission.scope,attribution:memory.admission.attribution}}]),false);
 });
 

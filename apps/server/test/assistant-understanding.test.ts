@@ -56,7 +56,7 @@ async function fixture(t:TestContext,coverage:MaterialDraft['coverage']={state:'
     const job=runtime.enqueue([{name:'understand',processor:'mote.coding-conversation-understanding',materialInputs:[{ref:material.ref,offset,length}],
       config:{modelFingerprint:model.fingerprint,processingMaterialInputs:[{materialId:material.id,required:['conversation'],fingerprint:'c'.repeat(64),evidenceIds:[anchor]}]}}]).understand;
     await runtime.tick();assert.equal(runtime.engine.get(job)?.state,'succeeded');
-    const row=store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(job)!;
+    const row=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(job)!;
     const ids=JSON.parse(String(row.json)).outputs as string[];assert.equal(ids.length,1);
     const artifact=store.archive.get(ids[0])!;return {artifact,ref:formatArtifactRef(artifact.id,artifact.revision)};
   }

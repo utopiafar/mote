@@ -114,10 +114,38 @@ class OperationChangeLog {
 }
 
 const changeLogs=new WeakMap<DatabaseSync,OperationChangeLog>();
+const parentLinks=new WeakMap<DatabaseSync,Map<string,Set<string>>>();
+
 function changeLogFor(db:DatabaseSync):OperationChangeLog{
  let log=changeLogs.get(db);
  if(!log){log=new OperationChangeLog(db);changeLogs.set(db,log);}
  return log;
+}
+function parentsMapFor(db:DatabaseSync):Map<string,Set<string>>{
+ let map=parentLinks.get(db);
+ if(!map){map=new Map();parentLinks.set(db,map);}
+ return map;
+}
+function ancestorIds(db:DatabaseSync,operationId:string):string[]{
+ const map=parentsMapFor(db),result=new Set<string>(),queue=[operationId];
+ while(queue.length){
+  const cur=queue.shift()!;
+  for(const parent of map.get(cur)??[]){
+   if(!result.has(parent)){result.add(parent);queue.push(parent);}
+  }
+ }
+ return [...result];
+}
+function isDescendant(db:DatabaseSync,candidateDescendant:string,ancestor:string):boolean{
+ const map=parentsMapFor(db),seen=new Set<string>(),queue=[candidateDescendant];
+ while(queue.length){
+  const cur=queue.shift()!;
+  for(const parent of map.get(cur)??[]){
+   if(parent===ancestor)return true;
+   if(!seen.has(parent)){seen.add(parent);queue.push(parent);}
+  }
+ }
+ return false;
 }
 
 export function publishOperationChangeDb(db:DatabaseSync,operationId:string){
@@ -126,10 +154,18 @@ export function publishOperationChangeDb(db:DatabaseSync,operationId:string){
 export function publishOperationChange(store:Store,operationId:string){
  if(store.db.isOpen)publishOperationChangeDb(store.db,operationId);
 }
+type AncestorEntry={op:string;opt?:number};
+function parseAncestors(raw:string|undefined|null):AncestorEntry[]{
+ if(!raw||raw==='[]')return [];
+ const parsed=JSON.parse(raw) as Array<string|AncestorEntry>;
+ return parsed.map(entry=>typeof entry==='string'?{op:entry}:entry);
+}
+
 export function publishStepOperationChanges(db:DatabaseSync,stepId:string){
- for(const row of db.prepare('SELECT DISTINCT operation_id FROM execution_operation_steps WHERE step_id=? AND active=1').all(stepId)){
-  publishOperationChangeDb(db,String(row.operation_id));
- }
+ const row=db.prepare('SELECT operation_id,ancestors_json,active FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string;active?:number}|undefined;
+ if(!row?.operation_id||!row.active)return;
+ publishOperationChangeDb(db,row.operation_id);
+ for(const anc of parseAncestors(row.ancestors_json))publishOperationChangeDb(db,anc.op);
 }
 export function currentOperationChangeCursor(store:Store):number{
  return changeLogFor(store.db).cursor();
@@ -138,20 +174,28 @@ export function readOperationChanges(store:Store,since:number):OperationChanges{
  return changeLogFor(store.db).changes(since);
 }
 
+/** Shared SQL projection over the single unified `jobs` table. */
+export const OPERATION_MEMBERSHIP_CTE_SQL=`
+  SELECT j.operation_id AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, j.optional
+  FROM jobs j WHERE j.active=1
+  UNION ALL
+  SELECT json_extract(a.value,'$.op') AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, COALESCE(json_extract(a.value,'$.opt'), j.optional) AS optional
+  FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1`;
+
 export const OPERATION_PROGRESS_SELECT_SQL=`
-  o.operation_id AS id,
-  MIN(o.rowid) AS op_rowid,
-  MIN(e.created_at) AS created_at,
-  MAX(e.updated_at) AS updated_at,
+  m.operation_id AS id,
+  MIN(m.op_rowid) AS op_rowid,
+  MIN(m.created_at) AS created_at,
+  MAX(m.updated_at) AS updated_at,
   COUNT(*) AS total,
-  SUM(CASE WHEN o.optional=1 AND e.state='blocked' AND e.error IN ('summary_disabled','archive_only','appledouble_metadata') THEN 1 ELSE 0 END) AS not_scheduled,
-  SUM(CASE WHEN e.state='waiting' THEN 1 ELSE 0 END) AS waiting,
-  SUM(CASE WHEN e.state='running' THEN 1 ELSE 0 END) AS running,
-  SUM(CASE WHEN e.state='blocked' AND o.optional=0 THEN 1 ELSE 0 END) AS blocked,
-  SUM(CASE WHEN e.state='succeeded' THEN 1 ELSE 0 END) AS succeeded,
-  SUM(CASE WHEN e.state='failed' AND o.optional=0 THEN 1 ELSE 0 END) AS failed,
-  SUM(CASE WHEN e.state='cancelled' AND o.optional=0 THEN 1 ELSE 0 END) AS cancelled,
-  SUM(CASE WHEN e.state='stale' AND o.optional=0 THEN 1 ELSE 0 END) AS stale`;
+  SUM(CASE WHEN m.optional=1 AND m.state='blocked' AND m.error IN ('summary_disabled','archive_only','appledouble_metadata') THEN 1 ELSE 0 END) AS not_scheduled,
+  SUM(CASE WHEN m.state='waiting' THEN 1 ELSE 0 END) AS waiting,
+  SUM(CASE WHEN m.state='running' THEN 1 ELSE 0 END) AS running,
+  SUM(CASE WHEN m.state='blocked' AND m.optional=0 THEN 1 ELSE 0 END) AS blocked,
+  SUM(CASE WHEN m.state='succeeded' THEN 1 ELSE 0 END) AS succeeded,
+  SUM(CASE WHEN m.state='failed' AND m.optional=0 THEN 1 ELSE 0 END) AS failed,
+  SUM(CASE WHEN m.state='cancelled' AND m.optional=0 THEN 1 ELSE 0 END) AS cancelled,
+  SUM(CASE WHEN m.state='stale' AND m.optional=0 THEN 1 ELSE 0 END) AS stale`;
 
 export const OPERATION_STATE_CASE_SQL=`CASE
   WHEN total=not_scheduled THEN 'skipped'
@@ -164,136 +208,103 @@ export const OPERATION_STATE_CASE_SQL=`CASE
   ELSE 'succeeded' END`;
 
 export function readOperationProgress(store:Store,id:string):OperationProgressRow|undefined{
- const row=store.db.prepare(`WITH grouped AS (
-  SELECT ${OPERATION_PROGRESS_SELECT_SQL}
-  FROM execution_operation_steps o
-  JOIN execution_steps e ON e.id=o.step_id
-  WHERE o.operation_id=? AND o.active=1
-  GROUP BY o.operation_id
- ) SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM grouped`).get(id) as OperationProgressRow|undefined;
+ const row=store.db.prepare(`WITH m AS (
+   SELECT j.operation_id AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, j.optional
+   FROM jobs j WHERE j.active=1 AND j.operation_id=?
+   UNION ALL
+   SELECT json_extract(a.value,'$.op') AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, COALESCE(json_extract(a.value,'$.opt'), j.optional) AS optional
+   FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1 AND j.ancestors_json!='[]' AND json_extract(a.value,'$.op')=?
+  ), grouped AS (
+   SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM m GROUP BY m.operation_id
+  ) SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM grouped`).get(id,id) as OperationProgressRow|undefined;
  return row&&Number(row.total)>0?row:undefined;
 }
 
-const RETIRED_TRIGGERS=[
- 'operation_changes_bounded','operation_link_added','operation_link_changed','operation_link_removed',
- 'operation_step_changed','operation_step_removed','operation_changed','operation_created',
- 'operation_memory_changed','operation_memory_removed','operation_child_added','operation_child_changed','operation_child_removed',
-] as const;
-
-/** Minimal operation hierarchy & index schema. Progress is computed directly
- * from execution_operation_steps + execution_steps without trigger-maintained shadow tables. */
 function operationProjectionSchema(db:DatabaseSync){
- for(const trigger of RETIRED_TRIGGERS)db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
- db.exec(`DROP TABLE IF EXISTS operation_progress;
-  DROP TABLE IF EXISTS operation_generations;
-  DROP TABLE IF EXISTS operation_changes;`);
- if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get()){
-  db.exec("DELETE FROM storage_ledger_meters WHERE name IN ('operation_progress','operation_changes')");
- }
- db.exec(`CREATE INDEX IF NOT EXISTS operation_membership_generation ON execution_operation_steps(operation_id,slot,generation,active);
-  CREATE TABLE IF NOT EXISTS operation_parents(parent_id TEXT NOT NULL,child_id TEXT NOT NULL,PRIMARY KEY(parent_id,child_id));
-  CREATE INDEX IF NOT EXISTS operation_parent_children ON operation_parents(child_id,parent_id);`);
  changeLogFor(db);
-}
-
-function ancestorsWithSlots(db:DatabaseSync,operationId:string,slot:string):Array<{id:string;slot:string}>{
- return db.prepare(`WITH RECURSIVE anc(id,slot_path) AS (
-  SELECT parent_id,? FROM operation_parents WHERE child_id=?
-  UNION ALL
-  SELECT p.parent_id,anc.id||':'||anc.slot_path FROM operation_parents p JOIN anc ON p.child_id=anc.id
- ) SELECT id,slot_path AS slot FROM anc`).all(`${operationId}:${slot}`,operationId).map(row=>({id:String(row.id),slot:String(row.slot)}));
-}
-
-function ancestorIds(db:DatabaseSync,operationId:string):string[]{
- return db.prepare(`WITH RECURSIVE anc(id) AS (
-  SELECT parent_id FROM operation_parents WHERE child_id=?
-  UNION
-  SELECT p.parent_id FROM operation_parents p JOIN anc ON p.child_id=anc.id
- ) SELECT id FROM anc`).all(operationId).map(row=>String(row.id));
 }
 
 export function linkOperation(store:Store,operationId:string,stepId:string,membership:OperationMembership={}){
  const db=store.db,slot=membership.generation?.slot??'',version=membership.generation?.version??'',optional=Number(membership.optional??false);
  const changedOps=new Set<string>();
+ const ancestors=ancestorIds(db,operationId);
  if(membership.generation){
-  const switched=db.prepare('UPDATE execution_operation_steps SET active=(generation=?) WHERE operation_id=? AND slot=? AND active!=(generation=?) RETURNING step_id,active,optional,generation').all(version,operationId,slot,version);
+  const switched=db.prepare('UPDATE jobs SET active=(generation=?) WHERE operation_id=? AND slot=? AND active!=(generation=?) RETURNING id').all(version,operationId,slot,version);
   if(switched.length){
    changedOps.add(operationId);
-   const parents=ancestorIds(db,operationId);
-   if(parents.length){
-    const propagate=db.prepare('UPDATE execution_operation_steps SET active=?,optional=?,generation=? WHERE operation_id=? AND step_id=?');
-    for(const row of switched){
-     for(const parentId of parents){
-      if(propagate.run(Number(row.active),Number(row.optional),String(row.generation),parentId,String(row.step_id)).changes)changedOps.add(parentId);
-     }
-    }
-   }
+   for(const anc of ancestors)changedOps.add(anc);
   }
  }
- const existed=Boolean(db.prepare('SELECT 1 FROM execution_operation_steps WHERE operation_id=? AND step_id=?').get(operationId,stepId));
- const result=db.prepare('INSERT INTO execution_operation_steps(operation_id,step_id,slot,generation,optional,active) VALUES(?,?,?,?,?,1) ON CONFLICT(operation_id,step_id) DO UPDATE SET slot=excluded.slot,generation=excluded.generation,optional=excluded.optional,active=1 WHERE slot!=excluded.slot OR generation!=excluded.generation OR optional!=excluded.optional OR active!=1').run(operationId,stepId,slot,version,optional);
- if(result.changes){
-  changedOps.add(operationId);
-  if(!existed){
-   const parents=ancestorsWithSlots(db,operationId,slot);
-   if(parents.length){
-    const insertParent=db.prepare('INSERT OR IGNORE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,?,?,1,?)');
-    for(const parent of parents){
-     if(insertParent.run(parent.id,stepId,parent.slot,version,optional).changes)changedOps.add(parent.id);
-    }
-   }
-  }else{
-   const parents=ancestorIds(db,operationId);
-   if(parents.length){
-    const updateParent=db.prepare('UPDATE execution_operation_steps SET active=1,optional=?,generation=? WHERE operation_id=? AND step_id=?');
-    for(const parentId of parents){
-     if(updateParent.run(optional,version,parentId,stepId).changes)changedOps.add(parentId);
-    }
-   }
+ const existing=db.prepare('SELECT operation_id,ancestors_json FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string}|undefined;
+ if(!existing)return;
+ const currentEntries=new Map<string,AncestorEntry>();
+ for(const entry of parseAncestors(existing.ancestors_json))currentEntries.set(entry.op,entry);
+ if(existing.operation_id===operationId){
+  for(const anc of ancestors)if(!currentEntries.has(anc))currentEntries.set(anc,{op:anc});
+  const changed=db.prepare('UPDATE jobs SET slot=?,generation=?,optional=?,active=1,ancestors_json=? WHERE id=?').run(slot,version,optional,JSON.stringify([...currentEntries.values()]),stepId).changes;
+  if(changed){
+   changedOps.add(operationId);
+   for(const anc of currentEntries.keys())changedOps.add(anc);
   }
+ }else{
+  const prev=currentEntries.get(operationId);
+  if(!prev||prev.opt!==optional){
+   currentEntries.set(operationId,{op:operationId,opt:optional});
+   changedOps.add(operationId);
+  }
+  for(const anc of ancestors){
+   if(!currentEntries.has(anc)){currentEntries.set(anc,{op:anc,opt:optional});changedOps.add(anc);}
+  }
+  if(changedOps.size)db.prepare('UPDATE jobs SET ancestors_json=? WHERE id=?').run(JSON.stringify([...currentEntries.values()]),stepId);
  }
  for(const opId of changedOps)publishOperationChangeDb(db,opId);
 }
 
 export function updateStepMembershipOptional(store:Store,operationId:string,stepId:string,optional:boolean){
  const db=store.db,flag=Number(optional);
- const changed=db.prepare('UPDATE execution_operation_steps SET optional=? WHERE operation_id=? AND step_id=? AND active=1 AND optional!=?').run(flag,operationId,stepId,flag).changes;
+ const changed=db.prepare('UPDATE jobs SET optional=? WHERE id=? AND active=1 AND optional!=?').run(flag,stepId,flag).changes;
  if(!changed)return;
  publishOperationChangeDb(db,operationId);
- const parents=ancestorIds(db,operationId);
- if(parents.length){
-  const updateParent=db.prepare('UPDATE execution_operation_steps SET optional=? WHERE operation_id=? AND step_id=? AND optional!=?');
-  for(const parentId of parents){
-   if(updateParent.run(flag,parentId,stepId,flag).changes)publishOperationChangeDb(db,parentId);
-  }
- }
+ const row=db.prepare('SELECT ancestors_json FROM jobs WHERE id=?').get(stepId) as {ancestors_json?:string}|undefined;
+ for(const anc of parseAncestors(row?.ancestors_json))publishOperationChangeDb(db,anc.op);
 }
 
-/** Durable parent attribution copies membership, never execution state. Later
- * child admission and generation changes propagate through linkOperation(). */
 export function linkOperationParent(store:Store,parentId:string,childId:string){
  const db=store.db;if(parentId===childId)throw Error('An operation cannot contain itself');
- if(db.prepare('WITH RECURSIVE descendants(id) AS (SELECT child_id FROM operation_parents WHERE parent_id=? UNION SELECT p.child_id FROM operation_parents p JOIN descendants d ON p.parent_id=d.id) SELECT 1 FROM descendants WHERE id=? LIMIT 1').get(childId,parentId))throw Error('Operation ancestry cycle');
- if(db.prepare('SELECT 1 FROM operation_parents WHERE parent_id=? AND child_id=?').get(parentId,childId))return;
- const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
- try{
-  db.prepare('INSERT INTO operation_parents VALUES(?,?)').run(parentId,childId);
-  const childRows=db.prepare('SELECT step_id,slot,generation,active,optional FROM execution_operation_steps WHERE operation_id=?').all(childId);
-  const changedOps=new Set<string>();
-  if(childRows.length){
-   const targets=[{id:parentId,prefix:''},...ancestorsWithSlots(db,parentId,'').map(a=>({id:a.id,prefix:a.slot}))];
-   const insert=db.prepare('INSERT OR IGNORE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,?,?,?,?)');
-   for(const row of childRows){
-    const childSlot=`${childId}:${String(row.slot)}`;
-    for(const target of targets){
-     const slot=target.prefix?`${target.prefix}${childSlot}`:childSlot;
-     if(insert.run(target.id,String(row.step_id),slot,String(row.generation),Number(row.active),Number(row.optional)).changes){
-      changedOps.add(target.id);
-     }
-    }
-   }
-  }
-  for(const opId of changedOps)publishOperationChangeDb(db,opId);
-  if(own)db.exec('COMMIT');
- }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
+ if(isDescendant(db,parentId,childId))throw Error('Operation ancestry cycle');
+ const map=parentsMapFor(db);
+ let parents=map.get(childId);
+ if(!parents){parents=new Set();map.set(childId,parents);}
+ if(parents.has(parentId))return;
+ parents.add(parentId);
+ const addedAncestors=[parentId,...ancestorIds(db,parentId)];
+ const rows=db.prepare("SELECT id,ancestors_json FROM jobs WHERE operation_id=? OR (ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?))").all(childId,childId) as {id:string;ancestors_json:string}[];
+ const changedOps=new Set<string>();
+ for(const row of rows){
+  const current=new Map<string,AncestorEntry>();
+  for(const entry of parseAncestors(row.ancestors_json))current.set(entry.op,entry);
+  let updated=false;
+  for(const anc of addedAncestors)if(!current.has(anc)){current.set(anc,{op:anc});updated=true;changedOps.add(anc);}
+  if(updated)db.prepare('UPDATE jobs SET ancestors_json=? WHERE id=?').run(JSON.stringify([...current.values()]),row.id);
+ }
+ for(const opId of changedOps)publishOperationChangeDb(db,opId);
+}
+
+export function hasOperationParent(store:Store,parentId:string,childId:string):boolean{
+ if(parentsMapFor(store.db).get(childId)?.has(parentId))return true;
+ return Boolean(store.db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?) LIMIT 1").get(childId,parentId));
+}
+
+export function removeOperationMembership(store:Store,operationId:string):number{
+ const db=store.db,map=parentsMapFor(db);
+ for(const parents of map.values())parents.delete(operationId);
+ let removed=Number(db.prepare('UPDATE jobs SET active=0 WHERE operation_id=? AND active=1').run(operationId).changes);
+ const children=db.prepare("SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)").all(operationId) as {id:string;ancestors_json:string}[];
+ for(const row of children){
+  const next=parseAncestors(row.ancestors_json).filter(entry=>entry.op!==operationId);
+  db.prepare('UPDATE jobs SET ancestors_json=? WHERE id=?').run(JSON.stringify(next),row.id);
+  removed++;
+ }
+ if(removed)publishOperationChangeDb(db,operationId);
+ return removed;
 }

@@ -5,7 +5,7 @@ import type {ServerResources} from '../server-resources.js';
 import type {ConfigurationPlatform} from '../plugins/configuration-platform.js';
 import type {ExecutionPlatform} from '../plugins/execution-platform.js';
 import type {SourcePipelineRuntime} from '../source-pipelines.js';
-import type {DelegatedQueryRuns} from '../delegated-query-runs.js';
+import type {QueryRuns} from '../query-runs.js';
 import type {MemoryPhasePipelinePlatform} from '../plugins/memory-phase-pipeline.js';
 import type {MemoryLifecycleServicePlatform} from '../plugins/memory-lifecycle-service.js';
 
@@ -28,7 +28,7 @@ export interface ServerLifecycleHookDependencies {
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly executionPlatform:ExecutionPlatform;
   readonly eventLoop:IntervalHistogram;
-  readonly queryRuns:DelegatedQueryRuns;
+  readonly queryRuns:QueryRuns;
   readonly memoryLifecycleService:Pick<MemoryLifecycleServicePlatform,'quiesce'>;
   readonly memoryPhasePipeline:Pick<MemoryPhasePipelinePlatform,'quiesce'>;
   readonly resources:ServerResources;

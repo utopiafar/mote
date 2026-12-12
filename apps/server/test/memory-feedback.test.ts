@@ -15,7 +15,6 @@ import {MemoryStore} from '../src/memory.js';
 import {MaterialMemoryWork} from '../src/material-memory-work.js';
 import {MemoryPipeline,type MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
-import {DelegationRuntime} from '../src/delegation-runtime.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
 import {reviewMemory} from '../src/memory-review.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
@@ -124,17 +123,16 @@ test('a restart preserves extraction and review phase checkpoints across an atom
  assert.deepEqual(f.counts(),{extraction:3,reviews:3,maxActiveModels:1},'the committed extraction and independent review are reused; only the new feedback child calls models');
 });
 
-test('opening an upgraded vault idempotently retires legacy drafts, feedback plans, and memory delegation rows without losing memory jobs',async t=>{
+test('opening an upgraded vault idempotently retires legacy drafts and feedback plans without losing memory jobs',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-upgrade-'));
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const sentinel='GENERATED_PRIVATE_LEGACY_DRAFT_SENTINEL_98765';
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store),engine=new ExecutionEngine(store),delegation=new DelegationRuntime(store,engine,{autoPump:false});
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store),engine=new ExecutionEngine(store);
  sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
  const record=await sources.upsert('generated',{externalId:'one',revision:'1',observedAt,title:'Generated',kind:'file',layer:'original',text:'Generated upgrade original.'});
  const initial=new MemoryPipeline({store,memories,executor:engine,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:'r1'})}});
  const job=initial.create({evidenceIds:[record.id]});
  await initial.close();
- // Seed legacy epoch-7 staging tables, triggers, blocked coordinators, semantic stop, and observer membership.
  store.db.exec(`
   CREATE TABLE memory_extraction_drafts(batch_id TEXT PRIMARY KEY REFERENCES memory_batches(id) ON DELETE CASCADE,input_hash TEXT NOT NULL,json TEXT NOT NULL,created_at INTEGER NOT NULL,shared INTEGER NOT NULL DEFAULT 0);
   CREATE INDEX memory_drafts_shared ON memory_extraction_drafts(input_hash) WHERE shared=1;
@@ -146,37 +144,17 @@ test('opening an upgraded vault idempotently retires legacy drafts, feedback pla
  `);
  store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
  assert.ok(readFileSync(join(directory,'mote.sqlite')).includes(sentinel),'legacy draft sentinel is present in SQLite pages before retirement');
- store.db.prepare('INSERT INTO delegation_works(id,json) VALUES(?,?)').run('legacy-plan',JSON.stringify({id:'legacy-plan',operationId:'legacy-plan',profileId:'memory.plan',goal:'legacy',status:'blocked',createdAt:observedAt,updatedAt:observedAt,revision:1,requestHash:'h',scope:{},allowedCapabilities:['memory.package'],evidenceRevision:0,units:[],events:[]}));
- store.db.prepare('INSERT INTO delegation_units(id,work_id,json) VALUES(?,?,?)').run('legacy-plan:unit:0','legacy-plan',JSON.stringify({id:'legacy-plan:unit:0',workId:'legacy-plan',stepId:'memory-package-status:'+job.id,capabilityId:'memory.package',capabilityVersion:'1',title:'legacy',goal:'legacy',input:{},status:'blocked',external:true}));
- store.db.prepare('INSERT INTO delegation_works(id,json) VALUES(?,?)').run('legacy-fb',JSON.stringify({id:'legacy-fb',operationId:'legacy-fb',profileId:'memory.feedback',goal:'legacy stop',status:'blocked',createdAt:observedAt,updatedAt:observedAt,revision:1,requestHash:'h2',scope:{},allowedCapabilities:['memory.feedback-stop'],evidenceRevision:0,units:[],events:[]}));
- store.db.prepare('INSERT INTO delegation_units(id,work_id,json) VALUES(?,?,?)').run('legacy-fb:unit:stop','legacy-fb',JSON.stringify({id:'legacy-fb:unit:stop',workId:'legacy-fb',stepId:'legacy-fb:unit:stop',capabilityId:'memory.feedback-stop',capabilityVersion:'1',title:'stop',goal:'stop',input:{reason:'outside'},status:'blocked',external:true}));
- const now=Date.now(),observerId='memory-package-status:'+job.id,coordId='legacy-plan:coordinator:1',stopStepId='legacy-fb:unit:stop';
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'memory.package-status','waiting',?,0,0,?,?)").run(observerId,'memory:'+job.id,'memory.package-status',JSON.stringify({jobId:job.id,workId:'legacy-plan',unitId:'legacy-plan:unit:0'}),now,now);
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'delegation.coordinator','blocked',?,1,0,?,?)").run(coordId,'legacy-plan','delegation.coordinator.memory.plan',JSON.stringify({workId:'legacy-plan',revision:1}),now,now);
- store.db.prepare("INSERT INTO execution_steps(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'delegation.unit','blocked',?,0,0,?,?)").run(stopStepId,'legacy-fb','delegation.unit.memory.feedback-stop',JSON.stringify({unitId:stopStepId}),now,now);
- // Attach the observer step to both the real Memory job operation and the legacy parent operation.
- store.db.prepare("INSERT OR REPLACE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,NULL,NULL,1,0)").run('memory:'+job.id,observerId);
- store.db.prepare("INSERT OR REPLACE INTO execution_operation_steps(operation_id,step_id,slot,generation,active,optional) VALUES(?,?,NULL,NULL,1,0)").run('legacy-plan',observerId);
+ const now=Date.now(),observerId='memory-package-status:'+job.id;
+ store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,state,input,attempts,available_at,created_at,updated_at) VALUES(?,?,?,'memory.package-status','waiting',?,0,0,?,?)").run(observerId,'memory:'+job.id,'memory.package-status',JSON.stringify({jobId:job.id}),now,now);
  const upgraded=new MemoryPipeline({store,memories,executor:engine,models:{configured:()=>true,model:()=> 'generated'},phases:{query:async()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:'r2'})}});
- t.after(async()=>{await upgraded.close();await delegation.close();await engine.close();store.close();});
+ t.after(async()=>{await upgraded.close();await engine.close();store.close();});
  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('memory_extraction_drafts','memory_feedback_plans','memory_drafts_shared','memory_feedback_jobs','memory_draft_batch_terminal')").get(),undefined);
  assert.equal(Number((store.db.prepare('PRAGMA secure_delete').get() as {secure_delete?:number}).secure_delete),0,'secure_delete is restored after retirement');
  store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
  assert.equal(readFileSync(join(directory,'mote.sqlite')).includes(sentinel),false,'secure_delete zeroes retired private draft pages on disk');
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-plan')!.json)).status,'cancelled');
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-plan:unit:0')!.json)).status,'cancelled');
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-fb')!.json)).status,'failed','semantic feedback stops retain a terminal non-cancelled parent so delegation.tick preserves the stop step');
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-fb:unit:stop')!.json)).status,'blocked','intentional semantic feedback stops keep their blocked record');
  assert.equal(engine.get(observerId)?.state,'cancelled');
- assert.equal(engine.get(coordId)?.state,'cancelled');
- assert.equal(engine.get(stopStepId)?.state,'blocked');
- await delegation.tick();
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_works WHERE id=?').get('legacy-fb')!.json)).status,'failed');
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM delegation_units WHERE id=?').get('legacy-fb:unit:stop')!.json)).status,'blocked');
- assert.equal(engine.get(stopStepId)?.state,'blocked','subsequent delegation.tick preserves the blocked semantic stop step');
- assert.equal(store.db.prepare('SELECT active FROM execution_operation_steps WHERE operation_id=? AND step_id=?').get('memory:'+job.id,observerId)?.active,0,'observer membership is deactivated on the surviving real Memory job operation');
- assert.equal(store.db.prepare('SELECT active FROM execution_operation_steps WHERE operation_id=? AND step_id=?').get('legacy-plan',observerId)?.active,1,'legacy parent history membership is preserved');
- assert.equal(upgraded.get(job.id).status,'queued','retiring legacy delegation state never cancels or deletes real memory jobs');
+ assert.equal(store.db.prepare('SELECT active FROM jobs WHERE id=?').get(observerId)?.active,0,'observer membership is deactivated on the surviving real Memory job operation');
+ assert.equal(upgraded.get(job.id).status,'queued','retiring legacy state never cancels or deletes real memory jobs');
  const completed=await upgraded.run(job.id);
  assert.equal(completed.status,'completed');
  assert.equal(new Operations(store).detail('memory:'+job.id).operation.state,'succeeded','retired observer steps never mark a completed Memory job operation as cancelled');

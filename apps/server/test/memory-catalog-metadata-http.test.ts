@@ -86,7 +86,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
  assert.equal(done.completedBatches,0);assert.equal(done.memoryIds.length,0);assert.deepEqual(done.batches[0].evidenceRanges,[ranges[0]]);
  assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
  if(!['unchanged','unread-body'].includes(mutation)){
-  const step=node.store.db.prepare("SELECT state,error,attempts FROM execution_steps WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id)!;
+  const step=node.store.db.prepare("SELECT state,error,attempts FROM jobs WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id)!;
   assert.equal(step.error,'context_evidence_restricted');assert.equal(step.attempts,1);
  }
 });

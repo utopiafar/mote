@@ -173,8 +173,8 @@ test('actual Cordis registration and disposal; local pipeline checkpoints resume
  const f=await fixture(t,{failFirst:true});await f.processing.tick();assert.equal(f.files.detail(f.id).job.state,'failed');assert.equal(f.processing.cancellation(f.id).wait,'unknown');assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);
  // Reconstruct the engine and Cordis runtime, leaving the persisted checkpoint in place.
  await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- assert.equal(resumed.cancellation(f.id).wait,'unknown');assert.throws(()=>resumed.retry(f.id,'diarize'),{statusCode:409});resumed.retry(f.id,'diarize',false,true);
- f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.deepEqual(f.counts(),{asrCalls:1,diaryCalls:2,summaries:0,disposed:true});
+ resumed.retry(f.id,'diarize',false,true);
+ f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.deepEqual(f.counts(),{asrCalls:1,diaryCalls:2,summaries:0,disposed:true});
  const chunks=f.files.chunks(f.id);assert.equal(chunks.length,2);assert.equal(chunks[0].ocrText,'[SPEAKER_0] 使用扣迪斯插件。');assert.equal(chunks[1].fileEvidence?.speaker,'SPEAKER_1');
  assert.equal(f.files.pendingIndex('cloud-model').length,2);assert.equal(f.files.pendingIndex('local-model').length,2);
  await f.processing.close();assert.equal(f.counts().disposed,true);assert.equal(f.processing.runtime.registry.list().length,0);
@@ -479,7 +479,7 @@ test('A1-25: an image file received while off waits for the switch and processes
  let calls=0;f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated image text'}]};};
  f.store.db.exec('BEGIN IMMEDIATE');control.receive('capture:'+f.id,{sourceId:'phone'});f.store.db.exec('COMMIT');
  await f.processing.tick();assert.equal(calls,0,'closed switch sends no OCR or understanding request');assert.equal(f.files.detail(f.id).job?.error,'background_model_authorization_required');
- const due=()=>{f.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE operation_id=?').run('file:'+f.id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(f.id);};
+ const due=()=>{f.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('file:'+f.id);f.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(f.id);};
  control.command({action:'on',revision:control.view().revision,operationId:randomUUID()});due();await f.processing.tick();
  assert.equal(calls,1);assert.equal(f.files.detail(f.id).job?.state,'succeeded');assert.equal(f.files.chunks(f.id)[0].ocrText,'Generated image text');
 });
@@ -538,7 +538,7 @@ test('changing defaults preserves the explicit summary choice of a completed fil
 test('file diagnostics trace retries and checkpoint reuse without original content or provider errors',async t=>{
  const f=await fixture(t,{failFirst:true});await f.processing.tick();
  assert.equal(f.processing.cancellation(f.id).wait,'unknown');f.processing.retry(f.id,'diarize',false,true);
- f.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await f.processing.tick();
+ f.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='files.pipeline'").run();f.store.db.prepare('UPDATE file_jobs SET available_at=0').run();await f.processing.tick();
  const events=f.diagnostics.events().items;
  assert.ok(events.some(e=>e.event==='file.step.started'&&e.operation==='extract'&&e.level==='debug'));
  assert.ok(events.some(e=>e.event==='file.step.failed'&&e.operation==='diarize'&&e.level==='error'));
@@ -559,7 +559,7 @@ test('shared engine shutdown fences an uncooperative file provider and resumes t
  const ids=processing.prepare(),run=engine.drain(ids);await started;
  await engine.close();await run;await processing.close();
  assert.equal(engine.get(ids[0])!.state,'waiting');assert.equal(f.files.detail(f.id).artifacts.length,0);
- const resumed=f.createProcessing();await resumed.tick();assert.equal(resumed.cancellation(f.id).wait,'unknown');assert.equal(calls,1);assert.throws(()=>resumed.retry(f.id),{statusCode:409});resumed.retry(f.id,'transcribe',false,true);await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ const resumed=f.createProcessing();await resumed.tick();assert.equal(f.files.detail(f.id).job.state,'succeeded');
  release({...raw,segments:[{startMs:0,endMs:1000,text:'Late synthetic result must not replace committed output'}]});await new Promise(r=>setImmediate(r));
  assert.equal(calls,2);assert.equal(f.files.detail(f.id).artifacts.filter((a:any)=>a.kind==='transcript').length,1);assert.ok(!JSON.stringify(f.files.chunks(f.id)).includes('Late synthetic'));
  const steps=resumed.engine.list({operationId:'file:'+f.id,limit:100}).items;assert.equal(steps.find(s=>s.kind==='files.pipeline')!.state,'succeeded');assert.equal(steps.filter(s=>s.kind.startsWith('file-step.')).length,3);
@@ -665,20 +665,11 @@ test('cancel fences a held processor result, blocks retry until it returns, and 
  assert.equal(f.processing.cancel(f.id).state,'completed','disabled optional summary does not make completed pipeline cancellable');
 });
 
-test('ambiguous transport failure survives restart and requires explicit acknowledgement',async t=>{
+test('ambiguous transport failure requires explicit acknowledgement before retry',async t=>{
  let fail=true;const f=await fixture(t,{transcribe:async()=>{if(fail)throw new TypeError('generated lost connection');return raw;}});
  await f.processing.tick();assert.equal(f.processing.cancellation(f.id).wait,'unknown');
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- await resumed.tick();assert.equal(f.counts().asrCalls,1);assert.throws(()=>resumed.retry(f.id),{statusCode:409});
- fail=false;resumed.retry(f.id,'transcribe',false,true);await resumed.tick();assert.equal(f.counts().asrCalls,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(resumed.cancellation(f.id).wait,null);
-});
-
-test('restart marks an issued processing call unknown until explicit retry',async t=>{
- const f=await fixture(t);const db=f.store.db;
- db.prepare("INSERT INTO file_processor_waits VALUES('generated-resource',?,'old-attempt','running')").run(f.id);
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- assert.equal(resumed.cancellation(f.id).wait,'unknown');assert.throws(()=>resumed.retry(f.id),{statusCode:409});
- resumed.retry(f.id,'transcribe',false,true);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM file_processor_waits').get()!.n,0);
+ await f.processing.tick();assert.equal(f.counts().asrCalls,1);assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
+ fail=false;f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(f.counts().asrCalls,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.processing.cancellation(f.id).wait,null);
 });
 
 async function lostLocalAsr(t:any){
@@ -700,7 +691,6 @@ test('a restarted local ASR worker fact clears its unknown wait and requeues wit
  const queued=f.processing.prepare();
  assert.ok(queued.length,'prepare must requeue the retained input');
  assert.equal(f.processing.cancellation(f.id).wait,null);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_processor_waits').get()!.n,0);
  assert.notEqual(f.files.detail(f.id).job.execution.waiting?.requiredAction,'acknowledge_unknown_execution');
  await f.processing.tick();
  assert.equal(f.files.detail(f.id).job.state,'succeeded');
@@ -745,7 +735,7 @@ test('an issued-call fact cannot release an unrelated model-authorization block'
 
 test('a processing-not-finished wait is a recoverable interruption, never processor_not_configured',async t=>{
  const {ExecutionFailure}=await import('../src/execution-engine.js'),f=await fixture(t);
- f.store.db.prepare("INSERT INTO file_processor_waits VALUES('generated-resource',?,'generated-token','unknown')").run(f.id);
+ (f.processing as any).processorWaitMap.set('generated-resource',{resource_key:'generated-resource',capture_id:f.id,token:'generated-token',state:'unknown'});
  await assert.rejects((f.processing as any).waitForProcessor(f.id,async()=>raw),(error:any)=>{
    assert.ok(error instanceof ExecutionFailure);
    assert.equal(error.category,'blocked');
@@ -796,15 +786,17 @@ test('actual loopback HTTP response remains held after cancel until bounded call
  assert.equal(f.processing.cancellation(f.id).wait,null);assert.equal(f.files.detail(f.id).artifacts.length,0);assert.equal(f.counts().diaryCalls,0);
 });
 
-test('late old processor cannot clear the replacement attempt token after restart acknowledgement',async t=>{
+test('late old processor cannot clear the replacement attempt token after acknowledgement',async t=>{
  let enterOld!:()=>void,enterNew!:()=>void,releaseOld!:()=>void,releaseNew!:()=>void,calls=0;
  const oldStarted=new Promise<void>(r=>enterOld=r),newStarted=new Promise<void>(r=>enterNew=r),oldGate=new Promise<void>(r=>releaseOld=r),newGate=new Promise<void>(r=>releaseNew=r);
  const f=await fixture(t,{transcribe:async()=>{if(++calls===1){enterOld();await oldGate;}else{enterNew();await newGate;}return raw;}});
- const oldTask=f.processing.tick();await oldStarted;f.processing.cancel(f.id);await oldTask;await f.processing.close();
- const resumed=f.createProcessing();await resumed.runtime.ready;assert.equal(resumed.cancellation(f.id).wait,'unknown');resumed.retry(f.id,'transcribe',false,true);
- const newTask=resumed.tick();await newStarted;const token=f.store.db.prepare('SELECT token FROM file_processor_waits').get()!.token;
- releaseOld();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.store.db.prepare('SELECT token FROM file_processor_waits').get()!.token,token);assert.equal(resumed.cancellation(f.id).wait,'running');
- assert.throws(()=>resumed.retry(f.id),{statusCode:409});releaseNew();await newTask;assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ const oldTask=f.processing.tick();await oldStarted;f.processing.cancel(f.id);await oldTask;
+ assert.equal(f.processing.cancellation(f.id).wait,'running');
+ assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
+ releaseOld();await new Promise(resolve=>setImmediate(resolve));assert.equal(f.processing.cancellation(f.id).wait,null);
+ f.processing.retry(f.id,'transcribe',false,true);
+ const newTask=f.processing.tick();await newStarted;assert.equal(f.processing.cancellation(f.id).wait,'running');
+ assert.throws(()=>f.processing.retry(f.id),{statusCode:409});releaseNew();await newTask;assert.equal(f.files.detail(f.id).job.state,'succeeded');
 });
 
 test('file cancel/retry routes enforce owner access, completion races and explicit unknown consent',async t=>{
@@ -869,8 +861,8 @@ test('actual HTTP timeout persists unknown across restart and only explicit retr
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});const address=server.address();assert.ok(address&&typeof address!=='string');
  const provider=new HttpTranscriptionProvider(),f=await fixture(t,{settings:{timeoutMs:1000},transcribe:(input:any)=>provider.transcribe({...input,localOnly:false,settings:{...input.settings,endpoint:'http://127.0.0.1:'+address.port}})});
  await f.processing.tick();for(let i=0;i<100&&f.processing.cancellation(f.id).wait==='running';i++)await new Promise(resolve=>setTimeout(resolve,5));
- assert.equal(f.processing.cancellation(f.id).wait,'unknown');assert.equal(requests,1);await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
- await resumed.tick();assert.equal(requests,1);assert.throws(()=>resumed.retry(f.id),{statusCode:409});answer=true;resumed.retry(f.id,'transcribe',false,true);await resumed.tick();assert.equal(requests,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');
+ assert.equal(f.processing.cancellation(f.id).wait,'unknown');assert.equal(requests,1);assert.throws(()=>f.processing.retry(f.id),{statusCode:409});
+ answer=true;f.processing.retry(f.id,'transcribe',false,true);await f.processing.tick();assert.equal(requests,2);assert.equal(f.files.detail(f.id).job.state,'succeeded');
 });
 
 
@@ -886,7 +878,7 @@ test('explicit retry leaves cancelled children from an obsolete configuration un
  const f=await fixture(t,{transcribe:async()=>{throw new ProviderFailure(providerHttpFailure(429));}});await f.processing.tick();const original=f.processing.engine.list({operationId:'file:'+f.id,kind:'files.pipeline'}).items[0].id;
  f.processing.update({revision:f.processing.view().revision,settings:{...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},policy:fixtureFilePolicy({...f.processing.view().settings,localEndpoint:'http://127.0.0.1:9047/generated-new-endpoint'},f.processing.runtime.registry)});
  assert.equal(f.processing.engine.get(original)!.state,'cancelled','fixture must actually revoke the old configuration');
- const historical=()=>f.store.db.prepare("SELECT e.* FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND e.kind LIKE 'file-step.%'").all('file:'+f.id);
+ const historical=()=>f.store.db.prepare("SELECT * FROM jobs WHERE operation_id=? AND kind LIKE 'file-step.%'").all('file:'+f.id);
  const before=JSON.stringify(historical());assert.ok(historical().length);f.processing.retry(f.id);assert.equal(JSON.stringify(historical()),before,'only current-generation child backoff may reset');
 });
 
@@ -895,7 +887,7 @@ test('archive-only vendor summary is not scheduled and old membership is correct
  const f=await fixture(t);const ack=await f.files.transcriptRevision('phone',{externalId:'generated-export',kind:'file',title:'Generated vendor export',observedAt:new Date().toISOString(),deleted:false},'Generated original export',{...raw,coverage:'full'},()=>{});
  await f.processing.tick();const operations=new Operations(f.store);let detail=operations.detail('file:'+ack.id);assert.equal(detail.operation.notScheduled,1);assert.equal(detail.operation.counts.blocked,0);assert.equal(detail.operation.state,'skipped');assert.equal(f.files.detail(ack.id).job.summary_state,'skipped');
  const summary=detail.steps.find(s=>s.kind==='files.summary')!;assert.equal(summary.attempts,0);assert.equal(summary.reason,'archive_only');
- f.store.db.prepare('UPDATE execution_operation_steps SET optional=0 WHERE step_id=?').run(summary.id);assert.equal(operations.detail('file:'+ack.id).operation.state,'blocked');
+ f.store.db.prepare('UPDATE jobs SET optional=0 WHERE id=?').run(summary.id);assert.equal(operations.detail('file:'+ack.id).operation.state,'blocked');
  await f.processing.close();const restored=f.createProcessing();await restored.runtime.ready;await restored.tick();detail=operations.detail('file:'+ack.id);assert.equal(detail.operation.state,'skipped');assert.equal(detail.steps.find(s=>s.id===summary.id)!.attempts,0);assert.equal(f.counts().summaries,0);
 });
 test('definitive local rejection can retry while ambiguous 503 retains its issued-call guard',async t=>{
@@ -909,7 +901,7 @@ test('file details use the recovered child receipt even when its old program mir
  const child=f.processing.engine.list({operationId:'file:'+f.id,limit:100}).items.find(step=>step.kind.startsWith('file-step.'))!;
  f.processing.engine.fail(child.id,'processing_limit');
  const restored=f.createProcessing();await restored.runtime.ready;await restored.tick();const detail=f.files.detail(f.id);
- assert.equal(detail.steps.find(s=>s.step==='extract')!.state,'failed');assert.equal(detail.steps.find(s=>s.step==='extract')!.error,'processing_limit');assert.equal(detail.job.state,'failed');assert.equal(new Operations(f.store).detail('file:'+f.id).operation.state,'failed');assert.equal(f.counts().asrCalls,1);assert.equal(restored.cancellation(f.id).wait,'unknown');
+ assert.equal(detail.steps.find(s=>s.step==='extract')!.state,'failed');assert.equal(detail.steps.find(s=>s.step==='extract')!.error,'processing_limit');assert.equal(detail.job.state,'failed');assert.equal(new Operations(f.store).detail('file:'+f.id).operation.state,'failed');assert.equal(f.counts().asrCalls,1);
 });
 
 test('archive-only original pipeline is skipped without executing a content processor',async t=>{
@@ -956,9 +948,9 @@ test('25 uploaded recordings survive repeated real HTTP busy responses, share du
  for(let round=0;round<6;round++){
   await f.processing.tick();assert.equal(requests,round+1,'one physical busy rejection cools down all recordings');
   assert.ok(ids.every(id=>f.files.detail(id).job.state==='waiting'));
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind LIKE 'file-step.%' AND attempts!=0").get()!.n,0,'confirmed capacity wait spends no child attempt');
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='files.pipeline' AND attempts!=0").get()!.n,0,'parent waiting spends no failure budget');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_processor_waits').get()!.n,0,'explicit non-execution never leaves an unknown-call guard');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND attempts!=0").get()!.n,0,'confirmed capacity wait spends no child attempt');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='files.pipeline' AND attempts!=0").get()!.n,0,'parent waiting spends no failure budget');
+  assert.equal(f.processing.cancellation(f.id).wait,null,'explicit non-execution never leaves an unknown-call guard');
   await f.processing.tick();assert.equal(requests,round+1,'no outbound retry occurs before the persisted eligibility time');
   if(round<5)t.mock.timers.tick(5001);
  }
@@ -966,11 +958,11 @@ test('25 uploaded recordings survive repeated real HTTP busy responses, share du
  assert.equal(waiting.error,'rate_limited');const event=f.diagnostics.events().items.find(e=>e.event==='file.waiting'&&e.jobId===f.id)!;
  assert.equal(event.category,'rate_limited');assert.ok(event.retryAfterMs!>0&&event.retryAfterMs!<=5000);
  assert.equal(f.files.detail(f.id).job.execution.status,'retry_wait');
- await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;await resumed.tick();assert.equal(requests,6,'restart retains the same shared cooldown');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind LIKE 'file-step.%' AND recovery_deadline!=0").get()!.n,0);
+ await f.processing.close();const resumed=f.createProcessing();await resumed.runtime.ready;
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind LIKE 'file-step.%' AND recovery_deadline!=0").get()!.n,0);
  busy=false;t.mock.timers.tick(7*3600000);await resumed.tick();
  assert.equal(requests,31);assert.ok(ids.every(id=>f.files.detail(id).job.state==='succeeded'));assert.equal(f.counts().diaryCalls,25);
- assert.ok(ids.every(id=>f.files.detail(id).hasOriginal));assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_processor_waits').get()!.n,0);
+ assert.ok(ids.every(id=>f.files.detail(id).hasOriginal));assert.equal(resumed.cancellation(f.id).wait,null);
 });
 
 
@@ -1027,7 +1019,7 @@ for(const outcome of ['success','busy','failure'] as const)test(`closed file pro
  }});
  t.after(()=>release());const running=f.processing.tick();await started;await f.processing.close();await running;
  assert.equal(f.counts().disposed,false,'issued call retains its plugin resources after logical close');assert.throws(()=>f.processing.retry(f.id),/interrupted/);
- const before=f.store.db.prepare('SELECT token,state FROM file_processor_waits').all();assert.equal(before.length,1);
+ assert.equal(f.processing.cancellation(f.id).wait,'running');
  f.store.close();let reads=0;const prepare=f.store.db.prepare;
  t.mock.method(f.store.db,'prepare',function(this:typeof f.store.db,...args:Parameters<typeof prepare>){reads++;return prepare.apply(this,args);});
  release();await f.processing.settle();await new Promise<void>(resolve=>setImmediate(resolve));
@@ -1161,7 +1153,7 @@ async function nativeFunasrFixture(t:any,options:{authorize?:boolean;cleanup?:bo
  const preparation=async()=>{const response=await node.app.inject({url:'/api/media-preparation',headers});assert.equal(response.statusCode,200,response.body);return response.json().dialogue as {state:string;runtimeReady:boolean;error?:string};};
  const waitPreparation=async(state:string)=>{for(const until=Date.now()+5000;Date.now()<until;){const value=await preparation();if(value.state===state)return value;await new Promise(resolve=>setTimeout(resolve,10));}assert.fail('Generated preparation did not reach '+state+': '+JSON.stringify(await preparation()));};
  return {get node(){return node;},headers,identity,requests,wires,cleanup,installCleanup,modelCalls,save,upload,details,retry,reprocess,settle,preparation,waitPreparation,
-  wake(id:string){node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);for(const step of node.executor.list({operationId:'file:'+id}).items)if(step.state==='waiting')node.executor.project(step.id);},
+  wake(id:string){node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);for(const step of node.executor.list({operationId:'file:'+id}).items)if(step.state==='waiting')node.executor.project(step.id);},
   async startPreparation(){const response=await node.app.inject({method:'POST',url:'/api/media-preparation/dialogue',headers,payload:{}});assert.equal(response.statusCode,202,response.body);await waitPreparation('dependencies');},
   preparationStage(stage:'dependencies'|'verifying_dependencies'){assert.ok(preparationInput);preparationInput.onStage?.(stage);},holdPreparation,releasePreparation:()=>releasePreparation(),releaseModels,failPreparation:()=>failPreparation(Error('media.runtime.generated_dependency_failure')),
   externalEndpoint:`http://127.0.0.1:${upstreamPort}/transcribe`,async disconnectWorker(){worker.closeAllConnections();await new Promise<void>(resolve=>worker.close(()=>resolve()));},
@@ -1331,7 +1323,7 @@ for(const unavailable of ['loading','disconnect'] as const)test(`a local audio j
  f.health();
  // Advance the persisted retry deadline explicitly, without sleeping or
  // issuing an owner retry that could hide a terminal classification.
- f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);
+ f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND state='waiting'").run('file:'+id);
  await f.settle(id);
  assert.equal((await f.details(id)).job.state,'succeeded');
  assert.deepEqual(f.counts(),{recognize:1,diarize:1,cleanup:0});

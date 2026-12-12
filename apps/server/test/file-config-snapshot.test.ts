@@ -65,7 +65,7 @@ test('current fingerprint work reuses an exact extraction after reconstruction',
  const f=await fixture(t),running=f.processing.tick();await f.started;f.finish();await running;await f.processing.tick();
  const original=f.files.chunks(f.id)[0].id,revision=f.processing.configuration(f.id,'pipeline').fingerprint;
  // The durable wrapper can be reconstructed, but its exact extraction dependencies remain pinned.
- f.store.db.prepare("DELETE FROM execution_steps WHERE operation_id=?").run('file:'+f.id);
+ f.store.db.prepare("DELETE FROM jobs WHERE operation_id=?").run('file:'+f.id);
  f.store.db.prepare("UPDATE file_jobs SET state='waiting',summary_state='waiting',attempts=0,available_at=0 WHERE capture_id=?").run(f.id);
  const legacy=f.processing.engine.enqueue('file:'+f.id,'files.pipeline',{captureId:f.id,revision});
  await f.restart();
@@ -79,7 +79,7 @@ test('legacy fingerprints without declared dependencies require fresh extraction
  const settings=f.processing.currentSettings(),processor=f.processing.runtime.registry.get('audio.http');
  const legacyKey=[f.files.detail(f.id).sha256,processor.id,processor.version,settings.endpoint,settings.imageEndpoint,{}];
  f.store.db.prepare("UPDATE file_steps SET fingerprint=? WHERE capture_id=? AND step='extract'").run(sha256(JSON.stringify(legacyKey)),f.id);
- f.store.db.prepare("DELETE FROM execution_steps WHERE operation_id=?").run('file:'+f.id);
+ f.store.db.prepare("DELETE FROM jobs WHERE operation_id=?").run('file:'+f.id);
  f.store.db.prepare("UPDATE file_jobs SET state='waiting',summary_state='waiting',attempts=0,available_at=0 WHERE capture_id=?").run(f.id);
  await f.restart();await f.processing.tick();
  assert.equal(f.files.detail(f.id).job.state,'succeeded');assert.equal(f.calls.length,2,'old keys do not prove the new dependency contract');

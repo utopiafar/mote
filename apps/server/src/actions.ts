@@ -383,19 +383,19 @@ export class Actions {
       const valid=this.validJob(String(row.key));if(valid)currentJobs.add(String(row.key));
       const status=valid?String(row.status):'stale';counts.set(status,(counts.get(status)??0)+1);
     }
-    const failure=this.store.db.prepare(`SELECT j.key,e.error,e.available_at FROM execution_steps e
+    const failure=this.store.db.prepare(`SELECT j.key,e.error,e.available_at FROM jobs e
       JOIN action_jobs j ON j.key=json_extract(e.input,'$.jobKey')
       WHERE e.kind='actions.extract' AND e.state IN ('failed','blocked') AND e.error IS NOT NULL
       ORDER BY e.updated_at DESC`).all().find(row=>currentJobs.has(String(row.key)));
     return {configured:this.configured(),running:!!this.running,jobs:[...counts].sort(([a],[b])=>a.localeCompare(b)).map(([status,count])=>({status,count})),error:failure?moteText("日程分析未完成。重试失败批次。"):null,...(failure?{errorCode:String(failure.error),availableAt:Number(failure.available_at)}:{})};
   }
-  retry(){for(const row of this.store.db.prepare("SELECT id FROM execution_steps WHERE kind='actions.extract' AND state IN ('failed','blocked','stale','cancelled')").all())this.engine.retry(String(row.id),true);}
+  retry(){for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind='actions.extract' AND state IN ('failed','blocked','stale','cancelled')").all())this.engine.retry(String(row.id),true);}
   tick(){if(this.closed||this.running||!this.settings().enabled)return this.running??Promise.resolve();this.running=this.execute().finally(()=>{this.running=undefined;});return this.running;}
   private async execute(){
     this.discover();if(!this.configured())return;
-    for(const row of this.store.db.prepare("SELECT key,status,attempts FROM action_jobs WHERE NOT EXISTS(SELECT 1 FROM execution_steps WHERE id='actions:'||action_jobs.key) ORDER BY rowid LIMIT 200").all())this.admit(String(row.key),String(row.status),Number(row.attempts));
-    for(const row of this.store.db.prepare("SELECT id,error FROM execution_steps WHERE kind='actions.extract' AND state='blocked' AND error IN ('actions_disabled','actions_closed','model_not_configured')").all())this.engine.retry(String(row.id),false);
-    const ids=this.store.db.prepare("SELECT id FROM execution_steps WHERE kind='actions.extract' AND state IN ('waiting','running') ORDER BY rowid LIMIT 200").all().map(row=>String(row.id));await this.engine.drain(ids);
+    for(const row of this.store.db.prepare("SELECT key,status,attempts FROM action_jobs WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE id='actions:'||action_jobs.key) ORDER BY rowid LIMIT 200").all())this.admit(String(row.key),String(row.status),Number(row.attempts));
+    for(const row of this.store.db.prepare("SELECT id,error FROM jobs WHERE kind='actions.extract' AND state='blocked' AND error IN ('actions_disabled','actions_closed','model_not_configured')").all())this.engine.retry(String(row.id),false);
+    const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind='actions.extract' AND state IN ('waiting','running') ORDER BY rowid LIMIT 200").all().map(row=>String(row.id));await this.engine.drain(ids);
   }
   private async analyze(job:Job,step:ExecutionStep,signal:AbortSignal):Promise<()=>void>{
     const valid=[job],settings=this.settings();

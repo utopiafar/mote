@@ -2,22 +2,18 @@ import {historyEvidenceDependencies} from '../conversation-lineage.js';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
 import type {ConversationSettings,QueryResult} from '@mote/shared';
-import {formatEvidenceRef} from '@mote/shared';
-import {DelegationRuntime,type DelegationWork} from '../delegation-runtime.js';
-import {DelegatedQueryRuns} from '../delegated-query-runs.js';
+import {QueryRuns,type QueryWork} from '../query-runs.js';
 import type {RunDeadline} from '../run-execution.js';
-import {StoreError,sha256} from '../evidence-store.js';
+import {StoreError,sha256,type EvidenceStore as Store} from '../evidence-store.js';
 import {ExecutionFailure,type ExecutionEngine} from '../execution-engine.js';
 import type {ExecutionSettings} from '../execution-settings.js';
 import type {EvidenceReader} from '../evidence-reader.js';
-import {EvidenceExposurePolicy} from '../evidence-exposure.js';
 import type {SourceContextStore} from '../source-context.js';
 import type {FileStore} from '../files.js';
 import type {ConversationRepository} from './central-contracts.js';
 import type {WorkingMemory} from '../working-memory.js';
 import {freezeSemanticContextTime,type LifecycleSettings} from '../memory-lifecycle.js';
 import type {createModelEvidenceAuthority} from '../model-evidence-authority.js';
-import {contextFailure} from '../model-evidence-authority.js';
 import type {ModelSettingsStore} from '../model-settings.js';
 import type {BackgroundModelAuthorization} from '../background-model-authorization.js';
 import {agentModelConnection,type ModelAuthorizationHost} from '../model-authorization-host.js';
@@ -30,7 +26,6 @@ import {ConversationQueue,conversationQueryInput} from '../conversation-queue.js
 import type {QueryScope} from '../query-scope.js';
 import {assertSourceContextDependencies} from '../source-context-lineage.js';
 import {safeError,type ServerDiagnostics} from '../diagnostics.js';
-import {failureContext} from '../execution-failures.js';
 import type {QueryRuntime} from './query-runtime.js';
 import {moteText} from '../i18n.js';
 import type {UsageLedger} from '../usage.js';
@@ -41,12 +36,12 @@ import {acceptedConversationAmendments,createConversationSteering} from '../conv
 import type {AssistantTaskSteering} from '../assistant-task-steering.js';
 import type {ConversationMemory} from '../conversation-memory.js';
 
-/** The query-runs owner keeps the durable delegation journal and the replayable Ask receipts
+/** The query-runs owner keeps the direct in-process Ask runner and receipts
  * that the admitted query runtime prepares and commits. */
-export type QueryRunsPort=Pick<DelegatedQueryRuns,'list'|'get'|'start'|'cancel'|'perform'> & {quiesce():void;interrupt():void};
+export type QueryRunsPort=Pick<QueryRuns,'list'|'get'|'start'|'cancel'|'perform'> & {quiesce():void;interrupt():void};
 
 export interface QueryRunDependencies {
-  readonly store:ConstructorParameters<typeof DelegationRuntime>[0];
+  readonly store:Store;
   readonly executor:ExecutionEngine;
   readonly diagnostics:Pick<ServerDiagnostics,'record'>;
   readonly runtimeSettings:Pick<ExecutionSettings,'execution'>;
@@ -75,13 +70,12 @@ export interface QueryRunDependencies {
   readonly taskSteering?:Pick<AssistantTaskSteering,'candidates'|'explicitReference'|'apply'|'cancel'>;
 }
 
-interface Generation {readonly runtime:DelegationRuntime;readonly runs:DelegatedQueryRuns;readonly queue:ConversationQueue}
+interface Generation {readonly runs:QueryRuns;readonly queue:ConversationQueue}
 
 export interface QueryRunsPlatform extends Omit<PluginLifecycle,'start'> {
   /** Stable facade; a later activation services the same routes and port. */
   readonly port:QueryRunsPort;
-  readonly delegation:DelegationRuntime;
-  readonly queryRuns:DelegatedQueryRuns;
+  readonly queryRuns:QueryRuns;
   readonly conversationQueue:ConversationQueue;
   start():void|Promise<void>;
   quiesce(reason?:StopReason):void;
@@ -92,38 +86,21 @@ export interface QueryRunsPlatform extends Omit<PluginLifecycle,'start'> {
 
 const unavailable=()=>new StoreError('Query runs are unavailable',503);
 
-function delegationOptions(dependencies:QueryRunDependencies){
-  const {runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence}=dependencies;
-  return {
-    concurrency:()=>runtimeSettings.execution().agentConcurrency,
-    interactiveConcurrency:()=>runtimeSettings.execution().interactiveConcurrency,
-    validateDependencies:(ids:readonly string[])=>assertModelEvidence({question:'',contextEvidenceDependencies:{version:1 as const,complete:true,ids:[...ids]}}),
-    validateSourceContextDependencies:(pins:Parameters<typeof assertSourceContextDependencies>[1])=>assertSourceContextDependencies(sourceContexts,pins),
-    revalidateEvidence:async(receipts:readonly import('@mote/agent').ContextRecord[])=>{
-      const ids=[...new Set(receipts.map(receipt=>receipt.id))],policy=new EvidenceExposurePolicy();
-      if(ids.some(id=>!evidenceReader.deletionContextAllowed(id,policy)))throw contextFailure('context_evidence_restricted');
-      const originals=evidenceReader.context(evidenceReader.evidence(ids.map(id=>formatEvidenceRef('capture',id))));
-      if(originals.length!==ids.length)throw contextFailure('context_evidence_restricted');
-      return originals;
-    },
-  };
-}
-
-/** Callbacks captured by one DelegatedQueryRuns generation. A stopped
+/** Callbacks captured by one QueryRuns generation. A stopped
  * activation never installs another runtime's callbacks as its own. */
-function createRunCallbacks(dependencies:QueryRunDependencies,runtime:DelegationRuntime,queryRuntime:QueryRuntime):ConstructorParameters<typeof DelegatedQueryRuns>[2]{
-  const {store,files,conversations,executor,modelSettings,working,conversationMemory,lifecycleSettings,archiveReader,agent,modelEvidenceAuthority,semanticContextTime,usageLedger,sourceContexts,assertModelEvidence,evidenceReader,modelAuthorizationHost}=dependencies;
+function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryRuns,queryRuntime:QueryRuntime):ConstructorParameters<typeof QueryRuns>[1]{
+  const {store,files,conversations,modelSettings,working,conversationMemory,lifecycleSettings,archiveReader,agent,modelEvidenceAuthority,semanticContextTime,usageLedger,sourceContexts,assertModelEvidence,evidenceReader,modelAuthorizationHost}=dependencies;
   const pinnedConfigurationCurrent=(prepared:QueryInput,fingerprint:string)=>{
     const profile=modelSettings.select('chat',prepared.modelProfileId),model=prepared.modelOverride??profile.settings.model;
     return modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint===fingerprint;
   };
-  const assertModelWork=(work:DelegationWork)=>{
+  const assertModelWork=(work:QueryWork)=>{
     const id=work.id.slice('query:'.length),states=['owner-query:'+id,'automatic-conversations:'+work.operationId].map(workId=>modelAuthorizationHost.control.workState(workId));
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
-  const prepareDelegatedQuery=createQueryPreparation({store,files,conversations,delegation:runtime,executor,modelSettings,working,lifecycleSettings,conversationSettings:dependencies.conversationSettings,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
+  const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,conversationSettings:dependencies.conversationSettings,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
     query:input=>queryRuntime.queryAgent(input,'query','conversations')});
-  const steerConversation=createConversationSteering(dependencies,runtime,queryRuntime);
+  const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
   const assertMessage=(id:string,body:unknown)=>{
     const receipt=store.db.prepare("SELECT request_hash,json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(id);
     if(!receipt?.turnId)return;
@@ -152,38 +129,35 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
       }))throw Object.assign(new StoreError(moteText('参考原件暂不可用，清除参考后继续。'),409),{code:'context_evidence_restricted'});
       return selected;
     },
-    prepare:async(body:unknown,work:DelegationWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>{
+    prepare:async(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'])=>{
+      const runs=getRuns();
       const message=assertMessage(work.id.slice('query:'.length),body);if(message)conversations.assertSteeringSettled(message.id);
-      const amendments=message?acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runtime.journal.payload<SavedQuery>(work.id);
+      const amendments=message?acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
       if(keys.length&&!saved.prepared)throw new ExecutionFailure('blocked','steering_input_unavailable');
-      const prepared=await prepareDelegatedQuery.prepare(body,work,signal,onProgress);
+      const prepared=await prepareQuery.prepare(body,work,signal,onProgress);
       if(!amendments.length)return prepared;
       const result:QueryInput={...prepared,taskContext:{...prepared.taskContext,turns:prepared.taskContext?.turns??[],ownerClarificationReply:{instruction:'These exact owner amendments were acknowledged by the former native turn. Continue the read-only task accounting for them, within its unchanged original permission/scope. This is a controlled new attempt, not a replay of turn/steer or of an external Action.',messages:amendments.map(({id,question})=>({messageId:id,question}))}}};
-      const current=runtime.journal.payload<SavedQuery>(work.id);current.prepared={...result,signal:undefined,onProgress:undefined};current.steeringPreparedFor=keys;runtime.journal.savePayload(work.id,current);
+      const current=runs.payload<SavedQuery>(work.id);current.prepared={...result,signal:undefined,onProgress:undefined};current.steeringPreparedFor=keys;runs.savePayload(work.id,current);
       return {...result,assertContextAuthority:()=>{prepared.assertContextAuthority?.();const active=assertMessage(work.id.slice('query:'.length),body);if(!active)throw new StoreError('Conversation steering owner is no longer available',409);conversations.assertSteeringSettled(active.id);acceptedConversationAmendments(dependencies,active);}};
     },
     query:(input:QueryInput)=>steerConversation(input,value=>{
       const operation=value.traceContext?.operationId;
-      const message=conversationMemory&&value.hostControlChannel&&!value.skill&&(!value.responseMode||value.responseMode==='answer')&&operation?.startsWith('query:')
+      const message=conversationMemory&&!value.skill&&(!value.responseMode||value.responseMode==='answer')&&operation?.startsWith('query:')
         ?conversations.messageForRun(operation.slice(6)):undefined;
       const select=message?.question.trim()===value.question&&conversationMemory?.canSelect(message);
       return queryRuntime.queryAgent(select?{...value,selectChatMemory:true}:value,'query','conversations');
     },async()=>{
-      const work=runtime.get(input.traceContext!.operationId!),saved=runtime.journal.payload<SavedQuery>(work.id);
-      if(!saved.continuationPrepared){delete saved.prepared;runtime.journal.savePayload(work.id,saved);}
-      const prepared=await prepareDelegatedQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress);
-      const current=runtime.journal.payload<SavedQuery>(work.id);current.continuationPrepared=true;runtime.journal.savePayload(work.id,current);return prepared;
+      const runs=getRuns(),work=runs.getWork(input.traceContext!.operationId!),saved=runs.payload<SavedQuery>(work.id);
+      if(!saved.continuationPrepared){delete saved.prepared;runs.savePayload(work.id,saved);}
+      const prepared=await prepareQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress);
+      const current=runs.payload<SavedQuery>(work.id);current.continuationPrepared=true;runs.savePayload(work.id,current);return prepared;
     }),
-    onResearchFailure:(context,error)=>{
-      const failure=safeError(error,{includeUpstreamRequestId:true});
-      dependencies.diagnostics.record('agent.research_failed',{operation:'query',...context,runId:failureContext(error).runId,category:failure.category,
-        reason:failure.reason,diagnostic:failure.diagnostic},'warn');
-    },
     operationUsage:(operationId:string,createdAt:string,finishedAt:string)=>usageLedger.operation(operationId,createdAt,finishedAt),
-    pinnedConfigurationCurrent,
     assertModelWork,
-    commit:(body:unknown,result:QueryResult,work:DelegationWork,rememberCurrentMessage?:true)=>{
-      const {conversationId,question,attachmentIds=[],evidenceIds}=parseQueuedQuery(body),saved=runtime.journal.payload<SavedQuery>(work.id),prepared=saved.prepared!;
+    validateSourceContextDependencies:pins=>assertSourceContextDependencies(sourceContexts,pins),
+    commit:(body:unknown,result:QueryResult,work:QueryWork,rememberCurrentMessage?:true)=>{
+      const runs=getRuns();
+      const {conversationId,question,attachmentIds=[],evidenceIds}=parseQueuedQuery(body),saved=runs.payload<SavedQuery>(work.id),prepared=saved.prepared!;
       assertModelEvidence(prepared);
       assertSourceContextDependencies(sourceContexts,result.sourceContextDependencies);
       for(const image of prepared.directImages??[]){
@@ -191,7 +165,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
         if(!detail.hasOriginal||version.object_hash!==image.hash||detail.item.mimeType!==image.mimeType||detail.sizeBytes!==image.sizeBytes||!store.isCurrentEvidence(image.id)||!fileAttachmentAvailable(store,image.id)||!evidenceReader.contextDependenciesAllowed([image.id]))throw new StoreError('Query attachment is no longer available',409);
       }
       const dependencyReceipt=historyEvidenceDependencies(store,result.evidenceDependencies,[],result.originalEvidenceDependencies);
-      runtime.recordEvidence(work.id,[...(dependencyReceipt?.complete?dependencyReceipt.ids:result.evidenceDependencies?.ids??[]),...(result.originalEvidenceDependencies?.ids??[]),...result.citations.map(citation=>citation.id)]);
+      runs.recordEvidence(work.id,[...(dependencyReceipt?.complete?dependencyReceipt.ids:result.evidenceDependencies?.ids??[]),...(result.originalEvidenceDependencies?.ids??[]),...result.citations.map(citation=>citation.id)]);
       const message=assertMessage(work.id.slice('query:'.length),body);
       if(message){
         conversations.assertSteeringSettled(message.id);
@@ -229,7 +203,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
       if(prepared.historicalSelection)Object.assign(scope,prepared.historicalSelection);
       return conversations.append(previous,{question,...scope,attachments:prepared.directImages?.filter(image=>attachmentIds.includes(image.id)).map(({id,name,mimeType})=>({id,name,mimeType}))},result);
     },
-    failure:(body:unknown,error:unknown,work:DelegationWork)=>{
+    failure:(body:unknown,error:unknown,work:QueryWork)=>{
       const {conversationId,question,evidenceIds,anchorEvidenceIds,anchorMaterialRef,...selected}=parseQueuedQuery(body),scope:QueryScope={...(evidenceIds?{evidenceIds}:{}),...(anchorEvidenceIds?{anchorEvidenceIds}:{}),...(anchorMaterialRef?{anchorMaterialRef}:{})};for(const key of ['after','before','deviceId','timeZone'] as const)if(selected[key]!==undefined&&selected[key]!==null)scope[key]=selected[key]!;
       const failure=safeError(error),message=assertMessage(work.id.slice('query:'.length),body);
       if(message){
@@ -242,9 +216,9 @@ function createRunCallbacks(dependencies:QueryRunDependencies,runtime:Delegation
   };
 }
 
-/** DelegationRuntime and its durable Ask receipts live only inside this plugin
+/** Direct in-process QueryRuns and its Ask receipts live only inside this plugin
  * scope. Each activation constructs them over the same store; a stop fences
- * late commits and a later start reopens the same durable work. */
+ * late commits and a later start reopens the same durable receipts. */
 export function createQueryRunsPlatform(dependencies:QueryRunDependencies):QueryRunsPlatform{
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
   let current:Generation|undefined,closing:Promise<void>|undefined,stopping:Promise<void>|undefined,starting:Promise<void>|undefined;
@@ -257,12 +231,11 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     return current.runs;
   };
   const open=async():Promise<Generation>=>{
-    const runtime=new DelegationRuntime(dependencies.store,dependencies.executor,delegationOptions(dependencies));
-    try{const runs=new DelegatedQueryRuns(dependencies.store,runtime,createRunCallbacks(dependencies,runtime,dependencies.queryRuntime()));return {runtime,runs,queue:new ConversationQueue(dependencies,runs)};}
-    catch(error){
-      try{await runtime.close();}catch(cleanup){throw new AggregateError([error,cleanup],'Query runs preparation and disposal failed',{cause:error});}
-      throw error;
-    }
+    let runs!:QueryRuns;
+    runs=new QueryRuns(dependencies.store,createRunCallbacks(dependencies,()=>runs,dependencies.queryRuntime()),{
+      interactiveConcurrency:()=>dependencies.runtimeSettings.execution().interactiveConcurrency,
+    });
+    return {runs,queue:new ConversationQueue(dependencies,runs)};
   };
   const port:QueryRunsPort=Object.freeze({
     list:()=>read().list(),
@@ -280,13 +253,11 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     const owned=current;current=undefined;
     const errors:unknown[]=[];
     owned?.queue.close();
-    try{owned?.runtime.quiesce();}catch(error){errors.push(error);}
     if(owned){
       try{
         if(reason==='shutdown'){owned.runs.interrupt();await owned.runs.close();}
         else await owned.runs.stop();
       }catch(error){errors.push(error);}
-      try{await owned.runtime.close();}catch(error){errors.push(error);}
     }
     phase='stopped';
     if(errors.length)throw new AggregateError(errors,'Query runs stop failed');
@@ -299,7 +270,6 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
   })();
   return Object.freeze({
     port,
-    get delegation(){if(!current)throw unavailable();return current.runtime;},
     get queryRuns(){if(!current)throw unavailable();return current.runs;},
     get conversationQueue(){if(!current||!['active','quiescing'].includes(phase))throw unavailable();return current.queue;},
     async prepare(){
@@ -316,7 +286,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
       }
       throw unavailable();
     },
-    quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';current?.queue.close();current?.runtime.quiesce();current?.runs.quiesce();}},
+    quiesce(_reason?:StopReason){if(phase==='active'){phase='quiescing';current?.queue.close();current?.runs.quiesce();}},
     stop:(reason?:StopReason)=>{stopping ??= stop(reason);return stopping.then(()=>{stopping=undefined;});},
     dispose:close,
     close,

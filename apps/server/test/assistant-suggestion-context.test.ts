@@ -75,7 +75,7 @@ async function fixture(t:TestContext){
   const deadline=performance.now()+10000;
   while(!['succeeded','blocked','failed','stale'].includes(state(id))){
    if(performance.now()>=deadline){
-    const steps=node.store.db.prepare('SELECT kind,state,error,attempts,available_at FROM execution_steps WHERE operation_id=(SELECT operation_id FROM task_records WHERE id=?) ORDER BY rowid').all(id);
+    const steps=node.store.db.prepare('SELECT kind,state,error,attempts,available_at FROM jobs WHERE operation_id=(SELECT operation_id FROM task_records WHERE id=?) ORDER BY rowid').all(id);
     assert.fail(`Generated suggestion task did not settle: ${JSON.stringify({state:state(id),providerRequests:requests.length,steps})}`);
    }
    await new Promise(resolve=>setTimeout(resolve,10));

@@ -138,7 +138,7 @@ test('a failed draft enqueue rolls back its task and turn link before the same c
  const submit=t.mock.method(f.node.batchProcessing,'submit',()=>{throw Error('Generated enqueue failure');});
  const failed=await f.node.app.inject({method:'POST',url:'/api/assistant/commands',headers,payload});assert.equal(failed.statusCode,500,failed.body);
  for(const table of ['task_records','assistant_task_turns','assistant_task_scopes'])assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM '+table).get().n,0,table+' must roll back');
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM execution_steps WHERE kind='batch.item'").get().n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='batch.item'").get().n,0);
  submit.mock.restore();const retried=await f.start(turn);await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(retried.taskId)?.state==='succeeded');
  assert.equal((await f.start(turn)).taskId,retried.taskId);
 });
@@ -187,7 +187,7 @@ test('withdrawing a selected file while the provider is in flight prevents a lat
  const f=await fixture(t),fileId=await f.upload(),turn=await f.draft([fileId]);f.setHold(true);const started=await f.start(turn);
  await Promise.race([f.started,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Timed out waiting for provider')),10000);timer.unref();})]);
  const removed=await f.node.app.inject({method:'DELETE',url:'/api/files/'+fileId,headers});assert.equal(removed.statusCode,200,removed.body);
- f.release();const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='batch.item'").get('assistant.task:'+turn.draft.requestId)!;
+ f.release();const step=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'").get('assistant.task:'+turn.draft.requestId)!;
  await until(()=>!f.node.executor.isActiveStep(String(step.id)));
  const [view]=await f.read(turn);assert.equal(view.task.state,'stale');assert.equal(view.result,undefined);
  const work=f.node.store.db.prepare('SELECT input_json,result_json,state FROM task_records WHERE operation_id=?').all('assistant.task:'+turn.draft.requestId);
@@ -266,7 +266,7 @@ test('a fixed suggestion rejects stale card revisions and discards a provider an
  const accepted=await post(request);assert.equal(accepted.statusCode,200,accepted.body);const taskId=accepted.json().taskId;
  await f.started;
  const deleted=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+a,headers});assert.equal(deleted.statusCode,200,deleted.body);f.release();
- const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='batch.item'").get('assistant.task:'+request.requestId)!;
+ const step=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'").get('assistant.task:'+request.requestId)!;
  await until(()=>!f.node.executor.isActiveStep(String(step.id)));
  const saved=f.node.store.db.prepare('SELECT state,input_json,result_json FROM task_records WHERE id=?').get(taskId)!;
  assert.equal(saved.state,'stale');assert.equal(saved.input_json,null);assert.equal(saved.result_json,null);
@@ -292,7 +292,7 @@ test('an explicit conversation selection prepares indexed file descendants witho
  t.mock.method(reader,'queryPage',(...args:Parameters<typeof reader.queryPage>)=>{catalogReads++;return queryPage(...args);});
  const began=performance.now(),first=await f.start(turn),admissionMs=performance.now()-began;
  const state=f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?');
- const details=()=>JSON.stringify({task:state.get(first.taskId),providerRequests:f.taskCalls,steps:f.node.store.db.prepare('SELECT kind,state,error,attempts FROM execution_steps WHERE operation_id=?').all('assistant.task:'+turn.draft.requestId)});
+ const details=()=>JSON.stringify({task:state.get(first.taskId),providerRequests:f.taskCalls,steps:f.node.store.db.prepare('SELECT kind,state,error,attempts FROM jobs WHERE operation_id=?').all('assistant.task:'+turn.draft.requestId)});
  await until(()=>['succeeded','blocked','failed','stale','cancelled'].includes(String(state.get(first.taskId)?.state)),details);
  assert.equal(state.get(first.taskId)?.state,'succeeded',details());
  const [result]=await f.read(turn);assert.equal(result.result.answer,'Generated grounded answer');assert.equal(result.result.citations[0].id,f.evidenceId);

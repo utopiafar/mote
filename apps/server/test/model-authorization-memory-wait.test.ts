@@ -151,7 +151,7 @@ test('A1-30: an excluded source Memory waits durably without invoking a model an
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),1);
  const job=node.memoryPipeline.list()[0];assert.ok(job);void node.memoryPipeline.run(job.id).catch(()=>{});
  let step:Record<string,unknown>|undefined;const deadline=Date.now()+10000;
- while(Date.now()<deadline){step=node.store.db.prepare("SELECT id,state,error,attempts,available_at,updated_at FROM execution_steps WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id);if(step?.state==='waiting'&&step.error==='background_model_authorization_required')break;await setTimeout(20);}
+ while(Date.now()<deadline){step=node.store.db.prepare("SELECT id,state,error,attempts,available_at,updated_at FROM jobs WHERE kind='memory.batch' AND operation_id=?").get('memory:'+job.id);if(step?.state==='waiting'&&step.error==='background_model_authorization_required')break;await setTimeout(20);}
  assert.equal(step?.state,'waiting');assert.equal(step?.error,'background_model_authorization_required');
  assert.ok(Number(step?.available_at)-Number(step?.updated_at)>=59000,'the parent inherits the child authorization wait');
  assert.equal(step?.attempts,0);assert.equal(calls,0);assert.equal(node.memories.list().length,0);
@@ -159,7 +159,7 @@ test('A1-30: an excluded source Memory waits durably without invoking a model an
  // not replace that pin, and changing defaults parks rather than silently swaps.
  const headers={authorization:'Bearer '+config.privateCredential!.token},current=(await node.app.inject({url:'/api/model-settings',headers})).json();
  const changed=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:current.revision,defaults:current.defaults,defaultModels:{...current.defaultModels,memory:'generated-new-model'}}});assert.equal(changed.statusCode,200,changed.body);
- node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(String(step!.id));await node.executor.drain([String(step!.id)]);
+ node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(String(step!.id));await node.executor.drain([String(step!.id)]);
  const mismatch=node.memoryPipeline.get(job.id);assert.equal(mismatch.status,'waiting_for_model');assert.equal(mismatch.errorCode,'configuration_changed');
  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0 WHERE job_id=?').run(job.id);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
  const row=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE job_id=?').get(job.id)!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
@@ -169,8 +169,8 @@ test('A1-30: an excluded source Memory waits durably without invoking a model an
  await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
  const resumed=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE job_id=?').get(job.id)!;assert.notEqual(resumed.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(resumed.error,null);assert.equal(calls,0,'the excluded source still blocks the model');
  await authorizeFixtureModels(node,{excludedSourceIds:[]});
- node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? OR json_extract(input,'$.jobId')=?").run('memory:'+job.id,job.id);
- const memorySteps=node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? OR json_extract(input,'$.jobId')=?").all('memory:'+job.id,job.id);
+ node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? OR json_extract(input,'$.jobId')=?").run('memory:'+job.id,job.id);
+ const memorySteps=node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? OR json_extract(input,'$.jobId')=?").all('memory:'+job.id,job.id);
  // Re-inclusion can already admit this batch while the owner command yields.
  // Join that work without issuing another retry against its active attempt.
  await node.executor.drain(memorySteps.map(row=>String(row.id)));const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(calls,1,'default single-pass extraction runs once after re-inclusion');assert.equal(done.batches[0]?.reviewReceipt?.decision,'not_required');assert.equal(node.memories.list().length,0,'the generated fixture submits no memory candidate');
@@ -199,13 +199,13 @@ test('an owner retry admits only the selected formerly excluded Memory job with 
  await node.materialOrganizer.tick();await node.sourcePipelines.tick();node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10),2);
  const jobs=node.memoryPipeline.list();assert.equal(jobs.length,2);for(const job of jobs)void node.memoryPipeline.run(job.id).catch(()=>{});
- const batches=()=>node.store.db.prepare("SELECT id,operation_id,state,error FROM execution_steps WHERE kind='memory.batch' ORDER BY operation_id").all();
+ const batches=()=>node.store.db.prepare("SELECT id,operation_id,state,error FROM jobs WHERE kind='memory.batch' ORDER BY operation_id").all();
  const waitUntil=async(predicate:()=>boolean)=>{const end=Date.now()+10000;while(Date.now()<end){if(predicate())return;await setTimeout(20);}assert.fail('Generated Memory work did not reach the expected state');};
  await waitUntil(()=>batches().length===2&&batches().every(row=>row.state==='waiting'&&row.error==='background_model_authorization_required'));
  assert.equal(calls.length,0);
  const headers={authorization:'Bearer '+config.privateCredential!.token},before=(await node.app.inject({url:'/api/model-settings',headers})).json();
  const changed=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:before.revision,defaults:before.defaults,defaultModels:{...before.defaultModels,memory:'generated-new-model'}}});assert.equal(changed.statusCode,200,changed.body);
- for(const row of batches()){node.store.db.prepare('UPDATE execution_steps SET available_at=0 WHERE id=?').run(String(row.id));await node.executor.drain([String(row.id)]);}
+ for(const row of batches()){node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE id=?').run(String(row.id));await node.executor.drain([String(row.id)]);}
  await waitUntil(()=>jobs.every(job=>node.memoryPipeline.get(job.id).errorCode==='configuration_changed'));
  await authorizeFixtureModels(node,{excludedSourceIds:[]});
  const selected=jobs[0],sibling=jobs[1],url='/api/memory-jobs/'+selected.id+'/retry',agent=await readAgentCredential(node.connections);
@@ -290,7 +290,7 @@ test('an owner Memory retry renews the selected model on the same parked or fail
    url:'/api/memory-jobs/'+jobId+'/retry',headers,payload});
  const resumed=await retry(parked.id,{});
  assert.equal(resumed.statusCode,202,resumed.body);
- node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND error='background_model_authorization_required'").run('memory:'+parked.id);
+ node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND error='background_model_authorization_required'").run('memory:'+parked.id);
  const resumedJob=await waitFor(parked.id,'completed');
  assert.equal(node.memoryPipeline.get(failed.id).status,'failed');
  const selected=await retry(failed.id,{modelProfileId:profileId});

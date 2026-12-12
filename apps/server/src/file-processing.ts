@@ -23,7 +23,7 @@ import type {HostScope} from '@mote/plugin-host';
 import {FileStore} from './files.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
-import {fileProcessingMediaIntentsSchemaInstallation,fileDiarizationOverridesSchemaInstallation,fileConfigurationSnapshotsSchemaInstallation,fileProcessorWaitsSchemaInstallation,fileSummaryPagesSchemaInstallation,fileSemanticWithdrawalsSchemaInstallation} from './file-processing-schema.js';
+import {fileProcessingMediaIntentsSchemaInstallation,fileDiarizationOverridesSchemaInstallation,fileConfigurationSnapshotsSchemaInstallation,fileSummaryPagesSchemaInstallation,fileSemanticWithdrawalsSchemaInstallation} from './file-processing-schema.js';
 import {FileProcessorRuntime,isLoopback,mediaModelConnection,type FileProcessor,type TranscriptionProvider,type ProcessorInput,type MediaRequestIdentity} from './file-processors.js';
 import {MediaExecutionCalls,readMediaExecutionFact,eraseMediaExecutionFact,type MediaExecutionCall,type MediaStage} from './plugins/media-execution-facts.js';
 import {MEDIA_CATALOG,mediaModelIdentities,type MediaAssets} from './media-assets.js';
@@ -64,6 +64,7 @@ export class FileProcessing {
   imageControl?:{owns(id:string):boolean;settings():import('./image-processing.js').ImageSettings;prepare():string[];tick():Promise<void>;retry(id:string,recompute?:boolean,confirmUnknown?:boolean):{queued:boolean};cancel(id:string):{state:string};cancellation(id:string):{canCancel:boolean;wait:'running'|'unknown'|null};configurationChanged?():void;mediaCallCurrent?:(call:MediaExecutionCall)=>boolean};
   private saved:Saved;private readonly media:MediaRuntimeSettings;readonly engine:ExecutionEngine;private owned:boolean;private execution=new AsyncLocalStorage<{step:ExecutionStep;signal:AbortSignal}>();private abort=new AbortController();private stopping=false;
   private activeProcessorCalls=new Set<string>();private manualCancellation=false;
+  private processorWaitMap=new Map<string,{resource_key:string;capture_id:string;token:string;state:'running'|'unknown'}>();
   private readonly processorAdmission:ProcessorAdmission;
   readonly mediaCalls:MediaExecutionCalls;
   private mediaReconciliations=new Map<string,Promise<void>>();
@@ -87,9 +88,6 @@ export class FileProcessing {
     this.saved={revision:options.configService?String(options.configService.revision):'initial',...initial};
     this.publishImagePolicy();
     installSchemaPlan(files.store.db,[fileConfigurationSnapshotsSchemaInstallation]);
-    installSchemaPlan(files.store.db,[fileProcessorWaitsSchemaInstallation]);
-    files.store.db.exec("UPDATE file_processor_waits SET state='unknown' WHERE state='running'");
-
     installSchemaPlan(files.store.db,[fileSummaryPagesSchemaInstallation]);
     installSchemaPlan(files.store.db,[fileSemanticWithdrawalsSchemaInstallation]);
     this.engine=options.executor??new ExecutionEngine(files.store);this.owned=!options.executor;
@@ -258,7 +256,7 @@ export class FileProcessing {
   private requeueChanged(id:string,phase:'pipeline'|'summary'){
     if(phase==='pipeline'&&this.retiredAudioVersion(id))return;
     const db=this.files.store.db;
-    for(const row of db.prepare("SELECT id,input FROM execution_steps WHERE operation_id=? AND kind=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id,'files.'+phase)){
+    for(const row of db.prepare("SELECT id,input FROM jobs WHERE operation_id=? AND kind=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id,'files.'+phase)){
       const input=JSON.parse(String(row.input));if(!this.exists(id,String(input.revision),phase))this.engine.cancel(String(row.id));
     }
     if(phase==='pipeline'){
@@ -271,7 +269,7 @@ export class FileProcessing {
   private reconcileConfigurations(){
     const epoch=JSON.stringify([this.saved.revision,this.options.analysisRevision?.(),this.runtime.registry.list().map(processorContract),this.runtime.recipes.list(),this.runtime.outputs.list()]);if(this.reconciledEpoch===epoch)return;
     const db=this.files.store.db;
-    for(const row of db.prepare("SELECT kind,input FROM execution_steps WHERE kind IN ('files.pipeline','files.summary') AND state NOT IN ('succeeded','failed','cancelled','stale')").all()){
+    for(const row of db.prepare("SELECT kind,input FROM jobs WHERE kind IN ('files.pipeline','files.summary') AND state NOT IN ('succeeded','failed','cancelled','stale')").all()){
       const input=JSON.parse(String(row.input)),phase=row.kind==='files.summary'?'summary':'pipeline';
       if(db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(input.captureId)&&!this.exists(input.captureId,String(input.revision),phase))this.requeueChanged(input.captureId,phase);
     }
@@ -325,8 +323,10 @@ export class FileProcessing {
     const hash=this.files.store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(id)?.object_hash;
     return 'file-extraction:'+sha256(JSON.stringify([hash??id,this.configuration(id,phase).fingerprint]));
   }
-  imageProcessorWait(id:string,key?:string){const rows=this.files.store.db.prepare('SELECT token,state FROM file_processor_waits WHERE capture_id=? OR resource_key=?').all(id,key??'');return rows.some(r=>this.activeProcessorCalls.has(String(r.token)))?'running' as const:rows.length?'unknown' as const:null;}
-  clearImageProcessorWait(id:string){this.files.store.db.prepare('DELETE FROM file_processor_waits WHERE capture_id=?').run(id);}
+  private deleteProcessorWaitByToken(token:string){for(const [k,v] of this.processorWaitMap)if(v.token===token)this.processorWaitMap.delete(k);}
+  private hasProcessorWaitByToken(token:string){for(const v of this.processorWaitMap.values())if(v.token===token)return true;return false;}
+  imageProcessorWait(id:string,key?:string){const rows=[...this.processorWaitMap.values()].filter(r=>r.capture_id===id||(key!==undefined&&r.resource_key===key));return rows.some(r=>this.activeProcessorCalls.has(r.token))?'running' as const:rows.length?'unknown' as const:null;}
+  clearImageProcessorWait(id:string){for(const [k,v] of this.processorWaitMap)if(v.capture_id===id)this.processorWaitMap.delete(k);}
   private mediaAddress(stage:MediaStage,endpoint:string,apiKey:string){
     if(!apiKey||!isLoopback(endpoint))return;
     const expected=new URL(stage==='ocr'?this.media.ocrEndpoint:this.media.asrEndpoint);if(stage==='diarize')expected.pathname=expected.pathname.replace(/\/transcribe\/?$/,'/diarize');
@@ -341,7 +341,7 @@ export class FileProcessing {
   /** Called only inside the engine's successful artifact transaction. */
   completeMediaStep(stepId:string){
     for(const call of this.mediaCalls.pending().filter(call=>call.stepId===stepId&&call.state==='issued')){
-      this.files.store.db.prepare('DELETE FROM file_processor_waits WHERE token=?').run(call.requestId);this.mediaCalls.cleanup(call.requestId);
+      this.deleteProcessorWaitByToken(call.requestId);this.mediaCalls.cleanup(call.requestId);
     }
   }
   private currentMediaAddress(call:MediaExecutionCall){
@@ -370,12 +370,12 @@ export class FileProcessing {
     if(!succeeded&&!interrupted)return;
     const db=this.files.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      const wait=db.prepare('SELECT 1 FROM file_processor_waits WHERE token=?').get(call.requestId),step=this.engine.get(call.stepId),job=db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(call.captureId) as {state:string;error:string|null}|undefined;
+      const wait=this.hasProcessorWaitByToken(call.requestId),step=this.engine.get(call.stepId),job=db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(call.captureId) as {state:string;error:string|null}|undefined;
       // Only an issued-call block may be released here. Configuration, model
       // authorization and capability waits keep their own explicit owners.
       const issuedCallError=job?.error===null||['processor_response_unknown','processor_still_running','processor_not_configured','interrupted'].includes(String(job?.error));
       if(!wait||!step||!job||!issuedCallError||['running','succeeded','cancelled','stale'].includes(step.state)||['succeeded','cancelled'].includes(String(job.state))){if(own)db.exec('COMMIT');return;}
-      db.prepare('DELETE FROM file_processor_waits WHERE token=?').run(call.requestId);
+      this.deleteProcessorWaitByToken(call.requestId);
       this.mediaCalls.settle(call.requestId);this.mediaCalls.cleanup(call.requestId);
       // An unknown worker fact cannot be erased remotely. Drop the local
       // ledger row so it is not probed forever; the consumed request ID stays
@@ -422,15 +422,15 @@ export class FileProcessing {
     if(!['failed','succeeded'].includes(fact.state))return;
     const db=this.files.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      const current=this.mediaCalls.get(call.requestId),wait=db.prepare('SELECT 1 FROM file_processor_waits WHERE token=?').get(call.requestId),step=this.engine.get(call.stepId);
+      const current=this.mediaCalls.get(call.requestId),wait=this.hasProcessorWaitByToken(call.requestId),step=this.engine.get(call.stepId);
       if(!current||current.state!=='issued'){if(own)db.exec('COMMIT');return;}
       const valid=this.currentMediaAddress(call)&&this.mediaCallCurrent(call);
       if(!wait||!valid||step&&['succeeded','failed','cancelled','stale'].includes(step.state)){
         // Terminal physical proof can release only the owned wait/cleanup. It
         // cannot restore cancelled inputs or a missing body to publication.
-        db.prepare('DELETE FROM file_processor_waits WHERE token=?').run(call.requestId);this.mediaCalls.cleanup(call.requestId);
+        this.deleteProcessorWaitByToken(call.requestId);this.mediaCalls.cleanup(call.requestId);
       }else if(fact.state==='failed'&&this.engine.recoverAttemptCount(call.stepId,call.input,call.issuedAttempt)){
-        db.prepare('DELETE FROM file_processor_waits WHERE token=?').run(call.requestId);this.mediaCalls.settle(call.requestId);this.mediaCalls.cleanup(call.requestId);
+        this.deleteProcessorWaitByToken(call.requestId);this.mediaCalls.settle(call.requestId);this.mediaCalls.cleanup(call.requestId);
         if(fact.failureCode==='unsupported_input')this.engine.fail(call.stepId,'unsupported_format');else this.engine.retry(call.stepId,false);
       }
       // A successful worker fact without its committed artifact remains guarded.
@@ -441,19 +441,21 @@ export class FileProcessing {
   runImageProcessor<T>(id:string,key:string,signal:AbortSignal,execute:(request?:MediaRequestIdentity)=>Promise<T>,media?:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;assert:()=>void}):Promise<T>{return this.trackPhysical((async()=>{
     this.assertOpen();
     if(this.imageProcessorWait(id,key))throw new ExecutionFailure('blocked',this.imageProcessorWait(id,key)==='unknown'?'processor_response_unknown':'processor_still_running');
-    const db=this.files.store.db,token=randomUUID();db.prepare("INSERT INTO file_processor_waits VALUES(?,?,?,'running')").run(key,id,token);this.activeProcessorCalls.add(token);
-    const unknown=()=>{if(!this.stopping)db.prepare("UPDATE file_processor_waits SET state='unknown' WHERE resource_key=? AND token=?").run(key,token);};signal.addEventListener('abort',unknown,{once:true});
+    const token=randomUUID();this.processorWaitMap.set(key,{resource_key:key,capture_id:id,token,state:'running'});this.activeProcessorCalls.add(token);
+    const clear=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)this.processorWaitMap.delete(key);};
+    const unknown=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)cur.state='unknown';};signal.addEventListener('abort',unknown,{once:true});
     const request=media?this.requestForMedia(token,{...media,stage:'ocr'}):undefined;
-    try{const result=await execute(request);this.assertOpen();if(!this.stopping&&!this.mediaCalls.get(token))db.prepare('DELETE FROM file_processor_waits WHERE resource_key=? AND token=?').run(key,token);return result;}
-    catch(error){this.assertOpen();const tracked=this.mediaCalls.get(token),notIssued=request&&!tracked,known=error instanceof z.ZodError||error instanceof StoreError&&[400,409,413,415,422].includes(error.statusCode)||error instanceof ProviderFailure&&(error.details.executionStarted===false||!['provider_timeout','provider_unavailable'].includes(error.details.code));if(notIssued||!tracked&&known&&!signal.aborted)db.prepare('DELETE FROM file_processor_waits WHERE resource_key=? AND token=?').run(key,token);else if(error instanceof ProviderFailure&&error.details.executionStarted===false){db.prepare('DELETE FROM file_processor_waits WHERE token=?').run(token);this.mediaCalls.cleanup(token);this.mediaCalls.erased(token);}else unknown();if(tracked&&!(error instanceof ProviderFailure&&error.details.executionStarted===false)&&!signal.aborted)throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}
+    try{const result=await execute(request);this.assertOpen();if(!this.mediaCalls.get(token))clear();return result;}
+    catch(error){this.assertOpen();const tracked=this.mediaCalls.get(token),notIssued=request&&!tracked,known=error instanceof z.ZodError||error instanceof StoreError&&[400,409,413,415,422].includes(error.statusCode)||error instanceof ProviderFailure&&(error.details.executionStarted===false||!['provider_timeout','provider_unavailable'].includes(error.details.code));if(notIssued||!tracked&&known&&!signal.aborted)clear();else if(error instanceof ProviderFailure&&error.details.executionStarted===false){this.deleteProcessorWaitByToken(token);this.mediaCalls.cleanup(token);this.mediaCalls.erased(token);}else unknown();if(tracked&&!(error instanceof ProviderFailure&&error.details.executionStarted===false)&&!signal.aborted)throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}
     finally{signal.removeEventListener('abort',unknown);this.activeProcessorCalls.delete(token);}
   })());}
-  private processorWaits(id:string){return this.files.store.db.prepare('SELECT resource_key,capture_id,token,state FROM file_processor_waits WHERE capture_id=? OR resource_key IN (?,?)').all(id,this.workerKey(id),this.workerKey(id,'summary'));}
+  private processorWaits(id:string){let k1='',k2='';try{k1=this.workerKey(id);k2=this.workerKey(id,'summary');}catch{}return [...this.processorWaitMap.values()].filter(r=>r.capture_id===id||k1&&r.resource_key===k1||k2&&r.resource_key===k2);}
   cancellation(id:string){
     if(this.imageControl?.owns(id))return this.imageControl.cancellation(id);
     const job=this.files.store.db.prepare('SELECT state,summary_state FROM file_jobs WHERE capture_id=?').get(id),waits=this.processorWaits(id);
     const running=waits.some(row=>this.activeProcessorCalls.has(String(row.token))),wait=running?'running':waits.length?'unknown':null;
-    return {canCancel:!!job&&!(this.configuration(id,'pipeline').receipt.processorId==='archive'&&job.state==='blocked')&&(['waiting','running','failed','blocked'].includes(String(job.state))||!this.optionalSummary(id)&&['waiting','running','failed','blocked'].includes(String(job.summary_state))),wait};
+    let archiveBlocked=false;try{archiveBlocked=this.configuration(id,'pipeline').receipt.processorId==='archive'&&job?.state==='blocked';}catch{}
+    return {canCancel:!!job&&!archiveBlocked&&(['waiting','running','failed','blocked'].includes(String(job.state))||!this.optionalSummary(id)&&['waiting','running','failed','blocked'].includes(String(job.summary_state))),wait};
   }
   cancel(id:string){
     if(this.imageControl?.owns(id))return {...this.imageControl.cancel(id),...this.imageControl.cancellation(id)};
@@ -461,7 +463,7 @@ export class FileProcessing {
     if(!this.cancellation(id).canCancel)return {state:job.state==='succeeded'&&job.summary_state!=='cancelled'?'completed':'cancelled',...this.cancellation(id)};
     // Revoke all unfinished steps for this file; completed raw artifacts remain intact.
     this.manualCancellation=true;try{
-    for(const row of db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id))this.engine.cancel(String(row.id));
+    for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id))this.engine.cancel(String(row.id));
     }finally{this.manualCancellation=false;}
     db.prepare("UPDATE file_jobs SET state=CASE WHEN state='succeeded' THEN state ELSE 'cancelled' END,summary_state=CASE WHEN summary_state='succeeded' THEN summary_state ELSE 'cancelled' END,error='cancelled' WHERE capture_id=?").run(id);
     this.files.releaseSnapshotInput(id);this.log('file.cancelled',id,{operation:'file_process'});return {state:'cancelled',...this.cancellation(id)};
@@ -470,18 +472,18 @@ export class FileProcessing {
   private waitForProcessor<T>(id:string,execute:(signal:AbortSignal,request?:MediaRequestIdentity)=>Promise<T>,preserveCancellation=false,timeoutMs:number|null=this.saved.settings.timeoutMs,media?:{step:ExecutionStep;generation:string;endpoint:string;apiKey:string;stage:MediaStage;assert:()=>void}):Promise<T>{return this.trackPhysical((async()=>{
     this.assertOpen();
     const active=this.execution.getStore();active?.signal.throwIfAborted();
-    const phase=active?.step.kind==='files.summary'?'summary':'pipeline',key=this.workerKey(id,phase),db=this.files.store.db;
+    const phase=active?.step.kind==='files.summary'?'summary':'pipeline',key=this.workerKey(id,phase);
     if(this.processorWaits(id).length)throw new ExecutionFailure('blocked',this.cancellation(id).wait==='running'?'processor_still_running':'processor_response_unknown');
     const token=randomUUID();
-    db.prepare("INSERT INTO file_processor_waits VALUES(?,?,?,'running')").run(key,id,token);this.activeProcessorCalls.add(token);
+    this.processorWaitMap.set(key,{resource_key:key,capture_id:id,token,state:'running'});this.activeProcessorCalls.add(token);
     // Manual cancellation only revokes publication. Keep the original deadline for the issued call.
     const revoked=new AbortController(),forward=()=>{if(preserveCancellation||!this.manualCancellation)revoked.abort(active?.signal.reason);};
     active?.signal.addEventListener('abort',forward,{once:true});
     // Model admission can wait indefinitely; the Agent budgets admitted model
     // work. Only concrete processor transports use the configured file timeout.
     const signal=AbortSignal.any([this.abort.signal,revoked.signal,...(timeoutMs===null?[]:[AbortSignal.timeout(timeoutMs)])]);
-    const clear=()=>{if(!this.stopping)db.prepare('DELETE FROM file_processor_waits WHERE resource_key=? AND token=?').run(key,token);};
-    const unknown=()=>{if(!this.stopping)db.prepare("UPDATE file_processor_waits SET state='unknown' WHERE resource_key=? AND token=?").run(key,token);};
+    const clear=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)this.processorWaitMap.delete(key);};
+    const unknown=()=>{const cur=this.processorWaitMap.get(key);if(!this.stopping&&cur?.token===token)cur.state='unknown';};
     signal.addEventListener('abort',unknown,{once:true});
     if(signal.aborted)unknown();
     const request=media?this.requestForMedia(token,media):undefined;
@@ -533,15 +535,15 @@ export class FileProcessing {
       else db.prepare('DELETE FROM file_diarization_overrides WHERE capture_id=?').run(id);
       this.configurationCache.clear();
     }
-    if(confirmUnknown)for(const row of waits)db.prepare('DELETE FROM file_processor_waits WHERE resource_key=? AND token=?').run(row.resource_key,row.token);
+    if(confirmUnknown)for(const row of waits){const cur=this.processorWaitMap.get(row.resource_key);if(cur?.token===row.token)this.processorWaitMap.delete(row.resource_key);}
     db.prepare('DELETE FROM file_semantic_withdrawals WHERE capture_id=?').run(id);
     if(stage==='summary'){
       db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=?").run(id);
-      if(!reuseMatchingSteps){db.prepare('DELETE FROM file_summary_pages WHERE capture_id=?').run(id);if(!intentChanged)for(const row of db.prepare("SELECT e.id FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.slot='file-summary' AND o.active=1 AND e.kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
+      if(!reuseMatchingSteps){db.prepare('DELETE FROM file_summary_pages WHERE capture_id=?').run(id);if(!intentChanged)for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-summary' AND active=1 AND kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
     }
     else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?'DELETE FROM file_steps WHERE capture_id=?':"DELETE FROM file_steps WHERE capture_id=? AND step!='extract'").run(id);}
     // An explicit retry also clears an unfinished child's provider backoff.
-    if(!intentChanged&&stage!=='summary')for(const row of db.prepare("SELECT e.id FROM execution_steps e JOIN execution_operation_steps o ON o.step_id=e.id WHERE o.operation_id=? AND o.slot='file-pipeline' AND o.active=1 AND o.generation=? AND e.kind LIKE 'file-step.%' AND e.state NOT IN ('succeeded','running') AND (?=0 OR json_extract(e.input,'$.name')!='extract')").all('file:'+id,this.configuration(id,'pipeline').fingerprint,Number(stage==='diarize')))this.engine.retry(String(row.id),true);
+    if(!intentChanged&&stage!=='summary')for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-pipeline' AND active=1 AND generation=? AND kind LIKE 'file-step.%' AND state NOT IN ('succeeded','running') AND (?=0 OR json_extract(input,'$.name')!='extract')").all('file:'+id,this.configuration(id,'pipeline').fingerprint,Number(stage==='diarize')))this.engine.retry(String(row.id),true);
     const prior=this.engine.list({operationId:'file:'+id,kind:stage==='summary'?'files.summary':'files.pipeline',limit:100}).items.find(step=>this.validStep(step,stage==='summary'?'summary':'pipeline'));if(prior&&!intentChanged)this.engine.retry(prior.id,true);
     if(intentChanged)this.enqueue(id,stage==='summary'?'summary':'pipeline');
     if(own)db.exec('COMMIT');
@@ -743,7 +745,7 @@ export class FileProcessing {
       if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role)))this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(id);
     }
     this.reconcileConfigurations();this.reconcileSummaryMembership();
-    for(const row of this.files.store.db.prepare("SELECT DISTINCT p.id FROM execution_steps p JOIN execution_operation_steps po ON po.step_id=p.id AND po.active=1 JOIN execution_operation_steps co ON co.operation_id=po.operation_id AND co.active=1 JOIN execution_steps child ON child.id=co.step_id WHERE p.kind='files.pipeline' AND p.state='waiting' AND child.kind LIKE 'file-step.%' AND child.state='failed' AND child.error='recovery_window_exhausted'").all()){
+    for(const row of this.files.store.db.prepare("SELECT DISTINCT p.id FROM jobs p JOIN jobs child ON child.operation_id=p.operation_id AND child.active=1 WHERE p.active=1 AND p.kind='files.pipeline' AND p.state='waiting' AND child.kind LIKE 'file-step.%' AND child.state='failed' AND child.error='recovery_window_exhausted'").all()){
       const parent=this.engine.get(String(row.id));if(parent&&this.validStep(parent,'pipeline'))this.engine.fail(parent.id,'recovery_window_exhausted');
     }
     // A confirmed response can release a newer configuration that waited behind it.
@@ -823,7 +825,7 @@ export class FileProcessing {
         // validates again before publishing the new origin's own artifact.
         const cachedOutput=reuseByContent&&name==='extract'?readFileExtractionCache(this.files,id,fingerprint,processor,version,defaultFileOutput(descriptor!),this.runtime.outputs,Boolean(descriptor?.output)):undefined;
         reused=Boolean(cachedOutput);this.log(reused?'file.cached':'file.step.started',id,{operation:name as Operation,requestId},'debug');if(cachedOutput)return cachedOutput.value;
-        const current=this.engine.get(stepId)!,fence=String(db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(stepId)?.fence??'');
+        const current=this.engine.get(stepId)!,fence=String(db.prepare('SELECT fence FROM jobs WHERE id=?').get(stepId)?.fence??'');
         const stage:MediaStage=descriptor?.stage==='diarize'?'diarize':descriptor?.serviceKind==='image'?'ocr':'transcribe';
         const managed=descriptor?.managedModel==='dialogue'||['audio.http','audio.local-dialogue','audio.diarize','image.http'].includes(processor);
         const url=managed?new URL(stage==='ocr'?settings.imageEndpoint||this.media.ocrEndpoint:settings.endpoint||this.media.asrEndpoint):undefined;if(stage==='diarize'&&url)url.pathname=url.pathname.replace(/\/transcribe\/?$/,'/diarize');

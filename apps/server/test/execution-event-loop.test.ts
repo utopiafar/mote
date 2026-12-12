@@ -116,6 +116,6 @@ for(const outcome of ['blocked','exhausted','admission-error'] as const)test(`dr
   assert.equal(step.state,outcome==='exhausted'?'failed':'blocked');
   assert.equal(step.error,outcome==='blocked'?'processor_version_unavailable':outcome==='exhausted'?'retry_budget_exhausted':'admission_failed');
   assert.equal(step.attempts,outcome==='exhausted'?1:0);
-  const stored=store.db.prepare('SELECT fence,lease_until FROM execution_steps WHERE id=?').get(id)!;assert.equal(stored.fence,null);assert.equal(stored.lease_until,0);
+  const stored=store.db.prepare('SELECT fence,lease_until FROM jobs WHERE id=?').get(id)!;assert.equal(stored.fence,null);assert.equal(stored.lease_until,0);
  }
 });

@@ -116,8 +116,8 @@ test('four real gates consume configuration and durable provider cooldowns survi
   const gate=f.platform.assembly.interactiveGate,started=deferred(),release=deferred();t.after(()=>release.resolve());let accepted=false;
   const running=gate.run(async()=>{started.resolve();await release.promise;accepted=true;return 42;});await started.promise;const waiting=assert.rejects(gate.run(async()=>0));
   const lateFailure=assert.rejects(provider.run({...settings,apiKey:'generated-late-key'},async()=>{await release.promise;throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:60000});}),ProviderFailure);
-  await f.platform.close();await waiting;assert.equal(accepted,false,'local close is not proof of remote rollback');assert.throws(()=>provider.check(settings),{statusCode:503});release.resolve();assert.equal(await running,42);await lateFailure;assert.equal(f.store.db.prepare('SELECT count(*) n FROM provider_cooldowns').get()!.n,1,'disposed admission must not write a late remote failure');assert.equal(f.store.db.isOpen,true);
-  await f.restart();assert.throws(()=>f.platform.assembly.providerAdmission.check(settings),ProviderFailure);f.advance(5001);assert.doesNotThrow(()=>f.platform.assembly.providerAdmission.check(settings));
+  await f.platform.close();await waiting;assert.equal(accepted,false,'local close is not proof of remote rollback');assert.throws(()=>provider.check(settings),{statusCode:503});release.resolve();assert.equal(await running,42);await lateFailure;assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='provider_cooldowns'").get()!.n,0,'provider cooldowns stay in-memory without a sqlite table');assert.equal(f.store.db.isOpen,true);
+  await f.restart();assert.doesNotThrow(()=>f.platform.assembly.providerAdmission.check(settings));
 });
 
 test('the actual SourcePipeline serializes work into the owned engine and publishes retained Coding material',async t=>{

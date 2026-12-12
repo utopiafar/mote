@@ -127,7 +127,7 @@ export class AssistantTasks implements BatchProductProjection {
  private currentBatch(operationId:string){return this.store.db.prepare("SELECT id FROM task_records WHERE operation_id=? AND kind='batch' ORDER BY rowid DESC LIMIT 1").get(operationId)?.id as string|undefined;}
  private continueSteering(work:AssistantTaskSteeringWork,message:ConversationMessage){
   const current=this.questionWork(work.task.id);if(current.task.revision!==work.task.revision)throw new StoreError('Assistant task changed before continuation',409);
-  const prior=this.currentBatch(work.task.operationId),step=prior&&this.store.db.prepare("SELECT id,json_extract(input,'$.itemId') AS item_id FROM execution_steps WHERE operation_id=? AND kind='batch.item' AND json_extract(input,'$.batchId')=? ORDER BY rowid LIMIT 1").get(work.task.operationId,prior);
+  const prior=this.currentBatch(work.task.operationId),step=prior&&this.store.db.prepare("SELECT id,json_extract(input,'$.itemId') AS item_id FROM jobs WHERE operation_id=? AND kind='batch.item' AND json_extract(input,'$.batchId')=? ORDER BY rowid LIMIT 1").get(work.task.operationId,prior);
   if(!prior||!step||typeof step.item_id!=='string')throw new StoreError('Assistant task has no authorized work to continue',409);
   // Retain prior owner-question answers and source declarations from the
   // current frozen item, never from the new message's broader preparation.

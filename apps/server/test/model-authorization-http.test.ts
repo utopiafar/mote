@@ -142,11 +142,11 @@ test('assembled media host admits audio received while off and keeps explicit ow
  f.node.sources.register({id:'generated-audio',name:'Generated audio',kind:'local-files',deviceId:'generated-device',platform:'import',retention:'archive'});
  const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
  const old=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);assert.equal(f.node.files.detail(old.id).hasOriginal,true);
- await f.command('on');f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
+ await f.command('on');f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
  assert.equal(bodies.length,1);assert.deepEqual(bodies[0],old.bytes);assert.equal(f.node.files.chunks(old.id)[0].ocrText,'Generated assembled transcript');
  const fresh=await upload();await f.node.processing.tick();assert.equal(bodies.length,2);assert.deepEqual(bodies[1],fresh.bytes);
  const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+old.id+'/retry',headers:f.headers,payload:{stage:'transcribe'}});assert.equal(retried.statusCode,200,retried.body);
- f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);await f.node.processing.tick();
+ f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind LIKE 'files.%'").run('file:'+old.id);await f.node.processing.tick();
  assert.equal(bodies.length,3);assert.deepEqual(bodies[2],old.bytes);
  await f.restart();await f.node.processing.tick();assert.equal(bodies.length,3,'restart repeats no completed work');
 });
@@ -206,15 +206,15 @@ test('denied audio stays pending without repeatedly rebuilding materials, while 
  const upload=async()=>{const bytes=Buffer.from('Generated audio '+randomUUID()),begun=f.node.files.begin({sourceId:'generated-audio',item:{externalId:randomUUID(),revision:'1',observedAt:new Date().toISOString(),title:'Generated audio',kind:'file',layer:'original',text:'',mimeType:'audio/wav',deleted:false},sha256:sha256(bytes),sizeBytes:bytes.length},()=>{});f.node.files.part(begun.uploadId,0,bytes,()=>{});return {id:(await f.node.files.commit(begun.uploadId,()=>{})).id,bytes};};
  const old=await upload();await f.node.processing.tick();assert.equal(bodies.length,0);
  const changed=()=>Number(f.node.store.db.prepare('SELECT count(*) n FROM changes WHERE id=?').get(old.id)!.n),baseline=changed();
- for(let n=0;n<3;n++){f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();}
+ for(let n=0;n<3;n++){f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();}
  assert.equal(changed(),baseline,'authorization rechecks must not produce new material change events');
  assert.equal(f.node.files.detail(old.id).job?.error,'background_model_authorization_required');assert.equal(bodies.length,0);
  await f.restart();await f.command('on');
- f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
+ f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);f.node.store.db.prepare('UPDATE file_jobs SET available_at=0 WHERE capture_id=?').run(old.id);await f.node.processing.tick();
  assert.equal(bodies.length,1);assert.deepEqual(bodies[0],old.bytes);assert.equal(f.node.files.chunks(old.id)[0].ocrText,'Generated transcription');
  const fresh=await upload();await f.node.processing.tick();assert.equal(bodies.length,2);assert.deepEqual(bodies[1],fresh.bytes);
  const retried=await f.node.app.inject({method:'POST',url:'/api/files/'+old.id+'/retry',headers:f.headers,payload:{stage:'transcribe'}});assert.equal(retried.statusCode,200,retried.body);
- f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();
+ f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE operation_id=? AND kind='files.pipeline'").run('file:'+old.id);await f.node.processing.tick();
  assert.equal(bodies.length,3);assert.deepEqual(bodies[2],old.bytes);
 });
 
@@ -227,7 +227,7 @@ test('assembled embedding transport requires the switch and stop fences its late
  await f.command('off');
  const old=await f.intake('Generated historical embedding');await f.node.indexer.tick();assert.equal(inputs.length,0);
  await f.command('on');const fresh=await f.intake('Generated approved embedding');await f.node.indexer.tick();assert.equal(inputs.length,1);assert.match(inputs[0],/Generated approved embedding/);
- f.node.store.db.prepare("UPDATE execution_steps SET available_at=0 WHERE kind='embedding.capture' AND json_extract(input,'$.evidenceId')=?").run(old);await f.node.indexer.tick();assert.equal(inputs.length,2);assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(old)!.index_status,'indexed','opening backfills the withheld embedding once');
+ f.node.store.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='embedding.capture' AND json_extract(input,'$.evidenceId')=?").run(old);await f.node.indexer.tick();assert.equal(inputs.length,2);assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(old)!.index_status,'indexed','opening backfills the withheld embedding once');
  assert.equal(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(fresh)!.index_status,'indexed');
  hold=true;const late=await f.intake('Generated late embedding');const running=f.node.indexer.tick();await started;await f.command('stop');release();await running;
  assert.equal(inputs.length,3);assert.notEqual(f.node.store.db.prepare('SELECT index_status FROM captures WHERE id=?').get(late)!.index_status,'indexed');assert.ok(f.node.store.evidence([old,late]).length===2);

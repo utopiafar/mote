@@ -1,7 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {ConfigService} from '../config-service.js';
 import type {ServerRouteRegistry} from '../foundation.js';
-import type {ActivityDelegationReader} from '../activity.js';
 import {Conversations} from '../conversations.js';
 import {registerConversationRoutes} from '../features/ask/conversations.js';
 import {createQueryRuntimePlatform,type QueryRuntimeDependencies,type QueryRuntimeServices} from '../plugins/query-runtime.js';
@@ -65,15 +64,5 @@ export async function prepareQueryRuns(dependencies:QueryRunsAssemblyDependencie
     legacySynchronousQuery:dependencies.configService.current(serverConfigDomain).legacySynchronousQuery,
   }));
   dependencies.routes.add('mote.ask',(app:FastifyInstance)=>registerAssistantCommandRoutes(app,dependencies.assistantDrafts,dependencies.assistantTasks,dependencies.assistantOwner,dependencies.assistantRoutines));
-  const metadata:ActivityDelegationReader=Object.freeze({
-    list:()=>platform.delegation.list().map(({id})=>({id})),
-    get:id=>{
-      const {id:workId,operationId,goal,status,createdAt,updatedAt,units,events}=platform.delegation.get(id);
-      return {id:workId,operationId,goal,status,createdAt,updatedAt,
-        units:units.map(({id,title,status,artifactId,stepId,error})=>({id,title,status,artifactId,stepId,error})),
-        events:events.map(({id,type,at,message,unitId})=>({id,type,at,message,unitId}))};
-    },
-    artifactMetadata:id=>platform.delegation.artifactMetadata(id).map(({id,unitId})=>({id,unitId})),
-  });
-  return Object.freeze({delegation:platform.delegation,queryRuns:platform.queryRuns,queryRunServices:platform,metadata});
+  return Object.freeze({queryRuns:platform.queryRuns,queryRunServices:platform});
 }

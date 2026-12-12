@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {AgentYieldError,originalEvidenceReceipt,parseAnswer} from '@mote/agent';
+import {originalEvidenceReceipt,parseAnswer} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {buildApp,type QueryAgent} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -76,9 +76,8 @@ test('a prepare failure releases the delegation timer and leaves no transaction 
   try{
     await assert.rejects(platform.prepare(),failure);
     assert.equal(store.db.isTransaction,false,'a failed prepare leaves no open transaction');
-    assert.throws(()=>platform.delegation,{statusCode:503});
     assert.throws(()=>platform.queryRuns,{statusCode:503});
-    assert.equal(created,cleared,'the partially prepared delegation timer was released');
+    assert.equal(created,cleared,'no stray timers remain after a failed prepare');
   }finally{
     store.db.exec=exec;globalThis.setInterval=originalSetInterval;globalThis.clearInterval=originalClearInterval;
     await platform.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});
@@ -87,38 +86,28 @@ test('a prepare failure releases the delegation timer and leaves no transaction 
 
 test('an accepted run keeps its original model while later runs use the saved model',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-query-model-pin-')),calls:{model:string;question:string}[]=[];
-  let releaseChild!:()=>void;const childHeld=new Promise<void>(resolve=>releaseChild=resolve);
+  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
   const agent:ModelAgentFactory=async settings=>({configured:true,close:async()=>{},query:async input=>{
     calls.push({model:settings.model,question:input.question});
-    if(input.hostControlChannel&&!input.taskContext?.delegation?.units.length){
-      await input.hostControlChannel.execute('delegation_submit',{units:[{id:'original',capabilityId:'context.research',title:'Generated research',goal:'Inspect the generated original',input:{question:'Generated child question'}}]});
-      await input.hostControlChannel.execute('delegation_yield',{mode:'all'});throw new AgentYieldError();
-    }
-    if(!input.hostControlChannel)await childHeld;
+    if(input.question==='Generated pinned run'){entered();await held;}
     return plain(settings.model);
   }});
   const node=await buildApp(modelConfig(directory),{createModelAgent:agent,backgroundWorker:false});
-  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
-  const runtime=node.delegation,id=randomUUID();
+  t.after(async()=>{release?.();await node.app.close();rmSync(directory,{recursive:true,force:true});});
+  const id=randomUUID();
   const accepted=await node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated pinned run'}}});
   assert.equal(accepted.statusCode,202,accepted.body);
-  await until(()=>node.delegation.get('query:'+id).status==='waiting'?true:undefined);
+  await started;
   assert.equal(calls.filter(call=>call.question==='Generated pinned run').at(-1)?.model,'original-fixture');
-  // The real AgentRuntimeHost revalidates the captured model connection on every
-  // fragment. A model-only switch leaves that connection identity unchanged, so
-  // the accepted run resumes under its original model while later runs use the saved one.
   const view=(await node.app.inject({url:'/api/model-settings',headers})).json() as {revision:number;settings:Record<string,unknown>};
   const {apiKeyConfigured:_key,headersConfigured:_headers,extraBodyConfigured:_body,...settings}=view.settings;
   const saved=await node.app.inject({method:'PUT',url:'/api/model-settings',headers,payload:{revision:view.revision,settings:{...settings,model:'next-fixture'}}});
   assert.equal(saved.statusCode,200,saved.body);
   assert.equal(node.modelSettings.select('chat').settings.model,'next-fixture');
-  assert.equal(node.queryRunServices.delegation,runtime,'an ordinary model switch does not replace the accepted run runtime');
-  releaseChild();
+  release();
   await until(()=>{const run=node.queryRuns.get(id);return run.status==='completed'?run:undefined;},()=>node.queryRuns.get(id));
-  const prepared=(node.delegation.journal.payload<{prepared?:{modelProfileId?:string;modelOverride?:string}}>('query:'+id).prepared);
+  const prepared=(node.queryRuns.payload<{prepared?:{modelProfileId?:string;modelOverride?:string}}>('query:'+id).prepared);
   assert.equal(prepared?.modelOverride,'original-fixture');
-  const resumed=calls.filter(call=>call.question==='Generated pinned run');
-  assert.ok(resumed.length>=2);assert.equal(resumed.at(-1)?.model,'original-fixture','the resumed fragment keeps the pinned model');
   const receipt=node.queryRuns.get(id);
   const conversation=(await node.app.inject({url:'/api/conversations/'+receipt.conversationId,headers})).json() as {turns:{result:{configuration:{model:string}}}[]};
   assert.equal(conversation.turns[0]!.result.configuration.model,'original-fixture','the public receipt keeps the pinned model');
@@ -130,21 +119,16 @@ test('an accepted run keeps its original model while later runs use the saved mo
   assert.equal(node.queryRuns.get(id).status,'completed');
 });
 
-for(const trigger of ['delete','revoke'] as const)test(`a ${trigger} during a delegated run rejects the late commit and records a visible failure receipt`,async t=>{
+for(const trigger of ['delete','revoke'] as const)test(`a ${trigger} during a query run rejects the late commit and records a visible failure receipt`,async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-query-run-'+trigger+'-'));
   let node:Awaited<ReturnType<typeof buildApp>>,entered!:()=>void,release!:()=>void;
   const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
   const agent:QueryAgent={configured:true,close:async()=>{},query:async input=>{
-    if(input.hostControlChannel){
-      const units=input.taskContext!.delegation!.units;
-      if(!units.length){await input.hostControlChannel.execute('delegation_submit',{units:[{id:'original',capabilityId:'context.research',title:'Generated research',goal:'Inspect the generated original',input:{question:'Generated fenced child'}}]});throw new AgentYieldError();}
-      return plain('Generated resumed answer');
-    }
     const records=await node.featureServices.archiveReader.evidence({ids:[original.id]});
     const evidence=records.map(record=>originalEvidenceReceipt(record,0,record.ocrText.length));
     input.onEvidence?.(evidence);
     entered();await held;
-    return {...parseAnswer(JSON.stringify({answer:`Generated late child [${original.id}]`,citationIds:[original.id]}),new Map(evidence.map(receipt=>[receipt.id,receipt]))),trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[original.id]}};
+    return {...parseAnswer(JSON.stringify({answer:`Generated late answer [${original.id}]`,citationIds:[original.id]}),new Map(evidence.map(receipt=>[receipt.id,receipt]))),trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[original.id]}};
   }};
   node=await buildApp(config(directory),{backgroundWorker:false,agent});
   t.after(async()=>{release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -152,21 +136,17 @@ for(const trigger of ['delete','revoke'] as const)test(`a ${trigger} during a de
   const id=randomUUID(),pending=withFixtureOwnerModelWork(node,()=>node.queryRuns.perform(id,{question:'Generated fenced question'}));
   await started;
   if(trigger==='delete')node.store.delete(original.id);else node.store.invalidateConversationAnswers([original.id]);
+  release();
   await assert.rejects(pending);
   const failed=node.queryRuns.get(id);
   assert.equal(failed.status,'failed');
   assert.ok(failed.error?.code,'the failed run keeps a visible error receipt');
   assert.ok(failed.conversationId,'the visible failure receipt keeps the foreground question');
-  assert.equal(node.delegation.artifactMetadata('query:'+id).length,0);
-  assert.equal(node.delegation.result('query:'+id),undefined);
   const conversation=(await node.app.inject({url:'/api/conversations/'+failed.conversationId,headers})).json() as {turns:{status:string;error?:{code:string};question:string}[]};
   assert.equal(conversation.turns.length,1);
   assert.equal(conversation.turns[0]!.status,'failed');
   assert.equal(conversation.turns[0]!.question,'Generated fenced question');
   assert.ok(conversation.turns[0]!.error?.code);
-  release();
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(node.delegation.artifactMetadata('query:'+id).length,0,'a late child cannot publish after deletion or revocation');
 });
 
 test('an explicit plugin stop cancels accepted runs, aborts the model and fences its late result',async t=>{
@@ -185,12 +165,11 @@ test('an explicit plugin stop cancels accepted runs, aborts the model and fences
   assert.equal(cancelled.execution?.status,'cancelled');
   release();await stopping;
   assert.equal(node.queryRuns.get(id).status,'cancelled','the cancellation receipt stays readable after stop');
-  assert.equal(node.delegation.artifactMetadata('query:'+id).length,0);
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversation_turns').get()!.n,0);
   assert.throws(()=>node.queryRuns.start(randomUUID(),{question:'Generated closed query'}),{statusCode:503});
 });
 
-test('an interrupted query run resumes its durable checkpoint after a full restart and completes exactly once',async t=>{
+test('an interrupted standalone query run settles as interrupted on restart without duplicate turns',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-query-run-resume-'));
   let node:Awaited<ReturnType<typeof buildApp>>=undefined as never;
   t.after(async()=>{await node?.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -208,29 +187,12 @@ test('an interrupted query run resumes its durable checkpoint after a full resta
   assert.equal(accepted.statusCode,202,accepted.body);
   await started;
   assert.equal(node.queryRuns.get(id).status,'running');
-  const checkpoint=node.delegation.journal.payload<Record<string,unknown>>('query:'+id);
-  assert.equal(Object.hasOwn(checkpoint,'qualityStrategy'),false,'the checkpoint never stores a removed experiment strategy');
-  assert.equal(Object.hasOwn(checkpoint,'qualityStages'),false,'the checkpoint never stores removed experiment stages');
-  assert.equal(typeof checkpoint.configurationFingerprint,'string','the durable generation pin stays');
-  assert.ok(checkpoint.prepared,'the accepted run has a durable prepared checkpoint');
   await node.app.close();
 
-  let resumed=0;
-  node=await buildApp(config(directory),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>{resumed++;return plain('Generated resumed answer');}}});
-  const completed=await until(()=>{const run=node.queryRuns.get(id);return run.status==='completed'?run:undefined;},()=>node.queryRuns.get(id));
-  assert.equal(resumed,1,'only the restarted run executes the model');
-  assert.equal(completed.status,'completed');
-  assert.equal(Object.hasOwn(node.delegation.journal.payload<Record<string,unknown>>('query:'+id),'qualityStrategy'),false);
-  const conversation=(await node.app.inject({url:'/api/conversations/'+completed.conversationId,headers})).json() as {turns:{status:string;result:{answer:string}}[]};
-  assert.equal(conversation.turns.length,1,'the interrupted attempt publishes no duplicate turn');
-  assert.equal(conversation.turns[0]!.status,'completed');
-  assert.equal(conversation.turns[0]!.result.answer,'Generated resumed answer');
-  await node.app.close();
-
-  node=await buildApp(config(directory),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>{resumed++;return plain('Generated duplicate answer');}}});
-  assert.equal(node.queryRuns.get(id).status,'completed','a later restart reopens the completed receipt');
-  assert.equal(resumed,1,'a completed run is never executed twice');
-  const reopened=(await node.app.inject({url:'/api/conversations/'+completed.conversationId,headers})).json() as {turns:unknown[]};
-  assert.equal(reopened.turns.length,1);
+  node=await buildApp(config(directory),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async()=>plain('Unused')}});
+  const interrupted=node.queryRuns.get(id);
+  assert.equal(interrupted.status,'failed');
+  assert.equal(interrupted.error?.code,'interrupted');
+  assert.equal(node.store.db.prepare('SELECT count(*) n FROM conversation_turns').get()!.n,0,'an interrupted standalone run publishes no duplicate turn');
 });
 

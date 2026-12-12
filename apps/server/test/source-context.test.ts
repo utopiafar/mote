@@ -108,7 +108,7 @@ test('default unknown description-only processing inputs retain legacy identity 
     return [{kind:'generated',text:'Generated interpretation',metadata:{}}];
   }});
   const enqueue=()=>runtime.enqueue([{name:'fixture',processor:'fixture.description-only-race',inputs:[receipt.id]}]).fixture,legacy=enqueue();
-  const legacyJob=JSON.parse(String(store.db.prepare('SELECT json FROM processing_jobs WHERE id=?').get(legacy)!.json));
+  const legacyJob=JSON.parse(String(store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(legacy)!.json));
   assert.equal(legacyJob.contextInputs[0].fingerprint,sha256('null'));await runtime.tick();assert.equal(runtime.view().jobs.find(job=>job.id===legacy)?.state,'succeeded');assert.equal(enqueue(),legacy);
   sources.updateContext(sourceId,{expectedVersion:0,description:'Generated initial recording description'});const next=enqueue();assert.notEqual(next,legacy);changeWhileRunning=true;await runtime.tick();
   const stale=runtime.view().jobs.find(job=>job.id===next)!;assert.equal(stale.state,'stale');assert.equal(stale.reason,'input_changed');assert.deepEqual(stale.outputs,[]);

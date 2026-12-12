@@ -190,5 +190,5 @@ for(const stage of ['summary','semantic grouping'] as const)test(`file ${stage} 
   assert.equal(detail.job.summary_state,'succeeded');const summary=detail.artifacts.find(artifact=>artifact.kind==='summary')!;assert.deepEqual(summary.sections[0].citationIds,[citationId]);assert.equal(summary.sections[0].answer,`Generated cited summary [${citationId}]`);
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM file_summary_pages').get()!.n,1);
  }else assert.ok(detail.artifacts.some(artifact=>artifact.kind==='dialogue'&&artifact.semanticGrouping===true));
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM file_processor_waits').get()!.n,0);
+ assert.equal(node.processing.cancellation(original.id).wait,null);
 });

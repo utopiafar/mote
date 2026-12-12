@@ -41,7 +41,7 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
 }){
   // Private host receipts contain identities only; an input grant or model-authored
   // trace can never manufacture one. Failed attempts retain their diagnostic gap.
-  memories.store.db.exec('CREATE TABLE IF NOT EXISTS memory_integration_deliveries(operation_id TEXT NOT NULL,inputs_hash TEXT NOT NULL,step_id TEXT REFERENCES execution_steps(id) ON DELETE CASCADE,json TEXT NOT NULL,PRIMARY KEY(operation_id,inputs_hash))');
+  memories.store.db.exec('CREATE TABLE IF NOT EXISTS memory_integration_deliveries(operation_id TEXT NOT NULL,inputs_hash TEXT NOT NULL,step_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,json TEXT NOT NULL,PRIMARY KEY(operation_id,inputs_hash))');
   lifecycle.register({id:'consolidation',version:'2.0.0',stream:'memory',maxAttempts:3,async run(window,checkpoint,execution){
     if(window.checkpoint==='completed')return;
     let saved=window.checkpoint?checkpointSchema.parse(JSON.parse(window.checkpoint)):undefined;

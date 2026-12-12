@@ -51,20 +51,20 @@ export type RecordingState=ReturnType<typeof recordingState>;
 export function recordingWorkReadModel(store:Pick<Store,'db'>){
  const {db}=store;
  return {
-  mediaAttempt:(kind:string,epoch:string,account:string,version:string,id:string)=>{const row=db.prepare("SELECT id FROM execution_steps WHERE kind=? AND json_extract(input,'$.epoch')=? AND json_extract(input,'$.account')=? AND json_extract(input,'$.providerVersion')=? AND json_extract(input,'$.id')=? LIMIT 1").get(kind,epoch,account,version,id);return row?String(row.id):undefined;},
-  transcriptAttempt:(kind:string,epoch:string,id:string)=>{const row=db.prepare("SELECT id FROM execution_steps WHERE kind=? AND state IN ('waiting','running','failed','blocked') AND json_extract(input,'$.epoch')=? AND json_extract(input,'$.id')=? LIMIT 1").get(kind,epoch,id);return row?String(row.id):undefined;},
-  activeDiscovery:(kind:string,epoch:string)=>Number(db.prepare("SELECT count(*) n FROM execution_steps WHERE kind=? AND state IN ('waiting','running','blocked') AND json_extract(input,'$.epoch')=?").get(kind,epoch)!.n),
-  failedDiscoveries:(kind:string,epoch:string)=>(db.prepare("SELECT id FROM execution_steps WHERE kind=? AND state='failed' AND json_extract(input,'$.epoch')=?").all(kind,epoch) as {id:string}[]).map(row=>row.id),
-  dueSteps:(kinds:string[],now:number)=>(db.prepare("SELECT id FROM execution_steps WHERE kind IN (SELECT value FROM json_each(?)) AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all(JSON.stringify(kinds),now) as {id:string}[]).map(row=>row.id),
-  hasPage:(operationId:string,kind:string,start:string,cursor:string)=>Boolean(db.prepare("SELECT 1 FROM execution_steps WHERE operation_id=? AND kind=? AND json_extract(input,'$.start')=? AND json_extract(input,'$.cursor')=?").get(operationId,kind,start,cursor)),
-  remainingDiscovery:(operationId:string,kind:string,id:string)=>Number(db.prepare("SELECT count(*) n FROM execution_steps WHERE operation_id=? AND kind=? AND id!=? AND state!='succeeded'").get(operationId,kind,id)!.n),
+  mediaAttempt:(kind:string,epoch:string,account:string,version:string,id:string)=>{const row=db.prepare("SELECT id FROM jobs WHERE kind=? AND json_extract(input,'$.epoch')=? AND json_extract(input,'$.account')=? AND json_extract(input,'$.providerVersion')=? AND json_extract(input,'$.id')=? LIMIT 1").get(kind,epoch,account,version,id);return row?String(row.id):undefined;},
+  transcriptAttempt:(kind:string,epoch:string,id:string)=>{const row=db.prepare("SELECT id FROM jobs WHERE kind=? AND state IN ('waiting','running','failed','blocked') AND json_extract(input,'$.epoch')=? AND json_extract(input,'$.id')=? LIMIT 1").get(kind,epoch,id);return row?String(row.id):undefined;},
+  activeDiscovery:(kind:string,epoch:string)=>Number(db.prepare("SELECT count(*) n FROM jobs WHERE kind=? AND state IN ('waiting','running','blocked') AND json_extract(input,'$.epoch')=?").get(kind,epoch)!.n),
+  failedDiscoveries:(kind:string,epoch:string)=>(db.prepare("SELECT id FROM jobs WHERE kind=? AND state='failed' AND json_extract(input,'$.epoch')=?").all(kind,epoch) as {id:string}[]).map(row=>row.id),
+  dueSteps:(kinds:string[],now:number)=>(db.prepare("SELECT id FROM jobs WHERE kind IN (SELECT value FROM json_each(?)) AND state IN ('waiting','running') AND available_at<=? LIMIT 100").all(JSON.stringify(kinds),now) as {id:string}[]).map(row=>row.id),
+  hasPage:(operationId:string,kind:string,start:string,cursor:string)=>Boolean(db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND kind=? AND json_extract(input,'$.start')=? AND json_extract(input,'$.cursor')=?").get(operationId,kind,start,cursor)),
+  remainingDiscovery:(operationId:string,kind:string,id:string)=>Number(db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind=? AND id!=? AND state!='succeeded'").get(operationId,kind,id)!.n),
   steps:(kinds:string[],epoch:string,args:{cursor?:number;limit:number;problemsFirst?:boolean})=>{
    const clauses=["kind IN (SELECT value FROM json_each(?))","json_extract(input,'$.epoch')=?"],values:(string|number)[]=[JSON.stringify(kinds),epoch];
    if(args.cursor!==undefined){clauses.push('rowid<?');values.push(args.cursor);}
-   return db.prepare(`SELECT rowid,id FROM execution_steps WHERE ${clauses.join(' AND ')} ORDER BY ${args.problemsFirst?"state IN ('failed','blocked') DESC,":''}rowid DESC LIMIT ?`).all(...values,args.limit+1) as {rowid:number;id:string}[];
+   return db.prepare(`SELECT rowid,id FROM jobs WHERE ${clauses.join(' AND ')} ORDER BY ${args.problemsFirst?"state IN ('failed','blocked') DESC,":''}rowid DESC LIMIT ?`).all(...values,args.limit+1) as {rowid:number;id:string}[];
   },
-  count:(kinds:string[],states:string[],epoch:string)=>Number(db.prepare("SELECT count(*) n FROM execution_steps WHERE kind IN (SELECT value FROM json_each(?)) AND state IN (SELECT value FROM json_each(?)) AND json_extract(input,'$.epoch')=?").get(JSON.stringify(kinds),JSON.stringify(states),epoch)!.n),
-  retryableSteps:(kinds:string[],epoch:string)=>(db.prepare("SELECT id FROM execution_steps WHERE kind IN (SELECT value FROM json_each(?)) AND state IN ('failed','blocked') AND json_extract(input,'$.epoch')=?").all(JSON.stringify(kinds),epoch) as {id:string}[]).map(row=>row.id),
+  count:(kinds:string[],states:string[],epoch:string)=>Number(db.prepare("SELECT count(*) n FROM jobs WHERE kind IN (SELECT value FROM json_each(?)) AND state IN (SELECT value FROM json_each(?)) AND json_extract(input,'$.epoch')=?").get(JSON.stringify(kinds),JSON.stringify(states),epoch)!.n),
+  retryableSteps:(kinds:string[],epoch:string)=>(db.prepare("SELECT id FROM jobs WHERE kind IN (SELECT value FROM json_each(?)) AND state IN ('failed','blocked') AND json_extract(input,'$.epoch')=?").all(JSON.stringify(kinds),epoch) as {id:string}[]).map(row=>row.id),
  };
 }
 export type RecordingWorkReadModel=ReturnType<typeof recordingWorkReadModel>;

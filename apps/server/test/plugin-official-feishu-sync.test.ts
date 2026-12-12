@@ -86,7 +86,7 @@ async function materialBody(f:Awaited<ReturnType<typeof fixture>>,externalId:str
  for(;;){
   await f.node.materialOrganizer.tick(1000);const record=f.node.materials.get(materialId(id,externalId)),head=f.node.sources.getItem(id,externalId);
   if(record&&record.coverage.reason!=='source_evidence_changed'&&f.node.materials.members(record.ref).items.some(member=>member.ref==='capture:'+head?.captureId))break;
-  assert.ok(Date.now()<until,'the actual source Material must finish the bounded generated batches: '+JSON.stringify({record,groups:f.node.store.db.prepare('SELECT * FROM material_organizer_groups WHERE material_id=?').all(materialId(id,externalId)),steps:f.node.store.db.prepare("SELECT state,error,COUNT(*) n FROM execution_steps GROUP BY state,error").all()}));
+  assert.ok(Date.now()<until,'the actual source Material must finish the bounded generated batches: '+JSON.stringify({record,groups:f.node.store.db.prepare('SELECT * FROM material_organizer_groups WHERE material_id=?').all(materialId(id,externalId)),steps:f.node.store.db.prepare("SELECT state,error,COUNT(*) n FROM jobs GROUP BY state,error").all()}));
   await new Promise(resolve=>setTimeout(resolve,10));
  }
  const record=await f.request('/api/materials/'+materialId(id,externalId));

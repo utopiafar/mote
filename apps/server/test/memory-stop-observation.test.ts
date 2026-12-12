@@ -72,7 +72,7 @@ for(const localCleanup of [true,false])test(`automatic stop rolls back a tail SQ
   const db=node.store.db,command={operationId:randomUUID(),expectedRevision:node.memoryAutomation.state().revision};
   const grants=()=>db.prepare('SELECT * FROM memory_input_authorizations ORDER BY rowid').all();
   assert.ok(grants().some(row=>row.authorized===1&&row.revoked_at===null),'the real intake produced durable automatic grants');
-  const rows=()=>({jobs:db.prepare('SELECT * FROM memory_jobs ORDER BY rowid').all(),batches:db.prepare('SELECT * FROM memory_batches ORDER BY rowid').all(),outputs:db.prepare('SELECT * FROM memory_phase_outputs ORDER BY step_id').all(),steps:db.prepare('SELECT * FROM execution_steps ORDER BY rowid').all(),lifecycle:db.prepare('SELECT * FROM memory_lifecycle_state ORDER BY id').all(),grants:grants(),control:node.memoryAutomation.state()});
+  const rows=()=>({jobs:db.prepare('SELECT * FROM memory_jobs ORDER BY rowid').all(),batches:db.prepare('SELECT * FROM memory_batches ORDER BY rowid').all(),outputs:db.prepare('SELECT * FROM memory_phase_outputs ORDER BY step_id').all(),steps:db.prepare('SELECT * FROM jobs ORDER BY rowid').all(),lifecycle:db.prepare('SELECT * FROM memory_lifecycle_state ORDER BY id').all(),grants:grants(),control:node.memoryAutomation.state()});
   const before=rows();assert.equal(before.outputs.length,1,'successful extraction is already a real committed phase output');
   const liveSteps=before.steps.filter(step=>step.state==='running');assert.ok(liveSteps.length>=3,'lifecycle, batch and review all hold actual running grants');
   db.exec("CREATE TEMP TRIGGER generated_stop_tail_failure BEFORE INSERT ON memory_control_commands BEGIN SELECT RAISE(ABORT,'Generated stop tail failure'); END");
@@ -87,7 +87,7 @@ for(const localCleanup of [true,false])test(`automatic stop rolls back a tail SQ
   assert.equal(node.memoryPipeline.get(job.id).cancellationCause,'authority');
   assert.equal(node.memoryPipeline.get(automaticJob.id).status,'cancelled','the direct automatic job participates in the same stop transaction');
   assert.equal(reviewSignal.aborted,localCleanup);assert.deepEqual(abortTransactions,localCleanup?[false]:[]);
-  for(const step of liveSteps){assert.equal(node.executor.get(String(step.id))!.state,'cancelled');assert.equal(db.prepare('SELECT fence FROM execution_steps WHERE id=?').get(step.id)!.fence,null);}
+  for(const step of liveSteps){assert.equal(node.executor.get(String(step.id))!.state,'cancelled');assert.equal(db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)!.fence,null);}
   assert.equal(db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
   assert.ok(grants().every(row=>row.authorized!==1||row.revoked_at!==null));
   const revision=node.memoryAutomation.state().revision;

@@ -223,7 +223,7 @@ test('before-event work follows the current event version and rejects a cancelle
  assert.throws(()=>f.node.assistantRoutines.admit({ruleId:rule.id,revision:rule.revision,scheduledAt:rule.nextDue}));
  f.setClock('2026-11-01T09:30:00Z');const task=f.node.assistantRoutines.admit({ruleId:rule.id,revision:rule.revision,scheduledAt:'2026-11-01T09:30:00.000Z'});
  await entered.promise;await event('3','2026-11-01T10:00:00Z','cancelled');release.release();
- const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='batch.item'")
+ const step=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'")
   .get('assistant.task:'+String(f.node.store.db.prepare('SELECT request_id FROM task_records WHERE id=?').get(task.taskId)!.request_id))!;
  await until(()=>!f.node.executor.isActiveStep(String(step.id)));await f.node.executor.tick();
  assert.equal(f.node.store.db.prepare('SELECT result_json FROM task_records WHERE id=?').get(task.taskId)!.result_json,null);
@@ -275,7 +275,7 @@ for(const action of ['edit','pause','exclude','stop'] as const)test(`${action} d
   const response=await f.node.app.inject({method:'POST',url:`/api/assistant/routines/${rule.id}`,headers,payload:{expectedRevision:rule.revision,...(action==='pause'?{enabled:false}:{goal:'Updated generated review'})}});
   assert.equal(response.statusCode,200,response.body);
  }else if(action==='exclude')f.command('exclude',['device:generated-protected']);else {f.command('stop');assert.equal(held?.signal?.aborted,true);}
- const step=f.node.store.db.prepare("SELECT id FROM execution_steps WHERE operation_id=? AND kind='batch.item'")
+ const step=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'")
   .get('assistant.task:'+String(f.node.store.db.prepare('SELECT request_id FROM task_records WHERE id=?').get(task.taskId)!.request_id))!;
  release.release();await until(()=>!f.node.executor.isActiveStep(String(step.id)));
  await f.node.executor.tick();

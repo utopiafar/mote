@@ -114,7 +114,7 @@ test('ordinary source-item work pins a declared recipe and fails closed without 
   assert.equal(materials.list().items.length,0);
   organizers.sourceItemRecipes.registry.installComponent({id:'mote.capture-raw-reader',version:'1',kind:'raw-reader'});
   await organizers.tick();
-  const input=JSON.parse(String(store.db.prepare("SELECT input FROM execution_steps WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='mote.source-item'").get()?.input));
+  const input=JSON.parse(String(store.db.prepare("SELECT input FROM jobs WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='mote.source-item'").get()?.input));
   const pin=organizers.sourceItemRecipes.resolveForSourceId('fixture-recipe');
   assert.equal(input.recipe.recipeId,pin.recipeId);
   assert.equal(input.recipe.configFingerprint,pin.configFingerprint);
@@ -356,7 +356,7 @@ test('a source deletion during build revokes the old worker before publication',
   await store.ingest({id:captureId,deviceId:'fixture-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:at(0),durationMs:0,ocrText:'Generated original'});
   await organizers.tick();
   assert.equal(materials.get(materialKey),undefined);
-  assert.equal(store.db.prepare("SELECT state FROM execution_steps WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='fixture.revoked'").get()?.state,'stale');
+  assert.equal(store.db.prepare("SELECT state FROM jobs WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='fixture.revoked'").get()?.state,'stale');
   await organizers.tick();
   assert.equal(materials.get(materialKey),undefined);
 });
@@ -371,14 +371,14 @@ test('failed organizer stays terminal across restart until explicitly retried',a
   assert.equal(runtime.status().cursor,1,'the cursor records durable discovery even when execution fails');
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_organizer_inputs WHERE organizer_id='fixture.probe'").get()!.n,1);
   assert.equal(runtime.status().pendingSteps,0);assert.equal(runtime.status().failedSteps,1);
-  const failed=store.db.prepare("SELECT id,attempts FROM execution_steps WHERE kind='material.organizer' AND state='failed'").get()!;
+  const failed=store.db.prepare("SELECT id,attempts FROM jobs WHERE kind='material.organizer' AND state='failed'").get()!;
   await runtime.close();
   const succeeding:MaterialOrganizer={...custom,build:()=>undefined};
   const restarted=new MaterialOrganizerRuntime(store,materials,[succeeding]);
   cleanup.push(()=>restarted.close());
   assert.equal(await restarted.tick(),0,'startup cannot replay a deterministic failure');
   assert.equal(restarted.status().failedSteps,1);
-  assert.equal(store.db.prepare('SELECT attempts FROM execution_steps WHERE id=?').get(failed.id)!.attempts,failed.attempts);
+  assert.equal(store.db.prepare('SELECT attempts FROM jobs WHERE id=?').get(failed.id)!.attempts,failed.attempts);
   restarted.executor.retry(String(failed.id),true);
   assert.equal(await restarted.tick(),0,'explicit retry consumes the persisted step without rediscovering the capture');
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_organizer_inputs WHERE organizer_id='fixture.probe'").get()!.n,1);
@@ -442,7 +442,7 @@ test('new higher priority organizer backfills old captures and replaces the fall
   unregister();
   organizers.registry.register(plugin);
   assert.equal(organizers.status().failedSteps,1,'registering the same component version cannot replay a terminal failure');
-  const failed=store.db.prepare("SELECT id FROM execution_steps WHERE kind='material.organizer' AND state='failed' AND json_extract(input,'$.organizerId')=?").get(plugin.id)!;
+  const failed=store.db.prepare("SELECT id FROM jobs WHERE kind='material.organizer' AND state='failed' AND json_extract(input,'$.organizerId')=?").get(plugin.id)!;
   organizers.executor.retry(String(failed.id),true);
   assert.equal(await organizers.tick(),0,'the corrected pinned component retries its durable step');
   const replacement=materials.get(id)!;
@@ -543,7 +543,7 @@ test('organizer status excludes historical failures and counts current failures 
  const item={externalId:'generated',revision:'1',kind:'message',layer:'original',observedAt:at(0),text:'Generated v1'};
  await sources.upsert('fixture-status',item);await assert.rejects(runtime.tick(),/Generated failure/);
  assert.equal(runtime.status().pendingSteps,0);assert.equal(runtime.status().failedSteps,1);
- const old=store.db.prepare("SELECT id,operation_id FROM execution_steps WHERE kind='material.organizer' AND state='failed'").get()!;
+ const old=store.db.prepare("SELECT id,operation_id FROM jobs WHERE kind='material.organizer' AND state='failed'").get()!;
  linkOperationParent(store,'workflow:fixture-parent',String(old.operation_id));
  assert.equal(runtime.status().failedSteps,1,'parent membership does not multiply a step');
  runtime.executor.retry(String(old.id),false);assert.equal(runtime.status().pendingSteps,1);assert.equal(runtime.status().failedSteps,0);
