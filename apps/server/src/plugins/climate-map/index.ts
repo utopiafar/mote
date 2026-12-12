@@ -4,7 +4,9 @@ import type { QueryInput } from '@mote/agent';
 import type { QueryResult } from '@mote/shared';
 import {
   CLIMATE_MAP_BUILD_ID,
+  CLIMATE_MAP_PAGE_ID,
   CLIMATE_MAP_PLUGIN_ID,
+  CLIMATE_MAP_ROUTE,
   CLIMATE_WEATHERS,
   type ClimateAnalyzeResponse,
   type ClimateDayRecord,
@@ -100,6 +102,7 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     name: () => moteText('气候地图'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [{ pageId: CLIMATE_MAP_PAGE_ID, route: `#/${CLIMATE_MAP_ROUTE}`, label: () => moteText('气候地图'), group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();

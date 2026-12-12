@@ -4,7 +4,9 @@ import type { QueryInput } from '@mote/agent';
 import type { QueryResult } from '@mote/shared';
 import {
   BROWSING_FOOTPRINT_BUILD_ID,
+  BROWSING_FOOTPRINT_PAGE_ID,
   BROWSING_FOOTPRINT_PLUGIN_ID,
+  BROWSING_FOOTPRINT_ROUTE,
   BROWSING_ITEM_KINDS,
   type BrowsingAnalyzeResponse,
   type BrowsingFootprintSummaryResponse,
@@ -71,6 +73,7 @@ export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps)
     name: () => moteText('浏览足迹'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [{ pageId: BROWSING_FOOTPRINT_PAGE_ID, route: `#/${BROWSING_FOOTPRINT_ROUTE}`, label: () => moteText('浏览足迹'), group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();

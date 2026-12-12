@@ -322,11 +322,13 @@ internal enum class IdeasFilter(val label: String) { ALL("全部"), YOURS("需�
 internal data class AssistantIdeasData(
     val revision: String,
     val watermark: Long,
+    val questionWatermark: Long = 0L,
     val yours: List<AssistantIdeaRow>,
     val mine: List<AssistantIdeaRow>,
     val started: List<StartedIdeaRow>,
 ) {
     val pendingCount get() = yours.size + mine.size
+    val canIgnoreAll get() = watermark > 0L || questionWatermark > 0L
     fun handled(row: AssistantIdeaRow) = copy(yours = yours - row, mine = mine - row)
 }
 
@@ -349,6 +351,7 @@ internal class AssistantIdeas(
         return AssistantIdeasData(
             AssistantJson.string(view, "revision"),
             view.getLong("watermark"),
+            view.optLong("questionWatermark", 0L).coerceAtLeast(0L),
             AssistantJson.rows(view, "yours", AssistantIdeaRow::read),
             AssistantJson.rows(view, "mine", AssistantIdeaRow::read),
             AssistantJson.rows(view, "started", StartedIdeaRow::read),
@@ -377,12 +380,18 @@ internal class AssistantIdeas(
     }
 
     fun ignoreAll(view: AssistantIdeasData): AssistantIdeasData {
-        require(view.watermark > 0)
-        val reply = api.client.post("/api/assistant/ideas/ignore-all", JSONObject().put("upToSeq", view.watermark))
+        require(view.canIgnoreAll)
+        val payload = JSONObject()
+            .put("upToSeq", view.watermark)
+            .put("viewRevision", view.revision)
+        if (view.questionWatermark > 0L) payload.put("upToQuestionAt", view.questionWatermark)
+        val reply = api.client.post("/api/assistant/ideas/ignore-all", payload)
         val ignored = reply.getInt("ignored")
-        val seen = (view.mine + view.yours).filter { IdeaAction.IGNORE in it.actions && it.seq in 1..view.watermark }
+        val seen = (view.mine + view.yours).filter {
+            IdeaAction.IGNORE in it.actions && (it.seq in 1..view.watermark || (it.source == "owner-question" && view.questionWatermark > 0L))
+        }
         // Other clients may have acted since this snapshot. Re-read in that case.
-        return if (ignored == seen.size) view.copy(mine = view.mine - seen.toSet(), yours = view.yours - seen.toSet(), watermark = 0)
+        return if (ignored == seen.size) view.copy(mine = view.mine - seen.toSet(), yours = view.yours - seen.toSet(), watermark = 0, questionWatermark = 0)
         else view
     }
 }
@@ -723,7 +732,7 @@ private class AssistantIdeasPage(
 
     init {
         ui.assistantTabHeader(MoteI18n.text("点子"), MoteGlyph.MORE, "更多") { anchor ->
-            snapshot?.takeIf { it.watermark > 0 }?.let { view ->
+            snapshot?.takeIf { it.canIgnoreAll }?.let { view ->
                 showMenu(anchor, listOf("全部忽略" to { command(view) { ideas.ignoreAll(view) } }))
             }
         }
@@ -864,7 +873,11 @@ private class AssistantIdeasPage(
         val current = { visit() && currentAccess() }
         root.removeAllViews()
         taskDetail = AssistantTaskView(activity, api, id, current) { destination ->
-            if (destination is AssistantOpen.Question) screen.openAssistantQuestion(destination, current)
+            when (destination) {
+                is AssistantOpen.Question -> screen.openAssistantQuestion(destination, current)
+                is AssistantOpen.Evidence -> screen.openWorkEvidence(destination.ref)
+                is AssistantOpen.Task -> openTask(destination.id)
+            }
         }.also {
             root.addView(it, LinearLayout.LayoutParams(-1, -2))
             it.refresh()

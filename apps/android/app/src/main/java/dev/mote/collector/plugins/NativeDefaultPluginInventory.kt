@@ -50,6 +50,7 @@ internal object NativeDefaultPluginInventory {
         NativeComponentOwner("application", APPLICATION_CLASS, HOST_SHELL, null),
         NativeComponentOwner("activity", component("MainActivity"), HOST_SHELL, null),
         NativeComponentOwner("activity", component("CentralActivity"), HOST_SHELL, null),
+        NativeComponentOwner("activity", component("CentralPluginWebActivity"), HOST_SHELL, null),
 
         NativeComponentOwner("activity", component("CaptureStatusActivity"), "dev.mote.capture", CapturePlugin.PROJECTION_CAPABILITY),
         NativeComponentOwner("activity", component("ProjectionResumeActivity"), "dev.mote.capture", CapturePlugin.PROJECTION_CAPABILITY),

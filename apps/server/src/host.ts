@@ -60,7 +60,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
-import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain } from './config.js';
+import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain,uiConfigDomain } from './config.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
 import { ConnectionError,Connections,type ConnectionCredential } from './connections.js';
@@ -847,7 +847,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();
-  registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
+  registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,uiPagesConfig:()=>({revision:configService.view().revision,pinnedPages:configService.current(uiConfigDomain).pinnedPages}),owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
   registerHotwordRoutes(app,hotwords,ownerAudioGuard);
   registerVoiceprintRoutes(app,voiceprints,ownerAudioGuard);

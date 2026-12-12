@@ -12,15 +12,26 @@ export interface PluginControlHttpDeps {
   bindings: { view(): MemoryBindingView };
   automation: Pick<MemoryAutomation,'command'>;
   owner: (request: FastifyRequest) => void;
+  uiPagesConfig?: () => { revision: number; pinnedPages: readonly string[] };
 }
 
 /** Owner-only control plane. Query-agent tools never register these methods.
  * Routes keep their existing paths, while package and trusted build responses
  * project the same durable build/instance records; installation is never
  * treated as enabled. */
-export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindings, automation, owner}: PluginControlHttpDeps) {
+export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindings, automation, owner, uiPagesConfig}: PluginControlHttpDeps) {
   const id = (request: FastifyRequest) => z.object({id: z.string().min(1)}).parse(request.params).id;
   app.get('/api/plugins', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, plugins.view()); });
+  app.get('/api/ui/plugin-pages', async (request, reply) => {
+    owner(request);
+    const ui = uiPagesConfig?.() ?? { revision: 0, pinnedPages: [] };
+    return sendConditionalJson(request, reply, {
+      schemaVersion: 1,
+      revision: ui.revision,
+      pinnedPages: [...ui.pinnedPages],
+      pages: plugins.uiPages(),
+    });
+  });
   app.get('/api/plugins/host-capabilities', async request => { owner(request); return plugins.hostCapabilities(); });
   app.post('/api/plugins/resolve', async request => { owner(request); return plugins.resolve(request.body); });
   app.post('/api/plugins/install', async request => { owner(request); return plugins.install(request.body); });

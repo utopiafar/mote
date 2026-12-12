@@ -6,7 +6,9 @@ import {
   SPENDING_CATEGORIES,
   SPENDING_ENTRY_STATUSES,
   SPENDING_LEDGER_BUILD_ID,
+  SPENDING_LEDGER_PAGE_ID,
   SPENDING_LEDGER_PLUGIN_ID,
+  SPENDING_LEDGER_ROUTE,
   type SpendingAnalyzeResponse,
   type SpendingLedgerSummaryResponse,
 } from '@mote/shared/spending-ledger';
@@ -87,6 +89,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     name: () => moteText('消费账本'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [{ pageId: SPENDING_LEDGER_PAGE_ID, route: `#/${SPENDING_LEDGER_ROUTE}`, label: () => moteText('消费账本'), group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();

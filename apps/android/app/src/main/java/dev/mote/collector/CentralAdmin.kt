@@ -183,16 +183,30 @@ internal class CentralAdmin(
         ui.button(MoteI18n.text("来源与外部应用")) { connectors() }
         val api = client
         ui.work(MoteI18n.text("正在读取…"), { api.get("/api/configuration") }) { configuration ->
-            val groups = configuration.optJSONArray("groups") ?: JSONArray()
-            for (i in 0 until groups.length()) {
-                val group = groups.getJSONObject(i)
-                ui.disclosure(group.optString("title")) { card ->
-                    ui.text(group.optString("description"), parent = card)
-                    val fields = group.optJSONArray("fields") ?: JSONArray()
-                    for (j in 0 until fields.length()) {
-                        val field = fields.getJSONObject(j)
-                        ui.text(field.optString("label") + " · " + field.opt("value"), parent = card)
-                        ui.text(field.optString("description"), NativeFontRole.SUPPORT, card)
+            val domains = configuration.optJSONArray("domains")
+            if (domains != null && domains.length() > 0) {
+                for (i in 0 until domains.length()) {
+                    val domain = domains.getJSONObject(i)
+                    val id = domain.optString("id").ifBlank { domain.optString("title") }
+                    ui.disclosure(label(id)) { card ->
+                        if (domain.optBoolean("restartRequired", false)) {
+                            ui.text(MoteI18n.text("修改后需要重启中央生效"), NativeFontRole.META, card)
+                        }
+                        values(domain.opt("effective") ?: domain.opt("value"), card)
+                    }
+                }
+            } else {
+                val groups = configuration.optJSONArray("groups") ?: JSONArray()
+                for (i in 0 until groups.length()) {
+                    val group = groups.getJSONObject(i)
+                    ui.disclosure(group.optString("title")) { card ->
+                        ui.text(group.optString("description"), parent = card)
+                        val fields = group.optJSONArray("fields") ?: JSONArray()
+                        for (j in 0 until fields.length()) {
+                            val field = fields.getJSONObject(j)
+                            ui.text(field.optString("label") + " · " + field.opt("value"), parent = card)
+                            ui.text(field.optString("description"), NativeFontRole.SUPPORT, card)
+                        }
                     }
                 }
             }

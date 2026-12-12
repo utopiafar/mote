@@ -1,7 +1,35 @@
-import { configureLocale, getLanguagePreference, negotiateLocale, loadLocale } from '@mote/shared/i18n';
+import { configureLocale, getLanguagePreference, negotiateLocale, loadLocale, type Locale } from '@mote/shared/i18n';
 
+const embedParams = (() => {
+  const hashQuery = typeof location !== 'undefined' ? location.hash.split('?')[1] ?? '' : '';
+  const searchQuery = typeof location !== 'undefined' ? location.search.slice(1) : '';
+  return new URLSearchParams(hashQuery || searchQuery);
+})();
+
+if (embedParams.get('embed') === 'mobile') {
+  try { sessionStorage.setItem('mote.embed', 'mobile'); } catch {}
+}
+const embedTheme = embedParams.get('theme');
+if (embedTheme === 'light' || embedTheme === 'dark') {
+  try { sessionStorage.setItem('mote.embed.theme', embedTheme); } catch {}
+  document.documentElement.dataset.colorScheme = embedTheme;
+} else {
+  try {
+    const savedTheme = sessionStorage.getItem('mote.embed.theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.colorScheme = savedTheme;
+  } catch {}
+}
+try {
+  if (sessionStorage.getItem('mote.embed') === 'mobile') {
+    document.documentElement.dataset.embed = 'mobile';
+  }
+} catch {}
+
+const embedLang = embedParams.get('lang');
 const preference = getLanguagePreference();
-const locale = preference === 'system' ? negotiateLocale(navigator.languages) : preference;
+const locale: Locale = (embedLang === 'zh-CN' || embedLang === 'en')
+  ? embedLang
+  : (preference === 'system' ? negotiateLocale(navigator.languages) : preference);
 configureLocale(() => locale);
 
 // Module-level presentation strings in main's imports must see the loaded catalogs.

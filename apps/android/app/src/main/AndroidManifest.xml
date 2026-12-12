@@ -65,6 +65,9 @@
         <activity android:configChanges="uiMode" android:name=".CentralActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
             <meta-data android:name="mote.plugin.owner" android:value="host.shell" />
         </activity>
+        <activity android:configChanges="uiMode|orientation|screenSize" android:name=".CentralPluginWebActivity" android:exported="false" android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="mote.plugin.owner" android:value="host.shell" />
+        </activity>
         <activity android:configChanges="uiMode" android:name=".AssistantInboxActivity" android:exported="false">
             <meta-data android:name="mote.plugin.owner" android:value="dev.mote.system-entries" />
         </activity>
