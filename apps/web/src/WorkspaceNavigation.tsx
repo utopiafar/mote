@@ -8,7 +8,7 @@ export function primaryDestination(page:Page):Page|undefined {
   const entry=webFeatures.page(page);
   if(entry?.navItem||entry?.standalone)return page;
   if(page==='search'||assistantPage(page))return 'ask';
-  if(page==='coding'||sectionFor(page)==='library')return 'archive';
+  if(page==='coding'||page==='insights'||sectionFor(page)==='library')return 'archive';
   if(sectionFor(page)==='connections')return 'sources';
   if(page==='processing')return 'activity';
   if(['activity','actions','unavailable','ask'].includes(page))return;

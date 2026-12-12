@@ -127,16 +127,16 @@ export function TimeAllocationPage({ api }: { api: Api }) {
         .ta-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
         .ta-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
         .ta-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .ta-controls input, .ta-row select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); color: inherit; }
+        .ta-controls input, .ta-row select { padding: 6px 10px; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
         .ta-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-        .ta-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); }
-        .ta-card small { color: var(--muted, #64748b); display: block; margin-bottom: 4px; }
+        .ta-card { padding: 14px 16px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); }
+        .ta-card small { color: var(--mote-muted, #64748b); display: block; margin-bottom: 4px; }
         .ta-card strong { font-size: 20px; }
-        .ta-bar { display: flex; height: 14px; border-radius: 999px; overflow: hidden; background: var(--line, #e2e8f0); margin-top: 10px; }
+        .ta-bar { display: flex; height: 14px; border-radius: var(--mote-radius-indicator, 999px); overflow: hidden; background: var(--mote-fill, #e2e8f0); margin-top: 10px; }
         .ta-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; font-size: 13px; }
         .ta-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
         .ta-list { display: flex; flex-direction: column; gap: 10px; }
-        .ta-row { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .ta-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
       `}</style>
 
       <header className="ta-head">
@@ -148,14 +148,14 @@ export function TimeAllocationPage({ api }: { api: Api }) {
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="primary-button" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
             <Sparkles size={15} />{analyzing ? moteText('分析中…') : moteText('AI 洞察分析')}
           </button>
         </div>
       </header>
 
-      {error && <div className="banner error">{error}</div>}
-      {notice && <div className="banner">{notice}</div>}
+      {error && <div className="notice error" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
 
       {loading && !data ? <Loading /> : data && (
         <>

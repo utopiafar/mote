@@ -58,6 +58,7 @@ test('the legacy Coding page stays under Library and has a Library parent withou
  t.after(()=>fiber.dispose());
  assert.equal(webFeatures.page('coding')?.route,'library/coding','the legacy route remains registered');
  assert.equal(primaryDestination('coding'),'archive');assert.equal(parentDestination('coding'),'archive');
+ assert.equal(primaryDestination('insights'),'archive');assert.equal(parentDestination('insights'),'archive');
  const d=new JSDOM(renderToStaticMarkup(React.createElement(WorkspaceNavigation,{page:'coding',onPage:()=>{}}))).window.document;
  assert.equal(d.querySelector('button[aria-label="返回资料库"]')?.textContent,'返回上级');
  assert.equal(d.querySelector('select'),null,'a legacy-only route does not add a new tool dropdown');

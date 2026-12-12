@@ -138,13 +138,17 @@ export function DeclarativeView({ session, data, translate, onResult }: {
         case 'status': return <p key={i} role="status" className={`declarative-status ${c.state}`}>{t(c.textKey) || c.state}</p>;
         case 'list': {
           const raw = data?.[c.itemKey];
+          const heading = t(c.itemKey);
+          const wrap = (content: React.ReactNode) => heading && heading !== c.itemKey
+            ? <section key={i} className="declarative-section"><h3>{heading}</h3>{content}</section>
+            : content;
           // Absent data is pending; a malformed present array is an explicit
           // error state — never a render crash.
-          if (raw === undefined) return <p key={i} role="status" className="declarative-status pending">{t('pending') || 'pending'}</p>;
+          if (raw === undefined) return wrap(<p key={i} role="status" className="declarative-status pending">{t('pending') || 'pending'}</p>);
           const rows = (() => { try { return strictDataArray(raw, MAX_ITEMS) as Record<string, unknown>[]; } catch { return null; } })();
-          if (rows === null) return <p key={i} role="status" className="declarative-status error">{t('error') || 'error'}</p>;
-          if (rows.length === 0) return <p key={i} role="status" className="declarative-status empty">{t('empty') || 'empty'}</p>;
-          return <ul key={i} className="declarative-list">{rows.map((row, j) => <li key={j}>{c.fields.map((f, k) => <span key={k}>{t(f.labelKey)}{fieldValue(row, f)} </span>)}</li>)}</ul>;
+          if (rows === null) return wrap(<p key={i} role="status" className="declarative-status error">{t('error') || 'error'}</p>);
+          if (rows.length === 0) return wrap(<p key={i} role="status" className="declarative-status empty">{t('empty') || 'empty'}</p>);
+          return wrap(<ul key={i} className="declarative-list">{rows.map((row, j) => <li key={j}>{c.fields.map((f, k) => <span key={k} className="declarative-field">{f.labelKey && <span className="declarative-field-label">{t(f.labelKey)}</span>}<span className="declarative-field-value">{fieldValue(row, f)}</span></span>)}</li>)}</ul>);
         }
         case 'detail': return <dl key={i} className="declarative-detail">{c.fields.map((f, k) => <div key={k}><dt>{t(f.labelKey) || f.key}</dt><dd>{fieldValue(data ?? {}, f)}</dd></div>)}</dl>;
         case 'form': return <form key={i} className="declarative-form" onSubmit={e => {
@@ -154,9 +158,9 @@ export function DeclarativeView({ session, data, translate, onResult }: {
           run(c.submitCommand, input);
         }}>
           {c.fields.map((f, k) => <label key={k}>{t(f.labelKey) || f.key}<input name={f.key} type={f.input === 'boolean' ? 'checkbox' : f.input === 'number' ? 'number' : 'text'} required={f.required} /></label>)}
-          {c.submitCommand && <button type="submit">{t('submit') || 'submit'}</button>}
+          {c.submitCommand && <button type="submit" className="button primary">{t('submit') || 'submit'}</button>}
         </form>;
-        case 'action': return <button key={i} className="declarative-action" onClick={() => run(c.command)}>{t(c.labelKey) || c.command}</button>;
+        case 'action': return <button key={i} type="button" className="button declarative-action" onClick={() => run(c.command)}>{t(c.labelKey) || c.command}</button>;
       }
     })}
   </>;

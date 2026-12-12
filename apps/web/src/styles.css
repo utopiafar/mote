@@ -221,6 +221,7 @@ strong {
   padding: 3px 0;
   font-size: var(--mote-font-meta);
   color: var(--mote-accent);
+  text-decoration: none;
   white-space: nowrap;
 }
 .text-button:hover:not(:disabled) {
@@ -1400,8 +1401,8 @@ h1 { font-family:inherit;font-weight:600;letter-spacing:-.8px; }
 .evidence-text pre {font-size:var(--mote-font-body);}
 }
 .segmented-nav {display:flex;align-items:center;gap:5px;padding:5px;background:var(--mote-background);border:1px solid var(--mote-hair);border-radius:var(--mote-radius-container);width:fit-content;max-width:100%;flex-wrap:wrap;}
-.segmented-nav button {padding:10px 18px;font-size:var(--mote-font-action);color:var(--mote-muted);border-radius:var(--mote-radius-control);min-height:40px;}
-.segmented-nav button.active {background:var(--mote-surface);color:var(--mote-accent);box-shadow:none;font-weight:600;}
+.segmented-nav button,.segmented-nav a {display:inline-flex;align-items:center;justify-content:center;padding:10px 18px;font-size:var(--mote-font-action);color:var(--mote-muted);border-radius:var(--mote-radius-control);min-height:40px;text-decoration:none;}
+.segmented-nav button.active,.segmented-nav button[aria-current=page],.segmented-nav a.active,.segmented-nav a[aria-current=page] {background:var(--mote-surface);color:var(--mote-accent);box-shadow:none;font-weight:600;}
 .back-link {display:flex;align-items:center;gap:7px;width:fit-content;font-size:var(--mote-font-action);color:var(--mote-accent);text-decoration:none;margin:0 0 20px;padding:4px 0;min-height:32px;}
 .session-lifetime-control {display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:18px 0;border-block:1px solid var(--mote-divider);margin:20px 0;}
 .session-lifetime-control>span {display:flex;flex-direction:column;gap:7px;font-size:var(--mote-font-body);color:var(--mote-ink);}
@@ -1442,7 +1443,7 @@ h1 { font-family:inherit;font-weight:600;letter-spacing:-.8px; }
 .split-heading{align-items:flex-start;gap:17px;flex-direction:column;}
 .source-toolbar{align-items:flex-start;}
 .segmented-nav{width:100%;gap:3px;}
-.segmented-nav button{flex:1;padding:10px 12px;}
+.segmented-nav button,.segmented-nav a{flex:1;padding:10px 12px;}
 }
 .connect-modal {max-height:calc(100dvh - 32px);overflow-y:auto;}
 .login-endpoint {font-size:var(--mote-font-action);color:var(--mote-muted);line-height:1.6;}
@@ -1593,7 +1594,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .topbar .quick-note { padding-inline:12px; }
 }
 .segmented-nav { background:var(--mote-sidebar); border-color:var(--mote-hair); }
-.segmented-nav button.active { color:var(--mote-accent); background:var(--mote-surface); }
+.segmented-nav button.active,.segmented-nav button[aria-current=page],.segmented-nav a.active,.segmented-nav a[aria-current=page] { color:var(--mote-accent); background:var(--mote-surface); }
 .feature-json{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow:auto;font-size:var(--mote-font-meta);line-height:1.6;padding:16px;background:var(--mote-surface-sunken);border-radius:var(--mote-radius-container)}
 .material-detail{margin:16px 0;overflow-wrap:anywhere}
 .material-detail>.button,.evidence-text>.button{white-space:normal;max-width:100%;text-align:left}
@@ -1701,7 +1702,7 @@ h3 { font-size:var(--mote-font-row); font-weight:600; }
 .evidence-heading h2,.connect-modal h2,.evidence-text h3 { font:600 var(--mote-font-title)/1.4 var(--mote-font); letter-spacing:0; }
 .evidence-text,.material-detail { padding:var(--mote-space-panel); }
 .evidence-text dl,.evidence-text h4 { font-size:var(--mote-font-support); }
-.button,.text-button,.icon-button,.section-tabs button,.segmented-nav button { font-size:var(--mote-font-action); min-height:var(--mote-control-height); border-radius:var(--mote-radius-control); gap:var(--mote-space-inline); }
+.button,.text-button,.icon-button,.section-tabs button,.segmented-nav button,.segmented-nav a { font-size:var(--mote-font-action); min-height:var(--mote-control-height); border-radius:var(--mote-radius-control); gap:var(--mote-space-inline); }
 .button { color:var(--mote-ink); background:var(--mote-fill); border:0; padding:4px 12px; box-shadow:var(--mote-shadow-control); }
 .button.primary { color:var(--mote-primary-ink); background:var(--mote-primary-background); }
 .button.primary:hover:not(:disabled) { background:var(--mote-primary-hover); }
