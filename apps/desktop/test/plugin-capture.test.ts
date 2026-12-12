@@ -130,6 +130,7 @@ describe('capture plugin lifecycle', () => {
     expect(await fake.invoke(captureChannels.reviewPending, view())).toBeUndefined();
     // Shutdown is idempotent after the scope already disposed the plugin.
     current.shutdown();
+    await queue.close();
   });
 
   it('resumes the durable capture stage series after a process restart', async () => {
@@ -145,6 +146,7 @@ describe('capture plugin lifecycle', () => {
     const before = new DurableQueue(join(directory, 'queue'), settings, createCaptureStages());
     await before.initialize();
     await before.enqueue(first);
+    await before.close();
 
     const restarted = new DurableQueue(join(directory, 'queue'), settings, createCaptureStages());
     await restarted.initialize();
@@ -152,6 +154,7 @@ describe('capture plugin lifecycle', () => {
     const record = (await restarted.next())?.record.event;
     expect(record?.id).toBe(first.id);
     expect(record?.stateSeries?.samples).toHaveLength(2);
+    await restarted.close();
   });
 });
 
@@ -191,6 +194,7 @@ describe('capture plugin Central consumer', () => {
       expect(await response.json()).toMatchObject({id, source: 'note'});
     } finally {
       await host.requestQuit();
+      await queue.close();
       await node.app.close();
     }
   });
