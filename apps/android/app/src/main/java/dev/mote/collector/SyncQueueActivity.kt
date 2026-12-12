@@ -154,8 +154,10 @@ class SyncQueueActivity : MoteActivity() {
     private fun updateTabs() {
         currentTab.isSelected = !history; historyTab.isSelected = history
         MoteUi.action(currentTab, MoteUi.ButtonRole.TEXT); MoteUi.action(historyTab, MoteUi.ButtonRole.TEXT)
-        currentTab.paintFlags = if (!history) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
-        historyTab.paintFlags = if (history) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
+        MoteUi.textColor(currentTab, if (!history) NativeColorRole.ACCENT else NativeColorRole.MUTED)
+        MoteUi.textColor(historyTab, if (history) NativeColorRole.ACCENT else NativeColorRole.MUTED)
+        currentTab.paintFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or if (!history) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
+        historyTab.paintFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or if (history) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
         historyBody.visibility = if (history) android.view.View.VISIBLE else android.view.View.GONE
         rows.visibility = if (history) android.view.View.GONE else android.view.View.VISIBLE
         summary.visibility = if (history) android.view.View.GONE else android.view.View.VISIBLE

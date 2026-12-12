@@ -265,8 +265,9 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         body.removeAllViews()
         body.setPadding(ui.moteDp(20), ui.moteDp(10), ui.moteDp(20), ui.moteDp(24))
         messages = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
-        val conversation = askState.optString("conversationId").isNotBlank()
-        ui.restoreAskHeader()
+        val conversationId = askState.optString("conversationId")
+        val conversation = conversationId.isNotBlank()
+        ui.restoreAskHeader(conversation && mainConversationId != null && conversationId != mainConversationId)
         if (!conversation) ui.text(MoteI18n.text("想从留下的内容里找什么？"), NativeFontRole.TITLE_MOBILE, messages!!)
         val compose = ui.askComposer()
         offlineNotice = offlineRow().also(compose::addView)
@@ -689,7 +690,9 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 updateScope()
             }
             controlsAsk()
-            askState.optString("conversationId").takeIf(String::isNotBlank)?.let {
+            val activeId = askState.optString("conversationId")
+            ui.restoreAskHeader(activeId.isNotBlank() && activeId != id)
+            activeId.takeIf(String::isNotBlank)?.let {
                 loadConversation(it, lastConversationCursor) { submitLocalMessage() }
             }
         }
@@ -1315,7 +1318,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             library.captureEvidence(evidenceId,conversationId,scroll,excerpt = result.excerpt) {
                 val current = runCatching { CentralAccess.resolve(ui) }.getOrNull()
                 if (currentPage == "ask" && ui.client === api && askState.optString("conversationId") == conversationId && current != null && (current.server to current.generation) == expected) {
-                    ui.restoreAskHeader(); buildAsk()
+                    ui.restoreAskHeader(true); buildAsk()
                     loadConversation(conversationId,cursor) { ui.restoreContentScroll(scroll) }
                 } else refresh()
             }

@@ -32,7 +32,9 @@ internal object SecondaryUi {
         text = label; setOnClickListener { action() }
     }, primary).also { parent.addView(it, ViewGroup.MarginLayoutParams(-2, -2).apply { topMargin = parent.context.moteDp(MoteTheme.spaceInline); marginEnd = parent.context.moteDp(MoteTheme.spaceInline) }) }
 
-    fun actions(parent: LinearLayout): ViewGroup = SecondaryActions(parent.context).also { parent.addView(it, LinearLayout.LayoutParams(-1, -2)) }
+    fun actions(parent: LinearLayout): ViewGroup = SecondaryActions(parent.context).also {
+        parent.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = parent.context.moteDp(MoteTheme.spaceItem) })
+    }
 
     fun row(parent: LinearLayout, label: String, detail: String = "", icon: MoteGlyph? = null, action: () -> Unit): LinearLayout = LinearLayout(parent.context).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL

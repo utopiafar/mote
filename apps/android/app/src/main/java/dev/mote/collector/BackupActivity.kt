@@ -94,8 +94,10 @@ class BackupActivity : MoteActivity() {
             config.visibility = if (configTab) android.view.View.VISIBLE else android.view.View.GONE
             recordsTab.isSelected = !configTab; settingsTab.isSelected = configTab
             MoteUi.action(recordsTab, MoteUi.ButtonRole.TEXT); MoteUi.action(settingsTab, MoteUi.ButtonRole.TEXT)
-            recordsTab.paintFlags = if (!configTab) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
-            settingsTab.paintFlags = if (configTab) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
+            MoteUi.textColor(recordsTab, if (!configTab) NativeColorRole.ACCENT else NativeColorRole.MUTED)
+            MoteUi.textColor(settingsTab, if (configTab) NativeColorRole.ACCENT else NativeColorRole.MUTED)
+            recordsTab.paintFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or if (!configTab) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
+            settingsTab.paintFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or if (configTab) android.graphics.Paint.UNDERLINE_TEXT_FLAG else 0
         }
         recordsTab.setOnClickListener { configTab = false; select() }
         settingsTab.setOnClickListener { configTab = true; select() }
