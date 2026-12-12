@@ -1,42 +1,26 @@
 #!/usr/bin/env node
 // Explicit profiles only. Ambient MOTE_* variables never choose a target or supply credentials.
 import {parseMoteArguments} from './mote-options.mjs';
-import { writeFile,readFile,stat } from 'node:fs/promises';
+import { writeFile,stat } from 'node:fs/promises';
 import { join,resolve } from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import { profilePaths, initialize, loadProfile, isolatedEnvironment, inheritedProxyEnvironment, withProfileLock, startNative, nativeIdentity, health, compose, execute, backupProfile, restoreProfile, atomicJson, launchdXml, effectiveConfiguration, setPublicUrl, updateProfileConfiguration, migrateStorageOwner, setDevLogRetentionDefaults } from './profile-lib.mjs';
-import { configureTunnel, runNativeTunnel, nativeTunnelArgs, nativeTunnelIdentity, stopNativeTunnel } from './tunnel-lib.mjs';
-import { startProfile as start, stopProfile as stop, changeProfileDeployment } from './update-deploy.mjs';
+import { profilePaths, initialize, loadProfile, isolatedEnvironment, inheritedProxyEnvironment, withProfileLock, startNative, startProfile as start, stopProfile as stop, nativeIdentity, health, compose, execute, backupProfile, restoreProfile, atomicJson, launchdXml, effectiveConfiguration, updateProfileConfiguration, migrateStorageOwner, setDevLogRetentionDefaults } from './profile-lib.mjs';
 const help = `Mote central profiles (Node 24+, default: dev; prod requires --profile prod)
   init [--profile dev|test|prod] [--home PATH] [--runtime native|docker] [--port N] [--image TAG] [--image-variant core|full] [--media-workers none|ocr|asr|ocr,asr] [--data-dir NATIVE_PATH | --volume DOCKER_VOLUME]
   start|run|stop|status|config|token|connectors-prepare [--profile NAME] [--home PATH]
   log-retention --defaults [--profile dev] [--home PATH] (adopt DEV per-file default; restart separately)
-  run-all [--profile NAME] [--home PATH] (native central + configured tunnel; Ctrl+C stops both)
   exec [--profile NAME] [--home PATH] -- COMMAND ARG...
   compose [--profile NAME] [--home PATH] -- build|ps|...
   backup [--profile NAME] [--home PATH] [--out NEW_DIRECTORY]
   restore --from BACKUP [--profile NAME] [--home PATH]
-  backup-schedule configure --enable|--disable [--interval-hours N] [--keep-count N] [--keep-days N] [--profile NAME] [--home PATH]
-  backup-schedule status|run-due|watch|restore-check [--from BACKUP] [--poll-seconds N] [--profile NAME] [--home PATH]
   launchd [--profile NAME] [--home PATH] [--node ABSOLUTE_NODE]
   migrate-storage-owner [--profile NAME] [--home PATH] (Docker only, stopped; preserve a backup first)
   media-runtime --role ocr|dialogue|local-image [--profile NAME] [--home PATH] [--python PYTHON_BINARY] (Native profile, stopped)
   media-import --role ocr|dialogue|speaker-wespeaker|local-image --from DIRECTORY [--profile NAME] [--home PATH] (verified offline model bundle)
-  tunnel --enable --token-file PRIVATE_FILE [--public-url HTTPS_ORIGIN] [--protocol auto|http2|quic] [--binary ABSOLUTE_CLOUDFLARED]
-  tunnel --disable [--profile NAME] [--home PATH]
-  tunnel-run|tunnel-launchd [--profile NAME] [--home PATH] [--node ABSOLUTE_NODE]
   tls --enable|--disable [--profile NAME] [--home PATH]
-  upgrade --release BUILT_CHECKOUT | --image LOCAL_IMAGE [--image-variant core|full] [--profile NAME] [--home PATH]
-  check-update [--profile NAME] [--home PATH] [--version VERSION]
-  update [--profile NAME] [--home PATH] [--version VERSION]
-  rollback --restore-data [--profile NAME] [--home PATH]
   plugin-pack --manifest FILE --payload DIR --out DIR
   plugin-validate --manifest FILE --zip FILE [--host central] [--host-dependencies JSON]
-Prefix commands with: node scripts/mote.mjs
-No command installs launchd, publishes images, deletes old volumes or changes a legacy configuration or archive automatically.
-Tunnel tokens are accepted only through private files, never argument values or environment.
-Native tunnel-run is foreground; generated launchd services are never installed automatically.
-Only token intentionally prints a central credential. Backups exclude credentials.`;
+Prefix commands with: node scripts/mote.mjs`;
 if (['plugin-pack','plugin-validate'].includes(process.argv[2])) {
   const script = fileURLToPath(new URL(`./${process.argv[2]}.mjs`, import.meta.url));
   try { await execute(process.execPath,[script,...process.argv.slice(3)],{cwd:process.cwd()}); }
@@ -50,48 +34,10 @@ const print = value => console.info(JSON.stringify(value));
 async function main() {
   if (values.help || command === 'help') { console.info(help); return; }
   if (Number(process.versions.node.split('.')[0]) < 24) throw Error('Node.js 24 or newer is required');
-  if(command==='backup-schedule'){
-    if(positionals.length!==2||tail.length)throw Error('backup-schedule requires one action and named options');
-    const {runBackupSchedule}=await import('../ops/backup-schedule.mjs');
-    await runBackupSchedule(profilePaths(values.profile,values.home),positionals[1],values,print);return;
-  }
   if (positionals.length > 1) throw Error('Unexpected arguments; use -- before exec/compose arguments');
   const paths = profilePaths(values.profile, values.home);
   if (command === 'init') { print(await initialize(paths, values)); return; }
   const p = await loadProfile(paths);
-  if (command === 'run-all') {
-    if (p.meta.runtime !== 'native') throw Error('run-all requires a native profile');
-    let central, tunnel, centralWait, tunnelWait;
-    let interrupted = false;
-    const onSignal = () => { interrupted = true; };
-    process.on('SIGINT', onSignal); process.on('SIGTERM', onSignal);
-    try {
-      await withProfileLock(p, async () => {
-        if ((await nativeIdentity(p)).running || (await nativeTunnelIdentity(p)).running)
-          throw Error('Stop the existing central and tunnel before run-all; this command only owns new processes');
-        await configureTunnel(p, { enable: true }, { execute, persist: async meta => { await updateProfileConfiguration(p, document => { const tunnel = meta.tunnel; document.server.tunnelEnabled = Boolean(tunnel?.enabled); document.server.tunnelProvider = tunnel?.enabled ? 'cloudflare' : ''; document.server.tunnelProtocol = tunnel?.protocol ?? 'auto'; }); await atomicJson(p.metaFile, meta); }, persistPublicUrl: url => setPublicUrl(p, url) });
-        if (interrupted) return;
-        central = await startNative(p, true);
-        centralWait = central.wait();
-        if (interrupted) return;
-        tunnel = await runNativeTunnel(p);
-        tunnelWait = tunnel.wait();
-        // Attach rejection handling before releasing the profile lock.
-        void tunnelWait.catch(() => undefined);
-      });
-      if (!interrupted && centralWait && tunnelWait) {
-        console.info(`Mote ${p.profile}: central ${p.url} + Tunnel running. Ctrl+C stops both.`);
-        const result = await Promise.race([centralWait, tunnelWait]);
-        if (!interrupted) process.exitCode = result?.code ?? 1;
-      }
-    } finally {
-      try {
-        await Promise.all([central ? stop(p) : undefined, tunnel ? stopNativeTunnel(p) : undefined]);
-        await Promise.allSettled([centralWait, tunnelWait]);
-      } finally { process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal); }
-    }
-    return;
-  }
   if (command === 'config') { print(effectiveConfiguration(p)); return; }
   if (command === 'log-retention') {
     if (!values.defaults) throw Error('log-retention requires the explicit --defaults flag');
@@ -120,39 +66,15 @@ async function main() {
         await execute(process.execPath,[script,p.modelDirectory,values.role,source],{env:isolatedEnvironment(p),timeoutMs:10*60*1000});
       }else{
         if(/[,:]/.test(source))throw Error('Docker model import source path cannot contain comma or colon');
-        // Verify the profile owner and initialize only empty roots, including a
-        // first import before Central has ever started. Compose verifies configUser.
         await compose(p,['run','--rm','--no-deps','storage-init'],{capture:true});
         await execute('docker',['run','--rm','--network','none','--user',p.configUser,'--mount',`type=volume,source=${p.meta.modelsVolume || p.meta.volume+'-models'},target=${p.modelDirectory},volume-nocopy`,'--mount',`type=bind,source=${source},target=/import,readonly`,p.meta.image,'node','scripts/media-import.mjs',p.modelDirectory,values.role,'/import'],{env:isolatedEnvironment(p),timeoutMs:10*60*1000});
       }
     });return;
   }
-  if (command === 'check-update') {
-    const { checkProfileUpdate } = await import('./update-release.mjs');
-    const checked = await checkProfileUpdate(p, { version: values.version });
-    print({ profile: p.profile, currentVersion: checked.currentVersion, latestVersion: checked.manifest.version, available: checked.available, verified: true, channel: checked.manifest.channel, releaseUrl: checked.manifest.notesUrl, runtime: p.meta.runtime }); return;
-  }
-  if (command === 'tunnel') {
-    print(await withProfileLock(p, () => configureTunnel(p, values, { execute, persist: async meta => { await updateProfileConfiguration(p, document => { const tunnel = meta.tunnel; document.server.tunnelEnabled = Boolean(tunnel?.enabled); document.server.tunnelProvider = tunnel?.enabled ? 'cloudflare' : ''; document.server.tunnelProtocol = tunnel?.protocol ?? 'auto'; }); await atomicJson(p.metaFile, meta); }, persistPublicUrl: url => setPublicUrl(p,url) }))); return;
-  }
-  if (command === 'tunnel-run') {
-    if (p.meta.runtime !== 'native') throw Error('Use start for Docker tunnel profiles');
-    const runner = await withProfileLock(p, () => runNativeTunnel(p));
-    if (!runner?.wait) throw Error('Native tunnel could not start');
-    print(await runner.wait()); return;
-  }
-  if (command === 'tunnel-launchd') {
-    if (p.meta.runtime !== 'native') throw Error('tunnel-launchd requires a native profile');
-    nativeTunnelArgs(p);
-    const original = launchdXml(p,values.node), label = original.label.replace('dev.mote.central.','dev.mote.tunnel.');
-    const contents = original.contents.replaceAll(original.label,label).replace('<string>run</string>','<string>tunnel-run</string>');
-    const path = join(p.directory,'generated',`${label}.plist`); await writeFile(path,contents,{mode:0o600});
-    print({ generated:path,label,installed:false,credentialInArguments:false }); return;
-  }
   if (command === 'token') { console.info(p.env.MOTE_TOKEN); return; }
   if (command === 'status') {
     const state = p.meta.runtime === 'native' ? await nativeIdentity(p) : { compose: await compose(p, ['ps', '--all', '--format', 'json'], { capture: true }) };
-    print({ profile: p.profile, runtime: p.meta.runtime, configurationFile: p.configFile, dataDir: p.meta.runtime === 'native' ? p.dataDir : p.meta.volume, port: p.port, url: p.url, healthy: await health(p), tunnel: { ...effectiveConfiguration(p).tunnel, ...(p.meta.runtime === 'native' ? await nativeTunnelIdentity(p) : {}) }, ...state }); return;
+    print({ profile: p.profile, runtime: p.meta.runtime, configurationFile: p.configFile, dataDir: p.meta.runtime === 'native' ? p.dataDir : p.meta.volume, port: p.port, url: p.url, healthy: await health(p), ...state }); return;
   }
   if (command === 'exec') {
     if (!tail.length) throw Error('exec requires -- COMMAND ARG...');
@@ -188,17 +110,6 @@ async function main() {
     else if (command === 'migrate-storage-owner') result = await migrateStorageOwner(p);
     else if (command === 'backup') result = { backup: await backupProfile(p, values.out) };
     else if (command === 'restore') { if (!values.from) throw Error('restore requires --from BACKUP'); result = await restoreProfile(p, values.from); }
-    else if (command === 'update') {
-      const { checkProfileUpdate, prepareProfileUpdate } = await import('./update-release.mjs');
-      const checked = await checkProfileUpdate(p, { version: values.version });
-      if (!checked.available) result = { updated: false, reason: 'already_current_or_newer', currentVersion: checked.currentVersion, latestVersion: checked.manifest.version };
-      else {
-        const prepared = await prepareProfileUpdate(p, checked, { onStage: phase => print({ profile: p.profile, version: checked.manifest.version, phase }) });
-        print({ profile: p.profile, version: checked.manifest.version, phase: 'backup-and-switch' });
-        result = { ...await changeProfileDeployment(p, { prepared }), updated: true, version: checked.manifest.version };
-      }
-    }
-    else if (command === 'upgrade' || command === 'rollback') result = await changeProfileDeployment(p, { rollback: command === 'rollback', restoreData: values['restore-data'], release: values.release, image: values.image, imageVariant:values['image-variant'] });
     else throw Error('Unknown command; use --help');
   });
   if (result?.wait) { const finished = await result.wait(); process.exitCode = finished.code ?? 1; }

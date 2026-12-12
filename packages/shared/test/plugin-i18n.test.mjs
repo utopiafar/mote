@@ -89,7 +89,7 @@ test('a declared but missing accessibility key uses the visible label and keeps 
 
 test('a locale-missing accessibility translation keeps the readable English message', () => {
   const registry = registryWith(['en', english]);
-  const resolved = resolveContributionPresentation(descriptor, registry, 'ja');
+  const resolved = resolveContributionPresentation(descriptor, registry, 'zh-CN');
   assert.equal(resolved.label.text, 'Library');
   assert.equal(resolved.a11y.text, 'Library navigation');
   assert.equal(resolved.a11y.fallback, 'locale_missing');
@@ -98,7 +98,7 @@ test('a locale-missing accessibility translation keeps the readable English mess
 
 test('missing target locale uses English with an explicit reason', () => {
   const registry = registryWith(['en', english]);
-  const resolved = resolveContributionPresentation(descriptor, registry, 'ja');
+  const resolved = resolveContributionPresentation(descriptor, registry, 'zh-CN');
   assert.equal(resolved.label.text, 'Library');
   assert.equal(resolved.a11y.text, 'Library navigation');
   assert.deepEqual(resolved.fallbackReasons, ['locale_missing']);
@@ -125,15 +125,13 @@ test('unknown namespace and unknown key fall back to the key with an explicit re
 
 test('English is the canonical key set for every locale', () => {
   const early = new PluginI18nRegistry();
-  early.register('fixture.plugin', 'zh-CN', chinese);
   early.register('fixture.plugin', 'en', english);
-  assert.equal(early.resolve('fixture.plugin', 'nav.library', 'zh-CN').text, '资料库');
   assert.throws(
-    () => early.register('fixture.plugin', 'fr', {...chinese, 'nav.extra': 'Extra'}),
+    () => early.register('fixture.plugin', 'zh-CN', {...chinese, 'nav.extra': 'Extra'}),
     /English catalog is missing plugin keys/,
   );
   const late = new PluginI18nRegistry();
-  late.register('fixture.plugin', 'de', {'nav.library': 'Bibliothek', 'nav.extra': 'Extra'});
+  late.register('fixture.plugin', 'zh-CN', {...chinese, 'nav.extra': 'Extra'});
   assert.throws(
     () => late.register('fixture.plugin', 'en', english),
     /English catalog is missing plugin keys/,

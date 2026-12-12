@@ -1,7 +1,5 @@
 # Current architecture map
 
-**English** · [简体中文](architecture.zh-CN.md)
-
 These responsibility groups map current code. [Product](product.md) and [Design](design.md) describe the long-term direction.
 
 Central owns the shared archive, processing and retrieval, and submitted conversation, task and action state. Clients own local collection, privacy processing, offline persistence and synchronization, and authorized device capabilities.

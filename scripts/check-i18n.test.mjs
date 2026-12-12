@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import test from 'node:test';
 import {checkI18n,defaultSourceDirs,formatReport,namespaces,scanI18n} from './check-i18n.mjs';
 
-const localeNames=['en','ja','fr','de','es','ru'];
+const localeNames=['en'];
 const cli=fileURLToPath(new URL('./check-i18n.mjs',import.meta.url));
 
 function translated(key,locale){

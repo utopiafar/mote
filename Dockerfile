@@ -1,7 +1,3 @@
-# The deployment host needs only its Docker CLI and POSIX shell. These fixed
-# Docker/Compose clients run inside deploy-cli, without mounting host credentials.
-FROM docker:29.9.1-cli@sha256:6fae2214c3121a28d5aa639d09032f61310b7c9c75ffbad1025f261a1b621800 AS docker-client
-
 FROM node:24-bookworm-slim AS dependency-base
 WORKDIR /app
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
@@ -27,22 +23,17 @@ RUN npm run build:libs && npm run build -w @mote/server && npm run build -w @mot
 
 FROM dependency-base AS production-deps
 RUN npm ci --omit=dev --workspace=@mote/server --workspace=@mote/shared --workspace=@mote/agent --no-audit --no-fund && npm cache clean --force
-# npm keeps conflicting production versions under the owning workspace.
 RUN mkdir -p apps/server/node_modules
 
 FROM node:24-bookworm-slim AS core
 WORKDIR /app
 ENV NODE_ENV=production MOTE_CONFIG_FILE=/config/mote.yaml ELECTRON_SKIP_BINARY_DOWNLOAD=1
-# Deployment/import code and public contracts stay available without installing
-# optional inference environments or third-party connector CLI binaries.
 COPY \
   scripts/central-runner.mjs \
   scripts/connector-runtime.mjs \
   scripts/deployment-contract.mjs \
-  scripts/docker-cli-entry.mjs \
   scripts/docker-media.mjs \
   scripts/docker-runtime-probe.mjs \
-  scripts/extract-fact-archive.py \
   scripts/media-import.mjs \
   scripts/media-worker-entry.mjs \
   scripts/media-worker-health.mjs \
@@ -52,17 +43,8 @@ COPY \
   scripts/plugin-memory-backup.mjs \
   scripts/profile-lib.mjs \
   scripts/storage-owner-entry.mjs \
-  scripts/tunnel-lib.mjs \
-  scripts/update-archive.mjs \
-  scripts/update-deploy.mjs \
-  scripts/update-private.mjs \
-  scripts/update-release.mjs \
   ./scripts/
-COPY \
-  ops/backup.ts \
-  ops/backup-schedule.mjs \
-  ops/decrypt-legacy-vault.mjs \
-  ./ops/
+COPY ops/backup.ts ./ops/
 COPY \
   workers/funasr-models.json \
   workers/mote_asr_contract.py \
@@ -102,8 +84,6 @@ COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts
 COPY apps/server/src/log-retention-config.mjs ./apps/server/src/log-retention-config.mjs
 COPY apps/server/src/legacy-encryption-check.mjs ./apps/server/src/legacy-encryption-check.mjs
 RUN mkdir -p /data /models && chown node:node /data /models
-# Plugin Center resolves pinned releases from these files relative to /app.
-# Copy only the public catalog manifests and declared entrypoints.
 COPY official-plugins/feishu-session/mote-plugin.json official-plugins/feishu-session/plugin.mjs ./official-plugins/feishu-session/
 COPY official-plugins/markdown-export/mote-plugin.json official-plugins/markdown-export/plugin.mjs ./official-plugins/markdown-export/
 COPY official-plugins/notion/mote-plugin.json official-plugins/notion/plugin.mjs ./official-plugins/notion/
@@ -113,13 +93,8 @@ USER node
 VOLUME ["/data"]
 EXPOSE 47832
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD node apps/server/dist/healthcheck.js
-# Central's third-party CLIs keep their own credential management in the
-# instance's writable, persistent volume, including non-node deployment UIDs.
-# Media sidecars supply their own command and retain their existing environment.
 CMD ["env", "HOME=/data", "node", "apps/server/dist/index.js"]
 
-# Full adds the current Linux CPU media and optional Lark/DingTalk environments.
-# No model weights, account login or inference runs during image construction.
 FROM core AS full
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/*
@@ -128,41 +103,4 @@ RUN python3 -m venv /opt/mote-media/dialogue && /opt/mote-media/dialogue/bin/pip
 RUN node scripts/connector-runtime.mjs && chmod a+rx .mote && chmod -R a+rX .mote/connectors
 USER node
 
-# A separate tooling artifact contains no server, Web or inference environment.
-FROM node:24-bookworm-slim AS deploy-cli
-WORKDIR /app
-COPY --from=docker-client /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker-client /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
-COPY --from=production-deps /app/node_modules/yaml ./node_modules/yaml
-COPY \
-  scripts/deployment-contract.mjs \
-  scripts/docker-cli-entry.mjs \
-  scripts/docker-media.mjs \
-  scripts/docker-runtime-probe.mjs \
-  scripts/mote.mjs \
-  scripts/mote-options.mjs \
-  scripts/plugin-memory-backup.mjs \
-  scripts/profile-lib.mjs \
-  scripts/storage-owner-entry.mjs \
-  scripts/tunnel-lib.mjs \
-  scripts/update-archive.mjs \
-  scripts/update-deploy.mjs \
-  scripts/update-private.mjs \
-  scripts/update-release.mjs \
-  ./scripts/
-COPY \
-  ops/backup.ts \
-  ops/backup-schedule.mjs \
-  ops/decrypt-legacy-vault.mjs \
-  ./ops/
-COPY compose*.yaml ./
-COPY deploy/empty.env ./deploy/empty.env
-COPY packages/shared/src/config-file.ts ./packages/shared/src/config-file.ts
-COPY apps/server/package.json ./apps/server/package.json
-COPY apps/server/src/log-retention-config.mjs ./apps/server/src/log-retention-config.mjs
-COPY apps/server/src/legacy-encryption-check.mjs ./apps/server/src/legacy-encryption-check.mjs
-RUN node scripts/deployment-contract.mjs write deploy/deployment-contract.json && docker --version && docker compose version
-ENTRYPOINT ["node", "scripts/docker-cli-entry.mjs"]
-
-# An unqualified local build is core too. Compose always names core/full.
 FROM core AS runtime

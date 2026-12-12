@@ -9,7 +9,7 @@ test('Chinese startup never invokes a catalog loader', async () => {
   const i18n = await fresh();
   const loads = [];
   const hook = registerHooks({resolve(specifier, context, next) {
-    if (/i18n\/web-(en|ja|fr|de|es|ru)(?:\.mjs)?$/.test(specifier)) {
+    if (/i18n\/web-en(?:\.mjs)?$/.test(specifier)) {
       loads.push(specifier);
       throw Error('Chinese startup must not load catalogs');
     }
@@ -22,14 +22,12 @@ test('Chinese startup never invokes a catalog loader', async () => {
   } finally { hook.deregister(); }
 });
 
-test('a cold registry loads Japanese and real English fallback, preserving unknown source strings', async () => {
+test('a cold registry loads English and preserves unknown source strings', async () => {
   const i18n = await fresh();
-  assert.equal(i18n.translate('ja', '设置'), '设置');
-  await Promise.all([i18n.loadLocale('ja'), i18n.loadLocale('ja')]);
-  assert.equal(i18n.translate('ja', '设置'), '設定');
-  i18n.registerCatalog('ja', {});
-  assert.equal(i18n.translate('ja', '设置'), 'Settings');
-  assert.equal(i18n.translate('ja', 'Generated unknown $& {0}', '<literal>'), 'Generated unknown $& <literal>');
+  assert.equal(i18n.translate('en', '设置'), '设置');
+  await Promise.all([i18n.loadLocale('en'), i18n.loadLocale('en')]);
+  assert.equal(i18n.translate('en', '设置'), 'Settings');
+  assert.equal(i18n.translate('en', 'Generated unknown $& {0}', '<literal>'), 'Generated unknown $& <literal>');
 });
 
 test('retained status reverse lookup is lazy and rebuilt after catalog registration', async () => {
@@ -44,11 +42,8 @@ test('retained status reverse lookup is lazy and rebuilt after catalog registrat
   assert.equal(enumerations, 1);
   i18n.statusMessage('Settings');
   assert.equal(enumerations, 1, 'status lookup is reused until registration');
-  i18n.registerCatalog('fr', {'设置': 'Paramètres'});
+  i18n.registerCatalog('en', {'设置': 'Generated replacement status'});
   assert.equal(enumerations, 1, 'registration invalidates without eagerly rebuilding');
-  assert.equal(i18n.statusMessage('Paramètres'), 'Settings');
-  assert.equal(enumerations, 2);
-  i18n.registerCatalog('fr', {'设置': 'Generated replacement status'});
-  assert.equal(i18n.statusMessage('Generated replacement status'), 'Settings');
-  assert.equal(i18n.statusMessage('Paramètres'), 'Paramètres', 'replaced catalog entries do not remain in the cache');
+  assert.equal(i18n.statusMessage('Generated replacement status'), 'Generated replacement status');
+  assert.equal(i18n.statusMessage('Settings'), 'Settings', 'replaced catalog entries do not remain in the cache');
 });

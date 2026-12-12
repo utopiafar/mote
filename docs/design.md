@@ -1,7 +1,5 @@
 # Design
 
-**English** · [简体中文](design.zh-CN.md)
-
 Experience and design principles for the [product](product.md). See [Architecture](architecture.md) for current implementation coverage.
 
 Put the owner's content and results first. Keep pages quiet and restrained, with natural, warm interaction.
@@ -44,4 +42,3 @@ Keep UI copy concise, direct, and natural for the context. Delete, external-send
 
 Theme packs provide exact versioned role data; layout profiles describe supported navigation and detail preferences. Trusted platform renderers bind them through the shared presentation host. Missing providers recover the pinned built-in choice with a reason; install order does not choose a provider. New renderer code ships in the trusted platform build, without arbitrary remote UI execution.
 
-Presentation changes preserve content nodes, drafts, selection and navigation; registered lifecycle scopes release handlers/timers even after partial mount failure. Light/dark/system choices are local to the browser/profile/install and do not change capture, model or source authority. Contracts: [shared host](../packages/shared/src/ui-presentation.ts), [plugin surfaces](plugin-surfaces.md).

@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 /** Localizes authored UI messages only. Arguments and captured content remain verbatim. */
 object MoteI18n {
-    val supported = listOf("zh-CN", "en", "ja", "fr", "de", "es", "ru")
+    val supported = listOf("zh-CN", "en")
     /** Namespaced plugin-authored catalogs, resolved at the current runtime locale. */
     internal val pluginCatalogs = PluginI18nRegistry()
     @Volatile private var application: Context? = null

@@ -81,7 +81,7 @@ class PluginNavigationContractTest {
     @Test fun localeMissingAccessibilityTranslationKeepsReadableEnglishMessage() {
         val registry = PluginI18nRegistry()
         registry.register(namespace, "en", english)
-        val resolved = registry.resolve(route, presentation, "ja")
+        val resolved = registry.resolve(route, presentation, "zh-CN")
         assertEquals("Library", resolved.label.text)
         assertEquals("Library navigation", resolved.a11y.text)
         assertEquals("locale_missing", resolved.a11y.fallbackReason)
@@ -91,7 +91,7 @@ class PluginNavigationContractTest {
     @Test fun missingTranslationUsesEnglishWithAnExplicitReason() {
         val registry = PluginI18nRegistry()
         registry.register(namespace, "en", english)
-        val missingLocale = registry.resolve(route, presentation, "ja")
+        val missingLocale = registry.resolve(route, presentation, "zh-CN")
         assertEquals("Library", missingLocale.label.text)
         assertEquals(listOf("locale_missing"), missingLocale.fallbackReasons)
         val unknownNamespace = registry.resolve(route, PluginUiPresentation("nav.library", i18nNamespace = "fixture.unknown"), "en")
@@ -103,14 +103,12 @@ class PluginNavigationContractTest {
 
     @Test fun englishIsTheCanonicalKeySetForEveryLocale() {
         val early = PluginI18nRegistry()
-        early.register(namespace, "zh-CN", chinese)
         early.register(namespace, "en", english)
-        assertEquals("资料库", early.resolve(namespace, "nav.library", "zh-CN").text)
         assertThrows(IllegalArgumentException::class.java) {
-            early.register(namespace, "fr", chinese + ("nav.extra" to "Extra"))
+            early.register(namespace, "zh-CN", chinese + ("nav.extra" to "Extra"))
         }
         val late = PluginI18nRegistry()
-        late.register(namespace, "de", mapOf("nav.library" to "Bibliothek", "nav.extra" to "Extra"))
+        late.register(namespace, "zh-CN", chinese + ("nav.extra" to "Extra"))
         assertThrows(IllegalArgumentException::class.java) {
             late.register(namespace, "en", english)
         }

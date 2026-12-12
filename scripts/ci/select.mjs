@@ -1,8 +1,23 @@
+import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serverGroups, serverFiles } from './server-tests.mjs';
-import { changedPaths } from '../release/affected-components.mjs';
+
+/** Local checks include all working changes; CI's explicit head checks only committed inputs. */
+export function changedPaths({ base = 'origin/main', head, directory = '.', workingTree = head === undefined } = {}) {
+  const git = args => execFileSync('git', args, { cwd: directory, encoding: 'utf8' });
+  const revision = ref => git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]).trim();
+  const target = revision(head ?? 'HEAD');
+  const ancestor = git(['merge-base', revision(base), target]).trim();
+  const paths = git(['diff', '--no-renames', '--name-only', '-z', ancestor, target, '--']).split('\0');
+  if (workingTree) {
+    paths.push(...git(['diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD', '--']).split('\0'));
+    paths.push(...git(['diff', '--no-renames', '--name-only', '-z', '--']).split('\0'));
+    paths.push(...git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0'));
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
 
 // Check scopes are independent of release/components.json and its central artifact.
 export const scopes = ['web', 'server', 'agent', 'shared', 'i18n', 'desktop', 'android', 'ios', 'tooling'];

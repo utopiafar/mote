@@ -118,7 +118,7 @@ val copyRuntimeAssets by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("generated/runtimeAssets"))
 }
 val generateI18nAssets by tasks.registering {
-    val locales = listOf("en", "ja", "fr", "de", "es", "ru")
+    val locales = listOf("en")
     val namespaces = listOf("shared", "android")
     val sourceDir = rootProject.file("../../packages/shared/i18n")
     val outputDir = layout.buildDirectory.dir("generated/i18nAssets")

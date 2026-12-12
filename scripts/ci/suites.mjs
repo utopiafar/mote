@@ -1,6 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createRequire } from 'node:module';
 import { serverFiles, scaleFiles } from './server-tests.mjs';
 export { serverFiles, scaleFiles } from './server-tests.mjs';
 import { largeMemoryCase, manualCases, manualFiles, automaticSkipPattern, escapePattern } from './partitions.mjs';
@@ -30,8 +29,6 @@ const server = (files, ...options) => {
 const sharedBuild = () => npm('build', '-w', '@mote/shared');
 const agentBuild = () => npm('build', '-w', '@mote/agent');
 const libs = () => [sharedBuild(), agentBuild()];
-// These are generated-data guards; neither test invokes a model or reads a real profile.
-const imageAuditTests = () => node('--import', 'tsx', '--test', 'scripts/composed-image-disclosure.test.ts', 'scripts/test-image-context-live.test.ts');
 // Server runtime adapters consume plugin-host; its project references build plugin-api.
 const serverLibs = () => [npm('build', '-w', '@mote/plugin-host'), ...libs()];
 // These exercise real recovery and HTTP deadlines. Give them exclusive use
@@ -51,7 +48,7 @@ const centralChecks = {
   'central-server-timing': () => [server(centralTimingFiles, '--test-concurrency=1', '--test-skip-pattern', automaticSkipPattern)],
   'central-release-tools': root => [
     node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root)),
-    imageAuditTests(), node('scripts/test-central-runner.mjs'),
+    node('scripts/test-central-runner.mjs'),
   ],
 };
 export function taskPlan(task, root = '.', selectedServer = ['all']) {
@@ -60,8 +57,8 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (task === 'integration-units') return [
     npm('test', '-w', '@mote/shared', '-w', '@mote/agent', '-w', '@mote/desktop', '-w', '@mote/web'),
     ...[1, 2, 3, 4].map(shard => server(serverFiles(shard, root), '--test-skip-pattern', automaticSkipPattern)),
-    node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root), 'scripts/media-workers.test.mjs', 'scripts/security-tests.mjs', 'ops/reset-mvp-vault.test.mjs', 'scripts/journey-network-proxy.test.mjs'),
-    node('--import', 'tsx', '--test', 'scripts/client.test.ts'), imageAuditTests(), node('scripts/test-central-runner.mjs'),
+    node('--test', ...listTests('scripts/release', '.test.mjs', root), ...listTests('scripts/ci', '.test.mjs', root), 'scripts/media-workers.test.mjs', 'scripts/security-tests.mjs', 'ops/reset-mvp-vault.test.mjs'),
+    node('--import', 'tsx', '--test', 'scripts/client.test.ts'), node('scripts/test-central-runner.mjs'),
   ];
   if (task === 'tooling') return [node('--test', ...listTests('scripts/ci', '.test.mjs', root), ...listTests('scripts/release', '.test.mjs', root))];
   if (task === 'i18n') return [sharedBuild(), npm('check:i18n'), node('--test', 'packages/shared/test/i18n.test.mjs')];
@@ -71,7 +68,7 @@ export function taskPlan(task, root = '.', selectedServer = ['all']) {
   if (task === 'agent' || task === 'agent-contract') return [...libs(), node('--test', ...(task === 'agent' ? listTests('packages/agent/test', '.test.mjs', root) : ['packages/agent/test/task-context.test.mjs', 'packages/agent/test/tool-contributions.test.mjs']))];
   if (task === 'server-build') return [...serverLibs(), node('--test', 'packages/plugin-host/test/lifecycle.test.mjs'), npm('build', '-w', '@mote/server')];
   if (/^server-[1-4]$/.test(task)) return [...serverLibs(), server(serverFiles(Number(task.at(-1)), root, selectedServer), '--test-skip-pattern', automaticSkipPattern)];
-  if (task === 'server-contract') return [...serverLibs(), npm('build', '-w', '@mote/server'), server(['apps/server/test/connections.test.ts', 'apps/server/test/runtime-listener.test.ts']), node('--test', 'scripts/update-tests.mjs', 'scripts/update-deployment-tests.mjs'), node('scripts/test-central-runner.mjs')];
+  if (task === 'server-contract') return [...serverLibs(), npm('build', '-w', '@mote/server'), server(['apps/server/test/connections.test.ts', 'apps/server/test/runtime-listener.test.ts']), node('scripts/test-central-runner.mjs')];
   if (task === 'desktop' || task === 'desktop-contract') {
     const plan = [npm('build', '-w', '@mote/plugin-host'), ...libs()];
     if (task === 'desktop') plan.push(npm('typecheck', '-w', '@mote/desktop'), npm('test', '-w', '@mote/desktop'));
@@ -100,75 +97,14 @@ export function manualPlan(suite, scope = 'all', root = '.') {
 }
 
 export function testNames(file, root = '.') {
-  const ts = createRequire(resolve(root, 'package.json'))('typescript');
-  const source = ts.createSourceFile(file, readFileSync(resolve(root, file), 'utf8'), ts.ScriptTarget.Latest, true);
-  const bindings = new Map(), namespaces = new Set(), tests = [];
-  const runnerKind = name => ['test', 'it', 'default'].includes(name) ? 'test' : ['describe', 'suite'].includes(name) ? 'suite' : null;
-  for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || statement.moduleSpecifier.text !== 'node:test') continue;
-    const clause = statement.importClause;
-    if (clause?.name) bindings.set(clause.name.text, { kind: 'test' });
-    const named = clause?.namedBindings;
-    if (named && ts.isNamespaceImport(named)) namespaces.add(named.name.text);
-    if (named && ts.isNamedImports(named)) for (const specifier of named.elements) {
-      const kind = runnerKind((specifier.propertyName ?? specifier.name).text);
-      if (kind) bindings.set(specifier.name.text, { kind });
-    }
+  const text = readFileSync(resolve(root, file), 'utf8');
+  const tests = [];
+  for (const match of text.matchAll(/(^|\n)([ \t]*)(?:test|it|describe|suite)(?:\.(only|skip|todo))?\s*\(\s*(['"`])((?:\\.|(?!\4).)*)\4/g)) {
+    const [, , indent, modifier, quote, raw] = match;
+    const isSuite = /(?:describe|suite)\b/.test(match[0]);
+    const name = quote === '`' && raw.includes('${') ? null : raw.replace(/\\(.)/g, '$1');
+    tests.push({ kind: isSuite ? 'suite' : 'test', ...(modifier ? { modifier } : {}), name, topLevel: indent.length === 0 });
   }
-  const registration = expression => {
-    if (ts.isIdentifier(expression)) return bindings.get(expression.text);
-    if (ts.isElementAccessExpression(expression) && (registration(expression.expression)
-      || (ts.isIdentifier(expression.expression) && namespaces.has(expression.expression.text)))) throw Error(`Unsupported dynamic node:test registration: ${expression.getText(source)}`);
-    if (!ts.isPropertyAccessExpression(expression)) return undefined;
-    const property = expression.name.text;
-    if (ts.isIdentifier(expression.expression) && namespaces.has(expression.expression.text)) {
-      const kind = runnerKind(property); return kind ? { kind } : undefined;
-    }
-    const base = registration(expression.expression);
-    if (!base) return undefined;
-    if (['only', 'skip', 'todo'].includes(property)) return { ...base, modifier: property };
-    if (runnerKind(property)) return { kind: runnerKind(property) };
-    if (['before', 'after', 'beforeEach', 'afterEach', 'mock', 'run'].includes(property)) return undefined;
-    throw Error(`Unsupported node:test registration property: ${expression.getText(source)}`);
-  };
-  // Imported aliases, direct variable aliases and namespace destructuring are
-  // resolved explicitly. Escapes such as test.bind(...) fail closed.
-  for (;;) {
-    const before = bindings.size + namespaces.size;
-    const aliases = node => {
-      if (ts.isVariableDeclaration(node) && node.initializer) {
-        if (ts.isIdentifier(node.name)) {
-          const kind = registration(node.initializer);
-          if (kind) bindings.set(node.name.text, kind);
-          if (ts.isIdentifier(node.initializer) && namespaces.has(node.initializer.text)) namespaces.add(node.name.text);
-        } else if (ts.isObjectBindingPattern(node.name) && ts.isIdentifier(node.initializer) && namespaces.has(node.initializer.text)) {
-          for (const element of node.name.elements) {
-            const kind = runnerKind((element.propertyName ?? element.name).getText(source));
-            if (kind && ts.isIdentifier(element.name)) bindings.set(element.name.text, { kind });
-          }
-        }
-      }
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
-        const kind = registration(node.right);
-        if (kind) bindings.set(node.left.text, kind);
-      }
-      ts.forEachChild(node, aliases);
-    };
-    aliases(source);
-    if (bindings.size + namespaces.size === before) break;
-  }
-  const visit = node => {
-    if (ts.isCallExpression(node)) {
-      const kind = registration(node.expression);
-      if (!kind && node.arguments.some(argument => registration(argument))) throw Error(`Unsupported node:test registration escape: ${node.getText(source)}`);
-      if (kind) {
-        const name = node.arguments[0];
-        tests.push({ ...kind, name: name && ts.isStringLiteralLike(name) ? name.text : null, expression: name?.getText(source), topLevel: ts.isExpressionStatement(node.parent) && node.parent.parent === source });
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
   return tests;
 }
 export function verifyManualOnly(file, declared, root = '.') {

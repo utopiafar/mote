@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, lstat, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, lstat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { extractSourceArchive } from '../update-archive.mjs';
 import { verifyComponent } from './components.mjs';
 
 export const centralBuildInputs = [
@@ -13,8 +13,14 @@ export const centralBuildInputs = [
 export async function verifySourceArchive(archive, release) {
   const temporary = await mkdtemp(join(tmpdir(), 'mote-release-source-'));
   const stage = join(temporary, 'source');
+  const prefix = `mote-${release.version}/`;
   try {
-    const extracted = await extractSourceArchive(archive, stage, `mote-${release.version}/`);
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+    if (!entries.length || entries.some(name => !name.startsWith(prefix) || name.split('/').includes('..'))) {
+      throw Error('Invalid source archive layout');
+    }
+    await mkdir(stage, { recursive: true });
+    execFileSync('tar', ['-xzf', archive, '--strip-components=1', '-C', stage], { stdio: 'pipe' });
     const root = JSON.parse(await readFile(join(stage, 'package.json'), 'utf8'));
     if (root.name !== 'mote' || root.private !== true || root.version !== undefined || !Array.isArray(root.workspaces)) throw Error('Invalid private monorepo source package');
     const archived = verifyComponent('central', { root: stage, profile: release.profile });
@@ -27,6 +33,6 @@ export async function verifySourceArchive(archive, release) {
       const file = await lstat(join(stage, path)).catch(() => undefined);
       if (!file?.isFile()) throw Error(`Central source archive is missing build input: ${path}`);
     }
-    return extracted;
+    return { entries: entries.length };
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }

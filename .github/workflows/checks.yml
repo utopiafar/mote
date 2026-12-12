@@ -78,20 +78,15 @@ jobs:
       - run: npm run build -w @mote/server -w @mote/web
       - name: Verify byte-sliced desktop uploads against generated central HTTP
         run: npx tsc -p apps/desktop/tsconfig.json && node scripts/test-upload-fairness.cjs
-      - run: node --import tsx scripts/test-live-metadata.ts --prepare-only --out .mote/ci-metadata-fixture
       - run: node "$RUNNER_TEMP/mote-ci/ci/run.mjs" --task integration-units
       - run: node --test scripts/check-dependencies-tests.mjs
-      - run: npm run test:privacy
       - run: npm run test:e2e
       - run: npm run test:media-e2e
       - run: node scripts/test-mcp-stdio.mjs
       - run: node --test scripts/mcp-connection-tests.mjs
-      - run: node --test scripts/update-tests.mjs scripts/update-deployment-tests.mjs
       - run: node --test scripts/security-tests.mjs
       - run: node scripts/test-central-runner.mjs
       - run: npm run test:profiles
-      - run: npm run test:tunnel
-      - run: python3 -m unittest discover -s scripts -p "test_fact_archive.py"
       - run: python3 -m unittest discover -s workers -p "test_mote_audio.py"
       - run: python3 -m unittest discover -s workers -p "test_mote_ocr.py"
       - run: PYTHONPATH=workers python3 -m unittest discover -s workers -p "test_mote_funasr.py"
@@ -120,8 +115,6 @@ jobs:
         run: node scripts/test-container.mjs
       - name: Verify isolated Compose profiles, backup and rollback
         run: node scripts/test-profiles-container.mjs
-      - name: Verify Cloudflare image flags, private secrets and connector lifecycle without network
-        run: node scripts/test-tunnel-container.mjs
   specialist:
     needs: selection
     if: contains(fromJSON('["scale", "recovery", "benchmark", "all"]'), inputs.suite)

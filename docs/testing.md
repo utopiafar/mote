@@ -1,7 +1,5 @@
 # Testing
 
-**English** · [简体中文](testing.zh-CN.md)
-
 Choose verification proportional to the change risk — from focused unit tests and real producer/consumer integration to local isolated E2E and browser journeys.
 
 <a id="daily-feedback"></a>

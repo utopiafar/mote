@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { scopes, selectScopes, automaticTasks, selectionFromOptions } from './select.mjs';
-import { changedPaths } from '../release/affected-components.mjs';
+import { scopes, selectScopes, automaticTasks, selectionFromOptions, changedPaths } from './select.mjs';
 const changed = (...paths) => selectScopes(paths);
 const cli = fileURLToPath(new URL('select.mjs', import.meta.url));
 test('Web, Agent, translations and shared wire changes retain their actual consumers', () => {

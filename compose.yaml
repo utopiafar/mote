@@ -1,27 +1,26 @@
-name: ${MOTE_COMPOSE_PROJECT:?Use node scripts/mote.mjs compose with a profile}
+name: ${MOTE_COMPOSE_PROJECT:-mote}
 x-media-worker: &media-worker
-  image: ${MOTE_IMAGE:?Profile image is required}
-  user: ${MOTE_CONTAINER_USER:?Profile owner is required}
+  image: ${MOTE_IMAGE:-mote-central:latest}
+  user: ${MOTE_CONTAINER_USER:-1000:1000}
   restart: unless-stopped
   network_mode: "service:mote"
   depends_on:
     mote:
       condition: service_healthy
   env_file:
-    - path: ${MOTE_DOCKER_ENV_FILE:?Generated secret environment is required}
+    - path: ${MOTE_DOCKER_ENV_FILE:-./deploy/empty.env}
       format: raw
   environment:
     MOTE_CONFIG_FILE: /config/mote.yaml
   volumes:
     - type: volume
       source: mote-models
-      target: ${MOTE_MODELS_DIRECTORY:?Configured model directory is required}
-      # Execution receipts share the resource root and survive worker restart.
+      target: ${MOTE_MODELS_DIRECTORY:-/models}
       read_only: false
       volume:
         nocopy: true
     - type: bind
-      source: ${MOTE_CONFIG_DIRECTORY:?Profile configuration directory is required}
+      source: ${MOTE_CONFIG_DIRECTORY:-.}
       target: /config
       read_only: true
   security_opt:
@@ -31,10 +30,10 @@ x-media-worker: &media-worker
   init: true
 services:
   storage-init:
-    image: ${MOTE_IMAGE:?Profile image is required}
+    image: ${MOTE_IMAGE:-mote-central:latest}
     user: "0:0"
     restart: "no"
-    command: ["node", "scripts/storage-owner-entry.mjs", "${MOTE_CONTAINER_USER:?Profile owner is required}", "/data", "${MOTE_MODELS_DIRECTORY:?Configured model directory is required}"]
+    command: ["node", "scripts/storage-owner-entry.mjs", "${MOTE_CONTAINER_USER:-1000:1000}", "/data", "${MOTE_MODELS_DIRECTORY:-/models}"]
     volumes:
       - type: volume
         source: mote-data
@@ -43,21 +42,21 @@ services:
           nocopy: true
       - type: volume
         source: mote-models
-        target: ${MOTE_MODELS_DIRECTORY:?Configured model directory is required}
+        target: ${MOTE_MODELS_DIRECTORY:-/models}
         volume:
           nocopy: true
     network_mode: none
   mote:
-    image: ${MOTE_IMAGE:?Profile image is required}
+    image: ${MOTE_IMAGE:-mote-central:latest}
     build:
       context: .
-      target: ${MOTE_IMAGE_TARGET:?Profile image variant is required}
-    user: ${MOTE_CONTAINER_USER:?Profile owner is required}
+      target: ${MOTE_IMAGE_TARGET:-core}
+    user: ${MOTE_CONTAINER_USER:-1000:1000}
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${MOTE_PORT:?Profile port is required}:${MOTE_PORT:?Profile port is required}"
+      - "127.0.0.1:${MOTE_PORT:-47832}:${MOTE_PORT:-47832}"
     env_file:
-      - path: ${MOTE_DOCKER_ENV_FILE:?Generated secret environment is required}
+      - path: ${MOTE_DOCKER_ENV_FILE:-./deploy/empty.env}
         format: raw
     environment:
       MOTE_CONFIG_FILE: /config/mote.yaml
@@ -69,12 +68,11 @@ services:
           nocopy: true
       - type: volume
         source: mote-models
-        target: ${MOTE_MODELS_DIRECTORY:?Configured model directory is required}
+        target: ${MOTE_MODELS_DIRECTORY:-/models}
         volume:
           nocopy: true
-      # Mount the parent directory so an atomic YAML replacement remains visible.
       - type: bind
-        source: ${MOTE_CONFIG_DIRECTORY:?Profile configuration directory is required}
+        source: ${MOTE_CONFIG_DIRECTORY:-.}
         target: /config
     depends_on:
       storage-init:
@@ -109,6 +107,6 @@ services:
       start_period: 30s
 volumes:
   mote-data:
-    name: ${MOTE_VOLUME:?Profile-specific volume is required}
+    name: ${MOTE_VOLUME:-mote-data}
   mote-models:
-    name: ${MOTE_MODELS_VOLUME:?Profile-specific models volume is required}
+    name: ${MOTE_MODELS_VOLUME:-mote-models}

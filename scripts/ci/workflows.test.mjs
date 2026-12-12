@@ -58,7 +58,7 @@ test('heavy workflow has only workflow_dispatch, immutable revision selection, a
     assert.ok(job.steps.some(step => step.run?.includes('cp -R scripts/ci scripts/release')));
   }
   const integration = manual.jobs['protocol-and-app-tests'].steps.map(step => step.run).filter(Boolean);
-  for (const command of ['node "$RUNNER_TEMP/mote-ci/ci/run.mjs" --task integration-units', 'npm run test:e2e', 'npm run test:media-e2e', 'npm run test:profiles', 'npm run test:tunnel']) assert.ok(integration.includes(command), command);
+  for (const command of ['node "$RUNNER_TEMP/mote-ci/ci/run.mjs" --task integration-units', 'npm run test:e2e', 'npm run test:media-e2e', 'npm run test:profiles']) assert.ok(integration.includes(command), command);
   assert.ok(manual.jobs.specialist.steps.at(-1).run.includes('--scope "$CHECK_SCOPE"'));
 });
 test('manual requests reject unknown modes, invalid scope and a mutable/mismatched revision before jobs run', () => {
