@@ -16,10 +16,8 @@ export class MemoryIntegrationSettings {
     if(!store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(settingKey))this.save(this.newSelection(strategies.resolveIntegration(defaultMemoryIntegrationRecipe).binding));
   }
   private latest(){
-    // The Memory lifecycle installs `memory_events`. A settings activation may
-    // prepare before that table exists; a fresh vault has no events to skip.
-    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'").get())return 0;
-    return Number(this.store.db.prepare("SELECT coalesce(max(seq),0) n FROM memory_events WHERE stream='memory'").get()!.n);
+    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return 0;
+    return Number(this.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM item_artifacts WHERE kind='memory_event' AND revision='memory'").get()!.n);
   }
   private newSelection(binding:MemoryIntegrationSelection['binding']):MemoryIntegrationSelection{return {activation:randomUUID(),afterSequence:this.latest(),binding};}
   private save(value:MemoryIntegrationSelection){const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingKey,json);}
@@ -36,7 +34,7 @@ export class MemoryIntegrationSettings {
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     this.onApplied?.(next.afterSequence);return this.view();
   }
-  eligible(ids:readonly string[],afterSequence:number,through:number){const allowed=new Set(this.store.db.prepare("SELECT DISTINCT entity FROM memory_events WHERE stream='memory' AND seq>? AND seq<=? AND entity IN (SELECT value FROM json_each(?))").all(afterSequence,through,JSON.stringify(ids)).map(r=>String(r.entity)));return ids.filter(id=>allowed.has(id));}
+  eligible(ids:readonly string[],afterSequence:number,through:number){const allowed=new Set(this.store.db.prepare("SELECT DISTINCT item_id AS entity FROM item_artifacts WHERE kind='memory_event' AND revision='memory' AND rowid>? AND rowid<=? AND item_id IN (SELECT value FROM json_each(?))").all(afterSequence,through,JSON.stringify(ids)).map(r=>String(r.entity)));return ids.filter(id=>allowed.has(id));}
 }
 
 /** Consumer-facing integration selection surface. Epoch and pin checks stay

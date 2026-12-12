@@ -32,10 +32,10 @@ export function fileExtractionInput(files:FileStore,id:string){
  * the donor's logical origin and discloses none of its identifiers. */
 export function readFileExtractionCache(files:FileStore,id:string,fingerprint:string,processor:string,version:string,output:ComponentRef,outputs:FileOutputRegistry,native:boolean){
  const target=fileExtractionInput(files,id);if(!target?.reusable)return;
- const candidates=files.store.db.prepare(`SELECT s.capture_id,a.json FROM file_steps s
-  JOIN file_artifacts a ON a.id=s.artifact_id AND a.capture_id=s.capture_id
-  WHERE s.capture_id!=? AND s.step='extract' AND s.state='succeeded' AND s.fingerprint=?
-   AND s.processor=? AND s.version=? AND a.kind IN ('image-text','text','transcript')
+ const candidates=files.store.db.prepare(`SELECT s.item_id AS capture_id,a.json FROM item_artifacts s
+  JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') AND a.capture_id=s.item_id
+  WHERE s.kind='file_step' AND s.item_id!=? AND s.revision='extract' AND s.content_text='succeeded' AND json_extract(s.metadata_json,'$.fingerprint')=?
+   AND json_extract(s.metadata_json,'$.processor')=? AND json_extract(s.metadata_json,'$.version')=? AND a.kind IN ('image-text','text','transcript')
   ORDER BY s.updated_at DESC`).iterate(id,fingerprint,processor,version);
  for(const row of candidates){
   const origin=fileExtractionInput(files,String(row.capture_id));

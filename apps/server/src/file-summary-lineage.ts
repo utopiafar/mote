@@ -29,7 +29,7 @@ export function fileSummaryInputFingerprintCurrent(files:FileStore,id:string,sto
   if(typeof storedFingerprint!=='string'||!storedFingerprint)return false;
   if(storedFingerprint===fileSummaryInputFingerprint(files,id)||storedFingerprint===fileSummaryTranscriptFingerprint(files,id))return true;
   const sourceId=files.version(id).source_id;
-  const rows=files.store.db.prepare('SELECT version,fingerprint FROM source_context_declarations WHERE source_id=?').all(sourceId) as {version:number;fingerprint:string}[];
+  const rows=files.store.db.prepare("SELECT CAST(revision AS INTEGER) AS version,content_text AS fingerprint FROM item_artifacts WHERE kind='source_context_declaration' AND item_id=?").all(sourceId) as {version:number;fingerprint:string}[];
   return rows.some(row=>storedFingerprint===summaryHash(files,id,{sourceId,version:Number(row.version),fingerprint:String(row.fingerprint)}));
 }
 

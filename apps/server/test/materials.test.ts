@@ -87,7 +87,7 @@ test('compiled Material metadata reads remain fresh across revisions, transactio
   assert.equal(materials.get(base.id)?.revision,second.revision,'SQLite recompiles handles after schema changes');
   store.invalidateMemoryEvidence(materials.evidenceIds(second.ref)[0]);
   assert.equal(materials.get(base.id)?.coverage.reason,'source_evidence_changed','revocation is read immediately');
-  assert.equal(prepares.size,4);assert.deepEqual([...prepares.values()],[1,1,1,1],'each private query compiles once while every read still executes');
+  assert.equal(prepares.size,3);assert.deepEqual([...prepares.values()],[1,1,1],'each private query compiles once while every read still executes');
   store.close();assert.throws(()=>materials.get(base.id),'closed handles cannot return saved metadata');
   store=new Store(directory);const reopened=new MaterialStore(store);
   assert.equal(reopened.get(base.id)?.coverage.reason,'source_evidence_changed');
@@ -124,12 +124,12 @@ test('block paging, exact lineage and material-held assets remain bounded and su
   assert.equal(second.spans.at(-1)?.asset?.hash,asset.hash);
   assert.equal(second.textRange.nextOffset,null);
   assert.equal(materials.members(record.ref,{limit:1}).items[0]?.locator?.message,1);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM asset_references WHERE owner LIKE 'material:%'").get()!.n,1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_blocks WHERE asset_hash=?').get(asset.hash)!.n,1);
   const reopened=new Store(directory);t.after(()=>reopened.close());
   const restarted=new MaterialStore(reopened);
   assert.equal(restarted.read(record.ref,{offset:first.textRange.nextOffset!}).spans.at(-1)?.asset?.hash,asset.hash);
   materials.forget(base.id);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM asset_references WHERE owner LIKE 'material:%'").get()!.n,0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_blocks WHERE asset_hash=?').get(asset.hash)!.n,0);
 });
 
 test('deleting source capture purges derived material text and pinned revisions',async t=>{
@@ -190,12 +190,11 @@ test('changing only a block context invalidates its Memory, preserves other evid
   assert.equal(materials.evidence([old[0]!.id])[0]!.provenance?.document?.recordedAt,recordedAt);
   assert.equal(materials.publish(revised,{expectedRevision:second.revision}).changed,false);
   store.logicalBytes();
-  assert.ok(store.tableBytes('material_evidence_context')>0,'shared storage accounting includes the provenance payload');
+  assert.ok(store.tableBytes('item_artifacts')>0,'shared storage accounting includes the provenance payload');
   store.close();store=new Store(directory);materials=new MaterialStore(store);
   assert.deepEqual(materials.evidence(current.map(record=>record.id)),current);
   store.delete(captureId);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_evidence_context').get()!.n,0,'deletion propagates to all historical contexts');
-  assert.equal(store.tableBytes('material_evidence_context'),0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM item_artifacts WHERE kind='material_evidence_context'").get()!.n,0,'deletion propagates to all historical contexts');
   assert.equal(materials.evidence([...old,...current].map(record=>record.id)).length,0);
 });
 

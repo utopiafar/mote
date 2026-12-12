@@ -26,13 +26,28 @@ export const memoryLifecycleSchemaInstallation={
 
 function memoryLifecycleSchema(db:DatabaseSync){
   db.exec(`
-      CREATE TABLE IF NOT EXISTS memory_lifecycle_state(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS memory_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,stream TEXT NOT NULL,entity TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS memory_events_stream ON memory_events(stream,seq);
-      CREATE TRIGGER IF NOT EXISTS memory_event_insert AFTER INSERT ON memories WHEN json_extract(new.json,'$.tier')='episode' BEGIN INSERT INTO memory_events(stream,entity) VALUES('memory',new.id); END;
-      CREATE TRIGGER IF NOT EXISTS memory_event_update AFTER UPDATE ON memories WHEN new.json!=old.json AND json_extract(new.json,'$.tier')='episode' BEGIN INSERT INTO memory_events(stream,entity) VALUES('memory',new.id); END;
-      CREATE TRIGGER IF NOT EXISTS conversation_event_insert AFTER INSERT ON conversations BEGIN INSERT INTO memory_events(stream,entity) VALUES('conversation',new.id); END;
-      CREATE TRIGGER IF NOT EXISTS conversation_event_update AFTER UPDATE ON conversations WHEN new.json!=old.json BEGIN INSERT INTO memory_events(stream,entity) VALUES('conversation',new.id); END;
+      DROP TABLE IF EXISTS memory_lifecycle_state;
+      DROP TRIGGER IF EXISTS memory_event_insert;
+      DROP TRIGGER IF EXISTS memory_event_update;
+      DROP TRIGGER IF EXISTS conversation_event_insert;
+      DROP TRIGGER IF EXISTS conversation_event_update;
+      DROP TABLE IF EXISTS memory_events;
+      CREATE TRIGGER memory_event_insert AFTER INSERT ON memories WHEN json_extract(new.json,'$.tier')='episode' BEGIN
+        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','memory','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+      END;
+      CREATE TRIGGER memory_event_update AFTER UPDATE ON memories WHEN new.json!=old.json AND json_extract(new.json,'$.tier')='episode' BEGIN
+        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','memory','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+      END;
+      CREATE TRIGGER conversation_event_insert AFTER INSERT ON conversations BEGIN
+        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','conversation','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+      END;
+      CREATE TRIGGER conversation_event_update AFTER UPDATE ON conversations WHEN new.json!=old.json BEGIN
+        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','conversation','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+      END;
     `);
 }
 
@@ -42,12 +57,11 @@ export function projectMemoryLifecycleSettings(store:Store,settings:LifecycleSet
   const value=lifecycleSettingsSchema.parse(settings);
   installSchemaPlan(store.db,[{...memoryLifecycleEffectiveSchemaInstallation,install:db=>{
     memoryLifecycleEffectiveSchemaInstallation.install(db);
-    db.prepare('INSERT INTO memory_lifecycle_effective VALUES(1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(JSON.stringify(value));
+    db.prepare("INSERT INTO settings(key,value) VALUES('memory-lifecycle-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(value));
   }}]);
 }
 export function storedMemoryLifecycleSettings(store:Store):LifecycleSettings {
-  if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_lifecycle_effective'").get())return structuredClone(defaultLifecycleSettings);
-  const row=store.db.prepare('SELECT json FROM memory_lifecycle_effective WHERE id=1').get() as {json:string}|undefined;
+  const row=store.db.prepare("SELECT value AS json FROM settings WHERE key='memory-lifecycle-effective'").get() as {json:string}|undefined;
   return row?lifecycleSettingsSchema.parse(JSON.parse(row.json)):structuredClone(defaultLifecycleSettings);
 }
 /** Host-only semantic time. Execution, authorization and retention keep their real clocks. */
@@ -84,7 +98,7 @@ export class MemoryLifecycle {
   }
   register(extension:LifecycleExtension){
     if(this.extensions.has(extension.id))throw new Error('Duplicate lifecycle extension: '+extension.id);
-    const exists=this.store.db.prepare('SELECT id FROM memory_lifecycle_state WHERE id=?').get(extension.id);
+    const exists=this.store.db.prepare("SELECT id FROM item_artifacts WHERE id=? AND kind='mem_lifecycle_state'").get(`mls:${extension.id}`);
     if(exists&&this.state(extension.id).stream!==extension.stream)throw new StoreError('Unsupported lifecycle stream structure',409);
     this.extensions.set(extension.id,extension);
     if(!exists)this.saveState(extension.id,{stream:extension.stream,cursor:0,lastSuccess:this.now(),failures:0});
@@ -157,7 +171,7 @@ export class MemoryLifecycle {
    * resume preserves their prior authority through resumeAutomaticBacklog(). */
   skipAutomaticBacklog(){
     for(const id of ['extraction','consolidation'] as const){const extension=this.extensions.get(id);if(!extension)continue;const state=this.state(id);
-      const row=extension.stream==='artifact'?this.store.db.prepare('SELECT max(seq) n FROM artifact_events').get():extension.stream==='evidence'?this.store.db.prepare('SELECT max(seq) n FROM changes').get():this.store.db.prepare('SELECT max(seq) n FROM memory_events WHERE stream=?').get(extension.stream);
+      const row=extension.stream==='artifact'?this.store.db.prepare("SELECT max(rowid) n FROM item_artifacts WHERE kind='ctx_artifact_event'").get():extension.stream==='evidence'?this.store.db.prepare('SELECT max(seq) n FROM changes').get():this.store.db.prepare("SELECT max(rowid) n FROM item_artifacts WHERE kind='memory_event' AND revision=?").get(extension.stream);
       state.cursor=Math.max(state.cursor,Number(row?.n??0));delete state.drainThrough;delete state.resumeAfter;
       if(state.cancelled&&!state.active?.manual){delete state.active;delete state.cancelled;delete state.cancellationCause;delete state.manualRetryRequired;delete state.error;delete state.retryAt;state.failures=0;}
       this.saveState(id,state);
@@ -167,7 +181,7 @@ export class MemoryLifecycle {
    * unregistered gap is retired after that finite round, never mixed into it. */
   resumeAutomaticBacklog(){
     for(const id of ['extraction','consolidation'] as const){const extension=this.extensions.get(id);if(!extension)continue;const state=this.state(id);
-      const row=extension.stream==='artifact'?this.store.db.prepare('SELECT max(seq) n FROM artifact_events').get():extension.stream==='evidence'?this.store.db.prepare('SELECT max(seq) n FROM changes').get():this.store.db.prepare('SELECT max(seq) n FROM memory_events WHERE stream=?').get(extension.stream);
+      const row=extension.stream==='artifact'?this.store.db.prepare("SELECT max(rowid) n FROM item_artifacts WHERE kind='ctx_artifact_event'").get():extension.stream==='evidence'?this.store.db.prepare('SELECT max(seq) n FROM changes').get():this.store.db.prepare("SELECT max(rowid) n FROM item_artifacts WHERE kind='memory_event' AND revision=?").get(extension.stream);
       const current=Number(row?.n??0),approved=Math.max(state.cursor,state.drainThrough??0,state.active&&!state.active.manual?state.active.through:0);
       if(!state.cancelled&&approved>state.cursor)state.resumeAfter=Math.max(state.resumeAfter??0,current);
       else{
@@ -182,14 +196,14 @@ export class MemoryLifecycle {
   revokeAutomaticRounds(){
     for(const id of ['extraction','consolidation'] as const){if(!this.extensions.has(id))continue;const state=this.state(id);delete state.drainThrough;delete state.resumeAfter;this.saveState(id,state);}
   }
-  private state(id:string):State{const state=JSON.parse(String(this.store.db.prepare('SELECT json FROM memory_lifecycle_state WHERE id=?').get(id)!.json)) as State;if(state.active&&(!Array.isArray(state.active.ids)||typeof state.active.contextTime!=='string'||!Number.isFinite(Date.parse(state.active.contextTime))))throw new StoreError('Unsupported lifecycle window structure',409);return state;}
-  private saveState(id:string,state:State){this.store.db.prepare('INSERT INTO memory_lifecycle_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(id,JSON.stringify(state));}
+  private state(id:string):State{const state=JSON.parse(String(this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='mem_lifecycle_state'").get(`mls:${id}`)!.json)) as State;if(state.active&&(!Array.isArray(state.active.ids)||typeof state.active.contextTime!=='string'||!Number.isFinite(Date.parse(state.active.contextTime))))throw new StoreError('Unsupported lifecycle window structure',409);return state;}
+  private saveState(id:string,state:State){const now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_lifecycle_state','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`mls:${id}`,id,JSON.stringify(state),now,now);}
   private events(extension:LifecycleExtension,cursor:number,limit:number){
-    return (extension.stream==='artifact'?this.store.db.prepare('SELECT seq,entity FROM artifact_events WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit):extension.stream==='evidence'?this.store.db.prepare('SELECT seq,id AS entity FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit):this.store.db.prepare('SELECT seq,entity FROM memory_events WHERE stream=? AND seq>? ORDER BY seq LIMIT ?').all(extension.stream,cursor,limit)) as {seq:number;entity:string}[];
+    return (extension.stream==='artifact'?this.store.db.prepare("SELECT rowid AS seq,item_id AS entity FROM item_artifacts WHERE kind='ctx_artifact_event' AND rowid>? ORDER BY rowid LIMIT ?").all(cursor,limit):extension.stream==='evidence'?this.store.db.prepare('SELECT seq,id AS entity FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit):this.store.db.prepare("SELECT rowid AS seq,item_id AS entity FROM item_artifacts WHERE kind='memory_event' AND revision=? AND rowid>? ORDER BY rowid LIMIT ?").all(extension.stream,cursor,limit)) as {seq:number;entity:string}[];
   }
   private count(extension:LifecycleExtension,cursor:number){
     // Turns (including repeated conversation IDs) are increments for working memory.
-    return Number((extension.stream==='artifact'?this.store.db.prepare('SELECT count(*) AS n FROM artifact_events WHERE seq>?').get(cursor):extension.stream==='evidence'?this.store.db.prepare('SELECT count(*) AS n FROM changes WHERE seq>?').get(cursor):this.store.db.prepare('SELECT count(*) AS n FROM memory_events WHERE stream=? AND seq>?').get(extension.stream,cursor))!.n);
+    return Number((extension.stream==='artifact'?this.store.db.prepare("SELECT count(*) AS n FROM item_artifacts WHERE kind='ctx_artifact_event' AND rowid>?").get(cursor):extension.stream==='evidence'?this.store.db.prepare('SELECT count(*) AS n FROM changes WHERE seq>?').get(cursor):this.store.db.prepare("SELECT count(*) AS n FROM item_artifacts WHERE kind='memory_event' AND revision=? AND rowid>?").get(extension.stream,cursor))!.n);
   }
   private dueAt(id:LifecycleExtension['id'],p:LifecycleSettings['insights'],state:State){return state.lastSuccess+(id==='insights'?p.intervalHours:(p.maxWaitHours??Math.min(p.intervalHours,1)))*3600000;}
   private ready(id:LifecycleExtension['id'],p:LifecycleSettings['insights'],state:State,pending:number,now:number){return pending>0&&(id==='insights'?pending>=p.minChanges&&now>=this.dueAt(id,p,state):pending>=p.minChanges||now>=this.dueAt(id,p,state));}
@@ -229,7 +243,7 @@ export class MemoryLifecycle {
           if(!this.ready(extension.id,p,state,pending,now))return;
           // Freeze a bounded extraction round. Arrivals after this watermark wait
           // for the next round; one window per tick keeps other workflows fair.
-          if(extension.id==='extraction')state.drainThrough=Number(this.store.db.prepare(`SELECT max(seq) AS seq FROM (SELECT seq FROM ${extension.stream==='artifact'?'artifact_events':'changes'} WHERE seq>? ORDER BY seq LIMIT ?)`).get(state.cursor,p.maxItems*settings.drainWindows)?.seq)||undefined;
+          if(extension.id==='extraction')state.drainThrough=Number(this.store.db.prepare(extension.stream==='artifact'?"SELECT max(seq) AS seq FROM (SELECT rowid AS seq FROM item_artifacts WHERE kind='ctx_artifact_event' AND rowid>? ORDER BY rowid LIMIT ?)":"SELECT max(seq) AS seq FROM (SELECT seq FROM changes WHERE seq>? ORDER BY seq LIMIT ?)").get(state.cursor,p.maxItems*settings.drainWindows)?.seq)||undefined;
         }
         const events=this.events(extension,state.cursor,p.maxItems).filter(e=>!state.drainThrough||e.seq<=state.drainThrough);if(!events.length)return;
         state.active={id:randomUUID(),version:extension.version,from:state.cursor,through:events.at(-1)!.seq,ids:[...new Set(events.map(e=>e.entity))],startedAt:now,contextTime:freezeSemanticContextTime(this.semanticContextTime),settings};this.saveState(extension.id,state);

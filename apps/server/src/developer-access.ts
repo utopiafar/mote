@@ -124,10 +124,6 @@ export class DeveloperAccessHost {
     this.clock=options.clock??Date.now;this.requestTimeoutMs=options.requestTimeoutMs??5000;
     this.file=options.file??new PrivateFile<Saved>(join(options.store.directory,'connectors'),'developer-webhooks.json');
     installSchemaPlan(options.store.db,[developerAccessSchemaInstallation]);
-    options.store.registerStorage('developer-access',{
-      developer_events:"length(CAST(id AS BLOB))+length(CAST(event AS BLOB))+length(CAST(source_id AS BLOB))+length(CAST(material_id AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(material_kind AS BLOB))+length(CAST(COALESCE(device_id,'') AS BLOB))+length(CAST(occurred_at AS BLOB))+length(CAST(created_at AS BLOB))+length(CAST(payload AS BLOB))+256",
-      developer_deliveries:"length(CAST(id AS BLOB))+length(CAST(event_id AS BLOB))+length(CAST(endpoint_id AS BLOB))+length(CAST(status AS BLOB))+length(CAST(COALESCE(last_error,'') AS BLOB))+length(CAST(created_at AS BLOB))+length(CAST(updated_at AS BLOB))+160",
-    });
   }
 
   async init(){
@@ -147,7 +143,7 @@ export class DeveloperAccessHost {
       throw new DeveloperAccessError('developer_storage_invalid',503,moteText("Webhook 配置文件无法读取。保留数据并检查中央文件权限。"));
     }
     for(const endpoint of this.endpoints)if(!endpoint.enabled)this.failPending(endpoint.id);
-    for(const row of this.options.store.db.prepare("SELECT DISTINCT endpoint_id FROM developer_deliveries WHERE status='pending'").all() as {endpoint_id:string}[])
+    for(const row of this.options.store.db.prepare("SELECT DISTINCT content_text AS endpoint_id FROM item_artifacts WHERE kind='developer_delivery' AND revision='pending'").all() as {endpoint_id:string}[])
       if(!this.endpoints.some(endpoint=>endpoint.id===row.endpoint_id))this.failPending(row.endpoint_id);
     this.prune();
     this.scheduleNext();
@@ -216,8 +212,14 @@ export class DeveloperAccessHost {
   }
 
   deliveries(limit=50){
-    const rows=this.options.store.db.prepare(`SELECT d.*,e.event event_type,e.material_id,e.source_id
-      FROM developer_deliveries d LEFT JOIN developer_events e ON e.id=d.event_id
+    const rows=this.options.store.db.prepare(`SELECT json_extract(d.metadata_json,'$.id') AS id,d.item_id AS event_id,
+      CAST(json_extract(d.metadata_json,'$.event_sequence') AS INTEGER) AS event_sequence,d.content_text AS endpoint_id,
+      d.revision AS status,CAST(json_extract(d.metadata_json,'$.attempts') AS INTEGER) AS attempts,
+      CAST(json_extract(d.metadata_json,'$.next_attempt_at') AS INTEGER) AS next_attempt_at,
+      json_extract(d.metadata_json,'$.http_status') AS http_status,json_extract(d.metadata_json,'$.last_error') AS last_error,
+      d.created_at,d.updated_at,e.revision AS event_type,json_extract(e.metadata_json,'$.material_id') AS material_id,e.item_id AS source_id
+      FROM item_artifacts d LEFT JOIN item_artifacts e ON e.id='dev_evt:'||d.item_id AND e.kind='developer_event'
+      WHERE d.kind='developer_delivery'
       ORDER BY d.created_at DESC LIMIT ?`).all(limit) as DeliveryRow[];
     const labels=new Map(this.endpoints.map(endpoint=>[endpoint.id,endpoint.label]));
     return rows.map(row=>({id:row.id,endpointId:row.endpoint_id,endpointLabel:labels.get(row.endpoint_id)??moteText('已停用端点'),
@@ -237,9 +239,9 @@ export class DeveloperAccessHost {
     if(!sourceIds.length||!kinds.length)return {events:[],nextCursor:null,hasMore:false};
     const after=Math.max(0,Number.parseInt(query.after??'0',10)||0);
     const limit=Math.min(100,Math.max(1,Number.parseInt(query.limit??'50',10)||50));
-    const rows=this.options.store.db.prepare(`SELECT sequence,payload FROM developer_events
-      WHERE sequence>? AND event IN (${kinds.map(()=>'?').join(',')}) AND source_id IN (${sourceIds.map(()=>'?').join(',')})
-      ORDER BY sequence LIMIT ?`).all(after,...kinds,...sourceIds,limit+1) as {sequence:number;payload:string}[];
+    const rows=this.options.store.db.prepare(`SELECT rowid AS sequence,content_text AS payload FROM item_artifacts
+      WHERE kind='developer_event' AND rowid>? AND revision IN (${kinds.map(()=>'?').join(',')}) AND item_id IN (${sourceIds.map(()=>'?').join(',')})
+      ORDER BY rowid LIMIT ?`).all(after,...kinds,...sourceIds,limit+1) as {sequence:number;payload:string}[];
     const events=rows.slice(0,limit).map(row=>({cursor:Number(row.sequence),...JSON.parse(String(row.payload)) as DeveloperEventPayload}));
     return {events,nextCursor:events.length?events[events.length-1]!.cursor:null,hasMore:rows.length>limit};
   }
@@ -290,11 +292,15 @@ export class DeveloperAccessHost {
     const nested=db.isTransaction,name=`developer_event_${++this.savepoint}`;
     if(nested)db.exec(`SAVEPOINT ${name}`);else db.exec('BEGIN IMMEDIATE');
     try{
-      const inserted=db.prepare('INSERT INTO developer_events(id,event,source_id,material_id,revision,material_kind,device_id,occurred_at,created_at,payload) VALUES(?,?,?,?,?,?,?,?,?,?)')
-        .run(payload.id,payload.type,event.sourceId,event.id,event.revision,event.kind,event.deviceId??null,event.occurredAt,new Date(now).toISOString(),body);
-      const sequence=Number(inserted.lastInsertRowid),created=new Date(now).toISOString();
-      for(const endpoint of deliveries)db.prepare(`INSERT INTO developer_deliveries(id,event_id,event_sequence,endpoint_id,status,attempts,next_attempt_at,created_at,updated_at)
-        VALUES(?,?,?,?,'pending',0,?,?,?)`).run(randomUUID(),payload.id,sequence,endpoint.id,now,created,created);
+      const created=new Date(now).toISOString();
+      const inserted=db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'developer_event',?,?,?,1,?,?)")
+        .run('dev_evt:'+payload.id,event.sourceId,payload.type,body,JSON.stringify({id:payload.id,material_id:event.id,revision:event.revision,material_kind:event.kind,device_id:event.deviceId??null,occurred_at:event.occurredAt}),created,created);
+      const sequence=Number(inserted.lastInsertRowid);
+      for(const endpoint of deliveries){
+        const deliveryId=randomUUID();
+        db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'developer_delivery','pending',?,?,1,?,?)")
+          .run('dev_del:'+deliveryId,payload.id,endpoint.id,JSON.stringify({id:deliveryId,event_sequence:sequence,attempts:0,next_attempt_at:now,http_status:null,last_error:null}),created,created);
+      }
       if(nested)db.exec(`RELEASE ${name}`);else db.exec('COMMIT');
       if(deliveries.length)this.wake();
       if(++this.recorded%100===0)this.prune();
@@ -312,8 +318,8 @@ export class DeveloperAccessHost {
   private nextPendingDueAt():number|null{
     const busy=[...this.endpointInFlight];
     const sql=busy.length
-      ?`SELECT MIN(next_attempt_at) AS due FROM developer_deliveries WHERE status='pending' AND endpoint_id NOT IN (${busy.map(()=>'?').join(',')})`
-      :`SELECT MIN(next_attempt_at) AS due FROM developer_deliveries WHERE status='pending'`;
+      ?`SELECT MIN(CAST(json_extract(metadata_json,'$.next_attempt_at') AS INTEGER)) AS due FROM item_artifacts WHERE kind='developer_delivery' AND revision='pending' AND content_text NOT IN (${busy.map(()=>'?').join(',')})`
+      :`SELECT MIN(CAST(json_extract(metadata_json,'$.next_attempt_at') AS INTEGER)) AS due FROM item_artifacts WHERE kind='developer_delivery' AND revision='pending'`;
     const row=this.options.store.db.prepare(sql).get(...busy) as {due:number|null}|undefined;
     return row&&row.due!==null?Number(row.due):null;
   }
@@ -355,9 +361,15 @@ export class DeveloperAccessHost {
     const busy=[...this.endpointInFlight];
     let rows:DeliveryRow[];
     try{
-      rows=this.options.store.db.prepare(`SELECT d.*,e.event event_type,e.material_id,e.source_id,e.payload body
-        FROM developer_deliveries d LEFT JOIN developer_events e ON e.id=d.event_id
-        WHERE d.status='pending' AND d.next_attempt_at<=?${busy.length?` AND d.endpoint_id NOT IN (${busy.map(()=>'?').join(',')})`:''}
+      rows=this.options.store.db.prepare(`SELECT json_extract(d.metadata_json,'$.id') AS id,d.item_id AS event_id,
+        CAST(json_extract(d.metadata_json,'$.event_sequence') AS INTEGER) AS event_sequence,d.content_text AS endpoint_id,
+        d.revision AS status,CAST(json_extract(d.metadata_json,'$.attempts') AS INTEGER) AS attempts,
+        CAST(json_extract(d.metadata_json,'$.next_attempt_at') AS INTEGER) AS next_attempt_at,
+        json_extract(d.metadata_json,'$.http_status') AS http_status,json_extract(d.metadata_json,'$.last_error') AS last_error,
+        d.created_at,d.updated_at,e.revision AS event_type,json_extract(e.metadata_json,'$.material_id') AS material_id,
+        e.item_id AS source_id,e.content_text AS body
+        FROM item_artifacts d LEFT JOIN item_artifacts e ON e.id='dev_evt:'||d.item_id AND e.kind='developer_event'
+        WHERE d.kind='developer_delivery' AND d.revision='pending' AND CAST(json_extract(d.metadata_json,'$.next_attempt_at') AS INTEGER)<=?${busy.length?` AND d.content_text NOT IN (${busy.map(()=>'?').join(',')})`:''}
         ORDER BY d.created_at LIMIT 20`).all(at,...busy) as DeliveryRow[];
     }catch{
       this.recordStorageFailure();
@@ -402,8 +414,8 @@ export class DeveloperAccessHost {
     const status=success?'success':failed?'failed':'pending';
     const next=success||failed?row.next_attempt_at:this.clock()+Math.min(60_000,1000*2**(attempts-1));
     try{
-      this.options.store.db.prepare('UPDATE developer_deliveries SET status=?,attempts=?,next_attempt_at=?,http_status=?,last_error=?,updated_at=? WHERE id=?')
-        .run(status,attempts,next,httpStatus??null,error?.slice(0,200)??null,new Date(this.clock()).toISOString(),deliveryId);
+      this.options.store.db.prepare("UPDATE item_artifacts SET revision=?,metadata_json=json_set(metadata_json,'$.attempts',?,'$.next_attempt_at',?,'$.http_status',?,'$.last_error',?),updated_at=? WHERE id=? AND kind='developer_delivery'")
+        .run(status,attempts,next,httpStatus??null,error?.slice(0,200)??null,new Date(this.clock()).toISOString(),'dev_del:'+deliveryId);
       this.clearStorageFailure();
     }catch{
       this.recordStorageFailure();
@@ -412,8 +424,8 @@ export class DeveloperAccessHost {
 
   private failDelivery(row:DeliveryRow,error:string,httpStatus:number|undefined){
     try{
-      this.options.store.db.prepare('UPDATE developer_deliveries SET status=\'failed\',attempts=attempts+1,http_status=?,last_error=?,updated_at=? WHERE id=?')
-        .run(httpStatus??null,error,new Date(this.clock()).toISOString(),row.id);
+      this.options.store.db.prepare("UPDATE item_artifacts SET revision='failed',metadata_json=json_set(metadata_json,'$.attempts',COALESCE(CAST(json_extract(metadata_json,'$.attempts') AS INTEGER),0)+1,'$.http_status',?,'$.last_error',?),updated_at=? WHERE id=? AND kind='developer_delivery'")
+        .run(httpStatus??null,error,new Date(this.clock()).toISOString(),'dev_del:'+row.id);
       this.clearStorageFailure();
     }catch{
       this.recordStorageFailure();
@@ -421,7 +433,7 @@ export class DeveloperAccessHost {
   }
 
   private failPending(endpointId:string){
-    this.options.store.db.prepare("UPDATE developer_deliveries SET status='failed',last_error='endpoint_disabled',updated_at=? WHERE endpoint_id=? AND status='pending'")
+    this.options.store.db.prepare("UPDATE item_artifacts SET revision='failed',metadata_json=json_set(metadata_json,'$.last_error','endpoint_disabled'),updated_at=? WHERE kind='developer_delivery' AND content_text=? AND revision='pending'")
       .run(new Date(this.clock()).toISOString(),endpointId);
   }
 
@@ -440,12 +452,12 @@ export class DeveloperAccessHost {
 
   private prune(){
     try{
-      this.options.store.db.prepare(`DELETE FROM developer_events WHERE sequence IN
-        (SELECT sequence FROM developer_events e WHERE e.sequence<=? AND NOT EXISTS
-          (SELECT 1 FROM developer_deliveries d WHERE d.event_id=e.id AND d.status='pending') ORDER BY sequence LIMIT 200)`).run(
-        Number((this.options.store.db.prepare('SELECT COALESCE(MAX(sequence),0) value FROM developer_events').get() as {value:number}).value)-maxEventRows);
-      this.options.store.db.prepare(`DELETE FROM developer_deliveries WHERE id IN
-        (SELECT id FROM developer_deliveries ORDER BY created_at DESC LIMIT -1 OFFSET ?)`).run(maxDeliveryRows);
+      this.options.store.db.prepare(`DELETE FROM item_artifacts WHERE kind='developer_event' AND rowid IN
+        (SELECT e.rowid FROM item_artifacts e WHERE e.kind='developer_event' AND e.rowid<=? AND NOT EXISTS
+          (SELECT 1 FROM item_artifacts d WHERE d.kind='developer_delivery' AND d.item_id=json_extract(e.metadata_json,'$.id') AND d.revision='pending') ORDER BY e.rowid LIMIT 200)`).run(
+        Number((this.options.store.db.prepare("SELECT COALESCE(MAX(rowid),0) value FROM item_artifacts WHERE kind='developer_event'").get() as {value:number}).value)-maxEventRows);
+      this.options.store.db.prepare(`DELETE FROM item_artifacts WHERE id IN
+        (SELECT id FROM item_artifacts WHERE kind='developer_delivery' ORDER BY created_at DESC LIMIT -1 OFFSET ?)`).run(maxDeliveryRows);
     }catch{/* Retention is best effort; the event and delivery caps still bound growth. */}
   }
 

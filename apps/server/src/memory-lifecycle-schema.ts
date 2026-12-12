@@ -7,5 +7,5 @@ export const memoryLifecycleEffectiveSchemaInstallation={
 } as const satisfies SchemaInstallation;
 
 function memoryLifecycleEffectiveSchema(db:DatabaseSync){
-  db.exec('CREATE TABLE IF NOT EXISTS memory_lifecycle_effective(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)');
+  db.exec('DROP TABLE IF EXISTS memory_lifecycle_effective;');
 }

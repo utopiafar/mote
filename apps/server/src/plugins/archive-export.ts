@@ -10,16 +10,16 @@ import {exportTar} from '../file-export.js';
 export function registerArchiveExport(app:FastifyInstance,store:Store,files:FileStore,archivedFiles:ArchivedFileStore,maxBytes:number){
   app.get('/api/export-bundle',async(req,reply)=>{
     const {mode}=z.object({mode:z.enum(['metadata','data']).default('metadata')}).strict().parse(req.query);
-    const jsonTables=['captures','devices','memories','insights','conversations','archived_files','source_connections','todos'] as const;
-    const estimate=jsonTables.reduce((total,table)=>total+Number(store.db.prepare(`SELECT COALESCE(SUM(length(CAST(json AS BLOB))),0) AS n FROM ${table}`).get()!.n),0);
+    const jsonTables=['captures','devices','memories','insights','conversations','source_connections','todos'] as const;
+    const estimate=jsonTables.reduce((total,table)=>total+Number(store.db.prepare(`SELECT COALESCE(SUM(length(CAST(json AS BLOB))),0) AS n FROM ${table}`).get()!.n),0)+Number(store.db.prepare("SELECT COALESCE(SUM(length(CAST(metadata_json AS BLOB))),0) AS n FROM items WHERE kind='archived_file'").get()!.n);
     if(estimate>maxBytes)throw new StoreError('Metadata exceeds HTTP export limit; use offline backup',413);
     const entries:{name:string;bytes:Buffer}[]=[];let total=0;
     function add(name:string,bytes:Buffer){total+=bytes.length;if(total>maxBytes)throw new StoreError('Export exceeds HTTP limit; use the offline backup command',413);entries.push({name,bytes});}
     const captures=(store.db.prepare('SELECT json,blob_hash FROM captures ORDER BY captured_at,id').all() as {json:string;blob_hash:string|null}[]).map(r=>({...JSON.parse(r.json),blobHash:r.blob_hash}));
     const versions=store.db.prepare('SELECT capture_id,manifest FROM file_versions ORDER BY capture_id').all() as {capture_id:string;manifest:string}[];
     const sources=(store.db.prepare('SELECT json FROM source_connections ORDER BY id').all() as {json:string}[]).map(r=>JSON.parse(r.json));
-    const imported=(store.db.prepare('SELECT json FROM archived_files ORDER BY id').all() as {json:string}[]).map(r=>JSON.parse(r.json));
-    const attachments=store.db.prepare('SELECT capture_id,file_id FROM capture_files ORDER BY capture_id,file_id').all();
+    const imported=(store.db.prepare("SELECT metadata_json AS json FROM items WHERE kind='archived_file' ORDER BY id").all() as {json:string}[]).map(r=>JSON.parse(r.json));
+    const attachments=store.db.prepare("SELECT item_id AS capture_id,content_text AS file_id FROM item_artifacts WHERE kind='capture_file' ORDER BY item_id,content_text").all();
     const derived=Object.fromEntries(['devices','memories','insights','conversations','todos'].map(table=>[table,(store.db.prepare(`SELECT json FROM ${table} ORDER BY id`).all() as {json:string}[]).map(r=>JSON.parse(r.json))]));
     add('metadata.json',Buffer.from(JSON.stringify({format:'mote-data-export',version:1,mode,exportedAt:new Date().toISOString(),captures,sources,...derived,importedFiles:imported,attachments,files:versions.map(r=>({captureId:r.capture_id,...JSON.parse(r.manifest)}))})));
     if(mode==='data'){

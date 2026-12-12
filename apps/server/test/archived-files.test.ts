@@ -14,7 +14,7 @@ test('generic originals preserve bytes, names and MIME with content-addressed de
   assert.deepEqual(files.read(first.id),bytes);assert.equal(first.name,'附件.bin');
   assert.equal(files.put({name:'fixture/附件.bin',bytes,mimeType:'application/x-fixture'}).id,first.id);
   assert.notEqual(files.put({name:'copy.bin',bytes}).id,first.id);
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM file_blobs').get()?.n,1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM assets').get()?.n,1);
   assert.throws(()=>files.put({name:'../escape',bytes}),/traverse/);assert.throws(()=>files.put({name:'/escape',bytes}),/Invalid/);
 });
 test('ordinary and recorder media above the parser budget keep their full portable archive round trip',async t=>{
@@ -34,7 +34,7 @@ test('revoked archive authorization leaves no asset or original row',t=>{
     if(++checks===4)throw Error('generated grant revoked');
   }),/grant revoked/);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM assets').get()?.n,0);
-  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM archived_files').get()?.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind='archived_file'").get()?.n,0);
   assert.deepEqual(readdirSync(store.assets.directory),[]);
 });
 test('originals store .plain content and detect corrupted content',t=>{
@@ -57,7 +57,7 @@ test('portable file validation, SQLite failure and late rollback leave no partia
  const originDirectory=mkdtempSync(join(tmpdir(),'mote-file-origin-')),restoreDirectory=mkdtempSync(join(tmpdir(),'mote-file-restore-')),quotaDirectory=mkdtempSync(join(tmpdir(),'mote-file-quota-'));
  const origin=new Store(originDirectory),restored=new Store(restoreDirectory),quota=new Store(quotaDirectory,{});t.after(()=>{origin.close();restored.close();quota.close();for(const path of [originDirectory,restoreDirectory,quotaDirectory])rmSync(path,{recursive:true,force:true});});
  const file=new ArchivedFileStore(origin).put({name:'fixture.bin',bytes:Buffer.from('synthetic original')});const archive=origin.exportArchive(10000);
- await assert.rejects(restored.importArchive({...archive,files:[{...archive.files[0],dataBase64:Buffer.from('corrupt').toString('base64')}]}),/checksum/);assert.equal(restored.db.prepare('SELECT COUNT(*) AS n FROM archived_files').get()?.n,0);
- await assert.rejects(restored.importArchive({...archive,sourceHeads:[{capture_id:'missing'}]}),/source pointer/);assert.equal(restored.db.prepare('SELECT COUNT(*) AS n FROM archived_files').get()?.n,0);assert.deepEqual(readdirSync(restored.assets.directory),[]);
- new ArchivedFileStore(quota);const recover=rejectSqliteWrites(quota,'archived_files');await assert.rejects(quota.importArchive(archive),/Generated SQLite write failure/);recover();assert.deepEqual(readdirSync(quota.assets.directory),[]);assert.throws(()=>origin.exportArchive(20),{statusCode:413});assert.equal(new ArchivedFileStore(origin).read(file.id).toString(),'synthetic original');
+ await assert.rejects(restored.importArchive({...archive,files:[{...archive.files[0],dataBase64:Buffer.from('corrupt').toString('base64')}]}),/checksum/);assert.equal(restored.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind='archived_file'").get()?.n,0);
+ await assert.rejects(restored.importArchive({...archive,sourceHeads:[{capture_id:'missing'}]}),/source pointer/);assert.equal(restored.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind='archived_file'").get()?.n,0);assert.deepEqual(readdirSync(restored.assets.directory),[]);
+ new ArchivedFileStore(quota);const recover=rejectSqliteWrites(quota,'items');await assert.rejects(quota.importArchive(archive),/Generated SQLite write failure/);recover();assert.deepEqual(readdirSync(quota.assets.directory),[]);assert.throws(()=>origin.exportArchive(20),{statusCode:413});assert.equal(new ArchivedFileStore(origin).read(file.id).toString(),'synthetic original');
 });

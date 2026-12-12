@@ -77,7 +77,9 @@ function formalMaterialUri(record:MemoryRecord):string|undefined {
   const uri=record.provenance?.uri;
   return record.appId==='mote.material'&&uri?.startsWith('material:')?uri:undefined;
 }
-const memorySortAtSql=`CAST(round(coalesce((SELECT MAX(unixepoch(s.at,'subsec')) FROM memory_scopes s WHERE s.memory_id=memory_catalog.id),unixepoch(memory_catalog.created_at,'subsec'))*1000) AS INTEGER)`;
+const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) END`;
+const memorySortAtSql=`CAST(round(coalesce((SELECT MAX(unixepoch(${memoryScopeAtSql},'subsec')) FROM json_each(memories.json,'$.evidence') e),unixepoch(memories.created_at,'subsec'))*1000) AS INTEGER)`;
+const memoryOverviewProjectionSql=`json_object('id',memories.id,'title',json_extract(memories.json,'$.title'),'admission',json_extract(memories.json,'$.admission'),'reviewRunId',json_extract(memories.json,'$.reviewRunId'),'domain',json_extract(memories.json,'$.domain'),'coding',json_extract(memories.json,'$.coding'),'scopeRefs',json_extract(memories.json,'$.scopeRefs'),'tier',json_extract(memories.json,'$.tier'),'kind',json_extract(memories.json,'$.kind'),'status',json_extract(memories.json,'$.status'),'createdAt',memories.created_at,'revision',json_extract(memories.json,'$.fingerprint'),'version',json_extract(memories.json,'$.version'),'relations',json_extract(memories.json,'$.relations'),'supersededBy',json_extract(memories.json,'$.supersededBy'),'supersededAt',json_extract(memories.json,'$.supersededAt'),'validFrom',json_extract(memories.json,'$.validFrom'),'validUntil',json_extract(memories.json,'$.validUntil'),'correction',json_extract(memories.json,'$.correction'),'evidenceCount',json_array_length(memories.json,'$.evidenceIds'))`;
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
 function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknown}):string{
   return Buffer.from(JSON.stringify({sortAt:Number(row.sort_at),at:String(row.created_at),id:String(row.id)})).toString('base64url');
@@ -166,53 +168,54 @@ export class MemoryStore {
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
   }
   cursorFor(id:string,order:'created'|'event'='event'):string|null {
-    const row=this.store.db.prepare(`SELECT id,created_at,${memorySortAtSql} AS sort_at FROM memory_catalog WHERE id=?`).get(id) as {id:string;created_at:string;sort_at:number}|undefined;
+    const row=this.store.db.prepare(`SELECT id,created_at,${memorySortAtSql} AS sort_at FROM memories WHERE id=?`).get(id) as {id:string;created_at:string;sort_at:number}|undefined;
     if(!row)return null;
     return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
   private buildPageQuery(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}){
     const conditions:string[]=[],values:(string|number)[]=[];
-    if(!args.includeStale)conditions.push("status!='stale'");
+    if(!args.includeStale)conditions.push("json_extract(memories.json,'$.status')!='stale'");
     if(args.excludeWithdrawn){
-      conditions.push(`NOT EXISTS(SELECT 1 FROM memory_dependencies d JOIN memory_provider_evidence_revocations r ON r.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memory_catalog.id)=json_extract(memory_catalog.json,'$.revision'))`);
+      conditions.push(`NOT EXISTS(SELECT 1 FROM memory_dependencies d JOIN memory_provider_evidence_revocations r ON r.id=d.evidence_id WHERE d.memory_id=memories.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memories.id)=json_extract(memories.json,'$.fingerprint'))`);
     }
-    if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push("(json_extract(json,'$.supersededBy') IS NULL OR julianday(json_extract(json,'$.supersededAt'))>julianday(?))");values.push(at);conditions.push("(json_extract(json,'$.validFrom') IS NULL OR julianday(json_extract(json,'$.validFrom'))<=julianday(?)) AND (json_extract(json,'$.validUntil') IS NULL OR julianday(json_extract(json,'$.validUntil'))>julianday(?))");values.push(at,at);}
-    for(const key of ['tier','kind','status','id'] as const)if(args[key]){conditions.push(`${key}=?`);values.push(args[key]!);}
-    if(args.layer&&args.layer!=='all'){conditions.push('layer=?');values.push(args.layer);}
-    if(args.contextPriority){conditions.push("id IN (SELECT id FROM memories WHERE json_extract(json,'$.contextPriority')=?)");values.push(args.contextPriority);}
+    if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push("(json_extract(memories.json,'$.supersededBy') IS NULL OR julianday(json_extract(memories.json,'$.supersededAt'))>julianday(?))");values.push(at);conditions.push("(json_extract(memories.json,'$.validFrom') IS NULL OR julianday(json_extract(memories.json,'$.validFrom'))<=julianday(?)) AND (json_extract(memories.json,'$.validUntil') IS NULL OR julianday(json_extract(memories.json,'$.validUntil'))>julianday(?))");values.push(at,at);}
+    for(const key of ['tier','kind','status'] as const)if(args[key]){conditions.push(`json_extract(memories.json,'$.${key}')=?`);values.push(args[key]!);}
+    if(args.id){conditions.push('memories.id=?');values.push(args.id);}
+    if(args.layer&&args.layer!=='all'){conditions.push("json_extract(memories.json,'$.admission.layer')=?");values.push(args.layer);}
+    if(args.contextPriority){conditions.push("json_extract(memories.json,'$.contextPriority')=?");values.push(args.contextPriority);}
     if(args.evidenceIds!==undefined){
-      conditions.push('EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id AND d.evidence_id NOT IN (SELECT value FROM json_each(?)))');
+      conditions.push('EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id AND d.evidence_id NOT IN (SELECT value FROM json_each(?)))');
       values.push(JSON.stringify(args.evidenceIds));
     }
     if(args.sourceIds!==undefined){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
       const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
       const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
+      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
       values.push(JSON.stringify(args.sourceIds));
     }
     if(args.sourceId){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
       const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
       const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memory_catalog.id AND ${source}!=?)`);values.push(args.sourceId);
+      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
     }
     if(args.query?.trim()){
       const terms=args.query.trim().split(/\s+/u).slice(0,12),long=terms.filter(t=>Array.from(t).length>=3);
-      if(long.length){conditions.push('id IN (SELECT id FROM memories_fts WHERE memories_fts MATCH ?)');values.push(long.map(t=>'"'+t.replaceAll('"','""')+'"').join(' AND '));}
-      for(const term of terms.filter(t=>Array.from(t).length<3)){conditions.push('id IN (SELECT id FROM memories_fts WHERE instr(lower(text),lower(?))>0)');values.push(term);}
+      if(long.length){conditions.push("memories.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind='memory')");values.push(long.map(t=>'"'+t.replaceAll('"','""')+'"').join(' AND '));}
+      for(const term of terms.filter(t=>Array.from(t).length<3)){conditions.push("memories.id IN (SELECT item_id FROM items_fts WHERE kind='memory' AND instr(lower(title||' '||body),lower(?))>0)");values.push(term);}
     }
     if(args.deviceId||args.after||args.before){
       const mismatch:string[]=[];
-      if(args.deviceId){mismatch.push('device_id!=?');values.push(args.deviceId);}
-      if(args.after){mismatch.push("strftime('%Y-%m-%dT%H:%M:%fZ',at)<?");values.push(new Date(args.after).toISOString());}
-      if(args.before){mismatch.push("strftime('%Y-%m-%dT%H:%M:%fZ',at)>=?");values.push(new Date(args.before).toISOString());}
-      conditions.push(`EXISTS(SELECT 1 FROM memory_scopes WHERE memory_id=memory_catalog.id) AND NOT EXISTS(SELECT 1 FROM memory_scopes WHERE memory_id=memory_catalog.id AND (${mismatch.join(' OR ')}))`);
+      if(args.deviceId){mismatch.push("coalesce(json_extract(e.value,'$.deviceId'),'')!=?");values.push(args.deviceId);}
+      if(args.after){mismatch.push(`strftime('%Y-%m-%dT%H:%M:%fZ',${memoryScopeAtSql})<?`);values.push(new Date(args.after).toISOString());}
+      if(args.before){mismatch.push(`strftime('%Y-%m-%dT%H:%M:%fZ',${memoryScopeAtSql})>=?`);values.push(new Date(args.before).toISOString());}
+      conditions.push(`EXISTS(SELECT 1 FROM json_each(memories.json,'$.evidence') e) AND NOT EXISTS(SELECT 1 FROM json_each(memories.json,'$.evidence') e WHERE (${mismatch.join(' OR ')}))`);
     }
     const codingFilters=(['projectKey','repositoryKey','provider','sessionId'] as const).filter(key=>args[key]);
     if(codingFilters.length){
-      conditions.push("json_array_length(json,'$.scopeRefs')>0");
-      conditions.push(`NOT EXISTS(SELECT 1 FROM json_each(memory_catalog.json,'$.scopeRefs') scope WHERE ${codingFilters.map(key=>`coalesce(json_extract(scope.value,'$.${key}'),'')!=?`).join(' OR ')})`);
+      conditions.push("json_array_length(memories.json,'$.scopeRefs')>0");
+      conditions.push(`NOT EXISTS(SELECT 1 FROM json_each(memories.json,'$.scopeRefs') scope WHERE ${codingFilters.map(key=>`coalesce(json_extract(scope.value,'$.${key}'),'')!=?`).join(' OR ')})`);
       values.push(...codingFilters.map(key=>args[key]!));
     }
     const pageConditions=[...conditions],pageValues=[...values];
@@ -222,13 +225,13 @@ export class MemoryStore {
         let position:{at:string;id:string};
         try{position=z.object({at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
         catch{throw new StoreError('Invalid memory cursor');}
-        pageConditions.push('(created_at<? OR (created_at=? AND id<?))');
+        pageConditions.push('(memories.created_at<? OR (memories.created_at=? AND memories.id<?))');
         pageValues.push(position.at,position.at,position.id);
       }else{
         let position:z.infer<typeof memoryCursorSchema>;
         try{position=memoryCursorSchema.parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
         catch{throw new StoreError('Invalid memory cursor');}
-        pageConditions.push(`(${memorySortAtSql}<? OR (${memorySortAtSql}=? AND (created_at<? OR (created_at=? AND id<?))))`);
+        pageConditions.push(`(${memorySortAtSql}<? OR (${memorySortAtSql}=? AND (memories.created_at<? OR (memories.created_at=? AND memories.id<?))))`);
         pageValues.push(position.sortAt,position.sortAt,position.at,position.at,position.id);
       }
     }
@@ -241,7 +244,7 @@ export class MemoryStore {
   *iterateOverview(args:Parameters<MemoryStore['page']>[0]={},batchSize=200):Generator<{item:any;cursor:string}[]>{
     const {pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
     const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
-    const statement=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
+    const statement=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,${memorySortAtSql} AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
     let chunk:{item:any;cursor:string}[]=[];
     for(const row of statement.iterate(...pageValues)){
       const cursor=byCreated?Buffer.from(JSON.stringify({at:String(row.created_at),id:String(row.id)})).toString('base64url'):encodeMemoryCursor(row);
@@ -254,9 +257,9 @@ export class MemoryStore {
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
     const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
     const {conditions,values,pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
-    const total=args.includeTotal?Number(this.store.db.prepare(`SELECT COUNT(*) AS n FROM memory_catalog ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).get(...values)!.n):undefined;
+    const total=args.includeTotal?Number(this.store.db.prepare(`SELECT COUNT(*) AS n FROM memories ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).get(...values)!.n):undefined;
     const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
-    const rows=this.store.db.prepare(`SELECT id,created_at,json,${memorySortAtSql} AS sort_at,(SELECT json_extract(m.json,'$.contextPriority') FROM memories m WHERE m.id=memory_catalog.id) context_priority FROM memory_catalog ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
+    const rows=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,${memorySortAtSql} AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
     const page=rows.slice(0,limit),last=page.at(-1);
     const nextCursor=rows.length>limit&&last?(byCreated?Buffer.from(JSON.stringify({at:String(last.created_at),id:String(last.id)})).toString('base64url'):encodeMemoryCursor(last)):null;
     return {items:page.map(row=>args.level==='detail'?this.get(String(row.id)):this.projectOverviewRow(row)),nextCursor,...(total===undefined?{}:{total})};

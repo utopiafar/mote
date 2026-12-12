@@ -32,7 +32,12 @@ export class MaterialIndexRuntime {
       commit:(step,result)=>this.commit(step,result as Projection),project:step=>this.project(step),
       classify:error=>new ExecutionFailure('permanent',error instanceof StoreError&&error.statusCode===507?'storage_full':'material_index_failed'),maxAttempts:1});
   }
-  private request(id:string){return this.materials.store.db.prepare('SELECT * FROM material_index_requests WHERE material_id=?').get(id) as Request|undefined;}
+  private request(id:string){
+    const raw=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM item_artifacts WHERE id=? AND kind='material_index_request'").get(`mat_idx:${id}`) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}|undefined;
+    if(!raw)return undefined;
+    const meta=JSON.parse(raw.metadata_json) as {generation:number;error:string|null};
+    return {material_id:raw.material_id,revision:raw.revision,enabled:raw.enabled,generation:meta.generation,state:raw.state,error:meta.error};
+  }
   private valid(step:ExecutionStep){
     const input=step.input as Input,row=this.request(input.materialId),head=this.materials.get(input.materialId);
     return Boolean(!this.closed&&row?.enabled&&row.revision===input.revision&&row.generation===input.generation&&head?.revision===input.revision);
@@ -41,14 +46,13 @@ export class MaterialIndexRuntime {
     if(!this.valid(step))throw new ExecutionFailure('stale','input_changed');
     const input=step.input as Input,db=this.materials.store.db,head=this.materials.get(input.materialId)!;
     const rowid=Number(db.prepare('SELECT rowid FROM material_heads WHERE id=?').get(input.materialId)!.rowid);
-    const coding=Boolean(db.prepare('SELECT 1 FROM material_coding_snapshots WHERE material_id=? AND revision=?').get(input.materialId,input.revision));
+    const coding=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${input.materialId}:${input.revision}`));
     if(coding){
       // Reused Coding prefix blocks retain their index rows. Only the new tail
       // is read, while query joins continue to filter old closed intervals.
       const blocks=db.prepare(`SELECT b.id,p.text FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
         WHERE b.material_id=? AND b.kind='text' AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
-        AND (NOT EXISTS(SELECT 1 FROM material_fts_blocks f WHERE f.rowid=b.id)
-          OR EXISTS(SELECT 1 FROM material_index_garbage g WHERE g.kind='block' AND g.row_id=b.id))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
+        AND NOT EXISTS(SELECT 1 FROM items_fts f WHERE f.kind='material_block' AND f.item_id=CAST(b.id AS TEXT))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
       return {rowid,coding,blocks};
     }
     const text=db.prepare(`SELECT p.text,b.format FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
@@ -58,21 +62,20 @@ export class MaterialIndexRuntime {
   }
   private commit(step:ExecutionStep,result:Projection){
     if(!this.valid(step))throw new ExecutionFailure('stale','input_changed');
-    const input=step.input as Input,db=this.materials.store.db;
+    const input=step.input as Input,db=this.materials.store.db,nowIso=new Date().toISOString();
     // All FTS writes and restored search authority commit together, separately
     // from the organizer/publication transaction.
-    db.prepare('DELETE FROM material_fts WHERE rowid=?').run(result.rowid);
-    db.prepare("DELETE FROM material_index_garbage WHERE kind='head' AND row_id=?").run(result.rowid);
-    if(result.coding){const remove=db.prepare('DELETE FROM material_fts_blocks WHERE rowid=?'),insert=db.prepare('INSERT INTO material_fts_blocks(rowid,text) VALUES(?,?)');for(const block of result.blocks){remove.run(block.id);insert.run(block.id,block.text);db.prepare("DELETE FROM material_index_garbage WHERE kind='block' AND row_id=?").run(block.id);}}
-    else db.prepare('INSERT INTO material_fts(rowid,material_id,text) VALUES(?,?,?)').run(result.rowid,input.materialId,result.text!);
-    db.prepare('INSERT OR IGNORE INTO material_searchable VALUES(?)').run(input.materialId);
+    db.prepare("DELETE FROM items_fts WHERE kind='material' AND item_id=?").run(input.materialId);
+    if(result.coding){const remove=db.prepare("DELETE FROM items_fts WHERE kind='material_block' AND item_id=?"),insert=db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'material_block','',?)");for(const block of result.blocks){remove.run(String(block.id));insert.run(String(block.id),block.text);}}
+    else db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'material','',?)").run(input.materialId,result.text!);
+    db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_searchable','1','','{}',1,?,?)").run(`mat_srch:${input.materialId}`,input.materialId,nowIso,nowIso);
   }
   private project(step:ExecutionStep){
     const input=step.input as Input,state:MaterialIndexStatus['state']=step.state==='succeeded'?'indexed':
       step.state==='running'?'running':step.state==='waiting'?'pending':'failed';
-    this.materials.store.db.prepare(`UPDATE material_index_requests SET state=?,error=?
-      WHERE material_id=? AND revision=? AND generation=? AND enabled=1`)
-      .run(state,step.error??null,input.materialId,input.revision,input.generation);
+    this.materials.store.db.prepare(`UPDATE item_artifacts SET content_text=?,metadata_json=json_set(metadata_json,'$.error',?),updated_at=?
+      WHERE id=? AND kind='material_index_request' AND revision=? AND CAST(json_extract(metadata_json,'$.generation') AS INTEGER)=? AND current=1`)
+      .run(state,step.error??null,new Date().toISOString(),`mat_idx:${input.materialId}`,input.revision,input.generation);
   }
   private enqueue(row:Request){return this.engine.enqueue(operation(row.material_id),KIND,
     {materialId:row.material_id,revision:row.revision,generation:row.generation},
@@ -80,12 +83,13 @@ export class MaterialIndexRuntime {
   async tick(limit=200){
     if(this.closed)return;
     this.materials.pruneIndexes();
-    const rows=this.materials.store.db.prepare("SELECT * FROM material_index_requests WHERE enabled=1 AND state IN ('pending','running') LIMIT ?").all(limit) as Request[];
+    const rawRows=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM item_artifacts WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT ?").all(limit) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}[];
+    const rows:Request[]=rawRows.map(r=>{const meta=JSON.parse(r.metadata_json) as {generation:number;error:string|null};return {material_id:r.material_id,revision:r.revision,enabled:r.enabled,generation:meta.generation,state:r.state,error:meta.error};});
     const ids:string[]=[];
     for(const row of rows){
       try{ids.push(this.enqueue(row));}
-      catch(error){this.materials.store.db.prepare("UPDATE material_index_requests SET state='failed',error=? WHERE material_id=? AND generation=?")
-        .run(error instanceof StoreError&&error.statusCode===507?'storage_full':'material_index_unavailable',row.material_id,row.generation);}
+      catch(error){this.materials.store.db.prepare("UPDATE item_artifacts SET content_text='failed',metadata_json=json_set(metadata_json,'$.error',?) WHERE id=? AND kind='material_index_request' AND CAST(json_extract(metadata_json,'$.generation') AS INTEGER)=?")
+        .run(error instanceof StoreError&&error.statusCode===507?'storage_full':'material_index_unavailable',`mat_idx:${row.material_id}`,row.generation);}
     }
     // The engine classifies index failures into the durable independent state.
     await this.engine.drain(ids);

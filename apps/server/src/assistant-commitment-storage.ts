@@ -51,7 +51,9 @@ export function installAssistantCommitments(store:Store){
  CREATE TABLE IF NOT EXISTS assistant_commitment_context(
   event_id TEXT NOT NULL REFERENCES assistant_commitment_events(event_id) ON DELETE CASCADE,source_id TEXT NOT NULL,PRIMARY KEY(event_id,source_id));
  CREATE INDEX IF NOT EXISTS assistant_commitment_context_source ON assistant_commitment_context(source_id,event_id);`);
- for(const table of ['captures','file_chunks','context_artifacts','memories'])db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_commitments_${table}_deleted BEFORE DELETE ON ${table} BEGIN ${retirementStatements('evidence_id=old.id',true).join(';')}; END;`);
+ for(const table of ['captures','file_chunks','memories'])db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_commitments_${table}_deleted BEFORE DELETE ON ${table} BEGIN ${retirementStatements('evidence_id=old.id',true).join(';')}; END;`);
+ db.exec(`DROP TRIGGER IF EXISTS assistant_commitments_context_artifacts_deleted;
+ CREATE TRIGGER assistant_commitments_context_artifacts_deleted BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN ${retirementStatements('evidence_id=old.id',true).join(';')}; END;`);
  db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_commitments_memory_changed AFTER UPDATE OF json ON memories WHEN new.json IS NOT old.json BEGIN
   ${retirementStatements('evidence_id=new.id',false).join(';')}; END;
  CREATE TRIGGER IF NOT EXISTS assistant_commitments_source_deleted BEFORE DELETE ON source_connections BEGIN

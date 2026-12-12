@@ -21,27 +21,21 @@ export class MemoryAutomation {
   onStop?:()=>void|(()=>void);
   counts:()=>MemoryAutomaticWorkCounts=()=>({queued:0,running:0,checkpointed:0,resultUnknown:0});
   constructor(readonly store:MemoryAutomationStore,private readonly now=Date.now){
-    store.db.exec(`CREATE TABLE IF NOT EXISTS memory_automation(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS memory_control_commands(operation_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS memory_automation_fences(operation_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('freeze','release')),created_at INTEGER NOT NULL,PRIMARY KEY(operation_id,kind));`);
-    store.registerStorage('memory-control',{
-      memory_automation:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+128',
-      memory_control_commands:'length(CAST(operation_id AS BLOB))+length(CAST(fingerprint AS BLOB))+136',
-    });
-    store.db.prepare('INSERT OR IGNORE INTO memory_automation VALUES(1,?)').run(JSON.stringify({revision:1,generation:1,desired:true} satisfies MemoryAutomationState));
+    store.db.exec('DROP TABLE IF EXISTS memory_automation; DROP TABLE IF EXISTS memory_control_commands; DROP TABLE IF EXISTS memory_automation_fences;');
+    store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('memory-automation',?)").run(JSON.stringify({revision:1,generation:1,desired:true} satisfies MemoryAutomationState));
   }
-  state():MemoryAutomationState{return JSON.parse(String(this.store.db.prepare('SELECT json FROM memory_automation WHERE id=1').get()!.json));}
+  state():MemoryAutomationState{return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='memory-automation'").get()!.value));}
   accepting(){const state=this.state();return state.desired&&!state.barrier;}
   view(){const state=this.state(),counts=this.counts(),pending=counts.queued+counts.running+counts.checkpointed+counts.resultUnknown;
     return {...state,...counts,state:state.barrier?'blocked' as const:state.desired?'enabled' as const:pending?(state.stopRequested?'stopping' as const:'draining' as const):'paused' as const,...(state.barrier?{blockedReason:'memory_cutover_barrier'}:{})};
   }
-  private save(state:MemoryAutomationState){this.store.db.prepare('UPDATE memory_automation SET json=? WHERE id=1').run(JSON.stringify(state));}
+  private save(state:MemoryAutomationState){this.store.db.prepare("UPDATE settings SET value=? WHERE key='memory-automation'").run(JSON.stringify(state));}
   command(kind:'pause'|'resume'|'stop',raw:unknown){
     const input=memoryControlCommandSchema.parse(raw),fingerprint=sha256(JSON.stringify({kind,...input})),db=this.store.db;
     let afterCommit:void|(()=>void)=undefined;
     db.exec('BEGIN IMMEDIATE');
     try{
-      const prior=db.prepare('SELECT fingerprint FROM memory_control_commands WHERE operation_id=?').get(input.operationId);
+      const prior=db.prepare("SELECT content_text AS fingerprint FROM item_artifacts WHERE id=? AND kind='mem_ctrl_cmd'").get(`mcc:${input.operationId}`);
       if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Memory command identity conflict',409);db.exec('COMMIT');return this.view();}
       const state=this.state();if(state.revision!==input.expectedRevision)throw new StoreError('Memory settings changed; refresh before applying',409);
       if(state.barrier&&kind!=='stop')throw new StoreError('Finish or cancel the prepared switch before changing automatic admission',409);
@@ -52,7 +46,8 @@ export class MemoryAutomation {
         if(kind==='stop'){afterCommit=this.onStop?.();state.stopRequested=true;}
       }
       state.revision++;this.save(state);
-      db.prepare('INSERT INTO memory_control_commands VALUES(?,?,?)').run(input.operationId,fingerprint,this.now());db.exec('COMMIT');
+      const ts=String(this.now());
+      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_ctrl_cmd','1',?,'{}',1,?,?)").run(`mcc:${input.operationId}`,input.operationId,fingerprint,ts,ts);db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     try{afterCommit?.();}catch(error){throw new Error('Memory command committed; local cleanup failed',{cause:error});}
     return this.view();
@@ -66,7 +61,7 @@ export class MemoryAutomation {
     const db=this.store.db,own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      if(db.prepare('SELECT 1 FROM memory_automation_fences WHERE operation_id=? AND kind=?').get(operationId,kind)){if(own)db.exec('COMMIT');return;}
+      if(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='mem_auto_fence'").get(`maf:${operationId}:${kind}`)){if(own)db.exec('COMMIT');return;}
       const state=this.state();
       if(kind==='freeze'){
         if(state.barrier&&state.barrier!==operationId)throw new StoreError('Another Memory switch owns admission',409);
@@ -75,7 +70,8 @@ export class MemoryAutomation {
         if(state.barrier!==operationId)throw new StoreError('Memory switch fence changed',409);
         delete state.barrier;state.generation++;state.revision++;this.save(state);
       }
-      db.prepare('INSERT INTO memory_automation_fences VALUES(?,?,?)').run(operationId,kind,this.now());
+      const ts=String(this.now());
+      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence',?,'','{}',1,?,?)").run(`maf:${operationId}:${kind}`,operationId,kind,ts,ts);
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -92,7 +88,8 @@ export class MemoryAutomation {
       if(!state.barrier){if(own)db.exec('COMMIT');return false;}
       const holder=state.barrier;
       delete state.barrier;state.generation++;state.revision++;this.save(state);
-      db.prepare('INSERT OR IGNORE INTO memory_automation_fences VALUES(?,?,?)').run(holder,'release',this.now());
+      const ts=String(this.now());
+      db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence','release','','{}',1,?,?)").run(`maf:${holder}:release`,holder,ts,ts);
       if(own)db.exec('COMMIT');
       return true;
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}

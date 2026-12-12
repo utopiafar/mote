@@ -11,14 +11,6 @@ export const sourceCatalogSchemaInstallation={owner:'source-catalog',requires:['
 function parent(json:unknown){const record=JSON.parse(String(json)),uri=record.provenance?.uri;if(!uri)return '';try{const url=new URL(uri);url.search='';url.hash='';url.pathname=url.pathname.slice(0,url.pathname.lastIndexOf('/')+1);return url.href;}catch{return '';}}
 export function initializeSourceCatalog(db:DatabaseSync){
  db.function('mote_catalog_parent',{deterministic:true},parent);
- db.exec(`CREATE TABLE IF NOT EXISTS source_catalog(source_id TEXT NOT NULL,external_id TEXT NOT NULL,capture_id TEXT NOT NULL REFERENCES captures(id) ON DELETE CASCADE,parent_uri TEXT NOT NULL,title TEXT NOT NULL,coverage TEXT NOT NULL,PRIMARY KEY(source_id,external_id));
- CREATE INDEX IF NOT EXISTS source_catalog_directory ON source_catalog(source_id,parent_uri,title,external_id);
- CREATE TRIGGER IF NOT EXISTS source_catalog_insert AFTER INSERT ON source_heads BEGIN
- INSERT OR REPLACE INTO source_catalog SELECT new.source_id,new.external_id,new.capture_id,mote_catalog_parent(json),COALESCE(json_extract(json,'$.windowTitle'),''),CASE WHEN json_extract(json,'$.ocrText')='' THEN 'catalog' ELSE COALESCE(json_extract(json,'$.provenance.document.fileIndex.coverage'),'full') END FROM captures WHERE id=new.capture_id AND new.deleted=0 AND json_extract(json,'$.source')='file'; END;
- CREATE TRIGGER IF NOT EXISTS source_catalog_update AFTER UPDATE ON source_heads BEGIN
- DELETE FROM source_catalog WHERE source_id=new.source_id AND external_id=new.external_id;
- INSERT INTO source_catalog SELECT new.source_id,new.external_id,new.capture_id,mote_catalog_parent(json),COALESCE(json_extract(json,'$.windowTitle'),''),CASE WHEN json_extract(json,'$.ocrText')='' THEN 'catalog' ELSE COALESCE(json_extract(json,'$.provenance.document.fileIndex.coverage'),'full') END FROM captures WHERE id=new.capture_id AND new.deleted=0 AND json_extract(json,'$.source')='file'; END;`);
-
 }
 export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&{parent?:string;cursor?:string;limit?:number}={},visible:(captureId:string)=>boolean=()=>true){
  const args=z.object({...navigationScopeSchema.shape,parent:z.string().max(2048).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).default(30)}).strict().parse(input);
@@ -28,11 +20,22 @@ export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&
  if(args.collection==='content')clauses.push("COALESCE(json_extract(c.json,'$.privacy.collection'),'content')='content'");
  // The source head becomes a tombstone when a device reports the original
  // missing. Its retained file head is still a distinct, readable location.
- const catalog=`(SELECT source_id,external_id,capture_id,parent_uri,title,coverage FROM source_catalog
+ const catalog=`(SELECT sh.source_id,sh.external_id,sh.capture_id,mote_catalog_parent(c0.json) AS parent_uri,
+     COALESCE(json_extract(c0.json,'$.windowTitle'),'') AS title,
+     COALESCE(
+       (SELECT ia.content_text FROM item_artifacts ia WHERE ia.id='file_coverage:'||sh.capture_id),
+       CASE WHEN json_extract(c0.json,'$.ocrText')='' THEN 'catalog' ELSE COALESCE(json_extract(c0.json,'$.provenance.document.fileIndex.coverage'),'full') END
+     ) AS coverage
+   FROM source_heads sh JOIN captures c0 ON c0.id=sh.capture_id
+   WHERE sh.deleted=0 AND json_extract(c0.json,'$.source')='file'
    UNION ALL SELECT h.source_id,h.external_id,h.capture_id,mote_catalog_parent(original.json),
-     COALESCE(json_extract(original.json,'$.windowTitle'),''),COALESCE(json_extract(si.json,'$.coverage'),'catalog')
-   FROM file_heads h JOIN captures original ON original.id=h.capture_id LEFT JOIN file_snapshot_index si ON si.capture_id=h.capture_id
-   WHERE h.origin_missing=1 AND NOT EXISTS(SELECT 1 FROM source_catalog existing WHERE existing.source_id=h.source_id AND existing.external_id=h.external_id))`;
+     COALESCE(json_extract(original.json,'$.windowTitle'),''),
+     COALESCE(
+       (SELECT ia.content_text FROM item_artifacts ia WHERE ia.id='file_coverage:'||h.capture_id),
+       COALESCE(json_extract(si.metadata_json,'$.coverage'),'catalog')
+     )
+   FROM file_heads h JOIN captures original ON original.id=h.capture_id LEFT JOIN item_artifacts si ON si.id='fsx:'||h.capture_id AND si.kind='file_snapshot_index'
+   WHERE h.origin_missing=1 AND NOT EXISTS(SELECT 1 FROM source_heads existing JOIN captures ec ON ec.id=existing.capture_id WHERE existing.source_id=h.source_id AND existing.external_id=h.external_id AND existing.deleted=0 AND json_extract(ec.json,'$.source')='file'))`;
  const from=`FROM ${catalog} sc JOIN captures c ON c.id=sc.capture_id JOIN source_connections s ON s.id=sc.source_id WHERE ${clauses.join(' AND ')}`;
  if(args.parent===undefined){
   const after=args.cursor?z.object({source:z.literal(sourceId),parent:z.string()}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString())).parent:'';

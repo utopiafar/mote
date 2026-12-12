@@ -26,13 +26,8 @@ export const usageStatisticsSchemaInstallation = {
   install(db) { db.exec(`
     CREATE INDEX IF NOT EXISTS statistics_turn_created ON conversation_turns(json_extract(json,'$.createdAt'),id);
     CREATE INDEX IF NOT EXISTS statistics_failure_at ON jobs(json_extract(failure_json,'$.at'),id) WHERE failure_json IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS usage_tool_coverage(id INTEGER PRIMARY KEY CHECK(id=1),started_at TEXT NOT NULL,missing_since TEXT,missing_until TEXT);
-    CREATE TABLE IF NOT EXISTS usage_tool_attempts(
-      id TEXT PRIMARY KEY, run_id TEXT NOT NULL, attempt_id TEXT NOT NULL, tool TEXT NOT NULL,
-      started_at TEXT NOT NULL, result TEXT NOT NULL, duration_ms INTEGER, reason TEXT, retry TEXT
-    );
-    CREATE INDEX IF NOT EXISTS statistics_tool_at ON usage_tool_attempts(started_at,id);
-    CREATE INDEX IF NOT EXISTS statistics_tool_run ON usage_tool_attempts(run_id) WHERE result='failed';
+    DROP TABLE IF EXISTS usage_tool_coverage;
+    DROP TABLE IF EXISTS usage_tool_attempts;
   `); },
 } as const satisfies SchemaInstallation;
 
@@ -89,13 +84,13 @@ export class UsageStatistics {
   private pendingCoverage=false;
   constructor(private readonly store:EvidenceStore,private readonly now=Date.now) {
     installSchemaPlan(store.db,[usageStatisticsSchemaInstallation]);
-    store.db.prepare('INSERT OR IGNORE INTO usage_tool_coverage(id,started_at) VALUES(1,?)').run(iso(now()));
-    const coverage=store.db.prepare('SELECT started_at,missing_since,missing_until FROM usage_tool_coverage WHERE id=1').get()!;
+    store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('usage-tool-coverage',?)").run(JSON.stringify({started_at:iso(now()),missing_since:null,missing_until:null}));
+    const coverage=JSON.parse(String(store.db.prepare("SELECT value FROM settings WHERE key='usage-tool-coverage'").get()!.value)) as {started_at:string;missing_since:string|null;missing_until:string|null};
     this.startedAt=String(coverage.started_at);
     this.missingSince=typeof coverage.missing_since==='string'?coverage.missing_since:null;
     this.missingUntil=typeof coverage.missing_until==='string'?coverage.missing_until:null;
     // Interrupted deliveries have a measured start and an unknown outcome.
-    store.db.prepare("UPDATE usage_tool_attempts SET result='unknown' WHERE result='running'").run();
+    store.db.prepare("UPDATE item_artifacts SET revision='unknown' WHERE kind='usage_tool_attempt' AND revision='running'").run();
   }
 
   private record(write:()=>void) {
@@ -109,7 +104,7 @@ export class UsageStatistics {
     }
     if(!this.pendingCoverage)return;
     try {
-      this.store.db.prepare('UPDATE usage_tool_coverage SET missing_since=?,missing_until=? WHERE id=1').run(this.missingSince,this.missingUntil);
+      this.store.db.prepare("UPDATE settings SET value=? WHERE key='usage-tool-coverage'").run(JSON.stringify({started_at:this.startedAt,missing_since:this.missingSince,missing_until:this.missingUntil}));
       this.pendingCoverage=false;
     }catch {/* The live view reports the gap until the vault can write it. */}
   }
@@ -118,10 +113,11 @@ export class UsageStatistics {
     this.record(()=>{
       if(event.kind==='started'){
         const tool=/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(event.tool)?event.tool:'unknown_tool';
-        this.store.db.prepare("INSERT INTO usage_tool_attempts(id,run_id,attempt_id,tool,started_at,result) VALUES(?,?,?,?,?,'running') ON CONFLICT(id) DO NOTHING")
-          .run(event.id,event.runId,event.attemptId,tool,iso(this.now()));
-      }else this.store.db.prepare("UPDATE usage_tool_attempts SET result=?,duration_ms=?,reason=? WHERE id=? AND result='running'")
-        .run(event.result,event.durationMs,safeCode(event.reason),event.id);
+        const at=iso(this.now());
+        this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'usage_tool_attempt','running',?,?,1,?,?)")
+          .run(`uta:${event.id}`,event.runId,tool,JSON.stringify({id:event.id,attempt_id:event.attemptId,duration_ms:null,reason:null,retry:null}),at,at);
+      }else this.store.db.prepare("UPDATE item_artifacts SET revision=?,metadata_json=json_set(metadata_json,'$.duration_ms',?,'$.reason',?) WHERE id=? AND kind='usage_tool_attempt' AND revision='running'")
+        .run(event.result,event.durationMs,safeCode(event.reason),`uta:${event.id}`);
     });
   }
 
@@ -132,14 +128,14 @@ export class UsageStatistics {
     const result=kind==='completed'?'completed':kind==='cancelled'?'cancelled':'failed';
     // The same Host run issued a different attempt. This records the run's
     // retry outcome, independent of which tools a later attempt invoked.
-    this.record(()=>{this.store.db.prepare("UPDATE usage_tool_attempts SET retry=? WHERE run_id=? AND attempt_id<>? AND result='failed'")
+    this.record(()=>{this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.retry',?) WHERE kind='usage_tool_attempt' AND item_id=? AND json_extract(metadata_json,'$.attempt_id')<>? AND revision='failed'")
       .run(result,envelope.identity.runId,envelope.attemptId);});
   }
 
   summary(range:Range):UsageStatisticsSummary {
     const days=dates(range),window=days.length?{after:days[0].after,before:days.at(-1)!.before}:undefined;
-    const tools=window?this.store.db.prepare(`SELECT tool AS name,count(*) AS calls,sum(result='failed') AS failures FROM usage_tool_attempts
-      WHERE started_at>=? AND started_at<? GROUP BY tool ORDER BY calls DESC,tool LIMIT 10`).all(window.after,window.before)
+    const tools=window?this.store.db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM item_artifacts
+      WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`).all(window.after,window.before)
       .map(row=>({name:String(row.name),calls:Number(row.calls),failures:Number(row.failures)})):[];
     return {total:this.counts(window),days:days.map(({day,after,before})=>({day,...this.counts({after,before})})),tools};
   }
@@ -155,8 +151,8 @@ export class UsageStatistics {
       WHERE ${turnAt}>=? AND ${turnAt}<?`).get(after,before)!;
     const processingFailures=Number(db.prepare(`SELECT count(*) AS n ${processingFrom} AND ${processingAt}>=? AND ${processingAt}<?`).get(after,before)!.n);
     const beforeCoverage=window.before<=this.startedAt;
-    const attempts=beforeCoverage?undefined:db.prepare(`SELECT count(*) AS total,sum(result='failed') AS failed,
-      sum(result IN ('running','unknown')) AS unknown FROM usage_tool_attempts WHERE started_at>=? AND started_at<?`).get(after,before);
+    const attempts=beforeCoverage?undefined:db.prepare(`SELECT count(*) AS total,sum(revision='failed') AS failed,
+      sum(revision IN ('running','unknown')) AS unknown FROM item_artifacts WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<?`).get(after,before);
     const gap=window.after<this.startedAt||Boolean(this.missingSince&&this.missingUntil&&window.before>this.missingSince&&window.after<=this.missingUntil);
     const toolCalls=attempts?{value:Number(attempts.total),partial:gap}:unknown;
     const toolFailures=attempts?{value:Number(attempts.failed??0),partial:gap||Boolean(attempts.unknown)}:unknown;
@@ -186,9 +182,9 @@ export class UsageStatistics {
       }
     }
     if(!kind||kind==='tool'){
-      for(const row of db.prepare(`SELECT id,started_at AS at,tool,result,duration_ms FROM usage_tool_attempts
-        WHERE started_at>=? AND started_at<? AND (? IS NULL OR started_at<? OR (started_at=? AND 'tool:' || id<?))
-        ORDER BY started_at DESC,id DESC LIMIT ?`).all(...params)){
+      for(const row of db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,revision AS result,json_extract(metadata_json,'$.duration_ms') AS duration_ms FROM item_artifacts
+        WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
+        ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params)){
         rows.push({kind:'tool',id:String(row.id),at:String(row.at),name:String(row.tool),state:row.result as UsageToolResult,
           durationMs:typeof row.duration_ms==='number'?row.duration_ms:null});
       }
@@ -202,9 +198,9 @@ export class UsageStatistics {
     const {kind,cursor,limit}=query,db=this.store.db;
     const params=[window.after,window.before,...seek(cursor),limit+1];
     if(kind==='tool'){
-      const rows=db.prepare(`SELECT id,started_at AS at,tool,reason,retry FROM usage_tool_attempts
-        WHERE result='failed' AND started_at>=? AND started_at<? AND (? IS NULL OR started_at<? OR (started_at=? AND 'tool:' || id<?))
-        ORDER BY started_at DESC,id DESC LIMIT ?`).all(...params);
+      const rows=db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,json_extract(metadata_json,'$.reason') AS reason,json_extract(metadata_json,'$.retry') AS retry FROM item_artifacts
+        WHERE kind='usage_tool_attempt' AND revision='failed' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
+        ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params);
       return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),tool:String(row.tool),reason:safeCode(row.reason),retry:(row.retry??'unrecorded') as UsageRetryResult})),limit);
     }
     if(kind==='turn'){

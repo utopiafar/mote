@@ -23,8 +23,11 @@ const context=(record:OwnerQuestionRecord)=>record.context as Context;
  * Reading, model interpretation and explicit continuation keep their existing owners. */
 export function installMemoryOwnerQuestions({questions,continuations,materials,store,query}:{questions:OwnerQuestionsPort;continuations:MemoryOwnerContinuationPort;materials:MaterialStore;store:Store;query:(input:QueryInput)=>Promise<QueryResult>}){
  // This provider owns declarations derived from its question, including erasure.
- store.db.exec("CREATE TRIGGER IF NOT EXISTS memory_owner_declaration_retired AFTER UPDATE OF json ON owner_questions WHEN json_extract(new.json,'$.state')='obsolete' BEGIN DELETE FROM material_owner_declarations WHERE id=new.id; END;");
- store.db.exec("DELETE FROM material_owner_declarations WHERE id IN (SELECT id FROM owner_questions WHERE json_extract(json,'$.state')='obsolete')");
+ const own=!store.db.isTransaction;
+ if(own)store.db.exec('BEGIN IMMEDIATE');
+ try{store.db.exec("CREATE TRIGGER IF NOT EXISTS memory_owner_declaration_retired AFTER UPDATE OF json ON owner_questions WHEN json_extract(new.json,'$.state')='obsolete' BEGIN DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision=new.id; END;");if(own)store.db.exec('COMMIT');}
+ catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
+ store.db.exec("DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision IN (SELECT id FROM owner_questions WHERE json_extract(json,'$.state')='obsolete')");
  const validate=(record:OwnerQuestionRecord)=>{
   try{
    const scope=context(record);

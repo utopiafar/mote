@@ -38,7 +38,7 @@ export class SourceContextStore {
   }
   getAtVersion(sourceId:string,version:number,expectedFingerprint?:string):SourceContextSnapshot|undefined{
     sourceContextDeclarationSchema.shape.sourceId.parse(sourceId);z.number().int().positive().parse(version);
-    const row=this.store.db.prepare('SELECT * FROM source_context_declarations WHERE source_id=? AND version=?').get(sourceId,version);
+    const row=this.store.db.prepare("SELECT content_text AS fingerprint,metadata_json AS json,updated_at FROM item_artifacts WHERE id=? AND kind='source_context_declaration'").get(`source_context:${sourceId}:${version}`);
     if(!row||expectedFingerprint!==undefined&&row.fingerprint!==expectedFingerprint)return undefined;
     const {description}=decodeMemoryPrivate<{description:string}>(this.store,String(row.json));
     const value=declarationSchema.parse({sourceId,version,description,fingerprint:String(row.fingerprint),updatedAt:String(row.updated_at)});
@@ -60,12 +60,12 @@ export class SourceContextStore {
     if(patch.description===current.description)return {snapshot:current,changed:false};
     const value={sourceId,version:current.version+1,description:patch.description,updatedAt:new Date().toISOString()},pin={version:value.version,fingerprint:fingerprint(value)};
     const json=encodeMemoryPrivate(this.store,{description:value.description}),source={...this.source(sourceId),sourceContext:pin,updatedAt:value.updatedAt};
-    this.store.db.prepare('INSERT INTO source_context_declarations VALUES(?,?,?,?,?)').run(sourceId,value.version,pin.fingerprint,json,value.updatedAt);
+    this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_context_declaration',?,?,?,1,?,?)").run(`source_context:${sourceId}:${value.version}`,sourceId,String(value.version),pin.fingerprint,json,value.updatedAt,value.updatedAt);
     this.store.db.prepare('UPDATE source_connections SET json=? WHERE id=?').run(JSON.stringify(source),sourceId);
     return {snapshot:{...value,fingerprint:pin.fingerprint},changed:true};
   }
   export():PortableSourceContext{
-    return {declarations:this.store.db.prepare('SELECT source_id,version FROM source_context_declarations ORDER BY source_id,version').all().map(row=>declarationSchema.parse(this.getAtVersion(String(row.source_id),Number(row.version))!))};
+    return {declarations:this.store.db.prepare("SELECT item_id AS source_id,CAST(revision AS INTEGER) AS version FROM item_artifacts WHERE kind='source_context_declaration' ORDER BY item_id,CAST(revision AS INTEGER)").all().map(row=>declarationSchema.parse(this.getAtVersion(String(row.source_id),Number(row.version))!))};
   }
   /** Restore exact history without rewriting a newer local source pointer. */
   restore(raw:PortableSourceContext){
@@ -77,7 +77,7 @@ export class SourceContextStore {
       const prior=this.getAtVersion(declaration.sourceId,declaration.version);
       if(prior){if(prior.fingerprint!==declaration.fingerprint||prior.updatedAt!==declaration.updatedAt)throw new StoreError('Portable source context conflicts with an existing declaration',409);continue;}
       const json=encodeMemoryPrivate(this.store,{description:declaration.description});
-      this.store.db.prepare('INSERT INTO source_context_declarations VALUES(?,?,?,?,?)').run(declaration.sourceId,declaration.version,declaration.fingerprint,json,declaration.updatedAt);
+      this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_context_declaration',?,?,?,1,?,?)").run(`source_context:${declaration.sourceId}:${declaration.version}`,declaration.sourceId,String(declaration.version),declaration.fingerprint,json,declaration.updatedAt,declaration.updatedAt);
     }
     for(const row of this.store.db.prepare("SELECT id FROM source_connections WHERE json_type(json,'$.sourceContext')='object'").all())this.identity(String(row.id));
   }

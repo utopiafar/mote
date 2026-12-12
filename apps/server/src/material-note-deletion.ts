@@ -31,13 +31,13 @@ export class MaterialNoteDeletion {
   // those members have no provider revision. Do not invent a version for them.
   const sourceId='authored:'+createHash('sha256').update(JSON.stringify(record.deviceId)).digest('hex');
   if(material.origin.sourceId!==sourceId||material.origin.externalId!==captureId||material.origin.deviceId!==record.deviceId||material.id!==materialId(sourceId,captureId))return denied;
-  const groups=db.prepare("SELECT group_json FROM material_organizer_groups WHERE material_id=? AND organizer_id='mote.authored-record' AND version='4' AND active=1").all(material.id);
+  const groups=db.prepare("SELECT json_extract(metadata_json,'$.group_json') AS group_json FROM item_artifacts WHERE kind='mo_group' AND item_id=? AND revision='mote.authored-record' AND json_extract(metadata_json,'$.version')='4' AND current=1").all(material.id);
   if(groups.length!==1)return denied;
   const group=JSON.parse(String(groups[0].group_json)) as Record<string,unknown>;
   if(Object.keys(group).length!==2||group.captureId!==captureId||group.deviceId!==record.deviceId)return denied;
-  const input=db.prepare("SELECT material_id FROM material_organizer_inputs WHERE capture_id=? AND organizer_id='mote.authored-record' AND group_json=?").get(captureId,groups[0].group_json);
+  const input=db.prepare("SELECT json_extract(metadata_json,'$.material_id') AS material_id FROM item_artifacts WHERE id=? AND kind='mo_input' AND content_text=?").get(`mo_in:${captureId}:mote.authored-record`,groups[0].group_json);
   if(input?.material_id!==material.id)return denied;
-  const context=db.prepare('SELECT json FROM material_evidence_context WHERE anchor_id=?').get(id);
+  const context=db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='material_evidence_ctx'").get(`mat_ec:${id}`);
   if(!context||JSON.parse(String(context.json)).document?.contentRole!=='authored')return denied;
   return {virtual:true,captureId};
  }

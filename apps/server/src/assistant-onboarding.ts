@@ -78,16 +78,16 @@ export class AssistantOnboarding {
   private readonly requirements:(ref:string)=>readonly string[]|undefined=()=>undefined,private readonly archive?:SourceArchive,
   private readonly questions?:Pick<OwnerQuestionsPort,'page'>,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>){
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);
-  store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_onboarding_items(
-   onboarding_id TEXT NOT NULL REFERENCES task_records(id) ON DELETE CASCADE,position INTEGER NOT NULL,
-   material_id TEXT NOT NULL REFERENCES material_heads(id) ON DELETE CASCADE,
-   selection_id TEXT NOT NULL REFERENCES task_records(id),memory_job_id TEXT,processing_ref TEXT,followup_id TEXT,completed_ref TEXT,error_code TEXT,
-   PRIMARY KEY(onboarding_id,position));
-   CREATE INDEX IF NOT EXISTS assistant_onboarding_material ON assistant_onboarding_items(material_id);
-   CREATE TRIGGER IF NOT EXISTS assistant_onboarding_forget BEFORE DELETE ON material_heads BEGIN
-    ${retireTaskRecordsSql('SELECT selection_id FROM assistant_onboarding_items WHERE material_id=old.id')}
+  store.db.exec(`DROP TABLE IF EXISTS assistant_onboarding_items;
+   DROP TRIGGER IF EXISTS assistant_onboarding_forget;
+   CREATE TRIGGER assistant_onboarding_forget BEFORE DELETE ON material_heads BEGIN
+    ${retireTaskRecordsSql("SELECT json_extract(metadata_json,'$.selection_id') FROM item_artifacts WHERE kind='assistant_onboarding_item' AND content_text=old.id")}
+    DELETE FROM item_artifacts WHERE kind='assistant_onboarding_item' AND content_text=old.id;
+   END;
+   DROP TRIGGER IF EXISTS assistant_onboarding_task_delete;
+   CREATE TRIGGER assistant_onboarding_task_delete AFTER DELETE ON task_records BEGIN
+    DELETE FROM item_artifacts WHERE kind='assistant_onboarding_item' AND item_id=old.id;
    END;`);
-  store.registerStorage('assistant-onboarding',{assistant_onboarding_items:'length(CAST(onboarding_id AS BLOB))+length(CAST(material_id AS BLOB))+length(CAST(selection_id AS BLOB))+coalesce(length(CAST(memory_job_id AS BLOB)),0)+coalesce(length(CAST(processing_ref AS BLOB)),0)+coalesce(length(CAST(followup_id AS BLOB)),0)+coalesce(length(CAST(completed_ref AS BLOB)),0)+coalesce(length(CAST(error_code AS BLOB)),0)+128'});
  }
  /** The entrypoint supplies the existing services without altering the host's
   * follow-up construction. Only this product interprets these batch results. */
@@ -120,7 +120,7 @@ export class AssistantOnboarding {
   return this.tasks.input<Plan>(plan.id,plan.revision,this.assertCurrent);
  }
  private items(id:string){
-  const rows=this.store.db.prepare('SELECT * FROM assistant_onboarding_items WHERE onboarding_id=? ORDER BY position').all(id) as Omit<Item,'source_id'>[];
+  const rows=(this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='assistant_onboarding_item' AND item_id=? ORDER BY CAST(revision AS INTEGER)").all(id) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as Omit<Item,'source_id'>);
   return this.materials.withReadMetadata(()=>rows.flatMap(item=>{
    const material=this.materials.get(item.material_id);
    return material?[{...item,source_id:material.origin.sourceId}]:[];
@@ -230,8 +230,10 @@ export class AssistantOnboarding {
    for(const [position,value] of selections.entries()){
     const selection=this.tasks.create({operationId:requestId,requestId:requestId+':'+position,kind:'assistant.onboarding.selection',input:value.selection,
      evidenceDependencies:deps(value.ids)},this.assertCurrent);
-    this.store.db.prepare('INSERT INTO assistant_onboarding_items(onboarding_id,position,material_id,selection_id) VALUES(?,?,?,?)')
-     .run(task.id,position,value.material.id,selection.id);
+    const nowIso=new Date().toISOString();
+    const row:Omit<Item,'source_id'>={onboarding_id:task.id,position,material_id:value.material.id,selection_id:selection.id,memory_job_id:null,processing_ref:null,followup_id:null,completed_ref:null,error_code:null};
+    this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_onboarding_item',?,?,?,1,?,?)")
+     .run(`aoi:${task.id}:${position}`,task.id,String(position),value.material.id,JSON.stringify(row),nowIso,nowIso);
    }
    return this.tasks.setState(task.id,task.revision,'running');
   });
@@ -352,8 +354,10 @@ export class AssistantOnboarding {
    cancelled:items.filter(item=>item.state==='cancelled').length,items};
  }
  private update(item:Item,values:Partial<Pick<Item,'memory_job_id'|'processing_ref'|'followup_id'|'completed_ref'|'error_code'>>){
-  const entries=Object.entries(values);this.transaction(()=>this.store.db.prepare(`UPDATE assistant_onboarding_items SET ${entries.map(([key])=>key+'=?').join(',')} WHERE onboarding_id=? AND position=?`)
-   .run(...entries.map(([,value])=>value!),item.onboarding_id,item.position));Object.assign(item,values);
+  Object.assign(item,values);
+  const {source_id:_,...stored}=item;
+  this.transaction(()=>this.store.db.prepare("UPDATE item_artifacts SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_onboarding_item'")
+   .run(JSON.stringify(stored),new Date().toISOString(),`aoi:${item.onboarding_id}:${item.position}`));
  }
  private effectiveScope(id:string,plan:Plan){
   const ids=new Set<string>(),sources=new Set<string>();

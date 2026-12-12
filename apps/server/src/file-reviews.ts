@@ -32,7 +32,7 @@ function structured(answer:string,citations:{id:string}[]){
 }
 export class FileReviews {
   constructor(readonly files:FileStore,private processing:FileProcessing){}
-  list(id:string){this.files.version(id);return {items:(this.files.store.db.prepare('SELECT * FROM file_reviews WHERE capture_id=? ORDER BY created_at DESC').all(id) as any[]).map(({json,...row})=>({...row,...JSON.parse(json)}))};}
+  list(id:string){this.files.version(id);return {items:(this.files.store.db.prepare("SELECT id,item_id AS capture_id,revision AS artifact_id,content_text AS status,metadata_json,created_at FROM item_artifacts WHERE kind='file_review' AND item_id=? ORDER BY created_at DESC").all(id) as any[]).map(({metadata_json,...row})=>{const meta=JSON.parse(metadata_json);return {...row,kind:meta.kind,...JSON.parse(meta.json)};})};}
   async propose(id:string,raw:unknown){
     const input=proposalInput.parse(raw),snapshot=latestFileTranscript(this.files,id),file=this.files.detail(id),all=this.files.chunks(id,input.offset,200);
     if(!all.length)throw new StoreError('No transcript chunks in this range',409);
@@ -91,15 +91,18 @@ export class FileReviews {
     if(latestFileTranscript(this.files,id).artifactId!==snapshot.artifactId)throw new StoreError('Transcript changed during review',409);
     const payload=parseReviewPayload(result);
     const value={...payload,citations:result.citations.map(c=>c.id),scope:{offset:input.offset,count:all.length,nextOffset:all.length===200?input.offset+200:null}},reviewId=randomUUID(),json=JSON.stringify(value);
-    this.files.store.db.prepare("INSERT INTO file_reviews VALUES(?,?,?,?,?,?,?)").run(reviewId,id,snapshot.artifactId,input.kind,'proposed',json,new Date().toISOString());
+    const nowIso=new Date().toISOString();
+    this.files.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_review',?,'proposed',?,1,?,?)").run(reviewId,id,snapshot.artifactId,JSON.stringify({kind:input.kind,json}),nowIso,nowIso);
     return {id:reviewId,status:'proposed',...value};
   }
   private chunkText(id:string){return String(this.files.store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(id)?.text??'');}
   confirm(id:string,reviewId:string,raw:unknown){
     const input=z.object({action:z.enum(['accept','reject']),selected:z.array(z.string().uuid()).max(50).default([]),replacements:z.record(z.string().uuid(),z.string().min(1).max(2000)).default({})}).strict().parse(raw);
-    const db=this.files.store.db,row=db.prepare('SELECT * FROM file_reviews WHERE id=? AND capture_id=?').get(reviewId,id) as any;
+    const db=this.files.store.db,rawRow=db.prepare("SELECT id,item_id AS capture_id,revision AS artifact_id,content_text AS status,metadata_json FROM item_artifacts WHERE id=? AND item_id=? AND kind='file_review'").get(reviewId,id) as any;
+    const meta=rawRow?JSON.parse(rawRow.metadata_json):undefined;
+    const row=rawRow?{...rawRow,kind:meta.kind,json:meta.json}:undefined;
     if(!row||row.status!=='proposed')throw new StoreError('Review is no longer pending',409);
-    if(input.action==='reject'){db.prepare("UPDATE file_reviews SET status='rejected' WHERE id=?").run(reviewId);return {status:'rejected'};}
+    if(input.action==='reject'){db.prepare("UPDATE item_artifacts SET content_text='rejected' WHERE id=? AND kind='file_review'").run(reviewId);return {status:'rejected'};}
     const current=latestFileTranscript(this.files,id);if(current.artifactId!==row.artifact_id)throw new StoreError('Transcript changed; generate a new review',409);
     const proposal=JSON.parse(row.json);let kind:string,payload:any,transcript:Transcript|undefined;
     if(row.kind==='calendar'){
@@ -142,7 +145,7 @@ export class FileReviews {
       db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind=?').run(id,kind);
       db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifactId,id,kind,new Date().toISOString(),'user-confirmed',json);
       if(transcript)writeFileTranscriptChunks(this.files.store,id,artifactId,transcript,{artifactId:current.artifactId});
-      if(reviewId)db.prepare("UPDATE file_reviews SET status='accepted' WHERE id=?").run(reviewId);
+      if(reviewId)db.prepare("UPDATE item_artifacts SET content_text='accepted' WHERE id=? AND kind='file_review'").run(reviewId);
       if(transcript){
         invalidateFileSummary(this.files.store,id);
         // A text correction retains the same speaker intervals and confirmed identities.
@@ -153,7 +156,7 @@ export class FileReviews {
           const speakerJson=JSON.stringify({names,attributions,confirmed:true,inputArtifact:artifactId});
           db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(randomUUID(),id,'speaker-names',new Date().toISOString(),'user-confirmed',speakerJson);
         }
-        db.prepare("UPDATE file_reviews SET status='stale' WHERE capture_id=? AND status='proposed'").run(id);
+        db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE item_id=? AND kind='file_review' AND content_text='proposed'").run(id);
         invalidateRetiredFileEvidence(this.files.store,id);
         this.files.store.invalidateConversationAnswers(priorChunks.filter(chunkId=>db.prepare('SELECT artifact_id FROM file_chunks WHERE id=?').get(chunkId)?.artifact_id!==artifactId));
       }

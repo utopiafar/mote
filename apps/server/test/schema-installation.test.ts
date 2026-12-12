@@ -10,13 +10,13 @@ const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM s
 function incompatibleCatalog(db:DatabaseSync){
  db.exec(`CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
   INSERT INTO settings VALUES('backend_epoch','7'),('generated-fixture','retained');
-  CREATE TABLE source_catalog(marker TEXT PRIMARY KEY);
-  INSERT INTO source_catalog VALUES('retained');`);
+  CREATE TABLE file_versions(marker TEXT PRIMARY KEY);
+  INSERT INTO file_versions VALUES('retained');`);
 }
 function retainedData(db:DatabaseSync){
  assert.equal(db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');
  assert.equal(db.prepare("SELECT value FROM settings WHERE key='generated-fixture'").get()?.value,'retained');
- assert.equal(db.prepare('SELECT marker FROM source_catalog').get()?.marker,'retained');
+ assert.equal(db.prepare('SELECT marker FROM file_versions').get()?.marker,'retained');
 }
 
 test('the complete core plan rejects reversed, missing and duplicate owners before invoking any installer',()=>{
@@ -43,13 +43,13 @@ test('a native failure in the final core owner rolls back earlier DDL and seed r
  const db=new DatabaseSync(':memory:');
  try{
   incompatibleCatalog(db);const before=schema(db);
-  assert.throws(()=>installVaultSchema(db),/no such column: source_id/);
+  assert.throws(()=>installVaultSchema(db),/no such column/);
   assert.equal(db.isTransaction,false);assert.deepEqual(schema(db),before);retainedData(db);
-  db.exec('DROP TABLE source_catalog');
+  db.exec('DROP TABLE file_versions');
   installVaultSchema(db);
   assert.equal(db.isTransaction,false);
-  assert.equal(db.prepare('SELECT n FROM blob_counts WHERE id=1').get()?.n,0,'The rolled back read-model seed must be installed on retry');
-  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_catalog_directory'").get());
+  assert.equal(db.prepare('SELECT count(*) n FROM assets').get()?.n,0,'The rolled back unified assets table must be installed on retry');
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='items_fts'").get());
   assert.equal(db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');
   const installed=schema(db);installVaultSchema(db);assert.deepEqual(schema(db),installed);
  }finally{db.close();}
@@ -60,7 +60,7 @@ test('failed core installation rolls back only its savepoint and leaves the call
  try{
   incompatibleCatalog(db);db.exec("BEGIN; CREATE TABLE generated_outer(id TEXT PRIMARY KEY); INSERT INTO generated_outer VALUES('before')");
   const before=schema(db);
-  assert.throws(()=>installVaultSchema(db),/no such column: source_id/);
+  assert.throws(()=>installVaultSchema(db),/no such column/);
   assert.equal(db.isTransaction,true);assert.deepEqual(schema(db),before);retainedData(db);
   db.exec("INSERT INTO generated_outer VALUES('after'); COMMIT");
   assert.equal(db.prepare('SELECT count(*) n FROM generated_outer').get()?.n,2);
@@ -73,10 +73,10 @@ test('an outer rollback removes a successful core installation and the next call
   db.exec("CREATE TABLE generated_existing(id TEXT); INSERT INTO generated_existing VALUES('retained')");
   const before=schema(db);
   db.exec('BEGIN');installVaultSchema(db);
-  assert.equal(db.isTransaction,true);assert.ok(db.prepare('SELECT n FROM blob_counts WHERE id=1').get());
+  assert.equal(db.isTransaction,true);assert.ok(db.prepare('SELECT count(*) n FROM assets').get());
   db.exec('ROLLBACK');assert.deepEqual(schema(db),before);
   installVaultSchema(db);
-  assert.ok(db.prepare('SELECT n FROM blob_counts WHERE id=1').get());
+  assert.ok(db.prepare('SELECT count(*) n FROM assets').get());
   assert.equal(db.prepare('SELECT id FROM generated_existing').get()?.id,'retained');
   assert.equal(db.isTransaction,false);
  }finally{db.close();}

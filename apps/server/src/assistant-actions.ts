@@ -34,14 +34,10 @@ export class AssistantActions {
        '$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed') THEN 'stale' ELSE json_extract(json,'$.status') END),'$.message')
      ELSE json_set(json,'$.evidence',json('[]'),'$.uncertainty','','$.version',json_extract(json,'$.version')+1)
      END
-    WHERE id IN (SELECT object_id FROM assistant_action_links WHERE task_id=${taskId} AND kind!='todo.create');`;
+    WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=${taskId} AND json_extract(metadata_json,'$.kind')!='todo.create');`;
   const retireTodos=(taskId:string)=>`UPDATE todos SET version=version+1,json=json_set(json,'$.title','待办','$.description','','$.dueAt',NULL,'$.evidenceIds',json('[]'),'$.version',version+1)
-    WHERE id IN (SELECT object_id FROM assistant_action_links WHERE task_id=${taskId} AND kind='todo.create');`;
-  store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_action_links(
-   task_id TEXT NOT NULL REFERENCES task_records(id) ON DELETE CASCADE,draft_index INTEGER NOT NULL,
-   matter_id TEXT,kind TEXT NOT NULL,object_id TEXT NOT NULL UNIQUE,command_hash TEXT NOT NULL,
-   PRIMARY KEY(task_id,draft_index));
-   CREATE INDEX IF NOT EXISTS assistant_action_links_matter ON assistant_action_links(matter_id,task_id);
+    WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=${taskId} AND json_extract(metadata_json,'$.kind')='todo.create');`;
+  store.db.exec(`DROP TABLE IF EXISTS assistant_action_links;
    DROP TRIGGER IF EXISTS assistant_action_task_retired;
    CREATE TRIGGER assistant_action_task_retired AFTER UPDATE OF state ON task_records
    WHEN new.state IN ('stale','cancelled') AND old.state!=new.state BEGIN
@@ -51,11 +47,11 @@ export class AssistantActions {
    CREATE TRIGGER assistant_action_task_deleted BEFORE DELETE ON task_records BEGIN
     ${retireProposals('old.id')}
     ${retireTodos('old.id')}
+    DELETE FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=old.id;
    END;`);
-  store.registerStorage('assistant-action-links',{assistant_action_links:'length(CAST(task_id AS BLOB))+coalesce(length(CAST(matter_id AS BLOB)),0)+length(CAST(object_id AS BLOB))+length(CAST(command_hash AS BLOB))+128'});
  }
  current(id:string){
-  const link=this.store.db.prepare("SELECT task_id FROM assistant_action_links WHERE object_id=? AND kind!='todo.create'").get(id);
+  const link=this.store.db.prepare("SELECT item_id AS task_id FROM item_artifacts WHERE kind='assistant_action_link' AND content_text=? AND json_extract(metadata_json,'$.kind')!='todo.create'").get(id);
   if(!link)return true;
   const row=this.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id);
   if(!row)return false;
@@ -78,7 +74,7 @@ export class AssistantActions {
  get(taskId:string,scope:QueryScope):AssistantActionResults{
   const source=this.tasks.actionSource(taskId,scope);
   return {taskId,revision:source.task.revision,matterId:source.matterId,drafts:source.output.actions.map((draft,index)=>{
-   const link=this.store.db.prepare('SELECT object_id FROM assistant_action_links WHERE task_id=? AND draft_index=?').get(taskId,index);
+   const link=this.store.db.prepare("SELECT content_text AS object_id FROM item_artifacts WHERE id=? AND kind='assistant_action_link'").get(`aal:${taskId}:${index}`);
    let linked:AssistantActionResults['drafts'][number]['linked'];
    if(link){const id=String(link.object_id);
     if(draft.kind==='todo.create'){const todo=this.todos.get(id);linked={id,kind:draft.kind,status:todo.status};}
@@ -88,7 +84,7 @@ export class AssistantActions {
   })};
  }
  byMatter(id:string,scope:QueryScope){
-  const rows=this.store.db.prepare('SELECT DISTINCT task_id FROM assistant_action_links WHERE matter_id=? ORDER BY task_id').all(id);
+  const rows=this.store.db.prepare("SELECT DISTINCT item_id AS task_id FROM item_artifacts WHERE kind='assistant_action_link' AND json_extract(metadata_json,'$.matter_id')=? ORDER BY item_id").all(id);
   const items:AssistantActionResults[]=[];
   for(const row of rows)try{items.push(this.get(String(row.task_id),scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
   return {items};
@@ -102,7 +98,7 @@ export class AssistantActions {
    const source=this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision),draft=source.output.actions[input.index];
    if(!draft)throw new StoreError('Assistant action draft not found',404);
    const hash=sha256(canonicalRecipeJson(input));
-   const prior=db.prepare('SELECT command_hash FROM assistant_action_links WHERE task_id=? AND draft_index=?').get(input.taskId,input.index);
+   const prior=db.prepare("SELECT json_extract(metadata_json,'$.command_hash') AS command_hash FROM item_artifacts WHERE id=? AND kind='assistant_action_link'").get(`aal:${input.taskId}:${input.index}`);
    if(prior){if(prior.command_hash!==hash)throw new StoreError('Assistant action command conflicts with its original request',409);}
    else{
     let id:string;
@@ -118,7 +114,8 @@ export class AssistantActions {
       throw new StoreError('The action grant does not cover this task and target',403);
      id=this.actions.proposeAssistant(draft,input.target).id;
     }
-    db.prepare('INSERT INTO assistant_action_links VALUES(?,?,?,?,?,?)').run(input.taskId,input.index,source.matterId,draft.kind,id,hash);
+    const now=new Date().toISOString();
+    db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_action_link',?,?,?,1,?,?)").run(`aal:${input.taskId}:${input.index}`,input.taskId,String(input.index),id,JSON.stringify({matter_id:source.matterId,kind:draft.kind,command_hash:hash}),now,now);
    }
    const result=this.get(input.taskId,input.scope);db.exec('RELEASE assistant_action_command');return result;
   }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO assistant_action_command; RELEASE assistant_action_command');}throw error;}

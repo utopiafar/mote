@@ -61,12 +61,13 @@ export function createMemoryControl({store,pipeline,lifecycle,executor,now=Date.
    // Full job details decrypt every batch and compute each queue position by
    // scanning all jobs. The transaction-maintained counters retain the same
    // effective status without opening private bodies or rebuilding that queue.
-   const jobs=Number(authorizations.claimed)===0?[]:db.prepare(`SELECT j.id,c.completed,
-     CASE WHEN json_extract(j.json,'$.status')='completed' AND c.failed+c.invalidated>0 THEN 'failed'
-       WHEN json_extract(j.json,'$.status')='queued' AND c.running>0 THEN 'running'
+   const jobs=Number(authorizations.claimed)===0?[]:db.prepare(`SELECT j.id,
+     COALESCE((SELECT SUM(json_extract(b.json,'$.status')='completed') FROM memory_batches b WHERE b.job_id=j.id),0) completed,
+     CASE WHEN json_extract(j.json,'$.status')='completed' AND COALESCE((SELECT SUM(json_extract(b.json,'$.status') IN ('failed','invalidated')) FROM memory_batches b WHERE b.job_id=j.id),0)>0 THEN 'failed'
+       WHEN json_extract(j.json,'$.status')='queued' AND COALESCE((SELECT SUM(json_extract(b.json,'$.status')='running') FROM memory_batches b WHERE b.job_id=j.id),0)>0 THEN 'running'
        ELSE json_extract(j.json,'$.status') END status
      FROM (SELECT DISTINCT job_id FROM memory_input_authorizations WHERE authorized=1 AND revoked_at IS NULL AND job_id IS NOT NULL AND job_id!='') a
-     LEFT JOIN memory_jobs j ON j.id=a.job_id LEFT JOIN memory_job_counts c ON c.job_id=j.id`).all();
+     LEFT JOIN memory_jobs j ON j.id=a.job_id`).all();
    for(const job of [...jobs,...hostAutomaticJobs(db)]){
     if(!job.id)throw new StoreError('Memory job not found',404);
     if(['completed','cancelled'].includes(String(job.status)))continue;

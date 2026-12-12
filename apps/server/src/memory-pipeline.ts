@@ -323,24 +323,30 @@ export class MemoryPipeline {
       if(hasLegacyTables&&!previousSecureDelete)db.exec('PRAGMA secure_delete=OFF');
     }
   }
-  private counts(id:string){return this.store.db.prepare('SELECT * FROM memory_job_counts WHERE job_id=?').get(id)??{total:0,completed:0,failed:0,invalidated:0,running:0,pending:0,attempts:0};}
+  private counts(id:string){
+    const row=this.store.db.prepare(`SELECT COUNT(*) total,
+      COALESCE(SUM(json_extract(json,'$.status')='completed'),0) completed,
+      COALESCE(SUM(json_extract(json,'$.status')='failed'),0) failed,
+      COALESCE(SUM(json_extract(json,'$.status')='invalidated'),0) invalidated,
+      COALESCE(SUM(json_extract(json,'$.status')='running'),0) running,
+      COALESCE(SUM(json_extract(json,'$.status')='pending'),0) pending,
+      COALESCE(SUM(coalesce(json_extract(json,'$.attempts'),0)),0) attempts
+      FROM memory_batches WHERE job_id=?`).get(id) as {total:number;completed:number;failed:number;invalidated:number;running:number;pending:number;attempts:number}|undefined;
+    return row??{total:0,completed:0,failed:0,invalidated:0,running:0,pending:0,attempts:0};
+  }
   private initializeCounts(){
     const db=this.store.db,own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');
     try{
       const installMemoryPipelineCounts=(db:DatabaseSync)=>{
       db.exec(`CREATE INDEX IF NOT EXISTS memory_batches_ready ON memory_batches(job_id,json_extract(json,'$.status'),idx);
-        CREATE TABLE IF NOT EXISTS memory_job_counts(job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE,total INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,invalidated INTEGER NOT NULL DEFAULT 0,running INTEGER NOT NULL DEFAULT 0,pending INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);`);
-      // Cover recurring scheduler reads without visiting frozen ranges/private
-      // payloads. SQLite maintains these projections in the job transaction.
-      db.exec(`CREATE INDEX IF NOT EXISTS memory_jobs_scheduling ON memory_jobs(id,${schedulingFields.map(field=>`json_extract(json,'$.${field}')`).join(',')});
+        DROP TRIGGER IF EXISTS batch_count_insert;
+        DROP TRIGGER IF EXISTS batch_count_delete;
+        DROP TRIGGER IF EXISTS batch_count_update;
+        DROP TABLE IF EXISTS memory_job_counts;
+        CREATE INDEX IF NOT EXISTS memory_jobs_scheduling ON memory_jobs(id,${schedulingFields.map(field=>`json_extract(json,'$.${field}')`).join(',')});
         CREATE INDEX IF NOT EXISTS memory_jobs_queue_status ON memory_jobs(json_extract(json,'$.status'));
         CREATE INDEX IF NOT EXISTS memory_batches_scheduling ON memory_batches(job_id,json_extract(json,'$.status'),idx,json_extract(json,'$.errorCode'),json_extract(json,'$.availableAt'),id,json_extract(json,'$.generationContract'));`);
-      const status=(v:string)=>`json_extract(${v}.json,'$.status')`;
-      const delta=(v:string,sign:string)=>`UPDATE memory_job_counts SET total=total${sign}1,completed=completed${sign}(${status(v)}='completed'),failed=failed${sign}(${status(v)}='failed'),invalidated=invalidated${sign}(${status(v)}='invalidated'),running=running${sign}(${status(v)}='running'),pending=pending${sign}(${status(v)}='pending'),attempts=attempts${sign}coalesce(json_extract(${v}.json,'$.attempts'),0) WHERE job_id=${v}.job_id;`;
-      db.exec(`CREATE TRIGGER IF NOT EXISTS batch_count_insert AFTER INSERT ON memory_batches BEGIN INSERT OR IGNORE INTO memory_job_counts(job_id) VALUES(new.job_id); ${delta('new','+')} END;
-        CREATE TRIGGER IF NOT EXISTS batch_count_delete AFTER DELETE ON memory_batches BEGIN ${delta('old','-')} END;
-        CREATE TRIGGER IF NOT EXISTS batch_count_update AFTER UPDATE OF json ON memory_batches BEGIN ${delta('old','-')} ${delta('new','+')} END;`);
       };
       installSchemaPlan(db,[{owner:'memory',requires:[],install:installMemoryPipelineCounts}]);
 
@@ -364,8 +370,7 @@ export class MemoryPipeline {
       const evidenceIds=artifact.kind==='segment'?artifact.members:
         artifact.kind==='semantic'&&Array.isArray(artifact.metadata.evidenceRanges)?
           artifact.metadata.evidenceRanges.flatMap(range=>range&&typeof range==='object'&&'id' in range&&typeof range.id==='string'?[range.id]:[]):[];
-      const images=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_inputs'").get());
-      return !evidenceIds.some(evidenceId=>this.inputAdmission.rawSourceItem(evidenceId)||images&&this.store.db.prepare('SELECT 1 FROM image_inputs WHERE capture_id=?').get(evidenceId));
+      return !evidenceIds.some(evidenceId=>this.inputAdmission.rawSourceItem(evidenceId)||Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${evidenceId}`)));
     });
   }
   private storedJob(id:string):MemoryJob {
@@ -924,7 +929,7 @@ export class MemoryPipeline {
         AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
         AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
         AND (child.state='failed' OR (json_array_length(child.payload_json,'$.outputs')>0 AND NOT EXISTS(
-          SELECT 1 FROM json_each(child.payload_json,'$.outputs') output LEFT JOIN context_artifacts artifact ON artifact.id=output.value AND artifact.group_key=child.id
+          SELECT 1 FROM json_each(child.payload_json,'$.outputs') output LEFT JOIN item_artifacts artifact ON artifact.id=output.value AND artifact.kind='ctx_artifact' AND artifact.item_id=child.id
           WHERE artifact.id IS NULL)))
         AND NOT EXISTS(SELECT 1 FROM jobs sibling
           WHERE sibling.kind LIKE 'context-dag.%' AND sibling.payload_json IS NOT NULL
@@ -1199,7 +1204,8 @@ export class MemoryPipeline {
     assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
     this.assertOwnerQuestionMaterials(job,batch,output);
     this.options.memories.extract(result,model,{workContract:output.workContract,strategy:output.strategy,profile,requireAdmission:this.options.requireAdmission,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
-      for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare('INSERT INTO memory_artifact_dependencies VALUES(?,?)').run(item.id,ref.id);
+      const nowIso=new Date().toISOString();
+      for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_artifact_dep',?,'','{}',1,?,?)").run(`mem_art_dep:${item.id}:${ref.id}`,ref.id,item.id,nowIso,nowIso);
       this.options.onPublished?.(step,items,job);
       batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);
       if(output.coverage)batch.coverage=this.workMembers(job,batch,chunks).map(member=>{const row=output.coverage!.find(row=>row.key===member.key)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});

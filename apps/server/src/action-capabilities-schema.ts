@@ -1,11 +1,12 @@
 import type {SchemaInstallation} from './schema-installation.js';
+import {installUnifiedStorageSchema} from './unified-storage.js';
 
-/** Existing capability metadata, opened at the Actions control-plane boundary. */
+/** Capability metadata now resides in unified `item_artifacts` (kinds: action_dev_cap, action_cap_grant, action_cap_draft, action_cap_cmd). */
 export const actionCapabilitiesSchemaInstallation={
  owner:'action-capabilities',requires:[],
- install:db=>db.exec(`
-  CREATE TABLE IF NOT EXISTS action_device_capabilities(device_id TEXT PRIMARY KEY,json TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS action_capability_grants(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS action_capability_drafts(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS action_capability_commands(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,receipt TEXT NOT NULL);`),
+ install:db=>{installUnifiedStorageSchema(db);db.exec(`
+  DROP TABLE IF EXISTS action_device_capabilities;
+  DROP TABLE IF EXISTS action_capability_grants;
+  DROP TABLE IF EXISTS action_capability_drafts;
+  DROP TABLE IF EXISTS action_capability_commands;`);},
 } as const satisfies SchemaInstallation;

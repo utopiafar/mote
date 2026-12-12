@@ -1,4 +1,5 @@
 import {installSchemaPlan} from './schema-installation.js';
+import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {archivedFilesSchemaInstallation} from './asset-evidence-schema.js';
 import {randomUUID} from 'node:crypto';
 import {readdirSync,unlinkSync} from 'node:fs';
@@ -9,34 +10,34 @@ import {FILE_MAX_BYTES,type ArchivedFile} from '@mote/shared';
 import {privateDirectory} from './private-storage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {Asset} from './assets.js';
+import {validBase64} from './base64.js';
 
-/** In-memory import/container parsing budget, independent of original archive size. */
 export const MAX_FILE_BYTES=64*1024*1024;
 const PORTABLE_FILE_BYTES=512*1024*1024;
 const portableFileSchema=z.object({id:z.string().uuid(),hash:z.string().regex(/^[a-f0-9]{64}$/),name:z.string().min(1).max(1000),relativePath:z.string().min(1).max(1000),mimeType:z.string().min(1).max(200),sizeBytes:z.number().int().min(0).max(PORTABLE_FILE_BYTES),createdAt:z.string().datetime({offset:true}),dataBase64:z.string().max(Math.ceil(PORTABLE_FILE_BYTES/3)*4)}).strict();
 export type PreparedPortableFile={file:ArchivedFile;bytes:Buffer};
-/** Structural path validation only; content interpretation belongs to the import agent. */
+
 export function archiveRelativePath(raw:string):string {
   if(!raw||raw.length>1000||/[\u0000-\u001f]/.test(raw)||raw.includes('\\')||raw.startsWith('/')||/^[a-zA-Z]:/.test(raw))throw new StoreError('Invalid archive path');
   const parts=raw.split('/');if(parts.some(p=>!p||p==='.'||p==='..'))throw new StoreError('Archive paths must be relative and cannot traverse directories');
   return parts.join('/');
 }
+
 export function listArchivedFilesForCapture(store:Store,captureId:string):ArchivedFile[]{
-  const rows=store.db.prepare('SELECT f.json FROM archived_files f JOIN capture_files c ON c.file_id=f.id WHERE c.capture_id=? ORDER BY f.id').all(captureId) as {json:string}[];
+  const rows=store.db.prepare("SELECT i.metadata_json AS json FROM items i JOIN item_artifacts a ON a.content_text=i.id WHERE i.kind='archived_file' AND a.kind='capture_file' AND a.item_id=? ORDER BY i.id").all(captureId) as {json:string}[];
   return rows.map(row=>JSON.parse(row.json));
 }
+
+/** Archived binary files backed by unified `items` (kind='archived_file') + `item_artifacts` (kind='capture_file') + `assets`. */
 export class ArchivedFileStore {
   readonly directory:string;
   constructor(public store:Store){
     this.directory=join(store.directory,'files');privateDirectory(this.directory);
-    installSchemaPlan(store.db,[archivedFilesSchemaInstallation]);
-    store.assets.connect();
+    installSchemaPlan(store.db,[unifiedStorageSchemaInstallation,archivedFilesSchemaInstallation]);
   }
   put(input:{name:string;mimeType?:string;bytes:Buffer;relativePath?:string}):ArchivedFile {
     return this.putParts(input,[input.bytes],input.bytes.length);
   }
-  /** Recorder backup shares asset encryption, accounting, export and erasure.
-   * Its host-only media limit matches the existing original-file protocol. */
   putRecordingMedia(input:{name:string;mimeType:string;bytes:Buffer},authorize:()=>void):ArchivedFile {
     if(!/^(audio|video)\/[a-z0-9.+-]+$/.test(input.mimeType)||!input.bytes.length||input.bytes.length>FILE_MAX_BYTES)throw new StoreError('Invalid recording media',413);
     authorize();const relativePath=archiveRelativePath(input.name),asset=this.store.assets.putParts([input.bytes],input.bytes.length,undefined,authorize);
@@ -59,31 +60,54 @@ export class ArchivedFileStore {
     const hash=asset.hash;
     try{
     authorize?.();
-    const duplicate=this.store.db.prepare("SELECT json FROM archived_files WHERE hash=? AND json_extract(json,'$.relativePath')=? AND json_extract(json,'$.mimeType')=?").get(hash,relativePath,mimeType) as {json:string}|undefined;
+    const duplicate=this.store.db.prepare("SELECT metadata_json AS json FROM items WHERE kind='archived_file' AND asset_hash=? AND json_extract(metadata_json,'$.relativePath')=? AND mime=?").get(hash,relativePath,mimeType) as {json:string}|undefined;
     if(duplicate)return JSON.parse(duplicate.json);
-    const value:ArchivedFile={id:randomUUID(),hash,name,relativePath,mimeType,sizeBytes,createdAt:new Date().toISOString()};
+    const now=new Date().toISOString();
+    const value:ArchivedFile={id:randomUUID(),hash,name,relativePath,mimeType,sizeBytes,createdAt:now};
     const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
-    try{authorize?.();this.store.db.prepare('INSERT OR IGNORE INTO file_blobs(hash,bytes) VALUES(?,?)').run(hash,sizeBytes);this.store.db.prepare('INSERT INTO archived_files(id,hash,json) VALUES(?,?,?)').run(value.id,hash,JSON.stringify(value));authorize?.();if(own)this.store.db.exec('COMMIT');}
-    catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}this.sweepOrphans();}throw error;}
+    try{
+      authorize?.();
+      this.store.db.prepare("INSERT INTO items(id,kind,title,body_text,asset_hash,mime,occurred_at,metadata_json,index_status,created_at,updated_at) VALUES(?,'archived_file',?,'',?,?,?,?,'text_ready',?,?)")
+        .run(value.id,name,hash,mimeType,now,JSON.stringify(value),now,now);
+      authorize?.();if(own)this.store.db.exec('COMMIT');
+    }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}this.sweepOrphans();}throw error;}
     return value;
     }finally{asset.release();}
   }
   private writeBytes(hash:string,original:Buffer){this.store.assets.putParts([original],original.length,hash).release();}
 
-  get(id:string):ArchivedFile {const row=this.store.db.prepare('SELECT json FROM archived_files WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Archived file not found',404);return JSON.parse(row.json);}
-  read(id:string):Buffer {
-    return this.store.assets.read(this.get(id).hash);
+  get(id:string):ArchivedFile {
+    const row=this.store.db.prepare("SELECT metadata_json AS json FROM items WHERE id=? AND kind='archived_file'").get(id) as {json:string}|undefined;
+    if(!row)throw new StoreError('Archived file not found',404);
+    return JSON.parse(row.json);
   }
+  read(id:string):Buffer {return this.store.assets.read(this.get(id).hash);}
   *bytes(id:string){const file=this.get(id);for(const part of this.store.assets.bytes(file.hash)){this.get(id);yield part;}}
   stream(id:string){return Readable.from(this.bytes(id));}
 
   attach(captureId:string,fileIds:string[]):void {
     if(!this.store.evidence([captureId]).length)throw new StoreError('Attachment evidence is missing',409);
-    for(const id of new Set(fileIds)){this.get(id);this.store.db.prepare('INSERT OR IGNORE INTO capture_files(capture_id,file_id) VALUES(?,?)').run(captureId,id);}
+    const now=new Date().toISOString();
+    for(const id of new Set(fileIds)){
+      const file=this.get(id);
+      const linkId=`capture-file:${captureId}:${id}`;
+      const inserted=this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'capture_file',?,?,1,?,?)")
+        .run(linkId,captureId,id,JSON.stringify({fileId:id,hash:file.hash,mimeType:file.mimeType}),now,now).changes;
+      if(inserted){
+        this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(captureId,now);
+        // Schedule image attachment intake if applicable.
+        const isImage=file.mimeType.startsWith('image/')||(file.mimeType==='application/octet-stream'&&Boolean(this.store.db.prepare("SELECT 1 FROM captures c,json_each(c.json,'$.provenance.document.attachments') d WHERE c.id=? AND json_extract(d.value,'$.id')=? AND json_extract(d.value,'$.mimeType') LIKE 'image/%'").get(captureId,id)));
+        if(isImage)this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_attachment_intent',?,'waiting','{\"error\":null,\"available_at\":0}',1,?,?)").run(`img_att:${captureId}:${id}`,captureId,id,now,now);
+      }
+    }
   }
   listForCapture(captureId:string):ArchivedFile[]{return listArchivedFilesForCapture(this.store,captureId);}
-  portableEstimate():number{return Number(this.store.db.prepare('SELECT COALESCE(SUM(length(CAST(f.json AS BLOB))+4*((b.bytes+2)/3)+100),0) AS n FROM archived_files f JOIN file_blobs b ON b.hash=f.hash').get()!.n);}
-  exportPortable(){return (this.store.db.prepare('SELECT json FROM archived_files ORDER BY id').all() as {json:string}[]).map(row=>{const file=JSON.parse(row.json) as ArchivedFile;return {...file,dataBase64:this.read(file.id).toString('base64')};});}
+  portableEstimate():number{
+    return Number(this.store.db.prepare("SELECT COALESCE(SUM(length(CAST(i.metadata_json AS BLOB))+4*((a.bytes+2)/3)+100),0) AS n FROM items i JOIN assets a ON a.hash=i.asset_hash WHERE i.kind='archived_file'").get()!.n);
+  }
+  exportPortable(){
+    return (this.store.db.prepare("SELECT metadata_json AS json FROM items WHERE kind='archived_file' ORDER BY id").all() as {json:string}[]).map(row=>{const file=JSON.parse(row.json) as ArchivedFile;return {...file,dataBase64:this.read(file.id).toString('base64')};});
+  }
   preparePortable(raw:unknown):PreparedPortableFile[]{
     if(!Array.isArray(raw)||raw.length>10000)throw new StoreError('Expected at most 10000 portable files');
     const seen=new Set<string>();let total=0;
@@ -95,36 +119,35 @@ export class ArchivedFileStore {
       if(!validBase64(dataBase64))throw new StoreError('Invalid portable file base64');
       const bytes=Buffer.from(dataBase64,'base64');total+=bytes.length;if(total>512*1024*1024)throw new StoreError('Portable files exceed 512 MiB',413);
       if(bytes.length!==file.sizeBytes||sha256(bytes)!==file.hash)throw new StoreError('Portable file checksum or size mismatch');
-      const existing=this.store.db.prepare('SELECT json FROM archived_files WHERE id=?').get(file.id) as {json:string}|undefined;
+      const existing=this.store.db.prepare("SELECT metadata_json AS json FROM items WHERE id=? AND kind='archived_file'").get(file.id) as {json:string}|undefined;
       if(existing){const prior=JSON.parse(existing.json) as ArchivedFile;if((Object.keys(file) as (keyof ArchivedFile)[]).some(key=>file[key]!==prior[key]))throw new StoreError('Portable file ID already has different metadata',409);}
       return {file,bytes};
     });
   }
-  /** Called inside the archive transaction; physical writes are swept if that transaction rolls back. */
   restorePortable(prepared:PreparedPortableFile[]){
-    for(const {file,bytes}of prepared){
-      if(this.store.db.prepare('SELECT id FROM archived_files WHERE id=?').get(file.id))continue;
-
-      this.writeBytes(file.hash,bytes);this.store.db.prepare('INSERT OR IGNORE INTO file_blobs(hash,bytes) VALUES(?,?)').run(file.hash,bytes.length);this.store.db.prepare('INSERT INTO archived_files(id,hash,json) VALUES(?,?,?)').run(file.id,file.hash,JSON.stringify(file));
+    for(const {file,bytes} of prepared){
+      if(this.store.db.prepare("SELECT id FROM items WHERE id=? AND kind='archived_file'").get(file.id))continue;
+      this.writeBytes(file.hash,bytes);
+      this.store.db.prepare("INSERT INTO items(id,kind,title,body_text,asset_hash,mime,occurred_at,metadata_json,index_status,created_at,updated_at) VALUES(?,'archived_file',?,'',?,?,?,?,'text_ready',?,?)")
+        .run(file.id,file.name,file.hash,file.mimeType,file.createdAt,JSON.stringify(file),file.createdAt,file.createdAt);
     }
   }
   sweepOrphans(){
     this.store.assets.sweep();
-    const known=new Set((this.store.db.prepare('SELECT hash FROM file_blobs').all() as {hash:string}[]).map(row=>row.hash));
-    for(const name of readdirSync(this.directory))if((/^[a-f0-9]{64}(?:\.plain)?$/.test(name)&&!known.has(name.split('.')[0])&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name.split('.')[0]))||/^[a-f0-9]{64}(?:\.plain)?\.[a-f0-9-]+\.tmp$/.test(name))unlinkSync(join(this.directory,name));
+    const known=new Set((this.store.db.prepare('SELECT hash FROM assets').all() as {hash:string}[]).map(row=>row.hash));
+    for(const name of readdirSync(this.directory))if((/^[a-f0-9]{64}(?:\.plain)?$/.test(name)&&!known.has(name.split('.')[0]))||/^[a-f0-9]{64}(?:\.plain)?\.[a-f0-9-]+\.tmp$/.test(name))unlinkSync(join(this.directory,name));
   }
   removeUnreferenced(fileIds:string[],retained:Set<string>):{files:number;bytes:number}{
     let files=0,bytes=0;
     for(const id of new Set(fileIds)){
-      if(retained.has(id)||this.store.db.prepare('SELECT 1 FROM capture_files WHERE file_id=? LIMIT 1').get(id))continue;
-      const row=this.store.db.prepare('SELECT hash FROM archived_files WHERE id=?').get(id) as {hash:string}|undefined;if(!row)continue;
-      this.store.db.prepare('DELETE FROM archived_files WHERE id=?').run(id);files++;
-      if(!this.store.db.prepare('SELECT 1 FROM archived_files WHERE hash=? LIMIT 1').get(row.hash)){
-        const blob=this.store.db.prepare('SELECT bytes FROM file_blobs WHERE hash=?').get(row.hash) as {bytes:number}|undefined;
-        this.store.db.prepare('DELETE FROM file_blobs WHERE hash=?').run(row.hash);bytes+=blob?.bytes??0;
+      if(retained.has(id)||this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='capture_file' AND content_text=? LIMIT 1").get(id))continue;
+      const row=this.store.db.prepare("SELECT asset_hash AS hash FROM items WHERE id=? AND kind='archived_file'").get(id) as {hash:string}|undefined;if(!row)continue;
+      const asset=this.store.db.prepare('SELECT bytes FROM assets WHERE hash=?').get(row.hash) as {bytes:number}|undefined;
+      this.store.db.prepare("DELETE FROM items WHERE id=? AND kind='archived_file'").run(id);files++;
+      if(!this.store.db.prepare("SELECT 1 FROM items WHERE kind='archived_file' AND asset_hash=? LIMIT 1").get(row.hash)){
+        bytes+=asset?.bytes??0;
       }
     }
     this.store.assets.sweep();return {files,bytes};
   }
 }
-import {validBase64} from './base64.js';

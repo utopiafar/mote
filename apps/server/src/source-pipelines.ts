@@ -17,7 +17,7 @@ import {SourceArchiveRawReader} from './source-archive-reader.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
 
-type WorkRow={id:string;source_id:string;pipeline_id:string;version:string;group_key:string;state:string;generation:number;archive_checkpoint:string|null;memory_trigger:'source'|'rebuild';
+type WorkRow={id:string;source_id:string;pipeline_id:string;version:string;group_key:string;state:string;error:string|null;updated_at:number;material_ref:string|null;generation:number;archive_checkpoint:string|null;memory_trigger:'source'|'rebuild';
   recipe_id:string|null;recipe_version:string|null;recipe_definition_fingerprint:string|null;recipe_config_fingerprint:string|null;recipe_component_pins:string|null};
 type GroupInput={workId:string;sourceId:string;pipelineId:string;version:string;group:string;generation:number;checkpoint:string|null;memoryTrigger:'source'|'rebuild';
   recipeId:string|null;recipeVersion:string|null;recipeDefinitionFingerprint:string|null;recipeConfigFingerprint:string|null;recipeComponentPins:string|null;
@@ -128,10 +128,27 @@ export class SourcePipelineRuntime {
     // reinterpret raw input already accepted for this immutable source identity.
     return archiveHash({id:source.id,kind:source.kind,deviceId:source.deviceId,platform:source.platform});}
   private input(step:ExecutionStep){return step.input as unknown as GroupInput;}
-  private row(id:string){return this.store.db.prepare('SELECT * FROM source_pipeline_work WHERE id=?').get(id) as WorkRow|undefined;}
+  private row(id:string){
+    const raw=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='source_pipeline_work'").get(`sp_work:${id}`) as {metadata_json:string}|undefined;
+    return raw?JSON.parse(raw.metadata_json) as WorkRow:undefined;
+  }
+  private saveWork(row:WorkRow){
+    const ts=String(row.updated_at).padStart(16,'0');
+    this.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+      VALUES(?,?,'source_pipeline_work',?,?,?,1,?,?)
+      ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
+      .run(`sp_work:${row.id}`,row.source_id,row.state,row.material_ref??'',JSON.stringify(row),ts,ts);
+  }
+  private configJson(sourceId:string):string|null{
+    return (this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='source_pipeline_config'").get(`sp_cfg:${sourceId}`) as {json:string}|undefined)?.json??null;
+  }
+  private binding(sourceId:string):{pipeline_id:string;storage:string|null}|undefined{
+    const row=this.store.db.prepare("SELECT revision AS pipeline_id,content_text AS storage FROM item_artifacts WHERE id=? AND kind='source_pipeline_binding'").get(`sp_bind:${sourceId}`) as {pipeline_id:string;storage:string}|undefined;
+    return row?{pipeline_id:row.pipeline_id,storage:row.storage||null}:undefined;
+  }
   private enqueueWork(row:WorkRow){
     const db=this.store.db,sourceJson=String((db.prepare('SELECT json FROM source_connections WHERE id=?').get(row.source_id) as {json:string}|undefined)?.json??''),
-      configJson=(db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(row.source_id) as {json:string}|undefined)?.json??null;
+      configJson=this.configJson(row.source_id);
     if(row.archive_checkpoint===null)throw new StoreError('Source work requires an immutable archive checkpoint',409);
     const pipeline=this.registry.get(row.pipeline_id);
     const input:GroupInput={workId:row.id,sourceId:row.source_id,pipelineId:row.pipeline_id,version:row.version,group:row.group_key,
@@ -150,7 +167,7 @@ export class SourcePipelineRuntime {
       const input=this.input(step),row=this.row(input.workId);if(!row||row.generation!==input.generation||row.source_id!==input.sourceId||row.pipeline_id!==input.pipelineId||row.version!==input.version||row.group_key!==input.group||row.archive_checkpoint!==input.checkpoint||row.memory_trigger!==input.memoryTrigger)return false;
       if(row.recipe_id!==input.recipeId||row.recipe_version!==input.recipeVersion||row.recipe_definition_fingerprint!==input.recipeDefinitionFingerprint||row.recipe_config_fingerprint!==input.recipeConfigFingerprint||row.recipe_component_pins!==input.recipeComponentPins)return false;
       const db=this.store.db,sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(row.source_id) as {json:string}|undefined)?.json??'',
-        configJson=(db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(row.source_id) as {json:string}|undefined)?.json??null;
+        configJson=this.configJson(row.source_id);
       if(this.sourceFingerprint(sourceJson)!==input.sourceFingerprint||archiveHash(configJson)!==input.configFingerprint)return false;
       // Pausing a source stops new receipts at SourceStore. A receipt already
       // accepted into the archive still owns its pinned organization work.
@@ -175,7 +192,7 @@ export class SourcePipelineRuntime {
     signal.throwIfAborted();if(!this.validWork(step))throw new ExecutionFailure('stale','input_changed');
     const input=this.input(step),db=this.store.db,pipeline=this.registry.get(input.pipelineId)!;
     const sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(input.sourceId) as {json:string}).json,
-      configJson=(db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(input.sourceId) as {json:string}|undefined)?.json??null,
+      configJson=this.configJson(input.sourceId),
       source=JSON.parse(sourceJson) as SourceConnection,options=configuration.parse(configJson?JSON.parse(configJson):{}),recipe=this.recipeFor(pipeline,source);
     const installationEpoch=this.registry.epochs.get(pipeline.id),componentEpochs=recipe?this.recipes.executionIdentity(recipe):undefined;
     // The reader and organizer run outside the engine transaction. This stage
@@ -205,7 +222,7 @@ export class SourcePipelineRuntime {
     if(!this.registry.epochs.matches(input.pipelineId,result.installationEpoch)||result.recipe&&this.recipes.executionIdentity(result.recipe)!==result.componentEpochs)throw new ExecutionFailure('blocked','pipeline_instance_unavailable');
     if(pipeline!==result.pipeline||!pipeline||pipeline.version!==input.version||this.policyFingerprint(pipeline)!==result.policyFingerprint)throw new ExecutionFailure('blocked','pipeline_unavailable');
     const sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(input.sourceId) as {json:string}|undefined)?.json,
-      configJson=(db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(input.sourceId) as {json:string}|undefined)?.json??null;
+      configJson=this.configJson(input.sourceId);
     if(!sourceJson||this.sourceFingerprint(sourceJson)!==this.sourceFingerprint(result.sourceJson)||JSON.stringify(organizationOptions(configuration.parse(configJson?JSON.parse(configJson):{})))!==JSON.stringify(organizationOptions(configuration.parse(result.configJson?JSON.parse(result.configJson):{})))||this.archive.groupCheckpoint(input.sourceId,input.group)!==result.checkpoint)throw new ExecutionFailure('stale','input_changed');
     const source=JSON.parse(sourceJson!) as SourceConnection;
     try{if(this.selected(source)!==pipeline||result.recipe&&this.recipeFor(pipeline,source)!==result.recipe)throw Error('Component changed');}
@@ -221,12 +238,14 @@ export class SourcePipelineRuntime {
       observe(published.id,required,{inputKey:result.checkpoint,change:input.memoryTrigger,
         automatic:true},result.options.settleSeconds*1000);
       const consumers=this.options(input.sourceId).consumers;if(consumers.length)this.productConsumer?.observeProducts(published.ref,consumers);}
-    const changed=db.prepare("UPDATE source_pipeline_work SET state='complete',error=NULL,material_ref=? WHERE id=? AND generation=?").run(ref,input.workId,input.generation).changes;
-    if(changed!==1)throw new ExecutionFailure('stale','input_changed');
+    const current=this.row(input.workId);
+    if(!current||current.generation!==input.generation)throw new ExecutionFailure('stale','input_changed');
+    this.saveWork({...current,state:'complete',error:null,material_ref:ref});
   }
   private projectWork(step:ExecutionStep){
     const input=this.input(step),state=step.state==='waiting'||step.state==='running'?'pending':step.state==='succeeded'?'complete':step.state==='stale'||step.state==='cancelled'?'blocked':step.state;
-    this.store.db.prepare("UPDATE source_pipeline_work SET state=?,error=?,updated_at=? WHERE id=? AND generation=? AND state!='complete'").run(state,step.error??null,Date.now(),input.workId,input.generation);
+    const current=this.row(input.workId);
+    if(current&&current.generation===input.generation&&current.state!=='complete')this.saveWork({...current,state,error:step.error??null,updated_at:Date.now()});
   }
   select(source:SourceConnection){
     this.assertAccepting();const pipeline=this.selected(source);
@@ -237,7 +256,7 @@ export class SourcePipelineRuntime {
   selectionForRead(source:SourceConnection){return this.selected(source);}
   private selected(source:SourceConnection){
     if(this.stopped)throw new StoreError('Source pipeline unavailable',409);
-    const binding=this.store.db.prepare('SELECT pipeline_id,storage FROM source_pipeline_bindings WHERE source_id=?').get(source.id);
+    const binding=this.binding(source.id);
     const pipeline=binding?this.registry.get(String(binding.pipeline_id)):this.registry.forKind(source.kind);
     if(binding&&!pipeline)throw new StoreError('Source pipeline unavailable',409);
     if(pipeline&&!pipeline.sourceKinds.includes(source.kind))throw new StoreError('Source pipeline kind mismatch',409);
@@ -264,7 +283,8 @@ export class SourcePipelineRuntime {
       // tombstone acquire ordinary-deletion proof, including a prior moved
       // group; unrelated updates in the same batch remain ordinary revisions.
       for(const group of archived.deletedGroups)this.materials.redactUntilRebuilt(materialId(source.id,group),{ordinarySourceDeletion:true});
-      db.prepare('INSERT OR IGNORE INTO source_pipeline_bindings(source_id,pipeline_id,storage) VALUES(?,?,?)').run(source.id,pipeline.id,pipeline.storage);
+      const nowIso=new Date().toISOString();
+      db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)").run(`sp_bind:${source.id}`,source.id,pipeline.id,pipeline.storage,nowIso,nowIso);
       const superseded:string[]=[];
       for(const group of archived.groups){
         const id=archiveHash([source.id,group]);
@@ -274,15 +294,15 @@ export class SourcePipelineRuntime {
         // Missing work and changed source/recipe/config pins still use the
         // normal recovery/reprocessing path below.
         if(prior?.archive_checkpoint===archived.groupCheckpoints[group]&&step&&this.validWork(step)&&!this.admitWork(step))continue;
-        db.prepare(`INSERT INTO source_pipeline_work(id,source_id,pipeline_id,version,group_key,state,error,updated_at,material_ref,generation,archive_checkpoint,recipe_id,recipe_version,recipe_definition_fingerprint,recipe_config_fingerprint,recipe_component_pins,memory_trigger)
-        VALUES(?,?,?,?,?,'pending',NULL,?,NULL,0,?,?,?,?,?,?,'source')
-        ON CONFLICT(id) DO UPDATE SET state='pending',error=NULL,updated_at=excluded.updated_at,pipeline_id=excluded.pipeline_id,version=excluded.version,memory_trigger='source',
-          generation=source_pipeline_work.generation+1,archive_checkpoint=excluded.archive_checkpoint,recipe_id=excluded.recipe_id,recipe_version=excluded.recipe_version,
-          recipe_definition_fingerprint=excluded.recipe_definition_fingerprint,recipe_config_fingerprint=excluded.recipe_config_fingerprint,recipe_component_pins=excluded.recipe_component_pins`).run(
-            id,source.id,pipeline.id,pipeline.version,group,Date.now(),archived.groupCheckpoints[group],
-            metadata?.id??null,metadata?.version??null,metadata?.definitionFingerprint??null,metadata?.configFingerprint??null,metadata?.componentPins??null);
+        const nextRow:WorkRow={
+          id,source_id:source.id,pipeline_id:pipeline.id,version:pipeline.version,group_key:group,state:'pending',error:null,updated_at:Date.now(),
+          material_ref:prior?.material_ref??null,generation:prior?prior.generation+1:0,archive_checkpoint:archived.groupCheckpoints[group],memory_trigger:'source',
+          recipe_id:metadata?.id??null,recipe_version:metadata?.version??null,recipe_definition_fingerprint:metadata?.definitionFingerprint??null,
+          recipe_config_fingerprint:metadata?.configFingerprint??null,recipe_component_pins:metadata?.componentPins??null,
+        };
+        this.saveWork(nextRow);
         if(prior){const old=stepId(id,prior.generation);this.revoke(old);superseded.push(old);}
-        this.enqueueWork(db.prepare('SELECT * FROM source_pipeline_work WHERE id=?').get(id) as WorkRow);
+        this.enqueueWork(nextRow);
       }
       db.exec('COMMIT');for(const id of superseded)this.engine.abortLocal(id);
       return {receipts:archived.receipts};
@@ -294,17 +314,18 @@ export class SourcePipelineRuntime {
     db.exec('BEGIN IMMEDIATE');
     let rows:WorkRow[]=[];
     try{
+      const allWork=()=>(db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' ORDER BY updated_at").all() as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
       for(const policy of this.registry.list()){
-        const changed=db.prepare("SELECT * FROM source_pipeline_work WHERE pipeline_id=? AND (version!=? OR (recipe_id IS NOT NULL AND recipe_version!=?))").all(policy.id,policy.version,policy.recipe?.version??'') as WorkRow[];
+        const changed=allWork().filter(r=>r.pipeline_id===policy.id&&(r.version!==policy.version||(r.recipe_id!==null&&r.recipe_version!==(policy.recipe?.version??''))));
         for(const row of changed){
           const old=stepId(row.id,row.generation),block=(reason:string)=>{
-            db.prepare("UPDATE source_pipeline_work SET state='blocked',error=?,updated_at=? WHERE id=? AND generation=?").run(reason,Date.now(),row.id,row.generation);
+            this.saveWork({...row,state:'blocked',error:reason,updated_at:Date.now()});
             this.revoke(old);superseded.push(old);
           };
           if(policy.recipe&&policy.reprocess==='deterministic'&&row.recipe_id===policy.recipe.id){
             const prior=this.engine.get(old),input=prior?.input as unknown as GroupInput|undefined;
             const sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(row.source_id) as {json:string}|undefined)?.json??'',
-              configJson=(db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(row.source_id) as {json:string}|undefined)?.json??null;
+              configJson=this.configJson(row.source_id);
             if(!input||input.generation!==row.generation||input.checkpoint!==row.archive_checkpoint||input.reprocess!=='deterministic'){block('recipe_upgrade_unpinned');continue;}
             if(archiveHash(configJson)!==input.configFingerprint){block('recipe_config_changed');continue;}
             if(this.sourceFingerprint(sourceJson)!==input.sourceFingerprint||!sourceJson){block('source_unavailable');continue;}
@@ -314,15 +335,14 @@ export class SourcePipelineRuntime {
               if(this.select(source)!==this.registry.get(policy.id))throw Error('Source binding changed');
               metadata=this.recipeMetadata(this.recipeFor(this.registry.get(policy.id)!,source)!,row.source_id,configuration.parse(configJson?JSON.parse(configJson):{}));
             }catch{block('recipe_unavailable');continue;}
-            db.prepare(`UPDATE source_pipeline_work SET memory_trigger=CASE WHEN state='complete' THEN 'rebuild' ELSE memory_trigger END,state='pending',error=NULL,version=?,generation=generation+1,updated_at=?,
-              recipe_id=?,recipe_version=?,recipe_definition_fingerprint=?,recipe_config_fingerprint=?,recipe_component_pins=? WHERE id=? AND generation=?`).run(
-                policy.version,Date.now(),metadata.id,metadata.version,metadata.definitionFingerprint,metadata.configFingerprint,metadata.componentPins,row.id,row.generation);
+            this.saveWork({...row,memory_trigger:row.state==='complete'?'rebuild':row.memory_trigger,state:'pending',error:null,version:policy.version,generation:row.generation+1,updated_at:Date.now(),
+              recipe_id:metadata.id,recipe_version:metadata.version,recipe_definition_fingerprint:metadata.definitionFingerprint,recipe_config_fingerprint:metadata.configFingerprint,recipe_component_pins:metadata.componentPins});
           }else{block('recipe_unavailable');continue;}
           this.revoke(old);superseded.push(old);
           this.enqueueWork(this.row(row.id)!);
         }
       }
-      rows=db.prepare("SELECT w.* FROM source_pipeline_work w LEFT JOIN execution_steps e ON e.id='source.archive-group:'||w.id||':'||w.generation WHERE w.state IN ('pending','blocked','failed') ORDER BY CASE WHEN e.state='running' THEN 0 ELSE 1 END, w.updated_at, w.rowid LIMIT ?").all(limit) as WorkRow[];
+      rows=(db.prepare("SELECT a.metadata_json FROM item_artifacts a LEFT JOIN jobs j ON j.id='source.archive-group:'||json_extract(a.metadata_json,'$.id')||':'||json_extract(a.metadata_json,'$.generation') WHERE a.kind='source_pipeline_work' AND a.revision IN ('pending','blocked','failed') ORDER BY CASE WHEN j.state='running' THEN 0 ELSE 1 END, a.updated_at, a.rowid LIMIT ?").all(limit) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
       for(const row of rows){
         const id=stepId(row.id,row.generation),step=this.engine.get(id);
         if(!step)this.enqueueWork(row);
@@ -348,43 +368,51 @@ export class SourcePipelineRuntime {
   }
   async drainPipeline(id:string){
     if(this.stopped||!this.accepting)return;
-    const rows=this.store.db.prepare('SELECT id,generation FROM source_pipeline_work WHERE pipeline_id=?').all(id) as {id:string;generation:number}[];
+    const rows=(this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' AND json_extract(metadata_json,'$.pipeline_id')=?").all(id) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
     await this.engine.drain(rows.map(row=>stepId(row.id,row.generation)));
   }
   // Preserve organization pins without letting Memory recipe selection
   // govern receipt authorization or current execution.
-  private storedOptions(sourceId:string){const row=this.store.db.prepare('SELECT json FROM source_pipeline_config WHERE source_id=?').get(sourceId);return configuration.parse(row?JSON.parse(String(row.json)):{});}
+  private storedOptions(sourceId:string){const json=this.configJson(sourceId);return configuration.parse(json?JSON.parse(json):{});}
   options(sourceId:string){return this.storedOptions(sourceId);}
-  configure(sourceId:string,input:unknown){this.assertAccepting();const value=configuration.parse(input),priorOptions=this.storedOptions(sourceId);const db=this.store.db,superseded:string[]=[];db.exec('BEGIN IMMEDIATE');try{
+  configure(sourceId:string,input:unknown){this.assertAccepting();const value=configuration.parse(input),priorOptions=this.storedOptions(sourceId);const db=this.store.db,superseded:string[]=[],nowIso=new Date().toISOString();db.exec('BEGIN IMMEDIATE');try{
     const sourceRow=db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
     const source=sourceRow?JSON.parse(String(sourceRow.json)) as SourceConnection:undefined;
     let selected:SourcePipeline|undefined;
     if(value.pipelineId){if(!source)throw new StoreError('Source not found',404);
       selected=this.registry.get(value.pipelineId);if(!selected||!selected.sourceKinds.includes(source.kind))throw new StoreError('Pipeline unavailable for source kind',409);
-      const binding=db.prepare('SELECT pipeline_id,storage FROM source_pipeline_bindings WHERE source_id=?').get(sourceId);
+      const binding=this.binding(sourceId);
       const storage=binding?.storage??(binding?this.registry.get(String(binding.pipeline_id))?.storage:this.registry.forKind(source.kind)?.storage);
       if(binding&&!storage)throw new StoreError('Previous storage contract is unavailable; reconnect this source',409);
       if(storage&&storage!==selected.storage)throw new StoreError('Changing physical storage requires a fresh source identity',409);
       this.recipeFor(selected,source);
-      this.store.db.prepare('INSERT INTO source_pipeline_bindings(source_id,pipeline_id,storage) VALUES(?,?,?) ON CONFLICT(source_id) DO UPDATE SET pipeline_id=excluded.pipeline_id,storage=excluded.storage').run(sourceId,selected.id,selected.storage);
+      db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)
+        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`).run(`sp_bind:${sourceId}`,sourceId,selected.id,selected.storage,nowIso,nowIso);
     }else if(source)selected=this.select(source);
     if(value.pipelineId&&selected&&!this.registry.accepting(selected.id))throw new StoreError('Source pipeline unavailable',409);
     const recipe=selected&&source?this.recipeFor(selected,source):undefined;
     const metadata=recipe?this.recipeMetadata(recipe,sourceId,value):undefined;
-    const previous=db.prepare('SELECT * FROM source_pipeline_work WHERE source_id=?').all(sourceId) as WorkRow[];
-    db.prepare('INSERT INTO source_pipeline_config VALUES(?,?) ON CONFLICT(source_id) DO UPDATE SET json=excluded.json').run(sourceId,JSON.stringify(value));
+    const previous=(db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' AND item_id=?").all(sourceId) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
+    db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+      VALUES(?,?,'source_pipeline_config','1','',?,1,?,?)
+      ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`).run(`sp_cfg:${sourceId}`,sourceId,JSON.stringify(value),nowIso,nowIso);
     // Consumer authorization alone does not re-organize historical source groups.
     if(JSON.stringify(priorOptions.consumers)!==JSON.stringify(value.consumers)&&JSON.stringify(organizationOptions(priorOptions))===JSON.stringify(organizationOptions(value))){db.exec('COMMIT');return this.options(sourceId);}
-    db.prepare(`UPDATE source_pipeline_work SET memory_trigger=CASE WHEN state='complete' THEN 'rebuild' ELSE memory_trigger END,state='pending',error=NULL,generation=generation+1,updated_at=?,pipeline_id=coalesce(?,pipeline_id),version=coalesce(?,version),
-      recipe_id=?,recipe_version=?,recipe_definition_fingerprint=?,recipe_config_fingerprint=?,recipe_component_pins=? WHERE source_id=?`).run(
-        Date.now(),selected?.id??null,selected?.version??null,metadata?.id??null,metadata?.version??null,metadata?.definitionFingerprint??null,metadata?.configFingerprint??null,metadata?.componentPins??null,sourceId);
-    for(const prior of previous){const old=stepId(prior.id,prior.generation);this.revoke(old);superseded.push(old);this.enqueueWork(this.row(prior.id)!);}
+    for(const prior of previous){
+      const next:WorkRow={...prior,memory_trigger:prior.state==='complete'?'rebuild':prior.memory_trigger,state:'pending',error:null,generation:prior.generation+1,updated_at:Date.now(),
+        pipeline_id:selected?.id??prior.pipeline_id,version:selected?.version??prior.version,
+        recipe_id:metadata?.id??null,recipe_version:metadata?.version??null,recipe_definition_fingerprint:metadata?.definitionFingerprint??null,
+        recipe_config_fingerprint:metadata?.configFingerprint??null,recipe_component_pins:metadata?.componentPins??null};
+      this.saveWork(next);
+      const old=stepId(prior.id,prior.generation);this.revoke(old);superseded.push(old);this.enqueueWork(next);
+    }
     db.exec('COMMIT');for(const id of superseded)this.engine.abortLocal(id);return this.options(sourceId);}catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}}
   /** Ongoing Memory authority, including publication of an already claimed job.
    * Quiesce fences fresh admission in drainMemory without revoking its grants. */
   memoryAllowed(sourceId:string):boolean {
     if(this.stopped||this.initializing)return false;
-    try{const binding=this.store.db.prepare('SELECT pipeline_id,storage FROM source_pipeline_bindings WHERE source_id=?').get(sourceId);
+    try{const binding=this.binding(sourceId);
       if(!binding||binding.storage!=='archive')return true;
       const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
       return Boolean(row&&this.selected(JSON.parse(String(row.json)) as SourceConnection)?.storage==='archive');
@@ -401,7 +429,7 @@ export class SourcePipelineRuntime {
 
   forget(sourceId:string){
     if(this.stopped)throw new StoreError('Source pipeline unavailable',409);
-    if(!this.store.db.prepare('SELECT 1 FROM source_pipeline_bindings WHERE source_id=?').get(sourceId))throw new StoreError('Source has no archive pipeline',409);
+    if(!this.binding(sourceId))throw new StoreError('Source has no archive pipeline',409);
     const db=this.store.db,superseded:string[]=[];db.exec('BEGIN IMMEDIATE');try{
       db.prepare("UPDATE source_connections SET json=json_set(json,'$.enabled',json('false')) WHERE id=?").run(sourceId);
       forgetRetiredConversationRoots(this.store,{sourceId});
@@ -417,14 +445,14 @@ export class SourcePipelineRuntime {
         OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`).run(sourceId,sourceId,sourceId);
       for(const row of db.prepare('SELECT id FROM material_heads WHERE source_id=?').all(sourceId)){this.memoryWork.withdraw(String(row.id));this.materials.forget(String(row.id));}
       this.memoryWork.inputs.forgetSource(sourceId);
-      for(const row of db.prepare('SELECT id,generation FROM source_pipeline_work WHERE source_id=?').all(sourceId) as {id:string;generation:number}[]){const id=stepId(row.id,row.generation);this.revoke(id);superseded.push(id);}
-      db.prepare('DELETE FROM source_pipeline_work WHERE source_id=?').run(sourceId);
+      for(const raw of db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' AND item_id=?").all(sourceId) as {metadata_json:string}[]){const row=JSON.parse(raw.metadata_json) as WorkRow;const id=stepId(row.id,row.generation);this.revoke(id);superseded.push(id);}
+      db.prepare("DELETE FROM item_artifacts WHERE kind='source_pipeline_work' AND item_id=?").run(sourceId);
       db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     for(const id of superseded)this.engine.abortLocal(id);
     this.archive.forget(sourceId);return {erased:true,sourcePaused:true};
   }
-  status(){return {pipelines:this.registry.list(),work:this.store.db.prepare('SELECT state,count(*) count FROM source_pipeline_work GROUP BY state').all()};}
+  status(){return {pipelines:this.registry.list(),work:this.store.db.prepare("SELECT revision AS state,count(*) count FROM item_artifacts WHERE kind='source_pipeline_work' GROUP BY revision").all()};}
   close(){
     if(this.closing)return this.closing;this.stopped=true;this.accepting=false;
     let resolve!:()=>void,reject!:(error:unknown)=>void;

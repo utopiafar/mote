@@ -100,7 +100,6 @@ export class PluginCenter {
   private readonly activeConnectors=new Map<string,{connectorId:string;instanceId:string}>();
   constructor(readonly store:Store,readonly executor:ExecutionEngine,readonly releases:GitHubPluginReleases,readonly control:PluginControlStore,private readonly hostOwner?:{host:PluginHost;binding:()=>ServiceBinding;assertCurrent?:()=>void;hostDependencies?:readonly TrustedHostDependency[]}){
     installSchemaPlan(store.db,[pluginReleasePreviewsSchemaInstallation]);
-    store.registerStorage('plugin-control',{plugin_release_previews:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+128'});
     this.disposeHandlers.push(executor.register({kind:'plugin.install',pool:'plugin-control',concurrency:()=>1,policy:EXECUTION_POLICIES.control,admit:()=>this.admit(),
       validate:step=>Boolean(this.package(String(step.input.packageId))?.view.state==='installing'),
       execute:async(step,signal)=>{const value=this.preview(String(step.input.previewId));const directory=await releases.install(value);if(signal.aborted)throw new ExecutionFailure('stale','plugin_install_cancelled');return directory;},
@@ -143,7 +142,7 @@ export class PluginCenter {
   private packageBuild(id:string){return this.buildRecords().find(record=>record.kind==='package'&&record.package?.view.id===id);}
   private instanceBuild(id:string){return this.buildRecords().find(record=>record.kind==='instance'&&record.instance?.view.id===id);}
   private package(id:string):StoredPackage{const record=this.buildRecords().find(value=>value.id===id)??this.packageBuild(id);if(!record?.package)throw new StoreError('Plugin package not found',404);return record.package;}
-  private preview(id:string):ResolvedPluginRelease{const row=this.store.db.prepare('SELECT json FROM plugin_release_previews WHERE id=?').get(id);if(!row)throw new StoreError('Resolve the plugin release again before installing',409);return JSON.parse(String(row.json));}
+  private preview(id:string):ResolvedPluginRelease{const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='plugin_release_preview'").get('prp:'+id);if(!row)throw new StoreError('Resolve the plugin release again before installing',409);return JSON.parse(String(row.json));}
   private instance(id:string):StoredInstance{const record=this.instanceBuild(id)??this.buildRecords().find(value=>value.id===id);if(!record?.instance)throw new StoreError('Plugin instance not found',404);return record.instance;}
   private saveBuild(value:StoredBuild){this.control.saveBuild(value);}
   private savePackage(value:StoredPackage){const existing=this.packageBuild(value.view.id),observed=value.view.state==='installed'?'stopped':value.view.state==='failed'?'blocked':'queued';
@@ -258,7 +257,7 @@ export class PluginCenter {
   instanceIdentity(id:string){const pkg=this.packageForInstance(id);if(!pkg.installationId)throw new StoreError('Plugin installation identity is unavailable',409);return Object.freeze({packageId:pkg.manifest.id,installationId:pkg.installationId,instanceId:id});}
   configurationIdentity(id:string){return this.instance(id).configurationId??sha256(JSON.stringify(this.instance(id).view.configuration));}
   packageForInstance(id:string){const value=this.package(this.instance(id).view.packageId);return {...value,directory:join(this.releases.directory,value.view.source.digest)};}
-  async resolve(raw:unknown){this.assertCurrent();const input=z.object({repository:z.string().min(1).max(2000),tag:z.string().min(1).max(200).optional()}).strict().parse(raw),value=await this.releases.resolve(input);this.assertCurrent();const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO plugin_release_previews VALUES(?,?)').run(value.preview.id,json);return value.preview;}
+  async resolve(raw:unknown){this.assertCurrent();const input=z.object({repository:z.string().min(1).max(2000),tag:z.string().min(1).max(200).optional()}).strict().parse(raw),value=await this.releases.resolve(input);this.assertCurrent();const json=JSON.stringify(value),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_release_preview','1','',?,1,?,?)").run('prp:'+value.preview.id,value.preview.id,json,now,now);return value.preview;}
   install(raw:unknown){const input=memoryControlCommandSchema.extend({previewId:z.string().uuid()}).strict().parse(raw);
     this.command('install',input,()=>this.revision(),()=>{const release=this.preview(input.previewId),id=release.manifest.id+'@'+release.preview.source.digest,prior=this.packageBuild(id);
       if(prior&&!prior.retired){

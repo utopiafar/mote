@@ -55,7 +55,7 @@ export class AutomaticTopics {
   private closed=false;
   private readonly lifetime=new AbortController();
   constructor(private store:Store,private reader:TopicMemoryRead){
-    store.db.exec(`CREATE TABLE IF NOT EXISTS context_topic_batches (operation_id TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS context_topic_heads (snapshot_key TEXT PRIMARY KEY, operation_id TEXT NOT NULL)`);
+    store.db.exec('DROP TABLE IF EXISTS context_topic_batches; DROP TABLE IF EXISTS context_topic_heads;');
   }
   /** Stop every classifier and fence in-flight results. A stopped index is
    * never revived; its plugin activation constructs a fresh instance. */
@@ -107,7 +107,7 @@ export class AutomaticTopics {
     try{
       const memories=await this.read([...ids].sort()),dependencies=memories.map(dependency);
       fence();
-      const prior=this.store.db.prepare('SELECT json FROM context_topic_batches WHERE operation_id=?').get(operationId);
+      const prior=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='topic_batch'").get(`top_b:${operationId}`);
       if(prior){const batch=JSON.parse(String(prior.json)) as Batch;
         if(batch.admissionId!==authority.admissionId||batch.classifierId!==classifier.id||batch.classifierVersion!==classifier.version||!equal(batch.dependencies,dependencies))throw new StoreError('Topic operation identity conflict',409);
         this.failed=false;return {state:'completed' as const};
@@ -127,8 +127,9 @@ export class AutomaticTopics {
 
       this.store.db.exec('SAVEPOINT context_topic_publish');
       try{
-        this.store.db.prepare('INSERT INTO context_topic_batches VALUES (?,?)').run(operationId,json);
-        this.store.db.prepare('INSERT INTO context_topic_heads VALUES (?,?) ON CONFLICT(snapshot_key) DO UPDATE SET operation_id=excluded.operation_id').run(snapshotKey,operationId);
+        const now=new Date().toISOString();
+        this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'topic_batch','1','',?,1,?,?)").run(`top_b:${operationId}`,operationId,json,now,now);
+        this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'topic_head','1',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at").run(`top_h:${snapshotKey}`,snapshotKey,operationId,now,now);
         this.store.db.exec('RELEASE context_topic_publish');
       }catch(error){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK TO context_topic_publish; RELEASE context_topic_publish');}throw error;}
       this.failed=false;return {state:'completed' as const};
@@ -137,7 +138,7 @@ export class AutomaticTopics {
   async trees(visible?:(memories:readonly Memory[])=>Promise<boolean>):Promise<ContextTree[]>{
     if(this.closed)return [];
     const trees:Array<{tree:ContextTree;memories:Memory[];batch:Batch;classifier:TopicClassifier}>=[];
-    for(const row of this.store.db.prepare('SELECT b.json FROM context_topic_batches b JOIN context_topic_heads h ON h.operation_id=b.operation_id ORDER BY h.snapshot_key').all()){
+    for(const row of this.store.db.prepare("SELECT b.metadata_json AS json FROM item_artifacts b JOIN item_artifacts h ON h.kind='topic_head' AND h.content_text=b.item_id WHERE b.kind='topic_batch' ORDER BY h.item_id").all()){
       const batch=JSON.parse(String(row.json)) as Batch;
       const classifier=this.classifiers.get(batch.classifierId);
       if(!classifier||classifier.version!==batch.classifierVersion)continue;
@@ -151,7 +152,7 @@ export class AutomaticTopics {
     const current:ContextTree[]=[];
     for(const {tree,memories,batch,classifier} of trees){
       if(visible&&!await visible(memories))continue;
-      if(this.classifiers.get(classifier.id)!==classifier||this.store.db.prepare('SELECT operation_id FROM context_topic_heads WHERE snapshot_key=?').get(batch.snapshotKey)?.operation_id!==batch.operationId)continue;
+      if(this.classifiers.get(classifier.id)!==classifier||this.store.db.prepare("SELECT content_text AS operation_id FROM item_artifacts WHERE id=? AND kind='topic_head'").get(`top_h:${batch.snapshotKey}`)?.operation_id!==batch.operationId)continue;
       try{this.assertInputs(memories);current.push(tree);}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
     }
     return current;

@@ -68,15 +68,16 @@ export function projectImageMaterial(snapshot:ImageMaterialSnapshot):ImageMateri
 /** Read only current source/attachment evidence. Existing source visibility and
  * original retention stay authoritative; a saved hash alone is not ready. */
 export function imageMaterialProjection(store:Store,id:string):ImageMaterialProjection|undefined {
- if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='image_inputs'").get()||!store.isCurrentEvidence(id))return;
- const input=store.db.prepare('SELECT * FROM image_inputs WHERE capture_id=?').get(id) as ImageInputRow|undefined;
+ if(!store.isCurrentEvidence(id))return;
+ const rawInput=store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${id}`) as {metadata_json:string}|undefined;
+ const input=rawInput?JSON.parse(rawInput.metadata_json) as ImageInputRow:undefined;
  if(!input||!fileAttachmentAvailable(store,id))return;
- const products=store.db.prepare('SELECT id,name,kind,json FROM image_products WHERE capture_id=? AND current=1 ORDER BY rowid').all(id) as ImageMaterialSnapshot['products'];
+ const products=store.db.prepare("SELECT id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,metadata_json AS json FROM item_artifacts WHERE item_id=? AND kind='image_product' AND current=1 ORDER BY rowid").all(id) as ImageMaterialSnapshot['products'];
  // Step names are plugin-defined; active execution membership pins stage kind
  // even when it failed before publishing a product.
  const stages=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='jobs'").get()?store.db.prepare("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'images.%'").all('image:'+id):[];
  const kinds=new Map(stages.map(row=>[String(row.name),String(row.kind)]));
- const jobs=store.db.prepare('SELECT kind,state,error FROM perception_jobs WHERE capture_id=?').all(id).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
+ const jobs=store.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(id).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
  const settings=store.db.prepare("SELECT value FROM settings WHERE key='perception-effective'").get();
  let originalAvailable=false;
  if(input.hash){

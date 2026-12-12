@@ -7,7 +7,7 @@ export const actionsSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
   {owner:'file',objects:[{type:'table',name:'file_chunks'},{type:'table',name:'file_artifacts'}]},
-  {owner:'evidence-archive',objects:[{type:'table',name:'context_artifacts'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'item_artifacts'}]},
  ],install:actionsSchema,
 } as const satisfies SchemaInstallation;
 
@@ -35,7 +35,8 @@ export const actionsRetirementSchemaInstallation={
 function actionsSchema(db:DatabaseSync){
     db.exec(`CREATE TABLE IF NOT EXISTS action_meta(key TEXT PRIMARY KEY,json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS action_proposals(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS action_semantic_checkpoints(artifact_id TEXT PRIMARY KEY REFERENCES context_artifacts(id) ON DELETE CASCADE,revision TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS action_semantic_checkpoints(artifact_id TEXT PRIMARY KEY,revision TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS action_semantic_checkpoint_deleted AFTER DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN DELETE FROM action_semantic_checkpoints WHERE artifact_id=old.id; END;
       CREATE TABLE IF NOT EXISTS action_targets(device_id TEXT PRIMARY KEY,json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS action_jobs(key TEXT PRIMARY KEY,id TEXT NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,fingerprint TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS action_chunk_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL);

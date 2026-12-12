@@ -17,7 +17,7 @@ function sourceHead(store:Store,materials:MaterialStore,material:MaterialRecord)
   const head=store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?')
     .get(material.origin.sourceId,material.origin.externalId) as {capture_id:string;deleted:number}|undefined;
   if(!head||head.deleted||!store.isCurrentEvidence(head.capture_id))return;
-  let found=false;const hasAttachments=Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_files'").get());
+  let found=false;const hasAttachments=Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get());
   for(let offset=0;offset<material.memberCount;offset+=200){
     for(const member of materials.members(material.ref,{offset,limit:200}).items){
       const id=member.kind==='capture'?evidenceRefId(member.ref,'capture'):undefined;
@@ -32,8 +32,9 @@ function sourceHead(store:Store,materials:MaterialStore,material:MaterialRecord)
 export function materialSourcePin(store:Store,materials:MaterialStore,material:MaterialRecord,archive?:SourceArchive):MaterialSourcePin {
   const captureId=sourceHead(store,materials,material);
   if(captureId)return {kind:'source-item',sourceId:material.origin.sourceId,externalId:material.origin.externalId,captureId};
-  const work=archive?store.db.prepare("SELECT source_id,group_key,archive_checkpoint FROM source_pipeline_work WHERE material_ref=? AND state='complete'")
-    .get(material.ref) as {source_id:string;group_key:string;archive_checkpoint:string|null}|undefined:undefined;
+  const rawWork=archive?store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' AND content_text=? AND revision='complete' LIMIT 1")
+    .get(material.ref) as {metadata_json:string}|undefined:undefined;
+  const work=rawWork?JSON.parse(rawWork.metadata_json) as {source_id:string;group_key:string;archive_checkpoint:string|null}:undefined;
   if(work?.archive_checkpoint&&archive!.groupCheckpoint(work.source_id,work.group_key)===work.archive_checkpoint)
     return {kind:'archive-group',sourceId:work.source_id,group:work.group_key,checkpoint:work.archive_checkpoint};
   // Unknown organizers must not silently widen a pending selection on revision changes.

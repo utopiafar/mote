@@ -118,7 +118,7 @@ export class FileRawReader implements RawReader {
         if(total>=offset&&items.length<limit)items.push({ref:fileOriginalRawRef(id,objectHash),observedAt:String(row.observed_at)});total++;
       }
     }else{
-      const rows=this.store.db.prepare("SELECT id,hash,json_extract(json,'$.createdAt') AS observed_at FROM archived_files ORDER BY id").iterate();
+      const rows=this.store.db.prepare("SELECT id,asset_hash AS hash,created_at AS observed_at FROM items WHERE kind='archived_file' ORDER BY id").iterate();
       for(const row of rows){const id=String(row.id),objectHash=String(row.hash);if(!this.permitted(()=>this.access.mayReadArchivedFile(id)))continue;
         hash.update(JSON.stringify([id,objectHash,row.observed_at]));
         if(total>=offset&&items.length<limit)items.push({ref:archivedOriginalRawRef(id,objectHash),observedAt:String(row.observed_at)});total++;
