@@ -80,6 +80,7 @@ export const executionSchemaInstallation={
   CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(pool,state,available_at,created_at);
   CREATE INDEX IF NOT EXISTS jobs_operation ON jobs(operation_id,active,created_at);
   CREATE INDEX IF NOT EXISTS jobs_with_ancestors ON jobs(id) WHERE ancestors_json!='[]';
+  CREATE INDEX IF NOT EXISTS jobs_waiting_deps ON jobs(state,id,depends_on) WHERE state='waiting' AND depends_on!='[]';
   CREATE INDEX IF NOT EXISTS jobs_recovery_deadline ON jobs(state,recovery_deadline);
   CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs(kind,state);
   DROP INDEX IF EXISTS execution_resources_step;
@@ -479,6 +480,42 @@ export class JobQueue {
   }
  }
 
+ private findBlockedDependentJobs():string[]{
+  const waiting=this.store.db.prepare("SELECT id,depends_on FROM jobs WHERE state='waiting' AND depends_on!='[]'").all() as {id:string;depends_on:string}[];
+  if(!waiting.length)return [];
+  const waitingIds=new Set<string>();
+  const dependents=new Map<string,string[]>();
+  const externalParents=new Set<string>();
+  for(const row of waiting)waitingIds.add(row.id);
+  for(const row of waiting){
+   let deps:unknown;
+   try{deps=JSON.parse(row.depends_on);}catch{continue;}
+   if(!Array.isArray(deps))continue;
+   for(const raw of deps){
+    if(typeof raw!=='string')continue;
+    let list=dependents.get(raw);
+    if(!list){list=[];dependents.set(raw,list);}
+    list.push(row.id);
+    if(!waitingIds.has(raw))externalParents.add(raw);
+   }
+  }
+  if(!externalParents.size)return [];
+  const blockedParents=this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('failed','blocked','cancelled','stale') AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...externalParents])) as {id:string}[];
+  if(!blockedParents.length)return [];
+  const queue=blockedParents.map(row=>row.id);
+  const blockedWaiting=new Set<string>();
+  for(let i=0;i<queue.length;i++){
+   const children=dependents.get(queue[i]!);
+   if(!children)continue;
+   for(const childId of children){
+    if(blockedWaiting.has(childId))continue;
+    blockedWaiting.add(childId);
+    queue.push(childId);
+   }
+  }
+  return [...blockedWaiting];
+ }
+
  async tick(){
   if(this.stopping||this.quiescing)return;
   if(this.startup){this.startup.tickRequested=true;return;}
@@ -487,9 +524,8 @@ export class JobQueue {
   let turnStarted=performance.now();
   try{
    this.recover();
-   const blocked=this.store.db.prepare("WITH RECURSIVE blocked(id) AS (SELECT id FROM jobs WHERE state IN ('failed','blocked','cancelled','stale') UNION SELECT j.id FROM jobs j, json_each(j.depends_on) d JOIN blocked b ON b.id=d.value WHERE j.state='waiting') SELECT e.id FROM jobs e JOIN blocked b ON b.id=e.id WHERE e.state='waiting'").all();
-   for(const row of blocked){
-    const id=String(row.id);
+   const blocked=this.findBlockedDependentJobs();
+   for(const id of blocked){
     if(this.store.db.prepare("UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),id).changes)publishStepOperationChanges(this.store.db,id);
     this.project(id);
    }
@@ -508,23 +544,40 @@ export class JobQueue {
      if(this.activeCount(pool,lane)>=limit)continue;
      const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
      const poolFairness=this.fairnessLast.get(pool),hasFairness=Boolean(poolFairness&&poolFairness.size);
-     const parameters:(string|number)[]=[];
-     const fairnessJoin=hasFairness?"LEFT JOIN (SELECT json_extract(value,'$[0]') operation_id,CAST(json_extract(value,'$[1]') AS INTEGER) last_started FROM json_each(?)) f ON f.operation_id=e.operation_id":'';
-     if(hasFairness)parameters.push(JSON.stringify([...poolFairness!.entries()]));
-     parameters.push(pool,now,JSON.stringify(handlers.map(h=>h.kind)));
-     let settlementOrder='';
-     if(settlements.length){
-      const listed=`(e.kind,e.id) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`;
-      settlementOrder=hasFairness?`CASE WHEN f.last_started=-1 THEN 0 WHEN ${listed} THEN 1 WHEN ${listed} THEN 2 ELSE 3 END,`:`CASE WHEN ${listed} THEN 1 WHEN ${listed} THEN 2 ELSE 3 END,`;
-      for(const state of ['failed','succeeded'])parameters.push(JSON.stringify(settlements.filter(entry=>entry.childState===state).map(entry=>[entry.kind,entry.id])));
+     const hasSettlements=settlements.length>0;
+     const kindFilter=handlers.length===1?'e.kind=?':'e.kind IN (SELECT value FROM json_each(?))';
+     const kindParam=handlers.length===1?handlers[0]!.kind:JSON.stringify(handlers.map(h=>h.kind));
+     const baseSql=`SELECT e.* FROM jobs e
+       WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND ${kindFilter}
+         AND (e.depends_on='[]' OR NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value
+                        WHERE parent.state!='succeeded'))
+       ORDER BY e.created_at,e.rowid`;
+     let candidates:Iterable<Row>;
+     if(!hasFairness&&!hasSettlements){
+      candidates=this.store.db.prepare(baseSql).iterate(pool,now,kindParam) as Iterable<Row>;
+     }else{
+      const all=this.store.db.prepare(baseSql).all(pool,now,kindParam) as Row[];
+      if(all.length>1){
+       const settlementRankByKey=hasSettlements?new Map<string,number>():undefined;
+       if(settlementRankByKey){
+        for(const entry of settlements){
+         const key=`${entry.kind}\0${entry.id}`;
+         const rank=entry.childState==='failed'?1:2;
+         const prev=settlementRankByKey.get(key);
+         if(prev===undefined||rank<prev)settlementRankByKey.set(key,rank);
+        }
+       }
+       const decorated=all.map(r=>{
+        const last=hasFairness?(poolFairness!.get(r.operation_id)??0):0;
+        const settlementRank=settlementRankByKey?(hasFairness&&last===-1?0:(settlementRankByKey.get(`${r.kind}\0${r.id}`)??3)):0;
+        return {row:r,settlementRank,last};
+       });
+       decorated.sort((a,b)=>(a.settlementRank-b.settlementRank)||(a.last-b.last));
+       candidates=decorated.map(d=>d.row);
+      }else{
+       candidates=all;
+      }
      }
-     const fairnessOrder=hasFairness?'coalesce(f.last_started,0),':'';
-     const candidates=this.store.db.prepare(`SELECT e.* FROM jobs e
-       ${fairnessJoin}
-       WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND e.kind IN (SELECT value FROM json_each(?))
-         AND NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value
-                        WHERE parent.state!='succeeded')
-       ORDER BY ${settlementOrder}${fairnessOrder}e.created_at,e.rowid`).iterate(...parameters);
      let row:Row|undefined;
      const held=this.heldResourceMap();
      for(const candidate of candidates){
