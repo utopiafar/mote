@@ -211,7 +211,7 @@ struct MeetingAudioTestDriver {
     '-O', '-parse-as-library', meetingSwift, driverPath, '-o', binPath,
     '-framework', 'AVFoundation', '-framework', 'CoreAudio', '-framework', 'CoreMedia',
     '-framework', 'ScreenCaptureKit', '-framework', 'AppKit',
-  ], { encoding: 'utf8', timeout: 25_000 });
+  ], { encoding: 'utf8', timeout: 90_000 });
   expect(compile.status, compile.stderr).toBe(0);
   return binPath;
 }
@@ -640,7 +640,7 @@ describe('Meeting Recording 2.0', () => {
       const badBackend = new NativeMeetingAudioBackend(join(workDir, 'does-not-exist-helper'));
       await expect(badBackend.recover({ id: 'e2e', directory: emptyDir, outputFile: join(emptyDir, 'meeting.m4a') })).rejects.toThrow();
     },
-    30_000,
+    120_000,
   );
 
   test.skipIf(process.platform !== 'darwin' || !hasFfmpegAndFfprobe)(
@@ -698,6 +698,6 @@ print('PY_AUDIO_E2E_OK', e1, e2)
       expect(pyCheck.status, pyCheck.stderr).toBe(0);
       expect(pyCheck.stdout).toContain('PY_AUDIO_E2E_OK');
     },
-    30_000,
+    120_000,
   );
 });

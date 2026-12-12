@@ -10,7 +10,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build:libs": "tsc -b packages/agent --stopBuildOnErrors",
+    "build:libs": "tsc -b packages/plugin-host packages/agent --stopBuildOnErrors",
     "dev": "npm run build:libs && node scripts/mote.mjs exec --profile dev -- npm run dev:workspace",
     "build": "npm run build:libs && npm run build -w @mote/server && npm run build -w @mote/web && npm run build -w @mote/desktop",
     "start": "npm run start -w @mote/server",
