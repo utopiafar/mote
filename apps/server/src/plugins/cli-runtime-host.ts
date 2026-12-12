@@ -35,7 +35,7 @@ export type PluginCliRuntimeHost = {
 };
 
 const DEFAULT_CLI_CONCURRENCY = 2;
-const MAX_CLI_CONCURRENCY = 4;
+const MAX_CLI_CONCURRENCY = 16;
 const PROBE_TIMEOUT_MS = 15_000;
 const CATALOG_TIMEOUT_MS = 20_000;
 
