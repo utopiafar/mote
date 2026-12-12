@@ -166,15 +166,23 @@ export class CentralWindowLoader {
     private readonly window: Pick<BrowserWindow, 'loadURL' | 'isDestroyed'>,
     private readonly settings: () => CentralWindowSettings,
     private readonly offlineUrl: string,
+    private readonly onOfflineChange?: (offline: boolean) => void,
   ) {}
 
   get offline(): boolean { return this.fallback.offline; }
   get loading(): boolean { return this.pendingLoad !== undefined; }
 
+  private notifyOffline(previous: boolean): void {
+    if (this.fallback.offline !== previous) this.onOfflineChange?.(this.fallback.offline);
+  }
+
   restoreOffline(): Promise<void> {
     this.pendingTicket = undefined;
     if (this.window.isDestroyed()) return Promise.resolve();
-    return this.fallback.restore(() => this.window.loadURL(this.offlineUrl));
+    const previous = this.fallback.offline;
+    const pending = this.fallback.restore(() => this.window.loadURL(this.offlineUrl));
+    this.notifyOffline(previous);
+    return pending;
   }
 
   takeLoginTicket(frame: Pick<WebFrameMain, 'origin' | 'url'>, attempt: unknown): string | undefined {
@@ -216,7 +224,9 @@ export class CentralWindowLoader {
             url.hash = pageHash('chat', { [centralWindowLoginParameter]: attempt });
             this.pendingTicket = { code: grant.code, attempt, origin, identity };
             await this.window.loadURL(url.href);
+            const previous = this.fallback.offline;
             this.fallback.markOnline();
+            this.notifyOffline(previous);
           } catch {
             this.pendingTicket = undefined;
             if (this.window.isDestroyed()) return;

@@ -77,6 +77,7 @@ export interface DeviceSettingsRuntime {
   readonly settleNotes: () => Promise<void>;
   readonly onLanguageChanged: () => void;
   readonly reloadWindows: () => void;
+  readonly onConnectionVerified?: () => void;
 }
 
 export interface DeviceSettingsPluginOptions {
@@ -275,7 +276,11 @@ export function createDeviceSettingsPlugin(options: DeviceSettingsPluginOptions)
           return d.status();
         })));
       register(deviceSettingsChannels.connectionTest, () =>
-        execute(deviceSettingsChannels.connectionTest, () => connection.test()));
+        execute(deviceSettingsChannels.connectionTest, async () => {
+          const result = await connection.test();
+          if (result.state === 'connected') d.onConnectionVerified?.();
+          return result;
+        }));
       register(deviceSettingsChannels.configure, args =>
         execute(deviceSettingsChannels.configure, () => d.serialize(async () => {
           const current = requireSettings();

@@ -111,6 +111,7 @@ let centralWindow: BrowserWindow | undefined;
 let centralConnectionKey: string | undefined;
 let loadCentralWindow: (()=>Promise<void>) | undefined;
 let retryCentralWindow: (()=>void) | undefined;
+let centralOffline = () => false;
 const centralWindowOfflineUrl = pathToFileURL(join(__dirname, 'offline.html')).href;
 let tray: Tray | undefined;
 let quickNoteWindow: BrowserWindow | undefined;
@@ -160,7 +161,7 @@ const events = systemTools.events;
 let pendingNoteStatus = () => ({ count: 0, unbound: true, baseRecords: undefined as number | undefined });
 function includePreparedNote(status: Status): Status { const note = pendingNoteStatus(); return { ...status, sync: { ...status.sync, pendingRecords: (note.baseRecords ?? status.sync.pendingRecords) + note.count, localBacklogUnbound: (note.baseRecords ?? status.sync.pendingRecords) + note.count > 0 && note.unbound } }; }
 let storageStatus: () => Status['storage'] = () => undefined;
-function clientStatus(): Status { return { ...includePreparedNote(collector.status()), operations: backgroundJobs.snapshot(), storage: storageStatus(), credentialStorage: developmentProfile ? 'json' : 'system', environment: { profile: profile.name, defaultProfile: profile.defaultProfile, dataDirectory: profile.dataDirectory } }; }
+function clientStatus(): Status { return { ...includePreparedNote(collector.status()), operations: backgroundJobs.snapshot(), storage: storageStatus(), credentialStorage: developmentProfile ? 'json' : 'system', centralOffline: centralOffline(), environment: { profile: profile.name, defaultProfile: profile.defaultProfile, dataDirectory: profile.dataDirectory } }; }
 const backgroundJobs = new BackgroundJobs();
 let controlChain: Promise<unknown> = Promise.resolve();
 
@@ -211,7 +212,7 @@ function trayIcon(status: Status): Electron.NativeImage {
   return icon;
 }
 function updateUi(status: Status): void {
-  status = { ...includePreparedNote(status), operations: backgroundJobs.snapshot(), storage: storageStatus(), credentialStorage: developmentProfile ? 'json' : 'system', environment: { profile: profile.name, defaultProfile: profile.defaultProfile, dataDirectory: profile.dataDirectory } };
+  status = { ...includePreparedNote(status), operations: backgroundJobs.snapshot(), storage: storageStatus(), credentialStorage: developmentProfile ? 'json' : 'system', centralOffline: centralOffline(), environment: { profile: profile.name, defaultProfile: profile.defaultProfile, dataDirectory: profile.dataDirectory } };
   if (window && !window.isDestroyed()) window.webContents.send(pushChannels.status, status);
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.webContents.send(pushChannels.status, status);
   tray?.setImage(trayIcon(status));
@@ -499,6 +500,7 @@ else {
       settleNotes: () => notes.settle(),
       onLanguageChanged: () => { refreshApplicationMenu(); updateUi(clientStatus()); },
       reloadWindows: () => { window?.webContents.reload(); if (quickNoteWindow && !quickNoteWindow.isDestroyed()) quickNoteWindow.webContents.reload(); },
+      onConnectionVerified: () => { retryCentralWindow?.(); },
     });
     prepareForUpdateInstall = async () => { collector.stop(); await collector.settleCapture(); await notes.settle(); };
     pendingNoteStatus = () => ({ count: notes.hasPrepared() && !queue.contains(notes.get().id) ? 1 : 0, unbound: queue.binding.unbound() && (!localSources || localSources.nodeBinding.unbound()) && (!notes.hasPrepared() || notes.hasUnboundPrepared()), baseRecords: queue.stats().depth + (localSources?.pendingStats().pendingRecords ?? 0) });
@@ -697,7 +699,10 @@ else {
     });
     const centralContents = centralWindow.webContents;
     const centralSenderId = centralContents.id;
-    const centralLoader = new CentralWindowLoader(centralWindow, () => settings, centralWindowOfflineUrl);
+    const centralLoader = new CentralWindowLoader(centralWindow, () => settings, centralWindowOfflineUrl, () => {
+      if (!quitting) updateUi(clientStatus());
+    });
+    centralOffline = () => centralLoader.offline;
     loadCentralWindow = () => centralLoader.load();
     retryCentralWindow = () => { if (centralLoader.offline) void centralLoader.load(); };
 

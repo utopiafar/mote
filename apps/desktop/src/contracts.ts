@@ -94,6 +94,7 @@ export interface Status {
   platform: Platform;
   encryptedTokenStorage: boolean;
   credentialStorage?: 'system' | 'json';
+  centralOffline?: boolean;
   config: PublicConfig;
   diagnostics?: DiagnosticsStatus;
 }

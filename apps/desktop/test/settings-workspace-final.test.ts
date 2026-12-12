@@ -2,7 +2,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {mountCaptureWorkspace} from '../src/capture-workspace';
 import {JSDOM} from 'jsdom';
 import {readFileSync} from 'node:fs';
-import {beginDiagnosticFactsRefresh,mountSettingsWorkspace,renderSettingsWorkspace} from '../src/settings-workspace';
+import {beginDiagnosticFactsRefresh,mountSettingsWorkspace,openConnectionSettings,releaseConnectionSettingsDisclosure,renderSettingsWorkspace} from '../src/settings-workspace';
 import type {Status} from '../src/contracts';
 const el=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T;
 let dom:JSDOM,originalMetadata:HTMLButtonElement,metadataAction:ReturnType<typeof vi.fn>;
@@ -39,4 +39,40 @@ it('only the current owner and newest explicit sample acknowledgement may disclo
 it('keeps the existing recovery action in the Storage page after all workspace mounting',()=>{
  mountCaptureWorkspace();
  expect(el('storage-restart').closest('[data-page]')?.getAttribute('data-page')).toBe('storage');
+});
+
+it('puts connection settings above storage and expands them when offline, errored or explicitly opened',()=>{
+ const details=el<HTMLDetailsElement>('connection-details');
+ const summary=document.querySelector<HTMLElement>('.connection-storage-summary')!;
+ expect(Boolean(details.compareDocumentPosition(summary)&4)).toBe(true);
+
+ const healthy={...status(),centralOffline:false,sync:{...status().sync,state:'idle'},config:{...status().config,serverUrl:'http://127.0.0.1:47843',tokenConfigured:true}} as Status;
+ renderSettingsWorkspace(healthy);
+ expect(details.open).toBe(false);
+
+ // Saved credentials must still expand connection settings when the main window fell back offline or sync errored.
+ renderSettingsWorkspace({...healthy,centralOffline:true});
+ expect(details.open).toBe(true);
+ renderSettingsWorkspace(healthy);
+ expect(details.open).toBe(false);
+ renderSettingsWorkspace({...healthy,sync:{...healthy.sync,state:'error'}});
+ expect(details.open).toBe(true);
+ renderSettingsWorkspace(healthy);
+ expect(details.open).toBe(false);
+
+ // Opening from the offline Connect action keeps the form expanded across status polls and focuses the invitation input.
+ openConnectionSettings(document,{focusInput:true});
+ expect(details.open).toBe(true);
+ expect(document.activeElement).toBe(el('connection-input'));
+ renderSettingsWorkspace({...healthy,centralOffline:true});
+ renderSettingsWorkspace(healthy);
+ expect(details.open).toBe(true);
+
+ // Leaving the connection page releases the explicit override while keeping unhealthy states open.
+ releaseConnectionSettingsDisclosure(document);
+ expect(details.open).toBe(false);
+ renderSettingsWorkspace({...healthy,centralOffline:true});
+ openConnectionSettings(document);
+ releaseConnectionSettingsDisclosure(document);
+ expect(details.open).toBe(true);
 });
