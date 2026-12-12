@@ -100,6 +100,11 @@ test('sub-page navigation, segmented tabs, notifications, workbench and insight 
     '.declarative-status',
     '.declarative-detail',
     '.declarative-action',
+    '.activity-summary',
+    '.activity-metric',
+    '.activity-filter-bar',
+    '.activity-queue-heading',
+    '.activity-step-row',
   ]) {
     assert.ok(workspaceCss.includes(selector), `workspace.css missing ${selector}`);
   }

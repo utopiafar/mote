@@ -1251,5 +1251,10 @@
   "搜索点子": "Search ideas",
   "去聊": "Chat",
   "重新整理": "Reorganize",
-  "最大并发 {0}": "Max concurrency {0}"
+  "最大并发 {0}": "Max concurrency {0}",
+  "已完成 {0} / {1} 步": "Completed {0} / {1} steps",
+  "{0} 步未安排": "{0} steps not scheduled",
+  "整理资料": "Organized material",
+  "{0} 步未完成": "{0} steps failed",
+  "{0} 步等待处理": "{0} steps waiting"
 }

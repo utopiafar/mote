@@ -5,7 +5,7 @@ import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {RefreshCw,ArrowRight,ChevronRight} from 'lucide-react';
 import {type Api, bytes, duration, dateTime, errorMessage} from '../api';
 import {BrowserLogSettings} from './BrowserLogSettings';
-import type {ServerConfiguration} from '@mote/shared';
+import type {ServerConfiguration, WorkActivityPage} from '@mote/shared';
 import { LoadingText } from '../Loading';
 
 interface Snapshot {
@@ -41,11 +41,13 @@ export function Diagnostics({api,profile,advanced,deployment}:{api:Api;profile?:
   const [checkedAt,setCheckedAt]=useState('');
   const statusResource=useResource<Snapshot>(api,'/api/diagnostics',autoRefresh?5000:undefined);
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
+  const taskSummary=useResource<WorkActivityPage>(api,'/api/work-activity?state=active&limit=1',autoRefresh?5000:undefined);
   const logDirectory=configuration.data?.storage.logDir;
   const logs=useResource<LogPage>(api,`/api/diagnostics/log-pages?file=${encodeURIComponent(String(logFile))}&page=${logPage}&pageSize=${pageSize}&stage=${logStage}`,autoRefresh?5000:undefined);
   const snapshot=statusResource.data,logPageData=logs.data,rawLog=logs.data?.items.length?logs.data.items.join('\n')+'\n':'',busy=statusResource.loading||logs.loading;
   const logSelectionLoading=logs.loading&&logPageData===undefined;
-  const refresh=()=>{statusResource.refresh();logs.refresh();};
+  const refresh=()=>{statusResource.refresh();logs.refresh();taskSummary.refresh();};
+  const taskCounts=taskSummary.data?.counts;
   useEffect(()=>{if(logs.data)setLogPage(logs.data.page);setCopyStatus('');},[logs.data]);
   useEffect(()=>{setCheckedAt(snapshot?new Date().toISOString():'');},[api,snapshot]);
   async function previewCleanup(kind:'trace'|'all'){setCleaning(true);setCleanupError('');try{const plan=await api.request<typeof cleanup>('/api/diagnostics/cleanup-preview',{method:'POST',body:JSON.stringify({kind})});if(activeApi.current===api)setCleanup(plan);}catch(e){if(activeApi.current===api)setCleanupError(errorMessage(e));}finally{if(activeApi.current===api)setCleaning(false);}}
@@ -62,12 +64,12 @@ export function Diagnostics({api,profile,advanced,deployment}:{api:Api;profile?:
     catch {logRef.current?.focus();logRef.current?.select();setCopyStatus(moteText("剪贴板不可用，已全选，按 ⌘/Ctrl+C 复制。"));}
   }
   return <section className="diagnostics-panel" aria-labelledby="diagnostics-title">
-    <BrowserLogSettings profile={profile}/>
     {Boolean(transfer.error||statusResource.error||logs.error)&&<><div className="notice error" role="alert">{maintenanceFailure(transfer.error||statusResource.error||logs.error)}</div><details className="owner-disclosure"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('技术详情')}</summary><pre>{maintenanceTechnicalFailure(transfer.error||statusResource.error||logs.error)}</pre></details></>}
     {transfer.message&&<p className="notice" role="status">{transfer.message}</p>}
     <div className="owner-row"><div><h2 id="diagnostics-title">{moteText('中央')}</h2><p>{statusResource.error?moteText('暂不可读取'):snapshot?moteText('运行中'):statusResource.loading?<LoadingText/>:moteText('暂不可读取')}{checkedAt&&<> · {moteText('最近检查 {0}',dateTime(checkedAt))}</>}</p></div><button className="text-button" onClick={refresh} disabled={busy}>{moteText('刷新')}</button></div>
     {typeof logDirectory==='string'&&logDirectory&&<p className="fine-print" style={{overflowWrap:'anywhere'}}>{moteText('中央')} · {moteText('日志目录')}: <code>{logDirectory}</code><br/>{moteText('结构化中央日志的实际路径；Docker 通常位于 /data/logs。')}</p>}
-    <div className="owner-row"><div><h3>{moteText('接收与索引')}</h3><p>{snapshot?moteText('索引待处理 {0} 项，失败 {1} 项',snapshot.queue.index.pending,snapshot.queue.index.failed):<LoadingText/>}</p></div><a className="text-button" href="#/activity">{moteText('查看后台活动')}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></div>
+    <div className="owner-row"><div><h3>{moteText('后台任务')}</h3><p>{taskCounts?moteText('运行中 {0} · 排队中 {1} · 需处理 {2} · 已完成 {3}',taskCounts.running,taskCounts.waiting,taskCounts.attention,taskCounts.completed):taskSummary.error!==undefined?moteText('暂不可读取'):<LoadingText/>}</p></div><a className="text-button" href="#/activity">{moteText('查看后台任务')}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></div>
+    <div className="owner-row"><div><h3>{moteText('接收与索引')}</h3><p>{snapshot?moteText('索引待处理 {0} 项，失败 {1} 项',snapshot.queue.index.pending,snapshot.queue.index.failed):<LoadingText/>}</p></div><a className="text-button" href="#/system/processing">{moteText('技术执行记录')}<ArrowRight size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineStart:"0.3em"}}/></a></div>
     <section className="owner-section"><h2>{moteText('问题诊断')}</h2><div className="owner-row"><div><h3>{moteText('导出诊断包')}</h3><p>{moteText('运行状态、数量与脱敏事件')}</p></div><div className="owner-row-actions"><select aria-label={moteText('导出时间范围')} value={hours} onChange={event=>setHours(Number(event.target.value))}><option value={1}>{moteText('最近 1 小时')}</option><option value={24}>{moteText('最近 24 小时')}</option><option value={168}>{moteText('最近 7 天')}</option></select><button className="button" onClick={()=>void download()} disabled={exporting}>{exporting?moteText('正在导出…'):moteText('导出')}</button></div></div>
     <details className="owner-disclosure"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('查看运行日志')}</summary>
     <p className="fine-print">{moteText("导出所选时段内全部仍保留的日志。轮转清理的日志无法恢复，导出包会标明覆盖范围。")}</p><p className="fine-print">{moteText("诊断包包含运行状态、数量、耗时和最近事件，不含笔记、截图、模型对话或令牌。采集、电量和本地队列诊断从各客户端导出。")}</p>
@@ -101,6 +103,7 @@ export function Diagnostics({api,profile,advanced,deployment}:{api:Api;profile?:
         <p className="fine-print" role="status">{copyStatus}</p>
       </section>}
     </details>
+    <details className="owner-disclosure"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('当前浏览器日志')}</summary><BrowserLogSettings profile={profile} embedded/></details>
     <details className="owner-disclosure"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('高级：诊断记录与执行资源')}</summary>
     <p className="fine-print">{moteText('环境 ·')} {profile||'default'}</p>
     {advanced}

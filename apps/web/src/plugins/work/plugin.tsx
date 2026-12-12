@@ -13,7 +13,7 @@ export const pages:PageEntry[]=[
   {
     id:'activity',
     route:'activity',
-    label:moteText('活动'),
+    label:moteText('后台任务'),
     featureId:'mote.activity',
     preload:preload(loadActivity),
     render:({api,onPage,onOpen}:PageProps)=><Activity api={api} onNavigate={onPage} onOpen={onOpen}/>,

@@ -279,3 +279,27 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
  imports.delete(job.id);
  assert.ok(operations.changes(beforeDelete).ids.includes('import:'+job.id),'deleting an import emits its operation change id');
 });
+
+test('operations page returns 4-state counts, filters by group, and resolves safe import titles without reading step inputs',async t=>{
+ const {store,engine,operations}=fixture(t);
+ store.db.exec('CREATE TABLE IF NOT EXISTS import_jobs(id TEXT PRIMARY KEY,created_at TEXT,updated_at TEXT,json TEXT)');
+ store.db.prepare('INSERT INTO import_jobs VALUES(?,?,?,?)').run('imp-title','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z',JSON.stringify({id:'imp-title',name:'Generated Notes Export.zip'}));
+ const runningOpStep=engine.enqueue('import:imp-title','fixture',{secret:'never leak'});
+ store.db.prepare("UPDATE jobs SET state='running',attempts=1 WHERE id=?").run(runningOpStep);
+ engine.enqueue('file:wait-1','fixture',{secret:'never leak'},{initial:{state:'waiting',attempts:0,availableAt:0}});
+ engine.enqueue('file:fail-1','fixture',{secret:'never leak'},{initial:{state:'failed',attempts:1,availableAt:0,error:'timeout'}});
+ engine.enqueue('file:done-1','fixture',{secret:'never leak'},{initial:{state:'succeeded',attempts:1,availableAt:0}});
+ const all=operations.page();
+ assert.deepEqual(all.counts,{running:1,waiting:1,attention:1,completed:1});
+ assert.equal(all.items.find(item=>item.id==='import:imp-title')?.title,'Generated Notes Export.zip');
+ assert.doesNotMatch(JSON.stringify(all),/never leak/);
+ const attention=operations.page({group:'attention'});
+ assert.deepEqual(attention.items.map(item=>item.id),['file:fail-1']);
+ const completed=operations.page({group:'completed'});
+ assert.deepEqual(completed.items.map(item=>item.id),['file:done-1']);
+ const app=Fastify();t.after(()=>app.close());registerOperations(app,operations,()=>false);
+ const res=await app.inject({url:'/api/operations?group=attention'});
+ assert.equal(res.statusCode,200);
+ assert.deepEqual(res.json().counts,{running:1,waiting:1,attention:1,completed:1});
+ assert.equal(res.json().items.length,1);
+});

@@ -8,7 +8,10 @@ const stateNames:Record<WorkState,string>={waiting:'等待开始',running:'正�
 const stageNames={preparing:'准备资料',planning:'组织工作',searching:'查找资料',checking:'交叉核对',organizing:'整理结果',saving:'保存成果',finished:'工作完成'};
 export function workProgressText(work:WorkActivity):string{
   const progress=work.progress;
-  if(progress.mode==='determinate')return moteText('已处理 {0} / {1} 条资料',progress.completed,progress.total)+(progress.failed?` · ${moteText('{0} 条资料未完成',progress.failed)}`:'')+(progress.needsInput?` · ${moteText('{0} 条资料等待补充',progress.needsInput)}`:'')+(progress.excluded?` · ${moteText('{0} 条资料按设置跳过',progress.excluded)}`:'');
+  if(progress.mode==='determinate'){
+    if(progress.unit==='steps')return moteText('已完成 {0} / {1} 步',progress.completed,progress.total)+(progress.failed?` · ${moteText('{0} 步未完成',progress.failed)}`:'')+(progress.needsInput?` · ${moteText('{0} 步等待处理',progress.needsInput)}`:'')+(progress.excluded?` · ${moteText('{0} 步未安排',progress.excluded)}`:'');
+    return moteText('已处理 {0} / {1} 条资料',progress.completed,progress.total)+(progress.failed?` · ${moteText('{0} 条资料未完成',progress.failed)}`:'')+(progress.needsInput?` · ${moteText('{0} 条资料等待补充',progress.needsInput)}`:'')+(progress.excluded?` · ${moteText('{0} 条资料按设置跳过',progress.excluded)}`:'');
+  }
   return (progress.summary??moteText(stageNames[progress.stage]??'准备资料'))+(progress.returnedItems!==undefined?` · ${moteText('检索已返回 {0} 项资料',progress.returnedItems)}`:'')+(progress.totalBranches!==undefined?` · ${moteText('{0} / {1} 个工作分支已完成',progress.completedBranches??0,progress.totalBranches)}`:'');
 }
 
