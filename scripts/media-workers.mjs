@@ -13,13 +13,13 @@ export function mediaEnvironment(env) {
 
 /** Shared Native/sidecar command, using the frozen installation roots. The new
  * worker owners implement --model-root; never pass the old sherpa model flags. */
-export function mediaWorkerArguments(role,{repository,modelDirectory,ocrPort,asrPort,localImagePort}){
+export function mediaWorkerArguments(role,{repository,modelDirectory,ocrPort,asrPort,localImagePort,asrKeepWarm=false}){
  if(!['ocr','dialogue','local-image'].includes(role))throw Error('media.runtime.unsupported_role');
  if(role==='local-image'&&(process.platform!=='darwin'||process.arch!=='arm64'))throw Error('media.runtime.unsupported_platform');
  const script={ocr:'ocr-server.py',dialogue:'transcription-server.py','local-image':'vlm-server.py'}[role];
  const port={ocr:ocrPort,dialogue:asrPort,'local-image':localImagePort}[role];
  if(!Number.isInteger(port)||port<1||port>65535)throw Error('media.runtime.worker_port_missing');
- return [join(repository,'workers',script),'--model-root',join(modelDirectory,MEDIA_MODEL_PATHS[role]),...(role==='dialogue'?['--timeout','3600']:[]),'--port',String(port)];
+ return [join(repository,'workers',script),'--model-root',join(modelDirectory,MEDIA_MODEL_PATHS[role]),...(role==='dialogue'?['--timeout','3600',...(asrKeepWarm?['--keep-warm']:[])]:[]),'--port',String(port)];
 }
 /** Child HOME/caches are private deployment resources, not the owner's CLI home.
  * Worker processes inherit neither Central/model credentials nor installer config. */

@@ -23,7 +23,8 @@ export const FUNASR_PINS={
   align:{id:'mote.funasr-align',version:'2'},
 } as const;
 export const FUNASR_LIMITS={wireBytes:32*1024*1024,checkpointBytes:16*1024*1024,textBytes:4*1024*1024,
-  durationMs:86_400_000,vad:50_000,sentences:50_000,acousticSegments:100_000,samples:16,sampleBytes:768*1024} as const;
+  durationMs:86_400_000,vad:50_000,sentences:50_000,acousticSegments:100_000,samples:16,sampleBytes:768*1024,
+  hotwords:30,hotwordBytes:128,embeddings:64,embeddingDimMin:64,embeddingDimMax:512} as const;
 export const FUNASR_MODEL_IDS={asr:'FunAudioLLM/Fun-ASR-Nano-2512',vad:'iic/speech_fsmn_vad_zh-cn-16k-common-pytorch',
   speaker:'iic/speech_campplus_sv_zh-cn_16k-common',punctuation:'iic/punc_ct-transformer_cn-en-common-vocab471067-large'} as const;
 export const QWEN_DIALOGUE_MODEL_IDS={asr:'mlx-community/Qwen3-ASR-1.7B-8bit',aligner:'mlx-community/Qwen3-ForcedAligner-0.6B-8bit',
@@ -65,26 +66,44 @@ export type FunasrSpeakers=z.infer<typeof funasrSpeakersSchema>;
 // Preserve readability of historical archived checkpoints created when the
 // worker still recorded sdkWheelSha256; active wire identities omit it.
 const archivedIdentitySchema=funasrIdentitySchema.extend({sdkWheelSha256:digest.optional()}).strict();
+export const funasrAudioQualitySchema=z.object({
+  classification:z.enum(['digital_silence','no_valid_speech','low_volume_speech','normal_speech']),
+  peakDb:z.number().finite().min(-140).max(20),
+  rmsDb:z.number().finite().min(-140).max(20),
+  appliedGainDb:z.number().finite().min(0).max(36),
+  speechRatio:z.number().finite().min(0).max(1),
+}).strict();
+export type FunasrAudioQuality=z.infer<typeof funasrAudioQualitySchema>;
 const checkpointSchema=z.object({protocol:z.literal(FUNASR_PROTOCOL),kind:z.literal('recognition'),timeUnit:z.literal('ms'),complete:z.literal(true),
   source:funasrSourceSchema,identity:archivedIdentitySchema,text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes),
   vad:z.array(interval).max(FUNASR_LIMITS.vad),sentences:z.array(sentence).max(FUNASR_LIMITS.sentences),
   recognitionChunks:z.array(z.object({vadIndex:z.number().int().min(0).max(FUNASR_LIMITS.vad-1),text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes),
     tokens:z.array(z.object({startMs:ms,endMs:ms,text:utf8Text.refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.textBytes)}).strict()).max(FUNASR_LIMITS.sentences).optional(),
   }).strict()).max(FUNASR_LIMITS.vad),
+  audioQuality:funasrAudioQualitySchema.optional(),
 }).strict();
 export type FunasrCheckpoint=z.infer<typeof checkpointSchema>;
 const archiveSchema=z.object({sha256:digest,json:z.string().refine(s=>Buffer.byteLength(s)<=FUNASR_LIMITS.checkpointBytes)}).strict();
 export type FunasrArchive=z.infer<typeof archiveSchema>;
 const speaker=z.number().int().min(0).max(99999).nullable();
 const acoustic=z.object({startMs:ms,endMs:ms,speaker}).strict();
+export const funasrSpeakerEmbeddingSchema=z.object({
+  speaker:z.number().int().min(0).max(99999),
+  durationMs:ms,
+  windowCount:z.number().int().min(1).max(FUNASR_LIMITS.acousticSegments),
+  vector:z.array(z.number().finite().min(-10).max(10)).min(FUNASR_LIMITS.embeddingDimMin).max(FUNASR_LIMITS.embeddingDimMax),
+}).strict();
+export type FunasrSpeakerEmbedding=z.infer<typeof funasrSpeakerEmbeddingSchema>;
 const diarizationResultSchema=z.object({timeUnit:z.literal('ms'),speakers:funasrSpeakersSchema,
   assignments:z.array(speaker).max(FUNASR_LIMITS.sentences),segments:z.array(acoustic).max(FUNASR_LIMITS.acousticSegments),
   samples:z.array(z.object({speaker:z.number().int().min(0).max(99999),startMs:ms,endMs:ms,wavBase64:z.string().max(1024*1024)}).strict()).max(FUNASR_LIMITS.samples),
+  embeddings:z.array(funasrSpeakerEmbeddingSchema).max(FUNASR_LIMITS.embeddings).optional(),
 }).strict();
 export type FunasrDiarizationResult=z.infer<typeof diarizationResultSchema>;
+const hotwordItem=utf8Text.refine(s=>s.length>0&&Buffer.byteLength(s)<=FUNASR_LIMITS.hotwordBytes);
 const baseRequest={protocol:z.literal(FUNASR_PROTOCOL),audioSha256:digest,maxAudioMs:ms.min(1),identity:funasrIdentitySchema};
 const requestSchema=z.discriminatedUnion('operation',[
-  z.object({...baseRequest,operation:z.literal('recognize')}).strict(),
+  z.object({...baseRequest,operation:z.literal('recognize'),hotwords:z.array(hotwordItem).max(FUNASR_LIMITS.hotwords).optional()}).strict(),
   z.object({...baseRequest,operation:z.literal('diarize'),checkpoint:archiveSchema,speakers:funasrSpeakersSchema}).strict(),
 ]);
 export type FunasrRequest=z.infer<typeof requestSchema>;
@@ -181,9 +200,10 @@ function validateDiarization(result:FunasrDiarizationResult,cp:FunasrCheckpoint)
   result.assignments.forEach((label,i)=>{
     if(label===null)return;
     const index=evidence.get(label),s=cp.sentences[i];requireContract(index,'Sentence speaker has no acoustic evidence');
+    const zeroLen=s.endMs===s.startMs;
     let lo=0,hi=index.starts.length;
-    while(lo<hi){const mid=(lo+hi)>>>1;if(s.endMs>s.startMs?index.starts[mid]<s.endMs:index.starts[mid]<=s.endMs)lo=mid+1;else hi=mid;}
-    requireContract(lo>0&&index.ends[lo-1]>s.startMs,'Sentence speaker has no overlapping acoustic evidence');
+    while(lo<hi){const mid=(lo+hi)>>>1;if(!zeroLen?index.starts[mid]<s.endMs:index.starts[mid]<=s.endMs)lo=mid+1;else hi=mid;}
+    requireContract(lo>0&&(zeroLen?index.ends[lo-1]>=s.startMs:index.ends[lo-1]>s.startMs),'Sentence speaker has no overlapping acoustic evidence');
   });
   const previews=new Set<number>();
   for(const sample of result.samples){
@@ -191,6 +211,13 @@ function validateDiarization(result:FunasrDiarizationResult,cp:FunasrCheckpoint)
     requireContract(labels.has(sample.speaker)&&!previews.has(sample.speaker),'Invalid speaker preview');previews.add(sample.speaker);
     const bytes=Buffer.from(sample.wavBase64,'base64');
     requireContract(bytes.length<=FUNASR_LIMITS.sampleBytes&&bytes.toString('base64')===sample.wavBase64&&bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WAVE','Invalid bounded WAV preview');
+  }
+  if(result.embeddings){
+    const seen=new Set<number>();
+    for(const entry of result.embeddings){
+      requireContract(labels.has(entry.speaker)&&!seen.has(entry.speaker),'Invalid speaker embedding');
+      seen.add(entry.speaker);
+    }
   }
 }
 export function parseFunasrResponse(value:unknown,expected?:FunasrRequest):FunasrSuccess|FunasrFailure {

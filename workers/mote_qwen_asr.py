@@ -7,11 +7,44 @@ SETTINGS = {'language': 'auto', 'temperature': 0, 'tokensPerSecond': 25,
             'tokenReserve': 128, 'minTokens': 256, 'maxTokens': 6144,
             'alignmentPaddingMs': 180}
 
+MAX_HOTWORDS = 30
+MAX_HOTWORD_CHARS = 64
 
-def generate(model, samples):
+
+def sanitize_hotwords(hotwords):
+    """Bound and deduplicate hotwords to <=30 crisp terms to avoid prompt dilution."""
+    if not hotwords:
+        return []
+    result, seen = [], set()
+    for raw in hotwords:
+        if not isinstance(raw, str):
+            continue
+        term = ' '.join(raw.replace(',', ' ').replace('\n', ' ').split()).strip()
+        if not term or len(term) > MAX_HOTWORD_CHARS:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(term)
+        if len(result) >= MAX_HOTWORDS:
+            break
+    return result
+
+
+def generate(model, samples, hotwords=None):
     limit = min(SETTINGS['maxTokens'], max(SETTINGS['minTokens'],
                 round(len(samples) / 16000 * SETTINGS['tokensPerSecond']) + SETTINGS['tokenReserve']))
-    output = model.generate(samples, max_tokens=limit, temperature=SETTINGS['temperature'], verbose=False)
+    clean = sanitize_hotwords(hotwords)
+    kwargs = {'max_tokens': limit, 'temperature': SETTINGS['temperature'], 'verbose': False}
+    if clean:
+        kwargs['hotwords'] = ', '.join(clean)
+    try:
+        output = model.generate(samples, **kwargs)
+    except TypeError:
+        # Backward compatibility for mock/stub models that omit the hotwords kwarg.
+        kwargs.pop('hotwords', None)
+        output = model.generate(samples, **kwargs)
     return output, limit
 
 

@@ -15,6 +15,7 @@ import {ImportIntakeRegistry,installImportIntake} from './import-intake.js';
 import {FileRecipeRegistry,FileOutputRegistry,installFileRecipes,type ComponentRef} from './file-recipes.js';
 import {ImageInputRegistry} from './image-inputs.js';
 import {ImageRecipeRegistry,installImageRecipes} from './image-recipes.js';
+import {HotwordRegistry} from './hotwords.js';
 import {FUNASR_PINS,funasrTranscriptOutput,type FunasrArchive} from './funasr-contract.js';
 import {runFunasr} from './funasr-client.js';
 import type {FileDialogueCleanup} from './file-recipes.js';
@@ -59,6 +60,8 @@ export interface ProcessorInput {
   file:{id:string;title:string;mimeType:string;sizeBytes:number;sha256?:string};
   parameters?:Record<string,string|number|boolean|null>;settings:FileProcessingSettings;signal:AbortSignal;maxAudioMs:number;
   settingsFingerprint?:string;recognition?:FunasrArchive;
+  /** Bounded dynamic hotwords (<=30) injected for ASR recognition only. */
+  hotwords?:readonly string[];
   request?:MediaRequestIdentity;authorizeModel?:()=>void;
   readOriginal():AsyncIterable<Buffer>;
 }
@@ -178,6 +181,7 @@ export class FileProcessorRuntime {
   readonly context:Context;readonly registry:ProcessorRegistry;readonly ready:Promise<void>;private readonly resources=new PluginResourceScope(undefined,'File processor plugin scope disposal failed');
   readonly intake=new ImportIntakeRegistry();readonly recipes:FileRecipeRegistry;readonly outputs=new FileOutputRegistry();
   readonly imageRecipes=new ImageRecipeRegistry();readonly imageInputs=new ImageInputRegistry();
+  readonly hotwords=new HotwordRegistry();
   private removeContributions:(()=>void)|undefined;
   private removeImageRecipes:(()=>void)|undefined;
   constructor(private readonly provider:TranscriptionProvider=new HttpTranscriptionProvider(),plugins:Plugin[]=[],modules:string[]=[],contextProcessors:import('./processing-runtime.js').ContextProcessorRegistry|undefined,scope:HostScope,private readonly options:{builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup}={}){
@@ -191,6 +195,7 @@ export class FileProcessorRuntime {
       context.provide('moteFileOutputs',this.outputs);
       context.provide('moteImageRecipes',this.imageRecipes);
       context.provide('moteImageInputs',this.imageInputs);
+      context.provide('moteHotwordProviders',this.hotwords);
       if(contextProcessors&&context.get('moteContextProcessors',false)===undefined)context.provide('moteContextProcessors',contextProcessors);
     });
     this.context=services.ctx;

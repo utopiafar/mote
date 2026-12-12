@@ -2,6 +2,7 @@
 
 No model loading, downloads, speaker naming or text correction occurs here.
 """
+import array
 import base64
 import hashlib
 import io
@@ -23,9 +24,15 @@ MAX_SPEAKER_LABELS = MAX_DIARIZATION_SEGMENTS
 MAX_SPEAKER_PREVIEWS = 16
 MAX_SAMPLE_BYTES = 768 * 1024
 
+SILENCE_PEAK_DB = -50.0
+LOW_VOLUME_PEAK_DB = -18.0
+TARGET_LINEAR_PEAK_DB = -6.0
+MAX_LINEAR_GAIN_DB = 24.0
+
 
 def offline_process():
-    """Configure offline environment flags for local inference."""
+    """Configure HuggingFace/ModelScope offline flags in the local audio child
+    without breaking Python's standard socket stack."""
     os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
                       HF_HUB_DISABLE_TELEMETRY='1', MODELSCOPE_OFFLINE='1',
                       DO_NOT_TRACK='1', PYTORCH_ENABLE_MPS_FALLBACK='0')
@@ -181,6 +188,88 @@ def read_pcm(normalized):
         if len(pcm) != frames * 2:
             raise ValueError('Incomplete PCM input')
     return pcm
+
+
+def inspect_audio_preflight(pcm):
+    """Deterministic acoustic preflight on mono 16 kHz PCM16 bytes.
+
+    Classifies digital silence (peak < -50 dB), low-volume speech
+    (-50 dB <= peak < -18 dB), and normal speech (>= -18 dB) without modifying
+    PCM or applying dynamic range compression.
+    """
+    sample_count = len(pcm) // 2
+    duration_ms = sample_count / 16.0
+    if sample_count == 0:
+        return {
+            'durationMs': 0.0,
+            'peakDb': -120.0,
+            'rmsDb': -120.0,
+            'classification': 'digital_silence',
+            'recommendedGainDb': 0.0,
+        }
+    samples = array.array('h')
+    samples.frombytes(pcm[:sample_count * 2])
+    if os.sys.byteorder != 'little':
+        samples.byteswap()
+    peak_abs = max(abs(min(samples)), abs(max(samples)))
+    if peak_abs == 0:
+        return {
+            'durationMs': duration_ms,
+            'peakDb': -120.0,
+            'rmsDb': -120.0,
+            'classification': 'digital_silence',
+            'recommendedGainDb': 0.0,
+        }
+    peak_db = 20.0 * math.log10(peak_abs / 32768.0)
+    # Bounded stride keeps 1-hour PCM inspection under ~15 ms in pure Python.
+    stride = max(1, sample_count // 160000)
+    sq_sum = 0.0
+    counted = 0
+    for idx in range(0, sample_count, stride):
+        v = samples[idx] / 32768.0
+        sq_sum += v * v
+        counted += 1
+    rms = math.sqrt(sq_sum / max(1, counted))
+    rms_db = 20.0 * math.log10(rms) if rms > 1e-12 else -120.0
+    if peak_db < SILENCE_PEAK_DB:
+        classification = 'digital_silence'
+        gain_db = 0.0
+    elif peak_db < LOW_VOLUME_PEAK_DB:
+        classification = 'low_volume_speech'
+        gain_db = round(min(MAX_LINEAR_GAIN_DB, max(0.0, TARGET_LINEAR_PEAK_DB - peak_db)), 2)
+    else:
+        classification = 'normal_speech'
+        gain_db = 0.0
+    return {
+        'durationMs': duration_ms,
+        'peakDb': round(peak_db, 2),
+        'rmsDb': round(rms_db, 2),
+        'classification': classification,
+        'recommendedGainDb': gain_db,
+    }
+
+
+def apply_conditional_linear_gain(pcm, preflight=None):
+    """Apply pure linear gain ONLY to low-volume speech; never loudnorm/DRC.
+
+    Returns (pcm_for_inference, preflight_with_applied_gain). Original PCM
+    hashes stay bound to unmodified normalized bytes.
+    """
+    info = dict(preflight) if preflight is not None else inspect_audio_preflight(pcm)
+    gain_db = float(info.get('recommendedGainDb', 0.0))
+    if info.get('classification') != 'low_volume_speech' or gain_db <= 0.5 or not pcm:
+        info['appliedGainDb'] = 0.0
+        return pcm, info
+    factor = 10.0 ** (gain_db / 20.0)
+    samples = array.array('h')
+    samples.frombytes(pcm[:(len(pcm) // 2) * 2])
+    if os.sys.byteorder != 'little':
+        samples.byteswap()
+    scaled = array.array('h', (max(-32768, min(32767, int(round(s * factor)))) for s in samples))
+    if os.sys.byteorder != 'little':
+        scaled.byteswap()
+    info['appliedGainDb'] = round(gain_db, 2)
+    return scaled.tobytes(), info
 
 
 def frame_interval(start_ms, end_ms, frames):

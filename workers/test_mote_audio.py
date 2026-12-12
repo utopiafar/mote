@@ -105,7 +105,7 @@ class AudioPrimitives(unittest.TestCase):
                 sample_bytes(source, 0, 30000)
             self.assertEqual(frame_interval(.0625, .125, 2), (1, 2))
 
-    def test_inference_child_sets_offline_env(self):
+    def test_inference_child_sets_offline_env_without_breaking_sockets(self):
         code = "import os; from mote_audio import offline_process; offline_process(); assert os.environ['HF_HUB_OFFLINE']=='1' and os.environ['MODELSCOPE_OFFLINE']=='1'"
         result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

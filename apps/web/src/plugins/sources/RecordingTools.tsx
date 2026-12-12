@@ -47,7 +47,7 @@ export function RecordingTools({title,onClose,children,className='',footer}:{tit
 }
 type Artifacts={id:string;kind:string}[];
 const rawId=(artifacts:Artifacts)=>artifacts.find(item=>['transcript','text','image-text'].includes(item.kind))?.id;
-const selectedId=(artifacts:Artifacts)=>(artifacts.find(item=>item.kind==='corrected-dialogue')??artifacts.find(item=>item.kind==='dialogue')??artifacts.find(item=>['transcript','text','image-text'].includes(item.kind)))?.id;
+const selectedId=(artifacts:Artifacts)=>(artifacts.find(item=>item.kind==='corrected-dialogue')??artifacts.find(item=>item.kind==='refined-dialogue')??artifacts.find(item=>item.kind==='dialogue')??artifacts.find(item=>['transcript','text','image-text'].includes(item.kind)))?.id;
 export function RawRecording({api,id,artifacts,compare=false}:{api:Api;id:string;artifacts:Artifacts;compare?:boolean}){
  const pin=rawId(artifacts),selected=compare?selectedId(artifacts):undefined,namesPin=compare?artifacts.find(artifact=>artifact.kind==='speaker-names')?.id:undefined,[version,setVersion]=useState(0),[state,setState]=useState<{owner:Api;id:string;pin?:string;selected?:string;namesPin?:string;data?:Transcript;chunks?:Capture[];error?:string}>();
  useEffect(()=>{const controller=new AbortController();setState(undefined);void(async()=>{if(!pin)throw Error(moteText('原始转写暂不可用。'));const before=await api.request<{artifacts:Artifacts}>('/api/files/'+id,{signal:controller.signal});if(rawId(before.artifacts)!==pin||compare&&(selectedId(before.artifacts)!==selected||before.artifacts.find(artifact=>artifact.kind==='speaker-names')?.id!==namesPin))throw Error(moteText('原始转写版本已变化，重新打开。'));

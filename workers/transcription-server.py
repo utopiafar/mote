@@ -113,6 +113,81 @@ def _parent_watch(directory):
         _kill_orphan(directory)
 
 
+def _warm_loop(connection, settings):
+    """Persistent opt-in warm child (enabled ONLY when --keep-warm is passed).
+
+    Keeps SdkRuntime + loaded models resident across sequential requests to cut
+    per-call latency. Any error, cancellation, timeout or parent exit kills the
+    entire process group immediately; the default cold mode never enters this.
+    """
+    if hasattr(os, 'setsid'):
+        os.setsid()
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        def _watch_warm():
+            wait([parent.sentinel])
+            if hasattr(os, 'killpg'):
+                os.killpg(os.getpid(), signal.SIGKILL)
+            os._exit(1)
+        threading.Thread(target=_watch_warm, daemon=True).start()
+    # Keep stderr visible in worker logs for local troubleshooting; only suppress noisy stdout.
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), 1)
+    os.environ.pop('MOTE_MEDIA_WORKER_TOKEN', None)
+    runtime = None
+    try:
+        from mote_audio import offline_process
+        offline_process()
+        engine = importlib.import_module('mote_funasr')
+        runtime = engine.SdkRuntime(settings['backend'], settings['threads'], keep_warm=True)
+        connection.send_bytes(b'warm_ready')
+        while True:
+            try:
+                job_bytes = connection.recv_bytes(contract.LIMITS['wireBytes'] + 65536)
+            except (EOFError, OSError):
+                break
+            job = contract.loads(job_bytes)
+            if job.get('cmd') == 'stop':
+                break
+            directory = job['directory']
+            request = job['request']
+            started_at = job['started_at']
+            verified_receipt = job.get('verified_receipt')
+            tempfile.tempdir = directory
+            os.environ.update(TMPDIR=directory, TMP=directory, TEMP=directory)
+            running = False
+            try:
+                connection.send_bytes(b'ready')
+                remaining = contract.loads(connection.recv_bytes(256))['timeout']
+                running = True
+                wire = engine.run_audio(
+                    request, Path(directory) / 'original.audio', settings['model_root'],
+                    backend=settings['backend'], threads=settings['threads'],
+                    timeout=remaining, started_at=started_at,
+                    verified_receipt=verified_receipt, shared_runtime=runtime,
+                )
+                data = wire.encode('utf-8') if isinstance(wire, str) else wire
+                if len(data) > contract.LIMITS['wireBytes']:
+                    raise OverflowError()
+                contract.parse_response(data, request)
+                Path(directory, 'response.json').write_bytes(data)
+                connection.send_bytes(b'complete')
+            except BaseException as error:
+                code = getattr(error, 'code', None)
+                if code not in contract.FAILURES:
+                    code = 'output_limit' if isinstance(error, OverflowError) else 'component_missing' if isinstance(error, ImportError) else 'inference_failed'
+                connection.send_bytes(contract.serialize({'code': code, 'running': running}).encode())
+    except BaseException:
+        pass
+    finally:
+        if runtime is not None:
+            try:
+                runtime.close()
+            except Exception:
+                pass
+        connection.close()
+
+
 def _child(connection, directory, settings, request, started_at):
     """Small IPC notifications; large JSON travels through a bounded local file.
 
@@ -123,7 +198,10 @@ def _child(connection, directory, settings, request, started_at):
     if hasattr(os, 'setsid'):
         os.setsid()
     threading.Thread(target=_parent_watch, args=(directory,), daemon=True).start()
-    # Keep child stderr visible for diagnostics; only close stdout noise if needed.
+    # Keep stderr visible in worker logs so model/FFmpeg errors are diagnosable;
+    # redirect stdout noise to devnull while the HTTP wire carries fixed domain codes.
+    with open(os.devnull, 'wb') as sink:
+        os.dup2(sink.fileno(), 1)
     tempfile.tempdir = directory
     os.environ.update(TMPDIR=directory, TMP=directory, TEMP=directory)
     os.environ.pop('MOTE_MEDIA_WORKER_TOKEN', None)
@@ -157,9 +235,16 @@ def _child(connection, directory, settings, request, started_at):
             connection.send_bytes(b'ready')
             remaining = contract.loads(connection.recv_bytes(256))['timeout']
             running = True
-            wire = engine.run_audio(request, Path(directory) / 'original.audio', settings['model_root'],
-                                    backend=settings['backend'], threads=settings['threads'],
-                                    timeout=remaining, started_at=started_at)
+            verified_receipt = settings.get('verified_receipt')
+            kwargs = {'backend': settings['backend'], 'threads': settings['threads'],
+                      'timeout': remaining, 'started_at': started_at}
+            if verified_receipt is not None:
+                kwargs['verified_receipt'] = verified_receipt
+            try:
+                wire = engine.run_audio(request, Path(directory) / 'original.audio', settings['model_root'], **kwargs)
+            except TypeError:
+                kwargs.pop('verified_receipt', None)
+                wire = engine.run_audio(request, Path(directory) / 'original.audio', settings['model_root'], **kwargs)
         data = wire.encode('utf-8') if isinstance(wire, str) else wire
         if len(data) > contract.LIMITS['wireBytes']:
             raise OverflowError()
@@ -188,6 +273,26 @@ class OwnedChild:
     def __init__(self, context, directory, settings, request):
         self.connection, child_connection = context.Pipe(duplex=True)
         self.worker = context.Process(target=_child, args=(child_connection, directory, settings, request, time.monotonic()))
+        self.lock = threading.Lock()
+        try:
+            self.worker.start()
+        except BaseException:
+            self.connection.close()
+            raise
+        finally:
+            child_connection.close()
+
+    def close(self):
+        with self.lock:
+            stop_recognizer(self.worker)
+            self.connection.close()
+
+
+class WarmChild:
+    """Opt-in persistent child when --keep-warm is explicitly enabled."""
+    def __init__(self, context, settings):
+        self.connection, child_connection = context.Pipe(duplex=True)
+        self.worker = context.Process(target=_warm_loop, args=(child_connection, settings))
         self.lock = threading.Lock()
         try:
             self.worker.start()
@@ -238,17 +343,63 @@ class AudioWorker:
         self.busy = False
         self.loading = False
         self.children = set()
+        self.warm_child = None
+        self.warm_signature = None
         self.identity = None
         self.signature = None
         self.error = 'worker_not_ready'
         self.probe_at = 0
         self.probe_thread = None
 
+    def _verified_receipt(self):
+        if self.signature and self.identity and isinstance(self.identity.get('models'), dict):
+            return {'signature': [list(row) for row in self.signature], 'models': self.identity['models']}
+        return None
+
+    def _ensure_warm_child(self, deadline):
+        with self.lock:
+            if self.stopping.is_set():
+                raise InterruptedError()
+            current_sig = self.signature
+            if self.warm_child is not None and self.warm_child.worker.is_alive() and self.warm_signature == current_sig:
+                return self.warm_child
+            if self.warm_child is not None:
+                stale = self.warm_child
+                self.warm_child = None
+                self.warm_signature = None
+                self.reap(stale)
+            warm = WarmChild(self.context, {k: v for k, v in self.settings.items() if k != 'verified_receipt'})
+            self.children.add(warm)
+            self.warm_child = warm
+            self.warm_signature = current_sig
+        while not self.stopping.is_set() and time.monotonic() < deadline:
+            if warm.connection.poll(.025):
+                notice = warm.connection.recv_bytes(256)
+                if notice == b'warm_ready':
+                    return warm
+                break
+            if not warm.worker.is_alive():
+                break
+        self.discard_warm_child(warm)
+        raise Rejected('worker_not_ready', 503)
+
+    def discard_warm_child(self, child):
+        with self.lock:
+            if self.warm_child is child:
+                self.warm_child = None
+                self.warm_signature = None
+        self.reap(child)
+
     def spawn(self, directory, request=None, deadline=None):
         with self.lock:
             if self.stopping.is_set():
                 raise InterruptedError()
-            child = OwnedChild(self.context, directory, {**self.settings, 'deadline': deadline}, request)
+            extra = {'deadline': deadline}
+            if request is not None:
+                receipt = self._verified_receipt()
+                if receipt is not None:
+                    extra['verified_receipt'] = receipt
+            child = OwnedChild(self.context, directory, {**self.settings, **extra}, request)
             self.children.add(child)
             return child
 
@@ -296,6 +447,11 @@ class AudioWorker:
             ffmpeg = bool(shutil.which('ffmpeg'))
             if signature != self.signature or missing:
                 self.identity = None
+                if not self.busy and self.warm_child is not None and self.warm_signature != signature:
+                    stale = self.warm_child
+                    self.warm_child = None
+                    self.warm_signature = None
+                    self.reap(stale)
             if missing:
                 self.error = missing
             elif (ffmpeg and prepare and not self.identity and not self.busy and not self.loading
@@ -307,7 +463,8 @@ class AudioWorker:
             dependencies = {'ffmpeg': ffmpeg, 'funasr': missing != 'component_missing' and self.error != 'component_missing'}
             result = {'version': 1, 'protocol': contract.PROTOCOL, 'execution': 'local',
                       'asr': ready, 'diarization': ready, 'wespeaker': False,
-                      'busy': self.busy, 'loading': self.loading, 'dependencies': dependencies,
+                      'busy': self.busy, 'loading': self.loading, 'keepWarm': bool(self.settings.get('keep_warm', False)),
+                      'dependencies': dependencies,
                       'missingDependencies': [name for name, available in dependencies.items() if not available]}
             if ready:
                 result['identity'] = self.identity
@@ -584,7 +741,15 @@ def create_server(worker, secret, port=0):
                             if not worker.facts.begin(request_id, scope, self.path[1:]):
                                 raise Rejected('invalid_input', 409)
                             accepted, self.receipt_id = True, request_id
-                        child = worker.spawn(directory, request, deadline)
+                        keep_warm = bool(worker.settings.get('keep_warm', False))
+                        reusable_warm = False
+                        if keep_warm:
+                            child = worker._ensure_warm_child(deadline)
+                            job_payload = {'cmd': 'run', 'directory': directory, 'request': request,
+                                           'started_at': time.monotonic(), 'verified_receipt': worker._verified_receipt()}
+                            child.connection.send_bytes(contract.serialize(job_payload).encode())
+                        else:
+                            child = worker.spawn(directory, request, deadline)
                         try:
                             while True:
                                 if worker.stopping.is_set():
@@ -611,6 +776,7 @@ def create_server(worker, secret, port=0):
                                         with Path(directory, 'response.json').open('rb') as output:
                                             data = output.read(contract.LIMITS['wireBytes']+1)
                                         response = contract.parse_response(data, request)
+                                        reusable_warm = keep_warm and not worker.stopping.is_set() and time.monotonic() < deadline
                                         break
                                     else:
                                         code = contract.loads(notice)['code']
@@ -625,8 +791,14 @@ def create_server(worker, secret, port=0):
                         finally:
                             # Neither a result nor a terminal fact may escape
                             # before recognizer and normalization children exit.
-                            worker.reap(child)
-                            child = None
+                            if reusable_warm and worker.identity is not None and worker.warm_signature == worker.signature:
+                                child = None
+                            elif keep_warm:
+                                worker.discard_warm_child(child)
+                                child = None
+                            else:
+                                worker.reap(child)
+                                child = None
                         if worker.stopping.is_set():
                             return  # Restart reports unknown; never fake failure.
                         if time.monotonic() >= deadline:
@@ -685,6 +857,8 @@ def main():
     parser.add_argument('--load-timeout', type=int, default=120)
     parser.add_argument('--max-audio-ms', type=int, default=contract.LIMITS['durationMs'])
     parser.add_argument('--temporary-root', help='Private parent for disposable request/probe workspaces')
+    parser.add_argument('--keep-warm', action='store_true', default=False,
+                        help='Keep ASR/diarization models resident in memory between requests (default: off to save RAM)')
     args = parser.parse_args()
     if (not 1 <= args.threads <= 32 or not 1 <= args.timeout <= 3600 or not 0 <= args.port <= 65535
             or not 1 <= args.load_timeout <= 3600 or not 1 <= args.max_audio_ms <= contract.LIMITS['durationMs']):

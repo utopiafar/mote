@@ -54,13 +54,18 @@ export function alignDialogue(raw:Transcript,diarization:Diarization):Transcript
     const isWords=matchingWords&&!timingConflict;
     const parts=isWords?words!:[sentence];
     for(const word of parts){
-      while(cursor<timeline.length&&timeline[cursor].startMs<word.endMs)active.push(timeline[cursor++]);
-      active=active.filter(s=>s.endMs>word.startMs);
-      const relevant=active.filter(s=>s.startMs<word.endMs),scores=new Map<string,number>();
-      for(const s of relevant)scores.set(s.speaker,(scores.get(s.speaker)??0)+Math.max(0,Math.min(word.endMs,s.endMs)-Math.max(word.startMs,s.startMs)));
+      const zeroLen=word.endMs===word.startMs;
+      while(cursor<timeline.length&&(zeroLen?timeline[cursor].startMs<=word.endMs:timeline[cursor].startMs<word.endMs))active.push(timeline[cursor++]);
+      active=active.filter(s=>zeroLen?s.endMs>=word.startMs:s.endMs>word.startMs);
+      const relevant=active.filter(s=>zeroLen?(s.startMs<=word.startMs&&s.endMs>=word.startMs):s.startMs<word.endMs),scores=new Map<string,number>();
+      if(zeroLen){
+        for(const s of relevant)scores.set(s.speaker,(scores.get(s.speaker)??0)+Math.max(1,s.endMs-s.startMs));
+      }else{
+        for(const s of relevant)scores.set(s.speaker,(scores.get(s.speaker)??0)+Math.max(0,Math.min(word.endMs,s.endMs)-Math.max(word.startMs,s.startMs)));
+      }
       const ranked=[...scores].sort((a,b)=>b[1]-a[1]),width=Math.max(1,word.endMs-word.startMs);
-      const overlap=relevant.some((a,i)=>relevant.slice(i+1).some(b=>a.speaker!==b.speaker&&Math.min(a.endMs,b.endMs,word.endMs)-Math.max(a.startMs,b.startMs,word.startMs)>20));
-      const uncertain=timingConflict||!ranked.length||ranked[0][1]/width<0.5||(ranked.length>1&&ranked[1][1]>=ranked[0][1]*0.8)||overlap;
+      const overlap=zeroLen?new Set(relevant.map(s=>s.speaker)).size>1:relevant.some((a,i)=>relevant.slice(i+1).some(b=>a.speaker!==b.speaker&&Math.min(a.endMs,b.endMs,word.endMs)-Math.max(a.startMs,b.startMs,word.startMs)>20));
+      const uncertain=timingConflict||!ranked.length||(!zeroLen&&ranked[0][1]/width<0.5)||(ranked.length>1&&ranked[1][1]>=ranked[0][1]*0.8)||overlap;
       units.push({startMs:word.startMs,endMs:word.endMs,text:word.text,speaker:ranked[0]?.[0]??'SPEAKER_UNKNOWN',uncertain,overlap,sentence:sentenceIndex,word:isWords});
     }
   }

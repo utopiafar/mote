@@ -8,6 +8,7 @@ import {MaterialConsumerRegistry} from '../material-consumers.js';
 import {ImportIntakeRegistry} from '../import-intake.js';
 import {ImageInputRegistry} from '../image-inputs.js';
 import {ImageRecipeRegistry} from '../image-recipes.js';
+import {HotwordRegistry} from '../hotwords.js';
 import {StoreError} from '../evidence-store.js';
 
 type Registry=Record<string,(value:any)=>()=>void>;
@@ -68,6 +69,7 @@ export function createProcessingPluginHost(workflows:Pick<ProcessingRuntime,'reg
   registry('moteImportIntake',new ImportIntakeRegistry(),files.intake,{registerFormat:['probe'],registerContainer:['probe','expand']});
   registry('moteImageInputs',new ImageInputRegistry(),files.imageInputs,{register:['resolve']});
   registry('moteImageRecipes',new ImageRecipeRegistry(),files.imageRecipes,{registerStage:['run'],registerRecipe:[]});
+  registry('moteHotwordProviders',new HotwordRegistry(),files.hotwords,{register:['collect']});
   const exported=plugin as unknown as {name?:string;inject?:unknown;apply?:Function};
   const inject=exported.inject??[];
   if(!Array.isArray(inject)||inject.some(name=>typeof name!=='string'||!Object.hasOwn(ports,name)))throw new StoreError('Processing package requires an unsupported registration port',422);

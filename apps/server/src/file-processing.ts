@@ -21,7 +21,7 @@ import type {ContextRecord,QueryInput} from '@mote/agent';
 import type {Plugin} from '@deepseek-ai/cordis';
 import type {HostScope} from '@mote/plugin-host';
 import {FileStore} from './files.js';
-import {StoreError,sha256} from './evidence-store.js';
+import {StoreError,sha256,type EvidenceStore} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {fileProcessingMediaIntentsSchemaInstallation,fileDiarizationOverridesSchemaInstallation,fileConfigurationSnapshotsSchemaInstallation,fileSummaryPagesSchemaInstallation,fileSemanticWithdrawalsSchemaInstallation} from './file-processing-schema.js';
 import {FileProcessorRuntime,isLoopback,mediaModelConnection,type FileProcessor,type TranscriptionProvider,type ProcessorInput,type MediaRequestIdentity} from './file-processors.js';
@@ -33,8 +33,9 @@ import {withinEvidenceScope} from './evidence-reader.js';
 import {TaskRecords} from './task-records.js';
 import {alignDialogue,applySemanticGroups,turnGroupingPrompt} from './file-dialogue.js';
 import {defaultFileRecipe,defaultFileOutput,type FileRecipeContext,type FileDialogueCleanup} from './file-recipes.js';
-import {FUNASR_PINS,funasrIdentitySchema,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization} from './funasr-contract.js';
+import {FUNASR_PINS,funasrIdentitySchema,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization,type FunasrAudioQuality,type FunasrDiarizationResult} from './funasr-contract.js';
 import {FunasrWorkerFailure} from './funasr-client.js';
+import {parseCallRecordingFilename} from './call-recording-metadata.js';
 export {HttpTranscriptionProvider,type TranscriptionProvider} from './file-processors.js';
 
 import type {ConfigService} from './config-service.js';
@@ -57,11 +58,67 @@ const transcriptCoverage=(transcript:Transcript)=>transcript.extraction
   ?transcript.extraction.status==='ready'?'full':transcript.segments.length?'partial':'none'
   :transcript.coverage??'full';
 const parseSemanticGrouping=(transcript:Transcript,answer:string)=>applySemanticGroups(transcript,z.object({groups:z.array(z.array(z.number().int().nonnegative()).min(1)).max(200)}).strict().parse(JSON.parse(answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,''))).groups);
+/** Files above this byte threshold (~5+ min compressed audio) are routed to the
+ * long-audio lane so short recordings are never head-of-line blocked. */
+export const AUDIO_FAST_LANE_MAX_BYTES=5*1024*1024;
+export interface QueuedFileJobCandidate {
+  readonly captureId:string;
+  readonly state:string;
+  readonly mimeType?:string;
+  readonly sizeBytes:number;
+}
+export function selectDualLaneFileJobs(db:EvidenceStore['db'],nowMs=Date.now()):QueuedFileJobCandidate[]{
+  const fastRows=db.prepare(`SELECT j.capture_id,j.state,
+    COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
+    json_extract(v.manifest,'$.item.mimeType') AS mime_type
+    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
+    WHERE j.auto_eligible=1 AND (j.state='waiting' OR (j.state='succeeded' AND j.summary_state='waiting')) AND j.available_at<=?
+      AND NOT (COALESCE(json_extract(v.manifest,'$.item.mimeType'),'') LIKE 'audio/%'
+        AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>? AND j.state!='succeeded')
+    ORDER BY j.rowid LIMIT 80`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
+  const longRows=db.prepare(`SELECT j.capture_id,j.state,
+    COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
+    json_extract(v.manifest,'$.item.mimeType') AS mime_type
+    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
+    WHERE j.auto_eligible=1 AND j.state='waiting' AND j.available_at<=?
+      AND COALESCE(json_extract(v.manifest,'$.item.mimeType'),'') LIKE 'audio/%'
+      AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>?
+    ORDER BY j.rowid LIMIT 20`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
+  return [...fastRows,...longRows].map(job=>({
+    captureId:String(job.capture_id),state:String(job.state),sizeBytes:Number(job.size_bytes??0),mimeType:job.mime_type??undefined,
+  }));
+}
+/** Dual-lane job ordering: prioritizes non-audio & short audio (<=5 MB),
+ * interleaving 1 long audio every `longLaneQuota` fast-lane jobs to prevent starvation. */
+export function orderFileJobsDualLane<T extends QueuedFileJobCandidate>(
+  jobs:readonly T[],
+  options?:{longAudioBytes?:number;longLaneQuota?:number},
+):T[] {
+  const threshold=options?.longAudioBytes??AUDIO_FAST_LANE_MAX_BYTES;
+  const quota=Math.max(1,options?.longLaneQuota??4);
+  const fast:T[]=[],longAudio:T[]=[];
+  for(const job of jobs){
+    const isLongAudio=Boolean(job.mimeType?.startsWith('audio/')&&job.sizeBytes>threshold&&job.state!=='succeeded');
+    if(isLongAudio)longAudio.push(job);
+    else fast.push(job);
+  }
+  if(!longAudio.length)return fast;
+  if(!fast.length)return longAudio;
+  const ordered:T[]=[];
+  let fi=0,li=0;
+  while(fi<fast.length||li<longAudio.length){
+    for(let count=0;count<quota&&fi<fast.length;count++)ordered.push(fast[fi++]);
+    if(li<longAudio.length)ordered.push(longAudio[li++]);
+  }
+  return ordered;
+}
+export type FileRefinementOutput={transcript:Transcript;unrefinedTranscript:Transcript;edits:{segmentIndex:number;from:string;to:string;reason:string}[];gateDecision:string;auxiliaryEngine?:string;provenance?:Record<string,unknown>};
 export type FileAnalysisOptions={responseMode?:QueryInput['responseMode']};
 export type FileAnalysis=(records:ContextRecord[],prompt:string,settings:FileProcessingSettings&{analysisModel?:ProcessingService;modelSnapshot?:ModelSettings;modelIdentity?:ModelAgentIdentity},signal?:AbortSignal,host?:{operationId:string;jobId:string;requestId:string},validateOutput?:QueryInput['validateOutput'],options?:FileAnalysisOptions)=>Promise<{answer:string;citations:{id:string}[]}>;
 export type SummarizeFiles=(records:ContextRecord[],signal?:AbortSignal)=>Promise<{answer:string;citations:{id:string}[]}>;
 export class FileProcessing {
   imageControl?:{owns(id:string):boolean;settings():import('./image-processing.js').ImageSettings;prepare():string[];tick():Promise<void>;retry(id:string,recompute?:boolean,confirmUnknown?:boolean):{queued:boolean};cancel(id:string):{state:string};cancellation(id:string):{canCancel:boolean;wait:'running'|'unknown'|null};configurationChanged?():void;mediaCallCurrent?:(call:MediaExecutionCall)=>boolean};
+  onHotwordCaptured?:(entry:{term:string;alias?:string})=>void;
   private saved:Saved;private readonly media:MediaRuntimeSettings;readonly engine:ExecutionEngine;private owned:boolean;private execution=new AsyncLocalStorage<{step:ExecutionStep;signal:AbortSignal}>();private abort=new AbortController();private stopping=false;
   private activeProcessorCalls=new Set<string>();private manualCancellation=false;
   private processorWaitMap=new Map<string,{resource_key:string;capture_id:string;token:string;state:'running'|'unknown'}>();
@@ -76,7 +133,7 @@ export class FileProcessing {
   private reconciledEpoch?:string;private configurationEpoch?:string;private configurationCache=new Map<string,{fingerprint:string;receipt:Record<string,unknown>}>();
   readonly runtime:FileProcessorRuntime;
   private unregister:Array<()=>Promise<void>>=[];
-  constructor(scope:HostScope,readonly files:FileStore,provider?:TranscriptionProvider,private summarize?:SummarizeFiles,private options:{modelAuthority?:ModelProcessingAuthority;executor?:ExecutionEngine;contextProcessors?:import('./processing-runtime.js').ContextProcessorRegistry;plugins?:Plugin[];modules?:string[];builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup;analyze?:FileAnalysis;analysisSnapshot?:(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};analysisRevision?:()=>number;diagnostics?:ServerDiagnostics;mediaAssets?:MediaAssets;mediaPreparation?:Pick<MediaPreparation,'preparing'>;media?:Partial<MediaRuntimeSettings>;configService?:ConfigService;configuration?:ProcessingConfiguration;contextForEvidence?:(record:CaptureRecord)=>AttributionContext}={}){
+  constructor(scope:HostScope,readonly files:FileStore,provider?:TranscriptionProvider,private summarize?:SummarizeFiles,private options:{modelAuthority?:ModelProcessingAuthority;executor?:ExecutionEngine;contextProcessors?:import('./processing-runtime.js').ContextProcessorRegistry;plugins?:Plugin[];modules?:string[];builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup;analyze?:FileAnalysis;analysisSnapshot?:(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};analysisRevision?:()=>number;diagnostics?:ServerDiagnostics;mediaAssets?:MediaAssets;mediaPreparation?:Pick<MediaPreparation,'preparing'>;media?:Partial<MediaRuntimeSettings>;configService?:ConfigService;configuration?:ProcessingConfiguration;contextForEvidence?:(record:CaptureRecord)=>AttributionContext;hotwordsForFile?:(file:{id:string;title:string;mimeType:string;sourceId:string})=>readonly string[];onDiarizationCommitted?:(event:{captureId:string;artifactId:string;title:string;sourceId:string;diarization:FunasrDiarizationResult;dialogueArtifactId?:string})=>void;refineTranscript?:(context:{captureId:string;artifactId:string;title:string;sourceId:string;transcript:Transcript;audioQuality?:FunasrAudioQuality;signal:AbortSignal;settings:FileProcessingSettings;analyze?:FileAnalysis;readOriginal:()=>AsyncIterable<Buffer>;mimeType:string;sizeBytes:number})=>Promise<FileRefinementOutput|null>}={}){
     this.media=mediaRuntimeSettings(options.media);
     installSchemaPlan(files.store.db,[fileProcessingMediaIntentsSchemaInstallation]);
     this.processorAdmission=new ProcessorAdmission(files.store);
@@ -699,7 +756,14 @@ export class FileProcessing {
       const applied:AppliedFilePolicy=row?.policy_json?JSON.parse(String(row.policy_json)):selectFilePolicy(this.saved.policy,file.source_id,manifest.item.mimeType??'application/octet-stream',this.saved.revision);
       if(applied.profile.processorId==='archive')return true;
       const settings=effectiveFileSettings(applied,this.policy(),this.saved.settings,this.runtime.registry);
-      return this.runtime.registry.get(applied.profile.processorId).allowSummary===false||!settings.summarize;
+      if(this.runtime.registry.get(applied.profile.processorId).allowSummary===false||!settings.summarize)return true;
+      const transcriptRow=this.files.store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('transcript','dialogue') ORDER BY rowid DESC LIMIT 1").get(id) as {json:string}|undefined;
+      if(transcriptRow){
+        const parsed=JSON.parse(transcriptRow.json) as {audioQuality?:FunasrAudioQuality;segments?:number;transcript?:{segments?:unknown[]}};
+        const count=parsed.transcript?.segments?.length??parsed.segments;
+        if(count===0&&(parsed.audioQuality?.classification==='digital_silence'||parsed.audioQuality?.classification==='no_valid_speech'))return true;
+      }
+      return false;
     }catch{return false;}
   }
   /** Correct current membership only; never reset attempts or execute old work. */
@@ -752,8 +816,8 @@ export class FileProcessing {
     // A confirmed response can release a newer configuration that waited behind it.
     // Unknown calls retain their row, and user-cancelled jobs never match this transition.
     for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE error IN ('processor_still_running','processor_response_unknown') AND (state='blocked' OR summary_state='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length)this.files.store.db.prepare("UPDATE file_jobs SET state=CASE WHEN state='blocked' THEN 'waiting' ELSE state END,summary_state=CASE WHEN summary_state='blocked' THEN 'waiting' ELSE summary_state END,error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
-    const jobs=this.files.store.db.prepare("SELECT capture_id,state FROM file_jobs WHERE auto_eligible=1 AND (state='waiting' OR (state='succeeded' AND summary_state='waiting')) AND available_at<=? ORDER BY rowid LIMIT 100").all(Date.now());
-    return jobs.filter(job=>!this.imageControl?.owns(String(job.capture_id))).map(job=>this.enqueue(String(job.capture_id),job.state==='succeeded'?'summary':'pipeline')).filter((id):id is string=>Boolean(id));
+    const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>!this.imageControl?.owns(job.captureId)));
+    return ordered.map(job=>this.enqueue(job.captureId,job.state==='succeeded'?'summary':'pipeline')).filter((id):id is string=>Boolean(id));
   }
   async tick(){await this.runtime.ready;if(this.stopping||this.closing)return;const revision=this.saved.revision,first=this.prepare();await this.imageControl?.tick();if(this.stopping||this.closing||revision!==this.saved.revision)return;await this.engine.drain([...new Set([...first,...this.prepare()])]);if(this.stopping||this.closing||revision!==this.saved.revision)return;const summaries=first.flatMap(id=>{const step=this.engine.get(id);return step?this.engine.list({operationId:step.operationId,kind:'files.summary',limit:100}).items.map(s=>s.id):[];});await this.engine.drain([...this.prepare(),...summaries]);}
   private exists(id:string,revision:string,phase:'pipeline'|'summary'='pipeline'){
@@ -777,7 +841,7 @@ export class FileProcessing {
       writeFileTranscriptChunks(this.files.store,id,artifactId,transcript,{kind});
       // This is a projection over the current head. It never claims semantic
       // coverage and does not change a superseded file's directory entry.
-      if(['text','image-text','transcript','dialogue','corrected-dialogue'].includes(kind)){
+      if(['text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue'].includes(kind)){
         const coverage=!transcript.segments.length?'catalog':transcript.extraction?transcript.extraction.status==='ready'?'full':'lightweight':transcript.coverage&&transcript.coverage!=='full'?'lightweight':'full';
         const now=new Date().toISOString();
         db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
@@ -909,7 +973,9 @@ export class FileProcessing {
     if(applied)db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(applied),id);
     const outputType=this.runtime.outputs.get(defaultFileOutput(processor));
     const decodeOutput=(value:unknown)=>{const payload=outputType.parse(value);return {payload,transcript:transcriptSchema.parse(outputType.project(payload)),kind:outputType.kind};};
-    const input:ProcessorInput={parameters,file:{id,title:file.item.title,mimeType:mime,sizeBytes:file.sizeBytes,sha256:file.sha256},settingsFingerprint:processorSettingsFingerprint(processor,effective,parameters),settings:effective,signal,maxAudioMs:Math.max(1,budget),readOriginal:()=>this.guardedOriginal(id,signal,()=>this.assertOpen())};
+    const hotwords=mime.startsWith('audio/')?this.options.hotwordsForFile?.({id,title:file.item.title,mimeType:mime,sourceId:file.sourceId}):undefined;
+    const callMetadata=mime.startsWith('audio/')?parseCallRecordingFilename(file.item.title):undefined;
+    const input:ProcessorInput={parameters,file:{id,title:file.item.title,mimeType:mime,sizeBytes:file.sizeBytes,sha256:file.sha256},settingsFingerprint:processorSettingsFingerprint(processor,effective,parameters),settings:effective,signal,maxAudioMs:Math.max(1,budget),...(hotwords?.length?{hotwords}:{}),readOriginal:()=>this.guardedOriginal(id,signal,()=>this.assertOpen())};
     const started=performance.now();this.log('file.started',id,{operation:'file_process',attempt:job.attempts+1,bytes:file.sizeBytes});
     try{
       const outputArtifact=await this.runtime.recipes.run(defaultFileRecipe(processor),{semanticTurns:settings.semanticTurns,deduplicate:parameters.deduplicate!==false},(stage,dependencies)=>{
@@ -932,8 +998,15 @@ export class FileProcessing {
                 if(mime.startsWith('audio/')&&transcript.durationMs>budget)throw new StoreError('Audio budget exceeded',413);
                 db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=?').run(id);
                 db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE kind='file_review' AND item_id=?").run(id);
+                let audioQuality:FunasrAudioQuality|undefined;
+                if(processor.output?.id===funasrTranscriptOutput.id){
+                  try{
+                    const parsed=parseFunasrResponse(value);
+                    if(parsed.status==='succeeded'&&parsed.operation==='recognize')audioQuality=parseFunasrArchive(parsed.checkpoint).audioQuality;
+                  }catch{/* Optional audioQuality metadata never blocks saving a valid checkpoint. */}
+                }
                 return this.saveArtifact(id,processor.output?decoded.kind:mime.startsWith('audio/')?'transcript':mime.startsWith('image/')?'image-text':'text',
-                  {transcript,output:{type:defaultFileOutput(processor),...(processor.output?{payload:decoded.payload}:{})},durationMs:transcript.durationMs,segments:transcript.segments.length,complete:coverage==='full',coverage,processor:processor.id,processorVersion:processor.version,uncorrected:true,snapshot:file.item.layer==='snapshot'},revision,transcript);
+                  {transcript,output:{type:defaultFileOutput(processor),...(processor.output?{payload:decoded.payload}:{})},durationMs:transcript.durationMs,segments:transcript.segments.length,complete:coverage==='full',coverage,processor:processor.id,processorVersion:processor.version,uncorrected:true,snapshot:file.item.layer==='snapshot',...(audioQuality?{audioQuality}:{}),...(callMetadata?.isCallRecording?{callMetadata}:{})},revision,transcript);
               },processor.reuseByContent===true&&job.reuse_allowed!==0);
             if(operation==='diarize'){
               const extractId=read('extract'),raw=this.transcript(extractId),diarizer=this.runtime.registry.get(settings.diarizationProcessor);
@@ -950,10 +1023,13 @@ export class FileProcessing {
                   if(Math.abs(data.durationMs-raw.durationMs)>2000)throw new StoreError('Diarization duration does not match the original',502);
                   if(data.expectedSpeakers!==settings.speakerCount)throw new StoreError('Diarization speaker-count constraint was ignored',502);
                   if(settings.speakerMin!==null&&(data.declaredRange?.min!==settings.speakerMin||data.declaredRange?.max!==settings.speakerMax))throw new StoreError('Diarization range was ignored',502);
-                  db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind IN ('dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
+                  db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
                   db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE kind='file_review' AND item_id=? AND content_text='proposed'").run(id);
                   const artifactId=this.saveArtifact(id,'diarization',{...data,samples:data.samples.map(({wavBase64,...sample})=>sample),complete:true,...(response?{output:{type:{id:funasrDialogueOutput.id,version:funasrDialogueOutput.version},payload:response},inputArtifacts:[extractId]}:{})},revision);
                   for(const sample of data.samples){const bytes=Buffer.from(sample.wavBase64,'base64');if(bytes.length>768*1024||bytes.subarray(0,4).toString()!=='RIFF'||bytes.subarray(8,12).toString()!=='WAVE')throw new StoreError('Invalid speaker sample',502);this.files.saveAsset(artifactId,`speaker_samples/${sample.speaker}.wav`,'audio/wav',bytes);}
+                  if(response?.status==='succeeded'&&response.operation==='diarize'&&this.options.onDiarizationCommitted){
+                    try{this.options.onDiarizationCommitted({captureId:id,artifactId,title:file.item.title,sourceId:file.sourceId,diarization:response.diarization});}catch{/* Optional voiceprint hook never blocks core diarization. */}
+                  }
                   return artifactId;
                 });
             }
@@ -995,6 +1071,37 @@ export class FileProcessing {
           db.prepare("UPDATE file_artifacts SET current=CASE WHEN id=? THEN 1 ELSE 0 END WHERE capture_id=? AND kind='dialogue'").run(outputArtifact,id);this.invalidate(id);
           if(own)db.exec('COMMIT');
         }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+      }
+      // Optional post-dialogue automatic refinement (mote.refined-dialogue@1).
+      // Never overwrites raw ASR or existing user manual edits (`corrected-dialogue`).
+      if(mime.startsWith('audio/')&&this.options.refineTranscript&&!db.prepare("SELECT 1 FROM file_artifacts WHERE capture_id=? AND kind='corrected-dialogue' AND current=1").get(id)){
+        const currentArtifact=this.artifact(outputArtifact) as {transcript?:Transcript;audioQuality?:FunasrAudioQuality};
+        if(currentArtifact.transcript?.segments.length){
+          const extractQuality=(db.prepare("SELECT json_extract(json,'$.audioQuality') AS q FROM file_artifacts WHERE capture_id=? AND kind='transcript' AND current=1 ORDER BY rowid DESC LIMIT 1").get(id) as {q:string|null}|undefined)?.q;
+          const audioQuality=extractQuality?JSON.parse(extractQuality) as FunasrAudioQuality:undefined;
+          try{
+            const refined=await this.options.refineTranscript({
+              captureId:id,artifactId:outputArtifact,title:file.item.title,sourceId:file.sourceId,
+              transcript:currentArtifact.transcript,audioQuality,signal,settings:effective,
+              analyze:this.options.analyze,readOriginal:()=>this.guardedOriginal(id,signal,()=>this.assertOpen()),
+              mimeType:mime,sizeBytes:file.sizeBytes,
+            });
+            if(refined&&this.exists(id,revision)&&!db.prepare("SELECT 1 FROM file_artifacts WHERE capture_id=? AND kind='corrected-dialogue' AND current=1").get(id)){
+              this.saveArtifact(id,'refined-dialogue',{
+                transcript:refined.transcript,unrefinedTranscript:refined.unrefinedTranscript,
+                edits:refined.edits,gateDecision:refined.gateDecision,
+                ...(refined.auxiliaryEngine?{auxiliaryEngine:refined.auxiliaryEngine}:{}),
+                ...(refined.provenance?{provenance:refined.provenance}:{}),
+                output:{type:{id:'mote.refined-dialogue',version:'1'},payload:refined},
+                complete:true,inputArtifacts:[outputArtifact],snapshot:file.item.layer==='snapshot',
+              },revision,refined.transcript);
+            }
+          }catch(refineError){
+            if(signal.aborted)throw refineError;
+            // Auto-refinement failures degrade silently to unrefined dialogue.
+            this.log('file.step.failed',id,{operation:'refine' as Operation,category:'refinement_skipped'},'warn');
+          }
+        }
       }
       if(file.item.layer==='snapshot'){
         const transcript=this.transcript(outputArtifact);

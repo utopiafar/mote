@@ -26,7 +26,7 @@ export function invalidateRetiredFileEvidence(store:Store,captureId:string){
   SELECT p.value,m.id FROM memories m,json_each(m.json,'$.relatedMemoryIds') p
  ), descendants(kind,id) AS (
   SELECT 'file_chunk',c.id FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND (
-   a.current=0 OR EXISTS(SELECT 1 FROM file_artifacts p WHERE p.capture_id=a.capture_id AND p.current=1 AND ((p.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (p.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
+   a.current=0 OR EXISTS(SELECT 1 FROM file_artifacts p WHERE p.capture_id=a.capture_id AND p.current=1 AND ((p.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (p.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue')) OR (p.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
   )
   ${materials?`UNION SELECT 'material_evidence',e.anchor_id FROM descendants d JOIN material_evidence_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}`:''}
   UNION SELECT 'memory',e.memory_id FROM descendants d JOIN memory_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}

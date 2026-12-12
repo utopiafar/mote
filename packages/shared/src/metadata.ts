@@ -119,6 +119,7 @@ export const sourceMetadataSchema = z.object({
   file: z.object({
     sizeBytes: bytes.optional(), createdAt: timestamp.optional(), accessedAt: timestamp.optional(),
     metadataChangedAt: timestamp.optional(), deletionObservedAt: timestamp.optional(),
+    deviceTimeZone: z.string().min(1).max(100).optional(),
   }).strict().optional(),
   provider: z.object({ createdAt: timestamp.optional(), updatedAt: timestamp.optional() }).strict().optional(),
 }).strict();

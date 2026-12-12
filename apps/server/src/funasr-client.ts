@@ -71,7 +71,11 @@ export async function runFunasr(input:ProcessorInput,operation:FunasrRequest['op
   }
   const speakers=input.settings.speakerCount!==null?{mode:'exact',count:input.settings.speakerCount}:
     input.settings.speakerMin!==null?{mode:'range',min:input.settings.speakerMin,max:input.settings.speakerMax}:{mode:'unknown'};
+  const hotwords=operation==='recognize'&&input.hotwords?.length
+    ?[...new Set(input.hotwords.map(item=>item.trim()).filter(item=>item.length>0&&Buffer.byteLength(item)<=FUNASR_LIMITS.hotwordBytes))].slice(0,FUNASR_LIMITS.hotwords)
+    :undefined;
   const request=parseFunasrRequest({protocol:FUNASR_PROTOCOL,operation,audioSha256,maxAudioMs:input.maxAudioMs,identity:pinned,
+    ...(hotwords?.length?{hotwords}:{}),
     ...(operation==='diarize'?{checkpoint:input.recognition,speakers}:{})});
   const boundary='mote-funasr-'+randomUUID(),json=Buffer.from(JSON.stringify(request)),
     start=Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${FUNASR_HTTP.requestPart}"\r\nContent-Type: application/json\r\n\r\n`),json,

@@ -113,7 +113,9 @@ def run_audio(request, original, dialogue_directory, *, backend, threads, timeou
         if os.environ.get('HF_HUB_OFFLINE') != '1' or os.environ.get('MODELSCOPE_OFFLINE') != '1':
             raise EngineError('inference_failed')
         (ROOT/'offline-env-ok').touch()
-        sys.stderr.write('Generated worker diagnostic line\n')
+        print('Generated stdout noise')
+        sys.stderr.write('Generated stderr diagnostic\n')
+        sys.stderr.flush()
     while (ROOT/'hold-run').exists() or mode == 'ffmpeg':
         time.sleep(.01)
     if (ROOT/'delay').exists():
@@ -408,13 +410,15 @@ class TranscriptionHTTP(unittest.TestCase):
         executable.symlink_to(shutil.which('ffmpeg'))
         self.response(f.post(request, audio), request)
 
-    def test_inference_child_sets_offline_env_and_strips_http_token(self):
+    def test_inference_child_sets_offline_env_strips_token_and_keeps_stderr(self):
         f = self.fixture()
         request, audio = f.request()
         (f.root/'mode').write_text('network-check')
         self.response(f.post(request, audio), request)
         self.assertTrue((f.root/'offline-env-ok').exists())
-        self.assertIn('Generated worker diagnostic line', (f.root/'worker.log').read_text())
+        log = (f.root/'worker.log').read_text()
+        self.assertNotIn('Generated stdout noise', log)
+        self.assertIn('Generated stderr diagnostic', log)
 
     def test_multipart_preserves_boundary_prefix_bytes_and_bounds_json_before_decoding(self):
         f = self.fixture()
@@ -566,7 +570,7 @@ const provider={async transcribe(call){
 }};
 const owner=createTestScope();
 const processing=new FileProcessing(owner.scope,files,provider,undefined,{media:{asrEndpoint:input.url,workerToken:input.token}});
-const until=async(check,label)=>{const deadline=Date.now()+10000;while(!await check()){assert.ok(Date.now()<deadline,label+' '+JSON.stringify(store.db.prepare('SELECT kind,state,error FROM execution_steps').all()));await delay(10);}};
+const until=async(check,label)=>{const deadline=Date.now()+10000;while(!await check()){assert.ok(Date.now()<deadline,label+' '+JSON.stringify(store.db.prepare('SELECT kind,state,error FROM jobs').all()));await delay(10);}};
 try{
  await processing.runtime.ready;
  // Select the supplied generated transport adapter explicitly. The default
@@ -579,10 +583,10 @@ try{
  const upload=files.begin(manifest,()=>{});files.part(upload.uploadId,0,bytes,()=>{});const {id}=await files.commit(upload.uploadId,()=>{});
  if(input.rejection){
   await processing.tick();
-  const step=store.db.prepare("SELECT state,attempts FROM file_steps WHERE capture_id=? AND step='extract'").get(id);
+  const step=store.db.prepare("SELECT content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM item_artifacts WHERE kind='file_step' AND id=?").get(`fstp:${id}:extract`);
   assert.equal(issued,1);assert.equal(step.attempts,0,'an explicit unstarted worker response refunds recognition failure budget');
   assert.notEqual(step.state,'failed');assert.equal(files.detail(id).artifacts.length,0);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM media_execution_calls').get().n,0,'no ambiguous issued call remains after explicit unstarted rejection');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='media_execution_call'").get().n,0,'no ambiguous issued call remains after explicit unstarted rejection');
  }else{
  const original=JSON.stringify(files.version(id)),running=processing.tick();
  await until(()=>readFile(join(input.workerRoot,'entered')).then(()=>true,()=>false),'real worker entered inference');

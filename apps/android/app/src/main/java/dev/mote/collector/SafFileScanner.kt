@@ -3,6 +3,7 @@ package dev.mote.collector
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.util.TimeZone
 
 /** Provider IDs and locators are opaque; no filesystem inode or content hash is an identity. */
 internal data class SafDocument(val id: String, val uri: String, val name: String, val mime: String,
@@ -12,7 +13,9 @@ internal data class SafDocument(val id: String, val uri: String, val name: Strin
         .put("title", name.take(2000)).put("kind", "file")
         .put("layer", if (source.retention == "archive") "original" else if (source.retention == "snapshot") "snapshot" else "reference")
         .put("text", "").put("mimeType", mime.take(200)).put("observedAt", Instant.now().toString()).apply {
-            size?.takeIf { it >= 0 }?.let { put("metadata", JSONObject().put("version", 1).put("file", JSONObject().put("sizeBytes", it))) }
+            val fileMeta = JSONObject().put("deviceTimeZone", TimeZone.getDefault().id)
+            size?.takeIf { it >= 0 }?.let { fileMeta.put("sizeBytes", it) }
+            put("metadata", JSONObject().put("version", 1).put("file", fileMeta))
             modified?.takeIf { it > 0 }?.let { put("modifiedAt", Instant.ofEpochMilli(it).toString()) }
         }
 }
