@@ -3,7 +3,6 @@ import {StoreError} from './evidence-store.js';
 import type {FileStore} from './files.js';
 import type {ArchivedFileStore} from './archived-files.js';
 import {FileRawReader,fileOriginalRawRef,archivedOriginalRawRef} from './file-raw-reader.js';
-import {MAX_RAW_READ_BYTES} from './raw-reader.js';
 import sharp from 'sharp';
 import {createHash} from 'node:crypto';
 import {ContextToolError} from '@mote/agent';
@@ -51,13 +50,9 @@ export async function readEvidenceImage(store:Store,files:FileStore|undefined,ar
     mayReadArchivedFile:id=>id===input.attachmentId&&attached(id)&&permitted(),
     mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false,
   });
-  const parts:Buffer[]=[];
-  for(let offset=0;offset<sizeBytes;){
-    const page=await reader.read(ref,{offset,length:Math.min(MAX_RAW_READ_BYTES,sizeBytes-offset)});
-    if(page.status!=='available'||page.totalBytes!==sizeBytes||page.mediaType!==mimeType||!page.bytes.length)throw denied();
-    parts.push(Buffer.from(page.bytes));offset+=page.bytes.length;
-  }
-  const value=await imageOutput(Buffer.concat(parts),mimeType,input,()=>permitted()&&(input.attachmentId===undefined||attached(input.attachmentId)));
+  const full=await reader.readFull(ref,MAX_IMAGE_BYTES);
+  if(full.status!=='available'||full.totalBytes!==sizeBytes||full.mediaType!==mimeType||full.bytes.length!==sizeBytes)throw denied();
+  const value=await imageOutput(Buffer.from(full.bytes),mimeType,input,()=>permitted()&&(input.attachmentId===undefined||attached(input.attachmentId)));
   if(!permitted()||input.attachmentId!==undefined&&!attached(input.attachmentId))throw denied();
   return value;
 }

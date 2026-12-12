@@ -9,6 +9,7 @@ import {combineSourceContextDependencies,sourceContextDependenciesCurrent,assert
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import type {AssertTaskCurrent} from './task-records.js';
+import {schemaObjectsExist} from './schema-installation.js';
 import {TodoStore} from './todos.js';
 
 const uuid=z.string().uuid();
@@ -47,7 +48,17 @@ type EventRow={seq:number;event_id:string;commitment_id:string;target_event_id:s
  * authorization check. Owner corrections target a particular assertion, so a
  * later, independently evidenced progress event can still advance the state. */
 export class AssistantCommitments {
+ private todos?:TodoStore;
+ private matters?:AssistantMatters;
  constructor(private readonly store:Store,private readonly reader:EvidenceReader,private readonly now=()=>new Date().toISOString()){}
+ private todoStore():TodoStore{
+  if(!this.todos||!schemaObjectsExist(this.store.db,[{type:'table',name:'todos'}]))this.todos=new TodoStore(this.store);
+  return this.todos;
+ }
+ private matterStore():AssistantMatters{
+  if(!this.matters||!schemaObjectsExist(this.store.db,[{type:'table',name:'assistant_matters'}]))this.matters=new AssistantMatters(this.store);
+  return this.matters;
+ }
  private transaction<T>(fn:()=>T):T{
   this.store.db.exec('SAVEPOINT assistant_commitments_write');
   try{const result=fn();this.store.db.exec('RELEASE assistant_commitments_write');return result;}
@@ -108,7 +119,7 @@ export class AssistantCommitments {
   }
   if(value.todoId){
    let todo:ReturnType<TodoStore['get']>;
-   try{todo=new TodoStore(this.store).get(value.todoId);}catch{throw new StoreError('Linked Todo is unavailable',409);}
+   try{todo=this.todoStore().get(value.todoId);}catch{throw new StoreError('Linked Todo is unavailable',409);}
    if(!todo.evidenceIds.length&&(scope.kind==='selection'||scope.evidenceIds!==undefined||scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined))
     throw new StoreError('Linked Todo is outside the selected scope',409);
    ids.push(...todo.evidenceIds);
@@ -120,7 +131,7 @@ export class AssistantCommitments {
    const required=taskEvidenceIds(this.store,{version:1,complete:true,ids:this.referenceIds(value,scope)});
    if(required.some(id=>!ids.includes(id)))return false;
    if(value.matterId){
-    const matter=new AssistantMatters(this.store).get(value.matterId);
+    const matter=this.matterStore().get(value.matterId);
     if(!this.valid(ids,matter.scope,historicalIds))return false;
    }
    return true;

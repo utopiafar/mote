@@ -139,7 +139,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
     try{
       let bytes:Buffer;
       try{bytes=await thumbnails.get(cacheKey,async()=>renderCaptureThumbnail(store.image(record.id).bytes,format),controller.signal,()=>store.hasRetainedBlob(record.blobHash!));}
-      finally{ownImage(req);} // Re-check access and retention after asynchronous image processing.
+      finally{if(!controller.signal.aborted)ownImage(req);} // Re-check access and retention after asynchronous image processing for live requesters.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });

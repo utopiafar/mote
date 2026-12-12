@@ -197,7 +197,7 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
     sweep(){if(!files||phase==='created'||phase==='disposed')throw unavailable();files.sweep();},
     assemblyForRoutes(){
       if(!files||!evidence||!attachments||!reader||!playback||phase!=='prepared'&&phase!=='active')throw unavailable();
-      return Object.freeze({files,evidence,attachments,originalRead:Object.freeze({read:reader.read.bind(reader)}),playback,sweep:()=>files!.sweep()});
+      return Object.freeze({files,evidence,attachments,originalRead:Object.freeze({read:reader.read.bind(reader),readFull:reader.readFull.bind(reader)}),playback,sweep:()=>files!.sweep()});
     },
     routes,
   });

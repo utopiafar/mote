@@ -3,6 +3,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {matterTemplateSchema,queryScopeSchema,type OperationState,type QueryScope} from '@mote/shared';
 import {z} from 'zod';
 import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {schemaObjectsExist} from './schema-installation.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 
 /** Owner-authored assistant matters. A matter stores a goal, the scope the
@@ -96,12 +97,19 @@ export function matterScopeContains(scope:QueryScope,evidence:MatterEvidenceView
 }
 
 export function installAssistantMatters(store:Store){
-  store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_matters(
-    id TEXT PRIMARY KEY,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT,
-    state TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,json TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS assistant_matters_page ON assistant_matters(created_at DESC,id DESC);
-    CREATE INDEX IF NOT EXISTS assistant_matters_state ON assistant_matters(state,created_at DESC,id DESC);
-    CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);`);
+  if(!schemaObjectsExist(store.db,[
+    {type:'table',name:'assistant_matters'},
+    {type:'index',name:'assistant_matters_page'},
+    {type:'index',name:'assistant_matters_state'},
+    {type:'index',name:'assistant_matters_revision'},
+  ])){
+    store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_matters(
+      id TEXT PRIMARY KEY,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,archived_at TEXT,
+      state TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS assistant_matters_page ON assistant_matters(created_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS assistant_matters_state ON assistant_matters(state,created_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS assistant_matters_revision ON assistant_matters(revision);`);
+  }
   store.registerStorage('assistant-matters',{
     assistant_matters:'length(CAST(id AS BLOB))+length(CAST(request_id AS BLOB))+length(CAST(request_hash AS BLOB))+coalesce(length(CAST(json AS BLOB)),0)+256',
   });

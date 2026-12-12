@@ -118,7 +118,7 @@ export interface MaterialPublication {
   /** The provider's fixed authorization verifier checks the grant/fence within atomic publication. */
   publish(draft: Parameters<MaterialStore['publish']>[0], options: Parameters<MaterialStore['publish']>[1], authority: CommitAuthority): ReturnType<MaterialStore['publish']>;
 }
-export type FileOriginalRead = Pick<FileRawReader, 'read'>;
+export type FileOriginalRead = Pick<FileRawReader, 'read' | 'readFull'>;
 export type ExecutionSubmission = Pick<ExecutionEngine, 'enqueue' | 'get' | 'drain'>;
 /** Handler ownership is granted to providers, independently of ordinary enqueue consumers. */
 export type ExecutionHandlers = Pick<ExecutionEngine, 'register'>;

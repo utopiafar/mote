@@ -31,19 +31,27 @@ export class StorageLedger {
   }
   register(plugin:string,meters:StorageMeters){this.registerAll({[plugin]:meters});}
   registerAll(groups:Readonly<Record<string,StorageMeters>>){
+    let changed=false;
     for(const [plugin,meters] of Object.entries(groups)){
       if(typeof plugin!=='string'||!plugin.trim())throw Error('Storage meter plugin is required');
       for(const [name,expression] of Object.entries(meters)){
         if(!identifier.test(name)||typeof expression!=='string'||!expression.trim())throw Error('Invalid storage meter');
-        this.meters.set(name,{plugin,expression});
+        const prior=this.meters.get(name);
+        if(!prior||prior.plugin!==plugin||prior.expression!==expression){
+          this.meters.set(name,{plugin,expression});
+          changed=true;
+        }
       }
     }
-    this.cachedVersion='';
+    if(changed)this.cachedVersion='';
   }
   tableBytes(name:string):number{
     if(!identifier.test(name))return 0;
     const entry=this.meters.get(name);
     if(!entry)return 0;
+    if(!this.db.isTransaction&&this.cachedVersion&&this.cachedTotals.has(name)&&this.versionKey()===this.cachedVersion){
+      return this.cachedTotals.get(name)??0;
+    }
     if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))return 0;
     try{return Number((this.db.prepare(`SELECT COALESCE(SUM(${entry.expression}),0) AS n FROM "${name}"`).get() as {n:number}).n);}
     catch{return 0;}

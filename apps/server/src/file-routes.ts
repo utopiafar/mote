@@ -5,7 +5,7 @@ import {navigationScopeSchema} from './context-navigation.js';
 import type {ServerDiagnostics,Operation} from './diagnostics.js';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import {FILE_PART_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema} from '@mote/shared';
+import {FILE_PART_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,type FileRevision} from '@mote/shared';
 import {FileStore} from './files.js';
 import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,appendVaryHeader,createFileThumbnails,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 import {join} from 'node:path';
@@ -38,13 +38,14 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   const id=(req:FastifyRequest)=>(req.params as {id:string}).id;
   const check=(req:FastifyRequest)=>(sourceId:string)=>authorize(req,sourceId);
   const fileId=(req:FastifyRequest)=>z.string().uuid().parse(id(req));
-  const file=(req:FastifyRequest)=>{
+  const fileAccess=(req:FastifyRequest)=>{
     const id=fileId(req),v=files.version(id);authorize(req,v.source_id);
     if(!files.readableHistoricalFile(id))throw new StoreError('File not found',404);
     const scope=navigationScopeSchema.strip().parse(req.query),ref=formatEvidenceRef('capture',id);
     if(!(files.readableFile(id)===id?reader.evidence([ref],scope):reader.archivedEvidence([ref],scope)).length)throw new StoreError('File not found',404);
-    return files.detail(id);
+    return {id,version:v,hasOriginal:!!v.object_hash};
   };
+  const file=(req:FastifyRequest)=>files.detail(fileAccess(req).id);
   app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:FILE_PART_BYTES},(_req,body,done)=>done(null,body));
   app.get('/api/file-sync/v1/capabilities',async()=>files.capabilities());
   app.get('/api/file-sync/v1/head',async req=>{const q=z.object({sourceId:z.string().min(1).max(128),externalId:z.string().min(1).max(1000)}).strict().parse(req.query);authorize(req,q.sourceId);return files.syncHead(q.sourceId,q.externalId);});
@@ -62,28 +63,31 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   });
   app.put('/api/file-sync/v1/revisions',{bodyLimit:1024*1024},async req=>measure('file_revision',()=>ingress.fileRevision(req.body,check(req))));
   app.get('/api/files',async req=>{const q=z.object({...navigationScopeSchema.shape,mimePrefix:z.enum(['audio/','text/','image/']).optional(),query:z.string().max(2000).optional(),cursor:z.string().max(1024).optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(req.query);if(q.sourceId)authorize(req,q.sourceId);const bound=device(req);if(bound&&q.deviceId&&q.deviceId!==bound)throw new StoreError('File not found',404);return files.list({...q,...(bound?{deviceId:bound}:{})});});
-  app.get('/api/files/:id',async req=>({...file(req),processingPolicy:processing.explain(fileId(req)),cancellation:processing.cancellation(fileId(req))}));
-  app.get('/api/files/:id/view',async req=>{navigationScopeSchema.parse(req.query);file(req);return files.fileView(fileId(req));});
-  app.get('/api/files/:id/chunks',async req=>{file(req);const q=z.object({...navigationScopeSchema.shape,offset:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);const items=files.chunks(fileId(req),q.offset);return {items,nextOffset:items.length===100?q.offset+100:null};});
+  app.get('/api/files/:id',async req=>{const detail=file(req);return {...detail,processingPolicy:processing.explain(detail.captureId,{sourceId:detail.sourceId,mimeType:detail.item.mimeType,hasOriginal:detail.hasOriginal}),cancellation:processing.cancellation(detail.captureId)};});
+  app.get('/api/files/:id/view',async req=>{navigationScopeSchema.parse(req.query);const {id:currentId}=fileAccess(req);return files.fileView(currentId);});
+  app.get('/api/files/:id/chunks',async req=>{const {id:currentId}=fileAccess(req);const q=z.object({...navigationScopeSchema.shape,offset:z.coerce.number().int().min(0).default(0)}).strict().parse(req.query);const items=files.chunks(currentId,q.offset);return {items,nextOffset:items.length===100?q.offset+100:null};});
   app.post('/api/files/:id/playback',async(req,reply)=>{
-    const id=fileId(req);file(req);
-    const sourceId=files.version(id).source_id,issued=grants.issue(id,sourceId,()=>authorize(req,sourceId));
-    reply.header('Set-Cookie',`${cookieName(id)}=${issued.token}; HttpOnly; SameSite=Strict; Max-Age=${issued.maxAgeSeconds}; Path=/api/files/${id}/content${req.protocol==='https'?'; Secure':''}`);
-    return {url:'/api/files/'+id+'/content'};
+    const {id:currentId,version}=fileAccess(req);
+    const sourceId=version.source_id,issued=grants.issue(currentId,sourceId,()=>authorize(req,sourceId));
+    reply.header('Set-Cookie',`${cookieName(currentId)}=${issued.token}; HttpOnly; SameSite=Strict; Max-Age=${issued.maxAgeSeconds}; Path=/api/files/${currentId}/content${req.protocol==='https'?'; Secure':''}`);
+    return {url:'/api/files/'+currentId+'/content'};
   });
   app.get('/api/files/:id/content',async(req,reply)=>{
-    const v=file(req);if(!v.hasOriginal)throw new StoreError('Original is not archived',404);
-    let start=0,end=v.sizeBytes-1;const range=req.headers.range;
-    if(range){const match=/^bytes=(\d*)-(\d*)$/.exec(range);if(!match||(!match[1]&&!match[2]))throw new StoreError('Invalid byte range',416);if(!match[1])start=Math.max(0,v.sizeBytes-Number(match[2]));else{start=Number(match[1]);if(match[2])end=Math.min(end,Number(match[2]));}if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start>=v.sizeBytes)throw new StoreError('Invalid byte range',416);reply.code(206).header('Content-Range',`bytes ${start}-${end}/${v.sizeBytes}`);}
-    const mime=v.item.mimeType?.startsWith('audio/')?v.item.mimeType:'application/octet-stream';
-    const bytes=function*(){for(const part of files.bytes(fileId(req),start,end)){file(req);yield part;}};
-    return reply.header('Accept-Ranges','bytes').header('Content-Length',Math.max(0,end-start+1)).header('Content-Disposition',`${mime==='application/octet-stream'||(req.query as {download?:string}).download==='1'?'attachment':'inline'}; filename*=UTF-8''${encodeURIComponent(v.item.title).replace(/'/g,'%27')}`).type(mime).send(Readable.from(bytes()));
+    const {id:currentId,version,hasOriginal}=fileAccess(req);
+    if(!hasOriginal)throw new StoreError('Original is not archived',404);
+    const manifest=JSON.parse(version.manifest) as FileRevision;
+    let start=0,end=manifest.sizeBytes-1;const range=req.headers.range;
+    if(range){const match=/^bytes=(\d*)-(\d*)$/.exec(range);if(!match||(!match[1]&&!match[2]))throw new StoreError('Invalid byte range',416);if(!match[1])start=Math.max(0,manifest.sizeBytes-Number(match[2]));else{start=Number(match[1]);if(match[2])end=Math.min(end,Number(match[2]));}if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start>=manifest.sizeBytes)throw new StoreError('Invalid byte range',416);reply.code(206).header('Content-Range',`bytes ${start}-${end}/${manifest.sizeBytes}`);}
+    const mime=manifest.item.mimeType?.startsWith('audio/')?manifest.item.mimeType:'application/octet-stream';
+    const bytes=function*(){for(const part of files.bytes(currentId,start,end)){fileAccess(req);yield part;}};
+    return reply.header('Accept-Ranges','bytes').header('Content-Length',Math.max(0,end-start+1)).header('Content-Disposition',`${mime==='application/octet-stream'||(req.query as {download?:string}).download==='1'?'attachment':'inline'}; filename*=UTF-8''${encodeURIComponent(manifest.item.title??'').replace(/'/g,'%27')}`).type(mime).send(Readable.from(bytes()));
   });
   app.get('/api/files/:id/thumbnail',async(req,reply)=>{
-    const v=file(req),mime=v.item.mimeType??'';
-    if(!v.hasOriginal||!FILE_THUMBNAIL_TYPES.has(mime))throw new StoreError('Thumbnail is unavailable',404);
-    if(v.sizeBytes>FILE_THUMBNAIL_MAX_ORIGINAL_BYTES)throw new StoreError('Original is too large for a thumbnail',413);
-    const currentId=fileId(req),objectHash=files.version(currentId).object_hash;
+    const {id:currentId,version,hasOriginal}=fileAccess(req);
+    const manifest=JSON.parse(version.manifest) as FileRevision,mime=manifest.item.mimeType??'';
+    if(!hasOriginal||!FILE_THUMBNAIL_TYPES.has(mime))throw new StoreError('Thumbnail is unavailable',404);
+    if(manifest.sizeBytes>FILE_THUMBNAIL_MAX_ORIGINAL_BYTES)throw new StoreError('Original is too large for a thumbnail',413);
+    const objectHash=version.object_hash;
     if(!objectHash)throw new StoreError('Thumbnail is unavailable',404);
     const format=negotiateThumbnailFormat(req.headers.accept);
     const mimeTag=mime.slice(6).replace(/[^a-z0-9]/gi,'').toLowerCase();
@@ -97,8 +101,8 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     const stillRetained=()=>{try{return files.version(currentId).object_hash===objectHash&&files.store.assets.retained(objectHash);}catch{return false;}};
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(currentId,0,v.sizeBytes-1)),mime,format),controller.signal,stillRetained);}
-      finally{file(req);} // Fresh access overrides both cached results and read/render failures.
+      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(currentId,0,manifest.sizeBytes-1)),mime,format),controller.signal,stillRetained);}
+      finally{if(!controller.signal.aborted)fileAccess(req);} // Fresh access overrides both cached results and read/render failures for live requesters.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });
@@ -107,15 +111,15 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   app.post('/api/records/:id/attachments/:attachmentId/processing',{bodyLimit:1024},async req=>attachments.prepare(id(req),(req.params as {attachmentId:string}).attachmentId,req.body,check(req)));
   app.delete('/api/files/:id',async req=>files.deleteArchive(fileId(req)));
   app.post('/api/files/:id/allow-again',async req=>{const q=z.object({sourceId:z.string(),externalId:z.string()}).strict().parse(req.body);return files.allowAgain(q.sourceId,q.externalId);});
-  app.post('/api/files/:id/cancel',async req=>{if(device(req))throw new StoreError('Owner access required',403);z.object({}).strict().parse(req.body??{});file(req);return processing.cancel(fileId(req));});
-  app.post('/api/files/:id/retry',async req=>{if(device(req))throw new StoreError('Owner access required',403);const q=z.object({stage:z.enum(['transcribe','diarize','summary']).default('transcribe'),confirmUnknown:z.boolean().default(false),diarization:z.object({artifactId:z.string().uuid(),options:fileDiarizationOptionsSchema.nullable()}).strict().optional()}).strict().parse(req.body??{});file(req);return withOwnerIntent(fileId(req),()=>processing.retry(fileId(req),q.stage,false,q.confirmUnknown,q.diarization));});
-  app.get('/api/files/:id/export',async(req,reply)=>{file(req);return reply.header('Content-Disposition',`attachment; filename="mote-recording-${fileId(req)}.tar.gz"`).type('application/gzip').send(exportTar(fileExportEntries(files,fileId(req))));});
-  app.get('/api/files/:id/assets',async(req,reply)=>{file(req);const q=z.object({artifactId:z.string().uuid(),name:z.string().max(100)}).strict().parse(req.query);const asset=files.asset(fileId(req),q.artifactId,q.name);return reply.header('Cache-Control','no-store').type(asset.mime).send(asset.bytes);});
-  app.get('/api/files/:id/reviews',async req=>{file(req);return reviews.list(fileId(req));});
-  app.post('/api/files/:id/reviews',{bodyLimit:16384},async req=>{file(req);return reviews.propose(fileId(req),req.body);});
-  app.post('/api/files/:id/reviews/:reviewId',{bodyLimit:65536},async req=>{file(req);return reviews.confirm(fileId(req),(req.params as {reviewId:string}).reviewId,req.body);});
-  app.post('/api/files/:id/corrections',{bodyLimit:131072},async req=>{if(device(req))throw new StoreError('Owner access required',403);file(req);return reviews.correct(fileId(req),req.body,entry=>processing.onHotwordCaptured?.(entry));});
-  app.post('/api/files/:id/speakers',{bodyLimit:16384},async req=>{file(req);return reviews.nameSpeakers(fileId(req),req.body);});
+  app.post('/api/files/:id/cancel',async req=>{if(device(req))throw new StoreError('Owner access required',403);z.object({}).strict().parse(req.body??{});const {id:currentId}=fileAccess(req);return processing.cancel(currentId);});
+  app.post('/api/files/:id/retry',async req=>{if(device(req))throw new StoreError('Owner access required',403);const q=z.object({stage:z.enum(['transcribe','diarize','summary']).default('transcribe'),confirmUnknown:z.boolean().default(false),diarization:z.object({artifactId:z.string().uuid(),options:fileDiarizationOptionsSchema.nullable()}).strict().optional()}).strict().parse(req.body??{});const {id:currentId}=fileAccess(req);return withOwnerIntent(currentId,()=>processing.retry(currentId,q.stage,false,q.confirmUnknown,q.diarization));});
+  app.get('/api/files/:id/export',async(req,reply)=>{const {id:currentId}=fileAccess(req);return reply.header('Content-Disposition',`attachment; filename="mote-recording-${currentId}.tar.gz"`).type('application/gzip').send(exportTar(fileExportEntries(files,currentId)));});
+  app.get('/api/files/:id/assets',async(req,reply)=>{const {id:currentId}=fileAccess(req);const q=z.object({artifactId:z.string().uuid(),name:z.string().max(100)}).strict().parse(req.query);const asset=files.asset(currentId,q.artifactId,q.name);return reply.header('Cache-Control','no-store').type(asset.mime).send(asset.bytes);});
+  app.get('/api/files/:id/reviews',async req=>{const {id:currentId}=fileAccess(req);return reviews.list(currentId);});
+  app.post('/api/files/:id/reviews',{bodyLimit:16384},async req=>{const {id:currentId}=fileAccess(req);return reviews.propose(currentId,req.body);});
+  app.post('/api/files/:id/reviews/:reviewId',{bodyLimit:65536},async req=>{const {id:currentId}=fileAccess(req);return reviews.confirm(currentId,(req.params as {reviewId:string}).reviewId,req.body);});
+  app.post('/api/files/:id/corrections',{bodyLimit:131072},async req=>{if(device(req))throw new StoreError('Owner access required',403);const {id:currentId}=fileAccess(req);return reviews.correct(currentId,req.body,entry=>processing.onHotwordCaptured?.(entry));});
+  app.post('/api/files/:id/speakers',{bodyLimit:16384},async req=>{const {id:currentId}=fileAccess(req);return reviews.nameSpeakers(currentId,req.body);});
   app.post('/api/file-processing/test-local',async req=>{const q=z.object({serviceId:z.string().max(100).optional()}).strict().parse(req.body??{}),settings=processing.localService(q.serviceId);if(!isLoopback(settings.endpoint))throw new StoreError('Local worker must use loopback');const endpoint=new URL(settings.endpoint);endpoint.pathname='/health';return z.object({version:z.number(),execution:z.literal('local'),asr:z.boolean(),diarization:z.boolean(),wespeaker:z.boolean().optional(),keepWarm:z.boolean().optional()}).parse(await requestLocalJson(endpoint,{headers:settings.apiKey?{Authorization:`Bearer ${settings.apiKey}`}:{},signal:AbortSignal.timeout(10000),limit:4096}));});
   app.get('/api/file-processing',async()=>processing.view());
   app.post('/api/file-processing/match',async req=>processing.match(req.body));
