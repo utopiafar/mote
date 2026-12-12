@@ -7,11 +7,14 @@ import { join } from 'node:path';
 import Fastify from 'fastify';
 import { Context } from '@deepseek-ai/cordis';
 import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climate-map';
+import type { QueryInput } from '@mote/agent';
+import type { QueryResult } from '@mote/shared';
 import { buildApp } from '../src/app.js';
 import { conversationTurnsSchemaInstallation } from '../src/chat-storage-schema.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { EvidenceStore } from '../src/evidence-store.js';
 import { FeatureRoutes } from '../src/features/index.js';
+import { createQueryAgentClimateRunner } from '../src/plugins/climate-map/analyzer.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
 
 function fixtureConfig(directory: string): ConfigurationPlatformOptions {
@@ -380,4 +383,91 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
   const cleared = plugin.store.upsertOwnerDay('2026-12-05', { weather: 'blank' }, 'Asia/Shanghai');
   assert.equal(cleared.weather, 'blank');
   assert.equal(cleared.ownerNote, 'Keep this personal note');
+});
+
+test('createQueryAgentClimateRunner disables host tools and validates bare JSON output', async () => {
+  let capturedInput: QueryInput | undefined;
+  let capturedOperation: 'query' | 'insight' | undefined;
+  let capturedModule: string | undefined;
+
+  const validJson = JSON.stringify({
+    weather: 'flow',
+    keyword: '专注推进',
+    energy: 82,
+    pressure: 34,
+    summary: '今天专注推进了核心任务。',
+    highlight: '完成关键模块',
+    activityMix: { create: 65, collab: 20, life: 10, chores: 5 },
+    activities: [{ time: '10:30', category: 'create', title: '编写核心逻辑' }],
+  });
+
+  const runner = createQueryAgentClimateRunner(async (input, operation, moduleId) => {
+    capturedInput = input;
+    capturedOperation = operation;
+    capturedModule = moduleId;
+    return {
+      answer: validJson,
+      evidence: [],
+      confidence: 'high',
+      mode: 'other',
+      followUps: [],
+    } as QueryResult;
+  });
+
+  const synthesis = await runner({
+    date: '2026-12-04',
+    timeZone: 'Asia/Shanghai',
+    locale: 'zh-CN',
+    context: {
+      date: '2026-12-04',
+      evidence: [{ id: 'ev-1', kind: 'note', time: '10:30', title: 'Notes', snippet: 'Core work' }],
+      promptLines: ['[10:30] [note] Notes: Core work'],
+    },
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(capturedOperation, 'insight');
+  assert.equal(capturedModule, 'insights');
+  assert.ok(capturedInput);
+  assert.equal(capturedInput.executionLane, 'interactive');
+  assert.equal(capturedInput.hostRetrieval, 'none');
+  assert.deepEqual(capturedInput.hostToolSelection, []);
+  assert.equal(capturedInput.responseMode, 'other');
+  assert.equal(capturedInput.structuredAnswer?.allowBare, true);
+  assert.equal(typeof capturedInput.validateOutput, 'function');
+
+  const invalidProse = capturedInput.validateOutput!({
+    answer: 'Here is a plain markdown summary without JSON.',
+    evidence: [],
+    confidence: 'medium',
+    mode: 'other',
+    followUps: [],
+  } as QueryResult);
+  assert.equal(invalidProse?.code, 'climate_map_invalid_json');
+
+  const invalidSchema = capturedInput.validateOutput!({
+    answer: JSON.stringify({ weather: 'stormy', keyword: 'oops', energy: 50, pressure: 50, summary: 'bad' }),
+    evidence: [],
+    confidence: 'medium',
+    mode: 'other',
+    followUps: [],
+  } as QueryResult);
+  assert.equal(invalidSchema?.code, 'climate_map_invalid_json');
+
+  const validCheck = capturedInput.validateOutput!({
+    answer: validJson,
+    evidence: [],
+    confidence: 'high',
+    mode: 'other',
+    followUps: [],
+  } as QueryResult);
+  assert.equal(validCheck, undefined);
+
+  assert.equal(synthesis.weather, 'flow');
+  assert.equal(synthesis.keyword, '专注推进');
+  assert.equal(synthesis.energy, 82);
+  assert.equal(synthesis.pressure, 34);
+  assert.equal(synthesis.highlight, '完成关键模块');
+  assert.deepEqual(synthesis.activityMix, { create: 65, collab: 20, life: 10, chores: 5 });
+  assert.equal(synthesis.activities.length, 1);
 });

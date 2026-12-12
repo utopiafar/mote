@@ -113,6 +113,23 @@ export function createQueryAgentClimateRunner(
         timeZone,
         signal,
         executionLane: 'interactive',
+        hostRetrieval: 'none',
+        hostToolSelection: [],
+        responseMode: 'other',
+        structuredAnswer: {
+          allowBare: true,
+          instructions: 'Return ONLY one bare JSON object matching {weather, keyword, energy, pressure, summary, highlight, activityMix, activities} with no Markdown prose.',
+        },
+        validateOutput: answer => {
+          try {
+            synthesisSchema.parse(extractJsonObject(answer.answer));
+          } catch (error) {
+            return {
+              code: 'climate_map_invalid_json',
+              feedback: `Return ONLY a valid JSON object matching {weather, keyword, energy, pressure, summary, highlight, activityMix, activities}. ${error instanceof Error ? error.message : ''}`,
+            };
+          }
+        },
       },
       'insight',
       'insights',
