@@ -12,7 +12,7 @@ import type {Connections,ConnectionCredential} from './connections.js';
 import type {MaterialPublicationEvent} from './materials.js';
 
 export const developerEventType='material.archived' as const;
-const sensitiveMaterialKinds=new Set(['mote.screen-segment','mote.coding-session','mote.capture-event']);
+const sensitiveMaterialKinds=new Set(['mote.screen-segment','mote.coding-session','mote.capture-event','mote.activity-window']);
 const sensitiveSourceKinds=new Set(['screen','coding-agent']);
 const allowedEventKinds=new Set([developerEventType]);
 const maxEventRows=5_000;

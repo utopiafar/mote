@@ -66,6 +66,20 @@ function captureDisplay(kind:string,title:string,block:MaterialStoredBlock):Disp
       if(!capture.success||!block.memberIds.includes(capture.data.captureId))return;
       const {captureId,capturedAt,source,text}=capture.data;
       return {type:'source',text:page.success?uiPageText(page.data):text??'',capturedAt,sourceRef:'capture:'+captureId,sourceType:source};
+    case 'mote.activity-window': {
+      if(!value||typeof value!=='object')return;
+      const record=value as Record<string,unknown>;
+      if(block.id==='window-summary'){
+        const apps=Array.isArray(record.appDurations)?record.appDurations as {appName?:string;durationMs?:number}[]:[];
+        const lines=apps.map(a=>`${a.appName??'App'}: ${Math.round((a.durationMs??0)/1000)}s`);
+        return {type:'text',text:lines.join('\n')||String(record.windowStart??'')};
+      }
+      if(typeof record.captureId==='string'&&typeof record.capturedAt==='string'){
+        const parts=[record.appName,record.title,record.text,record.bigText].filter((v):v is string=>typeof v==='string'&&v.trim().length>0);
+        return {type:'source',text:parts.join(' — ')||String(record.source??''),capturedAt:record.capturedAt,sourceRef:'capture:'+record.captureId,sourceType:String(record.source??'activity')};
+      }
+      return;
+    }
   }
   const observation=capturedObservation.safeParse(value);
   if(!observation.success||!block.memberIds.includes(observation.data.captureId))return;

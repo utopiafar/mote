@@ -1,0 +1,341 @@
+import { sourceContentTime, type CaptureInput, type CaptureRecord } from '@mote/shared';
+import type { EvidenceStore as Store } from './evidence-store.js';
+
+export type FactSource = CaptureInput['source'];
+
+export interface NormalizedNotificationFact {
+  readonly action?: string;
+  readonly title?: string;
+  readonly text?: string;
+  readonly bigText?: string;
+  readonly subText?: string;
+  readonly textLines?: readonly string[];
+}
+
+export interface NormalizedMediaSessionFact {
+  readonly appId?: string;
+  readonly appName?: string;
+  readonly title?: string;
+  readonly artist?: string;
+  readonly album?: string;
+  readonly playbackState?: string;
+  readonly durationMs?: number;
+}
+
+export interface NormalizedFact {
+  readonly id: string;
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly platform: string;
+  readonly source: FactSource;
+  readonly capturedAt: string;
+  readonly occurredAt: string;
+  readonly durationMs: number;
+  readonly appId: string;
+  readonly appName: string;
+  readonly windowTitle: string;
+  readonly url?: string;
+  readonly pageKind?: string;
+  readonly adapterId?: string;
+  readonly text: string;
+  readonly fields?: Record<string, readonly string[]>;
+  readonly notification?: NormalizedNotificationFact;
+  readonly media?: readonly NormalizedMediaSessionFact[];
+  readonly deviceAction?: string;
+}
+
+export interface FactStreamQuery {
+  readonly after?: string;
+  readonly before?: string;
+  readonly sources?: readonly FactSource[];
+  readonly appIds?: readonly string[];
+  readonly deviceId?: string;
+  readonly platform?: string;
+  readonly limit?: number;
+}
+
+export interface FactAppDuration {
+  readonly appId: string;
+  readonly appName: string;
+  readonly durationMs: number;
+  readonly samples: number;
+}
+
+export interface FactWindow {
+  readonly windowStart: string;
+  readonly windowEnd: string;
+  readonly deviceId: string;
+  readonly countsBySource: Record<string, number>;
+  readonly appDurations: readonly FactAppDuration[];
+  readonly mediaPlaybackMs: number;
+  readonly facts: readonly NormalizedFact[];
+}
+
+export interface FactRangeSummary {
+  readonly after: string;
+  readonly before: string;
+  readonly totalFacts: number;
+  readonly countsBySource: Record<string, number>;
+  readonly appDurations: readonly FactAppDuration[];
+  readonly totalActiveDurationMs: number;
+  readonly totalMediaPlaybackMs: number;
+  readonly windowCount: number;
+}
+
+function measuredDurationMs(record: CaptureRecord): number {
+  if (record.stateSeries?.samples?.length) {
+    return record.stateSeries.samples.reduce((sum, sample) => sum + Math.max(0, sample.durationMs), 0);
+  }
+  return Math.max(0, record.durationMs ?? 0);
+}
+
+function extractUrl(record: CaptureRecord, fields?: Record<string, readonly string[]>): string | undefined {
+  const captureUrl = record.metadata?.capture?.browserUrl;
+  if (typeof captureUrl === 'string' && /^https?:\/\//i.test(captureUrl)) return captureUrl;
+  const fieldUrl = fields?.url?.[0];
+  if (typeof fieldUrl === 'string' && /^https?:\/\//i.test(fieldUrl)) return fieldUrl;
+  const noteUrl = record.metadata?.noteOrigin?.url;
+  if (typeof noteUrl === 'string' && /^https?:\/\//i.test(noteUrl)) return noteUrl;
+  const uri = record.provenance?.uri;
+  if (typeof uri === 'string' && /^https?:\/\//i.test(uri)) return uri;
+  return undefined;
+}
+
+function notificationReadableText(n: NonNullable<NonNullable<CaptureRecord['metadata']>['notification']>): string {
+  return [n.title, n.text, n.bigText, n.subText, ...(n.textLines ?? [])]
+    .map(v => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Pure projection from an immutable CaptureRecord into a uniform read-only fact. */
+export function normalizeCaptureFact(record: CaptureRecord): NormalizedFact {
+  const page = record.metadata?.uiPage?.version === 3 ? record.metadata.uiPage : undefined;
+  let fields: Record<string, readonly string[]> | undefined;
+  let pageKind: string | undefined;
+  let adapterId: string | undefined;
+  if (page) {
+    pageKind = page.objects[0]?.kind;
+    adapterId = page.adapterId;
+    fields = {};
+    for (const field of page.objects[0]?.fields ?? []) {
+      fields[field.name] = field.values.map(v => v.text);
+    }
+  }
+
+  const url = extractUrl(record, fields);
+  const rawNotif = record.metadata?.notification;
+  const notification: NormalizedNotificationFact | undefined = rawNotif
+    ? {
+        action: rawNotif.action,
+        title: rawNotif.title,
+        text: rawNotif.text,
+        bigText: rawNotif.bigText,
+        subText: rawNotif.subText,
+        textLines: rawNotif.textLines,
+      }
+    : undefined;
+
+  const rawMedia = record.metadata?.media?.sessions;
+  const media: NormalizedMediaSessionFact[] | undefined = rawMedia?.length
+    ? rawMedia.map(session => ({
+        appId: session.appId,
+        appName: session.appName,
+        title: session.title,
+        artist: session.artist,
+        album: session.album,
+        playbackState: session.playbackState,
+        durationMs: session.durationMs,
+      }))
+    : undefined;
+
+  const deviceAction = record.metadata?.deviceEvent?.action;
+
+  let text = (record.ocrText ?? '').trim();
+  if (!text && rawNotif) text = notificationReadableText(rawNotif);
+  if (!text && media?.length) {
+    text = media
+      .map(s => [s.title, s.artist, s.album].filter(Boolean).join(' - '))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (!text && deviceAction) text = deviceAction;
+
+  return {
+    id: record.id,
+    deviceId: record.deviceId,
+    deviceName: record.deviceName,
+    platform: record.platform,
+    source: record.source,
+    capturedAt: record.capturedAt,
+    occurredAt: new Date(sourceContentTime(record)).toISOString(),
+    durationMs: measuredDurationMs(record),
+    appId: record.appId ?? '',
+    appName: record.appName ?? '',
+    windowTitle: record.windowTitle ?? '',
+    ...(url ? { url } : {}),
+    ...(pageKind ? { pageKind } : {}),
+    ...(adapterId ? { adapterId } : {}),
+    text,
+    ...(fields ? { fields } : {}),
+    ...(notification ? { notification } : {}),
+    ...(media ? { media } : {}),
+    ...(deviceAction ? { deviceAction } : {}),
+  };
+}
+
+/**
+ * Shared read-only fact layer reader over EvidenceStore.
+ * Downstream insight plugins consume normalized cross-source facts through this port
+ * rather than duplicating raw capture SQL or mutating core tables.
+ */
+export class FactStreamReader {
+  constructor(private readonly store: Store) {}
+
+  query(args: FactStreamQuery = {}): NormalizedFact[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (args.after) {
+      clauses.push('c.captured_at >= ?');
+      params.push(args.after);
+    }
+    if (args.before) {
+      clauses.push('c.captured_at < ?');
+      params.push(args.before);
+    }
+    if (args.deviceId) {
+      clauses.push('c.device_id = ?');
+      params.push(args.deviceId);
+    }
+    if (args.platform) {
+      clauses.push("json_extract(c.json, '$.platform') = ?");
+      params.push(args.platform);
+    }
+    if (args.sources?.length) {
+      const placeholders = args.sources.map(() => '?').join(',');
+      clauses.push(`json_extract(c.json, '$.source') IN (${placeholders})`);
+      params.push(...args.sources);
+    }
+    if (args.appIds?.length) {
+      const placeholders = args.appIds.map(() => '?').join(',');
+      clauses.push(`json_extract(c.json, '$.appId') IN (${placeholders})`);
+      params.push(...args.appIds);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
+    const rows = this.store.db
+      .prepare(`SELECT c.id FROM captures c ${where} ORDER BY c.captured_at ASC, c.id ASC LIMIT ?`)
+      .all(...params, limit) as { id: string }[];
+    if (!rows.length) return [];
+    const ids = rows.map(row => row.id).filter(id => this.store.isCurrentEvidence(id));
+    if (!ids.length) return [];
+    const records = this.store.evidence(ids);
+    const byId = new Map(records.map(record => [record.id, record]));
+    const result: NormalizedFact[] = [];
+    for (const id of ids) {
+      const record = byId.get(id);
+      if (record) result.push(normalizeCaptureFact(record));
+    }
+    return result;
+  }
+
+  windows(args: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number } = {}): FactWindow[] {
+    const windowMinutes = Math.max(5, Math.min(120, args.windowMinutes ?? 15));
+    const windowMs = windowMinutes * 60 * 1000;
+    const facts = this.query({
+      after: args.after,
+      before: args.before,
+      deviceId: args.deviceId,
+      limit: Math.max(1, Math.min(2000, args.limit ?? 1000)),
+    });
+    const buckets = new Map<string, {
+      windowStart: string;
+      windowEnd: string;
+      deviceId: string;
+      countsBySource: Record<string, number>;
+      appMap: Map<string, { appId: string; appName: string; durationMs: number; samples: number }>;
+      mediaPlaybackMs: number;
+      facts: NormalizedFact[];
+    }>();
+
+    for (const fact of facts) {
+      const ts = Date.parse(fact.capturedAt);
+      const startMs = Math.floor((Number.isFinite(ts) ? ts : 0) / windowMs) * windowMs;
+      const windowStart = new Date(startMs).toISOString();
+      const windowEnd = new Date(startMs + windowMs).toISOString();
+      const key = `${fact.deviceId}|${windowStart}`;
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = {
+          windowStart,
+          windowEnd,
+          deviceId: fact.deviceId,
+          countsBySource: {},
+          appMap: new Map(),
+          mediaPlaybackMs: 0,
+          facts: [],
+        };
+        buckets.set(key, bucket);
+      }
+      bucket.facts.push(fact);
+      bucket.countsBySource[fact.source] = (bucket.countsBySource[fact.source] ?? 0) + 1;
+      if (fact.source === 'activity' && fact.durationMs > 0) {
+        const appKey = fact.appId || fact.appName || 'unknown';
+        const entry = bucket.appMap.get(appKey) ?? { appId: fact.appId, appName: fact.appName || fact.appId, durationMs: 0, samples: 0 };
+        entry.durationMs += fact.durationMs;
+        entry.samples += 1;
+        bucket.appMap.set(appKey, entry);
+      } else if (fact.source === 'media' && fact.durationMs > 0) {
+        bucket.mediaPlaybackMs += fact.durationMs;
+      }
+    }
+
+    return [...buckets.values()]
+      .sort((a, b) => a.windowStart.localeCompare(b.windowStart) || a.deviceId.localeCompare(b.deviceId))
+      .map(bucket => ({
+        windowStart: bucket.windowStart,
+        windowEnd: bucket.windowEnd,
+        deviceId: bucket.deviceId,
+        countsBySource: bucket.countsBySource,
+        appDurations: [...bucket.appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId)),
+        mediaPlaybackMs: bucket.mediaPlaybackMs,
+        facts: bucket.facts,
+      }));
+  }
+
+  summarizeRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): FactRangeSummary {
+    const windows = this.windows({ after: args.after, before: args.before, deviceId: args.deviceId, windowMinutes: args.windowMinutes, limit: 2000 });
+    const countsBySource: Record<string, number> = {};
+    const appMap = new Map<string, { appId: string; appName: string; durationMs: number; samples: number }>();
+    let totalFacts = 0;
+    let totalActiveDurationMs = 0;
+    let totalMediaPlaybackMs = 0;
+
+    for (const w of windows) {
+      totalFacts += w.facts.length;
+      totalMediaPlaybackMs += w.mediaPlaybackMs;
+      for (const [source, count] of Object.entries(w.countsBySource)) {
+        countsBySource[source] = (countsBySource[source] ?? 0) + count;
+      }
+      for (const app of w.appDurations) {
+        totalActiveDurationMs += app.durationMs;
+        const key = app.appId || app.appName || 'unknown';
+        const entry = appMap.get(key) ?? { appId: app.appId, appName: app.appName, durationMs: 0, samples: 0 };
+        entry.durationMs += app.durationMs;
+        entry.samples += app.samples;
+        appMap.set(key, entry);
+      }
+    }
+
+    return {
+      after: args.after,
+      before: args.before,
+      totalFacts,
+      countsBySource,
+      appDurations: [...appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId)),
+      totalActiveDurationMs,
+      totalMediaPlaybackMs,
+      windowCount: windows.length,
+    };
+  }
+}

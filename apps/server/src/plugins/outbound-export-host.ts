@@ -13,7 +13,7 @@ type OutboundStore={readonly db:DatabaseSync;registerStorage(plugin:string,meter
 
 /** Screenshots and Coding Agent transcripts keep their existing Central
  * exposure restriction. An outbound package cannot widen that policy. */
-const sensitiveMaterialKinds=new Set(['mote.screen-segment','mote.coding-session','mote.capture-event']);
+const sensitiveMaterialKinds=new Set(['mote.screen-segment','mote.coding-session','mote.capture-event','mote.activity-window']);
 const sensitiveSourceKinds=new Set(['screen','coding-agent']);
 const defaultDescriptor:OutboundExportDescriptor=Object.freeze({
   apiVersion:1,id:'mote.host.markdown-export',

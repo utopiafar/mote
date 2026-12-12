@@ -1,6 +1,7 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {codingProjectContext} from './coding-project.js';
-import {uiPageCaptureSource} from './capture-memory-source.js';
+import {activityWindowBucket,activityWindowCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
+import {isActivityWindowEligible} from './capture-memory-intake.js';
 import {DAILY_EVENT_RECIPE_IDS} from './memory-range-selection-policy.js';
 import {createHash} from 'node:crypto';
 import {sourceContentTime,imageLocationSchema,documentLocationSchema,transcriptionEvidenceSchema,type CaptureRecord,type Transcript,type TranscriptionEvidence} from '@mote/shared';
@@ -42,6 +43,7 @@ export interface MaterialOrganizerReader {
   screenGroup():{records:CaptureRecord[]};
   uiPageGroup():{records:CaptureRecord[]};
   mediaIntervals():{records:CaptureRecord[]};
+  activityWindow():{records:CaptureRecord[]};
   file(captureId:string):MaterialOrganizerFile|undefined;
 }
 
@@ -250,10 +252,18 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     }
     return {records};
   };
-  return Object.freeze({capture:()=>group.captureId?permit(capture(store,group.captureId)):undefined,sourceHead,codingSession,screenGroup,uiPageGroup,mediaIntervals,file});
+  const activityWindow=()=>{
+    if(!group.deviceId||!group.windowStart||!group.windowEnd)return {records:[]};
+    const rows=store.db.prepare(`SELECT id FROM captures
+      WHERE device_id=? AND captured_at>=? AND captured_at<?
+      AND json_extract(json,'$.source') IN ('notification','activity','media','device_event','ui_page','screen')
+      ORDER BY captured_at ASC,id ASC LIMIT 256`).all(group.deviceId,group.windowStart,group.windowEnd) as {id:string}[];
+    return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
+  };
+  return Object.freeze({capture:()=>group.captureId?permit(capture(store,group.captureId)):undefined,sourceHead,codingSession,screenGroup,uiPageGroup,mediaIntervals,activityWindow,file});
 }
 
-type ReaderCall={method:'capture'|'sourceHead'|'codingSession'|'screenGroup'|'uiPageGroup'|'mediaIntervals'|'file';captureId?:string;fingerprint:string};
+type ReaderCall={method:'capture'|'sourceHead'|'codingSession'|'screenGroup'|'uiPageGroup'|'mediaIntervals'|'activityWindow'|'file';captureId?:string;fingerprint:string};
 function recordingReader(store:Store,group:Record<string,string>,pinnedSourceHead?:CaptureRecord){
   const base=organizerReader(store,group,pinnedSourceHead),calls:ReaderCall[]=[];
   const record=<T>(method:ReaderCall['method'],value:T,captureId?:string)=>{
@@ -264,6 +274,7 @@ function recordingReader(store:Store,group:Record<string,string>,pinnedSourceHea
     codingSession:()=>record('codingSession',base.codingSession()),screenGroup:()=>record('screenGroup',base.screenGroup()),
     uiPageGroup:()=>record('uiPageGroup',base.uiPageGroup()),
     mediaIntervals:()=>record('mediaIntervals',base.mediaIntervals()),
+    activityWindow:()=>record('activityWindow',base.activityWindow()),
     file:(id:string)=>record('file',base.file(id),id),
   });
   return {reader,calls};
@@ -627,6 +638,86 @@ const stateSeries:MaterialOrganizer={
   },
 };
 
+/** Session-windowed cross-source organizer: aggregates high-frequency notifications,
+ * measured app durations, media playback, device events, and co-occurring page/screen
+ * observations into a single chronological 15-minute Material entering the shared Memory pipeline. */
+const activityWindow:MaterialOrganizer={
+  id:'mote.activity-window',version:'1',slot:'activity-window',
+  select(r){
+    if(!isActivityWindowEligible(r))return;
+    const bucket=activityWindowBucket(r.capturedAt);
+    return {deviceId:r.deviceId,windowKey:bucket.key,windowStart:bucket.startIso,windowEnd:bucket.endIso};
+  },
+  identity:g=>materialId(activityWindowCaptureSource(g.deviceId),g.windowKey),
+  build(reader,g){
+    const {records}=reader.activityWindow();
+    if(!records.length||!records.some(isActivityWindowEligible))return;
+    const sourceId=activityWindowCaptureSource(g.deviceId),body=new MaterialBody();
+    const appDurations=new Map<string,{appId:string;appName:string;durationMs:number;samples:number}>();
+    let notificationCount=0,mediaCount=0,deviceEventCount=0,pageCount=0;
+    for(const r of records){
+      body.addMember(r);
+      if(r.source==='activity'){
+        const totalMs=r.stateSeries?.samples?.length
+          ?r.stateSeries.samples.reduce((sum,s)=>sum+Math.max(0,s.durationMs),0)
+          :Math.max(0,r.durationMs);
+        const key=r.appId||r.appName;
+        const entry=appDurations.get(key)??{appId:r.appId,appName:r.appName||r.appId,durationMs:0,samples:0};
+        entry.durationMs+=totalMs;
+        entry.samples+=r.stateSeries?.samples?.length||1;
+        appDurations.set(key,entry);
+      }else if(r.source==='notification'&&isActivityWindowEligible(r)){
+        notificationCount++;
+        const n=r.metadata!.notification!;
+        body.text(`notification:${r.id}`,JSON.stringify({
+          captureId:r.id,capturedAt:r.capturedAt,source:'notification',
+          appId:r.appId,appName:r.appName,
+          title:n.title,text:n.text,bigText:n.bigText,subText:n.subText,textLines:n.textLines,
+        }),r.id,'json',{capturedAt:r.capturedAt},undefined,evidenceContext(r));
+      }else if(r.source==='media'&&r.metadata?.media?.sessions?.length){
+        mediaCount++;
+        body.text(`media:${r.id}`,JSON.stringify({
+          captureId:r.id,capturedAt:r.capturedAt,source:'media',
+          appId:r.appId,appName:r.appName,durationMs:r.durationMs,
+          sessions:r.metadata.media.sessions.map(s=>({appId:s.appId,appName:s.appName,title:s.title,artist:s.artist,album:s.album,playbackState:s.playbackState})),
+        }),r.id,'json',{capturedAt:r.capturedAt},undefined,evidenceContext(r));
+      }else if(r.source==='device_event'&&r.metadata?.deviceEvent){
+        deviceEventCount++;
+        body.text(`device:${r.id}`,JSON.stringify({
+          captureId:r.id,capturedAt:r.capturedAt,source:'device_event',
+          deviceEvent:r.metadata.deviceEvent,
+        }),r.id,'json',{capturedAt:r.capturedAt},undefined,evidenceContext(r));
+      }else if((r.source==='ui_page'||r.source==='screen')&&r.ocrText?.trim()){
+        pageCount++;
+        body.text(`context:${r.id}`,JSON.stringify({
+          captureId:r.id,capturedAt:r.capturedAt,source:r.source,
+          appId:r.appId,appName:r.appName,
+          ...(r.windowTitle?{windowTitle:r.windowTitle}:{}),
+          ...(r.metadata?.capture?.browserUrl?{browserUrl:r.metadata.capture.browserUrl}:{}),
+          ...(r.metadata?.uiPage?.version===3?{pageKind:r.metadata.uiPage.objects[0]?.kind}:{}),
+          text:r.ocrText.trim().slice(0,2000),
+        }),r.id,'json',{capturedAt:r.capturedAt},undefined,evidenceContext(r));
+      }
+    }
+    const durations=[...appDurations.values()].sort((a,b)=>b.durationMs-a.durationMs||a.appId.localeCompare(b.appId));
+    body.text('window-summary',JSON.stringify({
+      windowStart:g.windowStart,windowEnd:g.windowEnd,deviceId:g.deviceId,
+      counts:{notifications:notificationCount,media:mediaCount,deviceEvents:deviceEventCount,pages:pageCount,activityApps:durations.length},
+      appDurations:durations.slice(0,20),
+    }),records.map(r=>r.id),'json',undefined,undefined,{observedAt:g.windowEnd,document:{timeBasis:'recorded',contentRole:'summary'}});
+    if(!body.blocks.length)return;
+    const title=`Activity window ${g.windowStart.slice(0,16).replace('T',' ')}`;
+    return {
+      id:materialId(sourceId,g.windowKey),kind:'mote.activity-window',schemaVersion:1,title,
+      origin:origin(sourceId,g.windowKey,records,{firstAt:g.windowStart,lastAt:g.windowEnd}),
+      blocks:body.blocks,members:body.members,coverage:body.coverage(),
+      artifacts:[{key:'daily-events',state:'ready',blockIds:body.blocks.map(b=>b.id)}],
+      fidelity:body.fidelity('derived',['window_aggregated_observations']),
+      retention:{original:'retained',policy:'keep'},
+    };
+  },
+};
+
 const authored:MaterialOrganizer={
   id:'mote.authored-record',version:'4',slot:'authored-record',
   select:r=>r.provenance||['screen','ui_page','activity','media','device_event'].includes(r.source)?undefined:{deviceId:r.deviceId,captureId:r.id},
@@ -805,6 +896,9 @@ export class MaterialOrganizerRuntime {
             if(last)this.memoryWork?.observe(input.materialId,this.claimedImageRequirements(input.materialId,last,prepared.draft.artifacts?.some(item=>item.key==='image-original')?['image-original',...(prepared.draft.artifacts?.some(item=>item.key==='image-ocr')?['image-ocr']:[])]:['ocr']),{inputKey:last,change:input.sourceChanged?'source':'rebuild',excludeRecipeIds:DAILY_EVENT_RECIPE_IDS},15000);
           }else if(input.organizerId===captureEvent.id){
             this.memoryWork?.observe(input.materialId,['daily-events'],{inputKey:input.group.captureId,change:input.sourceChanged?'source':'rebuild',recipeIds:DAILY_EVENT_RECIPE_IDS},15000);
+          }else if(input.organizerId===activityWindow.id){
+            const lastEligible=[...prepared.draft.members].reverse().find(m=>{const rec=capture(store,m.id);return Boolean(rec&&isActivityWindowEligible(rec));})?.id;
+            if(lastEligible)this.memoryWork?.observe(input.materialId,['daily-events'],{inputKey:lastEligible,change:input.sourceChanged?'source':'rebuild',recipeIds:DAILY_EVENT_RECIPE_IDS},60000);
           }else if(input.organizerId===authored.id&&prepared.draft.kind==='mote.note'){
             const artifacts=prepared.draft.artifacts??[];
             const required=['authored-record',...artifacts.filter(item=>item.key.startsWith('attachment/')&&(item.key.endsWith('/original-image')||item.key.endsWith('/text')&&(item.state==='pending'||item.state==='ready'&&item.blockIds?.length))).map(item=>item.key)];
@@ -828,7 +922,7 @@ export class MaterialOrganizerRuntime {
         // Registration and startup only discover work. Terminal failures require
         // explicit retry or a new source/component generation.
       });
-      for(const organizer of [sourceItem,codingSession,uiPageObject,screenGroup,captureEvent,mediaIntervals,stateSeries,authored])this.registry.register(organizer);
+      for(const organizer of [sourceItem,codingSession,uiPageObject,screenGroup,captureEvent,activityWindow,mediaIntervals,stateSeries,authored])this.registry.register(organizer);
       for(const organizer of additionalOrganizers)this.registry.register(organizer);
       this.reconcileOperationGenerations();
     }catch(error){
