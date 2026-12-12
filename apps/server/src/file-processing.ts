@@ -1,5 +1,5 @@
 import {modelPrompt} from './model-prompt.js';
-import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type QueryScope} from '@mote/shared';
+import {fileDiarizationOptionsSchema,queryScopeSchema,type FileDiarizationOptions,type FileRevision,type QueryScope} from '@mote/shared';
 import {installEvidenceDependencies,invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {fileSummaryInputFingerprint,fileSummaryInputFingerprintCurrent,fileSummaryTranscriptFingerprint,invalidateFileSummary} from './file-summary-lineage.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
@@ -609,11 +609,14 @@ export class FileProcessing {
     this.log('file.retry',id,{operation:stage==='transcribe'?'extract':stage});
     return {queued:true};
   }
-  explain(id:string){
-    const file=this.files.detail(id),job=this.files.store.db.prepare('SELECT policy_json,config_revision FROM file_jobs WHERE capture_id=?').get(id);
-    const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,selectFilePolicy(this.policy(),file.sourceId,file.item.mimeType??'application/octet-stream',this.saved.revision));
+  explain(id:string,summary?:{sourceId:string;mimeType?:string;hasOriginal:boolean}){
+    let sourceId:string,mimeType:string|undefined,hasOriginal:boolean;
+    if(summary){({sourceId,mimeType,hasOriginal}=summary);}
+    else{const v=this.files.version(id),manifest=JSON.parse(v.manifest) as FileRevision;sourceId=v.source_id;mimeType=manifest.item.mimeType;hasOriginal=!!v.object_hash;}
+    const job=this.files.store.db.prepare('SELECT policy_json,config_revision FROM file_jobs WHERE capture_id=?').get(id);
+    const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,selectFilePolicy(this.policy(),sourceId,mimeType??'application/octet-stream',this.saved.revision));
     const processor=this.runtime.registry.list().find(p=>p.id===(applied??current).profile.processorId);
-    return {hasOriginal:file.hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM item_artifacts WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
+    return {hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM item_artifacts WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
       executionFingerprint:job?.config_revision??null,current};
   }
   match(raw:unknown){const q=z.object({sourceId:z.string().min(1).max(128),mimeType:z.string().regex(/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/)}).strict().parse(raw);return selectFilePolicy(this.policy(),q.sourceId,q.mimeType,this.saved.revision);}

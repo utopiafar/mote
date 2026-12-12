@@ -369,13 +369,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       const direct=directImage(id);
       if(!direct)return archiveReader.readImage!(input);
       if(attachmentId!==undefined)throw new StoreError('Dialogue images have no nested attachments',400);
-      const ref=fileOriginalRawRef(id,direct.hash),parts:Buffer[]=[];
-      for(let offset=0;offset<direct.sizeBytes;){
-        const page=await fileRawReader.read(ref,{offset,length:Math.min(MAX_RAW_READ_BYTES,direct.sizeBytes-offset)});
-        if(page.status!=='available'||page.totalBytes!==direct.sizeBytes||page.mediaType!==direct.mimeType||page.bytes.length===0)throw new StoreError('Attached image is unavailable',404);
-        parts.push(Buffer.from(page.bytes));offset+=page.bytes.length;
-      }
-      return imageOutput(Buffer.concat(parts),direct.mimeType,input,()=>directImageAllowed(id));
+      const ref=fileOriginalRawRef(id,direct.hash);
+      const full=await fileRawReader.readFull(ref,direct.sizeBytes);
+      if(full.status!=='available'||full.totalBytes!==direct.sizeBytes||full.mediaType!==direct.mimeType||full.bytes.length!==direct.sizeBytes)throw new StoreError('Attached image is unavailable',404);
+      return imageOutput(Buffer.from(full.bytes),direct.mimeType,input,()=>directImageAllowed(id));
     },
   };
   const reader:ContextReader=baseReader;

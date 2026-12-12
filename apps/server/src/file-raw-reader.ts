@@ -57,6 +57,18 @@ export class FileRawReader implements RawReader {
   async read(ref:RawRef,request:RawReadRequest):Promise<RawReadResult> {
     if(!Number.isSafeInteger(request.offset)||request.offset<0||!Number.isSafeInteger(request.length)||request.length<1)return {status:'invalid_range'};
     if(request.length>MAX_RAW_READ_BYTES)return {status:'limit_exceeded',maxBytes:MAX_RAW_READ_BYTES};
+    return this.readRange(ref,request.offset,request.length);
+  }
+
+  /** Host-internal bounded whole-file read sharing the exact authorization, hash
+   * and size checks of read() without re-reading and re-hashing each 4 MiB chunk
+   * in 64 KiB slices. */
+  async readFull(ref:RawRef,maxBytes:number):Promise<RawReadResult> {
+    if(!Number.isSafeInteger(maxBytes)||maxBytes<1)return {status:'invalid_range'};
+    return this.readRange(ref,0,maxBytes,true);
+  }
+
+  private async readRange(ref:RawRef,offset:number,length:number,enforceTotalLimit=false):Promise<RawReadResult> {
     const file=versionRef.exec(ref);
     if(file){
       let version:ReturnType<FileStore['version']>;
@@ -68,15 +80,19 @@ export class FileRawReader implements RawReader {
       try{size=this.store.assets.get(version.object_hash).bytes;}catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       const manifest=JSON.parse(version.manifest) as {sizeBytes:number;item:{mimeType?:string}};
       if(size!==manifest.sizeBytes)throw new StoreError('File original size mismatch',500);
-      if(request.offset>size)return {status:'invalid_range',totalBytes:size};
-      const end=Math.min(size,request.offset+request.length),parts:Buffer[]=[];
-      try{if(end>request.offset)for(const part of this.files.bytes(version.capture_id,request.offset,end-1))parts.push(part);}
+      if(enforceTotalLimit&&size>length)return {status:'limit_exceeded',maxBytes:length};
+      if(offset>size)return {status:'invalid_range',totalBytes:size};
+      const end=Math.min(size,offset+length),parts:Buffer[]=[];
+      try{if(end>offset)for(const part of this.files.bytes(version.capture_id,offset,end-1)){
+        if(!this.permitted(()=>this.access.mayReadFileVersion(version.source_id,version.capture_id)))return {status:'unavailable'};
+        parts.push(part);
+      }}
       catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       let current:ReturnType<FileStore['version']>;
       try{current=this.files.version(version.capture_id);}catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       if(current.object_hash!==version.object_hash||!this.permitted(()=>this.access.mayReadFileVersion(version.source_id,version.capture_id)))return {status:'unavailable'};
       const bytes=Uint8Array.from(Buffer.concat(parts));
-      return {status:'available',ref,mediaType:mediaType(manifest.item.mimeType),totalBytes:size,offset:request.offset,bytes,nextOffset:end<size?end:null};
+      return {status:'available',ref,mediaType:mediaType(manifest.item.mimeType),totalBytes:size,offset,bytes,nextOffset:end<size?end:null};
     }
     const imported=archivedRef.exec(ref);
     if(imported){
@@ -87,17 +103,19 @@ export class FileRawReader implements RawReader {
       let size:number;
       try{size=this.store.assets.get(record.hash).bytes;}catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       if(size!==record.sizeBytes)throw new StoreError('Archived original size mismatch',500);
-      if(request.offset>size)return {status:'invalid_range',totalBytes:size};
-      const end=Math.min(size,request.offset+request.length),parts:Buffer[]=[];
-      try{if(end>request.offset)for(const part of this.store.assets.bytes(record.hash,request.offset,end-1)){
+      if(enforceTotalLimit&&size>length)return {status:'limit_exceeded',maxBytes:length};
+      if(offset>size)return {status:'invalid_range',totalBytes:size};
+      const end=Math.min(size,offset+length),parts:Buffer[]=[];
+      try{if(end>offset)for(const part of this.store.assets.bytes(record.hash,offset,end-1)){
         const current=this.archived.get(record.id);if(current.hash!==record.hash)throw new StoreError('Archived original changed',409);
+        if(!this.permitted(()=>this.access.mayReadArchivedFile(record.id)))return {status:'unavailable'};
         parts.push(part);
       }}catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       let current:ReturnType<ArchivedFileStore['get']>;
       try{current=this.archived.get(record.id);}catch(error){if(missing(error))return {status:'unavailable'};throw error;}
       if(current.hash!==record.hash||!this.permitted(()=>this.access.mayReadArchivedFile(record.id)))return {status:'unavailable'};
       const bytes=Uint8Array.from(Buffer.concat(parts));
-      return {status:'available',ref,mediaType:mediaType(record.mimeType),totalBytes:size,offset:request.offset,bytes,nextOffset:end<size?end:null};
+      return {status:'available',ref,mediaType:mediaType(record.mimeType),totalBytes:size,offset,bytes,nextOffset:end<size?end:null};
     }
     return {status:'missing'};
   }

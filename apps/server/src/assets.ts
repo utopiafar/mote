@@ -4,7 +4,7 @@ import {assetSchemaInstallation} from './asset-evidence-schema.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
 import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,writeContentFile} from './private-storage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -16,13 +16,20 @@ export type Asset={hash:string;bytes:number;parts:number;format:'chunks'|'blob';
 const hashOf=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const syncDirectory=(path:string)=>{const fd=openSync(path,'r');try{fsyncSync(fd);}finally{closeSync(fd);}};
 export const ASSET_BUFFER_MAX_BYTES=512*1024*1024;
+/** Process-local read-pin refcounts keyed by resolved vault directory and asset hash.
+ * Protects in-flight read generators/streams from concurrent sweeps (including peer
+ * Store instances on the same vault) without issuing SQLite INSERT/DELETE writes or
+ * incrementing total_changes() on every read. */
+const activeReadPins=new Map<string,Map<string,number>>();
 
 /** Single unified content-addressed binary store backed by the unified `assets` table
  * and durable `item_artifacts` GC pins (no asset_parts / asset_pins / asset_references shadow tables). */
 export class AssetStore {
  readonly directory:string;
+ private readonly pinScope:string;
  private uploads=new Map<string,Promise<unknown>>();
  constructor(private store:Store){
+  this.pinScope=resolve(store.directory);
   const root=join(store.directory,'files');privateDirectory(root);this.directory=join(root,'objects');privateDirectory(this.directory);
   installSchemaPlan(store.db,[unifiedStorageSchemaInstallation,assetSchemaInstallation]);
  }
@@ -49,7 +56,24 @@ export class AssetStore {
   this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'asset_pin',?,'','{}',1,?,?)").run(id,hash,expires,now,now);
   return ()=>{try{if(this.store.db.isOpen)this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='asset_pin'").run(id);}catch{}};
  }
+ private holdRead(hash:string){
+  let scoped=activeReadPins.get(this.pinScope);
+  if(!scoped){scoped=new Map();activeReadPins.set(this.pinScope,scoped);}
+  scoped.set(hash,(scoped.get(hash)??0)+1);
+  let released=false;
+  return ()=>{
+   if(released)return;
+   released=true;
+   const current=activeReadPins.get(this.pinScope);
+   if(!current)return;
+   const next=(current.get(hash)??1)-1;
+   if(next<=0)current.delete(hash);
+   else current.set(hash,next);
+   if(current.size===0)activeReadPins.delete(this.pinScope);
+  };
+ }
  private isPinned(hash:string,now=Date.now()):boolean{
+  if((activeReadPins.get(this.pinScope)?.get(hash)??0)>0)return true;
   return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(hash,now));
  }
  put(bytes:Buffer){return this.putParts([bytes],bytes.length);}
@@ -130,29 +154,34 @@ export class AssetStore {
    return {hash,bytes:size,parts:part,format:'chunks',release:release!};
   }finally{if(metadataFd!==undefined)closeSync(metadataFd);rmSync(staging,{recursive:true,force:true});}
  }
- private part(asset:Asset,index:number){
-  this.directories();const parent=join(this.directory,asset.hash);privateDirectory(parent);
+ private part(asset:Asset,index:number,partChecksums?:readonly string[]){
+  const parent=join(this.directory,asset.hash);
   const path=join(parent,String(index)),plain=path+'.plain';
   if(existsSync(plain)){privateFile(plain);if(statSync(plain).size>FILE_PART_BYTES)throw new StoreError('Asset part exceeds request resources',500);}
   const bytes=readContentFile(path);
-  let expected:string|undefined;
-  if(asset.metadata_json){try{const parsed=JSON.parse(asset.metadata_json) as {partChecksums?:string[]};expected=parsed.partChecksums?.[index];}catch{}}
+  let expected=partChecksums?.[index];
+  if(expected===undefined&&!partChecksums&&asset.metadata_json){try{const parsed=JSON.parse(asset.metadata_json) as {partChecksums?:string[]};expected=parsed.partChecksums?.[index];}catch{}}
   if(expected&&hashOf(bytes)!==expected)throw new StoreError('Asset checksum mismatch',500);
   return bytes;
  }
+ private parsePartChecksums(asset:Asset):readonly string[]|undefined{
+  if(!asset.metadata_json)return undefined;
+  try{return (JSON.parse(asset.metadata_json) as {partChecksums?:string[]}).partChecksums;}catch{return undefined;}
+ }
  verify(asset:Asset){const digest=createHash('sha256');let total=0;for(const bytes of this.parts(asset)){total+=bytes.length;digest.update(bytes);}if(total!==asset.bytes||digest.digest('hex')!==asset.hash)throw new StoreError('Asset checksum mismatch',500);}
- private *parts(asset:Asset){for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
+ private *parts(asset:Asset){const checksums=this.parsePartChecksums(asset);for(let index=0;index<asset.parts;index++){const bytes=this.part(asset,index,checksums);if(bytes.length!==Math.min(FILE_PART_BYTES,asset.bytes-index*FILE_PART_BYTES))throw new StoreError('Asset part size mismatch',500);yield bytes;}}
  *bytes(hash:string,start=0,end?:number):Generator<Buffer>{
   const asset=this.get(hash);end??=asset.bytes-1;
   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end>=asset.bytes||start>end){if(asset.bytes===0&&start===0)return;throw new StoreError('Invalid asset range',416);}
-  const release=this.hold(hash);
+  const release=this.holdRead(hash);
   try{
    if(asset.format==='blob'){
     const raw=readContentFile(join(this.store.directory,'blobs',hash));
     yield raw.subarray(start,end+1);
     return;
    }
-   for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=this.part(asset,part);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
+   const checksums=this.parsePartChecksums(asset);
+   for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=this.part(asset,part,checksums);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
   }finally{release();}
  }
  read(hash:string){const asset=this.get(hash);if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);const bytes=Buffer.concat([...this.bytes(hash)],asset.bytes);if(hashOf(bytes)!==hash)throw new StoreError('Asset checksum mismatch',500);return bytes;}
