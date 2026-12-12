@@ -333,6 +333,30 @@ describe('MC2-04 repeated offline fallback', () => {
     expect(new URL(loadURL.mock.lastCall![0]).origin).toBe(nextOrigin);
     expect(loader.offline).toBe(false);
   });
+
+  it('notifies offline transitions only when the Central window changes between online and offline', async () => {
+    const transitions: boolean[] = [];
+    let shouldFail = true;
+    mockTicketRequest();
+    const loadURL = vi.fn(async (url: string) => {
+      if (url !== offlineUrl && shouldFail) throw Error('fixture Central unreachable');
+    });
+    const loader = new CentralWindowLoader(
+      { loadURL, isDestroyed: () => false },
+      () => ({ serverUrl: origin, token: credential }),
+      offlineUrl,
+      offline => transitions.push(offline),
+    );
+
+    await loader.load();
+    await loader.load();
+    expect(transitions).toEqual([true]);
+
+    shouldFail = false;
+    await loader.load();
+    await loader.load();
+    expect(transitions).toEqual([true, false]);
+  });
 });
 
 describe('MC2-06 trusted local-window IPC sender', () => {

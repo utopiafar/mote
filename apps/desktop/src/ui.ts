@@ -6,7 +6,7 @@ import {sourceSelectionResult} from './source-selection-result';
 import {createWorkPendingUi} from './work-pending-ui';
 import {queueImportPresentation} from './queue-import-presentation';
 import {createCaptureContextUi} from './capture-context-ui';
-import {renderSettingsWorkspace,beginDiagnosticFactsRefresh} from './settings-workspace';
+import {renderSettingsWorkspace,beginDiagnosticFactsRefresh,openConnectionSettings,releaseConnectionSettingsDisclosure} from './settings-workspace';
 import {createBackupOperationUi} from './backup-operation-ui';
 import {desktopAppearance} from './appearance';
 import {createContentLibraryUi} from './content-library-ui';
@@ -65,7 +65,7 @@ function refreshContent():Promise<void>{return libraryUi.refresh();}
 const sourceWorkspace=createSourceWorkspaceUi(desktopApi,{openDetail:()=>showPage('source-detail'),edit:id=>void editSource(id),toggle:row=>sourceAction(()=>desktopApi.updateSource(row.source.id,{...row.source,enabled:!row.source.enabled})),content:()=>showPage('records'),read:item=>libraryUi.open(item)});
 const workPendingUi=createWorkPendingUi(desktopApi,item=>void libraryUi.open(item),()=>showPage('uploads'));
 const syncHistoryUi = createSyncHistoryUi(desktopApi, page => showPage(page));
-const workActivityUi=createWorkActivityUi(desktopApi,page=>showPage(page));
+const workActivityUi=createWorkActivityUi(desktopApi,page=>{if(showPage(page)&&page==='connection')openConnectionSettings();});
 const permissionsUi=createPermissionsUi(desktopApi);
 const captureSyncUi=createCaptureSyncUi(desktopApi,{
   start:()=>byId('start').click(),
@@ -101,6 +101,7 @@ function showPage(page: Page, focus = true, preserveSettingsDraft = false, prese
       byId<HTMLTextAreaElement>('connection-input').value = '';
       // Confirmed pairing still commits if the user navigates away while it is running.
       if (!settingsApplying) void desktopApi.cancelConnection().catch(() => {});
+      releaseConnectionSettingsDisclosure();
     }
   }
   if(currentPage==='source-editor'&&page!=='source-editor')invalidateSourceEditor();
@@ -145,7 +146,7 @@ function showPage(page: Page, focus = true, preserveSettingsDraft = false, prese
 }
 for (const button of Array.from(document.querySelectorAll<HTMLElement>('[data-nav]:not([data-presentation-nav])'))) button.addEventListener('click', () => {
   const page = button.dataset.nav as Page;
-  if (pageNames.includes(page)) showPage(page);
+  if (pageNames.includes(page) && showPage(page) && page === 'connection' && button.closest('[data-page="settings"]') === null) openConnectionSettings();
 });
 byId('connection-central-content').addEventListener('click',()=>openCentral('library'));
 byId('settings-central-models').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('models')));
@@ -167,7 +168,7 @@ for (const button of Array.from(document.querySelectorAll<HTMLElement>('[data-ad
   else if(action==='source')showPage('sources');
   else if(action==='folder'||action==='file')void beginSourceSelection(action==='folder'?'directory':'files');
   else if(action==='lark'){
-    if(!currentStatus?.config.serverUrl){showPage('connection');feedback(moteText('先连接你的中央，即可打开中央仓库。'));return;}
+    if(!currentStatus?.config.serverUrl){if(showPage('connection'))openConnectionSettings(document,{focusInput:true});feedback(moteText('先连接你的中央，即可打开中央仓库。'));return;}
     void perform(()=>desktopApi.openCentral('lark'));
   }
 });
@@ -225,7 +226,9 @@ desktopApi.onNavigate?.(page => {
   if(page==='capture-start'){if(showPage('screen',true,true))byId('start').click();}
   else if (page === 'central') openCentral('ask');
   // The host has already revealed the local window for these requests.
-  else if (page !== localWindowSettings && pageNames.includes(page)) showPage(page);
+  else if (page !== localWindowSettings && pageNames.includes(page)) {
+    if (showPage(page) && page === 'connection') openConnectionSettings(document, { focusInput: true });
+  }
 });
 
 function feedback(message: string, success = false): void {
@@ -618,7 +621,7 @@ void desktopApi.status().then(render).catch(() => feedback(moteText("无法连�
 
 byId('note-attachments').addEventListener('click',()=>void perform(()=>desktopApi.openCentral('notes')));
 function openCentral(page: string): void {
-  if (!currentStatus?.config.serverUrl) { showPage('connection'); feedback(moteText("先连接你的中央，即可打开中央仓库。")); return; }
+  if (!currentStatus?.config.serverUrl) { if (showPage('connection')) openConnectionSettings(document, { focusInput: true }); feedback(moteText("先连接你的中央，即可打开中央仓库。")); return; }
   void perform(() => desktopApi.openCentral(page));
 }
 byId('home-feature-guide').addEventListener('click', () => openCentral('guide'));
@@ -761,7 +764,7 @@ let sourceEditingContext:import('./source-context-outbox').SourceContextState|un
 const sourceAddDialog=byId<HTMLDialogElement>('source-add-dialog');
 byId('source-add').addEventListener('click',()=>sourceAddDialog.showModal());
 byId('source-add-close').addEventListener('click',()=>sourceAddDialog.close());
-for(const id of ['source-central','source-cloud-choice'])byId(id).addEventListener('click',()=>{sourceAddDialog.close();if(!currentStatus?.config.serverUrl){showPage('connection');feedback(moteText('先连接你的中央，即可打开中央仓库。'));return;}void perform(()=>desktopApi.openCentral('sources'));});
+for(const id of ['source-central','source-cloud-choice'])byId(id).addEventListener('click',()=>{sourceAddDialog.close();if(!currentStatus?.config.serverUrl){if(showPage('connection'))openConnectionSettings(document,{focusInput:true});feedback(moteText('先连接你的中央，即可打开中央仓库。'));return;}void perform(()=>desktopApi.openCentral('sources'));});
 function renderSourceDestination():void {
   const config=currentStatus?.config;byId('source-destination').textContent=config?.serverUrl||moteText('尚未连接中央，先保存在本机');
   byId('source-destination-state').textContent=!config?.tokenConfigured?moteText('未连接'):config.syncPaused?moteText('发送已暂停'):moteText('已连接');

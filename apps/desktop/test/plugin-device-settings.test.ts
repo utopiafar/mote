@@ -125,7 +125,8 @@ it('keeps the saved connection until an explicit confirmation and consumes the r
     });
     await plugin.initialize();
     settings = plugin.settings();
-    plugin.attach({...runtime, status: () => generatedStatus(plugin.settings()), onSettings: value => { settings = value; }});
+    const verified = vi.fn();
+    plugin.attach({...runtime, status: () => generatedStatus(plugin.settings()), onSettings: value => { settings = value; }, onConnectionVerified: verified});
 
     const fake = makeRouter();
     const host = new DesktopIpcHost(fake.router);
@@ -167,6 +168,10 @@ it('keeps the saved connection until an explicit confirmation and consumes the r
     });
     expect(self.status).toBe(200);
     expect((await self.json() as {credential: {id: string}}).credential.id).toBe(status.identity?.credential.id);
+
+    const tested = await okValue(fake.invoke(deviceSettingsChannels.connectionTest, view())) as {state: string};
+    expect(tested.state).toBe('connected');
+    expect(verified).toHaveBeenCalledTimes(1);
 
     // The same plugin scope owns language, capture-context declarations and
     // permission status; the renderer never receives the underlying manager.
