@@ -171,7 +171,17 @@ internal class NativeAskController(
         listOf(
             "runId", "runStatus", "messageId", "activeRequest", "failureDetails", "evidenceIds", "anchorEvidenceIds",
             "anchorMaterialRef", "scopeDirty", "scopeLabel", "imageUploads", "supplementTask", "recoveringAcceptedMessage", "scroll",
+            "freshContext",
         ).forEach(state::remove)
+    }
+
+    fun freshContext(): Boolean = state.optBoolean("freshContext", false)
+    fun setFreshContext(enabled: Boolean): Boolean {
+        if (busy()) return false
+        state.put("freshContext", enabled)
+        if (enabled) NativeAskEvidenceScope.clear(state)
+        persist()
+        return true
     }
 
     fun beginEvidence(id: String, label: String? = null): Boolean {
@@ -223,7 +233,9 @@ internal class NativeAskController(
     fun material(): String? = NativeAskEvidenceScope.material(state)
     fun material(value: JSONObject): String? = NativeAskEvidenceScope.material(value)
     fun writeScope(input: JSONObject) = NativeAskEvidenceScope.writeInput(state, input)
-    fun restoreScope(conversation: JSONObject) = NativeAskEvidenceScope.restore(state, conversation)
+    fun restoreScope(conversation: JSONObject) {
+        if (!freshContext()) NativeAskEvidenceScope.restore(state, conversation)
+    }
     fun validate(receipt: JSONObject, admitted: JSONObject? = null) = NativeAskRunState.validate(receipt, admitted)
 
     fun pendingImages(): JSONArray = NativeAskImages.pending(state)
@@ -285,6 +297,8 @@ internal class NativeAskController(
         if (attachments.length() > 0) {
             body.put("attachmentIds", JSONArray((0 until attachments.length()).map { attachments.getJSONObject(it).getString("id") }))
         }
+        state.optString("modelProfileId").trim().takeIf(String::isNotEmpty)?.let { body.put("modelProfileId", it) }
+        state.optString("modelOverride").trim().takeIf(String::isNotEmpty)?.let { body.put("modelOverride", it) }
         return body.also { state.put("pending", it) }
     }
 

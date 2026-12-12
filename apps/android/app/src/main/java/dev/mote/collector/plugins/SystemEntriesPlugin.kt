@@ -199,15 +199,21 @@ internal object NotificationSettings {
         )
     }
 
-    fun request(value: NotificationSettingsValue, enabled: Boolean, quietHours: QuietHours?): JSONObject =
+    fun commonTimeZones(current: String, system: String = java.time.ZoneId.systemDefault().id): List<String> =
+        listOf(current, system, "Asia/Shanghai", "UTC", "Asia/Tokyo", "America/New_York", "America/Los_Angeles", "Europe/London")
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .distinct()
+
+    fun request(value: NotificationSettingsValue, enabled: Boolean, quietHours: QuietHours?, timeZone: String = value.timeZone): JSONObject =
         JSONObject().put("revision", value.revision).put("value", JSONObject()
             .put("enabled", enabled)
-            .put("timeZone", value.timeZone)
+            .put("timeZone", timeZone.ifBlank { value.timeZone })
             .put("quietHours", quietHours?.let { JSONObject().put("start", it.start).put("end", it.end) } ?: JSONObject.NULL)
             .put("minIntervalMinutes", value.minIntervalMinutes))
 
-    fun save(client: CentralClient, value: NotificationSettingsValue, enabled: Boolean, quietHours: QuietHours?): NotificationSettingsValue =
-        parse(client.put(PATH, request(value, enabled, quietHours)))
+    fun save(client: CentralClient, value: NotificationSettingsValue, enabled: Boolean, quietHours: QuietHours?, timeZone: String = value.timeZone): NotificationSettingsValue =
+        parse(client.put(PATH, request(value, enabled, quietHours, timeZone)))
 
     private val time = Regex("([01]\\d|2[0-3]):[0-5]\\d")
 

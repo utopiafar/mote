@@ -745,6 +745,41 @@ class MainActivity : MoteActivity() {
         val heading = designHeading(MoteI18n.text("资料库"))
         heading.setPadding(0, 0, 0, 0)
         (heading.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(10)
+        if (runCatching { CentralAccess.resolve(this).client != null }.getOrDefault(false)) {
+            val strip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                tag = "library-quick-views"
+            }
+            val entries = listOf(
+                Triple("import", MoteI18n.text("导入")) { CentralPluginWebActivity.launch(this, "#/library/import", MoteI18n.text("导入")) },
+                Triple("insights", MoteI18n.text("发现")) { openCentral("insights") },
+                Triple("files", MoteI18n.text("文件")) { openCentral("files") },
+                Triple("notes", MoteI18n.text("笔记")) { openCentral("notes") },
+                Triple("coding-status", MoteI18n.text("Coding 同步状态")) { CentralPluginWebActivity.launch(this, "#/library?view=coding-status", MoteI18n.text("Coding 同步状态")) },
+            )
+            for ((id, label, action) in entries) {
+                strip.addView(TextView(this).apply {
+                    text = label
+                    tag = "library-quick:$id"
+                    gravity = Gravity.CENTER
+                    setSingleLine()
+                    minimumHeight = dp(34)
+                    setPadding(dp(12), 0, dp(12), 0)
+                    MoteUi.type(this, NativeFontRole.ACTION)
+                    MoteUi.textColor(this, NativeColorRole.INK)
+                    NativePresentationStyles.bind(this, "library-quick-chip") {
+                        it.background = MoteUi.clickable(this@MainActivity, NativeColorRole.FILL, NativeRadiusRole.PILL, false)
+                    }
+                    isFocusable = true
+                    setOnClickListener { action() }
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+            }
+            content.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(strip)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        }
         val materials = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(materials)
         libraryView = LibraryCaptureView(this, materials, libraryState, ::addCaptureRow) { original ->
@@ -1145,7 +1180,31 @@ class MainActivity : MoteActivity() {
         text(MoteI18n.text("结束时间"), NativeFontRole.SUPPORT, NativeColorRole.MUTED, parent = hours)
         hours.addView(end, LinearLayout.LayoutParams(-1, dp(MoteTheme.controlHeight)))
         body.addView(hours)
-        text(MoteI18n.text("时区") + " · " + value.timeZone, NativeFontRole.META, NativeColorRole.MUTED, parent = body)
+        var selectedTimeZone = value.timeZone
+        val timeZoneView = text(MoteI18n.text("时区") + " · " + selectedTimeZone, NativeFontRole.META, NativeColorRole.MUTED, parent = body).apply {
+            tag = "notifications-timezone"
+            minimumHeight = dp(MoteTheme.controlHeight)
+            gravity = Gravity.CENTER_VERTICAL
+            isEnabled = !value.readOnly
+            if (!value.readOnly) {
+                isFocusable = true
+                MoteUi.textColor(this, NativeColorRole.ACCENT)
+                background = MoteUi.clickable(this@MainActivity, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTROL, false)
+                setOnClickListener {
+                    val options = NotificationSettings.commonTimeZones(selectedTimeZone)
+                    val checked = options.indexOf(selectedTimeZone).coerceAtLeast(0)
+                    MoteDialogBuilder(this@MainActivity)
+                        .setTitle(MoteI18n.text("时区"))
+                        .setSingleChoiceItems(options.toTypedArray(), checked) { dlg, which ->
+                            selectedTimeZone = options[which]
+                            text = MoteI18n.text("时区") + " · " + selectedTimeZone
+                            dlg.dismiss()
+                        }
+                        .setNegativeButton(MoteI18n.text("取消"), null)
+                        .show()
+                }
+            }
+        }
         if (value.readOnly) {
             text(MoteI18n.text("当前服务只读，无法保存。"), NativeFontRole.SUPPORT, NativeColorRole.MUTED, parent = body)
         }
@@ -1154,13 +1213,15 @@ class MainActivity : MoteActivity() {
             val selected = if (quiet.checked) QuietHours(start.text.toString().trim(), end.text.toString().trim()) else null
             if (!NotificationSettings.validTime(selected)) { toast(MoteI18n.text("时间格式无法识别。")); return@button }
             if (!NotificationSettings.validate(selected)) { toast(MoteI18n.text("开始和结束时间不能相同。")); return@button }
-            uiTask.start(MoteI18n.text("正在保存…"), {}, { NotificationSettings.save(client, value, enabled.checked, selected) }) { result ->
+            val chosenZone = selectedTimeZone
+            uiTask.start(MoteI18n.text("正在保存…"), {}, { NotificationSettings.save(client, value, enabled.checked, selected, chosenZone) }) { result ->
                 if (isDestroyed || isFinishing) return@start
                 result.onSuccess { toast(MoteI18n.text("已保存")); loadNotifications(body, client) }
                     .onFailure { toast(it.message ?: MoteI18n.text("需要处理")) }
             }
         }
         save.isEnabled = !value.readOnly
+        timeZoneView.contentDescription = MoteI18n.text("时区") + " · " + selectedTimeZone
     }
 
     private fun centralHost(server: String): String {

@@ -2061,5 +2061,12 @@
   "管理连接器与授权": "Manage connectors & authorization",
   "已启用的中央插件页可直接在应用内打开，或固定到菜单。": "Enabled Central plugin pages open directly in the app and can be pinned to the menu.",
   "固定到菜单": "Pin to menu",
-  "Agent 运行时": "Agent runtimes"
+  "Agent 运行时": "Agent runtimes",
+  "引用依据": "Citations",
+  "建议操作": "Suggested actions",
+  "正在整理…": "Organizing…",
+  "新上下文": "Fresh context",
+  "正在搜索…": "Searching…",
+  "动态详情": "Activity detail",
+  "编辑事项": "Edit matter"
 }

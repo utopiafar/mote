@@ -131,6 +131,17 @@ class SystemEntriesNotificationPageTest {
             .filter { it.parent === body && it !is Button }.toList()
         assertEquals(2, notices.size) // Time zone and the read-only notice.
         assertFalse(action().isEnabled)
+        assertFalse(body.findViewWithTag<View>("notifications-timezone").isEnabled)
+    }
+
+    @Test fun timezonePickerOptionsAreDeduplicatedAndExplicitTimezoneIsSentOnSave() {
+        val options = dev.mote.collector.plugins.NotificationSettings.commonTimeZones("Asia/Shanghai", "UTC")
+        assertEquals(options.distinct(), options)
+        assertEquals("Asia/Shanghai", options.first())
+        assertTrue("America/New_York" in options)
+        val parsed = dev.mote.collector.plugins.NotificationSettings.parse(configuration())
+        val payload = dev.mote.collector.plugins.NotificationSettings.request(parsed, true, null, "Asia/Tokyo")
+        assertEquals("Asia/Tokyo", payload.getJSONObject("value").getString("timeZone"))
     }
 
     private fun load(client: CentralClient? = null) {

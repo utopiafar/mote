@@ -5,8 +5,12 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
 import android.text.InputFilter
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.format.DateFormat
 import android.view.Gravity
 import android.view.View
@@ -17,12 +21,14 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import dev.mote.collector.AdvancedWebTarget
+import dev.mote.collector.AssistantCard
 import dev.mote.collector.AssistantFeedViewModel
 import dev.mote.collector.AssistantHttpBindings
 import dev.mote.collector.AssistantJson
 import dev.mote.collector.AssistantOpen
 import dev.mote.collector.AssistantPresentation
 import dev.mote.collector.AssistantProof
+import dev.mote.collector.AssistantRoutine
 import dev.mote.collector.AssistantScope
 import dev.mote.collector.AssistantTaskView
 import dev.mote.collector.CalendarActionsActivity
@@ -33,6 +39,7 @@ import dev.mote.collector.CentralContent
 import dev.mote.collector.CentralDraftWrites
 import dev.mote.collector.CentralFailure
 import dev.mote.collector.CentralScreens
+import dev.mote.collector.LibraryBrowseUi
 import dev.mote.collector.MemoryDetailPanel
 import dev.mote.collector.MoteApplication
 import dev.mote.collector.MoteDialogBuilder
@@ -194,6 +201,8 @@ internal data class AssistantFeedRow(
     val at: String?,
     val evidenceRef: String?,
     val readAt: String?,
+    val subject: String? = null,
+    val hasActivity: Boolean = false,
 ) {
     val stale get() = title == null
     val discovery get() = kind == "discovery"
@@ -207,24 +216,76 @@ internal data class AssistantFeedRow(
                 return AssistantFeedRow(id, 0, kind, null, null, null, null, null)
             }
             val title = AssistantJson.string(row, "title")
-            val heading = listOfNotNull(AssistantJson.optional(row, "subject"), AssistantJson.optional(row, "action"))
+            val subject = AssistantJson.optional(row, "subject")?.trim()?.takeIf(String::isNotEmpty)
+            val heading = listOfNotNull(subject, AssistantJson.optional(row, "action"))
                 .joinToString(" ").ifEmpty { title }
             val summary = AssistantJson.optional(row, "gist") ?: title.takeIf { heading != it }
                 ?: AssistantJson.string(row, "body").take(120).replace('\n', ' ').replace('\r', ' ')
+            val activity = row.optJSONObject("activity")
+            val at = activity?.let { AssistantJson.optional(it, "at") } ?: AssistantJson.time(row, "createdAt")
             return AssistantFeedRow(
                 id, if (kind == "discovery") 0 else AssistantJson.revision(row), kind, heading, summary,
-                AssistantJson.time(row, "createdAt"), AssistantProof.cardEvidence(row).firstOrNull()?.ref,
+                at, AssistantProof.cardEvidence(row).firstOrNull()?.ref,
                 AssistantJson.nullable(row, "readAt"),
+                subject = subject,
+                hasActivity = activity != null,
             )
         }
     }
 }
+
+internal data class AssistantFollowupStatus(
+    val pendingCount: Int,
+    val blockedCount: Int,
+    val canRetry: Boolean,
+) {
+    val active get() = pendingCount > 0 || blockedCount > 0
+
+    companion object {
+        fun read(row: JSONObject): AssistantFollowupStatus = AssistantFollowupStatus(
+            pendingCount = row.optInt("pendingCount", 0).coerceAtLeast(0),
+            blockedCount = row.optInt("blockedCount", 0).coerceAtLeast(0),
+            canRetry = row.optBoolean("canRetry", false),
+        )
+    }
+}
+
+internal data class AssistantActivityEntry(
+    val version: String,
+    val kind: String,
+    val body: String,
+    val at: String,
+    val evidence: List<AssistantProof>,
+    val evidenceStale: Boolean,
+) {
+    companion object {
+        fun read(row: JSONObject): AssistantActivityEntry {
+            val activity = row.optJSONObject("activity")
+            val kind = activity?.let { AssistantJson.optional(it, "kind") } ?: "milestone"
+            val at = activity?.let { AssistantJson.optional(it, "at") } ?: AssistantJson.time(row, "createdAt")
+            return AssistantActivityEntry(
+                version = AssistantJson.string(row, "version"),
+                kind = kind,
+                body = AssistantJson.string(row, "body"),
+                at = at,
+                evidence = AssistantProof.cardEvidence(row),
+                evidenceStale = row.optBoolean("evidenceStale", false),
+            )
+        }
+    }
+}
+
+internal data class AssistantActivityHistoryPage(
+    val items: List<AssistantActivityEntry>,
+    val nextCursor: String?,
+)
 
 internal data class AssistantFeedData(
     val revision: String,
     val items: List<AssistantFeedRow>,
     val nextCursor: String?,
     val categories: List<Pair<String, Int>>,
+    val followupStatus: AssistantFollowupStatus? = null,
 ) {
     fun append(next: AssistantFeedData): AssistantFeedData {
         if (next.revision != revision) throw CentralFailure(409)
@@ -238,6 +299,20 @@ internal data class AssistantFeedData(
             else -> row
         }
     })
+
+    fun groupedBySubject(): List<Pair<String?, List<AssistantFeedRow>>> {
+        if (items.isEmpty()) return emptyList()
+        val bySubject = linkedMapOf<String?, MutableList<AssistantFeedRow>>()
+        for (item in items) {
+            val key = item.subject?.trim()?.takeIf(String::isNotEmpty)
+            bySubject.getOrPut(key) { mutableListOf() }.add(item)
+        }
+        return bySubject.entries
+            .map { (subject, group) -> subject to group.toList() }
+            .sortedByDescending { (_, group) ->
+                group.firstOrNull()?.at?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() } ?: Long.MIN_VALUE
+            }
+    }
 }
 
 internal class AssistantFeed(private val api: CentralAssistant) {
@@ -257,6 +332,7 @@ internal class AssistantFeed(private val api: CentralAssistant) {
             AssistantJson.rows(page, "items", AssistantFeedRow::read),
             AssistantJson.cursor(page),
             AssistantJson.rows(page, "categories") { AssistantJson.string(it, "name") to it.getInt("count") },
+            page.optJSONObject("followupStatus")?.let(AssistantFollowupStatus::read),
         )
     }
 
@@ -267,6 +343,31 @@ internal class AssistantFeed(private val api: CentralAssistant) {
         if (current.stale || current.state == "stale") throw CentralFailure(409)
         check(current.id == row.id && current.readAt != null)
         return row.copy(readAt = current.readAt, revision = current.revision, evidenceRef = current.evidence.firstOrNull()?.ref)
+    }
+
+    fun retryBlocked() {
+        api.client.post("/api/assistant/followup/retry-blocked", JSONObject())
+    }
+
+    fun activityDetail(id: String): AssistantCard = api.card(id)
+
+    fun activityHistory(id: String, cursor: String? = null): AssistantActivityHistoryPage {
+        val page = api.history(id, cursor)
+        return AssistantActivityHistoryPage(
+            items = AssistantJson.rows(page, "items", AssistantActivityEntry::read)
+                .sortedByDescending { runCatching { java.time.Instant.parse(it.at).toEpochMilli() }.getOrDefault(0L) },
+            nextCursor = AssistantJson.cursor(page),
+        )
+    }
+
+    fun followActivity(cardId: String, expectedRevision: Long) {
+        api.client.post(
+            "/api/assistant/matter-commands",
+            JSONObject()
+                .put("type", "follow-activity")
+                .put("cardId", cardId)
+                .put("expectedRevision", expectedRevision),
+        )
     }
 }
 
@@ -332,13 +433,25 @@ internal data class AssistantIdeasData(
     fun handled(row: AssistantIdeaRow) = copy(yours = yours - row, mine = mine - row)
 }
 
-internal fun AssistantIdeasData?.rows(filter: IdeasFilter, calendar: List<CalendarNeedRow>): List<IdeasRow> = buildList {
-    if (filter == IdeasFilter.ALL || filter == IdeasFilter.YOURS) {
-        addAll(calendar)
-        addAll(this@rows?.yours.orEmpty())
+internal fun AssistantIdeasData?.rows(
+    filter: IdeasFilter,
+    calendar: List<CalendarNeedRow>,
+    query: String = "",
+): List<IdeasRow> {
+    val needle = query.trim().lowercase()
+    fun matches(text: String?) = needle.isEmpty() || text?.lowercase()?.contains(needle) == true
+    return buildList {
+        if (filter == IdeasFilter.ALL || filter == IdeasFilter.YOURS) {
+            addAll(calendar.filter { matches(it.title) })
+            addAll(this@rows?.yours.orEmpty().filter { matches(it.title) || matches(it.detail) })
+        }
+        if (filter == IdeasFilter.ALL || filter == IdeasFilter.MINE) {
+            addAll(this@rows?.mine.orEmpty().filter { matches(it.title) || matches(it.detail) })
+        }
+        if (filter == IdeasFilter.ALL || filter == IdeasFilter.STARTED) {
+            addAll(this@rows?.started.orEmpty().filter { matches(it.title) })
+        }
     }
-    if (filter == IdeasFilter.ALL || filter == IdeasFilter.MINE) addAll(this@rows?.mine.orEmpty())
-    if (filter == IdeasFilter.ALL || filter == IdeasFilter.STARTED) addAll(this@rows?.started.orEmpty())
 }
 
 internal class AssistantIdeas(
@@ -606,15 +719,38 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     private var query = AssistantFeedQuery()
     private var snapshot: AssistantFeedData? = null
     private var error: Throwable? = null
+    private var grouped = false
+    private var initialWindow = true
+    private var retryingFollowup = false
+    private var activeActivityId: String? = null
+    private var activityCard: AssistantCard? = null
+    private var activityHistory: AssistantActivityHistoryPage? = null
+    private var activityError: Throwable? = null
+    private val followupBanner = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val pollTick = Runnable { if (valid() && activeActivityId == null && !task.busy) refresh() }
 
     init {
-        ui.assistantTabHeader(MoteI18n.text("动态"), MoteGlyph.SEARCH, "搜索动态") { search() }
-        watchRevisions { refresh() }
+        root.addView(followupBanner, 1)
+        installListHeader()
+        watchRevisions { if (activeActivityId == null) refresh() else loadActivity(activeActivityId!!) }
         refresh()
     }
 
+    private fun installListHeader() {
+        screen.clearBack()
+        ui.assistantTabHeader(MoteI18n.text("动态"), MoteGlyph.SEARCH, "搜索动态") { search() }
+    }
+
+    private fun scheduleFollowupPoll(active: Boolean) {
+        pollHandler.removeCallbacks(pollTick)
+        if (active && valid() && activeActivityId == null) {
+            pollHandler.postDelayed(pollTick, 5000L)
+        }
+    }
+
     private fun refresh(more: Boolean = false) {
-        if (!valid() || task.busy) return
+        if (!valid() || task.busy || activeActivityId != null) return
         val previous = snapshot
         val cursor = if (more) previous?.nextCursor ?: return else null
         val selected = query
@@ -624,15 +760,37 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             val received = feed.read(selected, cursor)
             if (cursor != null) requireNotNull(previous).append(received) else received
         }) { result ->
-            result.onSuccess { snapshot = it }.onFailure {
+            var fallback = false
+            result.onSuccess { received ->
+                if (initialWindow && selected.window == FeedWindow.THREE_DAYS && !selected.unread &&
+                    selected.category == null && selected.search.isBlank() && cursor == null
+                ) {
+                    initialWindow = false
+                    if (received.items.isEmpty()) {
+                        query = query.copy(window = FeedWindow.WEEK)
+                        snapshot = null
+                        fallback = true
+                    } else {
+                        snapshot = received
+                    }
+                } else {
+                    snapshot = received
+                }
+            }.onFailure {
                 error = it
                 if (!more || withdrawn(it)) snapshot = null
             }
+            if (fallback) {
+                refresh()
+                return@work
+            }
+            scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
             render()
         }
     }
 
-    private fun select(next: AssistantFeedQuery) {
+    private fun select(next: AssistantFeedQuery, explicitWindow: Boolean = false) {
+        if (explicitWindow) initialWindow = false
         if (query == next) return
         query = next
         snapshot = null
@@ -655,45 +813,100 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     }
 
     private fun chooseWindow(anchor: View) {
-        showMenu(anchor, FeedWindow.entries.map { window -> window.label to { select(query.copy(window = window)) } })
+        showMenu(anchor, FeedWindow.entries.map { window -> window.label to { select(query.copy(window = window), explicitWindow = true) } })
+    }
+
+    private fun retryBlocked() {
+        if (!valid() || task.busy || retryingFollowup) return
+        retryingFollowup = true
+        renderFollowupBanner()
+        work({ feed.retryBlocked() }) { result ->
+            retryingFollowup = false
+            result.onSuccess { refresh() }.onFailure {
+                error = it
+                render()
+            }
+        }
+    }
+
+    private fun renderFollowupBanner() {
+        followupBanner.removeAllViews()
+        if (activeActivityId != null) return
+        val followup = snapshot?.followupStatus ?: return
+        if (!followup.active) return
+        val message = if (followup.blockedCount > 0) {
+            val base = MoteI18n.text("有 {0} 条近期资料暂未生成动态", followup.blockedCount)
+            if (followup.pendingCount > 0) "$base · ${MoteI18n.text("另有 {0} 条正在整理", followup.pendingCount)}" else base
+        } else {
+            MoteI18n.text("正在整理 {0} 条近期资料…", followup.pendingCount)
+        }
+        val actionText = if (followup.blockedCount > 0 && followup.canRetry) {
+            MoteI18n.text(if (retryingFollowup) "正在重新整理…" else "重试未生成项")
+        } else null
+        followupBanner.addView(MoteComponents.banner(ui, null, message, actionLabel = actionText) {
+            retryBlocked()
+        }.apply { tag = "feed-followup-status" })
     }
 
     private fun render() {
+        if (activeActivityId != null) {
+            renderActivityDetail()
+            return
+        }
         val view = snapshot
         val items = view?.items.orEmpty()
         filters(buildList {
             add(AssistantFilter("all", MoteI18n.text("全部"), query.category == null))
             for ((category, count) in view?.categories.orEmpty()) add(AssistantFilter("category:$category", "$category $count", query.category == category))
             add(AssistantFilter("unread", MoteI18n.text("未读"), query.unread))
+            add(AssistantFilter("grouped", MoteI18n.text("按主题"), grouped))
             add(AssistantFilter("window", MoteI18n.text(query.window.label), false))
         }) { filter, anchor ->
             when (filter) {
                 "all" -> select(query.copy(category = null))
                 "unread" -> select(query.copy(unread = !query.unread))
+                "grouped" -> { grouped = !grouped; render() }
                 "window" -> chooseWindow(anchor)
                 else -> select(query.copy(category = filter.removePrefix("category:")))
             }
         }
+        renderFollowupBanner()
         status(assistantTabStatus(AssistantTabStatus.FEED_EMPTY, view != null, items.size, error)) { refresh() }
         rows.removeAllViews()
-        for (item in items) {
-            val glyph = when (item.kind) {
-                "discovery" -> MoteGlyph.BOLT
-                "artifact" -> MoteGlyph.FILE
-                else -> MoteGlyph.PULSE
+        if (grouped && view != null && items.isNotEmpty()) {
+            for ((subject, groupItems) in view.groupedBySubject()) {
+                val header = TextView(ui).apply {
+                    text = subject ?: MoteI18n.text("其他")
+                    tag = "feed-group:${subject ?: "other"}"
+                    MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+                    MoteUi.textColor(this, NativeColorRole.MUTED)
+                    setPadding(0, ui.moteDp(12), 0, ui.moteDp(4))
+                }
+                rows.addView(header)
+                for (item in groupItems) addFeedRow(item)
             }
-            val readable = !item.stale && (item.unread || item.discovery || item.evidenceRef != null)
-            val target: (() -> Unit)? = if (readable) ({ open(item) }) else null
-            addRow(row(
-                item.title ?: MoteI18n.text("已失效"), item.summary, glyph, time = item.at?.let(MemoryDetailPanel::displayTime),
-                unread = item.unread, onClick = target,
-            ).apply {
-                tag = "feed-row:${item.id}"
-            })
+        } else {
+            for (item in items) addFeedRow(item)
         }
         if (view?.nextCursor != null && error == null) {
             rows.addView(MoteComponents.button(ui, MoteI18n.text("加载更多")) { refresh(more = true) })
         }
+    }
+
+    private fun addFeedRow(item: AssistantFeedRow) {
+        val glyph = when (item.kind) {
+            "discovery" -> MoteGlyph.BOLT
+            "artifact" -> MoteGlyph.FILE
+            else -> MoteGlyph.PULSE
+        }
+        val readable = !item.stale && (item.unread || item.discovery || item.hasActivity || item.evidenceRef != null)
+        val target: (() -> Unit)? = if (readable) ({ open(item) }) else null
+        addRow(row(
+            item.title ?: MoteI18n.text("已失效"), item.summary, glyph, time = item.at?.let(MemoryDetailPanel::displayTime),
+            unread = item.unread, onClick = target,
+        ).apply {
+            tag = "feed-row:${item.id}"
+        })
     }
 
     private fun open(item: AssistantFeedRow) {
@@ -712,7 +925,151 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     }
 
     private fun openSource(item: AssistantFeedRow) {
-        if (item.discovery) ui.openInsight(item.id) else item.evidenceRef?.let { screen.openWorkEvidence(it) }
+        when {
+            item.discovery -> ui.openInsight(item.id)
+            item.hasActivity -> openActivity(item.id)
+            else -> item.evidenceRef?.let { screen.openWorkEvidence(it) }
+        }
+    }
+
+    private fun openActivity(id: String) {
+        pollHandler.removeCallbacks(pollTick)
+        activeActivityId = id
+        activityCard = null
+        activityHistory = null
+        activityError = null
+        filters(emptyList()) { _, _ -> }
+        followupBanner.removeAllViews()
+        ui.clearAssistantTabAction()
+        ui.detailTitle(MoteI18n.text("动态详情"))
+        screen.setBack { closeActivity() }
+        loadActivity(id)
+    }
+
+    private fun closeActivity() {
+        activeActivityId = null
+        activityCard = null
+        activityHistory = null
+        activityError = null
+        installListHeader()
+        render()
+        scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
+    }
+
+    private fun loadActivity(id: String, cursor: String? = null) {
+        if (!valid() || task.busy) return
+        val previous = activityHistory
+        activityError = null
+        renderActivityDetail()
+        work({
+            val card = feed.activityDetail(id)
+            val history = feed.activityHistory(id, cursor)
+            val merged = if (cursor != null && previous != null) {
+                history.copy(items = (previous.items + history.items).distinctBy { it.version })
+            } else history
+            card to merged
+        }) { result ->
+            if (activeActivityId != id) return@work
+            result.onSuccess { (card, history) ->
+                activityCard = card
+                activityHistory = history
+            }.onFailure {
+                activityError = it
+            }
+            renderActivityDetail()
+        }
+    }
+
+    private fun followCurrentActivity(card: AssistantCard) {
+        if (!valid() || task.busy) return
+        work({ feed.followActivity(card.id, card.revision) }) { result ->
+            result.onSuccess { loadActivity(card.id) }.onFailure {
+                activityError = it
+                renderActivityDetail()
+            }
+        }
+    }
+
+    private fun renderActivityDetail() {
+        val id = activeActivityId ?: return
+        val card = activityCard
+        val history = activityHistory
+        status(when {
+            activityError != null && card == null -> AssistantTabStatus.FAILED
+            card == null -> AssistantTabStatus.LOADING
+            else -> null
+        }) { loadActivity(id) }
+        rows.removeAllViews()
+        if (activityError != null && card != null) {
+            rows.addView(MoteComponents.banner(ui, null, activityError?.message ?: MoteI18n.text("操作失败"), actionLabel = MoteI18n.text("重试")) {
+                loadActivity(id)
+            })
+        }
+        if (card == null) return
+        val header = LinearLayout(ui).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "feed-activity-detail:$id"
+            setPadding(0, ui.moteDp(4), 0, ui.moteDp(12))
+        }
+        header.addView(TextView(ui).apply {
+            text = card.title
+            MoteUi.type(this, NativeFontRole.TITLE_MOBILE)
+            MoteUi.textColor(this, NativeColorRole.INK)
+        })
+        val actionsBar = LinearLayout(ui).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, ui.moteDp(8), 0, 0)
+        }
+        if (card.matterId != null) {
+            actionsBar.addView(MoteComponents.smallButton(ui, "查看事项") {
+                if (valid()) {
+                    screen.assistantWorkbench().selectMatter(card.matterId, WorkspaceTemplate.PROJECT)
+                    ui.navigate(AssistantPlugin.WORKBENCH_ROUTE)
+                }
+            }.apply { tag = "feed-activity-matter" })
+        } else if (card.state == "open") {
+            actionsBar.addView(MoteComponents.button(ui, MoteI18n.text("跟进"), MoteUi.ButtonRole.PRIMARY) {
+                followCurrentActivity(card)
+            }.apply { tag = "feed-activity-follow" })
+        }
+        if (actionsBar.childCount > 0) header.addView(actionsBar)
+        rows.addView(header)
+        val entries = history?.items.orEmpty()
+        for (entry in entries) {
+            val block = ui.card(rows).apply {
+                setPadding(ui.moteDp(14), ui.moteDp(10), ui.moteDp(14), ui.moteDp(10))
+                tag = "feed-activity-entry:${entry.version}"
+            }
+            val kindLabel = MoteI18n.text(if (entry.kind == "detail") "补充材料" else "关键进展")
+            val timeLabel = MemoryDetailPanel.displayTime(entry.at)
+            ui.text("$kindLabel · $timeLabel", NativeFontRole.META, block).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
+            ui.text(entry.body, NativeFontRole.BODY, block).apply { MoteUi.textColor(this, NativeColorRole.INK) }
+            for (proof in entry.evidence) {
+                if (proof.quote.isNotBlank()) {
+                    ui.text(proof.quote, NativeFontRole.SUPPORT, block).apply {
+                        MoteUi.textColor(this, NativeColorRole.MUTED)
+                        maxLines = 4
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                }
+                if (!entry.evidenceStale) {
+                    val sourceName = proof.origin?.source
+                    val label = if (sourceName != null) "${MoteI18n.text("查看原文")} · $sourceName" else MoteI18n.text("查看原文")
+                    block.addView(MoteComponents.button(ui, label, MoteUi.ButtonRole.TEXT) {
+                        if (valid()) screen.openWorkEvidence(proof.ref)
+                    })
+                }
+            }
+        }
+        history?.nextCursor?.let { next ->
+            rows.addView(MoteComponents.button(ui, MoteI18n.text("更多进展")) { loadActivity(id, next) })
+        }
+    }
+
+    override fun dispose() {
+        pollHandler.removeCallbacks(pollTick)
+        super.dispose()
     }
 }
 
@@ -722,6 +1079,7 @@ private class AssistantIdeasPage(
     private val store = screen.stateFile("assistant-feed")
     private val ideas = AssistantIdeas(api, { row -> withAcceptance { startIdea(row.id, row.revision, row.title) } })
     private var filter = IdeasFilter.ALL
+    private var searchQuery = ""
     private var snapshot: AssistantIdeasData? = null
     private var calendar = emptyList<CalendarNeedRow>()
     private var ideasError: Throwable? = null
@@ -729,8 +1087,25 @@ private class AssistantIdeasPage(
     private var commandFailed = false
     private var reading = false
     private var taskDetail: AssistantTaskView? = null
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val pollTick = Runnable { if (valid() && taskDetail == null && !task.busy) refresh() }
 
     init {
+        val search = LibraryBrowseUi.search(ui, "搜索点子", searchQuery).apply {
+            tag = "ideas-search"
+            filters = arrayOf(InputFilter.LengthFilter(200))
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val next = s?.toString().orEmpty()
+                if (next == searchQuery) return
+                searchQuery = next
+                render()
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+        root.addView(search, 0, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.moteDp(10) })
         ui.assistantTabHeader(MoteI18n.text("点子"), MoteGlyph.MORE, "更多") { anchor ->
             snapshot?.takeIf { it.canIgnoreAll }?.let { view ->
                 showMenu(anchor, listOf("全部忽略" to { command(view) { ideas.ignoreAll(view) } }))
@@ -738,6 +1113,12 @@ private class AssistantIdeasPage(
         }
         watchRevisions { refresh() }
         refresh(readCalendar = true)
+    }
+
+    private fun scheduleLivePoll() {
+        pollHandler.removeCallbacks(pollTick)
+        val hasLive = taskDetail == null && snapshot?.started?.any { it.state in setOf("waiting", "running") } == true
+        if (hasLive && valid()) pollHandler.postDelayed(pollTick, 3000L)
     }
 
     private fun <T> withAcceptance(run: AssistantFeedViewModel.() -> T): T = synchronized(acceptanceLock) {
@@ -774,6 +1155,7 @@ private class AssistantIdeasPage(
                 }
             }.onFailure { ideasError = it; snapshot = null }
             render()
+            scheduleLivePoll()
         }
     }
 
@@ -813,7 +1195,7 @@ private class AssistantIdeasPage(
             AssistantFilter(option.name, label, option == filter)
         }) { selected, _ -> filter = IdeasFilter.valueOf(selected); render() }
         rows.removeAllViews()
-        val shown = view.rows(filter, calendar)
+        val shown = view.rows(filter, calendar, searchQuery)
         for (item in shown) when (item) {
             is CalendarNeedRow -> addRow(row(item.title, MoteI18n.text("时间待补充"), MoteGlyph.CALENDAR, onClick = {
                 activity.startActivity(Intent(activity, CalendarActionsActivity::class.java).putExtra("actionId", item.id))
@@ -866,6 +1248,7 @@ private class AssistantIdeasPage(
     }
 
     private fun openTask(id: String) {
+        pollHandler.removeCallbacks(pollTick)
         screen.setBack { ui.navigate(routeId, remember = false) }
         ui.assistantRevisionChanged = null
         ui.detailTitle(MoteI18n.text("任务状态"))
@@ -885,6 +1268,7 @@ private class AssistantIdeasPage(
     }
 
     override fun dispose() {
+        pollHandler.removeCallbacks(pollTick)
         taskDetail?.close()
         super.dispose()
     }
@@ -908,6 +1292,7 @@ internal data class GoalRow(
     val dueState: String?,
     val progress: String?,
     val evidence: String?,
+    val direction: String = "mine",
 ) {
     companion object {
         fun read(row: JSONObject): GoalRow {
@@ -919,8 +1304,28 @@ internal data class GoalRow(
                 (0 until actions.length()).map { index -> GoalAction.entries.first { it.wire == actions.getString(index) } }.toSet(),
                 json.bool(row, "inferred"), row.optJSONObject("followup")?.let { json.bool(it, "followed") } == true,
                 row.optJSONObject("due")?.let { json.string(it, "text") }, json.optional(row, "dueState"),
-                progress?.let { json.string(it, "summary") }, progress?.takeIf { it.has("evidenceId") }?.let { json.id(it, "evidenceId") })
+                progress?.let { json.string(it, "summary") }, progress?.takeIf { it.has("evidenceId") }?.let { json.id(it, "evidenceId") },
+                direction = row.optString("direction").ifBlank { "mine" })
         }
+    }
+}
+
+internal data class GoalMatterSummary(
+    val id: String,
+    val revision: Long,
+    val goal: String,
+    val template: WorkspaceTemplate,
+    val evidenceCount: Int,
+) {
+    companion object {
+        fun read(row: JSONObject): GoalMatterSummary = GoalMatterSummary(
+            id = AssistantJson.id(row),
+            revision = AssistantJson.revision(row),
+            goal = AssistantJson.string(row, "goal"),
+            template = WorkspaceTemplate.from(AssistantJson.optional(row, "template") ?: "project")
+                .let { if (it == WorkspaceTemplate.PERSON) WorkspaceTemplate.PROJECT else it },
+            evidenceCount = row.optJSONArray("evidenceIds")?.length() ?: 0,
+        )
     }
 }
 
@@ -1024,6 +1429,28 @@ internal class AssistantGoals(private val get: (String) -> JSONObject, private v
         due?.let { body.put("due", JSONObject().put("text", dueLabel(it)).put("at", it.atZone(ZoneId.systemDefault()).toInstant().toString())) }
         post("/api/assistant/goals", body)
     }
+
+    fun matters(): Map<String, GoalMatterSummary> {
+        val page = get("/api/assistant/matters?scope=%7B%22kind%22%3A%22all%22%7D&limit=100")
+        return AssistantJson.rows(page, "items", GoalMatterSummary::read).associateBy { it.id }
+    }
+
+    fun routines(): List<AssistantRoutine> {
+        val page = get("/api/assistant/routines?scope=%7B%22kind%22%3A%22all%22%7D&limit=100")
+        return AssistantJson.rows(page, "items", AssistantRoutine::read)
+    }
+
+    fun toggleRoutine(rule: AssistantRoutine): AssistantRoutine {
+        val result = post(
+            "/api/assistant/routines/${rule.id}",
+            JSONObject().put("expectedRevision", rule.revision).put("enabled", !rule.enabled),
+        )
+        return AssistantRoutine.read(result)
+    }
+
+    fun matterCommand(command: JSONObject) {
+        post("/api/assistant/matter-commands", command)
+    }
 }
 
 private fun dueLabel(due: LocalDateTime) = due.format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withLocale(MoteI18n.locale()))
@@ -1043,11 +1470,15 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     private val rows = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private var grouping = GoalGrouping.MATTER
     private var snapshot: GoalsSnapshot? = null
+    private var matters = emptyMap<String, GoalMatterSummary>()
+    private var routines = emptyList<AssistantRoutine>()
+    private var routinesError: Throwable? = null
     private var commandPending = false
     private var latestRevision: Pair<String, String>? = null
     private var readPending = false
     private var editor: android.app.Dialog? = null
     private var picker: android.app.Dialog? = null
+    private var matterMenu: PopupMenu? = null
     private val expandedRecordings = mutableSetOf<String>()
     private val tabs = MoteComponents.MoteSegmented(ui, listOf("matter" to "按事项", "person" to "按人")) { selected ->
         select(GoalGrouping.entries.first { it.wire == selected })
@@ -1082,6 +1513,12 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
         refresh()
     }
 
+    private data class GoalsBundle(
+        val snapshot: GoalsSnapshot,
+        val matters: Map<String, GoalMatterSummary>,
+        val routines: Result<List<AssistantRoutine>>,
+    )
+
     private fun refresh() {
         if (!valid()) return
         if (task.busy) { readPending = true; return }
@@ -1091,12 +1528,22 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
             status.removeAllViews()
             status.addView(MoteComponents.skeleton(ui, MoteI18n.text("正在读取…")))
         }
-        task.start("", {}, { check(valid()); api.read(selected) }) { result ->
+        task.start("", {}, {
+            check(valid())
+            val goals = api.read(selected)
+            val loadedMatters = runCatching { api.matters() }.getOrDefault(emptyMap())
+            val loadedRoutines = runCatching { api.routines() }
+            GoalsBundle(goals, loadedMatters, loadedRoutines)
+        }) { result ->
             if (!valid()) { rows.removeAllViews(); return@start }
             if (selected != grouping) { refresh(); return@start }
             result.onSuccess { loaded ->
                 status.removeAllViews()
-                if (snapshot != loaded) { snapshot = loaded; render() }
+                snapshot = loaded.snapshot
+                matters = loaded.matters
+                routines = loaded.routines.getOrDefault(routines)
+                routinesError = loaded.routines.exceptionOrNull()
+                render()
             }.onFailure(::failure)
             if (readPending) refresh()
         }
@@ -1130,25 +1577,127 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
         }
     }
 
+    private fun runMatterCommand(command: JSONObject) {
+        if (!valid() || task.busy) return
+        commandPending = true
+        task.start("", {}, { check(valid()); api.matterCommand(command) }) { result ->
+            commandPending = false
+            if (!valid()) { rows.removeAllViews(); return@start }
+            result.onSuccess { refresh() }.onFailure { failure(it); if (readPending) refresh() }
+        }
+    }
+
+    private fun toggleRoutine(rule: AssistantRoutine) {
+        if (!valid() || task.busy) return
+        commandPending = true
+        task.start("", {}, { check(valid()); api.toggleRoutine(rule) }) { result ->
+            commandPending = false
+            if (!valid()) { rows.removeAllViews(); return@start }
+            result.onSuccess { updated ->
+                routines = routines.map { if (it.id == updated.id) updated else it }
+                render()
+                refresh()
+            }.onFailure { failure(it); if (readPending) refresh() }
+        }
+    }
+
+    private fun editMatterGoal(matter: GoalMatterSummary) {
+        if (!valid() || task.busy) return
+        val form = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; setPadding(ui.moteDp(20), 0, ui.moteDp(20), 0) }
+        val field = ui.field(MoteI18n.text("目标"), matter.goal, multiline = true, parent = form).apply {
+            filters = arrayOf(InputFilter.LengthFilter(8000))
+        }
+        val dialog = MoteDialogBuilder(activity).setTitle(MoteI18n.text("编辑事项")).setView(form)
+            .setNegativeButton(MoteI18n.text("取消"), null)
+            .setPositiveButton(MoteI18n.text("保存")) { _, _ ->
+                val text = field.text.toString().trim()
+                if (text.isNotEmpty() && valid() && !task.busy) {
+                    runMatterCommand(JSONObject().put("type", "edit").put("matterId", matter.id).put("expectedRevision", matter.revision).put("goal", text))
+                }
+            }.show()
+        editor = dialog
+    }
+
+    private fun chooseMatterTemplate(matter: GoalMatterSummary) {
+        if (!valid() || task.busy) return
+        val templates = listOf(WorkspaceTemplate.PROJECT to "项目", WorkspaceTemplate.TRAVEL to "旅行", WorkspaceTemplate.READING to "阅读")
+        val labels = templates.map { MoteI18n.text(it.second) }.toTypedArray()
+        val checked = templates.indexOfFirst { it.first == matter.template }.coerceAtLeast(0)
+        editor = MoteDialogBuilder(activity).setTitle(MoteI18n.text("模板"))
+            .setSingleChoiceItems(labels, checked) { dlg, which ->
+                dlg.dismiss()
+                val chosen = templates[which].first
+                if (chosen != matter.template && valid() && !task.busy) {
+                    runMatterCommand(JSONObject().put("type", "edit").put("matterId", matter.id).put("expectedRevision", matter.revision).put("template", chosen.wire))
+                }
+            }
+            .setNegativeButton(MoteI18n.text("取消"), null)
+            .show()
+    }
+
+    private fun showMatterMenu(anchor: View, matter: GoalMatterSummary) {
+        if (!valid() || task.busy) return
+        matterMenu?.dismiss()
+        matterMenu = PopupMenu(anchor.context, anchor).apply {
+            val entries = listOf(
+                MoteI18n.text("编辑") to { editMatterGoal(matter) },
+                MoteI18n.text("模板") to { chooseMatterTemplate(matter) },
+                MoteI18n.text("暂停") to { runMatterCommand(JSONObject().put("type", "pause").put("matterId", matter.id).put("expectedRevision", matter.revision)) },
+                MoteI18n.text("归档") to { runMatterCommand(JSONObject().put("type", "archive").put("matterId", matter.id).put("expectedRevision", matter.revision)) },
+            )
+            entries.forEachIndexed { index, (title, _) -> menu.add(0, index, index, title) }
+            setOnMenuItemClickListener { item ->
+                if (valid() && !task.busy) entries[item.itemId].second()
+                true
+            }
+            show()
+        }
+    }
+
     private fun render() {
         rows.removeAllViews()
         val groups = snapshot?.groups.orEmpty().filter { group -> group.recordingItems.isNotEmpty() || group.sections.any { it.isNotEmpty() } }
-        if (groups.isEmpty()) label(rows, MoteI18n.text("没有待办"), NativeFontRole.BODY)
+        if (groups.isEmpty() && routines.isEmpty() && routinesError == null) label(rows, MoteI18n.text("没有待办"), NativeFontRole.BODY)
         val keys = listOf(MoteI18n.text("等别人"), MoteI18n.text("我要做"), MoteI18n.text("待确认"))
         for (group in groups) {
             val card = ui.card(rows).apply { setPadding(ui.moteDp(14), ui.moteDp(10), ui.moteDp(14), ui.moteDp(10)) }
             val matterId = group.matterId
-            val heading = label(card, group.title ?: MoteI18n.text("其他"), NativeFontRole.SECTION,
-                if (matterId != null) NativeColorRole.ACCENT else NativeColorRole.INK)
-            if (matterId != null) {
-                heading.isFocusable = true
-                heading.setOnClickListener {
-                    if (valid()) {
-                        screen.assistantWorkbench().selectMatter(matterId, requireNotNull(group.template))
-                        ui.navigate(AssistantPlugin.WORKBENCH_ROUTE)
+            val matter = matterId?.let { matters[it] }
+            val itemCount = group.recordingItems.size + group.sections.sumOf { it.size }
+            val headerRow = LinearLayout(ui).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val heading = TextView(ui).apply {
+                text = group.title ?: MoteI18n.text("其他")
+                MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+                MoteUi.textColor(this, if (matterId != null) NativeColorRole.ACCENT else NativeColorRole.INK)
+                setTextIsSelectable(false)
+                if (matterId != null) {
+                    isFocusable = true
+                    setOnClickListener {
+                        if (valid()) {
+                            screen.assistantWorkbench().selectMatter(matterId, group.template ?: matter?.template ?: WorkspaceTemplate.PROJECT)
+                            ui.navigate(AssistantPlugin.WORKBENCH_ROUTE)
+                        }
                     }
                 }
             }
+            headerRow.addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
+            headerRow.addView(TextView(ui).apply {
+                text = MoteI18n.text("{0} 件", itemCount)
+                MoteUi.type(this, NativeFontRole.META)
+                MoteUi.textColor(this, NativeColorRole.MUTED)
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.moteDp(8) })
+            if (matter != null) {
+                headerRow.addView(MoteComponents.smallButton(ui, "去聊") {
+                    if (valid()) ui.openAdvancedWeb(AdvancedWebTarget.ChatAbout(AdvancedWebTarget.ChatAbout.Kind.MATTER, matter.id))
+                }.apply { tag = "goal-matter-chat:${matter.id}" }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.moteDp(6) })
+                headerRow.addView(MoteComponents.smallButton(ui, "更多") { anchor ->
+                    showMatterMenu(anchor, matter)
+                }.apply { tag = "goal-matter-more:${matter.id}" }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.moteDp(4) })
+            }
+            card.addView(headerRow, LinearLayout.LayoutParams(-1, -2))
             for ((kind, titleKey) in listOf("plan" to "待办", "topic" to "待做议题")) {
                 val items = group.recordingItems.filter { it.kind == kind }
                 if (items.isNotEmpty()) {
@@ -1159,9 +1708,52 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
             group.sections.forEachIndexed { index, items ->
                 if (items.isNotEmpty()) {
                     label(card, keys[index], NativeFontRole.META)
-                    items.forEach { row -> card.addView(MoteComponents.divider(ui)); renderRow(card, row) }
+                    items.forEach { row -> card.addView(MoteComponents.divider(ui)); renderRow(card, group, row) }
                 }
             }
+        }
+        if (routines.isNotEmpty() || routinesError != null) {
+            renderRoutines()
+        }
+    }
+
+    private fun renderRoutines() {
+        val card = ui.card(rows).apply {
+            setPadding(ui.moteDp(14), ui.moteDp(10), ui.moteDp(14), ui.moteDp(10))
+            tag = "goals-routines"
+        }
+        val header = LinearLayout(ui).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(ui).apply {
+            text = MoteI18n.text("例行")
+            MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+            MoteUi.textColor(this, NativeColorRole.INK)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (routines.isNotEmpty()) {
+            header.addView(TextView(ui).apply {
+                text = MoteI18n.text("{0} 件", routines.size)
+                MoteUi.type(this, NativeFontRole.META)
+                MoteUi.textColor(this, NativeColorRole.MUTED)
+            })
+        }
+        card.addView(header, LinearLayout.LayoutParams(-1, -2))
+        routinesError?.let {
+            card.addView(MoteComponents.banner(ui, null, it.message ?: MoteI18n.text("读取失败"), actionLabel = MoteI18n.text("重试")) {
+                refresh()
+            })
+        }
+        for (rule in routines) {
+            card.addView(MoteComponents.divider(ui))
+            val nextText = rule.nextDue?.let { "${MoteI18n.text("下次到期")} · ${MemoryDetailPanel.displayTime(it)}" } ?: MoteI18n.text("已暂停")
+            val detail = "$nextText · ${rule.scope.description()}"
+            val toggle = MoteComponents.switch(ui, rule.enabled, rule.goal) { _ ->
+                toggleRoutine(rule)
+            }.apply { tag = "goal-routine-switch:${rule.id}" }
+            card.addView(MoteComponents.row(ui, MoteGlyph.CLOCK, rule.goal, subtitle = detail, trailing = toggle).apply {
+                tag = "goal-routine:${rule.id}"
+            })
         }
     }
 
@@ -1206,10 +1798,28 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
         body.addView(footer)
     }
 
-    private fun renderRow(card: LinearLayout, row: GoalRow) {
+    private fun renderRow(card: LinearLayout, group: GoalGroup, row: GoalRow) {
         val body = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; tag = "goal:${row.id}" }
         card.addView(body)
-        label(body, row.title, NativeFontRole.ROW, NativeColorRole.INK)
+        val who = when {
+            row.direction == "mine" -> MoteI18n.text("我")
+            grouping == GoalGrouping.PERSON && !group.title.isNullOrBlank() -> group.title
+            else -> MoteI18n.text("别人")
+        }
+        val titleRow = LinearLayout(ui).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        titleRow.addView(TextView(ui).apply {
+            text = who
+            tag = "goal-who:${row.id}"
+            MoteUi.type(this, NativeFontRole.META, medium = true)
+            MoteUi.textColor(this, NativeColorRole.ACCENT)
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.moteDp(6) })
+        titleRow.addView(TextView(ui).apply {
+            text = row.title
+            MoteUi.type(this, NativeFontRole.ROW)
+            MoteUi.textColor(this, NativeColorRole.INK)
+            setTextIsSelectable(false)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        body.addView(titleRow)
         row.due?.let { label(body, it, NativeFontRole.META, if (row.dueState == "overdue") NativeColorRole.WARNING else NativeColorRole.MUTED) }
         row.progress?.let { label(body, it, NativeFontRole.META) }
         row.evidence?.let { evidence -> action(body, "查看原文") { if (valid()) screen.openWorkEvidence("capture:$evidence") } }
@@ -1233,6 +1843,20 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
                 if (available == GoalAction.REJECT) contentDescription = MoteI18n.text("否定推断")
             }
         }
+        action(actions, "去聊") {
+            if (!valid()) return@action
+            val target = when {
+                row.kind == "commitment" -> AdvancedWebTarget.ChatAbout(AdvancedWebTarget.ChatAbout.Kind.COMMITMENT, row.id)
+                group.matterId != null -> AdvancedWebTarget.ChatAbout(AdvancedWebTarget.ChatAbout.Kind.MATTER, group.matterId)
+                row.kind == "todo" -> AdvancedWebTarget.ChatAbout(AdvancedWebTarget.ChatAbout.Kind.TODO, row.id)
+                else -> null
+            }
+            when {
+                target != null -> ui.openAdvancedWeb(target)
+                row.evidence != null -> screen.askAbout(row.evidence, row.title)
+                else -> ui.navigate("ask")
+            }
+        }.tag = "goal-chat:${row.id}"
         if (row.inferred && GoalAction.REJECT !in row.actions) label(actions, MoteI18n.text("推断"), NativeFontRole.META)
         if (actions.childCount > 0) body.addView(actions)
     }
@@ -1282,6 +1906,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     override fun dispose() {
         ui.goalsRevisionChanged = null
         task.close()
+        matterMenu?.dismiss()
         picker?.dismiss()
         editor?.dismiss()
         ui.clearAssistantTabAction()

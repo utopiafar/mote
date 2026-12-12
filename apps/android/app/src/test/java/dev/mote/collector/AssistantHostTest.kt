@@ -366,7 +366,12 @@ class AssistantHostTest {
         assertFalse(contains(activity, "Generated activity"))
         withdrawn = true
         activities.single().resume()
-        await("Resuming remounts a current, empty feed") { tagged(activity, pageTag) != null && requests.count { it.first == "/api/assistant-cards" } == 2 && contains(activity, "没有新动态") }
+        await("Resuming remounts a current, empty feed and falls back from 3d to week") {
+            tagged(activity, pageTag) != null &&
+                requests.count { it.first == "/api/assistant-cards" } == 3 &&
+                contains(activity, "本周") &&
+                contains(activity, "没有新动态")
+        }
         assertFalse(contains(activity, "Generated activity"))
         val fresh = requireNotNull(tagged(activity, pageTag))
         assertNotSame(old, fresh)

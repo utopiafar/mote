@@ -133,16 +133,54 @@ internal data class AssistantCard(
     }
 }
 
-internal data class AssistantTask(val id: String, val revision: Long, val state: String, val workId: String?, val goal: String?, val answer: String?, val error: String?) {
+internal data class AssistantTaskActionDraft(val id: String, val kind: String, val title: String, val status: String) {
+    companion object {
+        fun read(row: JSONObject): AssistantTaskActionDraft = AssistantTaskActionDraft(
+            id = row.optString("id"),
+            kind = row.optString("kind"),
+            title = row.optJSONObject("event")?.optString("title")?.takeIf(String::isNotBlank)
+                ?: row.optString("title").ifBlank { row.optString("summary").ifBlank { row.optString("kind") } },
+            status = row.optString("status"),
+        )
+    }
+}
+
+internal data class AssistantTask(
+    val id: String,
+    val revision: Long,
+    val state: String,
+    val workId: String?,
+    val goal: String?,
+    val answer: String?,
+    val error: String?,
+    val citations: List<AssistantProof> = emptyList(),
+    val actionDrafts: List<AssistantTaskActionDraft> = emptyList(),
+) {
     companion object {
         val states = setOf("waiting", "running", "needs_input", "completed", "failed", "cancelled", "stale", "excluded")
         fun read(value: JSONObject): AssistantTask {
             val row = value.getJSONObject("task")
             val state = AssistantJson.state(row, "state", states)
-            return AssistantTask(AssistantJson.id(row), AssistantJson.revision(row), state,
+            val result = if (state in setOf("stale", "cancelled")) null else value.optJSONObject("result")
+            val citations = result?.optJSONArray("citations")?.let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    val item = array.optJSONObject(index) ?: return@mapNotNull null
+                    runCatching { AssistantProof.read(item) }.getOrNull()
+                }
+            }.orEmpty()
+            val drafts = value.optJSONArray("actionDrafts")?.let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    array.optJSONObject(index)?.let(AssistantTaskActionDraft::read)
+                }
+            }.orEmpty()
+            return AssistantTask(
+                AssistantJson.id(row), AssistantJson.revision(row), state,
                 AssistantJson.optional(value, "workId")?.also { require(MoteLink.runId(it)) }, AssistantJson.optional(row, "goal"),
-                if (state in setOf("stale", "cancelled")) null else value.optJSONObject("result")?.let { AssistantJson.string(it, "answer") },
-                AssistantJson.optional(value, "error"))
+                result?.let { AssistantJson.string(it, "answer") },
+                AssistantJson.optional(value, "error"),
+                citations,
+                drafts,
+            )
         }
     }
 }

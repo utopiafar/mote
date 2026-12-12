@@ -212,4 +212,68 @@ class AssistantFeedIdeasTest {
         assertNull(row.evidenceRef)
         assertEquals(row, AssistantFeed(api { _, _, _ -> error("Unexpected read command") }).open(row))
     }
+
+    @Test fun feedParsesFollowupStatusGroupsBySubjectAndSupportsActivityFollowAndRetry() {
+        val older = f.card(f.work).put("kind", "activity").put("subject", "项目 A").put("createdAt", "2026-12-10T08:00:00Z")
+            .put("activity", JSONObject().put("kind", "milestone").put("at", "2026-12-10T08:00:00Z"))
+        val newer = f.card(f.life).put("kind", "activity").put("subject", "项目 B").put("createdAt", "2026-12-11T08:00:00Z")
+            .put("activity", JSONObject().put("kind", "detail").put("at", "2026-12-11T08:00:00Z"))
+        val posts = mutableListOf<Pair<String, JSONObject?>>()
+        val feed = AssistantFeed(api { method, uri, body ->
+            if (method == "POST") {
+                posts += uri.path to body
+                200 to JSONObject().put("ok", true)
+            } else when (uri.path) {
+                "/api/assistant-cards" -> 200 to feedPage(older, newer)
+                    .put("followupStatus", JSONObject().put("pendingCount", 1).put("blockedCount", 2).put("canRetry", true))
+                "/api/assistant-cards/${f.life}/history" -> 200 to f.page(older, newer)
+                else -> error("Unexpected GET ${uri.path}")
+            }
+        })
+        val page = feed.read(AssistantFeedQuery(), zone = zone)
+        assertEquals(1, page.followupStatus?.pendingCount)
+        assertEquals(2, page.followupStatus?.blockedCount)
+        assertTrue(page.followupStatus?.canRetry == true)
+        assertTrue(page.items.all { it.hasActivity })
+        val grouped = page.groupedBySubject()
+        assertEquals(listOf("项目 B", "项目 A"), grouped.map { it.first })
+
+        val history = feed.activityHistory(f.life)
+        assertEquals(2, history.items.size)
+        assertEquals("detail", history.items.first().kind)
+
+        feed.retryBlocked()
+        feed.followActivity(f.life, 3L)
+        assertEquals("/api/assistant/followup/retry-blocked", posts[0].first)
+        assertEquals("/api/assistant/matter-commands", posts[1].first)
+        assertEquals("follow-activity", posts[1].second?.getString("type"))
+        assertEquals(f.life, posts[1].second?.getString("cardId"))
+        assertEquals(3L, posts[1].second?.getLong("expectedRevision"))
+    }
+
+    @Test fun ideasSearchFiltersAcrossAllBucketsAndTaskParsesCitationsAndDrafts() {
+        val view = AssistantIdeas(api { _, _, _ ->
+            200 to ideasPage(
+                mine = listOf(idea(f.work, "card", "start").put("title", "整理周报").put("detail", "包含客户端进度")),
+                yours = listOf(idea(f.life, "owner-question", "answer").put("title", "确认预算")),
+                started = listOf(JSONObject().put("taskId", f.taskId).put("title", "整理会议纪要").put("state", "running")),
+            )
+        }, {}).read()
+        val calendar = listOf(CalendarNeedRow(f.matterId, "补充会议时间"))
+        assertEquals(2, view.rows(IdeasFilter.ALL, calendar, "整理").size)
+        assertEquals(1, view.rows(IdeasFilter.ALL, calendar, "客户端").size)
+        assertEquals(1, view.rows(IdeasFilter.YOURS, calendar, "预算").size)
+        assertEquals(1, view.rows(IdeasFilter.ALL, calendar, "会议时间").size)
+
+        val taskJson = f.task("completed")
+            .put("result", JSONObject()
+                .put("answer", "Generated answer")
+                .put("citations", JSONArray().put(JSONObject().put("id", f.evidence).put("quote", "Generated citation"))))
+            .put("actionDrafts", JSONArray().put(JSONObject().put("id", "act_1").put("kind", "calendar.create").put("title", "创建日程").put("status", "proposed")))
+        val task = AssistantTask.read(taskJson)
+        assertEquals(1, task.citations.size)
+        assertEquals("Generated citation", task.citations.single().quote)
+        assertEquals(1, task.actionDrafts.size)
+        assertEquals("创建日程", task.actionDrafts.single().title)
+    }
 }
