@@ -77,4 +77,56 @@ class AssistantPluginTest {
         assertFalse(GoalAction.FOLLOW in followed.actions)
         assertEquals(WorkspaceTemplate.PROJECT, snapshot.groups.single().template)
     }
+
+    @Test fun recordingGoalItemsPreserveStructuredFieldsAndSurviveCommitmentUpdates() {
+        val recordingId = "40000000-0000-4000-8000-000000000004"
+        val evidenceId = "50000000-0000-4000-8000-000000000005"
+        val progressEvId = "60000000-0000-4000-8000-000000000006"
+        val payload = JSONObject().put("revision", "gen-rec-rev").put(
+            "groups",
+            JSONArray().put(
+                JSONObject()
+                    .put("key", JSONObject().put("kind", "none"))
+                    .put("theirs", JSONArray())
+                    .put("mine", JSONArray())
+                    .put("unconfirmed", JSONArray())
+                    .put(
+                        "recordingItems",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", recordingId)
+                                .put("kind", "plan")
+                                .put("title", "收尾项目重构")
+                                .put("body", "重构还没跑完，先把这轮改动收尾。")
+                                .put("recordedAt", "2026-12-06T16:12:36.437Z")
+                                .put("evidenceId", evidenceId)
+                                .put("revision", 2)
+                                .put("dueText", "周日上午")
+                                .put("sourceLabel", "飞书妙记")
+                                .put("caveat", "术语名待确认")
+                                .put(
+                                    "lastProgress",
+                                    JSONObject()
+                                        .put("summary", "已收口第一轮改动")
+                                        .put("at", "2026-12-08T10:00:00.000Z")
+                                        .put("evidenceId", progressEvId),
+                                ),
+                        ),
+                    ),
+            ),
+        )
+        val api = AssistantGoals({ payload }) { _, _ -> JSONObject() }
+        val snapshot = api.read(GoalGrouping.MATTER)
+        val group = snapshot.groups.single()
+        assertNull(group.matterId)
+        assertEquals(1, group.recordingItems.size)
+        val item = group.recordingItems.single()
+        assertEquals("plan", item.kind)
+        assertEquals("收尾项目重构", item.title)
+        assertEquals("飞书妙记", item.sourceLabel)
+        assertEquals("术语名待确认", item.caveat)
+        assertEquals("周日上午", item.dueText)
+        assertEquals("已收口第一轮改动", item.progressSummary)
+        assertEquals(progressEvId, item.progressEvidenceId)
+    }
 }

@@ -167,7 +167,7 @@ test('automatic recording review publishes quiet activities and updates the same
   return response.json() as import('@mote/shared').FeedPage;
  };
  const initial=await items();
- assert.deepEqual(initial.find(item=>item.id===id),{id,kind:'topic',title,body,evidenceId:original.id,recordedAt:at,revision:1});
+ assert.deepEqual(initial.find(item=>item.id===id),{id,kind:'topic',title,body,sourceLabel:'Generated recordings',evidenceId:original.id,recordedAt:at,revision:1});
  assert.equal(initial.find(item=>item.id===planId)?.kind,'plan');
  assert.equal(initial.find(item=>item.id===planId)?.dueText,'Friday');
  assert.deepEqual(initial.find(item=>item.id===planId)?.lastProgress,{summary:'The access request was submitted.',at,evidenceId:original.id});
@@ -1601,21 +1601,45 @@ test('follow-up resolves retrieved tail quotes while rejecting unretrieved ones,
  const rec1Mat=await addTranscript('rec-1','2026-10-05T10:00:00.000Z','Plan to sleep early tonight.');
  const createdTopic=await f.run([rec1Mat.ref],()=>({
   reason:'new plan with cardId null',cards:[],commitments:[],
-  recordingItems:[{action:'new',cardId:null,kind:'plan',title:'Sleep early',body:'Go to bed earlier.',evidence:{evidenceIndex:0,quote:'Plan to sleep early tonight.'}}],
+  recordingItems:[{action:'new',cardId:null,kind:'plan',title:'Sleep early',body:'Go to bed earlier.',dueText:'null',caveat:'个人自述，注意观察',evidence:{evidenceIndex:0,quote:'Plan to sleep early tonight.'}}],
  }));
  assert.equal(createdTopic.cardIds.length,1);
  const topicId=createdTopic.cardIds[0];
+ const openAfterCreate=f.node.featureServices.assistantCards.openRecordingItems({kind:'all'},20).find(item=>item.id===topicId);
+ assert.ok(openAfterCreate);
+ assert.equal(openAfterCreate.dueText,undefined,'string literal "null" must not become a dueText');
+ assert.equal(openAfterCreate.caveat,'个人自述，注意观察');
+ assert.equal(openAfterCreate.sourceLabel,'Rec');
 
  const rec2Mat=await addTranscript('rec-2','2026-10-06T10:00:00.000Z','Went to bed at midnight and felt better.');
  const updatedTopic=await f.run([rec2Mat.ref],()=>({
   reason:'update with mirrored keys',cards:[],commitments:[],
   recordingItems:[{
    action:'update',cardId:topicId,kind:'plan',matterId:null,title:'Sleep early',body:'Mirrored',reason:'Mirrored',
+   caveat:null,
    evidence:{evidenceIndex:0,quote:'Went to bed at midnight'},
    progress:{summary:'Slept at midnight and felt better.',evidence:{evidenceIndex:0,quote:'Went to bed at midnight'}},
   }],
  }));
  assert.deepEqual(updatedTopic.cardIds,[topicId]);
+ const openAfterUpdate=f.node.featureServices.assistantCards.openRecordingItems({kind:'all'},20).find(item=>item.id===topicId);
+ assert.equal(openAfterUpdate?.caveat,undefined,'explicit caveat:null on update withdraws the caveat');
+
+ const feishuSource='feishu-recordings-generated1234';
+ f.node.sources.register({id:feishuSource,name:'feishu recordings',kind:'feishu.recordings',deviceId:feishuSource,platform:'import',retention:'archive'});
+ f.node.sourcePipelines.configure(feishuSource,{settleSeconds:0});
+ await f.node.files.transcriptRevision(feishuSource,{externalId:'feishu-1',kind:'file',title:'feishu-1',observedAt:'2026-10-10T12:00:00.000Z',
+  document:{contentRole:'transcript',recordedAt:'2026-10-07T10:00:00.000Z',timeBasis:'recorded'}},'Finish refactor summary later.',
+  {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text:'Finish refactor summary later.',speaker:'Owner'}]},()=>{});
+ await f.node.materialOrganizer.tick(100);
+ const feishuMat=f.node.materials.list({sourceId:feishuSource,limit:10}).items[0]!;
+ const feishuTopic=await f.run([feishuMat.ref],()=>({
+  reason:'feishu source label projection',cards:[],commitments:[],
+  recordingItems:[{action:'new',cardId:null,kind:'plan',title:'Wrap up summary',body:'Finish refactor before summarizing.',dueText:null,caveat:'null',evidence:{evidenceIndex:0,quote:'Finish refactor summary later.'}}],
+ }));
+ const projectedFeishu=f.node.featureServices.assistantCards.openRecordingItems({kind:'all'},20).find(item=>item.id===feishuTopic.cardIds[0]);
+ assert.equal(projectedFeishu?.sourceLabel,'飞书妙记');
+ assert.equal(projectedFeishu?.caveat,undefined,'string literal "null" must not become a caveat');
 });
 
 test('blocked multi-item automatic follow-up splits into single-item retries so healthy items publish',async t=>{

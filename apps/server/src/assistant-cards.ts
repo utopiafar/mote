@@ -10,6 +10,7 @@ import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {codingMessageProof} from './coding-session-context.js';
+import {moteText} from './i18n.js';
 
 const cardKind=z.enum(['activity','suggestion','briefing','artifact','question','topic']);
 const cardState=z.enum(['open','resolved']);
@@ -366,9 +367,20 @@ export class AssistantCards {
    return matter;
   });
  }
+ private recordingSourceLabel(record:CaptureRecord|undefined,sources:Map<string,string>):string|undefined{
+  if(!record)return;
+  const sourceId=record.provenance?.sourceId;
+  const raw=(sourceId?sources.get(sourceId):undefined)??record.appName;
+  const key=raw?.trim().toLowerCase();
+  if(key==='feishu recordings'||sourceId?.startsWith('feishu-recordings-'))return moteText('飞书妙记');
+  if(key==='dingtalk recordings'||sourceId?.startsWith('dingtalk-recordings-'))return moteText('钉钉听记');
+  const label=raw?.trim();
+  return label?label.slice(0,80):undefined;
+ }
  openRecordingItems(scope:QueryScope,limit:number):Array<GoalRecordingItem&{matterId:string|null}>{
   return this.transaction(()=>{
    const items:Array<GoalRecordingItem&{matterId:string|null}>=[];
+   const sources=new Map(this.reader.sources.listSources().map(source=>[source.id,source.name]));
    const evidence:ReviewEvidence={current:new Map(),historical:new Map(),
     selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
    for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
@@ -377,10 +389,11 @@ export class AssistantCards {
     if(!visible)continue;
     const target=visible.body.evidence[0]?.ref,original=target&&parseEvidenceRef(target);
     if(!original||original.kind!=='capture'||!visible.ids.includes(original.id))continue;
-    const legacy=!visible.body.recording&&this.store.evidenceMetadata([original.id])[0];
-    const recording=visible.body.recording??(legacy?{kind:'topic' as const,recordedAt:sourceContentTime(legacy)}:undefined);
+    const originalRecord=this.store.evidenceMetadata([original.id])[0];
+    const recording=visible.body.recording??(originalRecord?{kind:'topic' as const,recordedAt:sourceContentTime(originalRecord)}:undefined);
     if(!recording||recording.lastProgress&&!visible.ids.includes(recording.lastProgress.evidenceId))continue;
-    items.push({id:row.id,matterId:row.matter_id,title:visible.body.title,body:visible.body.body,evidenceId:original.id,revision:row.revision,...recording});
+    const sourceLabel=this.recordingSourceLabel(originalRecord,sources);
+    items.push({id:row.id,matterId:row.matter_id,title:visible.body.title,body:visible.body.body,...(sourceLabel?{sourceLabel}:{}),evidenceId:original.id,revision:row.revision,...recording});
     if(items.length===limit)break;
    }
    return items;

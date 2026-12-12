@@ -1208,5 +1208,8 @@
   "图片理解 Agent": "Image understanding agent",
   "编码对话理解 Agent": "Coding conversation understanding agent",
   "记忆策略": "Memory strategy",
-  "事项": "Matters"
+  "事项": "Matters",
+  "展开": "Expand",
+  "待做议题": "Open topics",
+  "注：{0}": "Note: {0}"
 }
