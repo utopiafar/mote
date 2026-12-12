@@ -1,9 +1,12 @@
 import { configureLocale, getLanguagePreference, negotiateLocale, loadLocale, type Locale } from '@mote/shared/i18n';
 
 const embedParams = (() => {
+  const merged = new URLSearchParams(typeof location !== 'undefined' ? location.search.slice(1) : '');
   const hashQuery = typeof location !== 'undefined' ? location.hash.split('?')[1] ?? '' : '';
-  const searchQuery = typeof location !== 'undefined' ? location.search.slice(1) : '';
-  return new URLSearchParams(hashQuery || searchQuery);
+  if (hashQuery) {
+    for (const [k, v] of new URLSearchParams(hashQuery)) merged.set(k, v);
+  }
+  return merged;
 })();
 
 if (embedParams.get('embed') === 'mobile') {

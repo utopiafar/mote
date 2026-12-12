@@ -348,9 +348,9 @@ internal class CentralMemoryTopics(
             MoteUi.textColor(this, NativeColorRole.INK)
             setPadding(ui.moteDp(4), 0, 0, 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        headingRow.addView(MoteComponents.smallButton(ui, "手动提取记忆") {
+        headingRow.addView(MoteComponents.smallButton(ui, "重新整理") {
             CentralAdmin(screens).memoryJobs()
-        }.apply { tag = "memory-manual-extract" })
+        }.apply { tag = "memory-manual-extract" }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.moteDp(8) })
         body.addView(headingRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.moteDp(12) })
         body.addView(LibraryBrowseUi.tabs(ui, "memories") { selected -> if (selected == "materials") ui.openLibraryMaterials() }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.moteDp(10) })
 
