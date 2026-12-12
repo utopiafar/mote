@@ -13,7 +13,7 @@ import {
   type ClimateWeather,
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
-import { errorMessage, type Api } from '../../api';
+import { errorMessage, isAbortError, type Api } from '../../api';
 import type { Page } from '../../navigation';
 import { Loading } from '../../Loading';
 import {
@@ -113,45 +113,48 @@ export function ClimateMapPage({
   const monthReqRef = useRef(0);
   const yearReqRef = useRef(0);
   const dayReqRef = useRef(0);
+  const analyzeControllerRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
-  const loadMonth = useCallback(async (y: number, m: number) => {
+  const loadMonth = useCallback(async (y: number, m: number, signal?: AbortSignal) => {
     const reqId = ++monthReqRef.current;
-    const res = await api.request<ClimateMonthResponse>(`/api/climate-map/month?year=${y}&month=${m}&tz=${encodeURIComponent(tz)}`);
-    if (reqId !== monthReqRef.current) return null;
+    const res = await api.request<ClimateMonthResponse>(`/api/climate-map/month?year=${y}&month=${m}&tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
+    if (signal?.aborted || reqId !== monthReqRef.current) return null;
     setMonthData(res);
     return res;
   }, [api, tz]);
 
-  const loadYear = useCallback(async (y: number) => {
+  const loadYear = useCallback(async (y: number, signal?: AbortSignal) => {
     const reqId = ++yearReqRef.current;
-    const res = await api.request<ClimateYearResponse>(`/api/climate-map/year?year=${y}&tz=${encodeURIComponent(tz)}`);
-    if (reqId !== yearReqRef.current) return null;
+    const res = await api.request<ClimateYearResponse>(`/api/climate-map/year?year=${y}&tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
+    if (signal?.aborted || reqId !== yearReqRef.current) return null;
     setYearData(res);
     return res;
   }, [api, tz]);
 
-  const loadDay = useCallback(async (date: string) => {
+  const loadDay = useCallback(async (date: string, signal?: AbortSignal) => {
     const reqId = ++dayReqRef.current;
-    const res = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}?tz=${encodeURIComponent(tz)}`);
-    if (reqId !== dayReqRef.current) return null;
+    const res = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}?tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
+    if (signal?.aborted || reqId !== dayReqRef.current) return null;
     setSelectedDay(res);
     setNoteDraft(res.ownerNote);
     return res;
   }, [api, tz]);
 
-  const loadSettings = useCallback(async () => {
-    const res = await api.request<ClimateMapSettings>('/api/climate-map/settings');
+  const loadSettings = useCallback(async (signal?: AbortSignal) => {
+    const res = await api.request<ClimateMapSettings>('/api/climate-map/settings', signal ? { signal } : {});
+    if (signal?.aborted) return null;
     setSettings(res);
     return res;
   }, [api]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError('');
-    loadMonth(year, month)
+    loadMonth(year, month, controller.signal)
       .then(res => {
-        if (cancelled || !res) return;
+        if (controller.signal.aborted || !res) return;
         const pick = res.days.find(d => d.date === res.today)?.date
           ?? res.days.find(d => d.weather !== 'blank')?.date
           ?? res.days[0]?.date
@@ -159,37 +162,37 @@ export function ClimateMapPage({
         setSelectedDate(prev => (prev && res.days.some(d => d.date === prev) ? prev : pick));
       })
       .catch(err => {
-        if (!cancelled) setError(errorMessage(err));
+        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => { controller.abort(); };
   }, [year, month, loadMonth]);
 
   useEffect(() => {
     if (!selectedDate) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setEvidenceOpen(false);
-    loadDay(selectedDate).catch(() => {
-      if (!cancelled) setSelectedDay(null);
+    loadDay(selectedDate, controller.signal).catch(err => {
+      if (!controller.signal.aborted && !isAbortError(err)) setSelectedDay(null);
     });
-    return () => { cancelled = true; };
+    return () => { controller.abort(); };
   }, [selectedDate, loadDay]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     if (tab === 'year' || tab === 'widgets') {
-      loadYear(year).catch(err => {
-        if (!cancelled) setError(errorMessage(err));
+      loadYear(year, controller.signal).catch(err => {
+        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
       });
     }
     if (tab === 'settings' && !settings) {
-      loadSettings().catch(err => {
-        if (!cancelled) setError(errorMessage(err));
+      loadSettings(controller.signal).catch(err => {
+        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
       });
     }
-    return () => { cancelled = true; };
+    return () => { controller.abort(); };
   }, [tab, year, loadYear, loadSettings, settings]);
 
   const refreshViews = useCallback(async (targetDate?: string) => {
@@ -244,6 +247,9 @@ export function ClimateMapPage({
   }, [api, tz, selectedDay, refreshViews]);
 
   const runAnalyze = useCallback(async (body: { date?: string; year?: number; month?: number; force?: boolean }) => {
+    analyzeControllerRef.current?.abort();
+    const controller = new AbortController();
+    analyzeControllerRef.current = controller;
     setAnalyzing(true);
     setError('');
     setStatusNote('');
@@ -251,8 +257,11 @@ export function ClimateMapPage({
       const res = await api.request<ClimateAnalyzeResponse>('/api/climate-map/analyze', {
         method: 'POST',
         body: JSON.stringify({ ...body, timeZone: tz }),
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       await refreshViews(body.date ?? selectedDate);
+      if (controller.signal.aborted) return;
       if (res.analyzed.length > 0) {
         setStatusNote(moteText('已更新 {0} 天气候切片', String(res.analyzed.length)));
       } else if (res.failed.length > 0) {
@@ -261,9 +270,12 @@ export function ClimateMapPage({
         setStatusNote(moteText('当前范围无需更新'));
       }
     } catch (err) {
-      setError(errorMessage(err));
+      if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
     } finally {
-      setAnalyzing(false);
+      if (analyzeControllerRef.current === controller) {
+        analyzeControllerRef.current = null;
+        if (!controller.signal.aborted) setAnalyzing(false);
+      }
     }
   }, [api, tz, refreshViews, selectedDate]);
 

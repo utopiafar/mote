@@ -21,6 +21,7 @@ import { mediaExplanation } from '../../media-presentation';
 import { ReferenceDetail, SourceDocumentDetails } from '../reader';
 import { Empty, ErrorNotice, EvidenceDialog, OriginalImage } from '../../shell-components';
 import { useResource } from '../../useResource';
+import { ViewActivityContext } from '../../view-activity';
 import {useImportReturnRead} from '../../useImportReturnRead';
 import {captureImportSnapshot,importSnapshot} from '../../import-navigation';
 import {readPage} from '../../navigation';
@@ -55,7 +56,7 @@ export function LibraryBrowseLayout({ children, reference, api, onClose, onOpen,
     supporting?: boolean;
 }) {
     return <div className={'library-browser' + (reference ? ' has-selection' : '') + (supporting ? ' supporting' : '')}>
-    <div className="library-master" aria-label={moteText('资料列表')} hidden={Boolean(reference)}>{children}</div>
+    <ViewActivityContext.Provider value={!reference}><div className="library-master" aria-label={moteText('资料列表')} hidden={Boolean(reference)}>{children}</div></ViewActivityContext.Provider>
     <section className="library-detail" aria-label={moteText('资料详情')} hidden={!reference}>
       {reference ? <><header className="library-detail-heading"><button className="text-button library-back" onClick={onClose}><ArrowLeft size={16}/>{moteText('返回资料列表')}</button><span>{moteText('资料详情')}</span><button className="icon-button library-close" aria-label={moteText('关闭详情')} onClick={onClose}><X size={17}/></button></header><LibraryReference key={reference} api={api} reference={reference} onOpen={onOpen} onClose={onClose}/></> : <Empty icon={FileText} title={moteText('选择一条资料')}><p>{moteText('在这里查看内容、原始来源和支持证据。')}</p></Empty>}
     </section>

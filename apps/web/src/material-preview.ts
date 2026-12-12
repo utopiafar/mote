@@ -7,7 +7,8 @@ import type {OwnerBrowseMaterialPreview} from './plugins/library/owner-library-b
 import {materialKind} from './material-presentation';
 import {materialTextExcerpt,type MaterialExcerpt} from './material-preview-text';
 import {sourceMaterialExcerpt} from './material-source-preview';
-import {resources,type Resource,type ResourceSnapshot} from './resource-cache';
+import {FEATURE_INVENTORY_POLL_MS,resources,type Resource,type ResourceSnapshot} from './resource-cache';
+import {useViewActive} from './view-activity';
 
 interface MaterialPreviewItem extends Pick<Material,'id'|'ref'|'revision'|'kind'|'textLength'> {
   readonly origin:Material['origin'];
@@ -31,7 +32,7 @@ interface EntryState {
   readonly image?:ImageState;
 }
 
-interface Params {canRead:boolean;canPreview:boolean;near:boolean;browsePreview?:OwnerBrowseMaterialPreview}
+interface Params {canRead:boolean;canPreview:boolean;near:boolean;viewActive:boolean;browsePreview?:OwnerBrowseMaterialPreview}
 
 const EMPTY_INVENTORY:ResourceSnapshot<FeatureInventory>={loading:false};
 const MAX_THUMBNAIL_BLOBS=128;
@@ -67,7 +68,7 @@ function enqueueThumbnail(signal:AbortSignal,job:()=>Promise<void>){
  * the snapshot and gates it against the currently visible identity. */
 class MaterialPreviewEntry {
   readonly #listeners=new Set<()=>void>();
-  #params:Params={canRead:false,canPreview:false,near:false};
+  #params:Params={canRead:false,canPreview:false,near:false,viewActive:true};
   #state:EntryState={inventory:EMPTY_INVENTORY,sourceView:false,thumbnails:false};
   #refs=0;
   #sourceController?:AbortController;
@@ -101,7 +102,7 @@ class MaterialPreviewEntry {
     if(this.#disposed)return;
     const previous=this.#params;
     this.#params=params;
-    if(previous.canRead!==params.canRead||previous.canPreview!==params.canPreview||previous.near!==params.near||previous.browsePreview!==params.browsePreview)this.#refresh();
+    if(previous.canRead!==params.canRead||previous.canPreview!==params.canPreview||previous.near!==params.near||previous.viewActive!==params.viewActive||previous.browsePreview!==params.browsePreview)this.#refresh();
   }
 
   refresh():void{this.#refresh();}
@@ -173,9 +174,10 @@ class MaterialPreviewEntry {
 
   #refresh():void{
     if(this.#disposed||!this.#refs)return;
-    const {canRead,canPreview,near,browsePreview}=this.#params,visible=this.#cache.visible;
+    const {canRead,canPreview,near,viewActive,browsePreview}=this.#params,visible=this.#cache.visible;
     const needsInventory=this.#needsInventory();
-    this.#cache.observeInventory(this,needsInventory);
+    // Keep /api/features observed only while the list view itself is active (detaches when hidden under detail).
+    this.#cache.observeInventory(this,needsInventory&&viewActive);
     const inventory=this.#cache.inventorySnapshot();
     const sourceView=needsInventory&&canRead&&this.#capability('/api/materials/:id/source-view');
     const thumbnails=needsInventory&&this.#capability('/api/files/:id/thumbnail');
@@ -184,7 +186,7 @@ class MaterialPreviewEntry {
       if(canRead&&this.item.textLength>0){
         if(sourceView){
           if(browsePreview?.sourceExcerpt===undefined)this.#startSource();
-        }else if(browsePreview?.excerpt===undefined){
+        }else if(!(needsInventory&&inventory.loading&&browsePreview?.sourceExcerpt!==undefined)&&browsePreview?.excerpt===undefined){
           this.#startPreview();
         }
       }
@@ -374,7 +376,7 @@ class MaterialPreviewCache {
       try{
         this.#inventory.invalidate();
         this.#unsubscribeInventory=this.#inventory.subscribe(this.#entriesChanged);
-        this.#inventoryPoller=this.#inventory.poll(5000);
+        this.#inventoryPoller=this.#inventory.poll(FEATURE_INVENTORY_POLL_MS);
       }finally{this.#inventoryAttaching=false;}
       this.#entriesChanged();
     }
@@ -428,8 +430,8 @@ class MaterialPreviewCache {
     this.#inventoryNeeds.clear();
     for(const entry of this.#entries.values())entry.dispose();
     this.#entries.clear();
-    this.#blobs.clear();
-    this.#blobBytes=0;
+    // Retain session-scoped thumbnail Blob LRU across route revisits (cleared automatically
+    // when the WeakMap key Api changes on logout or node reconnect).
     this.#detachInventory();
   }
 }
@@ -451,14 +453,16 @@ interface MaterialPreview {
 /** The list preview for one exact Material revision. Every value is
  * gated by the current permission, node, revision and membership identity. */
 export function useMaterialPreview(api:Api,item:Material,canRead:boolean,canPreview:boolean,near:boolean,browsePreview?:OwnerBrowseMaterialPreview):MaterialPreview{
+  const viewActive=useViewActive();
+  const effectiveNear=near&&viewActive;
   const cache=sharedMaterials(api);
   useEffect(()=>{
     cache.retain();
     return()=>cache.release();
   },[cache]);
   const entry=useMemo(()=>cache.entry(api,item),[cache,api,item.id,item.ref,item.revision]);
-  useLayoutEffect(()=>entry.attach({canRead,canPreview,near,browsePreview}),[entry]);
-  useLayoutEffect(()=>entry.update({canRead,canPreview,near,browsePreview}),[entry,canRead,canPreview,near,browsePreview]);
+  useLayoutEffect(()=>entry.attach({canRead,canPreview,near:effectiveNear,viewActive,browsePreview}),[entry]);
+  useLayoutEffect(()=>entry.update({canRead,canPreview,near:effectiveNear,viewActive,browsePreview}),[entry,canRead,canPreview,effectiveNear,viewActive,browsePreview]);
   const state=useSyncExternalStore(entry.subscribe,entry.getSnapshot,entry.getSnapshot);
   const key=identity(api,item);
   const inlineFile=browsePreview?.file;
@@ -466,7 +470,7 @@ export function useMaterialPreview(api:Api,item:Material,canRead:boolean,canPrev
   const file=inlineFile!==undefined?(inlineFile?{hasOriginal:inlineFile.hasOriginal,mimeType:inlineFile.mimeType}:{hasOriginal:false,mimeType:undefined}):state.file&&same(state.file,key)?state.file:undefined,mime=file?.mimeType;
   const imageFile=Boolean(mime&&['image/png','image/jpeg','image/webp','image/gif'].includes(mime));
   const kindLabel=imageFile?moteText('图片'):mime?.startsWith('text/')?moteText('文档'):mime?.startsWith('audio/')?moteText('音频'):materialKind(item.kind);
-  const image=canPreview&&near&&imageFile&&file?.hasOriginal&&state.image&&same(state.image,key)&&state.image.capture===capture?state.image.url:undefined;
+  const image=canPreview&&effectiveNear&&imageFile&&file?.hasOriginal&&state.image&&same(state.image,key)&&state.image.capture===capture?state.image.url:undefined;
   const source=state.sourceView?(browsePreview?.sourceExcerpt!==undefined?(browsePreview.sourceExcerpt||undefined):state.source&&same(state.source,key)?state.source.text:undefined):undefined;
   const preview=state.preview&&same(state.preview,key)?state.preview.value:undefined;
   const inlineExcerpt=browsePreview?.excerpt!==undefined?(browsePreview.excerpt||undefined):undefined;
