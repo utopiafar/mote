@@ -136,6 +136,7 @@ export function sourceMaterialFileExcerpt(blocks:readonly Pick<MaterialStoredBlo
 
 const query=z.object({revision:z.string().regex(/^[a-f0-9]{64}$/),block:z.coerce.number().int().nonnegative().default(0),offset:z.coerce.number().int().nonnegative().max(250000).default(0),length:z.coerce.number().int().min(2).max(8000).default(4000)}).strict();
 export function sourceMaterialView(materials:MaterialStore,id:string,input:unknown){
+ return materials.withReadMetadata(()=>{
   const args=query.parse(input),ref=formatMaterialRef(id,args.revision),material=materials.get(ref);
   const captureView=material&&collectedMaterialVersions[material.kind]===material.schemaVersion;
   if(!material||!captureView&&(!sourceItemKinds.some(kind=>material.kind==='mote.'+kind)||![1,2].includes(material.schemaVersion)))throw new StoreError('Source material view is unavailable',404);
@@ -165,6 +166,7 @@ export function sourceMaterialView(materials:MaterialStore,id:string,input:unkno
   // Even an empty/end page must honor a newly invalidated current revision.
   if(material.coverage.reason==='source_evidence_changed')throw new StoreError('Material source evidence changed; reconstruction is pending',409);
   return {material,items,next:index<material.blockCount?{block:index,offset}:null};
+ });
 }
 
 /** Owner-only transport contributed by the source presentation feature. */

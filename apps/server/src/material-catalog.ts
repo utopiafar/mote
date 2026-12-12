@@ -10,6 +10,7 @@ import {materialHeadsPrerequisite} from './material-schema.js';
 
 const materialCatalogObjects=[
  {type:'index',name:'material_catalog_order'},
+ {type:'index',name:'material_catalog_source_order'},
 ] as const satisfies readonly SchemaObject[];
 export const materialCatalogSchemaInstallation={
  owner:'material-catalog',requires:[],prerequisites:[materialHeadsPrerequisite],install:materialCatalogSchema,
@@ -19,7 +20,8 @@ function materialCatalogSchema(db:DatabaseSync){
         DROP TRIGGER IF EXISTS material_catalog_update;
         DROP TRIGGER IF EXISTS material_catalog_delete;
         DROP TABLE IF EXISTS material_catalog_generation;
-        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_heads(retired,COALESCE(last_at,first_at,updated_at) DESC,id DESC);`);
+        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_heads(retired,COALESCE(last_at,first_at,updated_at) DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS material_catalog_source_order ON material_heads(retired,strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(last_at,first_at,updated_at)) DESC,id DESC);`);
 }
 
 const anchor=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).refine(value=>!value.includes('://')&&!value.startsWith('/'),'Presentation anchors cannot be URLs or paths');

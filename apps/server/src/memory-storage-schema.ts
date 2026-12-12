@@ -15,7 +15,7 @@ export function ensureMemoryOperationChangeHook(db:DatabaseSync):boolean{
  if(memoryHooked.has(db))return true;
  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get())return false;
  db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${MEMORY_CHANGE_TABLE}(id TEXT PRIMARY KEY);
-  CREATE TEMP TRIGGER IF NOT EXISTS _mote_op_memory_updated AFTER UPDATE ON main.memories BEGIN
+  CREATE TEMP TRIGGER IF NOT EXISTS _mote_op_memory_updated AFTER UPDATE OF id,created_at,json ON main.memories BEGIN
    INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(new.id);
   END;
   CREATE TEMP TRIGGER IF NOT EXISTS _mote_op_memory_deleted AFTER DELETE ON main.memories BEGIN
@@ -25,12 +25,27 @@ export function ensureMemoryOperationChangeHook(db:DatabaseSync):boolean{
  return true;
 }
 
+const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) END`;
+const memorySortAtExpr=(row:string)=>`CAST(round(coalesce((SELECT MAX(unixepoch(${memoryScopeAtSql},'subsec')) FROM json_each(${row}.json,'$.evidence') e),unixepoch(${row}.created_at,'subsec'))*1000) AS INTEGER)`;
+
 export const memoryStorageSchemaInstallation={owner:'memory',requires:[],install:memoryStorageSchema} as const satisfies SchemaInstallation;
 
 /** Memory owns native cards, work/checkpoints, evidence dependencies and durable provider revocations. */
-export function memoryStorageSchema(db:DatabaseSync){db.exec(`
- CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
+export function memoryStorageSchema(db:DatabaseSync){
+ db.exec(`
+ CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL,sort_at INTEGER);`);
+ const memoryCols=db.prepare('PRAGMA table_info(memories)').all() as {name:string}[];
+ if(!memoryCols.some(col=>col.name==='sort_at'))db.exec('ALTER TABLE memories ADD COLUMN sort_at INTEGER');
+ db.exec(`
  CREATE INDEX IF NOT EXISTS memories_version ON memories(json_extract(json,'$.version'));
+ CREATE INDEX IF NOT EXISTS memories_sort_order ON memories(sort_at DESC,created_at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS memories_status_sort_order ON memories(json_extract(json,'$.status'),sort_at DESC,created_at DESC,id DESC);
+ CREATE TRIGGER IF NOT EXISTS memories_sort_at_insert AFTER INSERT ON memories BEGIN
+  UPDATE memories SET sort_at=${memorySortAtExpr('new')} WHERE id=new.id;
+ END;
+ CREATE TRIGGER IF NOT EXISTS memories_sort_at_update AFTER UPDATE OF created_at,json ON memories WHEN new.json!=old.json OR new.created_at!=old.created_at BEGIN
+  UPDATE memories SET sort_at=${memorySortAtExpr('new')} WHERE id=new.id;
+ END;
  CREATE TABLE IF NOT EXISTS memory_provider_evidence_revocations(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,json TEXT NOT NULL,state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS memory_dependencies (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(memory_id,evidence_id));
  CREATE INDEX IF NOT EXISTS memory_dependencies_evidence ON memory_dependencies(evidence_id);
@@ -43,5 +58,8 @@ export function memoryStorageSchema(db:DatabaseSync){db.exec(`
  CREATE INDEX IF NOT EXISTS memory_checkpoints_evidence ON memory_checkpoints(evidence_id);
  CREATE INDEX IF NOT EXISTS memory_batches_job ON memory_batches(job_id,idx);
 `);
+ if(db.prepare('SELECT 1 FROM memories WHERE sort_at IS NULL LIMIT 1').get()){
+  db.exec(`UPDATE memories SET sort_at=${memorySortAtExpr('memories')} WHERE sort_at IS NULL`);
+ }
  ensureMemoryOperationChangeHook(db);
 }

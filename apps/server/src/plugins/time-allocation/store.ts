@@ -224,6 +224,56 @@ export class TimeAllocationStore {
     const overrides = this.listOverrides();
     const overrideMap = new Map(overrides.map(o => [o.appId, o.category]));
 
+    const storedByDate = new Map<string, TimeAllocationDayRecord>();
+    if (dates.length) {
+      const storedRows = this.db
+        .prepare('SELECT * FROM plugin_time_allocation_days WHERE date >= ? AND date <= ?')
+        .all(dates[0], dates.at(-1)!) as Record<string, unknown>[];
+      for (const row of storedRows) {
+        const mapped = this.mapDay(row);
+        storedByDate.set(mapped.date, mapped);
+      }
+    }
+
+    const measuredByDate = new Map<string, {
+      totalMeasuredMs: number;
+      mediaPlaybackMs: number;
+      appMap: Map<string, TimeAllocationAppEntry>;
+    }>();
+    const dateSet = new Set(dates);
+    if (dates.length) {
+      const { after, before } = paddedUtcWindow(dates[0], dates.at(-1)!);
+      for (const fact of this.facts.durationFacts({ after, before })) {
+        const date = localDateKey(fact.capturedAt, tz);
+        if (!dateSet.has(date)) continue;
+        let bucket = measuredByDate.get(date);
+        if (!bucket) {
+          bucket = { totalMeasuredMs: 0, mediaPlaybackMs: 0, appMap: new Map() };
+          measuredByDate.set(date, bucket);
+        }
+        if (fact.source === 'activity' && fact.durationMs > 0) {
+          bucket.totalMeasuredMs += fact.durationMs;
+          const appId = fact.appId || fact.appName || 'unknown';
+          const key = `${fact.platform}:${appId}`;
+          const existing = bucket.appMap.get(key);
+          if (existing) {
+            existing.durationMs += fact.durationMs;
+          } else {
+            const category = overrideMap.get(appId) ?? classifyAppHeuristic(appId, fact.appName);
+            bucket.appMap.set(key, {
+              appId,
+              appName: fact.appName || appId,
+              platform: fact.platform,
+              durationMs: fact.durationMs,
+              category,
+            });
+          }
+        } else if (fact.source === 'media') {
+          bucket.mediaPlaybackMs += fact.durationMs;
+        }
+      }
+    }
+
     const days: TimeAllocationDayRecord[] = [];
     const totalCategories = emptyTimeCategories();
     const appTotals = new Map<string, TimeAllocationAppEntry>();
@@ -231,11 +281,20 @@ export class TimeAllocationStore {
     let totalMediaPlaybackMs = 0;
 
     for (const date of dates) {
-      const stored = this.getStoredDay(date);
-      const measured = this.measureDay(date, tz);
+      const stored = storedByDate.get(date) ?? null;
+      const bucket = measuredByDate.get(date);
+      const measuredApps = bucket
+        ? [...bucket.appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId))
+        : [];
+      const measuredCategories = emptyTimeCategories();
+      for (const app of measuredApps) {
+        measuredCategories[app.category] = (measuredCategories[app.category] ?? 0) + app.durationMs;
+      }
+      const measuredTotalMs = bucket?.totalMeasuredMs ?? 0;
+      const measuredMediaMs = bucket?.mediaPlaybackMs ?? 0;
       let day: TimeAllocationDayRecord;
 
-      if (stored && stored.totalMeasuredMs === measured.totalMeasuredMs && stored.mediaPlaybackMs === measured.mediaPlaybackMs) {
+      if (stored && stored.totalMeasuredMs === measuredTotalMs && stored.mediaPlaybackMs === measuredMediaMs) {
         // Re-apply latest owner overrides cleanly on read
         const cats = emptyTimeCategories();
         const apps = stored.apps.map(app => {
@@ -248,10 +307,10 @@ export class TimeAllocationStore {
         day = {
           date,
           timeZone: tz,
-          totalMeasuredMs: measured.totalMeasuredMs,
-          mediaPlaybackMs: measured.mediaPlaybackMs,
-          categories: measured.categories,
-          apps: measured.apps,
+          totalMeasuredMs: measuredTotalMs,
+          mediaPlaybackMs: measuredMediaMs,
+          categories: measuredCategories,
+          apps: measuredApps,
           summary: stored?.summary ?? '',
           focusInsight: stored?.focusInsight ?? '',
           source: stored ? stored.source : 'measured',

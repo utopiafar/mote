@@ -5,15 +5,23 @@ export const captureSchemaInstallation={owner:'capture',requires:['unified-stora
 export const captureProjectionSchemaInstallation={owner:'capture-projections',requires:['capture','unified-storage'],install:captureProjectionSchema} as const satisfies SchemaInstallation;
 
 /** Capture originals, device identities, change feed and unified items_fts search triggers. */
-export function captureSchema(db:DatabaseSync){db.exec(`
+export function captureSchema(db:DatabaseSync){
+ db.exec(`
  CREATE TABLE IF NOT EXISTS captures (
         id TEXT PRIMARY KEY, device_id TEXT NOT NULL, captured_at TEXT NOT NULL, received_at TEXT NOT NULL,
         json TEXT NOT NULL, fingerprint TEXT NOT NULL, blob_hash TEXT, mime TEXT, index_status TEXT NOT NULL, context_at TEXT, context_end TEXT,
         summary TEXT, embedding TEXT, embedding_model TEXT, index_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-        original_fingerprint TEXT
-      );
+        original_fingerprint TEXT, observation_key TEXT
+      );`);
+ const cols=db.prepare('PRAGMA table_info(captures)').all() as {name:string}[];
+ if(!cols.some(col=>col.name==='observation_key'))db.exec('ALTER TABLE captures ADD COLUMN observation_key TEXT');
+ db.exec(`
  CREATE INDEX IF NOT EXISTS captures_vectors ON captures(embedding_model,captured_at DESC,id) WHERE embedding IS NOT NULL;
  CREATE INDEX IF NOT EXISTS captures_time ON captures(captured_at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS captures_effective_time ON captures(COALESCE(context_at,captured_at) DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS captures_blob_hash ON captures(blob_hash) WHERE blob_hash IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS captures_observation_key ON captures(observation_key,captured_at,id);
+ CREATE INDEX IF NOT EXISTS captures_state_series ON captures(id) WHERE json_extract(json,'$.stateSeries.samples') IS NOT NULL;
  CREATE INDEX IF NOT EXISTS captures_device ON captures(device_id,captured_at DESC);
  CREATE INDEX IF NOT EXISTS captures_device_source_time ON captures(device_id,json_extract(json,'$.source'),captured_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS captures_app ON captures(json_extract(json,'$.appId'),captured_at DESC);

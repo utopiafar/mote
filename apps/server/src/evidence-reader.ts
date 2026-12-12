@@ -132,10 +132,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   hasCodingOriginals(ids:string[]){return this.materials?.hasCodingOriginals(ids)??false;}
   private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},metadataOnly=false){
     const ids=[...new Set(refs.map(ref=>parseEvidenceRef(ref)).filter(ref=>ref?.kind==='capture').map(ref=>ref!.id))];
-    const materialRecords=(this.materials?.evidence(ids)??[]).flatMap(record=>{
+    const rawMaterialRecords=this.materials?.evidence(ids,false,metadataOnly)??[];
+    const currentMaterialIds=rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined;
+    const materialRecords=rawMaterialRecords.flatMap(record=>{
       const ref=record.provenance?.uri?.split('#')[0];if(!ref)return [];
       const prior=this.materials?.get(ref),current=prior&&this.materials?.get(prior.id);
-      const active=current&&this.currentMaterialAnchor(record,current);
+      const active=current&&this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds);
       const material=active?current:includeHistorical?prior:undefined;
       if(!material)return [];
       if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,Boolean(this.scopedMaterial(material.ref,scope)));
@@ -146,7 +148,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return [head?this.materialCard(material,head,undefined,selected)??selected:selected];
     });
     const captureRecords=metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
-    const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids)??[])];
+    const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids,metadataOnly)??[])];
     const contexts=metadataOnly?undefined:this.materials?.contextsForEvidence(records);
     return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})).filter(record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
@@ -156,17 +158,23 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   /** An unchanged block can reuse an anchor created by an earlier revision. Bind
    * it to the active block in the current head before exposing it to a model. */
-  private currentMaterialAnchor(record:CaptureRecord,current:MaterialRecord):CaptureRecord|undefined {
-    if(!this.materials?.isCurrentEvidence(record.id)||!record.provenance?.uri)return;
+  private currentMaterialAnchor(record:CaptureRecord,current:MaterialRecord,metadataOnly=false,currentMaterialIds?:ReadonlySet<string>):CaptureRecord|undefined {
+    const isCurrent=currentMaterialIds?currentMaterialIds.has(record.id):Boolean(this.materials?.isCurrentEvidence(record.id));
+    if(!isCurrent||!record.provenance?.uri)return;
     const oldRef=record.provenance.uri.split('#')[0];
-    const active=this.store.db.prepare(`SELECT b.block_id,p.text FROM material_block_versions b
-      JOIN material_block_payloads p ON p.hash=b.payload_hash WHERE b.material_id=? AND b.anchor_id=?
-        AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
-      UNION ALL SELECT b.block_id,p.text FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
+    const active=(metadataOnly
+      ?this.store.db.prepare(`SELECT b.block_id,'' text FROM material_block_versions b
+        WHERE b.material_id=? AND b.anchor_id=? AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
+        UNION ALL SELECT b.block_id,'' text FROM material_blocks b
         WHERE b.material_id=? AND b.revision=? AND b.anchor_id=? LIMIT 1`)
-      .get(current.id,record.id,current.sequence,current.sequence,current.id,current.revision,record.id) as {block_id:string;text:string}|undefined;
+      :this.store.db.prepare(`SELECT b.block_id,p.text FROM material_block_versions b
+        JOIN material_block_payloads p ON p.hash=b.payload_hash WHERE b.material_id=? AND b.anchor_id=?
+          AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
+        UNION ALL SELECT b.block_id,p.text FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
+          WHERE b.material_id=? AND b.revision=? AND b.anchor_id=? LIMIT 1`)
+    ).get(current.id,record.id,current.sequence,current.sequence,current.id,current.revision,record.id) as {block_id:string;text:string}|undefined;
     if(oldRef!==current.ref&&!active)return;
-    return {...record,ocrText:active?.text??record.ocrText,windowTitle:current.title,appName:current.title,
+    return {...record,ocrText:metadataOnly?'':(active?.text??record.ocrText),windowTitle:current.title,appName:current.title,
       provenance:{...record.provenance,revision:current.revision,
         uri:`${current.ref}#${active?.block_id??record.provenance.uri.slice(oldRef.length+1)}`}};
   }

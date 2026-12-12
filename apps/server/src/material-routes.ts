@@ -30,20 +30,21 @@ export function registerMaterialRoutes(app:FastifyInstance,materials:MaterialSto
     if(!materials.index)throw new StoreError('Material indexing is unavailable',503);
     const indexing=materials.index.retry(materialId);void materials.index.tick();return {indexing};
   });
-  app.get('/api/materials/:id',async req=>{
+  app.get('/api/materials/:id',async req=>materials.withReadMetadata(()=>{
     const material=materials.get(id.parse((req.params as {id:string}).id));
     if(!material)throw new StoreError('Material not found',404);
     // The owner UI must use stored, current anchors rather than reconstructing
     // their IDs from a Material's title, source, or revision. A multi-block
     // Material remains one explicit selection on the existing Memory route.
     const anchors=material.coverage.state==='complete'?materials.evidenceIds(material.ref):[];
+    const uniqueAnchors=anchors.length>0&&anchors.length<=20000?new Set(anchors):undefined;
     const memorySource=material.coverage.state!=='complete'?{status:'waiting' as const,evidenceIds:[]}:
       anchors.length>20000?{status:'too_large' as const,evidenceIds:[]}:
-      !anchors.length||anchors.some(anchor=>!materials.isCurrentEvidence(anchor))?{status:'unavailable' as const,evidenceIds:[]}:
+      !anchors.length||materials.currentEvidenceIds(anchors).size!==uniqueAnchors!.size?{status:'unavailable' as const,evidenceIds:[]}:
       {status:'ready' as const,evidenceIds:anchors};
     const codingContext=materials.codingContext(material);
     return {...material,memorySource,...(codingContext?{codingContext}:{})};
-  });
+  }));
   app.get('/api/materials/:id/read',async req=>{
     const materialId=id.parse((req.params as {id:string}).id),{revision:version,...range}=readQuery.parse(req.query);
     return materials.read(version?formatMaterialRef(materialId,version):materialId,range);

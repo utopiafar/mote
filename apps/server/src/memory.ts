@@ -78,7 +78,6 @@ function formalMaterialUri(record:MemoryRecord):string|undefined {
   return record.appId==='mote.material'&&uri?.startsWith('material:')?uri:undefined;
 }
 const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.capturedAt')) END`;
-const memorySortAtSql=`CAST(round(coalesce((SELECT MAX(unixepoch(${memoryScopeAtSql},'subsec')) FROM json_each(memories.json,'$.evidence') e),unixepoch(memories.created_at,'subsec'))*1000) AS INTEGER)`;
 const memoryOverviewProjectionSql=`json_object('id',memories.id,'title',json_extract(memories.json,'$.title'),'admission',json_extract(memories.json,'$.admission'),'reviewRunId',json_extract(memories.json,'$.reviewRunId'),'domain',json_extract(memories.json,'$.domain'),'coding',json_extract(memories.json,'$.coding'),'scopeRefs',json_extract(memories.json,'$.scopeRefs'),'tier',json_extract(memories.json,'$.tier'),'kind',json_extract(memories.json,'$.kind'),'status',json_extract(memories.json,'$.status'),'createdAt',memories.created_at,'revision',json_extract(memories.json,'$.fingerprint'),'version',json_extract(memories.json,'$.version'),'relations',json_extract(memories.json,'$.relations'),'supersededBy',json_extract(memories.json,'$.supersededBy'),'supersededAt',json_extract(memories.json,'$.supersededAt'),'validFrom',json_extract(memories.json,'$.validFrom'),'validUntil',json_extract(memories.json,'$.validUntil'),'correction',json_extract(memories.json,'$.correction'),'evidenceCount',json_array_length(memories.json,'$.evidenceIds'))`;
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
 function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknown}):string{
@@ -168,7 +167,7 @@ export class MemoryStore {
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
   }
   cursorFor(id:string,order:'created'|'event'='event'):string|null {
-    const row=this.store.db.prepare(`SELECT id,created_at,${memorySortAtSql} AS sort_at FROM memories WHERE id=?`).get(id) as {id:string;created_at:string;sort_at:number}|undefined;
+    const row=this.store.db.prepare('SELECT id,created_at,sort_at FROM memories WHERE id=?').get(id) as {id:string;created_at:string;sort_at:number}|undefined;
     if(!row)return null;
     return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
@@ -231,7 +230,7 @@ export class MemoryStore {
         let position:z.infer<typeof memoryCursorSchema>;
         try{position=memoryCursorSchema.parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}
         catch{throw new StoreError('Invalid memory cursor');}
-        pageConditions.push(`(${memorySortAtSql}<? OR (${memorySortAtSql}=? AND (memories.created_at<? OR (memories.created_at=? AND memories.id<?))))`);
+        pageConditions.push('(memories.sort_at<? OR (memories.sort_at=? AND (memories.created_at<? OR (memories.created_at=? AND memories.id<?))))');
         pageValues.push(position.sortAt,position.sortAt,position.at,position.at,position.id);
       }
     }
@@ -243,8 +242,8 @@ export class MemoryStore {
   }
   *iterateOverview(args:Parameters<MemoryStore['page']>[0]={},batchSize=200):Generator<{item:any;cursor:string}[]>{
     const {pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
-    const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
-    const statement=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,${memorySortAtSql} AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
+    const orderBy=byCreated?'memories.created_at DESC,memories.id DESC':'memories.sort_at DESC,memories.created_at DESC,memories.id DESC';
+    const statement=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,memories.sort_at AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
     let chunk:{item:any;cursor:string}[]=[];
     for(const row of statement.iterate(...pageValues)){
       const cursor=byCreated?Buffer.from(JSON.stringify({at:String(row.created_at),id:String(row.id)})).toString('base64url'):encodeMemoryCursor(row);
@@ -258,8 +257,8 @@ export class MemoryStore {
     const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
     const {conditions,values,pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
     const total=args.includeTotal?Number(this.store.db.prepare(`SELECT COUNT(*) AS n FROM memories ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).get(...values)!.n):undefined;
-    const orderBy=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
-    const rows=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,${memorySortAtSql} AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
+    const orderBy=byCreated?'memories.created_at DESC,memories.id DESC':'memories.sort_at DESC,memories.created_at DESC,memories.id DESC';
+    const rows=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,memories.sort_at AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy} LIMIT ?${args.offset!==undefined?' OFFSET ?':''}`).all(...pageValues,limit+1,...(args.offset!==undefined?[offset]:[]));
     const page=rows.slice(0,limit),last=page.at(-1);
     const nextCursor=rows.length>limit&&last?(byCreated?Buffer.from(JSON.stringify({at:String(last.created_at),id:String(last.id)})).toString('base64url'):encodeMemoryCursor(last)):null;
     return {items:page.map(row=>args.level==='detail'?this.get(String(row.id)):this.projectOverviewRow(row)),nextCursor,...(total===undefined?{}:{total})};

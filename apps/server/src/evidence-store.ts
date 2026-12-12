@@ -480,6 +480,15 @@ export class EvidenceStore {
   isCurrentEvidence(id:string):boolean {
     return Boolean(this.db.prepare('SELECT id FROM captures WHERE id=? AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))').get(id));
   }
+  currentEvidenceIds(ids:readonly string[]):Set<string> {
+    if(!ids.length)return new Set();
+    const unique=[...new Set(ids)],found=new Set<string>();
+    const stmt=this.db.prepare('SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?)) AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))');
+    for(let i=0;i<unique.length;i+=500){
+      for(const row of stmt.all(JSON.stringify(unique.slice(i,i+500))))found.add(String(row.id));
+    }
+    return found;
+  }
   /** Called inside the evidence mutation transaction so in-flight extraction cannot revive old claims. */
   invalidateMemoryEvidence(id:string,deleted=false,preserveDialogue=false,retainPublishedMemory=false) {
     const released=deleted&&retainPublishedMemory?prepareMemoryOriginalRelease(this,id):undefined;
@@ -564,7 +573,7 @@ export class EvidenceStore {
     const {cursor:_,after,before,...scope}=range,base=this.clauses({...scope,capturedOrder:true});
     if(!after||!before)throw new StoreError('Timeline requires a bounded range');
     const start=new Date(after).toISOString(),end=new Date(before).toISOString();
-    return {where:base.where+` AND ((captured_at>=? AND captured_at<?) OR EXISTS(SELECT 1 FROM json_each(captures.json,'$.stateSeries.samples') observation WHERE unixepoch(json_extract(observation.value,'$.at'),'subsec')>=unixepoch(?,'subsec') AND unixepoch(json_extract(observation.value,'$.at'),'subsec')<unixepoch(?,'subsec')))`,values:[...base.values,start,end,start,end]};
+    return {where:base.where+` AND captures.id IN (SELECT id FROM captures WHERE captured_at>=? AND captured_at<? UNION SELECT id FROM captures WHERE json_extract(json,'$.stateSeries.samples') IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(captures.json,'$.stateSeries.samples') observation WHERE unixepoch(json_extract(observation.value,'$.at'),'subsec')>=unixepoch(?,'subsec') AND unixepoch(json_extract(observation.value,'$.at'),'subsec')<unixepoch(?,'subsec')))`,values:[...base.values,start,end,start,end]};
   }
   preview(record:CaptureRecord,blobBytes?:ReadonlyMap<string,number>):CapturePreview {return {id:record.id,deviceId:record.deviceId,deviceName:record.deviceName,platform:record.platform,
       capturedAt:record.capturedAt,source:record.source,appId:record.appId,appName:record.appName,windowTitle:record.windowTitle.slice(0,300),

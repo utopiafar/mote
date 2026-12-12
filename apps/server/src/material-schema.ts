@@ -38,6 +38,7 @@ function materialSchema(db:DatabaseSync){
       END;
       CREATE INDEX IF NOT EXISTS material_heads_source ON material_heads(source_id,updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS material_heads_recent ON material_heads(retired,updated_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS material_heads_library_order ON material_heads(retired,COALESCE(last_at,updated_at) DESC,id DESC);
       CREATE TABLE IF NOT EXISTS material_revisions(
         material_id TEXT NOT NULL REFERENCES material_heads(id) ON DELETE CASCADE,revision TEXT NOT NULL,
         sequence INTEGER NOT NULL,manifest TEXT NOT NULL,created_at TEXT NOT NULL,
