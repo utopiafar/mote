@@ -97,10 +97,10 @@ class AppUpdateInstrumentedTest {
     @Test fun nativeUpdatePageDoesNotGrantInstallPermissionOrTriggerNetwork() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val before = context.packageManager.canRequestPackageInstalls(); val store = AppUpdateStore(context); val operation = store.prefs.getString("operation", null)
-        ActivityScenario.launch(AppUpdatesActivity::class.java).awaitUiText(if (BuildConfig.APPLICATION_ID.endsWith(".dev")) "打开构建页面" else "检查更新").use { scenario -> scenario.onActivity { activity ->
+        ActivityScenario.launch(AppUpdatesActivity::class.java).awaitUiText("检查更新").use { scenario -> scenario.onActivity { activity ->
             val labels = mutableListOf<String>()
             fun walk(view: android.view.View) { if (view is android.widget.TextView) labels += view.text.toString(); if (view is android.view.ViewGroup) repeat(view.childCount) { walk(view.getChildAt(it)) } }
-            walk(activity.window.decorView); assertTrue(labels.contains(if (BuildConfig.APPLICATION_ID.endsWith(".dev")) "打开构建页面" else "检查更新")); assertFalse(labels.contains("交给系统安装"))
+            walk(activity.window.decorView); assertTrue(labels.contains("检查更新")); assertFalse(labels.contains("交给系统安装"))
         } }
         assertEquals(before, context.packageManager.canRequestPackageInstalls()); assertEquals(operation, store.prefs.getString("operation", null))
     }
@@ -124,9 +124,9 @@ class AppUpdateInstrumentedTest {
                 QuickNotes.save(context, "合成待上传笔记 👩🏽‍💻\n正文仅用于升级保留验证", "合成心情") { }
                 QuickNotes.draft(context).update("未提交合成草稿 e\u0301", "")
                 model.parentFile!!.mkdirs(); model.writeText("Generated model-directory sentinel; not model weights.")
-                val raw = File(context.filesDir, "update-fixture-manifest.json").readBytes(); val release = AppReleaseVerifier.verify(raw, store.key(), UpdateConfig()); val asset = release.asset(context.packageName)!!
+                val raw = File(context.filesDir, "update-fixture-manifest.json").readBytes(); val release = AppReleaseVerifier.parseStoredCandidate(raw, UpdateConfig(channel = "dev")); val asset = release.asset(context.packageName)!!
                 require(asset.versionCode == 7L)
-                val operation = UUID.randomUUID().toString(); store.save(UpdateConfig()); store.prefs.edit().putString("operation", operation).commit(); store.locked { store.publish(raw, release, asset, operation) }
+                val operation = UUID.randomUUID().toString(); store.save(UpdateConfig(channel = "dev")); store.prefs.edit().putString("operation", operation).commit(); store.locked { store.publish(release, asset, operation) }
                 File(context.filesDir, "update-fixture.apk").copyTo(store.apk(asset), overwrite = true); AndroidUpdateVerifier.verify(context, store.apk(asset), asset)
                 store.state("ready"); beforeFile.writeText(snapshot().toString())
             }

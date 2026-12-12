@@ -47,7 +47,7 @@ class FinalUpdateUiInstrumentedTest {
      until("Actual renderer reflects controlled $state"){has(AppUpdatesActivity.message(state))};assertEquals(sessions,context.packageManager.packageInstaller.mySessions.map{it.sessionId}.toSet());assertFalse(store.prefs.getBoolean("installRequestActive",false));assertEquals(beforePermission,context.packageManager.canRequestPackageInstalls());assertEquals(before,settings.read());picture("update-synthetic-$state")
      if(state=="ready"){
       main{val install=shown().filterIsInstance<Button>().single{it.text.toString()=="安装更新"};val delete=shown().filterIsInstance<Button>().single{it.tag=="update-delete-package"};assertSame(install.parent,delete.parent);assertTrue(delete.isEnabled&&delete.isShown);assertFalse(shown().any{it.tag=="app-update-settings:content"});delete.performClick()}
-      until("Real generated files deleted with no installation"){!apk.exists()&&!partial.exists()&&has("发现已验证发布，可下载")};picture("update-real-generated-file-deleted")
+      until("Real generated files deleted with no installation"){!apk.exists()&&!partial.exists()&&has(AppUpdatesActivity.message("available"))};picture("update-real-generated-file-deleted")
      }
      states.put(state)
     }

@@ -14,6 +14,8 @@ internal object UpdateArtifactValidation {
         }
         return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
+    fun sha256Text(value: String): String =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
     fun validateRange(value: String?, offset: Long, total: Long) {
         val match = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(value ?: "") ?: throw IOException(MoteI18n.text("无效 Content-Range"))
         val (start, end, size) = match.destructured

@@ -197,24 +197,13 @@ class MaintenanceScreensInstrumentedTest {
         assertTrue(runtime.readRaw().contains("WAIT_NETWORK")); assertTrue(runtime.readRaw().contains(fixtureId))
     }
 
-    @Test fun devUpdateEntryKeepsInstalledVersionAndRequestsOnlyTheBuildPage() = fixture {
+    @Test fun devUpdateEntryUsesNativeUpdaterWithoutExternalBrowserRedirect() = fixture {
         val before = Settings(context).read()
         val sessions = context.packageManager.packageInstaller.mySessions.map { it.sessionId }.toSet()
-        val monitor = object : android.app.Instrumentation.ActivityMonitor() {
-            var target: String? = null
-            override fun onStartActivity(intent: Intent): android.app.Instrumentation.ActivityResult? = if (intent.action == Intent.ACTION_VIEW) {
-                target = intent.dataString; android.app.Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
-            } else null
+        ActivityScenario.launch(AppUpdatesActivity::class.java).use { scenario ->
+            until("native update card") { has("检查更新") }; assertTrue(has(BuildConfig.VERSION_NAME)); assertTrue(has("开发版")); capture("updates-dev")
+            scenario.recreate(); until("native update card restored") { has("检查更新") }
         }
-        instrumentation.addMonitor(monitor)
-        try {
-            ActivityScenario.launch(AppUpdatesActivity::class.java).use { scenario ->
-                until("DEV build card") { has("DEV 构建手动安装") }; assertTrue(has(BuildConfig.VERSION_NAME)); capture("updates-dev")
-                click("打开构建页面"); until("browser request") { monitor.target != null }
-                assertEquals("https://github.com/utopiafar/mote/actions/workflows/release-android.yml", monitor.target)
-                scenario.recreate(); until("DEV card restored") { has("DEV 构建手动安装") }
-            }
-        } finally { instrumentation.removeMonitor(monitor) }
         assertEquals(before, Settings(context).read()); assertEquals(sessions, context.packageManager.packageInstaller.mySessions.map { it.sessionId }.toSet())
     }
 

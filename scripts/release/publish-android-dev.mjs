@@ -56,7 +56,7 @@ writeFileSync(notes, `Android Dev build ${build.run} · ${build.versionName}\n\n
   + `Install over Mote Dev to retain its data. Dev and Prod remain separate apps.\n\n`
   + `Commit: [\`${commit}\`](https://github.com/${repo}/commit/${commit})\n\n`
   + `SHA-256: \`${sha256}\`\n\n`
-  + `Development build; production Beta/stable releases use the Prod profile. Updates require manual installation.\n`);
+  + `Development build; production Beta/stable releases use the Prod profile. Mote Dev can check, download, and install newer Dev builds in-app (Settings -> App updates).\n`);
 const title = `Mote Android Dev ${build.run} (${release.version})`;
 if (!existing) gh(['release', 'create', tag, '--repo', repo, '--target', commit, '--draft', '--prerelease', '--latest=false', '--title', title, '--notes-file', notes]);
 gh(['release', 'upload', tag, '--repo', repo, '--clobber', join(directory, build.name)]);

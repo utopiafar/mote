@@ -51,7 +51,13 @@ Current local format 4 stores raw record/image/file bytes. Credentials, sensitiv
 
 ## Updates
 
-Install the latest APK from [Android Dev releases](https://github.com/utopiafar/mote/releases?q=android-dev-+prerelease%3Atrue+draft%3Afalse&expanded=true) over the same Dev package with its matching certificate. Production/Beta uses `android-v*`. Current releases do not supply `mote-release.json`; the retained manifest downloader is not the current distribution path.
+Android checks GitHub Releases directly in-app (`App updates`), downloads matching APKs with resumable transfer and SHA-256 checks, verifies the APK signature, certificate continuity, package name, version, and `minSdkVersion` via `apksig` and `PackageManager`, and launches Android's system `PackageInstaller` confirmation dialog:
+
+- **Dev (`dev.mote.collector.dev`)**: fixed to the `dev` channel, tracking non-draft `android-dev-<run>-<shortSha>` prereleases with `mote-android-dev-arm64-<version>-build.<run>.apk` ordered by monotonic CI build `run` (`versionCode = 1000000000 + run`).
+- **Prod Stable (`dev.mote.collector`, `stable`)**: tracks non-draft, non-prerelease `android-v<X.Y.Z>` releases with `mote-android-arm64-<X.Y.Z>.apk` ordered by semantic version.
+- **Prod Preview / Beta (`dev.mote.collector`, `preview`)**: tracks non-draft `android-v<X.Y.Z-beta.N>` prereleases and newer `android-v<X.Y.Z>` stable releases with `mote-android-arm64-<version>.apk` ordered by semantic version.
+
+Manual installation from [Android Dev releases](https://github.com/utopiafar/mote/releases?q=android-dev-+prerelease%3Atrue+draft%3Afalse&expanded=true) or `android-v*` releases remains available as a fallback.
 
 An update preserves package/signing identity and increases `versionCode`. Release/Dev builds need the private keystore path/password and key alias/password. A new certificate cannot replace an existing install without data loss; do not propose automatic uninstall/reset. System confirmation and OEM policies apply; replacing the process may require a fresh projection grant.
 
