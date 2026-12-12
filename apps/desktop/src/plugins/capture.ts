@@ -120,7 +120,7 @@ export function createCapturePlugin(options: CapturePluginOptions): CapturePlugi
         }));
 
       host.onQuit(async () => {
-        collector.stop();
+        collector.shutdown();
         await collector.settleCapture();
       });
       host.defer(() => collector.shutdown());

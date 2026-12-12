@@ -85,6 +85,7 @@ export class Collector {
   private uploading = false;
   private heartbeatInFlight = false;
   private heartbeatAbort?: AbortController;
+  private readonly shutdownAbort = new AbortController();
   private connectionHeld = false;
   private config: Config;
   private captureAbort?: AbortController;
@@ -436,9 +437,10 @@ export class Collector {
   }
   async settleCapture(): Promise<void> {
     while (this.capturing || this.pendingDurationSeals > 0) await new Promise(resolve => setTimeout(resolve, 25));
+    if (this.closed) await this.capturePolicy.settle();
   }
   shutdown(): void {
-    this.closed = true; this.heartbeatAbort?.abort();
+    this.closed = true; this.shutdownAbort.abort(); this.heartbeatAbort?.abort();
     this.running = false; this.captureAbort?.abort(); this.uploadAbort?.abort();
     this.clearDebounce();
     void this.daemon?.setWatch({ enabled: false, observeWindows: false }).catch(() => undefined);
@@ -1211,7 +1213,7 @@ export class Collector {
           pendingRecords: Math.min(1_000_000, sync.pendingRecords), lastUploadAt: sync.lastUploadAt, nextUploadAt: sync.nextUploadAt,
         },
       }, this.events, abort.signal);
-      void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: abort.signal }).catch(() => undefined);
+      void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: AbortSignal.any([abort.signal, this.shutdownAbort.signal]) }).catch(() => undefined);
     } catch (error) { void this.events?.record('HEARTBEAT', failureCode(error, 'HEARTBEAT'), {errorName:safeErrorName(error)}); }
     finally { this.heartbeatInFlight = false; }
   }
