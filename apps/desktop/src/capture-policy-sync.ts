@@ -159,22 +159,33 @@ export class CapturePolicyStore {
     return this.inFlight;
   }
 
+  async settle(): Promise<void> {
+    await this.inFlight?.catch(() => undefined);
+  }
+
   private async doSync(serverUrl: string, token: string, nowMs: number, signal?: AbortSignal): Promise<boolean> {
     try {
       const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
       if (this.envelope.etag) headers['If-None-Match'] = this.envelope.etag;
+      const fetchSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
       const response = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/capture-policy?platform=macos`, {
         method: 'GET',
         headers,
-        signal,
+        signal: fetchSignal,
       });
       if (response.status === 304) {
+        await response.body?.cancel().catch(() => undefined);
+        if (signal?.aborted) return false;
         this.envelope = { ...this.envelope, fetchedAtMs: nowMs };
         await this.persist();
         return true;
       }
-      if (!response.ok) return false;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return false;
+      }
       const body = await response.json() as { revision?: unknown; etag?: unknown; policy?: unknown };
+      if (signal?.aborted) return false;
       if (!body || typeof body !== 'object' || !body.policy) return false;
       const policy = capturePolicySchema.parse(body.policy);
       const revision = typeof body.revision === 'number' && Number.isSafeInteger(body.revision) && body.revision >= 0 ? body.revision : this.envelope.revision;
