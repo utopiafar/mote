@@ -100,24 +100,26 @@ export function AssistantWorkbenchPage({api,range}:Pick<PageProps,'api'|'range'>
   const scope:QueryScope={kind:'all',...range};
   const request:WorkspaceRequest|undefined=template?{template,scope,...(target?template==='person'?{personMemoryId:target}:{matterId:target}:{})}:undefined;
   const read=useResource<unknown>(api,request?workspacePath(request):null,5000,undefined,undefined,true);
-  if(!template)return <section className="card">
-    <h2>{moteText('工作台')}</h2>
+  if(!template)return <section className="assistant-workbench">
+    <div className="page-heading"><h1>{moteText('工作台')}</h1></div>
     {savedMatter.loading?<Loading/>:<ErrorNotice text={workspaceTranslate('failed')} retry={savedMatter.refresh}/>}
   </section>;
   let view:WorkspaceView|undefined,invalid=false;
   if(read.data!==undefined&&read.error===undefined)try{view=decodeWorkspaceView(read.data);}catch{invalid=true;}
   const choices=(view?.data[template==='person'?'memories':'matters']??[]) as {id:string;title:string}[];
-  return <section className="card">
-    <h2>{moteText('工作台')}</h2>
-    <nav className="segmented-nav" aria-label={moteText('工作台')}>{workspaceTemplateSchema.options.map(name=>
-      <button key={name} aria-current={template===name?'page':undefined} onClick={()=>{setSelection({template:name});setCommandFailed(false);}}>{workspaceTranslate(name)}</button>)}</nav>
-    <select aria-label={workspaceTranslate(template)} value={target??''} onChange={event=>{setSelection({template,target:event.target.value||undefined});setCommandFailed(false);}}>
-      <option value="">{moteText('当前范围')}</option>
-      {target&&!choices.some(item=>item.id===target)&&<option value={target}>{moteText('当前选择')}</option>}
-      {choices.map(item=><option key={item.id} value={item.id}>{item.title}</option>)}
-    </select>
-    <p>{workspaceTranslate('limited')}</p>
-    {commandFailed&&<p role="status">{workspaceTranslate('changed')}</p>}
+  return <section className="assistant-workbench">
+    <div className="page-heading"><h1>{moteText('工作台')}</h1></div>
+    <div className="assistant-workbench-toolbar">
+      <nav className="segmented-nav" aria-label={moteText('工作台')}>{workspaceTemplateSchema.options.map(name=>
+        <button key={name} type="button" aria-current={template===name?'page':undefined} onClick={()=>{setSelection({template:name});setCommandFailed(false);}}>{workspaceTranslate(name)}</button>)}</nav>
+      <select aria-label={workspaceTranslate(template)} value={target??''} onChange={event=>{setSelection({template,target:event.target.value||undefined});setCommandFailed(false);}}>
+        <option value="">{moteText('当前范围')}</option>
+        {target&&!choices.some(item=>item.id===target)&&<option value={target}>{moteText('当前选择')}</option>}
+        {choices.map(item=><option key={item.id} value={item.id}>{item.title}</option>)}
+      </select>
+    </div>
+    <p className="assistant-workbench-note">{workspaceTranslate('limited')}</p>
+    {commandFailed&&<p className="notice error" role="status">{workspaceTranslate('changed')}</p>}
     {read.loading&&read.data===undefined?<Loading/>:read.error!==undefined||invalid?<ErrorNotice text={workspaceTranslate('failed')} retry={read.refresh}/>:
       view&&<WorkspaceSurface value={view} api={api} onResult={(ok,next)=>{
         setCommandFailed(!ok);if(ok&&next)setSelection({template,target:next.personMemoryId??next.matterId});read.refresh();

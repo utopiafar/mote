@@ -152,16 +152,16 @@ export function SpendingLedgerPage({
         .sp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
         .sp-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
         .sp-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .sp-controls input, .sp-form input, .sp-form select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); color: inherit; }
+        .sp-controls input, .sp-form input, .sp-form select { padding: 6px 10px; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
         .sp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-        .sp-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); }
-        .sp-card small { color: var(--muted, #64748b); display: block; margin-bottom: 4px; }
+        .sp-card { padding: 14px 16px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); }
+        .sp-card small { color: var(--mote-muted, #64748b); display: block; margin-bottom: 4px; }
         .sp-card strong { font-size: 20px; }
         .sp-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
         .sp-list { display: flex; flex-direction: column; gap: 10px; }
-        .sp-row { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .sp-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
         .sp-row.ignored { opacity: 0.55; }
-        .sp-meta { font-size: 12px; color: var(--muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+        .sp-meta { font-size: 12px; color: var(--mote-muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
       `}</style>
 
       <header className="sp-head">
@@ -173,14 +173,14 @@ export function SpendingLedgerPage({
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="primary-button" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
             <Sparkles size={15} />{analyzing ? moteText('识别中…') : moteText('AI 识别账单')}
           </button>
         </div>
       </header>
 
-      {error && <div className="banner error">{error}</div>}
-      {notice && <div className="banner">{notice}</div>}
+      {error && <div className="notice error" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
 
       <form className="sp-card sp-form" onSubmit={e => void addManualEntry(e)}>
         <input type="text" placeholder={moteText('商户名称')} value={merchant} onChange={e => setMerchant(e.target.value)} required />
@@ -189,7 +189,7 @@ export function SpendingLedgerPage({
           {SPENDING_CATEGORIES.map(c => <option key={c} value={c}>{categoryLabel(c)}</option>)}
         </select>
         <input type="text" placeholder={moteText('商品或备注（可选）')} value={itemSummary} onChange={e => setItemSummary(e.target.value)} style={{ flex: 1, minWidth: 160 }} />
-        <button type="submit" className="secondary-button"><Plus size={14} />{moteText('手动记账')}</button>
+        <button type="submit" className="button"><Plus size={14} />{moteText('手动记账')}</button>
       </form>
 
       {loading && !data ? <Loading /> : data && (

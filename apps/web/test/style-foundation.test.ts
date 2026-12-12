@@ -84,3 +84,31 @@ test('device pairing and device workspace styles stay loaded and suppress duplic
   assert.ok(backLink, 'styles.css missing .back-link');
   assert.match(backLink.body, /text-decoration\s*:\s*none/);
 });
+
+test('sub-page navigation, segmented tabs, notifications, workbench and insight plugins stay styled consistently', () => {
+  const stylesCss = read('styles.css');
+  const workspaceCss = read('workspace.css');
+  const textButton = rules(stylesCss).find(rule => rule.selector === '.text-button' && /display:\s*inline-flex/.test(rule.body));
+  assert.ok(textButton, 'styles.css missing .text-button');
+  assert.match(textButton.body, /text-decoration\s*:\s*none/);
+  assert.match(stylesCss, /\.segmented-nav button,\s*\.segmented-nav a\b/, 'segmented-nav must style anchor tabs');
+  assert.match(stylesCss, /\.segmented-nav button\[aria-current=page\].*\.segmented-nav a\[aria-current=page\]/, 'segmented-nav must highlight aria-current=page tabs');
+  for (const selector of [
+    '.content[data-page=notifications]>.workspace-tools',
+    '.assistant-workbench',
+    '.declarative-list',
+    '.declarative-status',
+    '.declarative-detail',
+    '.declarative-action',
+  ]) {
+    assert.ok(workspaceCss.includes(selector), `workspace.css missing ${selector}`);
+  }
+  for (const file of [
+    'plugins/browsing-footprint/BrowsingFootprintPage.tsx',
+    'plugins/spending-ledger/SpendingLedgerPage.tsx',
+    'plugins/time-allocation/TimeAllocationPage.tsx',
+  ]) {
+    const tsx = read(file);
+    assert.doesNotMatch(tsx, /\b(primary-button|secondary-button)\b/, `${file} must use Mote button classes`);
+  }
+});

@@ -1203,5 +1203,10 @@
   "消费账本": "Spending Ledger",
   "时间分配": "Time Allocation",
   "模型未配置，可先手动记账。": "No model configured; record entries manually.",
-  "模型未配置，当前展示实测时长。": "No model configured; showing measured durations."
+  "模型未配置，当前展示实测时长。": "No model configured; showing measured durations.",
+  "图片理解": "Image understanding",
+  "图片理解 Agent": "Image understanding agent",
+  "编码对话理解 Agent": "Coding conversation understanding agent",
+  "记忆策略": "Memory strategy",
+  "事项": "Matters"
 }

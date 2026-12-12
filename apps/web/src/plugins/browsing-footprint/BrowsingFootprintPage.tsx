@@ -118,18 +118,18 @@ export function BrowsingFootprintPage({
         .ip-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
         .ip-head h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 8px; }
         .ip-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .ip-controls input[type="date"] { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); color: inherit; }
+        .ip-controls input[type="date"] { padding: 6px 10px; border-radius: var(--mote-radius-control, 8px); border: 1px solid var(--mote-control-border, #e2e8f0); background: var(--mote-surface, #fff); color: inherit; }
         .ip-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-        .ip-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); }
-        .ip-card small { color: var(--muted, #64748b); display: block; margin-bottom: 4px; }
+        .ip-card { padding: 14px 16px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); }
+        .ip-card small { color: var(--mote-muted, #64748b); display: block; margin-bottom: 4px; }
         .ip-card strong { font-size: 20px; }
         .ip-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-        .ip-chip { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line, #e2e8f0); background: transparent; cursor: pointer; font-size: 13px; color: inherit; }
-        .ip-chip.active { background: var(--ink, #111827); color: var(--bg, #fff); border-color: transparent; }
+        .ip-chip { padding: 4px 10px; border-radius: var(--mote-radius-indicator, 999px); border: 1px solid var(--mote-hair, #e2e8f0); background: transparent; cursor: pointer; font-size: 13px; color: inherit; }
+        .ip-chip.active { background: var(--mote-accent, #111827); color: var(--mote-primary-ink, #fff); border-color: transparent; }
         .ip-list { display: flex; flex-direction: column; gap: 10px; }
-        .ip-row { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line, #e2e8f0); background: var(--surface, #fff); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+        .ip-row { padding: 12px 14px; border-radius: var(--mote-radius-container, 12px); border: 1px solid var(--mote-hair, #e2e8f0); background: var(--mote-surface, #fff); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
         .ip-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
-        .ip-meta { font-size: 12px; color: var(--muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; }
+        .ip-meta { font-size: 12px; color: var(--mote-muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; }
         .ip-actions { display: flex; align-items: center; gap: 6px; }
       `}</style>
 
@@ -142,14 +142,14 @@ export function BrowsingFootprintPage({
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="primary-button" disabled={analyzing} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing} onClick={() => void runAnalyze()}>
             <Sparkles size={15} />{analyzing ? moteText('分析中…') : moteText('整理足迹')}
           </button>
         </div>
       </header>
 
-      {error && <div className="banner error">{error}</div>}
-      {notice && <div className="banner">{notice}</div>}
+      {error && <div className="notice error" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
 
       {loading && !data ? <Loading /> : data && (
         <>

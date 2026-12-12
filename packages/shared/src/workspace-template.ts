@@ -53,7 +53,7 @@ export const workspaceLabels:Readonly<Record<string,string>>={
   project:'项目',person:'人物',travel:'旅行',reading:'阅读',
   title:'标题',goal:'目标',statement:'内容',state:'状态',deadline:'期限',
   summary:'内容',observedAt:'观察时间',occurredAt:'发生时间',recordedAt:'记录时间',
-  memory:'记忆',commitments:'承诺',files:'文件',source:'来源',
+  memory:'记忆',memories:'记忆',matters:'事项',commitments:'承诺',progress:'最近进展',files:'文件',evidence:'证据',source:'来源',
   extraction:'提取',semantic:'语义理解',embedding:'向量索引',original:'原件',
   reason:'原因',
   pause:'暂停',resume:'恢复',archive:'归档事项',refresh:'刷新',submit:'保存',

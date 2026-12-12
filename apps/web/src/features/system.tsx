@@ -2,7 +2,7 @@ import {WebPreferences} from './WebPreferences';
 import { moteText, getLanguagePreference } from '@mote/shared/i18n';
 import {pageHash} from '@mote/shared';
 import React, {useSyncExternalStore} from "react";
-import {BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Puzzle, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
+import {ArrowLeft, BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Puzzle, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
 import type {ServerConfiguration} from '@mote/shared';
 import {bytes} from '../api';
 import {webAppearance} from '../appearance';
@@ -55,7 +55,7 @@ export function SettingsDirectory({api,status,onPage}:PageProps) {
   ];
   const known=new Set(['about','settings','extensions','localPreferences','notifications','vault','usage','usageStatistics','developer','help','ask','actions','activity','processing','search','coding','statistics','agentView']);
   const extra=webFeatures.pages().filter(entry=>(entry.section==='system'||!entry.section)&&!known.has(entry.id)&&!assistantEntrypoints.some(value=>value.pageId===entry.id));
-  const row=({icon:Icon,label,value,page,hash}:SettingsRow)=><button key={label} type="button" className="processing-entry-row" onClick={()=>{if(hash)window.location.hash=hash;else if(page)onPage(page);}}><span className="model-profile-symbol"><Icon size={18}/></span><span><strong>{label}</strong></span>{value&&<span className="processing-current">{value}</span>}<ChevronRight size={15}/></button>;
+  const row=({icon:Icon,label,value,page,hash}:SettingsRow)=><button key={label} type="button" className="processing-entry-row" onClick={()=>{if(hash)window.location.hash=hash;else if(page)onPage(page);}}><span className="model-profile-symbol"><Icon size={18}/></span><span><strong>{label}</strong></span><span className="processing-current">{value??''}</span><ChevronRight size={15}/></button>;
   const detailRow=(id:string,label:string,description:string,href?:string)=>{
     const Icon=detailIcons[id]??Plug,available=id==='extensions'||Boolean(webFeatures.page(id));
     return <button key={id+':'+label} type="button" disabled={!available} onClick={()=>href?window.location.hash=href:onPage(id)}><Icon size={18}/><span><strong>{label}</strong>{description&&<small>{description}</small>}{!available&&<small>{moteText('当前服务未提供此入口')}</small>}</span><ChevronRight size={16}/></button>;
@@ -67,7 +67,7 @@ export function SettingsDirectory({api,status,onPage}:PageProps) {
 }
 
 export const pages: PageEntry[] = [
-    { id: 'help', route: 'help', label: moteText('版本与反馈'), featureId: 'mote.system', render: ({ api,status, onPage }: PageProps) => <section className="version-feedback"><div className="page-heading"><h1>{moteText('版本与反馈')}</h1></div><SoftwareUpdate api={api}/><section className="version-help"><h2>{moteText('遇到问题')}</h2><button className="settings-version-row" onClick={()=>onPage('developer')}><strong>{moteText('运行与诊断')}</strong><small>{moteText('查看日志、导出支持包')}</small></button><Feedback profile={status?.profile}/></section></section> },
+    { id: 'help', route: 'help', label: moteText('版本与反馈'), featureId: 'mote.system', render: ({ api,status, onPage }: PageProps) => <section className="version-feedback"><div className="page-heading"><h1>{moteText('版本与反馈')}</h1><button className="text-button" onClick={()=>onPage('about')}><ArrowLeft size={14} aria-hidden="true" style={{verticalAlign:"middle",marginInlineEnd:"0.3em"}}/>{moteText('返回')}</button></div><SoftwareUpdate api={api}/><section className="version-help"><h2>{moteText('遇到问题')}</h2><div className="panel version-help-links"><button type="button" className="preference-menu-row settings-version-row" onClick={()=>onPage('developer')}><span className="preference-menu-icon neutral"><Wrench size={21}/></span><span><strong>{moteText('运行与诊断')}</strong><small>{moteText('查看日志、导出支持包')}</small></span><ChevronRight size={17}/></button><Feedback profile={status?.profile}/></div></section></section> },
     { id: 'localPreferences',route:'preferences/session',label:moteText('外观、语言与会话'),featureId:'mote.system',render:props=><WebPreferences {...props}/>},
     { id: 'notifications', route:'preferences/notifications', label:moteText('通知'), featureId:'mote.system', render: ({api,onPage}:PageProps)=><Notifications api={api} onPage={onPage}/> },
     { id: 'about', route: 'preferences', navItem: 'settings', label: moteText('设置'), featureId: 'mote.system', render: (props:PageProps)=><><div className="page-heading"><h1>{moteText('设置')}</h1></div><SettingsDirectory {...props}/></> },

@@ -104,9 +104,9 @@ export interface UsageSummary {
 export const USAGE_UNKNOWN = '__unknown__';
 export const USAGE_NO_SKILL = '__none__';
 const usageLabels: Record<'agent'|'module'|'skill', Record<string,string>> = {
-  agent: {'context-query':'上下文查询 Agent','file-analysis':'文件分析 Agent','document-import':'文档导入 Agent'},
-  module: {conversations:'问答',insights:'洞察',memories:'记忆',files:'文件分析',imports:'资料导入'},
-  skill: {'personal-insight':'个人洞察','memory-extraction':'记忆提取','coding-memory':'编码经验提取','document-import':'文档导入'},
+  agent: {'context-query':'上下文查询 Agent','file-analysis':'文件分析 Agent','document-import':'文档导入 Agent','image-understanding':'图片理解 Agent','coding-conversation-understanding':'编码对话理解 Agent'},
+  module: {conversations:'问答',insights:'洞察',memories:'记忆',files:'文件分析',imports:'资料导入',images:'图片理解'},
+  skill: {'personal-insight':'个人洞察','memory-extraction':'记忆提取','coding-memory':'编码经验提取','document-import':'文档导入','memory-strategy':'记忆策略','memory-integration':'记忆整合'},
 };
 export function usageLabel(dimension:'agent'|'module'|'skill',id:string):string {
   if(id===USAGE_UNKNOWN)return moteText('历史未标记');
