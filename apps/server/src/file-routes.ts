@@ -7,7 +7,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {FILE_PART_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,type FileRevision} from '@mote/shared';
 import {FileStore} from './files.js';
-import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,appendVaryHeader,createFileThumbnails,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
+import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,acquireFileThumbnails,appendVaryHeader,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 import {join} from 'node:path';
 import {FileReviews} from './file-reviews.js';
 import {fileExportEntries,exportTar} from './file-export.js';
@@ -25,11 +25,7 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   const measure=<T>(operation:Operation,task:()=>T|Promise<T>)=>diagnostics?diagnostics.measure('file',operation,task):Promise.resolve().then(task);
   const reviews=new FileReviews(files,processing);
   const attachments=new FileAttachments(files);
-  const thumbnails=createFileThumbnails({
-    diskCache:files.store?.directory
-      ?{directory:join(files.store.directory,'cache','thumbnails')}
-      :undefined,
-  });
+  const {thumbnails,release:releaseThumbnails}=acquireFileThumbnails(files.store?.directory?join(files.store.directory,'cache','thumbnails'):undefined);
   // The files-source plugin owns the grant scope. The local registry is only
   // for current callers that have not migrated to the plugin assembly yet.
   const grants:FilePlaybackGrants=playback??new PlaybackGrants();
@@ -101,12 +97,12 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     const stillRetained=()=>{try{return files.version(currentId).object_hash===objectHash&&files.store.assets.retained(objectHash);}catch{return false;}};
     try{
       let bytes:Buffer;
-      try{bytes=await thumbnails.get(cacheKey,async()=>renderFileThumbnail(await readAll(files.stream(currentId,0,manifest.sizeBytes-1)),mime,format),controller.signal,stillRetained);}
+      try{bytes=await thumbnails.get(cacheKey,async innerSignal=>renderFileThumbnail(await readAll(files.stream(currentId,0,manifest.sizeBytes-1),innerSignal),mime,format,innerSignal),controller.signal,stillRetained);}
       finally{if(!controller.signal.aborted)fileAccess(req);} // Fresh access overrides both cached results and read/render failures for live requesters.
       return reply.type(thumbnailContentType(format)).send(bytes);
     }finally{req.raw.off('aborted',abort);reply.raw.off('close',abort);}
   });
-  app.addHook('onClose',async()=>{thumbnails.clear();if(ownsGrants)grants.retire();});
+  app.addHook('onClose',async()=>{releaseThumbnails();if(ownsGrants)grants.retire();});
   // Owner-only routes are excluded from the collector route allowlist.
   app.post('/api/records/:id/attachments/:attachmentId/processing',{bodyLimit:1024},async req=>attachments.prepare(id(req),(req.params as {attachmentId:string}).attachmentId,req.body,check(req)));
   app.delete('/api/files/:id',async req=>files.deleteArchive(fileId(req)));
