@@ -195,6 +195,23 @@ func matchFocusedCGWindow(pid: Int32, windowBounds: CGRect, windowTitle: String 
     return nil
 }
 
+private let mediaSurfaceRoles: Set<String> = [
+    "AXImage",
+    "AXMovie",
+    "AXVideo",
+    "AXCanvas",
+]
+
+struct GenericAXSnapshotNode {
+    var id: String
+    var parentId: String?
+    var childIndex: Int
+    var resourceId: String
+    var role: String
+    var text: String
+    var bounds: CGRect
+}
+
 struct GenericAXDescriptor {
     var role: String
     var subrole: String = ""
@@ -221,6 +238,8 @@ struct GenericAXExtraction {
     var observedPrivateMarker: Bool
     var truncated: Bool
     var maskCoverageComplete: Bool
+    var nodes: [GenericAXSnapshotNode] = []
+    var largestMediaAreaRatio: Double = 0.0
 }
 
 func isProtectedInputNode(_ d: GenericAXDescriptor) -> Bool {
@@ -269,6 +288,10 @@ func extractGenericAXText<E>(
     var truncated = false
     var maskCoverageComplete = true
     var visited = 0
+    var snapshotNodes: [GenericAXSnapshotNode] = []
+    var largestMediaAreaRatio = 0.0
+    let windowArea = (windowBounds.width > 0 && windowBounds.height > 0) ? (windowBounds.width * windowBounds.height) : 0.0
+    let maxSnapshotNodes = 512
 
     func visit(_ element: E, depth: Int, clip: CGRect, insideWebArea: Bool) {
         if visited >= maxNodes || depth > maxDepth || Date() > deadline {
@@ -375,6 +398,15 @@ func extractGenericAXText<E>(
             return userDisplayMasks.contains { $0.intersects(bounds) }
         }()
 
+        // Track visible media surface ratio (AXImage/AXMovie/AXVideo/AXCanvas) for deterministic adaptive screenshot fallback.
+        if windowArea > 0, mediaSurfaceRoles.contains(d.role), let bounds = d.bounds {
+            let clippedMedia = bounds.intersection(nextClip)
+            if !clippedMedia.isNull && !clippedMedia.isEmpty && clippedMedia.width > 0 && clippedMedia.height > 0 {
+                let ratio = min(1.0, max(0.0, (clippedMedia.width * clippedMedia.height) / windowArea))
+                if ratio > largestMediaAreaRatio { largestMediaAreaRatio = ratio }
+            }
+        }
+
         // Container bypass guard: only read text on explicit leaf text roles with zero children.
         if includeText && !maskedByUser && d.childCount == 0 && leafTextRoles.contains(d.role) && Date() <= deadline {
             let rawText = reader.text(element, kAXValueAttribute as String) ?? reader.text(element, kAXTitleAttribute as String) ?? ""
@@ -392,6 +424,22 @@ func extractGenericAXText<E>(
                     totalChars += bounded.count + 1
                     totalUtf8Bytes += boundedBytes + 1
                     textNodeCount += 1
+                    if snapshotNodes.count < maxSnapshotNodes {
+                        let nodeBounds = d.bounds ?? nextClip
+                        if nodeBounds.width > 0 && nodeBounds.height > 0 {
+                            let rawIdent = reader.text(element, "AXIdentifier") ?? ""
+                            let ident = String(boundedUTF8Slice(rawIdent, maxBytes: 300).text.prefix(300))
+                            snapshotNodes.append(GenericAXSnapshotNode(
+                                id: "n\(snapshotNodes.count + 1)",
+                                parentId: "root",
+                                childIndex: snapshotNodes.count + 1,
+                                resourceId: ident,
+                                role: d.role,
+                                text: bounded,
+                                bounds: nodeBounds
+                            ))
+                        }
+                    }
                 } else {
                     truncated = true
                 }
@@ -432,6 +480,37 @@ func extractGenericAXText<E>(
     let readerValid = reader.valid()
     let finalTruncated = truncated || !readerValid || Date() > deadline
     let finalMaskCoverageComplete = maskCoverageComplete && !finalTruncated && readerValid
+    var finalNodes: [GenericAXSnapshotNode] = []
+    if includeText && (!snapshotNodes.isEmpty || browserUrl != nil) && windowBounds.width > 0 && windowBounds.height > 0 {
+        finalNodes.append(GenericAXSnapshotNode(
+            id: "root",
+            parentId: nil,
+            childIndex: 0,
+            resourceId: "",
+            role: "AXWindow",
+            text: "",
+            bounds: windowBounds
+        ))
+        var nextIndex = 0
+        if let url = browserUrl {
+            finalNodes.append(GenericAXSnapshotNode(
+                id: "browser_url",
+                parentId: "root",
+                childIndex: nextIndex,
+                resourceId: "browser_url",
+                role: "AXTextField",
+                text: url,
+                bounds: CGRect(x: windowBounds.minX, y: windowBounds.minY, width: windowBounds.width, height: min(44.0, windowBounds.height))
+            ))
+            nextIndex += 1
+        }
+        for node in snapshotNodes {
+            var reindexed = node
+            reindexed.childIndex = nextIndex
+            finalNodes.append(reindexed)
+            nextIndex += 1
+        }
+    }
     return GenericAXExtraction(
         text: lines.joined(separator: "\n"),
         textNodeCount: textNodeCount,
@@ -440,7 +519,9 @@ func extractGenericAXText<E>(
         observedWebArea: observedWebArea,
         observedPrivateMarker: observedPrivateMarker,
         truncated: finalTruncated,
-        maskCoverageComplete: finalMaskCoverageComplete
+        maskCoverageComplete: finalMaskCoverageComplete,
+        nodes: finalNodes,
+        largestMediaAreaRatio: largestMediaAreaRatio
     )
 }
 
@@ -745,6 +826,46 @@ func captureAXContext(_ params: [String: Any]) -> [String: Any] {
     let maskDicts: [[String: Double]] = extracted.rejectedNormalizedMasks.map { r in
         ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
     }
+    var serializedNodes: [[String: Any]] = extracted.nodes.map { n in
+        var dict: [String: Any] = [
+            "id": n.id,
+            "childIndex": n.childIndex,
+            "resourceId": n.resourceId,
+            "role": n.role,
+            "text": n.text,
+            "bounds": [
+                "x": n.bounds.minX,
+                "y": n.bounds.minY,
+                "width": n.bounds.width,
+                "height": n.bounds.height,
+            ],
+        ]
+        if let parentId = n.parentId { dict["parentId"] = parentId }
+        return dict
+    }
+    // If browserUrl came from AXDocument fallback rather than AXWebArea, inject browser_url node too.
+    if includeText, let url = browserUrl, !serializedNodes.contains(where: { ($0["id"] as? String) == "browser_url" }),
+       let wb = windowBounds ?? (displayFrame.width > 0 ? displayFrame : nil), wb.width > 0, wb.height > 0 {
+        if serializedNodes.isEmpty {
+            serializedNodes.append([
+                "id": "root",
+                "childIndex": 0,
+                "resourceId": "",
+                "role": "AXWindow",
+                "text": "",
+                "bounds": ["x": wb.minX, "y": wb.minY, "width": wb.width, "height": wb.height],
+            ])
+        }
+        serializedNodes.insert([
+            "id": "browser_url",
+            "parentId": "root",
+            "childIndex": 0,
+            "resourceId": "browser_url",
+            "role": "AXTextField",
+            "text": url,
+            "bounds": ["x": wb.minX, "y": wb.minY, "width": wb.width, "height": min(44.0, wb.height)],
+        ], at: 1)
+    }
     var result: [String: Any] = [
         "status": "ok",
         "appId": frontBundleID,
@@ -757,7 +878,11 @@ func captureAXContext(_ params: [String: Any]) -> [String: Any] {
         "maskCoverageComplete": maskCoverageComplete,
         "focusEpoch": focusEpochBefore,
         "rejectedMasks": maskDicts,
+        "largestMediaAreaRatio": extracted.largestMediaAreaRatio,
     ]
+    if includeText && !serializedNodes.isEmpty {
+        result["nodes"] = serializedNodes
+    }
     if let tid = targetDisplayID {
         result["displayId"] = String(tid)
         if displayFrame.width > 0 && displayFrame.height > 0 {

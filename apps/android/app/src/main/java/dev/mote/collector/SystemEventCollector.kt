@@ -32,6 +32,8 @@ internal class SystemEventCollector(private val context: Context, private val wo
         if (removed || !isActive()) return
         val c = settings.read()
         if (!c.notificationCollectionEnabled || !allowed(c) || sbn.packageName == context.packageName) return
+        val centralPolicy = CapturePolicySync.current(context)
+        if (sbn.packageName in centralPolicy.excludedApps) return
         val level = MediaPrivacy.notificationLevel(sbn.packageName, c)
         if (level == ObservationLevel.OFF) return
         // Never read textual extras for an activity-only notification policy.
@@ -51,10 +53,12 @@ internal class SystemEventCollector(private val context: Context, private val wo
                 payload.put("textLines", JSONArray(lines.map { it.toString().take(2000) }))
             }
         }
+        val notificationText = if (level == ObservationLevel.CONTENT) NotificationObservations.text(payload) else ""
+        if (NotificationFilter.shouldDrop(sbn.packageName, notificationText, centralPolicy.notificationFilter)) return
         val event = envelope(c, "notification", activityOnly = level == ObservationLevel.ACTIVITY).put("appId", sbn.packageName.take(300))
             .put("appName", CollectorMetadata.appName(context, sbn.packageName))
         event.getJSONObject("metadata").put("notification", payload)
-        val gate = if (level == ObservationLevel.CONTENT) UploadGate.review(c.uploadGate) { NotificationObservations.text(payload) } else "allow"
+        val gate = if (level == ObservationLevel.CONTENT) UploadGate.review(c.uploadGate) { notificationText } else "allow"
         if (gate == "drop") return
         event.getJSONObject("privacy").put("mode", "none").put("reason", if (gate == "hold") "upload review pending" else "explicit notification text rules")
         submit(c, event, reviewHeld = gate == "hold") {

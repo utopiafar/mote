@@ -18,14 +18,44 @@ internal object NamedPageRules {
         require(rule.has("fields"));val fields=rule.getJSONObject("fields");require(fields.length() in 1..32)
         for(name in fields.keys()) {
             require(fieldName.matches(name));val f=fields.getJSONObject(name)
-            require(f.has("select")&&f.keys().asSequence().all { it in setOf("select","ancestor","childPath","required","source","cardinality") });selector(f.getJSONObject("select"));f.optJSONObject("ancestor")?.let(::selector)
+            require(f.has("select")&&f.keys().asSequence().all { it in setOf("select","ancestor","childPath","required","source","cardinality","prefixHorizontalSide") });selector(f.getJSONObject("select"));f.optJSONObject("ancestor")?.let(::selector)
             require(f.optString("source","text") in setOf("text","description","state") && f.optString("cardinality","one") in setOf("one","many"))
             if(f.has("required"))require(f.get("required") is Boolean)
+            if(f.has("prefixHorizontalSide"))require(f.get("prefixHorizontalSide") is Boolean)
             f.optJSONArray("childPath")?.let { path ->require(rule.has("region")||rule.has("repeat"));require(path.length() in 0..24);for(i in 0 until path.length())require(path.getDouble(i)==path.getInt(i).toDouble()&&path.getInt(i) in 0..4095) }
         }
     }
     private fun selector(s:JSONObject){require(s.length() in 1..3 && s.keys().asSequence().all { it in setOf("resourceId","role","textEquals") });for(k in s.keys())require(s.get(k) is String && s.getString(k).length in (if(k=="textEquals")0..500 else 1..300))}
     private fun matches(n:JSONObject,s:JSONObject)=s.keys().asSequence().all { n.optString(if(it=="textEquals")"text" else it)==s.getString(it) }
+    internal fun horizontalAlignmentSide(x:Double, width:Double, containerX:Double, containerWidth:Double):String? {
+        if(!containerWidth.isFinite()||containerWidth<=0.0||!width.isFinite()||width<=0.0)return null
+        if(width/containerWidth>=0.72)return "center"
+        val centerRatio=(x+width/2.0-containerX)/containerWidth
+        val leftGap=(x-containerX)/containerWidth
+        val rightGap=(containerX+containerWidth-(x+width))/containerWidth
+        return when {
+            centerRatio<=0.42 && leftGap+0.08<rightGap -> "left"
+            centerRatio>=0.58 && rightGap+0.08<leftGap -> "right"
+            else -> "center"
+        }
+    }
+    private fun nodeContainerSpan(regionNode:JSONObject?, nodes:List<JSONObject>):Pair<Double,Double>? {
+        regionNode?.optJSONObject("bounds")?.let { b ->
+            val w=b.optDouble("width",0.0)
+            if(w>0.0)return b.optDouble("x",0.0) to w
+        }
+        var minX=Double.POSITIVE_INFINITY;var maxX=Double.NEGATIVE_INFINITY
+        for(n in nodes){
+            val b=n.optJSONObject("bounds")?:continue
+            val x=b.optDouble("x",Double.NaN);val w=b.optDouble("width",Double.NaN)
+            if(x.isFinite()&&w.isFinite()&&w>0.0){
+                if(x<minX)minX=x
+                if(x+w>maxX)maxX=x+w
+            }
+        }
+        val width=maxX-minX
+        return if(width.isFinite()&&width>0.0) minX to width else null
+    }
     fun page(snapshot:JSONObject,rule:JSONObject,fields:JSONArray,at:String,truncated:Boolean=snapshot.optBoolean("truncated")):JSONObject = JSONObject()
         .put("version",3).put("scope","visible_window").put("adapterId",rule.getString("id")).put("adapterVersion",rule.getString("version"))
         .put("activity",snapshot.optString("activity")).put("appVersion",snapshot.optString("appVersion")).put("status",if(truncated)"partial" else "ok").put("truncated",truncated)
@@ -41,8 +71,9 @@ internal object NamedPageRules {
             return UiStructureHash.hash(n.optString("resourceId"),n.optString("role"),children(id).map {hash(it,depth+1)}).also{hashes[id]=it}
         }
         val regions=rule.optJSONObject("region")?.let{s->nodes.filter{matches(it,s)}}
-        if(regions!=null&&regions.size!=1)return emptyList();val region=regions?.singleOrNull()?.getString("id")
-        val roots:List<JSONObject?> = rule.optJSONObject("repeat")?.let{s->nodes.filter {n->under(n,region)&&matches(n,s)&&(!rule.has("repeatParent")||byId[n.optString("parentId")]?.let{matches(it,rule.getJSONObject("repeatParent"))}==true)&&(!rule.has("repeatSubtreeHash")||hash(n)==rule.getString("repeatSubtreeHash"))}}?:listOf(regions?.singleOrNull())
+        if(regions!=null&&regions.size!=1)return emptyList();val regionNode=regions?.singleOrNull();val region=regionNode?.getString("id")
+        val containerSpan=nodeContainerSpan(regionNode,nodes)
+        val roots:List<JSONObject?> = rule.optJSONObject("repeat")?.let{s->nodes.filter {n->under(n,region)&&matches(n,s)&&(!rule.has("repeatParent")||byId[n.optString("parentId")]?.let{matches(it,rule.getJSONObject("repeatParent"))}==true)&&(!rule.has("repeatSubtreeHash")||hash(n)==rule.getString("repeatSubtreeHash"))}}?:listOf(regionNode)
         val results=mutableListOf<JSONObject>()
         for(root in roots.take(16)) {
             val fields=JSONArray();var failed=false;var clipped=roots.size>16;var count=0;var budget=64000
@@ -51,9 +82,17 @@ internal object NamedPageRules {
                 val f=definitions.getJSONObject(name);var target=root
                 val path=f.optJSONArray("childPath");if(path!=null)for(i in 0 until path.length()){target=target?.let{p->children(p.getString("id")).singleOrNull{it.optInt("childIndex",-1)==path.getInt(i)}}}
                 val source=f.optString("source","text")
+                val prefixSide=f.optBoolean("prefixHorizontalSide",false)
                 val values=nodes.filter {n-> under(n,root?.getString("id"))&&under(n,region)&&(path==null||target?.getString("id")==n.getString("id"))&&matches(n,f.getJSONObject("select"))&&
                     (!f.has("ancestor")||run {var parent=byId[n.optString("parentId")];var found=false;for(d in 0 until 32){val p=parent?:break;if(matches(p,f.getJSONObject("ancestor"))){found=true;break};if(p.optString("id")==root?.optString("id"))break;parent=byId[p.optString("parentId")]};found})}
-                    .map{it.optString(if(source=="description")"description" else if(source=="state")"state" else "text")}.filter{it.isNotBlank()}
+                    .mapNotNull { n ->
+                        val raw=n.optString(if(source=="description")"description" else if(source=="state")"state" else "text")
+                        if(raw.isBlank())return@mapNotNull null
+                        if(!prefixSide||containerSpan==null)return@mapNotNull raw
+                        val b=n.optJSONObject("bounds")?:return@mapNotNull raw
+                        val side=horizontalAlignmentSide(b.optDouble("x",Double.NaN),b.optDouble("width",Double.NaN),containerSpan.first,containerSpan.second)
+                        if(side!=null) "[$side] $raw" else raw
+                    }
                 if(f.optString("cardinality","one")=="one"&&values.size!=1){if(f.optBoolean("required"))failed=true;continue}
                 val accepted=JSONArray()
                 for(value in values) {

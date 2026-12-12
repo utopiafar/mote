@@ -105,6 +105,16 @@ export interface WindowBoundsRect {
   readonly height: number;
 }
 
+export interface NativeAxSnapshotNode {
+  readonly id: string;
+  readonly parentId?: string;
+  readonly childIndex?: number;
+  readonly resourceId: string;
+  readonly role: string;
+  readonly text: string;
+  readonly bounds: WindowBoundsRect;
+}
+
 export type NativeAxContextResult =
   | {
       readonly status: 'ok';
@@ -123,6 +133,8 @@ export type NativeAxContextResult =
       readonly truncated: boolean;
       readonly maskCoverageComplete: boolean;
       readonly rejectedMasks: readonly Rectangle[];
+      readonly nodes?: readonly NativeAxSnapshotNode[];
+      readonly largestMediaAreaRatio?: number;
     }
   | {
       readonly status: 'permission_required' | 'stale_app' | 'locked' | 'failed';
@@ -228,6 +240,35 @@ export function parseNativeAxContextResult(raw: unknown): NativeAxContextResult 
       }
     }
   }
+  const largestMediaAreaRatio = typeof record.largestMediaAreaRatio === 'number' && Number.isFinite(record.largestMediaAreaRatio)
+    ? Math.max(0, Math.min(1, record.largestMediaAreaRatio))
+    : undefined;
+  let nodes: NativeAxSnapshotNode[] | undefined;
+  if (Array.isArray(record.nodes)) {
+    const parsedNodes: NativeAxSnapshotNode[] = [];
+    for (const rawNode of record.nodes.slice(0, 600)) {
+      if (!rawNode || typeof rawNode !== 'object') continue;
+      const n = rawNode as Record<string, unknown>;
+      const id = typeof n.id === 'string' && n.id.length > 0 && n.id.length <= 300 ? n.id : undefined;
+      const role = typeof n.role === 'string' && n.role.length <= 300 ? n.role : undefined;
+      const bounds = parseRect(n.bounds);
+      if (!id || role === undefined || !bounds) continue;
+      const parentId = typeof n.parentId === 'string' && n.parentId.length > 0 && n.parentId.length <= 300 ? n.parentId : undefined;
+      const childIndex = typeof n.childIndex === 'number' && Number.isSafeInteger(n.childIndex) && n.childIndex >= 0 && n.childIndex <= 4095 ? n.childIndex : undefined;
+      const resourceId = typeof n.resourceId === 'string' ? n.resourceId.slice(0, 300) : '';
+      const nodeText = typeof n.text === 'string' ? n.text.slice(0, 4000) : '';
+      parsedNodes.push({
+        id,
+        ...(parentId ? { parentId } : {}),
+        ...(childIndex !== undefined ? { childIndex } : {}),
+        resourceId,
+        role,
+        text: nodeText,
+        bounds,
+      });
+    }
+    if (parsedNodes.length > 0) nodes = parsedNodes;
+  }
   return {
     status: 'ok',
     appId,
@@ -245,6 +286,8 @@ export function parseNativeAxContextResult(raw: unknown): NativeAxContextResult 
     truncated,
     maskCoverageComplete,
     rejectedMasks,
+    ...(nodes ? { nodes } : {}),
+    ...(largestMediaAreaRatio !== undefined ? { largestMediaAreaRatio } : {}),
   };
 }
 
