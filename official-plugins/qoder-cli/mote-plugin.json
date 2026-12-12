@@ -49,7 +49,7 @@
       "label": "最大并发数",
       "type": "number",
       "required": false,
-      "description": "同时运行的 qodercli 任务上限（1–4，默认 2），用于保护订阅配额与限频。"
+      "description": "同时运行的 qodercli 任务上限（1–16，默认 2），用于保护订阅配额与限频。"
     }
   ],
   "dependencies": [],

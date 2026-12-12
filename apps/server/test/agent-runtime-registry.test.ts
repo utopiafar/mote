@@ -229,3 +229,23 @@ test('cli-plugin agent reserves an interactive CLI lane and records cliGateWaitM
   assert.equal(typeof bg2Timing?.cliGateWaitMs,'number');
   assert.ok(bg2Timing!.cliGateWaitMs!>=100,`expected queued background job to record real cliGateWaitMs, got ${bg2Timing!.cliGateWaitMs}`);
 });
+
+test('CliRuntimeHost respects maxConcurrency up to 16 and clamps higher values', async t => {
+  const cliHost = new CliRuntimeHost();
+  t.after(async () => { await cliHost.close(); });
+  const driver = validateCliRuntimeDriver({
+    apiVersion: 1,
+    id: 'test.cap.cli',
+    name: 'Test Cap CLI',
+    description: 'Synthetic CLI cap fixture',
+    defaultModel: 'fast',
+    capabilities: { tools: false, images: false, importWorkspace: false, resumeRepair: false },
+    async probe() { return { ok: true, loggedIn: true, version: '1.0.0' }; },
+    buildInvocation(req) { return { command: process.execPath, args: ['-e', ''], cwd: req.cwd }; },
+    parseStdoutLine() { return undefined; },
+  });
+  await cliHost.activate('inst-8', { packageId: 'mote.test.cli', name: 'Cap 8', driver, configuration: { maxConcurrency: 8 } });
+  assert.equal(cliHost.resolve('inst-8')?.gate.snapshot().limit, 8);
+  await cliHost.activate('inst-24', { packageId: 'mote.test.cli', name: 'Cap 24', driver, configuration: { maxConcurrency: 24 } });
+  assert.equal(cliHost.resolve('inst-24')?.gate.snapshot().limit, 16);
+});
