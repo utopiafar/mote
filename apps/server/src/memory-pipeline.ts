@@ -913,31 +913,41 @@ export class MemoryPipeline {
    * available turn. Only the normal re-entry can decide the parent's outcome. */
   private terminalPreparationParents(now:number):{id:string;childState:'failed'|'succeeded'}[]{
     const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM jobs WHERE pool='memory.batch' AND state='waiting' AND available_at<=? LIMIT 1").get(now))return [];
-    const rows=db.prepare(`SELECT DISTINCT parent.id,child.state AS childState
-      FROM jobs child
-      JOIN jobs parent ON parent.id=json_extract(child.payload_json,'$.parentGrant.stepId')
-      JOIN memory_batches b ON b.id=parent.id JOIN memory_jobs j ON j.id=b.job_id
-      WHERE child.pool='semantic' AND child.state IN ('failed','succeeded') AND child.kind='context-dag.semantic' AND child.payload_json IS NOT NULL
+    if(!db.prepare("SELECT 1 FROM jobs WHERE pool='memory.batch' AND state='waiting' AND available_at<=? AND error IN ('semantic_processing_pending','background_model_authorization_required','interrupted') LIMIT 1").get(now))return [];
+    const rows=db.prepare(`WITH candidates AS MATERIALIZED (
+      SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
+      FROM jobs parent
+      JOIN memory_batches b ON b.id=parent.id
+      JOIN memory_jobs j ON j.id=b.job_id
+      JOIN jobs child ON child.payload_json IS NOT NULL
+        AND json_extract(child.payload_json,'$.parentGrant.stepId')=parent.id
+        AND child.state IN ('failed','succeeded')
+        AND child.pool='semantic'
+        AND child.kind='context-dag.semantic'
         AND json_extract(child.payload_json,'$.processor')='mote.coding-conversation-understanding'
         AND json_extract(child.payload_json,'$.config.memoryPreparation')=1
-        AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
-        AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
-        AND json_extract(b.json,'$.status')='pending' AND json_extract(j.json,'$.status') IN ('queued','running')
-        AND coalesce(json_array_length(b.json,'$.artifactRefs'),0)=0 AND json_type(b.json,'$.extractionConfiguration') IS NULL
         AND json_extract(child.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
         AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
         AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
-        AND (child.state='failed' OR (json_array_length(child.payload_json,'$.outputs')>0 AND NOT EXISTS(
-          SELECT 1 FROM json_each(child.payload_json,'$.outputs') output LEFT JOIN item_artifacts artifact ON artifact.id=output.value AND artifact.kind='ctx_artifact' AND artifact.item_id=child.id
-          WHERE artifact.id IS NULL)))
-        AND NOT EXISTS(SELECT 1 FROM jobs sibling
-          WHERE sibling.kind LIKE 'context-dag.%' AND sibling.payload_json IS NOT NULL
-            AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=json_extract(child.payload_json,'$.parentGrant.stepId')
-            AND json_extract(sibling.payload_json,'$.config.generationContract')=json_extract(child.payload_json,'$.config.generationContract')
-            AND coalesce(json_extract(sibling.payload_json,'$.config.modelFingerprint'),'')=json_extract(child.payload_json,'$.config.modelFingerprint')
-            AND json_extract(sibling.payload_json,'$.processor')=json_extract(child.payload_json,'$.processor')
-            AND sibling.id!=child.id AND sibling.state IN ('waiting','running','succeeded'))`).all(now);
+      WHERE parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+        AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
+        AND json_extract(b.json,'$.status')='pending' AND json_extract(j.json,'$.status') IN ('queued','running')
+        AND coalesce(json_array_length(b.json,'$.artifactRefs'),0)=0 AND json_type(b.json,'$.extractionConfiguration') IS NULL
+    )
+    SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
+    FROM candidates c
+    WHERE (c.child_state='failed' OR (json_array_length(c.child_payload,'$.outputs')>0 AND NOT EXISTS(
+        SELECT 1 FROM json_each(c.child_payload,'$.outputs') output LEFT JOIN item_artifacts artifact ON artifact.id=output.value AND artifact.kind='ctx_artifact' AND artifact.item_id=c.child_id
+        WHERE artifact.id IS NULL)))
+      AND NOT EXISTS(SELECT 1 FROM jobs sibling
+        WHERE sibling.payload_json IS NOT NULL
+          AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=c.parent_id
+          AND sibling.state IN ('waiting','running','succeeded')
+          AND sibling.kind LIKE 'context-dag.%'
+          AND json_extract(sibling.payload_json,'$.config.generationContract')=json_extract(c.child_payload,'$.config.generationContract')
+          AND coalesce(json_extract(sibling.payload_json,'$.config.modelFingerprint'),'')=json_extract(c.child_payload,'$.config.modelFingerprint')
+          AND json_extract(sibling.payload_json,'$.processor')=json_extract(c.child_payload,'$.processor')
+          AND sibling.id!=c.child_id)`).all(now);
     return rows as {id:string;childState:'failed'|'succeeded'}[];
   }
   private pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){
