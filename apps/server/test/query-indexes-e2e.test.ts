@@ -472,13 +472,24 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   const afterRollbackSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
   assert.equal(afterRollbackSortAt, beforeSortAt);
 
-  // Verify upgraded-vault NULL observation_key backfill on reopen + aggregate.
+  // Verify upgraded-vault NULL observation_key backfill on reopen + aggregate,
+  // AND verify ALTER TABLE memories ADD COLUMN sort_at succeeds when existing
+  // captures triggers referencing mote_observation_key are already in sqlite_master.
   store.db.prepare('UPDATE captures SET observation_key=NULL WHERE id=?').run(early.id);
+  store.db.exec(`
+    DROP TRIGGER IF EXISTS memories_sort_at_insert;
+    DROP TRIGGER IF EXISTS memories_sort_at_update;
+    DROP INDEX IF EXISTS memories_sort_order;
+    DROP INDEX IF EXISTS memories_status_sort_order;
+    ALTER TABLE memories DROP COLUMN sort_at;
+  `);
   const reopened = new EvidenceStore(directory);
   t.after(() => reopened.close());
   const backfilled = reopened.db.prepare('SELECT observation_key FROM captures WHERE id=?').get(early.id) as {
     observation_key: string | null;
   };
   assert.equal(backfilled.observation_key, keys.find(k => k.id === early.id)!.observation_key);
+  const backfilledSortAt = Number(reopened.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
+  assert.equal(backfilledSortAt, beforeSortAt);
   assert.ok(reopened.archive.aggregate(10) >= 1);
 });
