@@ -180,7 +180,7 @@ export const OPERATION_MEMBERSHIP_CTE_SQL=`
   FROM jobs j WHERE j.active=1
   UNION ALL
   SELECT json_extract(a.value,'$.op') AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, COALESCE(json_extract(a.value,'$.opt'), j.optional) AS optional
-  FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1`;
+  FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1 AND j.ancestors_json!='[]'`;
 
 export const OPERATION_PROGRESS_SELECT_SQL=`
   m.operation_id AS id,
