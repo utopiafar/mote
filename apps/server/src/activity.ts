@@ -234,42 +234,51 @@ export class ActivityProjection {
   if(!groups.size)return [] as Array<{id:string;updatedAt:string;rank:number}>;
   const candidateJobIds=[...groups.values()].flatMap(group=>group.jobIds);
   const questions=this.has('owner_questions'),authorizations=this.has('memory_input_authorizations'),requests=this.has('material_memory_requests')&&this.has('material_heads');
-  const pendingQuestion=authorityPendingQuestionSql(questions,authorizations,'jm.id','lb.id');
+  const pendingQuestion=authorityPendingQuestionSql(questions,authorizations,'br.id','lb.id');
   const jobRanks=new Map<string,number>();
-  const rankRows=this.store.db.prepare(`WITH candidate(id) AS (SELECT value FROM json_each(?)),
-   job_meta AS (
+  const rankRows=this.store.db.prepare(`WITH candidate(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+   job_meta AS MATERIALIZED (
     SELECT j.id,${memoryRankSql("coalesce(json_extract(j.json,'$.status'),'queued')")} job_rank,
      json_extract(j.json,'$.cancellationCause') cancellation_cause
     FROM candidate c JOIN memory_jobs j ON j.id=c.id
    ),
-   leaf_batches AS (
+   leaf_batches AS MATERIALIZED (
     SELECT b.id,b.job_id,${leafBatchRankSql('b')} batch_rank
     FROM candidate c JOIN memory_batches b ON b.job_id=c.id
     WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+   ),
+   batch_max AS (
+    SELECT job_id,max(batch_rank) max_rank FROM leaf_batches GROUP BY job_id
+   ),
+   base_ranks AS MATERIALIZED (
+    SELECT jm.id,jm.job_rank,jm.cancellation_cause,coalesce(bm.max_rank,-2) batch_rank
+    FROM job_meta jm LEFT JOIN batch_max bm ON bm.job_id=jm.id
+   ),
+   uncovered_candidates(id) AS MATERIALIZED (
+    SELECT id FROM base_ranks WHERE job_rank!=-1 AND max(job_rank,batch_rank)<2
+   ),
+   required_ev(job_id,eid) AS (
+    SELECT j.id,CAST(e.value AS TEXT)
+    FROM uncovered_candidates uc JOIN memory_jobs j ON j.id=uc.id,json_each(j.json,'$.evidenceIds') e
+   ),
+   covered_ev(job_id,eid) AS (
+    SELECT b.job_id,json_extract(cov.value,'$.id')
+    FROM uncovered_candidates uc JOIN memory_batches b ON b.job_id=uc.id,
+     json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) cov
+    WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+     AND NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(cov.value,'$.state'),'')='needs_context')
+   ),
+   uncovered_jobs(job_id) AS MATERIALIZED (
+    SELECT DISTINCT job_id FROM (SELECT job_id,eid FROM required_ev EXCEPT SELECT job_id,eid FROM covered_ev)
    )
-   SELECT jm.id,
+   SELECT br.id,
     CASE
-     WHEN jm.job_rank=-1 THEN
-      CASE WHEN jm.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM leaf_batches lb WHERE lb.job_id=jm.id AND ${pendingQuestion}) THEN 5 ELSE -1 END
+     WHEN br.job_rank=-1 THEN
+      CASE WHEN br.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM leaf_batches lb WHERE lb.job_id=br.id AND ${pendingQuestion}) THEN 5 ELSE -1 END
      ELSE
-      max(
-       jm.job_rank,
-       coalesce((SELECT max(lb.batch_rank) FROM leaf_batches lb WHERE lb.job_id=jm.id),-2),
-       CASE WHEN EXISTS(
-        SELECT 1 FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e
-        WHERE j.id=jm.id AND NOT EXISTS(
-         SELECT 1 FROM memory_batches b
-         WHERE b.job_id=j.id AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
-          AND EXISTS(
-           SELECT 1 FROM json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) cov
-           WHERE json_extract(cov.value,'$.id')=CAST(e.value AS TEXT)
-            AND NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(cov.value,'$.state'),'')='needs_context')
-          )
-        )
-       ) THEN 2 ELSE -2 END
-      )
+      max(br.job_rank,br.batch_rank,CASE WHEN uj.job_id IS NOT NULL THEN 2 ELSE -2 END)
     END rank
-   FROM job_meta jm`).all(JSON.stringify(candidateJobIds)) as Array<{id:string;rank:number}>;
+   FROM base_ranks br LEFT JOIN uncovered_jobs uj ON uj.job_id=br.id`).all(JSON.stringify(candidateJobIds)) as Array<{id:string;rank:number}>;
   for(const row of rankRows)jobRanks.set(row.id,Number(row.rank));
 
   const pendingSources=new Set<string>();
