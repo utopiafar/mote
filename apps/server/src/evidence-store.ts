@@ -6,7 +6,7 @@ import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
 import {AssetStore} from './assets.js';
 import {archivedTodoSchema} from './todos.js';
-import {EvidenceArchive} from './evidence-archive.js';
+import {EvidenceArchive,observationKey} from './evidence-archive.js';
 import {StorageLedger,type StorageMeterBreakdown,type StorageMeters} from './storage-ledger.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
 import {isStateExtension,samples as stateSamples} from '@mote/shared/state-series';
@@ -132,6 +132,8 @@ export class EvidenceStore {
     this.db.function('mote_context_time',{deterministic:true},json=>new Date(sourceContentTime(JSON.parse(String(json)))).toISOString());
     this.db.function('mote_search_text',{deterministic:true},json=>searchText(JSON.parse(String(json))));
     this.db.function('mote_indexable_capture_text',{deterministic:true},json=>hasIndexableCaptureText(JSON.parse(String(json)))?1:0);
+    // Register before installVaultSchema so ALTER TABLE migrations on existing vaults can re-parse captures triggers.
+    this.db.function('mote_observation_key',{deterministic:true},json=>observationKey(JSON.parse(String(json))));
     installVaultSchema(this.db);
     this.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('backend_epoch','7')").run();
     this.db.exec('PRAGMA user_version=7');
