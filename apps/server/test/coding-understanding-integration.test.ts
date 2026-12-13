@@ -610,10 +610,18 @@ test(`a queued Coding child keeps authority and a retained product resumes its M
  assert.equal(node.memoryPipeline.get(created.id).status,'queued');assert.equal(understanding,0);
  const batch=node.memoryPipeline.get(created.id).batches[0],db=node.store.db;
  db.prepare("UPDATE jobs SET available_at=? WHERE id=? AND state='waiting'").run(Date.now()+60000,batch.id);
+ // Hold the single memory.batch slot while the child completes so the parent
+ // stays waiting until the test stages the post-completion race below.
+ const slotEntered=deferred(),slotRelease=deferred();t.after(()=>slotRelease.resolve());
+ const unregisterSlotHolder=node.executor.register({kind:'generated.memory-slot-holder',pool:'memory.batch',concurrency:()=>1,validate:()=>true,
+  execute:async()=>{slotEntered.resolve();await slotRelease.promise;},commit:()=>{}});
+ const slotHolderId=node.executor.enqueue('generated-memory-slot-holder','generated.memory-slot-holder',{});
+ const slotHolding=node.executor.drain([slotHolderId]);await slotEntered.promise;
  const child=node.store.db.prepare("SELECT id FROM jobs WHERE json_extract(payload_json,'$.processor')='mote.coding-conversation-understanding'").get()!;
  assert.equal(node.executor.get(String(child.id))!.state,'waiting');release.resolve();await holding;await node.workflows.tick();
  for(let n=0;n<100&&node.executor.get(String(child.id))!.state==='running';n++)await new Promise(r=>setTimeout(r,10));
  assert.equal(node.executor.get(String(child.id))!.state,'succeeded','waiting parent must not cause input_changed');
+ assert.equal(node.executor.get(batch.id)!.availableAt,0,'completing Coding preparation wakes its waiting Memory parent immediately');
  const artifact=db.prepare("SELECT json_extract(payload_json,'$.outputs[0]') id FROM jobs WHERE id=?").get(child.id)!.id;
  assert.equal(typeof artifact,'string');assert.ok(node.store.archive.revision(String(artifact)));
  if(scenario==='missing output')db.prepare("UPDATE jobs SET payload_json=json_insert(payload_json,'$.outputs[#]',?) WHERE id=?").run('generated-missing-artifact',child.id);
@@ -623,11 +631,12 @@ test(`a queued Coding child keeps authority and a retained product resumes its M
  db.prepare("UPDATE jobs SET available_at=0,error=? WHERE id=? AND state='waiting'").run(scenario==='old authorization wait'?'background_model_authorization_required':'semantic_processing_pending',batch.id);
  node.executor.enqueue('generated-normal-operation','generated.normal-memory-work',{});
  try{
+  slotRelease.resolve();await slotHolding;await unregisterSlotHolder();
   void node.executor.tick();await claimed.promise;
   if(scenario==='missing output'){assert.equal(collected,null);node.memoryPipeline.cancel(created.id);}
   else assert.equal(collected,artifact,'the next eligible Memory turn should attach its already published Coding artifact');
  }
- finally{unblock.resolve();await unregister();}
+ finally{slotRelease.resolve();await slotHolding.catch(()=>{});await unregisterSlotHolder();unblock.resolve();await unregister();}
  assert.equal((await running).status,scenario==='missing output'?'cancelled':'completed');assert.equal(understanding,1);
  assert.equal(review,scenario==='missing output'?0:1);assert.equal(node.memories.list().length,review);
  assert.equal(usage(node).filter(row=>row.operation==='coding-conversation-understanding').length,1);

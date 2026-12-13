@@ -192,7 +192,13 @@ export class ProcessingRuntime {
   retry(id:string){this.assertAccepting();this.job(id);const state=this.engine.get(id)?.state;if(!state||!['failed','blocked','cancelled'].includes(state))throw new StoreError('Workflow step cannot be retried in its current state',409);this.engine.retry(id,true);}
   cancel(id:string){this.job(id);const state=this.engine.get(id)?.state;if(!state||state==='succeeded'||state==='cancelled')throw new StoreError('Workflow step cannot be cancelled in its current state',409);this.engine.cancel(id);}
   private job(id:string):Job{const row=this.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=? AND payload_json IS NOT NULL').get(id);if(!row)throw new StoreError('Workflow step unavailable',404);return JSON.parse(String(row.json));}
-  private project(_step:ExecutionStep){}
+  private project(step:ExecutionStep){
+    if(!['succeeded','failed','blocked','cancelled','stale'].includes(step.state))return;
+    const row=this.store.db.prepare("SELECT json_extract(payload_json,'$.parentGrant.stepId') AS parent_id FROM jobs WHERE id=? AND payload_json IS NOT NULL").get(step.id) as {parent_id?:string|null}|undefined;
+    if(typeof row?.parent_id==='string'&&row.parent_id){
+      this.engine.wakeWaitingStep(row.parent_id,['semantic_processing_pending','background_model_authorization_required','interrupted']);
+    }
+  }
   /** All execution ownership is in the shared engine, including dependency admission. */
   async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM jobs WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
   private attributionFingerprint(id:string){

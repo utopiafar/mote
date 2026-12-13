@@ -245,7 +245,7 @@ export class MemoryPipeline {
         // durable child's state before preparing all frozen ranges again.
         if(['semantic_processing_pending','interrupted'].includes(step.error??'')&&this.options.phases.understand){
           const child=this.pendingPreparation(job.id,step.id,job.configuration?.fingerprint??'');
-          if(child)return new ExecutionFailure('waiting','semantic_processing_pending',Number(child.available_at)>Date.now()?Math.max(1000,Number(child.available_at)-Date.now()):5000);
+          if(child)return new ExecutionFailure('waiting','semantic_processing_pending',Number(child.available_at)>Date.now()?Math.max(1000,Number(child.available_at)-Date.now()):60000);
         }
       },
       execute:async(step,signal)=>{const fence=this.store.db.prepare('SELECT fence FROM jobs WHERE id=?').get(step.id)?.fence,current=()=>typeof fence==='string'&&this.engine.isCurrentGrant(step.id,fence);
@@ -920,7 +920,7 @@ export class MemoryPipeline {
       JOIN memory_batches b ON b.id=parent.id
       JOIN memory_jobs j ON j.id=b.job_id
       JOIN jobs child ON child.payload_json IS NOT NULL
-        AND json_extract(child.payload_json,'$.parentGrant.stepId')=parent.id
+        AND json_extract(child.payload_json,'$.parentGrant.stepId')=+parent.id
         AND child.state IN ('failed','succeeded')
         AND child.pool='semantic'
         AND child.kind='context-dag.semantic'
@@ -941,7 +941,7 @@ export class MemoryPipeline {
         WHERE artifact.id IS NULL)))
       AND NOT EXISTS(SELECT 1 FROM jobs sibling
         WHERE sibling.payload_json IS NOT NULL
-          AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=c.parent_id
+          AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=+c.parent_id
           AND sibling.state IN ('waiting','running','succeeded')
           AND sibling.kind LIKE 'context-dag.%'
           AND json_extract(sibling.payload_json,'$.config.generationContract')=json_extract(c.child_payload,'$.config.generationContract')
@@ -955,10 +955,10 @@ export class MemoryPipeline {
     return db.prepare(`SELECT e.available_at,e.state,e.error,e.attempts,coalesce(json_array_length(e.payload_json,'$.outputs'),0) outputs
       FROM memory_batches b INDEXED BY memory_batches_scheduling
       JOIN jobs e ON e.kind LIKE 'context-dag.%' AND e.payload_json IS NOT NULL
-        AND json_extract(e.payload_json,'$.parentGrant.stepId')=b.id
+        AND json_extract(e.payload_json,'$.parentGrant.stepId')=?
         AND json_extract(e.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
       WHERE b.job_id=? AND b.id=? AND coalesce(json_extract(e.payload_json,'$.config.modelFingerprint'),'')=?
-        AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`).get(jobId,batchId,modelFingerprint);
+        AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`).get(batchId,jobId,batchId,modelFingerprint);
   }
   /** HTTP authority renewal and batch re-entry use the same model selection rules. */
   retrySelectsModel(job:MemoryJob,batch:MemoryBatch,provider:ModelConfiguration['provider'],quotaOnly=false){
@@ -1110,7 +1110,7 @@ export class MemoryPipeline {
     const availableAt=['rate_limited','provider_unavailable','provider_timeout','provider_network'].includes(step.error??'')?step.availableAt:undefined;
     if(step.state==='waiting'){
       const prior=this.store.db.prepare("SELECT json_extract(json,'$.status') status,json_extract(json,'$.errorCode') error,json_extract(json,'$.availableAt') available_at FROM memory_batches INDEXED BY memory_batches_scheduling WHERE job_id=? AND id=?").get(id,batchId);
-      if(prior?.status==='pending'&&(prior.error??undefined)===step.error&&(prior.available_at??undefined)===availableAt){this.refreshJob(id);this.dirtyJobs.add(id);this.wake();return;}
+      if(prior?.status==='pending'&&(prior.error??undefined)===step.error&&(prior.available_at??undefined)===availableAt){this.refreshJob(id);this.dirtyJobs.add(id);if(step.availableAt<=Date.now())this.wake();return;}
     }
     const batch=this.batch(batchId),job=this.storedJob(id);
     if(batch.status==='invalidated'&&batch.coverage){batch.coverage=batch.coverage.map(member=>({...member,state:'stale',reason:batch.errorCode??'evidence_changed'}));this.saveBatch(batch);}

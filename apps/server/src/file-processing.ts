@@ -130,7 +130,7 @@ export class FileProcessing {
   private closing?:Promise<void>;
   private physicalTasks=new Set<Promise<unknown>>();
   private retirement?:Promise<void>;
-  private reconciledEpoch?:string;private configurationEpoch?:string;private configurationCache=new Map<string,{fingerprint:string;receipt:Record<string,unknown>}>();
+  private reconciledEpoch?:string;private reconciledMembershipKey?:string;private membershipVersion=0;private configurationEpoch?:string;private configurationCache=new Map<string,{fingerprint:string;receipt:Record<string,unknown>}>();
   readonly runtime:FileProcessorRuntime;
   private unregister:Array<()=>Promise<void>>=[];
   constructor(scope:HostScope,readonly files:FileStore,provider?:TranscriptionProvider,private summarize?:SummarizeFiles,private options:{modelAuthority?:ModelProcessingAuthority;executor?:ExecutionEngine;contextProcessors?:import('./processing-runtime.js').ContextProcessorRegistry;plugins?:Plugin[];modules?:string[];builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup;analyze?:FileAnalysis;analysisSnapshot?:(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};analysisRevision?:()=>number;diagnostics?:ServerDiagnostics;mediaAssets?:MediaAssets;mediaPreparation?:Pick<MediaPreparation,'preparing'>;media?:Partial<MediaRuntimeSettings>;configService?:ConfigService;configuration?:ProcessingConfiguration;contextForEvidence?:(record:CaptureRecord)=>AttributionContext;hotwordsForFile?:(file:{id:string;title:string;mimeType:string;sourceId:string})=>readonly string[];onDiarizationCommitted?:(event:{captureId:string;artifactId:string;title:string;sourceId:string;diarization:FunasrDiarizationResult;dialogueArtifactId?:string})=>void;refineTranscript?:(context:{captureId:string;artifactId:string;title:string;sourceId:string;transcript:Transcript;audioQuality?:FunasrAudioQuality;signal:AbortSignal;settings:FileProcessingSettings;analyze?:FileAnalysis;readOriginal:()=>AsyncIterable<Buffer>;mimeType:string;sizeBytes:number})=>Promise<FileRefinementOutput|null>}={}){
@@ -599,7 +599,7 @@ export class FileProcessing {
       db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=?").run(id);
       if(!reuseMatchingSteps){db.prepare("DELETE FROM item_artifacts WHERE kind='file_summary_page' AND item_id=?").run(id);if(!intentChanged)for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-summary' AND active=1 AND kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
     }
-    else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=?":"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
+    else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);this.membershipVersion++;db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=?":"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
     // An explicit retry also clears an unfinished child's provider backoff.
     if(!intentChanged&&stage!=='summary')for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-pipeline' AND active=1 AND generation=? AND kind LIKE 'file-step.%' AND state NOT IN ('succeeded','running') AND (?=0 OR json_extract(input,'$.name')!='extract')").all('file:'+id,this.configuration(id,'pipeline').fingerprint,Number(stage==='diarize')))this.engine.retry(String(row.id),true);
     const prior=this.engine.list({operationId:'file:'+id,kind:stage==='summary'?'files.summary':'files.pipeline',limit:100}).items.find(step=>this.validStep(step,stage==='summary'?'summary':'pipeline'));if(prior&&!intentChanged)this.engine.retry(prior.id,true);
@@ -771,11 +771,18 @@ export class FileProcessing {
   }
   /** Correct current membership only; never reset attempts or execute old work. */
   private reconcileSummaryMembership(){
+    const db=this.files.store.db;
+    const artifacts=db.prepare("SELECT COUNT(*) c,COALESCE(MAX(rowid),0) m FROM file_artifacts WHERE current=1 AND kind IN ('transcript','dialogue')").get() as {c:number;m:number};
+    const jobs=db.prepare("SELECT COUNT(*) c,COALESCE(MAX(rowid),0) m FROM jobs WHERE active=1 AND kind IN ('files.summary','files.pipeline')").get() as {c:number;m:number};
+    const fileJobs=db.prepare("SELECT COUNT(*) c,COALESCE(SUM(length(coalesce(policy_json,''))),0) p,COALESCE(SUM(state='succeeded'),0) s FROM file_jobs").get() as {c:number;p:number;s:number};
+    const key=JSON.stringify([this.reconciledEpoch,this.membershipVersion,artifacts.c,artifacts.m,jobs.c,jobs.m,fileJobs.c,fileJobs.p,fileJobs.s]);
+    if(this.reconciledMembershipKey===key)return;
     this.engine.reconcileActiveMembership(['files.summary','files.pipeline'],step=>{
       const id=String(step.input.captureId);
-      if(!this.files.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;
+      if(!db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;
       return step.kind==='files.summary'?this.optionalSummary(id):this.configuration(id,'pipeline').receipt.processorId==='archive';
     });
+    this.reconciledMembershipKey=key;
   }
   private enqueue(id:string,phase:'pipeline'|'summary',parentId?:string){
     const job=this.files.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id);if(!job)return;
@@ -933,7 +940,7 @@ export class FileProcessing {
         applied=this.scopedPolicy(id,job.state==='succeeded'&&job.policy_json?JSON.parse(job.policy_json):selectFilePolicy(this.saved.policy,file.sourceId,mime,revision));
         processorId=applied!.profile.processorId;parameters=processorId==='archive'?applied!.profile.parameters:effectiveProcessorParameters(this.runtime.registry.get(processorId),applied!.profile.parameters);
         if(processorId!=='archive')settings=effectiveFileSettings(applied!,this.policy(),base,this.runtime.registry);
-        if(!processorId||processorId==='archive'){this.log('file.blocked',id,{category:processorId==='archive'?'archive_only':'unsupported_format'},processorId==='archive'?'info':'warn');db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(applied?JSON.stringify(applied):null,id);throw new ExecutionFailure('blocked',processorId==='archive'?'archive_only':'unsupported_format');}
+        if(!processorId||processorId==='archive'){this.log('file.blocked',id,{category:processorId==='archive'?'archive_only':'unsupported_format'},processorId==='archive'?'info':'warn');db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(applied?JSON.stringify(applied):null,id);this.membershipVersion++;throw new ExecutionFailure('blocked',processorId==='archive'?'archive_only':'unsupported_format');}
         const processor=this.runtime.registry.get(processorId);
         effective={...settings,audioProcessor:processorId,...(processor.localOnly&&processor.serviceKind==='asr'&&!applied?{endpoint:settings.localEndpoint,apiKey:settings.localWorkerApiKey??(this.options.mediaAssets&&settings.localEndpoint===this.media.asrEndpoint?this.media.workerToken:undefined)}:{})};
         if(processor.localOnly&&processor.serviceKind&&!processor.optionalService&&!isLoopback(effective.endpoint))throw new StoreError('Local processing requires a loopback service',409);
@@ -973,7 +980,7 @@ export class FileProcessing {
     const id=String(step.input.captureId),{db,revision,job,file,mime,applied,settings,parameters,processorId,effective}=this.executionSettings(id,'pipeline');
     const budget=settings.maxAudioMinutes*60000,signal=AbortSignal.any([executionSignal,this.abort.signal]),processor=this.runtime.registry.get(processorId);
     db.prepare('UPDATE file_jobs SET config_revision=? WHERE capture_id=?').run(revision,id);
-    if(applied)db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(applied),id);
+    if(applied){db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(applied),id);this.membershipVersion++;}
     const outputType=this.runtime.outputs.get(defaultFileOutput(processor));
     const decodeOutput=(value:unknown)=>{const payload=outputType.parse(value);return {payload,transcript:transcriptSchema.parse(outputType.project(payload)),kind:outputType.kind};};
     const hotwords=mime.startsWith('audio/')?this.options.hotwordsForFile?.({id,title:file.item.title,mimeType:mime,sourceId:file.sourceId}):undefined;

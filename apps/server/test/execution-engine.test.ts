@@ -346,3 +346,55 @@ test('dependency blocking propagates transitively via jobs_waiting_deps partial 
  assert.equal(engine.get(cycA)!.state,'blocked');
  assert.equal(engine.get(cycB)!.state,'blocked');
 });
+
+test('older deferred waiting steps never starve fresh ready work and rotate fairly across admission waits',async t=>{
+ const {store,engine,advance}=await fixture(t);
+ const deferredIds:string[]=[];
+ const executed:string[]=[];
+ const admitChecks:string[]=[];
+ let releaseDeferred=false;
+ engine.register({
+  ...base,
+  kind:'prep.parent',
+  pool:'prep.parent',
+  concurrency:()=>2,
+  admit:step=>{
+   admitChecks.push(step.id);
+   if(deferredIds.includes(step.id)&&!releaseDeferred){
+    return new ExecutionFailure('waiting','semantic_processing_pending',60000);
+   }
+  },
+  execute:async step=>{executed.push(step.id);return null;},
+ });
+ // Seed 20 older steps that defer on admission with a 60s wait.
+ for(let i=0;i<20;i++){
+  const id=engine.enqueue(`old-op-${i}`,'prep.parent',{i},{id:`old-${i}`});
+  deferredIds.push(id);
+ }
+ // Defer every old step once so each gets available_at = now + 60000.
+ for(let turn=0;turn<25&&deferredIds.some(id=>engine.get(id)!.availableAt===0);turn++){
+  await engine.tick();
+ }
+ assert.ok(deferredIds.every(id=>engine.get(id)!.state==='waiting'&&engine.get(id)!.availableAt>0&&engine.get(id)!.error==='semantic_processing_pending'));
+ // Advance clock past their 60s wait so all 20 older deferred rows are due again,
+ // then enqueue 4 newer fresh (available_at=0) steps.
+ advance(65000);
+ const freshIds:string[]=[];
+ for(let i=0;i<4;i++){
+  freshIds.push(engine.enqueue(`fresh-op-${i}`,'prep.parent',{fresh:i},{id:`fresh-${i}`}));
+ }
+ await engine.drain(freshIds);
+ assert.deepEqual(executed.slice(0,4).sort(),[...freshIds].sort(),'fresh ready steps must run ahead of older due deferred steps');
+ assert.ok(freshIds.every(id=>engine.get(id)!.state==='succeeded'));
+
+ // Once released, wakeWaitingStep resumes a future-deferred step immediately without resetting attempts.
+ const target=deferredIds[0]!;
+ store.db.prepare("UPDATE jobs SET available_at=? WHERE id=?").run(Date.now()+600000,target);
+ releaseDeferred=true;
+ engine.wakeWaitingStep(target,['semantic_processing_pending']);
+ assert.equal(engine.get(target)!.availableAt,0,'wakeWaitingStep resets available_at immediately for matching error');
+ await engine.drain([target]);
+ assert.equal(engine.get(target)!.state,'succeeded');
+ assert.equal(engine.get(target)!.attempts,1);
+ assert.equal(new Set(admitChecks.slice(0,20)).size,20,'initial admission pass visits every deferred operation fairly');
+});
