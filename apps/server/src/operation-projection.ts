@@ -278,7 +278,7 @@ export function linkOperationParent(store:Store,parentId:string,childId:string){
  if(parents.has(parentId))return;
  parents.add(parentId);
  const addedAncestors=[parentId,...ancestorIds(db,parentId)];
- const rows=db.prepare("SELECT id,ancestors_json FROM jobs WHERE operation_id=? OR (ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?))").all(childId,childId) as {id:string;ancestors_json:string}[];
+ const rows=db.prepare("SELECT id,ancestors_json FROM jobs WHERE operation_id=? UNION SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND instr(ancestors_json,?)>0 AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)").all(childId,childId,childId) as {id:string;ancestors_json:string}[];
  const changedOps=new Set<string>();
  for(const row of rows){
   const current=new Map<string,AncestorEntry>();
@@ -299,7 +299,7 @@ export function removeOperationMembership(store:Store,operationId:string):number
  const db=store.db,map=parentsMapFor(db);
  for(const parents of map.values())parents.delete(operationId);
  let removed=Number(db.prepare('UPDATE jobs SET active=0 WHERE operation_id=? AND active=1').run(operationId).changes);
- const children=db.prepare("SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)").all(operationId) as {id:string;ancestors_json:string}[];
+ const children=db.prepare("SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND instr(ancestors_json,?)>0 AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)").all(operationId,operationId) as {id:string;ancestors_json:string}[];
  for(const row of children){
   const next=parseAncestors(row.ancestors_json).filter(entry=>entry.op!==operationId);
   db.prepare('UPDATE jobs SET ancestors_json=? WHERE id=?').run(JSON.stringify(next),row.id);

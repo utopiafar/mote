@@ -493,3 +493,25 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   assert.equal(backfilledSortAt, beforeSortAt);
   assert.ok(reopened.archive.aggregate(10) >= 1);
 });
+
+test('E2E: jobs_parent_grant_step and jobs_ancestors_covering eliminate full-table scans on tick and import restore', async t => {
+  const { store } = await fixture(t);
+
+  const linkPlan = planOf(
+    store,
+    "SELECT id,ancestors_json FROM jobs WHERE operation_id=? UNION SELECT id,ancestors_json FROM jobs WHERE ancestors_json!='[]' AND instr(ancestors_json,?)>0 AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)",
+    'capture:test',
+    'capture:test',
+    'capture:test',
+  );
+  assert.ok(linkPlan.includes('jobs_operation'), `expected jobs_operation index, got: ${linkPlan}`);
+  assert.ok(linkPlan.includes('jobs_ancestors_covering'), `expected jobs_ancestors_covering index, got: ${linkPlan}`);
+  assert.ok(!linkPlan.split(' | ').some(line => /^SCAN jobs$/.test(line.trim())), `unexpected full SCAN jobs: ${linkPlan}`);
+
+  const siblingPlan = planOf(
+    store,
+    "SELECT 1 FROM jobs sibling WHERE sibling.payload_json IS NOT NULL AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=? AND sibling.state IN ('waiting','running','succeeded')",
+    'batch-parent-1',
+  );
+  assert.ok(siblingPlan.includes('jobs_parent_grant_step'), `expected jobs_parent_grant_step index, got: ${siblingPlan}`);
+});
