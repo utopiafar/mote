@@ -17,6 +17,7 @@ import {pluginTabFromHash} from '../../route-query';
 import type {Page} from '../../navigation';
 import {PluginConfiguration} from './PluginConfiguration';
 import {MemorySettings} from './MemorySettings';
+import {TrustedGithubPluginInstall} from './TrustedGithubPluginInstall';
 import { Loading, LoadingText } from '../../Loading';
 
 const pluginsPath='/api/plugins',buildsPath='/api/plugin-builds',bindingPath='/api/memory-spaces/default/binding';
@@ -80,7 +81,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
  const [bindingDenied,setBindingDenied]=useState<Api|undefined>(()=>deniedBindingApis.has(api)?api:undefined);
  const [selectedTab,setTab]=useHashChoice('tab',pluginTabFromHash),[selected,setSelected]=useState<string|undefined>(()=>new URLSearchParams(window.location.hash.split('?')[1]??'').get('package')??undefined),[dialog,setDialog]=useState<Dialog>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[retry,setRetry]=useState<Intent>();
  const tab=mode==='memory'?'memory':selectedTab;
- const [showInventory,setShowInventory]=useState(false),[rhythmOpened,setRhythmOpened]=useState(false);
+ const [showInventory,setShowInventory]=useState(false),[rhythmOpened,setRhythmOpened]=useState(false),[showGithubInstall,setShowGithubInstall]=useState(false);
  const catalogGroups:readonly {id:PluginCatalogGroup;label:string}[]=[
   {id:'connectors',label:moteText('连接器')},
   {id:'outbound-processing',label:moteText('出站与处理')},
@@ -185,7 +186,6 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
      </article>)}</div>
     </section>;
    })}
-   <p className="fine-print"><a className="text-button" href="#/system/diagnostics">{moteText('从 GitHub 添加其他可信插件')}</a>{moteText('已移至「设置 → 运行与诊断」。')}</p>
   </section>}
   {tab==='memory'&&<>
    {bindingResource.loading&&!binding&&<Loading/>}
@@ -203,6 +203,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
     <div className="plugin-actions">{memoryActions.includes('stop')&&<button className="button subtle" disabled={busy} onClick={event=>open({kind:'stop'},event.currentTarget)}>{moteText('立即停止')}</button>}<button className="text-button" onClick={()=>onPage('processing')}>{moteText('查看任务详情')}</button></div></details>
    </>}
   </>}
+  {mode==='plugins'&&<details className="plugin-advanced plugin-github-install" onToggle={event=>setShowGithubInstall(event.currentTarget.open)}><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('从 GitHub 添加其他可信插件')}</summary>{showGithubInstall&&<TrustedGithubPluginInstall api={api} embedded/>}</details>}
   <details className="plugin-advanced plugin-inventory" onToggle={event=>setShowInventory(event.currentTarget.open)}><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('核验与恢复')}</summary>{mode==='plugins'&&<><p>{moteText('核心组件随中央分发，必要依赖不能在此关闭。')}</p><BuildStatus builds={builds}/>{showInventory&&<FeatureInventory api={api}/>}</>}{mode==='memory'&&binding&&<><details className="plugin-advanced"><summary><ChevronRight className="disclosure-icon" size={14} aria-hidden="true"/>{moteText('高级：当前模块与绑定')}</summary><dl className="plugin-facts">{binding.modules.map(module=><div key={module.stage}><dt>{moduleLabel(module.stage)}</dt><dd>{module.name} · {capabilityLabel(module.state)}{module.instanceId&&<small>{module.instanceId}</small>}{module.reason&&<small>{module.reason}</small>}</dd></div>)}<div><dt>{moteText('绑定版本')}</dt><dd>{binding.revision} · {moteText('绑定代次 {0}',binding.generation)}</dd></div></dl><p>{moteText('独立审查与授权由 Mote 保留。只展示实际注册与核验过的模块。')}</p></details></>}</details>
   {notice&&<p className="notice" role="status">{notice}</p>}
   {dialog&&<Modal title={dialog.kind==='install'?moteText('安装预览'):dialog.kind==='configure'?moteText('配置实例'):dialog.kind==='uninstall'?moteText('卸载安装包'):moteText('立即停止自动记忆')} close={close} busy={busy} opener={opener.current}>

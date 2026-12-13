@@ -15,8 +15,9 @@ export const operationStepStateSchema=z.enum(['waiting','running','blocked','suc
 export const operationStateSchema=z.enum([...operationStepStateSchema.options,'skipped']);
 export type OperationState=z.infer<typeof operationStateSchema>;
 export type OperationCounts=Record<z.infer<typeof operationStepStateSchema>,number>;
-export type OperationSummary={id:string;kind:string;state:OperationState;total:number;notScheduled:number;optionalIssues?:number;waitingReason?:'awaiting_confirmation'|'processor_response_unknown';counts:OperationCounts;createdAt:number;updatedAt:number};
-export type OperationPage={items:OperationSummary[];nextCursor:number|null;changeCursor:number};
+export type OperationStateCounts={running:number;waiting:number;attention:number;completed:number};
+export type OperationSummary={id:string;kind:string;title?:string;state:OperationState;total:number;notScheduled:number;optionalIssues?:number;waitingReason?:'awaiting_confirmation'|'processor_response_unknown';counts:OperationCounts;createdAt:number;updatedAt:number};
+export type OperationPage={items:OperationSummary[];nextCursor:number|null;changeCursor:number;counts?:OperationStateCounts};
 export type OperationStepView={id:string;kind:string;state:OperationState;attempts:number;availableAt:number;reason?:string;current:boolean;notScheduled:boolean;optional?:boolean;dependencies:string[];updatedAt:number};
 export type OperationDetail={operation:OperationSummary;steps:OperationStepView[];nextCursor:number|null};
 export type OperationChanges={ids:string[];cursor:number;reset:boolean;hasMore:boolean};
@@ -43,13 +44,14 @@ export const workStateSchema=z.enum(['waiting','running','needs_input','complete
 export type WorkState=z.infer<typeof workStateSchema>;
 export type WorkStage='preparing'|'planning'|'searching'|'checking'|'organizing'|'saving'|'finished';
 export type WorkProgress=
- | {mode:'determinate';unit:'records';total:number;completed:number;failed:number;needsInput:number;excluded:number}
+ | {mode:'determinate';unit:'records'|'steps';total:number;completed:number;failed:number;needsInput:number;excluded:number}
  | {mode:'semantic';stage:WorkStage;returnedItems?:number;completedBranches?:number;totalBranches?:number;summary?:string};
 export type WorkBranch={id:string;title:string;state:WorkState;progress?:WorkProgress;artifactIds:string[];operationId?:string;runId?:string};
 export type WorkArtifact={id:string;kind:'answer'|'memory'|'import'|'insight'|'result';title:string;summary?:string;ref?:string;href?:string;count?:number};
 export type WorkEvent={id:string;type:'work.started'|'plan.updated'|'branch.started'|'branch.completed'|'branch.replanned'|'artifact.created'|'work.needs_input'|'work.completed'|'work.failed'|'work.cancelled';at:string;branchId?:string;summary?:string;count?:number};
-export type WorkActivity={id:string;kind:string;goal:string;state:WorkState;createdAt:string;updatedAt:string;progress:WorkProgress;branches:WorkBranch[];branchCounts?:{total:number;running:number;completed:number};branchesNextCursor?:number|null;artifacts:WorkArtifact[];evidence:{count:number;refs:string[];runId?:string};events:WorkEvent[];destination:string;technical:{operationIds:string[];runId?:string}};
-export type WorkActivityPage={items:WorkActivity[];nextCursor:number|null;relation?:{coverage:'partial';materialId?:string;sourceId?:string}};
+export type WorkActivityCounts={running:number;waiting:number;attention:number;completed:number};
+export type WorkActivity={id:string;kind:string;goal:string;state:WorkState;waitingReason?:string;createdAt:string;updatedAt:string;progress:WorkProgress;branches:WorkBranch[];branchCounts?:{total:number;running:number;completed:number};branchesNextCursor?:number|null;artifacts:WorkArtifact[];evidence:{count:number;refs:string[];runId?:string};events:WorkEvent[];destination:string;technical:{operationIds:string[];runId?:string}};
+export type WorkActivityPage={items:WorkActivity[];nextCursor:number|null;counts?:WorkActivityCounts;relation?:{coverage:'partial';materialId?:string;sourceId?:string}};
 /** Tool receipts count returned items, not distinct evidence actually read. */
 export type WorkQueryEvent={stage:'starting'|'model'|'tool'|'validating';at:string;tool?:string;message?:string;count?:number;phase?:'started'|'completed';step?:number};
 export function queryWorkProgress(events:readonly WorkQueryEvent[],completed=false):WorkProgress {

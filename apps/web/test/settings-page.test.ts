@@ -8,7 +8,8 @@ import type {ServerConfiguration} from '@mote/shared';
 import type {Status} from '../src/api.js';
 import type {Api} from '../src/api.js';
 import {SettingsDirectory} from '../src/features/system.js';
-import {DiagnosticsBackground} from '../src/features/diagnostics.js';
+import {Diagnostics} from '../src/features/DiagnosticsView.js';
+import {pages as diagnosticsPages} from '../src/features/diagnostics.js';
 import {Notifications,notificationSettings} from '../src/features/notifications.js';
 import {ModelSettingsEditor} from '../src/plugins/models-processing/ModelSettingsEditor.js';
 import {AssistantNotifications} from '../../server/src/assistant-notifications.js';
@@ -33,16 +34,18 @@ const status={profile:'fixture',agent:{configured:true,model:'generated-model',p
 
 test('ST1-01 the settings landing groups destinations without sending a model probe',async t=>{
  const {root,d,w}=await fixture(t),reads:string[]=[],destinations:string[]=[];
- const api={request:async(path:string)=>{reads.push(path);if(path==='/api/configuration')return configuration({enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'}});if(path==='/api/model-authorization')return {authorization:{revision:2,state:'on',excludedSourceIds:[]}};return {};}} as Api;
+ const api={request:async(path:string)=>{reads.push(path);if(path==='/api/configuration')return configuration({enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'}});if(path==='/api/model-authorization')return {authorization:{revision:2,state:'on',excludedSourceIds:[]}};if(path.startsWith('/api/work-activity?'))return {items:[],nextCursor:null,counts:{running:2,waiting:3,attention:1,completed:12}};return {};}} as Api;
  await act(async()=>root.render(React.createElement(SettingsDirectory,{api,status,onPage:page=>destinations.push(page)} as never)));
  assert.equal(reads.some(path=>path.endsWith('/models')||path.endsWith('/test')),false,'the landing must not probe model providers');
  const labels=Array.from(d.querySelectorAll('.processing-entry-row strong')).map(value=>value.textContent);
- assert.deepEqual(labels,['模型','后台处理','插件与扩展','外观','语言','通知','存储','使用统计','诊断','关于与更新']);
+ assert.deepEqual(labels,['模型','后台任务','后台处理','插件与扩展','外观','语言','通知','存储','使用统计','诊断','关于与更新']);
+ assert.match(d.body.textContent!,/2 运行 · 3 排队 · 1 需处理/);
  assert.match(d.body.textContent!,/22:00–08:00 安静/);
  assert.match(d.body.textContent!,/38\.37 GB/);
- await act(async()=>button(d,'插件与扩展').click());assert.deepEqual(destinations,['extensions']);
- await act(async()=>button(d,'通知').click());assert.deepEqual(destinations,['extensions','notifications']);
- await act(async()=>button(d,'诊断').click());assert.deepEqual(destinations,['extensions','notifications','developer']);
+ await act(async()=>button(d,'后台任务').click());assert.deepEqual(destinations,['activity']);
+ await act(async()=>button(d,'插件与扩展').click());assert.deepEqual(destinations,['activity','extensions']);
+ await act(async()=>button(d,'通知').click());assert.deepEqual(destinations,['activity','extensions','notifications']);
+ await act(async()=>button(d,'诊断').click());assert.deepEqual(destinations,['activity','extensions','notifications','developer']);
  await act(async()=>button(d,'后台处理').click());assert.equal(w.location.hash,'#/system/models?category=processing');
 });
 
@@ -68,18 +71,25 @@ test('ST1-02 opening the model subpage probes with loading, a bounded failure an
  assert.equal(d.querySelector('datalist option')!.getAttribute('value'),'generated-model');
 });
 
-test('ST1-03 diagnostics show background activity and processing status',async t=>{
- const {root,d,w}=await fixture(t,'#/system/diagnostics'),destinations:string[]=[];
- const work=(id:string,goal:string,state:'running'|'needs_input')=>({id,kind:'memory',goal,state,createdAt:'2026-11-21T01:00:00Z',updatedAt:'2026-11-21T01:01:00Z',progress:{mode:'determinate' as const,unit:'records' as const,total:2,completed:1,failed:0,needsInput:0,excluded:0},branches:[],artifacts:[],evidence:{count:0,refs:[]},events:[],destination:'memories',technical:{operationIds:[]}});
- const operation={id:'memory:generated',kind:'memory',state:'running' as const,total:2,notScheduled:0,counts:{waiting:0,running:1,blocked:0,succeeded:1,failed:0,cancelled:0,stale:0},createdAt:1,updatedAt:2};
- const api={request:async(path:string)=>{if(path.startsWith('/api/work-activity?')){if(path.includes('state=attention'))return {items:[work('memory:attention','整理合成日记','needs_input')],nextCursor:null};return {items:[work('memory:active','生成合成回顾','running')],nextCursor:null};}if(path.startsWith('/api/operations?')){return path.includes('state=running')?{items:[operation],nextCursor:null,changeCursor:1}:{items:[],nextCursor:null,changeCursor:1};}return {};}} as Api;
- await act(async()=>root.render(React.createElement(DiagnosticsBackground,{api,onPage:page=>destinations.push(page)})));
- assert.match(d.body.textContent!,/后台活动/);assert.match(d.body.textContent!,/整理合成日记/);assert.match(d.body.textContent!,/生成合成回顾/);
- assert.match(d.body.textContent!,/处理状态/);assert.match(d.body.textContent!,/记忆整理/);
- await act(async()=>Array.from(d.querySelectorAll<HTMLButtonElement>('button')).find(value=>value.textContent?.includes('整理合成日记'))!.click());
- assert.equal(w.location.hash,'#/activity?work=memory%3Aattention');
- await act(async()=>button(d,'全部活动').click());assert.deepEqual(destinations,['activity']);
- await act(async()=>button(d,'处理任务').click());assert.deepEqual(destinations,['activity','processing']);
+test('ST1-03 diagnostics shows compact task summary, folds browser logs, and excludes GitHub plugin install',async t=>{
+ const {root,d}=await fixture(t,'#/system/diagnostics');
+ const snapshot={enabled:true,level:'info',instanceId:'fixture',lastSeq:1,retainedEvents:0,droppedEvents:0,writeFailures:0,readFailures:0,limits:{maxFileBytes:1024,maxEvents:100},retention:{totalBytes:0,maxTotalBytes:1024,files:[],channels:[],lastCleanup:null},runtime:{uptimeMs:60000,rssBytes:1024,cpuUserMicros:0,cpuSystemMicros:0},services:{agentConfigured:true,embeddingConfigured:false,activeQueries:1},queue:{index:{pending:3,failed:1,indexed:10,textReady:10},devices:1,reportedPending:0}};
+ const api={request:async(path:string)=>{
+  if(path==='/api/diagnostics')return snapshot;
+  if(path==='/api/configuration')return configuration({enabled:true,timeZone:'Asia/Shanghai',quietHours:null});
+  if(path.startsWith('/api/diagnostics/log-pages'))return {items:[],page:1,pageSize:100,totalLines:0,totalPages:1,hasPrevious:false,hasNext:false};
+  if(path.startsWith('/api/work-activity?'))return {items:[],nextCursor:null,counts:{running:1,waiting:4,attention:2,completed:15}};
+  return {};
+ }} as Api;
+ await act(async()=>root.render(React.createElement(Diagnostics,{api,profile:'fixture'})));
+ assert.match(d.body.textContent!,/运行中 1 · 排队中 4 · 需处理 2 · 已完成 15/);
+ assert.equal(d.querySelector<HTMLAnchorElement>('a[href="#/activity"]')!.textContent,'查看后台任务');
+ assert.equal(d.querySelector<HTMLAnchorElement>('a[href="#/system/processing"]')!.textContent,'技术执行记录');
+ assert.equal(d.querySelector('.trusted-github-plugin-install'),null,'GitHub plugin install is not inside diagnostics');
+ const browserLogDisclosure=Array.from(d.querySelectorAll<HTMLDetailsElement>('.owner-disclosure')).find(el=>el.querySelector('summary')?.textContent?.includes('当前浏览器日志'));
+ assert.ok(browserLogDisclosure,'browser logs live inside a collapsed disclosure');
+ assert.equal(browserLogDisclosure.open,false);
+ assert.equal(diagnosticsPages.length,1);
 });
 
 test('ST1-05 ST1-06 the notification subpage writes the existing configuration and quiet hours gate assistant cards',async t=>{

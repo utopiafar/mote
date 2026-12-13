@@ -150,16 +150,21 @@ test('plugin deep links and same-page browser history retain the selected tab',a
  assert.equal(element.querySelector('.plugin-memory-control'),null);
 });
 
-test('official catalog is the discover surface and has no free-form GitHub install form',async t=>{
+test('official catalog is the discover surface and folds GitHub install under Plugin Center',async t=>{
  const {plugins,binding}=fixtures(),api={request:async(path:string)=>readFixture(path,plugins,binding)} as unknown as Api;
  const {element}=await mount(t,api,'#/system/plugins?tab=discover');
  assert.equal(element.querySelector('.plugin-quick-add'),null,'discover has no fixed recipe quick-add area');
- assert.equal(element.querySelector('.plugin-discovery'),null,'GitHub form is not on the official catalog surface');
+ assert.equal(element.querySelector('.plugin-discovery'),null,'GitHub form stays collapsed by default');
+ assert.equal(element.querySelector('a[href="#/system/diagnostics"]'),null,'GitHub install no longer points to diagnostics');
  assert.doesNotMatch(element.textContent!,/常用插件快捷添加/);
  assert.match(element.textContent!,/连接器/);
  assert.match(element.textContent!,/Generated repository fixture/);
  assert.equal(button(element,'预览并安装').disabled,false);
- assert.ok(element.querySelector('a[href="#/system/diagnostics"]'),'points owners to Runtime and diagnostics for GitHub install');
+ const disclosure=element.querySelector<HTMLDetailsElement>('.plugin-github-install')!;
+ assert.ok(disclosure,'GitHub install disclosure lives under Plugin Center');
+ assert.equal(disclosure.open,false);
+ await act(async()=>{disclosure.open=true;disclosure.dispatchEvent(new dom.window.Event('toggle'));await tick();});
+ assert.ok(element.querySelector('.trusted-github-plugin-install'),'GitHub install mounts when expanded');
 });
 
 test('official catalog keeps host webhook configuration in AI Access',async t=>{

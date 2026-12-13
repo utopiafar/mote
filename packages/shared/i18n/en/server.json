@@ -225,5 +225,10 @@
   "本机 Qoder CLI": "Local Qoder CLI",
   "通过本机已登录的 qodercli 执行任务与导入，不转发账号凭据（官方推理插件）": "Run tasks and imports via the locally signed-in qodercli without forwarding credentials (official runtime plugin).",
   "飞书妙记": "Feishu Minutes",
-  "钉钉听记": "DingTalk Minutes"
+  "钉钉听记": "DingTalk Minutes",
+  "同步录音": "Sync recordings",
+  "整理 {0}": "Process {0}",
+  "索引 {0}": "Index {0}",
+  "同步 {0} 的录音": "Sync recordings for {0}",
+  "整理 {0} 的资料": "Organize materials for {0}"
 }

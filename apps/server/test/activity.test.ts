@@ -200,3 +200,29 @@ test('Activity pagination hydrates only selected public goals in a thousand-job 
  let payloadRows=0;const db=store.db as any,prepare=db.prepare.bind(db);db.prepare=(sql:string)=>{const statement=prepare(sql);if(/^SELECT json FROM memory_(jobs|batches)\b/.test(sql)){const all=statement.all.bind(statement);statement.all=(...args:any[])=>{const rows=all(...args);payloadRows+=rows.length;return rows;};}return statement;};t.after(()=>{db.prepare=prepare;});
  const page=activity.page({limit:5}),card=page.items.find(item=>item.id==='memory-source:same-source')!;assert.deepEqual(card.progress,{mode:'determinate',unit:'records',total:1000,completed:1000,failed:0,needsInput:0,excluded:0});assert.equal(card.branchCounts?.total,1000);assert.equal(card.evidence.count,1000);assert.equal(card.technical.operationIds.length,100);assert.equal(payloadRows,0,'source history is aggregated in bounded metadata queries');
  });
+
+test('work-activity returns 4-state counts, separates running from waiting, filters by kind, and resolves safe readable titles with step progress',async t=>{
+ const {store,engine,activity}=fixture(t),materials=new MaterialStore(store),sources=new SourceStore(store);
+ sources.register({id:'queue-source',name:'Generated Queue Source',kind:'custom',deviceId:'fixture',platform:'import'});
+ const mat=materials.publish({id:materialId('queue-source','doc-1'),kind:'mote.file',schemaVersion:1,title:'Generated Architecture Spec.md',origin:{sourceId:'queue-source',externalId:'doc-1'},members:[],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated private body text',memberIds:[]}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+ const runningStep=engine.enqueue('material-index:'+mat.id,'fixture',{materialId:mat.id});
+ store.db.prepare("UPDATE jobs SET state='running',attempts=1 WHERE id=?").run(runningStep);
+ engine.enqueue('material-index:'+mat.id,'fixture',{materialId:mat.id,second:true},{initial:{state:'succeeded',attempts:1,availableAt:0}});
+ engine.enqueue('file:queued-file','fixture',{},{initial:{state:'waiting',attempts:0,availableAt:0}});
+ engine.enqueue('image:failed-img','fixture',{},{initial:{state:'failed',attempts:2,availableAt:0,error:'timeout'}});
+ engine.enqueue('workflow:done-1','fixture',{},{initial:{state:'succeeded',attempts:1,availableAt:0}});
+ const active=activity.page({state:'active'});
+ assert.deepEqual(active.counts,{running:1,waiting:1,attention:1,completed:1});
+ assert.deepEqual(active.items.map(item=>item.id),['material-index:'+mat.id,'file:queued-file'],'active puts running before waiting');
+ assert.match(active.items[0].goal,/Generated Architecture Spec\.md/);
+ assert.deepEqual(active.items[0].progress,{mode:'determinate',unit:'steps',total:2,completed:1,failed:0,needsInput:0,excluded:0});
+ assert.doesNotMatch(JSON.stringify(active),/Generated private body text/);
+ const runningOnly=activity.page({state:'running'});assert.deepEqual(runningOnly.items.map(item=>item.id),['material-index:'+mat.id]);
+ const waitingOnly=activity.page({state:'waiting'});assert.deepEqual(waitingOnly.items.map(item=>item.id),['file:queued-file']);
+ const byKind=activity.page({kind:'image'});assert.deepEqual(byKind.counts,{running:0,waiting:0,attention:1,completed:0});assert.deepEqual(byKind.items.map(item=>item.id),['image:failed-img']);
+ const app=Fastify();app.setErrorHandler((error,_request,reply)=>reply.code(error.name==='ZodError'?400:(error as {statusCode?:number}).statusCode??500).send({error:error.message}));t.after(()=>app.close());registerActivity(app,activity,()=>false);
+ const res=await app.inject({url:'/api/work-activity?state=waiting&kind=file'});
+ assert.equal(res.statusCode,200);
+ assert.equal(res.json().items.length,1);
+ assert.deepEqual(res.json().counts,{running:0,waiting:1,attention:0,completed:0});
+});

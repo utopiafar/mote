@@ -20,9 +20,8 @@ function Modal({title,close,opener,children,busy}:{title:string;close:()=>void;o
  </div>;
 }
 
-/** Advanced owner path for trusted GitHub releases. Official catalog stays on
- * 自动记忆与插件; this surface is Settings → 运行与诊断 only. */
-export function TrustedGithubPluginInstall({api}:{api:Api}){
+/** Advanced owner path for trusted GitHub releases, folded under 插件与扩展. */
+export function TrustedGithubPluginInstall({api,embedded=false}:{api:Api;embedded?:boolean}){
  const [repository,setRepository]=useState('');
  const [tag,setTag]=useState('');
  const [busy,setBusy]=useState(false);
@@ -64,9 +63,9 @@ export function TrustedGithubPluginInstall({api}:{api:Api}){
    }
   }finally{if(identity.current===owner)setBusy(false);}
  }
- return <section className="plugin-advanced plugin-discovery trusted-github-plugin-install" aria-label={moteText('从 GitHub 添加其他可信插件')}>
-  <h2>{moteText('从 GitHub 添加其他可信插件')}</h2>
-  <p>{moteText('预览兼容版本、能力与范围后安装。')}{' '}{moteText('官方目录在「自动记忆与插件」。')}</p>
+ return <section className={embedded?'plugin-discovery trusted-github-plugin-install is-embedded':'plugin-advanced plugin-discovery trusted-github-plugin-install'} aria-label={moteText('从 GitHub 添加其他可信插件')}>
+  {!embedded&&<h2>{moteText('从 GitHub 添加其他可信插件')}</h2>}
+  <p>{moteText('预览兼容版本、能力与范围后安装。')}</p>
   {!supported&&<p className="notice">{moteText('当前节点不支持在线安装。')}</p>}
   {error&&<p className="notice error" role="alert">{error}</p>}
   <form className="plugin-fields" onSubmit={event=>{event.preventDefault();void resolve();}}>

@@ -2,8 +2,8 @@ import {WebPreferences} from './WebPreferences';
 import { moteText, getLanguagePreference } from '@mote/shared/i18n';
 import {pageHash} from '@mote/shared';
 import React, {useSyncExternalStore} from "react";
-import {ArrowLeft, BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Puzzle, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
-import type {ServerConfiguration} from '@mote/shared';
+import {Activity, ArrowLeft, BarChart3, Bell, Bot, CalendarCheck, ChevronRight, CircleHelp, HardDrive, Info, Languages, Palette, Play, Plug, Puzzle, Settings2, SlidersHorizontal, Wrench} from 'lucide-react';
+import type {ServerConfiguration, WorkActivityCounts, WorkActivityPage} from '@mote/shared';
 import {bytes} from '../api';
 import {webAppearance} from '../appearance';
 import {assistantEntrypoints} from '../assistant-entrypoints';
@@ -24,18 +24,30 @@ function languageLabel() {
   const preference=getLanguagePreference();
   return preference==='system'?moteText('跟随系统'):preference==='zh-CN'?moteText('中文'):'English';
 }
+function taskQueueSummary(counts?:WorkActivityCounts){
+  if(!counts)return '';
+  const parts=[
+    counts.running>0?moteText('{0} 运行',counts.running):'',
+    counts.waiting>0?moteText('{0} 排队',counts.waiting):'',
+    counts.attention>0?moteText('{0} 需处理',counts.attention):'',
+  ].filter(Boolean);
+  return parts.join(' · ');
+}
 /** The prototype's four groups replace the old directory. Destinations that the
  * prototype does not list stay reachable under the existing advanced disclosure
  * so this card never decides that an installed plugin page or helper surface is removed. */
 export function SettingsDirectory({api,status,onPage}:PageProps) {
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
   const authorization=useResource<{authorization:{state:'on'|'off'}}>(api,'/api/model-authorization');
+  const tasks=useResource<WorkActivityPage>(api,'/api/work-activity?state=active&limit=1');
   const {preference}=useSyncExternalStore(webAppearance.subscribe,webAppearance.getSnapshot,webAppearance.getSnapshot);
   useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
   const background=authorization.data?(authorization.data.authorization.state==='on'?moteText('已开启'):moteText('已关闭')):'';
+  const taskSummary=taskQueueSummary(tasks.data?.counts);
   const groups:SettingsRow[][]=[
     [
       {icon:Settings2,label:moteText('模型'),value:status?status.agent.configured?moteText('已配置'):moteText('未配置'):'',page:'settings'},
+      {icon:Activity,label:moteText('后台任务'),value:taskSummary,page:'activity'},
       {icon:Play,label:moteText('后台处理'),value:background,hash:pageHash('models',{category:'processing'})},
       {icon:Puzzle,label:moteText('插件与扩展'),page:'extensions'},
     ],

@@ -18,7 +18,7 @@ test('Activity progressively opens goal, host branches, results, evidence and ad
  const {root,d}=await fixture(t),reads:string[]=[],open:string[]=[],navigation:string[]=[];let completed=1;
  const api={request:async(path:string)=>{reads.push(path);if(path.startsWith('/api/operations/changes'))return new Promise(()=>{});if(path.includes('/memory-results'))return {ids:['00000000-0000-4000-8000-000000000002'],total:1,nextCursor:null};if(path.startsWith('/api/memories/'))return {id:'00000000-0000-4000-8000-000000000002',title:'合成记忆',status:'published',createdAt:'2026-09-20T01:00:00Z'};if(path.startsWith('/api/work-activity/'))return {...generated,progress:{...generated.progress,completed}};return {items:path.includes('state=attention')?[]:[{...generated,branches:[],events:[],evidence:{count:1,refs:[]}}],nextCursor:null};},setAgentTimeout:()=>{}} as Api;
  await act(async()=>root.render(React.createElement(Activity,{api,onNavigate:page=>navigation.push(page),onOpen:ref=>open.push(ref)})));
- assert.equal(d.querySelector('h1')!.textContent,'后台活动');assert.match(d.body.textContent!,/已处理 1 \/ 4 条资料/);assert(!d.body.textContent!.includes('memory:generated-job'));assert(!reads.some(path=>path.startsWith('/api/operations?')));
+ assert.equal(d.querySelector('h1')!.textContent,'后台任务');assert.match(d.body.textContent!,/已处理 1 \/ 4 条资料/);assert(!d.body.textContent!.includes('memory:generated-job'));assert(!reads.some(path=>path.startsWith('/api/operations?')));
  await act(async()=>d.querySelector<HTMLButtonElement>('.activity-card')!.click());assert.equal(d.querySelector('h1')!.textContent,'整理合成日记');assert.match(d.body.textContent!,/合成经历已核对/);
  await act(async()=>disclosure(d,'工作分支').click());assert.match(d.body.textContent!,/核对合成经历/);assert.match(d.body.textContent!,/检查合成时间线/);
  completed=4;await act(async()=>resources(api).get('/api/work-activity/memory-source%3Afixture?limit=20').refresh());assert.match(d.body.textContent!,/已处理 4 \/ 4 条资料/);assert.equal(d.querySelector('progress')!.value,4);
@@ -27,7 +27,44 @@ test('Activity progressively opens goal, host branches, results, evidence and ad
  // Restore work after exercising the actual inspector navigation.
  await act(async()=>{location.hash='#/activity?work=memory-source%3Afixture';window.dispatchEvent(new d.defaultView!.Event('hashchange'));});
  await act(async()=>disclosure(d,'运行信息').click());assert.match(d.body.textContent!,/memory:generated-job/);await act(async()=>button(d,'技术执行记录').click());assert.equal(navigation.at(-1),'processing');
- await act(async()=>button(d,'返回活动').click());await act(async()=>button(d,'需要处理').click());assert.match(d.body.textContent!,/目前没有需要处理的工作/);
+ await act(async()=>button(d,'返回后台任务').click());await act(async()=>button(d,'需要处理').click());assert.match(d.body.textContent!,/目前没有需要处理的工作/);
+});
+
+test('Background tasks shows 4-state queue summary, groups running vs waiting, filters by state and kind, and lazily loads execution steps',async t=>{
+ const {root,d}=await fixture(t),reads:string[]=[];
+ const runningItem:WorkActivity={...generated,id:'file:running-1',kind:'file',goal:'整理 会议录音.m4a',state:'running',progress:{mode:'determinate',unit:'steps',total:4,completed:2,failed:0,needsInput:0,excluded:0},branches:[],events:[],artifacts:[],evidence:{count:0,refs:[]},technical:{operationIds:['file:running-1']}};
+ const waitingItem:WorkActivity={...generated,id:'material-index:queued-1',kind:'material-index',goal:'索引 设计规范.md',state:'waiting',progress:{mode:'determinate',unit:'steps',total:2,completed:0,failed:0,needsInput:0,excluded:0},branches:[],events:[],artifacts:[],evidence:{count:0,refs:[]},technical:{operationIds:['material-index:queued-1']}};
+ const counts={running:1,waiting:1,attention:2,completed:9};
+ const api={request:async(path:string)=>{
+  reads.push(path);
+  if(path.startsWith('/api/operations/changes'))return new Promise(()=>{});
+  if(path.startsWith('/api/operations/file%3Arunning-1'))return {operation:{id:'file:running-1',kind:'file',state:'running',total:4,notScheduled:0,counts:{waiting:1,running:1,blocked:0,succeeded:2,failed:0,cancelled:0,stale:0},createdAt:1,updatedAt:2},steps:[{id:'s1',kind:'files.pipeline',state:'succeeded',attempts:1,availableAt:0,current:true,notScheduled:false,dependencies:[],updatedAt:1},{id:'s2',kind:'files.summary',state:'running',attempts:1,availableAt:0,current:true,notScheduled:false,dependencies:['s1'],updatedAt:2},{id:'s3',kind:'embedding.file',state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER,current:true,notScheduled:false,dependencies:['s2'],updatedAt:2}],nextCursor:null};
+  if(path.startsWith('/api/work-activity/file%3Arunning-1'))return runningItem;
+  if(path.includes('state=waiting'))return {items:[waitingItem],nextCursor:null,counts};
+  if(path.includes('state=running'))return {items:[runningItem],nextCursor:null,counts};
+  return {items:[runningItem,waitingItem],nextCursor:null,counts};
+ },setAgentTimeout:()=>{}} as Api;
+ await act(async()=>root.render(React.createElement(Activity,{api,onNavigate:()=>{},onOpen:()=>{}})));
+ const summary=d.querySelector('.activity-summary')!;
+ assert.ok(summary,'queue summary strip renders');
+ assert.match(summary.textContent!,/正在运行1/);assert.match(summary.textContent!,/排队中1/);assert.match(summary.textContent!,/需要处理2/);assert.match(summary.textContent!,/已完成9/);
+ const headings=Array.from(d.querySelectorAll('.activity-queue-heading')).map(el=>el.textContent);
+ assert.deepEqual(headings,['正在运行 · 1','排队等待 · 1']);
+ assert.match(d.body.textContent!,/已完成 2 \/ 4 步/);
+ // Click the waiting metric button to isolate queued tasks
+ await act(async()=>Array.from(summary.querySelectorAll('button')).find(b=>b.textContent?.includes('排队中'))!.click());
+ assert.ok(reads.some(path=>path.includes('state=waiting')));
+ assert.equal(d.querySelectorAll('.activity-card').length,1);
+ assert.match(d.querySelector('.activity-card')!.textContent!,/索引 设计规范\.md/);
+ // Filter by kind select
+ await act(async()=>{const select=d.querySelector<HTMLSelectElement>('select[aria-label="任务类型"]')!;select.value='file';select.dispatchEvent(new d.defaultView!.Event('change',{bubbles:true}));});
+ assert.ok(reads.some(path=>path.includes('kind=file')));
+ // Open running task detail and lazily expand execution steps
+ await act(async()=>{window.location.hash='#/activity?work=file%3Arunning-1';window.dispatchEvent(new d.defaultView!.Event('hashchange'));});
+ assert.equal(reads.some(path=>path.startsWith('/api/operations/file%3Arunning-1')),false,'execution steps load lazily');
+ await act(async()=>{const details=d.querySelector<HTMLDetailsElement>('[data-activity-section=steps]')!;details.open=true;details.dispatchEvent(new d.defaultView!.Event('toggle'));});
+ assert.ok(reads.some(path=>path.startsWith('/api/operations/file%3Arunning-1')));
+ assert.match(d.body.textContent!,/内容提取/);assert.match(d.body.textContent!,/文件摘要/);assert.doesNotMatch(d.body.textContent!,/Invalid Date/);
 });
 test('open-ended Ask shows public stage and host counts without inventing a percentage or opening raw logs',async t=>{
  const {root,d}=await fixture(t);await act(async()=>root.render(React.createElement(QueryProgress,{run:{id:'fixture',status:'running',createdAt:'2026-09-20T01:00:00Z',updatedAt:'2026-09-20T01:01:00Z',events:[{stage:'tool',phase:'completed',tool:'evidence',count:3,at:'2026-09-20T01:00:10Z'},{stage:'validating',at:'2026-09-20T01:00:20Z'}]},error:''})));

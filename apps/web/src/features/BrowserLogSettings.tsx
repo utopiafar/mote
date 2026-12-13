@@ -3,7 +3,7 @@ import {moteText} from '@mote/shared/i18n';
 import {initializeBrowserLogging,readBrowserLogPolicy,saveBrowserLogPolicy,type BrowserLogPolicy} from '../logger';
 import {browserLogWriteFailed,readStoredBrowserLogs} from '../browser-log-store';
 
-export function BrowserLogSettings({profile}:{profile?:string}) {
+export function BrowserLogSettings({profile,embedded=false}:{profile?:string;embedded?:boolean}) {
   const [policy,setPolicy]=useState<BrowserLogPolicy>(readBrowserLogPolicy);
   const [message,setMessage]=useState(''),[logs,setLogs]=useState<string>();
   useEffect(()=>{setPolicy(initializeBrowserLogging(profile));},[profile]);
@@ -21,8 +21,8 @@ export function BrowserLogSettings({profile}:{profile?:string}) {
     const url=URL.createObjectURL(new Blob([text],{type:'application/x-ndjson'}));
     const link=document.createElement('a');link.href=url;link.download='mote-browser-logs.ndjson';link.click();setTimeout(()=>URL.revokeObjectURL(url),0);
   }
-  return <section className="panel runtime-settings">
-    <h2>{moteText('当前浏览器日志')}</h2>
+  return <section className={embedded?'runtime-settings':'panel runtime-settings'}>
+    {!embedded&&<h2>{moteText('当前浏览器日志')}</h2>}
     <label className="preference-toggle"><span>{moteText('记录运行日志')}</span><input type="checkbox" checked={policy.enabled} onChange={event=>setPolicy({...policy,enabled:event.target.checked})}/></label>
     <label>{moteText('日志级别')}<select value={policy.level} onChange={event=>setPolicy({...policy,level:event.target.value as BrowserLogPolicy['level']})}>{['debug','info','warn','error'].map(level=><option key={level} value={level}>{level.toUpperCase()}</option>)}</select></label>
     <p className="fine-print">{moteText('日志保存在此浏览器。清除站点数据会删除日志。')}</p>

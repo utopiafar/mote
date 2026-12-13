@@ -1,5 +1,5 @@
 import {decodeMemoryJob,decodeMemoryBatch} from './plugins/memory-private-storage.js';
-import {pageHash,queryWorkProgress,type WorkActivity,type WorkActivityPage,type WorkArtifact,type WorkBranch,type WorkEvent,type WorkProgress,type WorkState,type WorkQueryEvent,type OperationSummary} from '@mote/shared';
+import {pageHash,queryWorkProgress,type WorkActivity,type WorkActivityCounts,type WorkActivityPage,type WorkArtifact,type WorkBranch,type WorkEvent,type WorkProgress,type WorkState,type WorkQueryEvent,type OperationSummary} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {moteText} from './i18n.js';
@@ -22,8 +22,8 @@ const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'n
 const grantArraySql=(ref:string)=>`CASE WHEN json_type(${ref}.json,'$.automaticGrants')='array' THEN json_extract(${ref}.json,'$.automaticGrants') WHEN json_type(${ref}.json,'$.automaticGrant')='object' THEN json_array(json_extract(${ref}.json,'$.automaticGrant')) ELSE json('[]') END`;
 const leafBatchRankSql=(ref:string)=>`max(${memoryRankSql(`json_extract(${ref}.json,'$.status')`)},CASE WHEN json_extract(${ref}.json,'$.status')='invalidated' THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='needs_owner_input' OR (json_extract(cov.value,'$.state')='needs_context' AND json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL)) THEN 5 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='stale') THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='failed') THEN 3 ELSE -1 END)`;
 function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='excluded')?'excluded':'completed';}
-const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引')};
-const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library'};
+const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引'),'recording-sync':moteText('同步录音'),'material-organizer':moteText('整理资料')};
+const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library','recording-sync':'connections','material-organizer':'library'};
 function lifecycleEvents(id:string,value:WorkState,createdAt:string,updatedAt:string):WorkEvent[]{return [{id:id+':started',type:'work.started',at:createdAt},...(terminal.has(value)||value==='failed'? [{id:id+':ended',type:value==='completed'||value==='excluded'?'work.completed':value==='failed'?'work.failed':'work.cancelled',at:updatedAt} as WorkEvent]:value==='needs_input'?[{id:id+':needs-input',type:'work.needs_input',at:updatedAt} as WorkEvent]:[])];}
 
 // A material-specific authority loss can stop a pooled job while a sibling
@@ -497,10 +497,15 @@ export class ActivityProjection {
  private operation(operation:OperationSummary):WorkActivity {
   const id=operation.id,rawId=id.slice(id.indexOf(':')+1),createdAt=new Date(operation.createdAt).toISOString(),updatedAt=new Date(operation.updatedAt).toISOString();
   let status=state(operation.state),goal=moteText(goalKeys[operation.kind]??moteText('整理上下文')),progress:WorkProgress={mode:'semantic',stage:status==='completed'?'finished':status==='running'?'organizing':'preparing'},artifacts:WorkArtifact[]=[],events=lifecycleEvents(id,status,createdAt,updatedAt),refs:string[]=[],runId:string|undefined;
+  if(operation.title){
+   if(operation.kind==='file')goal=moteText('整理 {0}',operation.title);
+   else if(operation.kind==='material-index')goal=moteText('索引 {0}',operation.title);
+   else if(operation.kind==='recording-sync')goal=moteText('同步 {0} 的录音',operation.title);
+   else if(operation.kind==='material-organizer')goal=moteText('整理 {0} 的资料',operation.title);
+  }
   if(operation.kind==='import'){
    const job=this.json<ImportJob>('import_jobs',rawId);if(job){goal=moteText('导入 {0}',job.name);status=state(job.status);progress=job.progress.total>0?{mode:'determinate',unit:'records',total:job.progress.total,completed:job.progress.processed,failed:job.status==='failed'?Math.max(0,job.progress.total-job.progress.processed):0,needsInput:job.status==='awaiting_confirmation'?Math.max(0,job.progress.total-job.progress.processed):0,excluded:0}:{mode:'semantic',stage:job.status==='preparing'?'planning':job.status==='completed'?'finished':'preparing'};refs=job.captureIds;artifacts=job.progress.imported?[{id:id+':records',kind:'import',title:moteText('已归档 {0} 条资料',job.progress.imported),count:job.progress.imported,ref:'imports'}]:[];}
-  }
-  if(operation.kind==='query'||operation.kind==='insight'){
+  }else if(operation.kind==='query'||operation.kind==='insight'){
    const run=this.json<{id:string;status:string;events:WorkQueryEvent[];turnId?:string;conversationId?:string;resultRunId?:string}> (operation.kind==='query'?'query_runs':'insight_runs',rawId);
    if(run){let resultSaved=false;runId=run.resultRunId??run.id;status=state(run.status);progress=queryWorkProgress(run.events,status==='completed');
     if(run.turnId){const turn=this.json<{question:string;result?:{citations:{id:string}[];runId:string};evidenceDeleted?:boolean}>('conversation_turns',run.turnId);if(turn&&!turn.evidenceDeleted){goal=turn.question;resultSaved=Boolean(turn.result);refs=turn.result?.citations.map(citation=>citation.id)??[];runId=turn.result?.runId??runId;}}
@@ -508,8 +513,13 @@ export class ActivityProjection {
     if(status==='completed'&&resultSaved)artifacts=[{id:run.turnId??run.resultRunId??run.id,kind:operation.kind==='query'?'answer':'insight',title:operation.kind==='query'?moteText('回答已归档'):moteText('生活回顾已保存'),ref:run.turnId??run.resultRunId,...(run.conversationId?{href:pageHash('chat',{conversation:run.conversationId})}:{})}];
     events=[...events,...run.events.filter(event=>event.message).map((event,index)=>({id:id+':public:'+index,type:'plan.updated' as const,at:event.at,summary:event.message}))];
    }
+  }else if(operation.total>0){
+   const scheduled=Math.max(0,operation.total-operation.notScheduled);
+   if(scheduled>0){
+    progress={mode:'determinate',unit:'steps',total:scheduled,completed:operation.counts.succeeded,failed:operation.counts.failed+operation.counts.stale,needsInput:operation.counts.blocked,excluded:operation.notScheduled};
+   }
   }
-  return {id,kind:operation.kind,goal,state:status,createdAt,updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),...(runId?{runId}:{})},events,destination:id.startsWith('workflow:actions:')?'actions':destinations[operation.kind]??'timeline',technical:{operationIds:[id],...(runId?{runId}:{})}};
+  return {id,kind:operation.kind,goal,state:status,...(operation.waitingReason?{waitingReason:operation.waitingReason}:{}),createdAt,updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),...(runId?{runId}:{})},events,destination:id.startsWith('workflow:actions:')?'actions':destinations[operation.kind]??'timeline',technical:{operationIds:[id],...(runId?{runId}:{})}};
  }
 
  private queryRun(id:string):WorkActivity {
@@ -555,27 +565,44 @@ export class ActivityProjection {
   };
  }
 
- page(args:{state?:'active'|'attention'|'completed';cursor?:number;limit?:number;materialId?:string;sourceId?:string}={}):WorkActivityPage {
+ page(args:{state?:'active'|'running'|'waiting'|'attention'|'completed';kind?:string;cursor?:number;limit?:number;materialId?:string;sourceId?:string}={}):WorkActivityPage {
   const related=this.relatedScope(args),groups=this.memoryGroups(related?.jobIds,args.sourceId),memorySummaries=this.memoryGroupSummaries(groups);
   const queryRunsSql=this.has('query_runs')
-   ?`SELECT coalesce(json_extract(json,'$.operationId'),'query:'||id) id,id lookup_id,'query' category,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM query_runs`
-   :`SELECT NULL id,NULL lookup_id,'query' category,'' updated_at,0 rank WHERE 0`;
-  const filter=args.state==='active'?'rank IN (2,6)':args.state==='attention'?'rank IN (3,4,5)':args.state==='completed'?'rank<=0':'1=1',start=args.cursor??0,limit=args.limit??20;
-  const rows=this.store.db.prepare(`WITH ${related?related.sql+',':''}memory(id,lookup_id,category,updated_at,rank) AS (
-    SELECT json_extract(value,'$.id'),json_extract(value,'$.id'),'memory',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)
-   ), queries(id,lookup_id,category,updated_at,rank) AS (${queryRunsSql}), op_members AS (${OPERATION_MEMBERSHIP_CTE_SQL}), operation_grouped AS (
+   ?`SELECT coalesce(json_extract(json,'$.operationId'),'query:'||id) id,id lookup_id,'query' category,'query' kind,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM query_runs`
+   :`SELECT NULL id,NULL lookup_id,'query' category,'query' kind,'' updated_at,0 rank WHERE 0`;
+  const filter=args.state==='running'?'rank=6':args.state==='waiting'?'rank=2':args.state==='active'?'rank IN (2,6)':args.state==='attention'?'rank IN (3,4,5)':args.state==='completed'?'rank<=0':'1=1',start=args.cursor??0,limit=args.limit??20;
+  const orderBy=args.state==='active'?'rank DESC,updated_at DESC,id':'updated_at DESC,id';
+  const scopeFilters=[
+   ...(related?["(category='memory' OR id IN (SELECT id FROM related_operations))"]:[]),
+   ...(args.kind?['kind=?']:[]),
+  ];
+  const baseCte=`WITH ${related?related.sql+',':''}memory(id,lookup_id,category,kind,updated_at,rank) AS (
+    SELECT json_extract(value,'$.id'),json_extract(value,'$.id'),'memory','memory',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)
+   ), queries(id,lookup_id,category,kind,updated_at,rank) AS (${queryRunsSql}), op_members AS (${OPERATION_MEMBERSHIP_CTE_SQL}), operation_grouped AS (
     SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM op_members m WHERE (m.operation_id<'memory:' OR m.operation_id>='memory;') GROUP BY m.operation_id
    ), operation_projected AS (
-    SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state FROM operation_grouped
+    SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM operation_grouped
    ), candidates AS (
     SELECT * FROM memory UNION ALL SELECT * FROM queries UNION ALL
-    SELECT p.id,p.id,'operation',strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM queries q WHERE q.id=p.id))
-    SELECT id,lookup_id,category FROM candidates WHERE ${filter}${related?" AND (category='memory' OR id IN (SELECT id FROM related_operations))":''} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`).all(...(related?.parameters??[]),JSON.stringify(memorySummaries),limit+1,start);
+    SELECT p.id,p.id,'operation',p.kind,strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM queries q WHERE q.id=p.id)
+   ), scoped AS (
+    SELECT * FROM candidates${scopeFilters.length?' WHERE '+scopeFilters.join(' AND '):''}
+   )`;
+  const baseParams=[...(related?.parameters??[]),JSON.stringify(memorySummaries),...(args.kind?[args.kind]:[])];
+  const countRow=this.store.db.prepare(`${baseCte}
+   SELECT
+    COALESCE(SUM(CASE WHEN rank=6 THEN 1 ELSE 0 END),0) AS running,
+    COALESCE(SUM(CASE WHEN rank=2 THEN 1 ELSE 0 END),0) AS waiting,
+    COALESCE(SUM(CASE WHEN rank IN (3,4,5) THEN 1 ELSE 0 END),0) AS attention,
+    COALESCE(SUM(CASE WHEN rank<=0 THEN 1 ELSE 0 END),0) AS completed
+   FROM scoped`).get(...baseParams) as Record<string,unknown>|undefined;
+  const counts:WorkActivityCounts={running:Number(countRow?.running??0),waiting:Number(countRow?.waiting??0),attention:Number(countRow?.attention??0),completed:Number(countRow?.completed??0)};
+  const rows=this.store.db.prepare(`${baseCte} SELECT id,lookup_id,category FROM scoped WHERE ${filter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`).all(...baseParams,limit+1,start);
   const items=rows.slice(0,limit).map(row=>{
    let work:WorkActivity;if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);else if(row.category==='query')work=this.queryRun(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
    return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:[],evidence:{...work.evidence,refs:[]},events:[]};
   });
-  return {items,nextCursor:rows.length>limit?start+limit:null,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
+  return {items,nextCursor:rows.length>limit?start+limit:null,counts,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
  }
 
  /** Only identifiers from persisted job/batch output receipts. Replanning a
@@ -601,7 +628,7 @@ export class ActivityProjection {
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){
  const owner=(request:FastifyRequest)=>{if(isCollector(request))throw new StoreError('Owner access required',403);};
- app.get('/api/work-activity',async request=>{owner(request);return activity.page(z.object({state:z.enum(['active','attention','completed']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query));});
+ app.get('/api/work-activity',async request=>{owner(request);return activity.page(z.object({state:z.enum(['active','running','waiting','attention','completed']).optional(),kind:z.enum(['image','capture','file','workflow','memory','import','query','insight','embedding','material-index','recording-sync','material-organizer']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query));});
  app.get('/api/work-activity/:id/memory-results',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(20)}).strict().parse(request.query);return activity.memoryResults(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
  app.get('/api/work-activity/:id',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().parse(request.query);return activity.detail(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
 }

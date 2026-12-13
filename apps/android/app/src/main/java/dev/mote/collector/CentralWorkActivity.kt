@@ -405,6 +405,9 @@ internal object CentralWorkPresentation {
     }
     fun state(value: String): String = mapOf("waiting" to "等待开始", "running" to "正在进行", "needs_input" to "需要处理", "completed" to "已完成", "failed" to "未能完成", "cancelled" to "已停止", "stale" to "资料变化，需要重新检查", "excluded" to "按设置跳过")[value] ?: value
     fun event(value: String): String = mapOf("work.started" to "工作已开始", "plan.updated" to "工作计划已更新", "branch.started" to "工作分支已开始", "branch.completed" to "工作分支已完成", "branch.replanned" to "已调整工作分支", "artifact.created" to "已保存工作成果", "work.needs_input" to "工作需要补充", "work.completed" to "工作已完成", "work.failed" to "工作未能完成", "work.cancelled" to "工作已停止")[value] ?: value
-    fun progress(value: JSONObject): String = if (value.optString("mode") == "determinate") MoteI18n.text("已处理 {0} / {1} 条资料", value.optInt("completed"), value.optInt("total"))
+    fun progress(value: JSONObject): String = if (value.optString("mode") == "determinate") {
+        if (value.optString("unit") == "steps") MoteI18n.text("已完成 {0} / {1} 步", value.optInt("completed"), value.optInt("total"))
+        else MoteI18n.text("已处理 {0} / {1} 条资料", value.optInt("completed"), value.optInt("total"))
+    }
         else value.optString("summary").ifBlank { MoteI18n.text(mapOf("preparing" to "准备资料", "planning" to "组织工作", "searching" to "查找资料", "checking" to "交叉核对", "organizing" to "整理结果", "saving" to "保存成果", "finished" to "工作完成")[value.optString("stage")] ?: value.optString("stage")) }
 }
