@@ -422,6 +422,16 @@ export class JobQueue {
   map.set(operationId,-1);
  }
 
+ /** Wake a deferred waiting step immediately (for example when a preparation
+  * child reaches a terminal state) without altering attempts or other states. */
+ wakeWaitingStep(id:string,expectedErrors?:readonly string[]){
+  const db=this.store.db;
+  const changed=expectedErrors?.length
+   ?db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting' AND available_at>0 AND error IN (SELECT value FROM json_each(?))").run(id,JSON.stringify(expectedErrors)).changes
+   :db.prepare("UPDATE jobs SET available_at=0 WHERE id=? AND state='waiting' AND available_at>0").run(id).changes;
+  if(changed)this.localEffect(()=>this.scheduleTick());
+ }
+
  recoverAttemptCount(id:string,expectedInput:Record<string,unknown>,issuedAttempt:number){
   if(!Number.isSafeInteger(issuedAttempt)||issuedAttempt<1)throw new StoreError('Invalid recovered execution attempt',400);
   if(!this.store.db.isTransaction)throw new StoreError('Recovered execution settlement needs a transaction',409);
@@ -553,7 +563,7 @@ export class JobQueue {
        WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND ${kindFilter}
          AND (e.depends_on='[]' OR NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value
                         WHERE parent.state!='succeeded'))
-       ORDER BY e.created_at,e.rowid`;
+       ORDER BY e.available_at,e.created_at,e.rowid`;
      let candidates:Iterable<Row>;
      if(!hasFairness&&!hasSettlements){
       candidates=this.store.db.prepare(baseSql).iterate(pool,now,kindParam) as Iterable<Row>;
@@ -571,10 +581,10 @@ export class JobQueue {
        }
        const decorated=all.map(r=>{
         const last=hasFairness?(poolFairness!.get(r.operation_id)??0):0;
-        const settlementRank=settlementRankByKey?(hasFairness&&last===-1?0:(settlementRankByKey.get(`${r.kind}\0${r.id}`)??3)):0;
-        return {row:r,settlementRank,last};
+        const priorityRank=hasFairness&&last===-1?0:(settlementRankByKey?.get(`${r.kind}\0${r.id}`)??(r.available_at>0?4:3));
+        return {row:r,priorityRank,last};
        });
-       decorated.sort((a,b)=>(a.settlementRank-b.settlementRank)||(a.last-b.last));
+       decorated.sort((a,b)=>(a.priorityRank-b.priorityRank)||(a.last-b.last));
        candidates=decorated.map(d=>d.row);
       }else{
        candidates=all;
@@ -652,6 +662,7 @@ export class JobQueue {
    if(admission){
     if(db.prepare("UPDATE jobs SET state=?,available_at=?,error=?,recovery_deadline=CASE WHEN ? THEN 0 ELSE recovery_deadline END,updated_at=? WHERE id=? AND state='waiting'").run(admission.category==='waiting'?'waiting':'blocked',admission.category==='waiting'?this.now()+Math.max(1,admission.retryAfterMs??1000):0,admission.code,Number(admission.category==='waiting'),now,row.id).changes)publishStepOperationChanges(db,row.id);
     this.project(row.id);db.exec('COMMIT');
+    if(admission.category==='waiting')this.recordFairnessStart(row.pool,row.operation_id);
     return;
    }
    if(this.get(row.id)!.attempts>=policy.maxAttempts){

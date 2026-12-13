@@ -514,4 +514,47 @@ test('E2E: jobs_parent_grant_step and jobs_ancestors_covering eliminate full-tab
     'batch-parent-1',
   );
   assert.ok(siblingPlan.includes('jobs_parent_grant_step'), `expected jobs_parent_grant_step index, got: ${siblingPlan}`);
+
+  // Verify the actual terminalPreparationParents join + sibling subquery use
+  // SEARCH ... USING INDEX jobs_parent_grant_step (unary + strips TEXT column affinity).
+  const settlementPlan = planOf(
+    store,
+    `WITH candidates AS MATERIALIZED (
+      SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
+      FROM jobs parent
+      JOIN memory_batches b ON b.id=parent.id
+      JOIN memory_jobs j ON j.id=b.job_id
+      JOIN jobs child ON child.payload_json IS NOT NULL
+        AND json_extract(child.payload_json,'$.parentGrant.stepId')=+parent.id
+        AND child.state IN ('failed','succeeded')
+        AND child.pool='semantic'
+        AND child.kind='context-dag.semantic'
+      WHERE parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+        AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
+    )
+    SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
+    FROM candidates c
+    WHERE NOT EXISTS(SELECT 1 FROM jobs sibling
+      WHERE sibling.payload_json IS NOT NULL
+        AND json_extract(sibling.payload_json,'$.parentGrant.stepId')=+c.parent_id
+        AND sibling.state IN ('waiting','running','succeeded')
+        AND sibling.kind LIKE 'context-dag.%'
+        AND sibling.id!=c.child_id)`,
+    Date.now(),
+  );
+  assert.match(settlementPlan, /SEARCH child USING INDEX jobs_parent_grant_step/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /SEARCH sibling USING INDEX jobs_parent_grant_step/, `settlementPlan: ${settlementPlan}`);
+  assert.doesNotMatch(settlementPlan, /jobs_kind_state|jobs_recovery_deadline/, `settlementPlan: ${settlementPlan}`);
+
+  const pendingPrepPlan = planOf(
+    store,
+    `SELECT e.available_at FROM memory_batches b INDEXED BY memory_batches_scheduling
+     JOIN jobs e ON e.kind LIKE 'context-dag.%' AND e.payload_json IS NOT NULL
+       AND json_extract(e.payload_json,'$.parentGrant.stepId')=?
+     WHERE b.job_id=? AND b.id=? AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`,
+    'batch-parent-1',
+    'job-1',
+    'batch-parent-1',
+  );
+  assert.match(pendingPrepPlan, /SEARCH e USING INDEX jobs_parent_grant_step/, `pendingPrepPlan: ${pendingPrepPlan}`);
 });
