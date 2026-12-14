@@ -18,7 +18,7 @@ import {createDirectBinding, createDirectLease, createDirectScope, type DirectSc
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
 import {DSH_RUNTIME_ID, createDshRuntimeProvider, dshModelConfigured, prepareDshRun, type DshModelAdapter} from './runtime/dsh/provider.js';
 import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
-import {CLI_CONSERVATIVE_CONTEXT_WINDOW, CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
+import {CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {contextToolPayload} from './models/http-runner.js';
 import {ContextToolError} from './tool-errors.js';
@@ -394,12 +394,11 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       // configured per-run and model windows remain pinned.
       const codexConservative=selectedRuntime.id===CODEX_RUNTIME_ID&&(input.modelBudget?.contextWindowSource==='conservative'||!input.modelBudget&&options.contextWindow===undefined);
       const cliConservative=selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)&&(input.modelBudget?.contextWindowSource==='conservative'||!input.modelBudget&&options.contextWindow===undefined);
+      const cliDeclaredWindow=cliConservative?options.cliRuntime?.driver.capabilities.contextWindow:undefined;
       const capacity=input.modelBudget??resolveModelCapabilities(options);
       const requestedWindow=codexConservative
         ? CODEX_CONSERVATIVE_CONTEXT_WINDOW
-        : cliConservative
-          ? Math.max(capacity.contextWindow, CLI_CONSERVATIVE_CONTEXT_WINDOW)
-          : capacity.contextWindow;
+        : cliDeclaredWindow ?? capacity.contextWindow;
       const nativeOutputReserve=selectedRuntime.id===CODEX_RUNTIME_ID?codexContextCapacity(options.model??'')?.maxOutputTokens:undefined;
       const window=requestedWindow,outputReserve=nativeOutputReserve??('maxOutputTokens' in capacity?capacity.maxOutputTokens:capacity.maxTokens);
       // This is a conservative pre-delivery allowance. The HTTP adapter checks
@@ -408,7 +407,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       // Early Host allowance only. The required Mote native dependency checks
       // each complete provider request again, including internal continuations,
       // using its documented model output ceiling rather than Host maxTokens.
-      if(selectedRuntime.id===CODEX_RUNTIME_ID&&initialEstimate+outputReserve>window)throw new AgentProviderError({category:'permanent',code:'processing_limit',executionStarted:false},{source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:options.model});
+      if((selectedRuntime.id===CODEX_RUNTIME_ID||selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX))&&initialEstimate+outputReserve>window)throw new AgentProviderError({category:'permanent',code:'processing_limit',executionStarted:false},{source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:options.model});
       let toolRemaining=Math.max(0,window-outputReserve-initialEstimate-2048);
       const virtualDraft = input.virtualDraft ? createVirtualDraftBuffer() : undefined;
       const controlled=new Set((input.hostControlChannel?.definitions??[]).map(tool=>tool.name));
@@ -451,7 +450,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
             if (Object.keys(args).some(key => key !== 'name') || !skill) throw new ContextToolError('invalid_tool_arguments', 'Use an exact Host-granted skill name.', 'correct_arguments');
             const result = {name: skill.name, content: skill.content};
             traceTool({type: 'tool.completed', stage: 'tool', phase: 'completed', tool: call.name, status: 'succeeded', payload: {result}});
-            const payload={text:skill.content},tokens=estimateSerializedTokens(payload).tokens;
+            const payload={text:JSON.stringify(result)},tokens=estimateSerializedTokens(payload).tokens;
             if(tokens>toolRemaining)return {payload:omitted(),confirm(){},discard(){}};
             return {payload, confirm(){toolRemaining-=tokens;}, discard() {}};
           }

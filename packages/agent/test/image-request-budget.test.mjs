@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import sharp from 'sharp';
 import {estimateToolPayloadTokens, estimateCodexRequestTokens} from '../dist/models/image-budget.js';
 import {estimateSerializedTokens} from '../dist/models/context-budget.js';
-import {createRequestBudget} from '../dist/models/request-budget.js';
+import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from '../dist/models/request-budget.js';
 import {boundedModelFetch} from '../dist/models/http-transport.js';
 
 // Generated transport data at the original full-image regression scale. The
@@ -129,4 +129,48 @@ test('the HTTP admission adapter forwards the selected protocol and charges extr
     assert.equal(sent.length, expected === 200 ? 1 : 0, 'irreducible overflow is rejected before provider I/O');
     if (sent.length) assert.equal(fingerprint(sent[0]), fingerprint(body), 'all original image bytes reach the transport');
   });
+});
+
+test('delivered OpenAI Completions tool-image follow-ups and Google functionResponse images are evicted on overflow', () => {
+  const completionsBudget = createRequestBudget(28_000, output, 'openai-completions');
+  const firstFollowUp = {
+    role: 'user',
+    content: [
+      {type: 'text', text: TOOL_IMAGE_FOLLOW_UP_PREFIX},
+      {type: 'image_url', image_url: {url}},
+    ],
+  };
+  const turn1 = {messages: [{role: 'user', content: 'Inspect image 1'}, firstFollowUp]};
+  assert.equal(completionsBudget.fit(turn1), true);
+  completionsBudget.remember(turn1);
+
+  const secondFollowUp = {
+    role: 'user',
+    content: [
+      {type: 'text', text: TOOL_IMAGE_FOLLOW_UP_PREFIX},
+      {type: 'image_url', image_url: {url: `data:image/png;base64,${data}`}},
+    ],
+  };
+  // Use a distinct image payload for turn 2 so it is unsent and must not be evicted.
+  const secondImage = Buffer.from(original);
+  secondImage[secondImage.length - 1] ^= 1;
+  secondFollowUp.content[1].image_url.url = `data:image/png;base64,${secondImage.toString('base64')}`;
+  const turn2 = {messages: [{role: 'user', content: 'Inspect image 1'}, firstFollowUp, secondFollowUp]};
+  assert.equal(completionsBudget.fit(turn2), true, 'previously delivered image follow-up is evicted to fit the new unsent image');
+  assert.equal(typeof turn2.messages[1].content, 'string', 'delivered follow-up was replaced with omission text');
+  assert.ok(Array.isArray(turn2.messages[2].content), 'unsent follow-up image stays intact');
+
+  const googleBudget = createRequestBudget(28_000, output, 'google-generative-ai');
+  const gTurn1 = {contents: [{role: 'user', parts: [{functionResponse: {name: 'read_image', response: {output: 'img1'}, parts: [inline]}}]}]};
+  assert.equal(googleBudget.fit(gTurn1), true);
+  googleBudget.remember(gTurn1);
+  const gTurn2 = {
+    contents: [
+      gTurn1.contents[0],
+      {role: 'user', parts: [{functionResponse: {name: 'read_image', response: {output: 'img2'}, parts: [{inlineData: {mimeType: 'image/png', data: secondImage.toString('base64')}}]}}]},
+    ],
+  };
+  assert.equal(googleBudget.fit(gTurn2), true, 'delivered Google functionResponse image parts are evicted on overflow');
+  assert.equal(gTurn2.contents[0].parts[0].functionResponse.parts, undefined);
+  assert.equal(gTurn2.contents[1].parts[0].functionResponse.parts.length, 1);
 });

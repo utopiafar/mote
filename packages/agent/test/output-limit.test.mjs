@@ -46,3 +46,71 @@ test(`${protocol} host validation receives original evidence and sends trusted f
 
 function text(message){return typeof message.content==='string'?message.content:message.content.find(block=>block.type==='text').text;}
 function hasToolResult(messages){return messages.some(m=>m.role==='tool'||Array.isArray(m.content)&&m.content.some(block=>block.type==='tool_result'));}
+
+for(const protocol of ['deepseek','openai-completions']){
+ test(`${protocol} strips unexecuted tool calls from history when max_tokens interrupts a tool turn`,{timeout:30000},async()=>{
+  const requests=[];
+  const provider=createServer(async(req,res)=>{
+   let raw='';for await(const part of req)raw+=part;requests.push(JSON.parse(raw));const turn=requests.length;
+   if(protocol==='deepseek'){
+    if(turn===1){
+     res.writeHead(200,{'Content-Type':'text/event-stream'});
+     const send=v=>res.write(`event: ${v.type}\ndata: ${JSON.stringify(v)}\n\n`);
+     send({type:'message_start',message:{id:'trunc-1',type:'message',role:'assistant',model:'generated',content:[],stop_reason:null,usage:{input_tokens:80,output_tokens:0}}});
+     send({type:'content_block_start',index:0,content_block:{type:'tool_use',id:'call_truncated',name:'search_context',input:{}}});
+     send({type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:'{"query":"gen'}});
+     send({type:'content_block_stop',index:0});
+     send({type:'message_delta',delta:{stop_reason:'max_tokens',stop_sequence:null},usage:{output_tokens:40}});
+     send({type:'message_stop'});res.end();
+     return;
+    }
+    writeMessagesResponse(res,{stage:turn-1,model:'generated',text:JSON.stringify({answer:'Recovered cleanly after truncated tool call.',citationIds:[]}),stopReason:'end_turn',reasoning:false});
+    return;
+   }
+   res.writeHead(200,{'Content-Type':'text/event-stream'});
+   const delta=turn===1
+    ? {role:'assistant',tool_calls:[{index:0,id:'call_truncated',type:'function',function:{name:'search_context',arguments:'{"query":"gen'}}]}
+    : {role:'assistant',content:JSON.stringify({answer:'Recovered cleanly after truncated tool call.',citationIds:[]})};
+   res.write(`data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:null}]})}\n\n`);
+   res.end(`data: ${JSON.stringify({choices:[{index:0,delta:{},finish_reason:turn===1?'length':'stop'}]})}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
+  const agent=createAgent({reader,protocol,model:'generated',apiKey:'synthetic',baseUrl:`http://127.0.0.1:${provider.address().port}`,maxTokens:4096,agentTimeoutMs:20000});
+  try{
+   const result=await agent.query({question:'Summarize recent notes'});
+   assert.equal(result.answer,'Recovered cleanly after truncated tool call.');
+   assert.equal(requests.length,2);
+   const repairMessages=requests[1].messages;
+   const hasDanglingToolCall=repairMessages.some(m=>m.role==='assistant'&&(Array.isArray(m.tool_calls)&&m.tool_calls.length>0||Array.isArray(m.content)&&m.content.some(b=>b.type==='tool_use')));
+   assert.equal(hasDanglingToolCall,false,'repair history must not retain unexecuted tool calls after max_tokens');
+   const systemText=protocol==='deepseek'?requests[0].system:requests[0].messages.find(m=>m.role==='system').content;
+   assert.match(systemText,/Return ONLY one valid JSON object matching this exact JSON Schema/,'DSH forwards outputSchema guidance');
+  }finally{await agent.close();provider.closeAllConnections();await new Promise(resolve=>provider.close(resolve));}
+ });
+}
+
+test('http-runner rejects malformed tool call JSON arguments with invalid_tool_arguments instead of executing empty args',async()=>{
+ const requests=[];let searchCalls=0;
+ const countingReader={...reader,search:async()=>{searchCalls++;return [record];}};
+ const provider=createServer(async(req,res)=>{
+  let raw='';for await(const part of req)raw+=part;requests.push(JSON.parse(raw));const turn=requests.length;
+  res.writeHead(200,{'Content-Type':'text/event-stream'});
+  if(turn===1){
+   res.write(`data: ${JSON.stringify({choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id:'call_bad',type:'function',function:{name:'search_context',arguments:'{"query": "unterminated'}}]},finish_reason:null}]})}\n\n`);
+   res.end(`data: ${JSON.stringify({choices:[{index:0,delta:{},finish_reason:'tool_calls'}]})}\n\ndata: [DONE]\n\n`);
+   return;
+  }
+  res.write(`data: ${JSON.stringify({choices:[{index:0,delta:{role:'assistant',content:JSON.stringify({answer:'Handled invalid tool arguments.',citationIds:[]})},finish_reason:null}]})}\n\n`);
+  res.end(`data: ${JSON.stringify({choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
+ });
+ await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
+ const agent=createAgent({reader:countingReader,protocol:'openai-completions',model:'generated',apiKey:'synthetic',baseUrl:`http://127.0.0.1:${provider.address().port}`,agentTimeoutMs:20000});
+ try{
+  const result=await agent.query({question:'Check malformed tool call'});
+  assert.equal(result.answer,'Handled invalid tool arguments.');
+  assert.equal(searchCalls,0,'malformed tool JSON must not execute the underlying tool with {}');
+  const toolReply=requests[1].messages.find(m=>m.role==='tool'&&m.tool_call_id==='call_bad');
+  assert.ok(toolReply);
+  assert.equal(JSON.parse(toolReply.content).toolError.code,'invalid_tool_arguments');
+ }finally{await agent.close();provider.closeAllConnections();await new Promise(resolve=>provider.close(resolve));}
+});

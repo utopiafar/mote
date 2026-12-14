@@ -84,7 +84,7 @@ export function createCodexRuntimeProvider() {
           try {
             return await host.tools.deliver(attempt, {callId, name, arguments: args}, async payload => {
               let content: unknown;
-              try { content = JSON.parse(payload.text); } catch { throw new AgentProviderError(); }
+              try { content = JSON.parse(payload.text); } catch { content = {text: payload.text}; }
               if (payload.images?.length) {
                 if (payload.images.length !== 1 || !content || typeof content !== 'object' || Array.isArray(content)) throw new AgentProviderError();
                 content = {...content, image: payload.images[0]};

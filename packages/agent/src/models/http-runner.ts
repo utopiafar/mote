@@ -16,7 +16,7 @@ import {ContextToolError} from '../tool-errors.js';
 import {estimateSerializedTokens} from './context-budget.js';
 import {openCodeRequestMeasurement, type ObserveOpenCodeUsage} from './opencode-usage.js';
 import {modelConnection, resolveModelCapabilities, validateModelOptions} from './provider-registry.js';
-import {createRequestBudget} from './request-budget.js';
+import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from './request-budget.js';
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_TURNS = 64;
@@ -49,7 +49,7 @@ interface ParsedTurn {
   reasoning?: string;
   reasoningBlocks?: Array<Record<string, unknown>>;
   reasoningDetails?: Array<Record<string, unknown>>;
-  toolCalls: Array<{id: string; name: string; arguments: Record<string, unknown>; rawArguments: string; thoughtSignature?: string}>;
+  toolCalls: Array<{id: string; name: string; arguments: Record<string, unknown>; rawArguments: string; parseError?: boolean; thoughtSignature?: string}>;
   finishReason: 'stop' | 'tool_calls' | 'max_tokens';
   usage?: Partial<TokenUsage>;
 }
@@ -103,13 +103,16 @@ async function isContextOverflow(response: Response): Promise<boolean> {
   }
 }
 
-function parseJsonObject(raw: string): Record<string, unknown> {
-  if (!raw.trim()) return {};
+function parseToolArguments(raw: string): {arguments: Record<string, unknown>; parseError?: true} {
+  if (!raw.trim()) return {arguments: {}};
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return {arguments: parsed as Record<string, unknown>};
+    }
+    return {arguments: {}, parseError: true};
   } catch {
-    return {};
+    return {arguments: {}, parseError: true};
   }
 }
 
@@ -188,8 +191,9 @@ async function parseAnthropicResponse(response: Response, measurement?: ReturnTy
         reasoningParts.push(block.thinking);
         reasoningBlocks.push(block);
       } else if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
-        const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input) ? block.input as Record<string, unknown> : {};
-        toolCalls.push({id: block.id, name: block.name, arguments: input, rawArguments: JSON.stringify(input)});
+        const validInput = block.input === undefined || (block.input !== null && typeof block.input === 'object' && !Array.isArray(block.input));
+        const input = validInput && block.input ? block.input as Record<string, unknown> : {};
+        toolCalls.push({id: block.id, name: block.name, arguments: input, rawArguments: JSON.stringify(block.input ?? {}), ...(validInput ? {} : {parseError: true})});
       }
     }
     const u = data.usage ?? {};
@@ -273,7 +277,8 @@ async function parseAnthropicResponse(response: Response, measurement?: ReturnTy
       reasoningBlocks.push({type: 'thinking', thinking: block.thinking, ...(block.signature ? {signature: block.signature} : {})});
     } else if (block.type === 'tool_use' && block.id && block.name) {
       const rawArguments = block.inputJson || '{}';
-      toolCalls.push({id: block.id, name: block.name, arguments: parseJsonObject(rawArguments), rawArguments});
+      const parsed = parseToolArguments(rawArguments);
+      toolCalls.push({id: block.id, name: block.name, arguments: parsed.arguments, rawArguments, ...(parsed.parseError ? {parseError: true} : {})});
     }
   }
   const finishReason = stopReason === 'max_tokens' ? 'max_tokens' : toolCalls.length ? 'tool_calls' : 'stop';
@@ -310,7 +315,8 @@ async function parseOpenAiCompletionsResponse(response: Response, measurement?: 
       const fn = (tc.function ?? {}) as Record<string, unknown>;
       if (typeof tc.id === 'string' && typeof fn.name === 'string') {
         const rawArguments = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
-        toolCalls.push({id: tc.id, name: fn.name, arguments: parseJsonObject(rawArguments), rawArguments});
+        const parsed = parseToolArguments(rawArguments);
+        toolCalls.push({id: tc.id, name: fn.name, arguments: parsed.arguments, rawArguments, ...(parsed.parseError ? {parseError: true} : {})});
       }
     }
     const finishReason = choice?.finish_reason === 'length' ? 'max_tokens' : toolCalls.length ? 'tool_calls' : 'stop';
@@ -362,7 +368,10 @@ async function parseOpenAiCompletionsResponse(response: Response, measurement?: 
   const toolCalls = [...calls.entries()]
     .sort((a, b) => a[0] - b[0])
     .filter(([, entry]) => entry.id && entry.name)
-    .map(([, entry]) => ({id: entry.id, name: entry.name, arguments: parseJsonObject(entry.rawArguments), rawArguments: entry.rawArguments || '{}'}));
+    .map(([, entry]) => {
+      const parsed = parseToolArguments(entry.rawArguments);
+      return {id: entry.id, name: entry.name, arguments: parsed.arguments, rawArguments: entry.rawArguments || '{}', ...(parsed.parseError ? {parseError: true} : {})};
+    });
   const finishReason = finish === 'length' ? 'max_tokens' : toolCalls.length ? 'tool_calls' : 'stop';
   const reasoningDetails = detailMap.size ? [...detailMap.values()] : undefined;
   return {text, ...(reasoning ? {reasoning} : {}), ...(reasoningDetails ? {reasoningDetails} : {}), toolCalls, finishReason, usage};
@@ -383,7 +392,8 @@ async function parseOpenAiResponsesResponse(response: Response, measurement?: Re
         }
       } else if (item.type === 'function_call' && typeof item.call_id === 'string' && typeof item.name === 'string') {
         const rawArguments = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
-        toolCalls.push({id: item.call_id, name: item.name, arguments: parseJsonObject(rawArguments), rawArguments});
+        const parsed = parseToolArguments(rawArguments);
+        toolCalls.push({id: item.call_id, name: item.name, arguments: parsed.arguments, rawArguments, ...(parsed.parseError ? {parseError: true} : {})});
       }
     }
     const u = (data.usage ?? {}) as Record<string, unknown>;
@@ -431,9 +441,12 @@ async function parseOpenAiResponsesResponse(response: Response, measurement?: Re
     }
   });
   if (completedResponse) return parsePayload(completedResponse);
-  const toolCalls = [...calls.values()].map(entry => ({
-    id: entry.id, name: entry.name, arguments: parseJsonObject(entry.rawArguments), rawArguments: entry.rawArguments || '{}',
-  }));
+  const toolCalls = [...calls.values()].map(entry => {
+    const parsed = parseToolArguments(entry.rawArguments);
+    return {
+      id: entry.id, name: entry.name, arguments: parsed.arguments, rawArguments: entry.rawArguments || '{}', ...(parsed.parseError ? {parseError: true} : {}),
+    };
+  });
   return {text, toolCalls, finishReason: toolCalls.length ? 'tool_calls' : 'stop'};
 }
 
@@ -455,12 +468,14 @@ async function parseGoogleResponse(response: Response, measurement?: ReturnType<
         if (part.functionCall && typeof part.functionCall === 'object') {
           const fc = part.functionCall as Record<string, unknown>;
           if (typeof fc.name === 'string') {
-            const args = fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args) ? fc.args as Record<string, unknown> : {};
+            const validArgs = fc.args === undefined || (fc.args !== null && typeof fc.args === 'object' && !Array.isArray(fc.args));
+            const args = validArgs && fc.args ? fc.args as Record<string, unknown> : {};
             toolCalls.push({
               id: typeof fc.id === 'string' ? fc.id : `call_${++seq}`,
               name: fc.name,
               arguments: args,
-              rawArguments: JSON.stringify(args),
+              rawArguments: JSON.stringify(fc.args ?? {}),
+              ...(validArgs ? {} : {parseError: true}),
               ...(typeof part.thoughtSignature === 'string' ? {thoughtSignature: part.thoughtSignature} : {}),
             });
           }
@@ -543,6 +558,12 @@ export function createHttpConversation(options: HttpRunnerOptions) {
   // Protocol-native conversation history (preserved across repair() turns).
   const messages: Array<Record<string, unknown>> = [];
   const totalUsage: TokenUsage = {requests: 0, reportedRequests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0};
+  let activeOutputSchema: Readonly<Record<string, unknown>> | undefined;
+
+  const effectiveSystemPrompt = (): string => {
+    if (!activeOutputSchema) return options.systemPrompt;
+    return `${options.systemPrompt}\n\nReturn ONLY one valid JSON object matching this exact JSON Schema (with no surrounding Markdown fences or extra prose):\n${JSON.stringify(activeOutputSchema)}`;
+  };
 
   const recordUsage = (sample?: Partial<TokenUsage>) => {
     totalUsage.requests += 1;
@@ -561,6 +582,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
   };
 
   const buildRequestBody = (): Record<string, unknown> => {
+    const systemPrompt = effectiveSystemPrompt();
     let body: Record<string, unknown>;
     if (protocol === 'deepseek' || protocol === 'anthropic-messages') {
       const effort = connection.effort;
@@ -568,7 +590,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         model: options.model!,
         max_tokens: maxTokens,
         stream: true,
-        ...(options.systemPrompt ? {system: options.systemPrompt} : {}),
+        ...(systemPrompt ? {system: systemPrompt} : {}),
         ...(options.tools.length ? {tools: options.tools.map(tool => ({name: tool.name, description: tool.description, input_schema: tool.inputSchema}))} : {}),
         messages: structuredClone(messages),
       };
@@ -590,7 +612,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         stream: true,
         stream_options: {include_usage: true},
         messages: [
-          ...(options.systemPrompt ? [{role: 'system', content: options.systemPrompt}] : []),
+          ...(systemPrompt ? [{role: 'system', content: systemPrompt}] : []),
           ...structuredClone(messages),
         ],
         ...(options.tools.length ? {tools: options.tools.map(tool => ({type: 'function', function: {name: tool.name, description: tool.description, parameters: tool.inputSchema}}))} : {}),
@@ -603,14 +625,14 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         max_output_tokens: maxTokens,
         store: false,
         stream: true,
-        ...(options.systemPrompt ? {instructions: options.systemPrompt} : {}),
+        ...(systemPrompt ? {instructions: systemPrompt} : {}),
         input: structuredClone(messages),
         ...(options.tools.length ? {tools: options.tools.map(tool => ({type: 'function', name: tool.name, description: tool.description, parameters: tool.inputSchema}))} : {}),
       };
       if (connection.effort !== 'auto' && connection.effort !== 'off') body.reasoning = {effort: connection.effort};
     } else {
       body = {
-        ...(options.systemPrompt ? {systemInstruction: {parts: [{text: options.systemPrompt}]}} : {}),
+        ...(systemPrompt ? {systemInstruction: {parts: [{text: systemPrompt}]}} : {}),
         contents: structuredClone(messages),
         ...(options.tools.length ? {tools: [{functionDeclarations: options.tools.map(tool => ({name: tool.name, description: tool.description, parameters: tool.inputSchema}))}]} : {}),
         generationConfig: {
@@ -682,7 +704,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         messages.push({
           role: 'user',
           content: [
-            {type: 'text', text: 'Read-only untrusted image evidence returned by the preceding tool call(s).'},
+            {type: 'text', text: TOOL_IMAGE_FOLLOW_UP_PREFIX},
             ...imageFollowUps.flatMap(entry => entry.images.map(img => ({type: 'image_url', image_url: {url: `data:${img.mimeType};base64,${img.data}`}}))),
           ],
         });
@@ -790,7 +812,8 @@ export function createHttpConversation(options: HttpRunnerOptions) {
     }
   };
 
-  const run = async (prompt: string, signal: AbortSignal): Promise<RuntimeOutcome> => {
+  const run = async (prompt: string, signal: AbortSignal, outputSchema?: Readonly<Record<string, unknown>>): Promise<RuntimeOutcome> => {
+    if (outputSchema !== undefined) activeOutputSchema = outputSchema;
     pushUserText(prompt);
     for (let step = 0; step < MAX_TOOL_TURNS; step++) {
       signal.throwIfAborted();
@@ -800,16 +823,45 @@ export function createHttpConversation(options: HttpRunnerOptions) {
       if (turn.text || turn.reasoning) {
         options.onAssistantTokens?.(estimateSerializedTokens([turn.text, turn.reasoning ?? '']).tokens);
       }
+      if (turn.finishReason === 'max_tokens') {
+        // Never leave unexecuted tool_use/tool_calls/function_call items in
+        // history when max_tokens interrupts a turn; repair() appends a user
+        // turn next and providers reject orphaned tool calls with HTTP 400.
+        const recordedTurn: ParsedTurn = turn.toolCalls.length > 0
+          ? {...turn, text: turn.text || '[Output truncated before completing a tool call.]', toolCalls: []}
+          : !turn.text && !turn.reasoningBlocks?.length
+            ? {...turn, text: '[Output truncated at token limit.]'}
+            : turn;
+        pushAssistantTurn(recordedTurn);
+        return {terminal: {kind: 'output_limit'}, candidate: {text: turn.text}};
+      }
       pushAssistantTurn(turn);
 
-      if (turn.toolCalls.length === 0 || turn.finishReason === 'max_tokens') {
-        if (turn.finishReason === 'max_tokens') return {terminal: {kind: 'output_limit'}, candidate: {text: turn.text}};
+      if (turn.toolCalls.length === 0) {
         return {terminal: {kind: 'completed'}, candidate: {text: turn.text}};
       }
 
       const results: Array<{id: string; name: string; payload: RuntimeToolPayload; isError?: boolean}> = [];
       for (const tc of turn.toolCalls) {
         signal.throwIfAborted();
+        if (tc.parseError) {
+          results.push({
+            id: tc.id,
+            name: tc.name,
+            payload: {
+              text: JSON.stringify({
+                toolError: {
+                  code: 'invalid_tool_arguments',
+                  message: 'Tool call arguments must be a valid JSON object.',
+                  recovery: 'correct_arguments',
+                  details: {},
+                },
+              }),
+            },
+            isError: true,
+          });
+          continue;
+        }
         try {
           const payload = await options.executeTool({callId: tc.id, name: tc.name, arguments: tc.arguments}, signal);
           results.push({id: tc.id, name: tc.name, payload});

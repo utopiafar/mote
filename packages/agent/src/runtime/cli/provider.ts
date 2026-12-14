@@ -44,8 +44,10 @@ import {
   type RuntimeRunRequest,
 } from '../contracts.js';
 import type {ResolvedRunSelection, RuntimeProfileConfiguration} from '../profile.js';
+import {CONSERVATIVE_CONTEXT_WINDOW} from '../../models/provider-registry.js';
 import type {
   CliDriverErrorCode,
+  CliFinishReason,
   CliInvocationRequest,
   CliPartialUsage,
   CliRuntimeBinding,
@@ -55,7 +57,7 @@ import type {
 import {startEphemeralMcpToolBridge, type EphemeralMcpToolBridge} from './mcp-bridge.js';
 
 export const CLI_RUNTIME_ID_PREFIX = 'mote.runtime.cli.';
-export const CLI_CONSERVATIVE_CONTEXT_WINDOW = 131_072;
+export const CLI_CONSERVATIVE_CONTEXT_WINDOW = CONSERVATIVE_CONTEXT_WINDOW;
 export const cliRuntimeId = (instanceId: string) => `${CLI_RUNTIME_ID_PREFIX}${instanceId}`;
 
 const MAX_CLI_LINE_BYTES = 13 * 1024 * 1024;
@@ -172,8 +174,24 @@ function normalizeEvents(value: readonly CliStreamEvent[] | CliStreamEvent | und
   return Array.isArray(value) ? value : [value as CliStreamEvent];
 }
 
+function mergeAttemptUsage(base: TokenUsage | undefined, current: TokenUsage): TokenUsage {
+  if (!base) return current;
+  return {
+    requests: base.requests + current.requests,
+    reportedRequests: base.reportedRequests + current.reportedRequests,
+    inputTokens: base.inputTokens + current.inputTokens,
+    outputTokens: base.outputTokens + current.outputTokens,
+    totalTokens: base.totalTokens + current.totalTokens,
+    ...(base.cacheReadTokens !== undefined && current.cacheReadTokens !== undefined ? {cacheReadTokens: base.cacheReadTokens + current.cacheReadTokens} : {}),
+    ...(base.cacheWriteTokens !== undefined && current.cacheWriteTokens !== undefined ? {cacheWriteTokens: base.cacheWriteTokens + current.cacheWriteTokens} : {}),
+    ...(base.reasoningTokens !== undefined && current.reasoningTokens !== undefined ? {reasoningTokens: base.reasoningTokens + current.reasoningTokens} : {}),
+    ...(base.complete === false || current.complete === false ? {complete: false} : {}),
+  };
+}
+
 interface CliInvocationExecutionResult {
   readonly text: string;
+  readonly finishReason: CliFinishReason;
   readonly sessionId?: string;
 }
 
@@ -255,6 +273,7 @@ async function executeCliInvocation(options: {
       let stderrRaw = '';
       let lineBuffer = '';
       let candidateText = '';
+      let finishReason: CliFinishReason = 'stop';
       let sessionId: string | undefined;
       let streamError: Extract<CliStreamEvent, {type: 'error'}> | undefined;
 
@@ -312,6 +331,8 @@ async function executeCliInvocation(options: {
         } else if (event.type === 'usage') {
           const normalized = normalizeCliUsage(event.usage);
           if (normalized) options.onUsage?.(normalized);
+        } else if (event.type === 'finish') {
+          finishReason = event.reason;
         } else if (event.type === 'error') {
           streamError = event;
         }
@@ -319,10 +340,17 @@ async function executeCliInvocation(options: {
 
       const processLine = (line: string) => {
         if (!line.trim() || !options.driver.parseStdoutLine) return;
+        let parsed: readonly CliStreamEvent[] | CliStreamEvent | undefined;
         try {
-          for (const event of normalizeEvents(options.driver.parseStdoutLine(line))) applyEvent(event);
+          parsed = options.driver.parseStdoutLine(line);
         } catch {
           // Malformed diagnostic lines should not crash final fallback parsing.
+          return;
+        }
+        try {
+          for (const event of normalizeEvents(parsed)) applyEvent(event);
+        } catch (error) {
+          fail(error instanceof Error ? error : new AgentProviderError(undefined, errorDiagnostics(error)));
         }
       };
 
@@ -381,11 +409,20 @@ async function executeCliInvocation(options: {
       child.once('close', (exitCode, signal) => {
         if (settled) return;
         if (lineBuffer.trim()) processLine(lineBuffer);
+        if (settled) return;
         const final = options.driver.parseFinalOutput?.(stdoutRaw, stderrRaw, exitCode);
         if (final?.usage) {
           const normalized = normalizeCliUsage(final.usage);
-          if (normalized) options.onUsage?.(normalized);
+          if (normalized) {
+            try {
+              options.onUsage?.(normalized);
+            } catch (error) {
+              fail(error instanceof Error ? error : new AgentProviderError(undefined, errorDiagnostics(error)));
+              return;
+            }
+          }
         }
+        if (final?.finishReason) finishReason = final.finishReason;
         const effectiveError = final?.error ?? streamError;
         if (effectiveError) {
           fail(mapDriverError(effectiveError.code, options.model, effectiveError.retryAfterMs, {
@@ -410,7 +447,7 @@ async function executeCliInvocation(options: {
           ));
           return;
         }
-        succeed({text, ...(sessionId ? {sessionId} : {})});
+        succeed({text, finishReason, ...(sessionId ? {sessionId} : {})});
       });
 
       if (spec.stdin !== undefined) {
@@ -526,6 +563,7 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
         let lastPrompt = '';
         let lastCandidateText = '';
         let lastSessionId: string | undefined;
+        let completedUsage: TokenUsage | undefined;
         let runTempRoot: string | undefined;
         let runWorkspace: string | undefined;
         const preassignedSessionId = binding.driver.capabilities.resumeRepair ? randomUUID() : undefined;
@@ -631,6 +669,7 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
               ...(binding.signal ? [binding.signal] : []),
             ]);
             task = (async (): Promise<RuntimeOutcome> => {
+              let attemptUsage: TokenUsage | undefined;
               try {
                 const useResume = Boolean(isRepair && binding.driver.capabilities.resumeRepair && lastSessionId);
                 const initialSessionId = !isRepair && preassignedSessionId ? preassignedSessionId : undefined;
@@ -662,7 +701,10 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
                     signal: combinedSignal,
                     budget,
                     authorizeModelRequest: model.value.authorizeModelRequest,
-                    onUsage: usage => { if (active) host.emit({type: 'usage', usage}, active); },
+                    onUsage: usage => {
+                      attemptUsage = usage;
+                      if (active) host.emit({type: 'usage', usage: mergeAttemptUsage(completedUsage, usage)}, active);
+                    },
                     onProgress: progress => {
                       if (active) host.emit({type: 'progress', progress: {stage: 'model', ...(progress.message ? {message: progress.message} : {})}}, active);
                     },
@@ -682,7 +724,9 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
                   sessionIds.add(effectiveSessionId);
                   lastSessionId = effectiveSessionId;
                 }
-                return {terminal: {kind: 'completed'}, candidate: {text: execution.text}};
+                return execution.finishReason === 'output_limit'
+                  ? {terminal: {kind: 'output_limit'}, candidate: {text: execution.text}}
+                  : {terminal: {kind: 'completed'}, candidate: {text: execution.text}};
               } catch (error) {
                 if (cancellation || host.signal.aborted || binding.signal?.aborted) {
                   return {terminal: {kind: 'cancelled', cause: cancellation?.kind ?? cancellationCause(host.signal, 'cancelled')}};
@@ -700,6 +744,7 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
                 if (error instanceof ProviderFailure) throw error;
                 throw new AgentProviderError(undefined, errorDiagnostics(error));
               } finally {
+                if (attemptUsage) completedUsage = mergeAttemptUsage(completedUsage, attemptUsage);
                 active = undefined;
               }
             })();

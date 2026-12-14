@@ -48,6 +48,7 @@ function makeFakeDriver(scriptPath, extraCaps = {}) {
       if (obj.type === 'session') return {type: 'session', sessionId: obj.sessionId};
       if (obj.type === 'usage') return {type: 'usage', usage: obj.usage};
       if (obj.type === 'text') return {type: 'text', text: obj.text, mode: 'replace'};
+      if (obj.type === 'finish') return {type: 'finish', reason: obj.reason};
       if (obj.type === 'error') return {type: 'error', code: obj.code, retryAfterMs: obj.retryAfterMs};
       return undefined;
     },
@@ -639,4 +640,82 @@ test('cli-plugin stateless repair preserves full previous responses above 32 KB 
   assert.equal(answer.answer, 'Fixed large response.');
   const repairPrompt = readFileSync(seenRepairPrompt, 'utf8');
   assert.ok(repairPrompt.includes(tailMarker), 'stateless repair prompt must preserve tail beyond 32 KB');
+});
+
+test('cli-plugin detects output_limit finish reason and accumulates TokenUsage across repair attempts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-limit-usage-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const counterFile = join(dir, 'count.txt');
+  const seenRepairPrompt = join(dir, 'repair.txt');
+
+  const script = createFakeCliScript(dir, `
+    import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    const prompt = Buffer.concat(chunks).toString('utf8');
+    const count = existsSync(${JSON.stringify(counterFile)}) ? Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
+    writeFileSync(${JSON.stringify(counterFile)}, String(count + 1));
+    if (count === 0) {
+      console.log(JSON.stringify({type: 'usage', usage: {inputTokens: 400, outputTokens: 200, totalTokens: 600, requests: 1, reportedRequests: 1}}));
+      console.log(JSON.stringify({type: 'finish', reason: 'output_limit'}));
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Truncated valid-looking JSON', citationIds: []})}));
+    } else {
+      writeFileSync(${JSON.stringify(seenRepairPrompt)}, prompt);
+      console.log(JSON.stringify({type: 'usage', usage: {inputTokens: 150, outputTokens: 50, totalTokens: 200, requests: 1, reportedRequests: 1}}));
+      console.log(JSON.stringify({type: 'finish', reason: 'stop'}));
+      console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Shorter complete answer.', citationIds: []})}));
+    }
+  `);
+
+  const usages = [];
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-limit-usage',
+    model: 'efficient',
+    maxTokens: 2048,
+    cliRuntime: {instanceId: 'inst-limit-usage', packageId: 'test.fake.cli', driver: makeFakeDriver(script), configuration: {}},
+    agentTimeoutMs: 15_000,
+  });
+  t.after(() => agent.close());
+
+  const answer = await agent.query({question: 'Check output_limit and cumulative usage.', onUsage: u => usages.push(u)});
+  assert.equal(answer.answer, 'Shorter complete answer.');
+  assert.equal(readFileSync(counterFile, 'utf8'), '2');
+  assert.match(readFileSync(seenRepairPrompt, 'utf8'), /outputBudget.*2048/);
+  assert.equal(usages.length, 2);
+  assert.equal(usages[0].totalTokens, 600);
+  assert.equal(usages[1].totalTokens, 800, 'repair attempt usage must accumulate across attempts');
+  assert.equal(usages[1].requests, 2);
+});
+
+test('cli-plugin enforces pre-spawn context window without inflating unknown capacity above conservative default', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-cli-window-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const spawnMarker = join(dir, 'spawned.txt');
+  const script = createFakeCliScript(dir, `
+    import {writeFileSync} from 'node:fs';
+    writeFileSync(${JSON.stringify(spawnMarker)}, 'spawned');
+    console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Should not spawn.', citationIds: []})}));
+  `);
+
+  const agent = createAgent({
+    reader,
+    provider: 'cli-plugin',
+    protocol: 'cli-plugin',
+    pluginInstanceId: 'inst-window',
+    model: 'efficient',
+    contextWindow: 2000,
+    maxTokens: 1000,
+    cliRuntime: {instanceId: 'inst-window', packageId: 'test.fake.cli', driver: makeFakeDriver(script), configuration: {}},
+    agentTimeoutMs: 10_000,
+  });
+  t.after(() => agent.close());
+
+  await assert.rejects(
+    () => agent.query({question: 'Oversized prompt '.repeat(800)}),
+    error => error instanceof AgentProviderError && error.details.code === 'processing_limit' && error.diagnostic?.code === 'contextWindowExceeded',
+  );
+  assert.throws(() => readFileSync(spawnMarker, 'utf8'), 'oversized CLI prompt must fail before spawning child process');
 });

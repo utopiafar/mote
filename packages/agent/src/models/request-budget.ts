@@ -5,6 +5,17 @@ import {estimateHttpRequestTokens} from './image-budget.js';
 type Slot = {get():unknown; set(value:unknown):void};
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const omission='[Previously delivered tool result omitted from this request to fit the context window. Its contents are not included here; use the tool again if needed.]';
+export const TOOL_IMAGE_FOLLOW_UP_PREFIX = 'Read-only untrusted image evidence returned by the preceding tool call(s).';
+
+function isToolImageFollowUpMessage(row: Record<string, unknown>): boolean {
+  return (
+    row.role === 'user' &&
+    Array.isArray(row.content) &&
+    row.content.length >= 2 &&
+    Boolean(row.content[0] && typeof row.content[0] === 'object' && (row.content[0] as Record<string, unknown>).type === 'text' && (row.content[0] as Record<string, unknown>).text === TOOL_IMAGE_FOLLOW_UP_PREFIX) &&
+    row.content.some(part => Boolean(part && typeof part === 'object' && (part as Record<string, unknown>).type === 'image_url'))
+  );
+}
 
 /** Find actual provider result slots, without treating arbitrary evidence fields
  * as messages. Images are replaced only after their earlier request was sent. */
@@ -12,11 +23,24 @@ function resultSlots(value:unknown, slots:Slot[]=[]):Slot[]{
   if(Array.isArray(value)){for(const item of value)resultSlots(item,slots);return slots;}
   if(!value||typeof value!=='object')return slots;
   const row=value as Record<string,unknown>;
+  if(isToolImageFollowUpMessage(row)){
+    slots.push({get:()=>row.content,set:item=>{row.content=typeof item==='string'?item:omission;}});
+    return slots;
+  }
   const key=row.role==='tool'?'content':row.type==='function_call_output'?'output':row.type==='tool_result'?'content':undefined;
   if(key&&row[key]!==undefined){slots.push({get:()=>row[key],set:item=>{row[key]=item;}});return slots;}
   if(row.functionResponse&&typeof row.functionResponse==='object'){
     const response=row.functionResponse as Record<string,unknown>;
-    if(response.response!==undefined)slots.push({get:()=>response.response,set:item=>{response.response=item;}});
+    if(response.response!==undefined){
+      slots.push({
+        get:()=>response.parts!==undefined?{response:response.response,parts:response.parts}:response.response,
+        set:item=>{
+          response.response=item&&typeof item==='object'&&!Array.isArray(item)?item:{budgetCoverage:omission};
+          if(response.parts!==undefined)delete response.parts;
+        },
+      });
+      return slots;
+    }
   }
   for(const item of Object.values(row))resultSlots(item,slots);
   return slots;
@@ -60,7 +84,9 @@ export function createRequestBudget(window:number,output:number,protocol?:ModelP
     }
     for(const slot of resultSlots(body)){
       if(measure(body)<=target)break;
-      const old=slot.get();if(old===omission||!delivered.has(fingerprint(old)))continue;
+      const old=slot.get();
+      const alreadyOmitted=old===omission||(Boolean(old&&typeof old==='object'&&!Array.isArray(old)&&(old as Record<string,unknown>).budgetCoverage===omission));
+      if(alreadyOmitted||!delivered.has(fingerprint(old)))continue;
       // Google expects an object for function responses, other protocols accept text.
       slot.set(old&&typeof old==='object'&&!Array.isArray(old)?{budgetCoverage:omission}:omission);
     }
