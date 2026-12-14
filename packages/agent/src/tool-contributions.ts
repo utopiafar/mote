@@ -65,7 +65,7 @@ export const CAPABILITY_TOOLS:[string,string,Record<string,Record<string,unknown
 
 export function contextToolDefinitions(input:QueryInput):Definition[]{
   const snapshot=contextToolSnapshot(input),registered=definitionsFor(input,snapshot);
-  if(input.hostContextToolMode==='all-native'||input.evidenceIds!==undefined||input.hostRetrieval==='none'||input.skill==='working-memory')return registered;
+  if(input.hostContextToolMode!=='catalog'||input.evidenceIds!==undefined||input.hostRetrieval==='none'||input.skill==='working-memory')return registered;
   const native=new Set(snapshot.entries.filter(entry=>entry.exposure==='native').map(entry=>entry.name));
   return [...registered.filter(([name])=>native.has(name)||name.startsWith('delegation_')),...CAPABILITY_TOOLS];
 }

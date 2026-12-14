@@ -58,7 +58,7 @@ export function systemInstructions(input:QueryInput,evidence:ContextRecord[]=[])
  }
  // Open archive sessions may retrieve any source later. Unknown source protocols
  // retain every rule rather than assuming the missing metadata means absence.
- if(input.evidenceIds===undefined||!evidence.length)return withOwnerInstructions(input.hostContextToolMode==='all-native'?full.replace('use capability_discover then capability_execute with its exact registered name/version and schema','invoke the supplied typed native capability directly'):full);
+ if(input.evidenceIds===undefined||!evidence.length)return withOwnerInstructions(input.hostContextToolMode==='catalog'?full.replace('Use the supplied read-only native tools directly (search, read, images, activity, media timing, source history, devices, file chunks, context indexes). No RPC, network, shell or writes are available','Use native search/read/image tools directly; for special capabilities (activity, media timing, source history, devices, file chunks, context indexes), use capability_discover then capability_execute with exact name/version/schema. The catalog authorizes no RPC, network, shell or writes'):full);
  if(hasUnknownSourceProtocol(evidence))return withOwnerInstructions(full);
  return withOwnerInstructions(boundedSourceInstructions(evidence));
 }

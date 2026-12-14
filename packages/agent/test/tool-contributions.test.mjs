@@ -11,7 +11,8 @@ test('explicit pack selection feeds both runtime schemas before pinning and cann
  const registry=contributionHost();registry.register({...tool('selected_context',()=>({})),exposure:'native'});
  const input={question:'Generated explicit selection',toolContributions:registry.snapshot()},snapshot=contextToolSnapshot(input);
  assert.deepEqual(snapshot.entries.map(entry=>entry.name),['selected_context']);
- assert.deepEqual(contextToolDefinitions(input).map(([name])=>name),['selected_context','capability_discover','capability_execute']);
+ assert.deepEqual(contextToolDefinitions(input).map(([name])=>name),['selected_context']);
+ assert.deepEqual(contextToolDefinitions({...input,hostContextToolMode:'catalog'}).map(([name])=>name),['selected_context','capability_discover','capability_execute']);
  const [dsh]=toRuntimeToolDefinitions(snapshot),[codex]=toCodexTools(snapshot);assert.equal(dsh.name,'selected_context');assert.equal(codex.name,dsh.name);assert.deepEqual(codex.inputSchema,dsh.inputSchema);
  const pinned=pinContextTools(input,base);try{assert.deepEqual(contextToolSnapshot(pinned).toJSON(),snapshot.toJSON());}finally{releaseContextTools(pinned);}
 });

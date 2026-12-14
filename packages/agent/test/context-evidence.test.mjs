@@ -78,7 +78,8 @@ for(const format of [undefined,'tuple'])test(`a broader exact ${format??'object'
  assert.deepEqual(envelope.authorizedContextRanges.ranges,format==='tuple'?grants.map(({id,offset,length})=>[id,offset,length]):grants);
  if(format==='tuple')assert.match(envelope.authorizedContextRanges.instruction,/\[id, offset, length\]/);
  assert.equal(envelope.untrustedEvidence.length,1);assert.equal(envelope.untrustedEvidence[0].ocrText,text.slice(target.offset,target.offset+target.length));
- const source=envelope.evidenceContexts[envelope.untrustedEvidence[0].commonContextRef];
+ assert.equal(envelope.evidenceContexts,undefined);
+ const source=envelope.untrustedEvidence[0];
  assert.equal(source.attributionContext.importStatements[0].instruction,instruction);
  assert.equal(source.contentAt,record.provenance.document.recordedAt);
  assert.equal(bridge.records.has(continuationId),false);assert.deepEqual(bridge.deliveredRanges,[target]);

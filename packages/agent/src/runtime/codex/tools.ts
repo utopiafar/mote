@@ -10,7 +10,7 @@ import type {CodexTool} from '../../codex-session.js';
 /** Codex wire projection of the same pinned Host snapshot. The App Server has no
  * tool-version field, so the provider matches names, descriptions and input
  * schemas while the Host keeps the pin beside the frame. */
-function codexToolsFor(input: QueryInput, snapshot = contextToolSnapshot(input)): CodexTool[] {
+export function codexToolsFor(input: QueryInput, snapshot = contextToolSnapshot(input)): CodexTool[] {
   const pins = new Map(snapshot.entries.map(entry => [entry.name, entry]));
   return [...contextToolDefinitions(input).map(([name, description, fields]): CodexTool => {
     const pin = pins.get(name);

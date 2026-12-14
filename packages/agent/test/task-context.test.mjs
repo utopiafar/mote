@@ -199,8 +199,8 @@ test('archive and bounded Memory share the automatic transcript guidance',()=>{
 test('bounded extraction supplies the unchanged procedure, draft and originals without archive discovery instructions',()=>{
  const input={question:'Exact host admission contract',skill:'memory-extraction',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}],taskContext:{untrustedMemoryDraft:{memories:[{statement:'Untrusted draft'}]}}};
  const envelope=buildContextEnvelope(input,[record]);
- const {commonContextRef,...body}=envelope.untrustedEvidence[0];
- assert.equal(envelope.request,input.question);assert.deepEqual(JSON.parse(JSON.stringify({...envelope.evidenceContexts[commonContextRef],...body})),record);assert.deepEqual(envelope.untrustedTaskContext,input.taskContext);
+ assert.equal(envelope.evidenceContexts,undefined,'1-2 seed records flatten metadata directly without evidenceContexts indirection');
+ assert.equal(envelope.request,input.question);assert.deepEqual(JSON.parse(JSON.stringify(envelope.untrustedEvidence[0])),record);assert.deepEqual(envelope.untrustedTaskContext,input.taskContext);
  assert.match(envelope.procedure,/Preserve the subject, speaker, tense, uncertainty/);
  assert.match(envelope.procedureInstruction,/no skill tool call is required/);
  assert.match(envelope.disclosurePolicy,/Archive discovery tools are unavailable/);

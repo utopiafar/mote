@@ -10,7 +10,7 @@ import {createServer} from 'node:http';
 import {zstdDecompressSync} from 'node:zlib';
 import {createAgent,AgentProviderError,AgentTimeoutError,defineToolDescriptor} from '../dist/index.js';
 import {CodexSession} from '../dist/codex-session.js';
-import {codexContextTools} from '../dist/runtime/codex/tools.js';
+import {codexContextTools,codexToolsFor} from '../dist/runtime/codex/tools.js';
 import {createImportAgent} from '../dist/import-agent.js';
 
 const savedEnvironment=new WeakMap();
@@ -56,7 +56,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  else if(m.method==='thread/start'){
   if(m.params.ephemeral!==true||m.params.approvalPolicy!=='never')process.exit(2);
   if(mode.startsWith('import')){if(m.params.dynamicTools.length||m.params.sandbox!=='workspace-write')process.exit(2);}
-  else if(m.params.environments.length||m.params.dynamicTools.some(t=>!${JSON.stringify(codexContextTools.map(t=>t.name))}.includes(t.name)))process.exit(2);
+  else if(m.params.environments.length||m.params.dynamicTools.some(t=>!${JSON.stringify([...new Set([...codexContextTools.map(t=>t.name),...codexToolsFor({question:'',hostContextToolMode:'catalog'}).map(t=>t.name)])])}.includes(t.name)))process.exit(2);
   const tierResponses={'tier-mismatch':null,'tier-priority':'priority','tier-default':'default','tier-unknown':'ultrafast'};
   send({id:m.id,result:{thread:{id:'thread-fixture',model:mode==='thread-model-mismatch'?'substituted':null},...(mode==='model-missing'?{}:{model:mode==='model-mismatch'?'substituted':m.params.model}),serviceTier:Object.hasOwn(tierResponses,mode)?tierResponses[mode]:m.params.serviceTier,approvalPolicy:'never',sandbox:{type:mode.startsWith('import')?'workspaceWrite':'readOnly'}}});
  }else if(m.method==='turn/start'){
@@ -491,7 +491,7 @@ test('Codex discovers a pinned capability, rejects malformed arguments and dispa
  await fake(t,'contribution');let calls=0;
  const descriptor=defineToolDescriptor({apiVersion:'1',kind:'metadata',exposure:'catalog',requires:[],name:'fixture_context',version:'generated-1',description:'Generated read-only metadata',fields:{count:{type:'integer',required:true}},parse:args=>args,execute:()=>{calls++;return {source:'untrusted_personal_context',data:{fixture:'generated'}};}});
  const lifecycle={signal:new AbortController().signal,assertCurrent(){}};
- const agent=createAgent({reader:{...reader,contextTools:()=>[{descriptors:[descriptor],lifecycle}]},protocol:'codex-app-server',model:'fixture',agentTimeoutMs:5000});t.after(()=>agent.close());
+ const agent=createAgent({reader:{...reader,contextTools:()=>[{descriptors:[descriptor],lifecycle}]},protocol:'codex-app-server',model:'fixture',contextToolMode:'catalog',agentTimeoutMs:5000});t.after(()=>agent.close());
  const answer=await agent.query({question:'Read generated metadata'});assert.equal(calls,1);assert.deepEqual(answer.trace.map(row=>row.tool),['capability_discover','fixture_context']);assert.deepEqual(answer.citations,[]);
 });
 
