@@ -88,15 +88,22 @@ export class BatchProcessing {
    * item's subset only when it belongs to the same operation. */
   private readAuthority(parent:TaskRecord){
     let checked:ReadonlySet<string>|undefined;
+    let verifiedCurrent:ReadonlySet<string>|undefined;
     return {
       parent:(ids:readonly string[])=>{
         if(this.product?.assertDependencies?.(parent.id,ids))checked=new Set(ids);
-        else this.assertCurrent(ids);
+        else{this.assertCurrent(ids);checked=new Set(ids);verifiedCurrent=checked;}
       },
       item:(item:TaskRecord):AssertTaskCurrent=>ids=>{
         const scope=checked;
-        if(item.operationId!==parent.operationId||!scope||ids.some(id=>!scope.has(id)))this.current(item.id)(ids);
+        if(item.operationId!==parent.operationId||!scope||ids.some(id=>!scope.has(id))){
+          if(!this.product?.assertDependencies?.(item.id,ids)){
+            this.assertCurrent(ids);
+            verifiedCurrent=verifiedCurrent?new Set([...verifiedCurrent,...ids]):new Set(ids);
+          }
+        }
       },
+      verifiedCurrent:()=>verifiedCurrent,
     };
   }
   private frozen(input:BatchQuery):FrozenQuery{
@@ -112,14 +119,14 @@ export class BatchProcessing {
     return {question:input.question,evidenceIds:ids,processingEvidence:Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)])),
       ...(input.taskContext?{taskContext:JSON.parse(context)}:{}),...(sourceContexts.length?{contextSourceContextDependencies:sourceContexts}:{})};
   }
-  private pins(input:FrozenQuery){
+  private pins(input:FrozenQuery,verifiedCurrent?:ReadonlySet<string>){
     // Check currentness and fingerprints against one fresh canonical batch.
     // Per-ID currentness rereads the shared Material/recording context for every
     // segment, making one admission block HTTP even when the model is disabled.
     const records=this.evidence.readCurrentEvidence(input.evidenceIds);
     if(records.length!==input.evidenceIds.length||records.some(record=>input.processingEvidence[record.id]!==memoryEvidenceFingerprint(record)))
       throw new StoreError('Batch evidence changed',409);
-    this.assertCurrent(input.evidenceIds);
+    if(!verifiedCurrent||input.evidenceIds.some(id=>!verifiedCurrent.has(id)))this.assertCurrent(input.evidenceIds);
   }
   private itemInput(step:ExecutionStep,item:TaskRecord,assertCurrent:AssertTaskCurrent):FrozenQuery{
     const input=this.tasks.input<FrozenQuery>(item.id,item.revision,assertCurrent);
@@ -143,7 +150,7 @@ export class BatchProcessing {
       this.tasks.evidenceDependencies(parent.id,parent.revision,authority.parent);
       if(input.itemId){
         const item=this.tasks.get(input.itemId);if(item.state!=='waiting'&&item.state!=='running')return false;
-        this.pins(this.itemInput(step,item,authority.item(item)));
+        this.pins(this.itemInput(step,item,authority.item(item)),authority.verifiedCurrent());
       }
       return this.product?.valid(step)??true;
     });}catch{return false;}

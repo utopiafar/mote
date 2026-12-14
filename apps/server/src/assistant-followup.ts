@@ -1167,9 +1167,12 @@ export class AssistantFollowup {
    const viewMeta=verified.views.map(view=>{
     const productIds=view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;});
     const ownIds=new Set(taskEvidenceIds(this.store,deps(view.disclosureDependencies.ids)));
+    const anchors=(this.store.db.prepare('SELECT id FROM material_evidence WHERE material_id=? AND revision=? ORDER BY id').all(view.material.id,view.material.revision) as {id:string}[]).map(row=>row.id);
+    const anchorSet=new Set(anchors),firstAnchorId=anchors[0];
+    const nonAnchorDisclosureIds=view.disclosureDependencies.ids.filter(id=>!anchorSet.has(id));
     const observations=snapshot.observations.filter(observation=>ownIds.has(observation.current.captureId));
     const codingRequestIds=snapshot.codingRequests?.find(entry=>entry.materialId===view.material.id)?.requests.map(request=>request.id)??[];
-    return {view,ownIds,productIds,observations,codingRequestIds};
+    return {view,ownIds,anchorSet,firstAnchorId,nonAnchorDisclosureIds,productIds,observations,codingRequestIds};
    });
    const cardById=new Map(verified.cards.map(card=>[card.id,card]));
    const commitmentById=new Map(verified.commitments.map(item=>[item.id,item]));
@@ -1182,7 +1185,12 @@ export class AssistantFollowup {
     for(const meta of viewMeta){
      const matches=includeAll||[...expandedSeeds].some(id=>meta.ownIds.has(id))||lineageInput.evidenceIds.some(id=>meta.codingRequestIds.includes(id));
      if(!matches)continue;
-     for(const id of meta.view.disclosureDependencies.ids)raw.add(id);
+     // Always bind non-anchor disclosure dependencies (capture members, source
+     // originals) plus either the cited Material anchors or a single pin anchor
+     // for this Material revision, avoiding O(chunks) snowball bloat on large
+     // multi-chunk files/recordings while preserving revision & deletion checks.
+     for(const id of meta.nonAnchorDisclosureIds)raw.add(id);
+     if(meta.firstAnchorId&&![...raw].some(id=>meta.anchorSet.has(id)))raw.add(meta.firstAnchorId);
      for(const id of meta.productIds)raw.add(id);
      for(const observation of meta.observations)for(const id of observation.disclosureDependencies.ids)raw.add(id);
      for(const id of meta.codingRequestIds)if(expandedSeeds.has(id)||lineageInput.evidenceIds.includes(id))raw.add(id);

@@ -89,7 +89,11 @@ type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContext
 type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[]};
 type ReviewEvidence={
  current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>;
- checks?:{groups:Map<string,boolean>;referenceSources:Set<string>;contentSources:Set<string>};
+ checks?:{
+  groups:Map<string,boolean>;referenceSources:Set<string>;contentSources:Set<string>;
+  withdrawnIds:Map<string,boolean>;memoryIds:Map<string,{present:boolean;unpublished:boolean}>;
+  allowedDirectCurrent:Map<string,boolean>;allowedDirectHistorical:Map<string,boolean>;
+ };
 };
 type FeedbackRow={seq:number;version:string;action:Exclude<AssistantCardFeedback['action'],'read'>;stale:number;private_json:string|null;created_at:string};
 type NotificationCandidate={id:string;revision:number;title:string;reason:string;state:CardRow['state'];readAt:string|null;
@@ -160,10 +164,52 @@ export class AssistantCards {
     }
    }
   }
-  if(this.reader.hasWithdrawnMemory(ids))return false;
-  if(!this.reader.contextDependenciesAllowed(ids,undefined,historical))return false;
-  if(!historical&&this.store.db.prepare(`SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?))
-   AND (coalesce(json_extract(json,'$.status'),'')!='published' OR json_extract(json,'$.supersededBy') IS NOT NULL) LIMIT 1`).get(JSON.stringify(ids)))return false;
+  if(review?.checks){
+   const checks=review.checks;
+   const unknownWithdrawn=ids.filter(id=>!checks.withdrawnIds.has(id));
+   if(unknownWithdrawn.length){
+    if(this.reader.hasWithdrawnMemory(unknownWithdrawn)){
+     if(unknownWithdrawn.length===1)checks.withdrawnIds.set(unknownWithdrawn[0]!,true);
+     return false;
+    }
+    for(const id of unknownWithdrawn)checks.withdrawnIds.set(id,false);
+   }else if(ids.some(id=>checks.withdrawnIds.get(id))){return false;}
+   const unknownMem=ids.filter(id=>!checks.memoryIds.has(id));
+   if(unknownMem.length){
+    for(const id of unknownMem)checks.memoryIds.set(id,{present:false,unpublished:false});
+    for(const row of this.store.db.prepare(`SELECT id,coalesce(json_extract(json,'$.status'),'')!='published' OR json_extract(json,'$.supersededBy') IS NOT NULL AS unpub FROM memories WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(unknownMem)) as {id:string;unpub:number}[]){
+     checks.memoryIds.set(row.id,{present:true,unpublished:Boolean(row.unpub)});
+    }
+   }
+   let hasMemory=false;
+   for(const id of ids){
+    const info=checks.memoryIds.get(id);
+    if(info?.present){hasMemory=true;if(!historical&&info.unpublished)return false;}
+   }
+   if(hasMemory){
+    if(!this.reader.contextDependenciesAllowed(ids,undefined,historical))return false;
+   }else{
+    const allowedMap=historical?checks.allowedDirectHistorical:checks.allowedDirectCurrent;
+    const unknownAllowed:string[]=[];
+    for(const id of ids){
+     const cached=allowedMap.get(id);
+     if(cached===false)return false;
+     if(cached===undefined)unknownAllowed.push(id);
+    }
+    if(unknownAllowed.length){
+     if(!this.reader.contextDependenciesAllowed(unknownAllowed,undefined,historical)){
+      if(unknownAllowed.length===1)allowedMap.set(unknownAllowed[0]!,false);
+      return false;
+     }
+     for(const id of unknownAllowed)allowedMap.set(id,true);
+    }
+   }
+  }else{
+   if(this.reader.hasWithdrawnMemory(ids))return false;
+   if(!this.reader.contextDependenciesAllowed(ids,undefined,historical))return false;
+   if(!historical&&this.store.db.prepare(`SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?))
+    AND (coalesce(json_extract(json,'$.status'),'')!='published' OR json_extract(json,'$.supersededBy') IS NOT NULL) LIMIT 1`).get(JSON.stringify(ids)))return false;
+  }
   const records=this.readEvidence(ids,historical,review);
   if(!records)return false;
   const scoped=scope.kind==='selection'||scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined||scope.evidenceIds!==undefined;
@@ -336,7 +382,7 @@ export class AssistantCards {
    }else if(expectedRevision!==undefined)throw new StoreError('Assistant card not found',404);
    if(input.activity&&(input.kind!=='activity'||!input.evidence.length||input.reminderReason||input.activity.kind==='detail'&&!existing))
     throw new StoreError('Activity progress needs an existing item or supporting milestone evidence',409);
-   const ids=taskEvidenceIds(this.store,dependencies),sourceIds=[...new Set(pins.map(pin=>pin.sourceId))];this.assertValid(ids,scope,sourceIds,historical);assertSourceContextDependencies(this.reader.sources.contexts,pins);
+   const ids=taskEvidenceIds(this.store,dependencies),sourceIds=[...new Set(pins.map(pin=>pin.sourceId))];
    assertPublicationCurrent(assertCurrent,ids);this.assertValid(ids,scope,sourceIds,historical);assertSourceContextDependencies(this.reader.sources.contexts,pins);
    if(existing)this.expect(this.row(input.id),expectedRevision!);
    if(existing&&input.activity&&this.activityProofsRecorded(input.id,input.evidence,scope))return this.view(existing,scope,current);
@@ -379,7 +425,7 @@ export class AssistantCards {
   return label?label.slice(0,80):undefined;
  }
  private reviewEvidence(scope:QueryScope):ReviewEvidence{
-  return {current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set()},
+  return {current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set(),withdrawnIds:new Map(),memoryIds:new Map(),allowedDirectCurrent:new Map(),allowedDirectHistorical:new Map()},
    selection:scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}))};
  }
  openRecordingItems(scope:QueryScope,limit:number):Array<GoalRecordingItem&{matterId:string|null}>{
@@ -715,7 +761,7 @@ export class AssistantCards {
   return this.transaction(()=>{
    // Cards and earlier feedback often share originals. Keep their canonical
    // reads within this transaction and scope, with separate historical reads.
-   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set()}};
+   const evidence:ReviewEvidence={current:new Map(),historical:new Map(),checks:{groups:new Map(),referenceSources:new Set(),contentSources:new Set(),withdrawnIds:new Map(),memoryIds:new Map(),allowedDirectCurrent:new Map(),allowedDirectHistorical:new Map()}};
    const items:(ReturnType<AssistantCards['cardContent']>&{disclosureDependencies:{version:1;complete:true;ids:string[]};sourceContextDependencies:SourceContextDeclaration[]})[]=[];let before=Number.MAX_SAFE_INTEGER;
    const result=(hasMore:boolean)=>({items:limit===undefined?items:items.slice(0,limit),hasMore,
     disclosureDependencies:{version:1 as const,complete:true as const,ids:[...new Set(items.flatMap(card=>card.disclosureDependencies.ids))].sort()},

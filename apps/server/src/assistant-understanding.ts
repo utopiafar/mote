@@ -147,11 +147,11 @@ export class AssistantUnderstandingReader {
   }
   private candidates(material:MaterialRecord,members:string[]){
     return this.store.db.prepare(`WITH RECURSIVE related(id) AS (
-      SELECT a.id FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id') IN (SELECT value FROM json_each(?))
-      UNION SELECT a.id FROM item_artifacts a,json_each(a.metadata_json,'$._materialDeps') m WHERE a.kind='ctx_artifact' AND json_extract(m.value,'$.materialId')=? AND json_extract(m.value,'$.revision')=?
-      UNION SELECT a.id FROM item_artifacts a,json_each(a.metadata_json,'$.parents') p JOIN related r ON json_extract(p.value,'$.id')=r.id WHERE a.kind='ctx_artifact'
-    ) SELECT a.id,a.revision FROM item_artifacts a JOIN related r ON r.id=a.id
-      WHERE a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`).all(JSON.stringify(members),material.id,material.revision) as {id:string;revision:string}[];
+      SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
+      UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=? AND e.target_revision=?
+      UNION SELECT e.artifact_id FROM ctx_artifact_edges e JOIN related r ON e.target_id=r.id WHERE e.edge_kind='parent'
+    ) SELECT a.id,a.revision FROM related r JOIN item_artifacts a ON a.id=r.id
+      WHERE +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`).all(JSON.stringify(members),material.id,material.revision) as {id:string;revision:string}[];
   }
   private originalAllowed(context:ReturnType<AssistantUnderstandingReader['material']>,id:string){
     if(!context.anchors.includes(id))return true;

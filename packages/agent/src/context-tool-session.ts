@@ -250,18 +250,29 @@ export async function createContextToolSession(
       }
     }
     if(ids.length>originalReadBatchSize)bounds.assertContextAuthority?.();
-    for(const id of ids){
-      const record=permitted.get(id);
+    const needsTimeScope=Boolean(scope.after||scope.before);
+    for(let i=0;i<ids.length;i++){
+      if(i&&i%originalReadBatchSize===0){await yieldTurn();bounds.signal?.throwIfAborted();}
+      const id=ids[i]!,record=permitted.get(id);
       if(!record){if(seeds.has(id))throw hostError('Extraction evidence is missing');continue;}
-      const document=documentSchema.safeParse((record.provenance as Record<string,unknown>|undefined)?.document);
-      const at=sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
-      if((scope.deviceId&&record.deviceId!==scope.deviceId)||(scope.after&&Date.parse(at)<Date.parse(scope.after))||(scope.before&&Date.parse(at)>=Date.parse(scope.before)))throw hostError('Extraction evidence is outside the selected scope');
+      if(scope.deviceId&&record.deviceId!==scope.deviceId)throw hostError('Extraction evidence is outside the selected scope');
+      if(needsTimeScope){
+        const document=documentSchema.safeParse((record.provenance as Record<string,unknown>|undefined)?.document);
+        const at=sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
+        if((scope.after&&Date.parse(at)<Date.parse(scope.after))||(scope.before&&Date.parse(at)>=Date.parse(scope.before)))throw hostError('Extraction evidence is outside the selected scope');
+      }
       if(seeds.has(id)&&!rangeIds.has(id))throw hostError('Every extraction evidence ID requires a delivered range');
     }
-    for(const r of ranges){const text=permitted.get(r.id)!.ocrText;
+    for(let i=0;i<ranges.length;i++){
+      if(i&&i%originalReadBatchSize===0){await yieldTurn();bounds.signal?.throwIfAborted();}
+      const r=ranges[i]!,text=permitted.get(r.id)!.ocrText;
       if(bounds.evidenceRanges&&(r.offset+r.length>text.length||splitsPair(text,r.offset)||splitsPair(text,r.offset+r.length)))throw hostError('Extraction range must stay inside original text and UTF-16 boundaries');
     }
-    for(const r of readRanges){const text=permitted.get(r.id)?.ocrText;if(text!==undefined&&(r.offset+r.length>text.length||splitsPair(text,r.offset)||splitsPair(text,r.offset+r.length)))throw hostError('Context read range must stay inside original text and UTF-16 boundaries');}
+    for(let i=0;i<readRanges.length;i++){
+      if(i&&i%originalReadBatchSize===0){await yieldTurn();bounds.signal?.throwIfAborted();}
+      const r=readRanges[i]!,text=permitted.get(r.id)?.ocrText;
+      if(text!==undefined&&(r.offset+r.length>text.length||splitsPair(text,r.offset)||splitsPair(text,r.offset+r.length)))throw hostError('Context read range must stay inside original text and UTF-16 boundaries');
+    }
   }
   const seedEvidence=ranges.flatMap(r=>{const record=permitted.get(r.id);return record?[project(record,r.offset,r.length,bounds.timeZone)]:[];});
   const evidenceAnchors=bounds.evidenceAnchors&&seedEvidence.length?buildEvidenceAnchors(seedEvidence).anchors:undefined;
