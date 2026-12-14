@@ -215,6 +215,8 @@ async function executeCliInvocation(options: {
   readonly authorizeModelRequest?: () => void | Promise<void>;
   readonly onUsage?: (usage: TokenUsage) => void;
   readonly onProgress?: (progress: {message?: string; phase?: string}) => void;
+  readonly onTextDelta?: (delta: string) => void;
+  readonly onTextReset?: () => void;
   readonly onSession?: (sessionId: string) => void;
   readonly hostFailure?: Promise<never>;
 }): Promise<CliInvocationExecutionResult> {
@@ -329,7 +331,19 @@ async function executeCliInvocation(options: {
         } else if (event.type === 'progress') {
           options.onProgress?.({message: event.message, phase: event.phase});
         } else if (event.type === 'text') {
-          candidateText = event.mode === 'append' ? candidateText + event.text : event.text;
+          if (event.mode === 'append') {
+            candidateText += event.text;
+            if (event.text) options.onTextDelta?.(event.text);
+          } else {
+            const delta = candidateText && event.text.startsWith(candidateText) ? event.text.slice(candidateText.length) : undefined;
+            candidateText = event.text;
+            if (delta !== undefined) {
+              if (delta) options.onTextDelta?.(delta);
+            } else {
+              options.onTextReset?.();
+              if (event.text) options.onTextDelta?.(event.text);
+            }
+          }
         } else if (event.type === 'usage') {
           const normalized = normalizeCliUsage(event.usage);
           if (normalized) options.onUsage?.(normalized);
@@ -684,6 +698,9 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
                 const effectivePrompt = isRepair && !useResume
                   ? buildStatelessRepairPrompt(lastPrompt, previousCandidate, request.prompt)
                   : request.prompt;
+                if (isRepair && active) {
+                  try { host.emit({type: 'text.reset'}, active); } catch { /* settled attempt */ }
+                }
                 if (!isRepair) lastPrompt = request.prompt;
 
                 const execution = await host.runModel(request.attempt, () => {
@@ -711,6 +728,12 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
                     },
                     onProgress: progress => {
                       if (active) host.emit({type: 'progress', progress: {stage: 'model', ...(progress.message ? {message: progress.message} : {})}}, active);
+                    },
+                    onTextDelta: delta => {
+                      if (active && delta) host.emit({type: 'text.delta', delta}, active);
+                    },
+                    onTextReset: () => {
+                      if (active) host.emit({type: 'text.reset'}, active);
                     },
                     onSession: sid => { sessionIds.add(sid); },
                     hostFailure,

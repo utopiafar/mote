@@ -19,6 +19,7 @@ final class ConversationModel {
         var runs: () async throws -> [QueryRun]
         var startRun: (QueryRunAdmission) async throws -> QueryRun
         var pollRun: (UUID) async throws -> QueryRun
+        var streamRun: ((UUID) -> AsyncThrowingStream<QueryRunStreamEvent, Error>)? = nil
         var cancelRun: (UUID) async throws -> QueryRun
         var materialTitle: (String) async -> String?
         var referenceAvailable: (UUID, UUID) async throws -> Bool
@@ -31,6 +32,7 @@ final class ConversationModel {
     private(set) var session = ConversationSession()
     private(set) var scopeTitle: String?
     private(set) var latestEventMessage: String?
+    private(set) var streamedAnswer: String?
     #if DEBUG
     /// Preview hook: the streamed partial answer shown while a run resolves.
     var previewPartialAnswer: String?
@@ -45,6 +47,7 @@ final class ConversationModel {
     private let onOpenOriginal: (ConversationCitationTarget) -> Void
     private var generation = 0
     private var pollTask: Task<Void, Never>?
+    private var streamTask: Task<Void, Never>?
 
     init(conversationId: String?, scope: OriginalAskScope?,
          transport: Transport, pollIntervalNs: UInt64 = 1_000_000_000,
@@ -74,6 +77,12 @@ final class ConversationModel {
             runs: { try await client().queryRuns().items },
             startRun: { try await client().startQueryRun($0) },
             pollRun: { try await client().queryRun(id: $0) },
+            streamRun: { id in
+                guard let resolved = try? client() else {
+                    return AsyncThrowingStream { $0.finish() }
+                }
+                return resolved.streamQueryRun(id: id)
+            },
             cancelRun: { try await client().cancelQueryRun(id: $0) },
             materialTitle: { try? await client().materialTitle(ref: $0) },
             referenceAvailable: { conversation, evidence in
@@ -98,21 +107,23 @@ final class ConversationModel {
     var scopeLabel: String? {
         session.scoped ? ConversationPresentation.scopeLabel(scope: session.scope, materialTitle: scopeTitle) : nil
     }
-    /// The text shown while a run is unresolved: a streamed partial in
-    /// previews, otherwise the latest run progress message.
+    /// The text shown while a run is unresolved: live streamed Markdown when
+    /// available, otherwise the latest run progress message.
     var runningText: String {
+        if let streamedAnswer, !streamedAnswer.isEmpty { return streamedAnswer }
         #if DEBUG
-        previewPartialAnswer ?? latestEventMessage ?? "中央正在回答…"
+        return previewPartialAnswer ?? latestEventMessage ?? "中央正在回答…"
         #else
-        latestEventMessage ?? "中央正在回答…"
+        return latestEventMessage ?? "中央正在回答…"
         #endif
     }
     /// True when `runningText` is a progress note rather than partial answer.
     var runningTextIsStatusOnly: Bool {
+        if let streamedAnswer, !streamedAnswer.isEmpty { return false }
         #if DEBUG
-        previewPartialAnswer == nil
+        return previewPartialAnswer == nil
         #else
-        true
+        return true
         #endif
     }
 
@@ -197,9 +208,12 @@ final class ConversationModel {
     func stop() async {
         guard let uuid = UUID(uuidString: session.currentId) else { return }
         pollTask?.cancel()
+        streamTask?.cancel()
+        streamedAnswer = nil
         // Let an in-flight poll settle first so its stale receipt cannot
         // re-mark the run running after the cancel response lands.
         _ = await pollTask?.value
+        _ = await streamTask?.value
         let stopped = session.inFlightQuestion
         do {
             let run = try await transport.cancelRun(uuid)
@@ -247,6 +261,8 @@ final class ConversationModel {
     private func handleTerminal(_ run: QueryRun, sentQuestion: String) {
         guard run.status.terminal else { startPolling(); return }
         pollTask?.cancel()
+        streamTask?.cancel()
+        streamedAnswer = nil
         if run.status == .cancelled || run.status == .failed {
             question = sentQuestion
         }
@@ -257,6 +273,43 @@ final class ConversationModel {
 
     private func startPolling() {
         pollTask?.cancel()
+        streamTask?.cancel()
+        streamedAnswer = nil
+        if let streamRun = transport.streamRun, session.runStatus == .running, let uuid = UUID(uuidString: session.currentId) {
+            streamTask = Task { [weak self] in
+                guard let self else { return }
+                var buffer = ""
+                do {
+                    for try await event in streamRun(uuid) {
+                        guard !Task.isCancelled, session.currentId == uuid.uuidString.lowercased() else { return }
+                        switch event {
+                        case .snapshot(_, let text, let events):
+                            buffer = text
+                            streamedAnswer = text.isEmpty ? nil : text
+                            if let msg = events.last?.message { latestEventMessage = msg }
+                        case .delta(let delta):
+                            guard !delta.isEmpty else { continue }
+                            buffer += delta
+                            streamedAnswer = buffer
+                        case .reset:
+                            buffer = ""
+                            streamedAnswer = nil
+                        case .progress(let progress):
+                            if let msg = progress.message { latestEventMessage = msg }
+                        case .done(let run):
+                            let sentQuestion = session.inFlightQuestion
+                            try? session.receive(run)
+                            if run.status.terminal {
+                                handleTerminal(run, sentQuestion: sentQuestion ?? "")
+                            }
+                            return
+                        }
+                    }
+                } catch {
+                    // Stream errors fall back silently to the running pollTask.
+                }
+            }
+        }
         pollTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled, session.runStatus == .running, let uuid = UUID(uuidString: session.currentId) {

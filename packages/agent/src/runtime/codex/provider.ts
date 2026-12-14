@@ -97,7 +97,7 @@ export function createCodexRuntimeProvider() {
           }
         };
         const session = new CodexSession({model: model.value.model, contextWindow: model.value.contextWindow, reasoningEffort: model.value.reasoningEffort, serviceTier: model.value.serviceTier, agentTimeoutMs: null, codex: profile.configuration.launch, authorizeModelRequest: model.value.authorizeModelRequest},
-          deliver, event => host.observe?.(event), usage => { if (active) host.emit({type: 'usage', usage}, active); });
+          deliver, event => host.observe?.(event), usage => { if (active) host.emit({type: 'usage', usage}, active); }, undefined, undefined, delta => { if (active && delta) { try { host.emit({type: 'text.delta', delta}, active); } catch { /* settled attempt */ } } });
         const closeResources = () => closed ??= (async () => {
           released = true;
           host.signal.removeEventListener('abort', abort);
@@ -146,7 +146,10 @@ export function createCodexRuntimeProvider() {
           };
           const handle: RuntimeHandle = {
             run: drive,
-            repair: drive,
+            repair: request => {
+              try { host.emit({type: 'text.reset'}, request.attempt); } catch { /* attempt starts below */ }
+              return drive(request);
+            },
             steering:{
               target:()=>active&&!released&&!stopped?session.steeringTarget():undefined,
               async send(request){

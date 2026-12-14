@@ -71,7 +71,7 @@ export class CodexSession {
   private turnError?:unknown;
   private usageInterrupted=false;
   private settledImages=new Set<string>();
-  constructor(private options:Pick<AgentOptions,'model'|'contextWindow'|'reasoningEffort'|'serviceTier'|'agentTimeoutMs'|'codex'|'runModel'|'authorizeModelRequest'>,private toolCall:(name:string,args:unknown,callId:string,deliver:CodexToolDelivery)=>Promise<unknown>,private observe?:(event:AgentTraceEvent)=>void,private onUsage?:(usage:TokenUsage)=>void,private confirmImageDeliveryPort?:(token:string,delivered:boolean)=>unknown|Promise<unknown>,private assertImageDeliveryCurrent?:()=>void){this.budget=new ActiveExecutionBudget(options.agentTimeoutMs===undefined?DEFAULT_AGENT_EXECUTION_TIMEOUT_MS:options.agentTimeoutMs);}
+  constructor(private options:Pick<AgentOptions,'model'|'contextWindow'|'reasoningEffort'|'serviceTier'|'agentTimeoutMs'|'codex'|'runModel'|'authorizeModelRequest'>,private toolCall:(name:string,args:unknown,callId:string,deliver:CodexToolDelivery)=>Promise<unknown>,private observe?:(event:AgentTraceEvent)=>void,private onUsage?:(usage:TokenUsage)=>void,private confirmImageDeliveryPort?:(token:string,delivered:boolean)=>unknown|Promise<unknown>,private assertImageDeliveryCurrent?:()=>void,private onTextDelta?:(delta:string)=>void){this.budget=new ActiveExecutionBudget(options.agentTimeoutMs===undefined?DEFAULT_AGENT_EXECUTION_TIMEOUT_MS:options.agentTimeoutMs);}
 
   private providerError(details?:ProviderFailureDetails,diagnostic:FailureDiagnostics={source:'unknown'}){return new AgentProviderError(details,{...diagnostic,modelId:this.options.model});}
 
@@ -222,6 +222,7 @@ export class CodexSession {
       if(turnEvent&&!this.turn||this.activeTurnId&&typeof turnId==='string'&&turnId!==this.activeTurnId){this.rejectTurnMessage(message);return;}
     }
     if(['item/agentMessage/delta','item/reasoning/summaryTextDelta','item/reasoning/textDelta'].includes(method)&&typeof p?.delta==='string'){
+      if(method==='item/agentMessage/delta'&&p.delta){try{this.onTextDelta?.(p.delta);}catch{/* Observer failure never breaks a turn. */}}
       this.deltaText.set(method,(this.deltaText.get(method)??'')+p.delta);
       if((this.deltaText.get(method)?.length??0)>=4096)this.flushDeltas();
       else this.deltaTimer??=setTimeout(()=>this.flushDeltas(),1000);

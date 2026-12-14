@@ -27,6 +27,7 @@ import {admitConversationMessage, definiteAdmissionFailure, pendingMessageStatus
   type ConversationMessage, type ConversationMessageInput, type ConversationMessageScope} from './conversation-messages';
 import {readOriginTurn} from './conversation-origin';
 import {queryRecovery, type OwnedQuery} from './query-recovery';
+import {openQueryRunStream} from './query-stream';
 import type {AskController} from './controller';
 
 function admissionScope(scope: ChatScope | undefined, choice: SourceScopeChoice | undefined): ConversationMessageScope {
@@ -101,6 +102,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
   ), [configuration.data]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
+  const [streamTextByRunId, setStreamTextByRunId] = useState<Record<string, string>>({});
   const [model, setModel] = useState('');
   const [override, setOverride] = useState('');
   const [scopeChoice, setScopeChoice] = useState<SourceScopeChoice>();
@@ -163,6 +165,11 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
   const preparing = !head;
   const pending = thread?.turns.filter(turn => pendingMessageStatus(turn.status)) ?? [];
   const pendingKey = JSON.stringify(pending.map(({id, status, version}) => [id, status, version]));
+  const streamingRunIds = pending
+    .filter(turn => (turn.status === 'accepted' || turn.status === 'running') && Boolean(turn.runId) && !turn.steering && !turn.taskSteering && !turn.supplementTaskId)
+    .map(turn => turn.runId!);
+  const streamingRunKey = JSON.stringify(streamingRunIds);
+  const streamTextSize = streamingRunIds.reduce((sum, runId) => sum + (streamTextByRunId[runId]?.length ?? 0), 0);
   const readError = main.error ?? detail.error ?? receiptError ?? feedError;
   const offline = readError instanceof TypeError;
 
@@ -279,6 +286,53 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
     return () => {stop(); document.removeEventListener('visibilitychange', visibility);};
   }, [api, head?.id, pendingKey, detail.refresh]);
 
+  useEffect(() => {
+    const activeIds = JSON.parse(streamingRunKey) as string[];
+    const activeSet = new Set(activeIds);
+    setStreamTextByRunId(current => {
+      const keys = Object.keys(current);
+      if (keys.every(key => activeSet.has(key))) return current;
+      const next: Record<string, string> = {};
+      for (const key of keys) if (activeSet.has(key)) next[key] = current[key]!;
+      return next;
+    });
+    if (!activeIds.length) return;
+    let controller: AbortController | undefined;
+    const connect = () => {
+      controller?.abort();
+      if (document.hidden) return;
+      const currentController = new AbortController();
+      controller = currentController;
+      for (const runId of activeIds) {
+        void openQueryRunStream(api, runId, {
+          onSnapshot: snapshot => {
+            if (!snapshot.text) return;
+            setStreamTextByRunId(prev => ({...prev, [runId]: snapshot.text}));
+          },
+          onDelta: delta => {
+            setStreamTextByRunId(prev => ({...prev, [runId]: (prev[runId] ?? '') + delta}));
+          },
+          onReset: () => {
+            setStreamTextByRunId(prev => (prev[runId] ? {...prev, [runId]: ''} : prev));
+          },
+          onDone: () => {
+            detail.refresh();
+          },
+        }, currentController.signal);
+      }
+    };
+    const visibility = () => {
+      if (document.hidden) controller?.abort();
+      else connect();
+    };
+    connect();
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      controller?.abort();
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [api, streamingRunKey, detail.refresh]);
+
   useLayoutEffect(() => {
     const container = viewport.current;
     if (!container) return;
@@ -300,7 +354,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
       growth.current = undefined;
       container.scrollTop = top + container.scrollHeight - height;
     } else if (!target && scrollToBottom.current) container.scrollTop = container.scrollHeight;
-  }, [thread?.turns.length, target]);
+  }, [thread?.turns.length, target, streamTextSize]);
 
   useEffect(() => {
     const position = restorePosition.current;
@@ -667,6 +721,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
           previous={turns[index - 1]} pending={pending} turns={turns} highlighted={target === turn.id} cancelling={cancelling !== undefined}
           canRetry={!busy && Boolean(head) && configured && !recovery && (!turn.supplementTaskId || taskItems.some(item => item.task.id === turn.supplementTaskId && ['waiting','running','needs_input'].includes(item.task.state)))}
           footerTaskIds={footerTaskIds}
+          streamText={turn.runId ? streamTextByRunId[turn.runId] : undefined}
           onCancel={() => void cancel(turn)} onRetry={() => void submit(turn)} onOpen={onOpen}
           openReference={ref => void openReference(ref, turn)} renderAnswer={renderAnswer}/>)}
         {head && <ConversationTasks api={api} conversationId={head.id} items={taskItems} refresh={tasks.refresh}

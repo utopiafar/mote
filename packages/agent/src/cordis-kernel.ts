@@ -818,11 +818,89 @@ export class MoteAgentService extends Service {
           }
         };
 
+        const streamEnabled = input.streamMarkdown === true && !input.structuredAnswer && !input.externalCalendarCandidate && (input.responseMode ?? (input.skill ? 'other' : 'answer')) === 'answer';
+        const META_FENCE_MARKER = '```mote-meta';
+        let streamState: 'leading' | 'streaming' | 'suppressed' = 'leading';
+        let streamLead = '';
+        let streamTail = '';
+        const emitStreamDelta = (delta: string) => {
+          if (!delta) return;
+          emitEvent('mote/agent/text-delta', {runId, delta});
+          try { input.onTextDelta?.(delta); } catch { /* Observer failure never aborts a run. */ }
+        };
+        const emitStreamReset = () => {
+          try { input.onTextReset?.(); } catch { /* Observer failure never aborts a run. */ }
+        };
+        const flushStreamTail = () => {
+          if (!streamTail) return;
+          const idx = streamTail.indexOf(META_FENCE_MARKER);
+          if (idx >= 0) {
+            const before = streamTail.slice(0, idx).replace(/\n+$/, '');
+            if (before) emitStreamDelta(before);
+            streamTail = '';
+            streamState = 'suppressed';
+            return;
+          }
+          let holdFrom = streamTail.length;
+          const maxCheck = Math.min(streamTail.length, META_FENCE_MARKER.length + 2);
+          for (let len = 1; len <= maxCheck; len++) {
+            const suffix = streamTail.slice(streamTail.length - len);
+            const stripped = suffix.replace(/^\n+/, '');
+            if (!stripped || META_FENCE_MARKER.startsWith(stripped)) {
+              holdFrom = streamTail.length - len;
+            }
+          }
+          if (holdFrom > 0) {
+            emitStreamDelta(streamTail.slice(0, holdFrom));
+            streamTail = streamTail.slice(holdFrom);
+          }
+        };
+        const pushStreamDelta = (chunk: string) => {
+          if (!streamEnabled || !chunk || streamState === 'suppressed') return;
+          if (streamState === 'leading') {
+            streamLead += chunk;
+            const trimmedStart = streamLead.trimStart();
+            if (!trimmedStart) return;
+            if ('```json'.startsWith(trimmedStart) && trimmedStart.length < 7) return;
+            if (trimmedStart.startsWith('{') || trimmedStart.startsWith('```json')) {
+              streamState = 'suppressed';
+              streamLead = '';
+              return;
+            }
+            streamState = 'streaming';
+            streamTail = streamLead;
+            streamLead = '';
+            flushStreamTail();
+            return;
+          }
+          streamTail += chunk;
+          flushStreamTail();
+        };
+        const resetStream = () => {
+          if (!streamEnabled) return;
+          const hadOutput = streamState === 'streaming';
+          streamState = 'leading';
+          streamLead = '';
+          streamTail = '';
+          if (hadOutput) emitStreamReset();
+        };
+
+        const finishStream = () => {
+          if (!streamEnabled || streamState !== 'streaming' || !streamTail) return;
+          const idx = streamTail.indexOf(META_FENCE_MARKER);
+          const remaining = idx >= 0 ? streamTail.slice(0, idx).replace(/\n+$/, '') : streamTail;
+          streamTail = '';
+          if (remaining && !META_FENCE_MARKER.startsWith(remaining.trimStart())) emitStreamDelta(remaining);
+        };
+
         const observeHostRun = (envelope: HostRunEvent) => {
           try { input.onHostRunEvent?.(structuredClone(envelope)); } catch { /* ignore observer errors */ }
           const {event} = envelope;
           if (event.type === 'usage') input.onUsage?.(event.usage);
           else if (event.type === 'progress') reportProgress(input, event.progress);
+          else if (event.type === 'text.delta') pushStreamDelta(event.delta);
+          else if (event.type === 'text.reset') resetStream();
+          else if (event.type === 'attempt.terminal' && event.terminal.kind === 'completed') finishStream();
           else if (event.type === 'tools.ready') trace({type: 'bridge.ready', stage: 'starting', status: 'succeeded', payload: {tools: event.tools.length}});
         };
 

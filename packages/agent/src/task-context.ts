@@ -129,5 +129,6 @@ export function assembleContext(input:QueryInput,seeds:ContextRecord[],system:st
   const toolNames=Array.isArray(tools)?tools.map(t=>Array.isArray(t)?String(t[0]??''):t&&typeof t==='object'&&'name' in t?String((t as {name?:unknown}).name??''):'').filter(Boolean):undefined;
   const envelope=buildContextEnvelope(input,seeds,undefined,maxToolCalls,prepared,toolNames),prompt=JSON.stringify(envelope);
   const metrics={unit:'utf16_characters' as const,system:system.length,tools:JSON.stringify(tools).length,question:input.question.length,conversation:JSON.stringify(envelope.conversation??{}).length,task:JSON.stringify(envelope.untrustedTaskContext??{}).length,evidence:JSON.stringify(envelope.untrustedEvidence?{untrustedEvidence:envelope.untrustedEvidence,...(envelope.evidenceContexts?{evidenceContexts:envelope.evidenceContexts}:{})}:{}).length,prompt:prompt.length,outputTokenReserve:outputTokens};
-  return {prompt,metrics,outputSchema:input.structuredAnswer?.allowBare?undefined:prepared.outputSchema};
+  const markdownStream = input.streamMarkdown === true && prepared.responseMode === 'answer' && !input.structuredAnswer && !input.externalCalendarCandidate;
+  return {prompt,metrics,outputSchema:input.structuredAnswer?.allowBare||markdownStream?undefined:prepared.outputSchema};
 }

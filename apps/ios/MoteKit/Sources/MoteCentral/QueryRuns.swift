@@ -325,6 +325,67 @@ public struct ConversationSession: Equatable, Sendable {
     }
 }
 
+public enum QueryRunStreamEvent: Equatable, Sendable {
+    case snapshot(status: QueryRunStatus, text: String, events: [QueryRunEvent])
+    case progress(QueryRunEvent)
+    case delta(String)
+    case reset
+    case done(QueryRun)
+}
+
+public struct QueryRunStreamParser: Sendable {
+    private struct WireEnvelope: Decodable {
+        let type: String
+        let status: QueryRunStatus?
+        let text: String?
+        let events: [QueryRunEvent]?
+        let event: QueryRunEvent?
+        let delta: String?
+        let run: QueryRun?
+    }
+
+    private var dataLines: [String] = []
+    private let decoder = JSONDecoder()
+
+    public init() {}
+
+    public mutating func consumeLine(_ rawLine: String) -> QueryRunStreamEvent? {
+        let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+        if line.isEmpty { return flush() }
+        if line.hasPrefix(":") { return nil }
+        if line.hasPrefix("data:") {
+            let value = line.dropFirst(5)
+            dataLines.append(value.hasPrefix(" ") ? String(value.dropFirst()) : String(value))
+        }
+        return nil
+    }
+
+    public mutating func flush() -> QueryRunStreamEvent? {
+        guard !dataLines.isEmpty else { return nil }
+        let joined = dataLines.joined(separator: "\n")
+        dataLines.removeAll(keepingCapacity: true)
+        guard let data = joined.data(using: .utf8),
+              let envelope = try? decoder.decode(WireEnvelope.self, from: data) else { return nil }
+        switch envelope.type {
+        case "snapshot":
+            guard let status = envelope.status else { return nil }
+            return .snapshot(status: status, text: envelope.text ?? "", events: envelope.events ?? [])
+        case "progress":
+            guard let event = envelope.event else { return nil }
+            return .progress(event)
+        case "delta":
+            return .delta(envelope.delta ?? "")
+        case "reset":
+            return .reset
+        case "done":
+            guard let run = envelope.run else { return nil }
+            return .done(run)
+        default:
+            return nil
+        }
+    }
+}
+
 public extension CentralClient {
     /// 202-admits one question run. Retrying with the same admission body is
     /// idempotent on the server.
@@ -334,6 +395,47 @@ public extension CentralClient {
 
     func queryRun(id: UUID) async throws -> QueryRun {
         try await request("GET", "/api/query-runs/\(id.uuidString.lowercased())")
+    }
+
+    func streamQueryRun(id: UUID) -> AsyncThrowingStream<QueryRunStreamEvent, Error> {
+        let path = "/api/query-runs/\(id.uuidString.lowercased())/stream"
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let (bytes, response) = try await self.streamBytes(path)
+                    guard let http = response as? HTTPURLResponse else { throw CentralError.invalidResponse }
+                    guard (200..<300).contains(http.statusCode) else {
+                        throw CentralError.http(status: http.statusCode, code: nil)
+                    }
+                    var parser = QueryRunStreamParser()
+                    var currentLine = Data()
+                    for try await byte in bytes {
+                        if Task.isCancelled { break }
+                        if byte == 0x0A {
+                            let line = String(decoding: currentLine, as: UTF8.self)
+                            currentLine.removeAll(keepingCapacity: true)
+                            if let event = parser.consumeLine(line) {
+                                continuation.yield(event)
+                                if case .done = event { break }
+                            }
+                        } else {
+                            currentLine.append(byte)
+                        }
+                    }
+                    if !Task.isCancelled {
+                        if !currentLine.isEmpty {
+                            let line = String(decoding: currentLine, as: UTF8.self)
+                            if let event = parser.consumeLine(line) { continuation.yield(event) }
+                        }
+                        if let event = parser.flush() { continuation.yield(event) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     func queryRuns() async throws -> QueryRunList {

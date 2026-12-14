@@ -59,6 +59,8 @@ export interface HttpRunnerOptions extends Pick<
   readonly onProgress?: (progress: AgentProgress) => void;
   readonly onAssistantTokens?: (tokens: number) => void;
   readonly onContextHeadroom?: (remainingTokens: number) => void;
+  readonly onTextDelta?: (delta: string) => void;
+  readonly onTextReset?: () => void;
   readonly onOpenCodeUsage?: ObserveOpenCodeUsage;
   readonly serialTools?: ReadonlySet<string>;
   readonly maxTurnRetries?: number;
@@ -195,7 +197,12 @@ async function readBoundedResponse(
   }
 }
 
-async function parseAnthropicResponse(response: Response, measurement?: ReturnType<typeof openCodeRequestMeasurement>, onLimitExceeded?: () => void): Promise<ParsedTurn> {
+async function parseAnthropicResponse(
+  response: Response,
+  measurement?: ReturnType<typeof openCodeRequestMeasurement>,
+  onLimitExceeded?: () => void,
+  onTextDelta?: (delta: string) => void,
+): Promise<ParsedTurn> {
   const isSse = (response.headers.get('content-type') ?? '').includes('text/event-stream');
   if (!isSse) {
     const raw = await readBoundedResponse(response, measurement, undefined, onLimitExceeded);
@@ -270,7 +277,10 @@ async function parseAnthropicResponse(response: Response, measurement?: ReturnTy
       const entry = blocks.get(idx);
       const delta = (msg.delta ?? {}) as Record<string, unknown>;
       if (!entry) return;
-      if (delta.type === 'text_delta' && typeof delta.text === 'string') entry.text += delta.text;
+      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+        entry.text += delta.text;
+        if (delta.text) onTextDelta?.(delta.text);
+      }
       else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') entry.thinking += delta.thinking;
       else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') entry.signature = (entry.signature ?? '') + delta.signature;
       else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') entry.inputJson += delta.partial_json;
@@ -314,7 +324,12 @@ async function parseAnthropicResponse(response: Response, measurement?: ReturnTy
   };
 }
 
-async function parseOpenAiCompletionsResponse(response: Response, measurement?: ReturnType<typeof openCodeRequestMeasurement>, onLimitExceeded?: () => void): Promise<ParsedTurn> {
+async function parseOpenAiCompletionsResponse(
+  response: Response,
+  measurement?: ReturnType<typeof openCodeRequestMeasurement>,
+  onLimitExceeded?: () => void,
+  onTextDelta?: (delta: string) => void,
+): Promise<ParsedTurn> {
   const isSse = (response.headers.get('content-type') ?? '').includes('text/event-stream');
   const extractUsage = (u: Record<string, unknown> | undefined): Partial<TokenUsage> | undefined => {
     if (!u) return undefined;
@@ -361,7 +376,10 @@ async function parseOpenAiCompletionsResponse(response: Response, measurement?: 
     if (!choice) return;
     if (typeof choice.finish_reason === 'string' && choice.finish_reason) finish = choice.finish_reason;
     const delta = (choice.delta ?? {}) as Record<string, unknown>;
-    if (typeof delta.content === 'string') text += delta.content;
+    if (typeof delta.content === 'string') {
+      text += delta.content;
+      if (delta.content) onTextDelta?.(delta.content);
+    }
     if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
     else if (typeof delta.reasoning === 'string') reasoning += delta.reasoning;
     if (Array.isArray(delta.reasoning_details)) {
@@ -400,7 +418,11 @@ async function parseOpenAiCompletionsResponse(response: Response, measurement?: 
   return {text, ...(reasoning ? {reasoning} : {}), ...(reasoningDetails ? {reasoningDetails} : {}), toolCalls, finishReason, usage};
 }
 
-async function parseOpenAiResponsesResponse(response: Response, measurement?: ReturnType<typeof openCodeRequestMeasurement>): Promise<ParsedTurn> {
+async function parseOpenAiResponsesResponse(
+  response: Response,
+  measurement?: ReturnType<typeof openCodeRequestMeasurement>,
+  onTextDelta?: (delta: string) => void,
+): Promise<ParsedTurn> {
   const isSse = (response.headers.get('content-type') ?? '').includes('text/event-stream');
   const parsePayload = (data: Record<string, unknown>): ParsedTurn => {
     let text = '';
@@ -452,6 +474,7 @@ async function parseOpenAiResponsesResponse(response: Response, measurement?: Re
       if (msg.response && typeof msg.response === 'object') completedResponse = msg.response as Record<string, unknown>;
     } else if (type === 'response.output_text.delta' && typeof msg.delta === 'string') {
       text += msg.delta;
+      if (msg.delta) onTextDelta?.(msg.delta);
     } else if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const item = (msg.item ?? {}) as Record<string, unknown>;
       if (item.type === 'function_call' && typeof item.call_id === 'string' && typeof item.name === 'string') {
@@ -473,7 +496,11 @@ async function parseOpenAiResponsesResponse(response: Response, measurement?: Re
   return {text, toolCalls, finishReason: toolCalls.length ? 'tool_calls' : 'stop'};
 }
 
-async function parseGoogleResponse(response: Response, measurement?: ReturnType<typeof openCodeRequestMeasurement>): Promise<ParsedTurn> {
+async function parseGoogleResponse(
+  response: Response,
+  measurement?: ReturnType<typeof openCodeRequestMeasurement>,
+  onTextDelta?: (delta: string) => void,
+): Promise<ParsedTurn> {
   const isSse = (response.headers.get('content-type') ?? '').includes('text/event-stream');
   let text = '';
   let finish = '';
@@ -487,7 +514,10 @@ async function parseGoogleResponse(response: Response, measurement?: ReturnType<
     const parts = (candidate?.content as Record<string, unknown> | undefined)?.parts;
     if (Array.isArray(parts)) {
       for (const part of parts as Array<Record<string, unknown>>) {
-        if (typeof part.text === 'string' && !part.thought) text += part.text;
+        if (typeof part.text === 'string' && !part.thought) {
+          text += part.text;
+          if (part.text) onTextDelta?.(part.text);
+        }
         if (part.functionCall && typeof part.functionCall === 'object') {
           const fc = part.functionCall as Record<string, unknown>;
           if (typeof fc.name === 'string') {
@@ -952,12 +982,19 @@ export function createHttpConversation(options: HttpRunnerOptions) {
 
       const estimatedInputTokens = budget.measureInput(body);
       budget.remember(body);
+      let emittedDelta = false;
+      const emitDelta = options.onTextDelta
+        ? (delta: string) => {
+          emittedDelta = true;
+          try { options.onTextDelta!(delta); } catch { /* Observer failure never aborts a run. */ }
+        }
+        : undefined;
       try {
         let parsed: ParsedTurn;
-        if (protocol === 'deepseek' || protocol === 'anthropic-messages') parsed = await parseAnthropicResponse(response, measurement, abortRequest);
-        else if (protocol === 'openai-completions') parsed = await parseOpenAiCompletionsResponse(response, measurement, abortRequest);
-        else if (protocol === 'openai-responses') parsed = await parseOpenAiResponsesResponse(response, measurement);
-        else parsed = await parseGoogleResponse(response, measurement);
+        if (protocol === 'deepseek' || protocol === 'anthropic-messages') parsed = await parseAnthropicResponse(response, measurement, abortRequest, emitDelta);
+        else if (protocol === 'openai-completions') parsed = await parseOpenAiCompletionsResponse(response, measurement, abortRequest, emitDelta);
+        else if (protocol === 'openai-responses') parsed = await parseOpenAiResponsesResponse(response, measurement, emitDelta);
+        else parsed = await parseGoogleResponse(response, measurement, emitDelta);
         updateCalibration(estimatedInputTokens, parsed.usage?.inputTokens);
         return parsed;
       } catch (error) {
@@ -966,7 +1003,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
           throw error;
         }
         if (error instanceof Error && error.name === 'TimeoutError') throw new AgentTimeoutError({source: 'http', stage: 'model', code: 'request_timeout'});
-        if (attempt < maxTurnRetries && !signal.aborted) {
+        if (attempt < maxTurnRetries && !emittedDelta && !signal.aborted) {
           await waitAbortable(retryDelay(attempt), signal);
           continue;
         }
@@ -1066,6 +1103,9 @@ export function createHttpConversation(options: HttpRunnerOptions) {
 
   const run = async (prompt: string, signal: AbortSignal, outputSchema?: Readonly<Record<string, unknown>>): Promise<RuntimeOutcome> => {
     if (outputSchema !== undefined) activeOutputSchema = outputSchema;
+    if (messages.length > 0) {
+      try { options.onTextReset?.(); } catch { /* Observer failure never aborts a run. */ }
+    }
     pushUserText(prompt);
     for (let step = 0; step < MAX_TOOL_TURNS; step++) {
       signal.throwIfAborted();
@@ -1095,6 +1135,9 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         return {terminal: {kind: 'completed'}, candidate: {text: turn.text}};
       }
 
+      if (turn.text) {
+        try { options.onTextReset?.(); } catch { /* Observer failure never aborts a run. */ }
+      }
       syncHeadroom();
       const results = await executeToolCalls(turn.toolCalls, signal);
       pushToolResults(results);
