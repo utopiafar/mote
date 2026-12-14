@@ -10,7 +10,7 @@ const groups:Record<string,(keyof ContextReader)[]>={
   sources:['sourceHistory','sources','sourceContext','sourceItems'],memory:['memories'],devices:['devices'],
 };
 
-interface ScopedCallable {
+export interface ScopedCallable {
   readonly call: (...args: unknown[]) => unknown;
   readonly signal: AbortSignal;
 }
