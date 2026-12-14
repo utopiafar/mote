@@ -13,6 +13,12 @@ export type MemoryRepairScope = {
   readonly feedback: string;
   readonly index?: never;
   readonly spanIndex?: never;
+} | {
+  readonly section: 'conversation_claims';
+  readonly targets: readonly string[];
+  readonly feedback: string;
+  readonly index?: never;
+  readonly spanIndex?: never;
 };
 
 export interface MemoryReviewDraft {
@@ -61,6 +67,33 @@ function work(text: string): MemoryOutput | undefined {
   if (Array.isArray(value?.memories) && Array.isArray(value.coverage)) return value as MemoryOutput;
 }
 
+const CONVERSATION_TARGET_PATTERN = /^(evidence|events|memoryCandidates)\[(\d+)\]$|^workRecords\[(\d+)\]\.(requirements|constraints|decisions|results|validation|openItems|artifactRefs)\[(\d+)\]$/;
+
+type ConversationTargetRef =
+  | {readonly kind: 'top'; readonly array: 'evidence' | 'events' | 'memoryCandidates'; readonly index: number; readonly path: string}
+  | {readonly kind: 'work'; readonly workIndex: number; readonly field: string; readonly index: number; readonly path: string};
+
+function parseConversationTarget(path: string): ConversationTargetRef | undefined {
+  const match = CONVERSATION_TARGET_PATTERN.exec(path);
+  if (!match) return undefined;
+  if (match[1]) {
+    return {kind: 'top', array: match[1] as 'evidence' | 'events' | 'memoryCandidates', index: Number(match[2]), path};
+  }
+  return {kind: 'work', workIndex: Number(match[3]), field: match[4]!, index: Number(match[5]), path};
+}
+
+function resolveConversationArray(value: Record<string, unknown>, target: ConversationTargetRef): unknown[] | undefined {
+  if (target.kind === 'top') {
+    const arr = value[target.array];
+    return Array.isArray(arr) ? arr : undefined;
+  }
+  const works = value.workRecords;
+  if (!Array.isArray(works) || !indexIn(target.workIndex, works)) return undefined;
+  const record = object(works[target.workIndex]);
+  const arr = record?.[target.field];
+  return Array.isArray(arr) ? arr : undefined;
+}
+
 /** Reference existing rows only. */
 export function prepareMemoryRepair(text: string, scope: MemoryRepairScope, allowBare = false): RepairBase | undefined {
   const reply = readReply(text, allowBare);
@@ -70,6 +103,20 @@ export function prepareMemoryRepair(text: string, scope: MemoryRepairScope, allo
     if (Number.isSafeInteger(scope.maxItems) && scope.maxItems > 0 && Array.isArray(value?.evidence) &&
         value.evidence.length > scope.maxItems && Array.isArray(value.workRecords) && Array.isArray(value.memoryCandidates)) return {scope, reply};
     return;
+  }
+  if (scope.section === 'conversation_claims') {
+    const value = json(reply.answer);
+    if (!value || !scope.targets.length || scope.targets.length > 8 || typeof value.summary !== 'string' || !Array.isArray(value.evidence)) return;
+    const seen = new Set<string>();
+    for (const raw of scope.targets) {
+      if (seen.has(raw)) return;
+      seen.add(raw);
+      const parsed = parseConversationTarget(raw);
+      if (!parsed) return;
+      const arr = resolveConversationArray(value, parsed);
+      if (!arr || !indexIn(parsed.index, arr)) return;
+    }
+    return {scope, reply};
   }
   const value = work(reply.answer);
   if (!value || !indexIn(scope.index,value[scope.section])) return;
@@ -119,6 +166,44 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
     if (base.reply.bare && reply.bare) return JSON.stringify(value);
     return JSON.stringify({answer: JSON.stringify(value), citationIds: reply.citationIds});
   }
+  if (base.scope.section === 'conversation_claims') {
+    const patches = patch.patches;
+    if (!Array.isArray(patches) || !patches.length) return text;
+    const allowed = new Set(base.scope.targets);
+    const seen = new Set<string>();
+    const parsedOps: {ref: ConversationTargetRef; drop: boolean; value?: unknown}[] = [];
+    for (const rawOp of patches) {
+      const op = object(rawOp);
+      if (!op || typeof op.path !== 'string' || !allowed.has(op.path) || seen.has(op.path)) return text;
+      const keys = Object.keys(op);
+      const isDrop = op.drop === true && keys.every(k => k === 'path' || k === 'drop');
+      const isReplace = Object.hasOwn(op, 'value') && keys.every(k => k === 'path' || k === 'value') && object(op.value) !== undefined;
+      if (!isDrop && !isReplace) return text;
+      const ref = parseConversationTarget(op.path);
+      if (!ref) return text;
+      seen.add(op.path);
+      parsedOps.push({ref, drop: isDrop, value: op.value});
+    }
+    const value = json(base.reply.answer)!;
+    // Apply replacements first (indices unchanged), then drops in descending index order per array.
+    const drops: ConversationTargetRef[] = [];
+    for (const op of parsedOps) {
+      const arr = resolveConversationArray(value, op.ref);
+      if (!arr || !indexIn(op.ref.index, arr)) return text;
+      if (op.drop) drops.push(op.ref);
+      else arr[op.ref.index] = op.value;
+    }
+    drops.sort((a, b) => b.index - a.index);
+    for (const ref of drops) {
+      const arr = resolveConversationArray(value, ref);
+      if (!arr || !indexIn(ref.index, arr)) return text;
+      if (ref.kind === 'top' && ref.array === 'evidence' && arr.length <= 1) return text;
+      arr.splice(ref.index, 1);
+    }
+    if (base.reply.bare && reply.bare) return JSON.stringify(value);
+    const citationIds = [...new Set([...base.reply.citationIds, ...reply.citationIds])];
+    return JSON.stringify({answer: JSON.stringify(value), citationIds});
+  }
   const replacement = object(patch.replacement);
   if (!replacement) return text;
   const value = work(base.reply.answer)!;
@@ -145,7 +230,7 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
 export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?: Record<string, unknown>, allowBare = false): string | undefined {
   const isFullProduct = (candidate: Record<string, unknown> | undefined) => {
     if (!candidate) return false;
-    if (base.scope.section === 'evidence') {
+    if (base.scope.section === 'evidence' || base.scope.section === 'conversation_claims') {
       return 'summary' in candidate || 'workRecords' in candidate || 'memoryCandidates' in candidate;
     }
     return 'memories' in candidate || 'coverage' in candidate;
@@ -187,6 +272,22 @@ export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?:
       return 'Scoped evidence repair cannot introduce new citationIds; keep only citationIds from the prior response or return the complete corrected product.';
     }
     return 'Scoped evidence repair patch was invalid. Return ONLY {"keepEvidence":[...]} or the complete corrected product.';
+  }
+  if (base.scope.section === 'conversation_claims') {
+    if (Object.keys(patch).length !== 1 || !Array.isArray(patch.patches) || !patch.patches.length) {
+      return 'Scoped conversation repair requires ONLY {"patches":[{"path":"...","value":{...}} | {"path":"...","drop":true}]} targeting the listed paths, or the complete corrected product.';
+    }
+    const allowed = new Set(base.scope.targets);
+    for (const rawOp of patch.patches) {
+      const op = object(rawOp);
+      if (!op || typeof op.path !== 'string' || !allowed.has(op.path)) {
+        return `Scoped conversation repair may only edit these paths: ${base.scope.targets.join(', ')}.`;
+      }
+      if (op.drop !== true && !object(op.value)) {
+        return `Each patch entry for ${op.path} must supply either a replacement JSON object in value or drop:true.`;
+      }
+    }
+    return 'Scoped conversation repair patch was invalid (check for duplicate paths or dropping the last summary evidence). Return ONLY {"patches":[...]} or the complete corrected product.';
   }
   if (Object.keys(patch).length !== 1 || !('replacement' in patch)) {
     return 'Scoped repair answer must contain ONLY {"replacement": ...} for the requested zero-based index, or return the complete memories and coverage object.';

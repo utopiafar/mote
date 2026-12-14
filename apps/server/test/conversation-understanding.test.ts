@@ -583,3 +583,36 @@ test('compact segment anchor references expand into verbatim quotes, preserve ar
  assert.ok(meta.memoryCandidates[0].statement.includes(`[${f.anchor}]`));
  assert.ok(JSON.stringify(compactOutput).length<JSON.stringify(products(f.anchor,true)).length,'anchor payload is materially more compact than repeating verbatim quotes');
 });
+
+test('multi-error claim validation aggregates all claim errors, includes ambiguous offset hints and offers conversation_claims scoped repair',async t=>{
+ const f=await fixture(t);
+ await processor(f,async q=>{
+  assert.equal(q.virtualDraft,true);
+  // 1. Multiple claim issues across workRecords and events are aggregated in one pass + scoped repair targets emitted.
+  const multiBad=products(f.anchor,false);
+  multiBad.workRecords[0].results[0].status='confirmed_outcome';
+  multiBad.workRecords[0].artifactRefs[0].ref='PR #999';
+  multiBad.events[0].sourceTime='2099-02-01T10:00:00Z';
+  const claimIssue=await q.validateOutput!(result(f.anchor,multiBad));
+  assert.equal(claimIssue?.code,'conversation_products');
+  assert.match(claimIssue!.feedback,/assistant.*report/i);
+  assert.match(claimIssue!.feedback,/artifactRefs\[0\]\.ref/);
+  assert.match(claimIssue!.feedback,/unsupported sourceTime/i);
+  assert.equal(claimIssue?.memoryRepair?.section,'conversation_claims');
+  assert.deepEqual(
+   [...(claimIssue!.memoryRepair as {targets:string[]}).targets].sort(),
+   ['events[0]','workRecords[0].artifactRefs[0]','workRecords[0].results[0]'],
+  );
+
+  // 2. Ambiguous quote reports numeric match offsets + conversation_claims repair scope.
+  const ambig=products(f.anchor,false);
+  ambig.evidence[0].quote='Generated fixture:';
+  const quoteIssue=await q.validateOutput!(result(f.anchor,ambig));
+  assert.equal(quoteIssue?.code,'conversation_products');
+  assert.match(quoteIssue!.feedback,/offsets: \d+, \d+/);
+  assert.equal(quoteIssue?.memoryRepair?.section,'conversation_claims');
+  assert.deepEqual((quoteIssue!.memoryRepair as {targets:string[]}).targets,['evidence[0]']);
+
+  return result(f.anchor,products(f.anchor,false));
+ }).process(input(f.page()));
+});

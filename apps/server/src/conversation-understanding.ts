@@ -15,7 +15,7 @@ import {memoryRangeEvaluationCoverageSchema,readMemoryWorkCoverage,type MemoryWo
 import {claimSchema,MemoryOutputValidationError,type MemoryStore,type EvidenceRange} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
-import {actionCueSchema,conversationClaimContext,parseSemanticProducts,semanticEventSchema,semanticProductsSchema,workClaimFields,workRecordSchema} from './semantic-extraction.js';
+import {actionCueSchema,conversationClaimContext,parseSemanticProducts,semanticEventSchema,semanticProductsSchema,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
 import {failureContext,retainErrorIdentity,retainFailureContext,type FailureContext} from './execution-failures.js';
 import {validationLocation,validationProblem} from './memory-validation.js';
 
@@ -251,37 +251,70 @@ function supportedSourceTime(value:string,evidence:{id:string;quote:string;offse
  }
 }
 
+const claimRepairTargets=new WeakMap<object,readonly string[]>();
+
 /** Check declared attribution, never infer meaning from captured words. Both
- * publication and assistant disclosure enforce the same Coding contract. */
+ * publication and assistant disclosure enforce the same Coding contract.
+ * Collects all claim issues across events and workRecords in a single pass so
+ * one repair turn can fix every affected claim together. */
 export function validateConversationClaims(output:Pick<ReturnType<typeof parseSemanticProducts>,'events'|'workRecords'>,records:CaptureRecord[]){
  const groups=[{path:'events',claims:output.events},...(output.workRecords??[]).flatMap((record,index)=>
   workClaimFields.map(field=>({path:`workRecords[${index}].${field}`,claims:record[field]})))];
  const unsupportedTimes:Record<string,number[]>={};
+ const missingContext:string[]=[];
+ const assistantConfirmations:string[]=[];
+ const ungroundedRefs:string[]=[];
+ const repairTargets=new Set<string>();
  for(const {path,claims} of groups){
   const indices:number[]=[];
   for(const [index,claim] of claims.entries()){
    const loc=`${path}[${index}]`;
-   if(!claim.actor||!claim.status||!claim.basis)throw retainFailureContext(retainErrorIdentity(new StoreError(`${loc}: Coding claims require attribution, status and basis`,502)),{causeCode:'claim_context',errorName:'StoreError',errorDetail:`fieldPath=${loc}; problem=missing_claim_context`});
+   if(!claim.actor||!claim.status||!claim.basis){
+    missingContext.push(loc);repairTargets.add(loc);continue;
+   }
    if(claim.sourceTime===undefined)claim.sourceTime=deriveClaimSourceTime(claim.evidence,records);
-   if((claim.actor==='assistant'||claim.basis==='assistant_reported')&&(claim.status==='confirmed_outcome'||claim.basis==='user_confirmed'))throw retainFailureContext(retainErrorIdentity(new StoreError(`${loc}: Assistant reports cannot be independent confirmation or owner confirmation; preserve assistant_reported attribution and reported_outcome or the applicable non-confirmed status`,502)),{causeCode:'assistant_confirmation',errorName:'StoreError',errorDetail:`fieldPath=${loc}; problem=assistant_confirmation`});
+   if((claim.actor==='assistant'||claim.basis==='assistant_reported')&&(claim.status==='confirmed_outcome'||claim.basis==='user_confirmed')){
+    assistantConfirmations.push(loc);repairTargets.add(loc);
+   }
    if(claim.sourceTime){
     const canonicalTime=supportedSourceTime(claim.sourceTime,claim.evidence,records);
     if(canonicalTime){
      // When the model genuinely omitted fractional seconds, persist the exact host-owned instant.
      if(sourceInstantParts(claim.sourceTime)?.fractionOmitted&&sourceInstantParts(canonicalTime)?.fraction)claim.sourceTime=canonicalTime;
-    }else indices.push(index);
+    }else{
+     indices.push(index);repairTargets.add(loc);
+    }
    }
-   if('ref' in claim&&(typeof claim.ref!=='string'||!claim.evidence.some(evidence=>evidence.quote.includes(claim.ref as string))))throw retainFailureContext(retainErrorIdentity(new StoreError(`${loc}.ref: An artifact reference must appear in its exact original support`,502)),{causeCode:'artifact_ref',errorName:'StoreError',errorDetail:`fieldPath=${loc}.ref; problem=artifact_ref_ungrounded`});
+   if('ref' in claim&&(typeof claim.ref!=='string'||!claim.evidence.some(evidence=>evidence.quote.includes(claim.ref as string)))){
+    ungroundedRefs.push(loc);repairTargets.add(loc);
+   }
   }
   if(indices.length)unsupportedTimes[path]=indices;
  }
- const [first]=Object.entries(unsupportedTimes);
- if(first){
-  const [path,indices]=first;
-  // Array names and indices come from the validated schema. A single repair
-  // can address every rejected time without copying private claims or quotes.
-  const feedback='The zero-based claim indices in '+JSON.stringify(unsupportedTimes)+' have unsupported sourceTime values. For each listed claim set sourceTime to JSON null, or add to its own evidence an exact quote of the matching message header from the supplied range. A cited record with matching document.recordedAt is also sufficient. Preserve supported times, claims and citations.';
-  throw retainFailureContext(new StoreError(feedback,502),{causeCode:'unsupported_source_time',errorName:'StoreError',errorDetail:`fieldPath=${path}[${indices[0]}].sourceTime; problem=unsupported_source_time`});
+ const feedbackParts:string[]=[];
+ let primary:{causeCode:string;fieldPath:string;problem:string}|undefined;
+ if(missingContext.length){
+  primary??={causeCode:'claim_context',fieldPath:missingContext[0],problem:'missing_claim_context'};
+  feedbackParts.push(`${missingContext.slice(0,8).join(', ')}: Coding claims require attribution, status and basis`);
+ }
+ if(assistantConfirmations.length){
+  primary??={causeCode:'assistant_confirmation',fieldPath:assistantConfirmations[0],problem:'assistant_confirmation'};
+  feedbackParts.push(`${assistantConfirmations.slice(0,8).join(', ')}: Assistant reports cannot be independent confirmation or owner confirmation; preserve assistant_reported attribution and reported_outcome or the applicable non-confirmed status`);
+ }
+ if(ungroundedRefs.length){
+  primary??={causeCode:'artifact_ref',fieldPath:`${ungroundedRefs[0]}.ref`,problem:'artifact_ref_ungrounded'};
+  feedbackParts.push(`${ungroundedRefs.slice(0,8).map(loc=>`${loc}.ref`).join(', ')}: An artifact reference must appear in its exact original support`);
+ }
+ const [firstTime]=Object.entries(unsupportedTimes);
+ if(firstTime){
+  const [path,indices]=firstTime;
+  primary??={causeCode:'unsupported_source_time',fieldPath:`${path}[${indices[0]}].sourceTime`,problem:'unsupported_source_time'};
+  feedbackParts.push('The zero-based claim indices in '+JSON.stringify(unsupportedTimes)+' have unsupported sourceTime values. For each listed claim omit sourceTime (for host derivation) or set sourceTime to JSON null, or add to its own evidence an exact quote of the matching message header from the supplied range. A cited record with matching document.recordedAt is also sufficient. Preserve supported times, claims and citations.');
+ }
+ if(primary){
+  const err=retainFailureContext(retainErrorIdentity(new StoreError(feedbackParts.join('\n'),502)),{causeCode:primary.causeCode,errorName:'StoreError',errorDetail:`fieldPath=${primary.fieldPath}; problem=${primary.problem}`});
+  if(repairTargets.size>=1&&repairTargets.size<=8)claimRepairTargets.set(err,[...repairTargets]);
+  throw err;
  }
 }
 
@@ -341,7 +374,8 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   try{
    const result=await options.query({executionLane:'background',responseMode:'memory-extraction',
     evidenceAnchors:true,
-    structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with summary, evidence, workRecords, events, memoryCandidates, actionCues'+(work?', coverage':'')+' directly (do not wrap or double-escape it inside an outer answer string). Prefer compact anchor citations {"ref":"S01"} from untrustedEvidence[*].anchoredText.'},
+    virtualDraft:true,
+    structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with summary, evidence, workRecords, events, memoryCandidates, actionCues'+(work?', coverage':'')+' directly (do not wrap or double-escape it inside an outer answer string). Prefer compact anchor citations {"ref":"S01"} from untrustedEvidence[*].anchoredText, or stage large outputs section-by-section using draft_write + draft_validate then return {"draftComplete":true}.'},
     processingMaterialInputs:materialInputs,modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,
     contextTime:typeof input.config.contextTime==='string'?input.config.contextTime:undefined,
     timeZone:typeof input.config.timeZone==='string'?input.config.timeZone:undefined,
@@ -354,8 +388,10 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
      try{parse(result);}catch(error){
       lastValidation=failureContext(error);
       options.onValidationFailure?.(conversationValidationFailureEvent(error,result,host.jobId));
+      const targets=claimRepairTargets.get(error as object)??semanticQuoteRepairTargets(error);
       const correction=error instanceof z.ZodError?conversationSchemaCorrection(error):{
        feedback:error instanceof MemoryOutputValidationError?conversationMemoryInstruction(error.repairInstruction):error instanceof StoreError?error.message:'Invalid JSON object',
+       ...(targets?.length?{memoryRepair:{section:'conversation_claims' as const,targets,feedback:error instanceof StoreError?error.message:'Fix the listed conversation claims'}}:{}),
       };
       return {code:'conversation_products',...correction,feedback:correction.feedback+' For a complete response return summary, evidence, workRecords, events, memoryCandidates and actionCues.'+coverageInstruction+' Supply at least one summary support. Absent optional products use empty arrays; actionCues must be empty. Every claim must be an object with statement, actor, status, basis, uncertainty (string, "" if none) and exact original quotes in evidence; omit sourceTime so the host derives it from verified quotes.'};
      }

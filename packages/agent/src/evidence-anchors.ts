@@ -379,6 +379,20 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
       return node;
     }
 
+    // Scoped conversation_claims patch targeting a top-level evidence slot:
+    // `{"path": "evidence[0]", "value": {"ref": "S02"}}`.
+    if (typeof node.path === 'string' && /^evidence\[\d+\]$/.test(node.path) && Object.hasOwn(node, 'value')) {
+      const val = node.value;
+      if ((typeof val === 'string' && ANCHOR_TOKEN_PATTERN.test(val.trim())) || (isPlainRecord(val) && (Object.hasOwn(val, 'ref') || Object.hasOwn(val, 'refs')))) {
+        const expanded = expandEvidenceEntry(val);
+        if (expanded.length === 1) return {...node, value: expanded[0]};
+        if (expanded.length > 1) {
+          errors.push(`Patch for ${node.path} must reference a single anchor (${firstAnchor}–${lastAnchor}).`);
+        }
+        return node;
+      }
+    }
+
     const next: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(node)) {
       next[key] = walk(value, key);
