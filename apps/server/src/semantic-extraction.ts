@@ -54,12 +54,17 @@ const quoteFeedback={
 } as const;
 type QuoteProblem=keyof typeof quoteFeedback;
 
-function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined):{offset:number;length:number;quote:string}|QuoteProblem{
- if(!record||authorized?.length===0)return 'quote_evidence_undeclared';
+const quoteRepairTargets=new WeakMap<object,readonly string[]>();
+export function semanticQuoteRepairTargets(error:unknown):readonly string[]|undefined{
+ return error&&typeof error==='object'?quoteRepairTargets.get(error):undefined;
+}
+
+function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorized:{offset:number;length:number}[]|undefined,cited:Set<string>|undefined):{offset:number;length:number;quote:string}|{problem:QuoteProblem;matchOffsets?:number[]}{
+ if(!record||authorized?.length===0)return {problem:'quote_evidence_undeclared'};
  const text=record.ocrText??'',scope=authorized??[{offset:0,length:text.length}];
  const matched=locateMemoryQuote(text,span.quote,span.offset,span.quote.length,scope);
- if('code' in matched)return matched.code==='quote_length_mismatch'?'quote_not_found':matched.code;
- return cited&&!cited.has(span.id)?'missing_citation':matched;
+ if('code' in matched)return {problem:matched.code==='quote_length_mismatch'?'quote_not_found':matched.code,...(matched.matchOffsets?{matchOffsets:matched.matchOffsets}:{})};
+ return cited&&!cited.has(span.id)?{problem:'missing_citation'}:matched;
 }
 
 /** Every consumer reuses these exact L1 ranges. Products never become original evidence. */
@@ -67,23 +72,29 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
  if(Buffer.byteLength(answer)>64000)throw retainErrorIdentity(new StoreError('Semantic output exceeds the 64 KB response budget',502));
  const output=semanticProductsSchema.extend({memoryCandidates:workContract?z.array(claimSchema):semanticProductsSchema.shape.memoryCandidates}).parse(JSON.parse(answer));
  if(new Set(output.actionCues.flatMap(c=>c.evidence.map(e=>e.id))).size>30)throw retainErrorIdentity(new StoreError('At most 30 distinct originals may support the bounded action cues',502));
- const claimGroups=(path:string,claims:{evidence:SemanticQuote[]}[])=>claims.map((claim,i)=>({path:path+'['+i+'].evidence',spans:claim.evidence}));
- const memoryGroups=output.memoryCandidates.map((candidate,i)=>({path:'memoryCandidates['+i+'].evidence',spans:(candidate.evidence??[]).map(span=>{
+ const claimGroups=(path:string,claims:{evidence:SemanticQuote[]}[])=>claims.map((claim,i)=>({path:path+'['+i+'].evidence',target:path+'['+i+']',spans:claim.evidence}));
+ const memoryGroups=output.memoryCandidates.map((candidate,i)=>({path:'memoryCandidates['+i+'].evidence',target:'memoryCandidates['+i+']',spans:(candidate.evidence??[]).map(span=>{
   if(span.image||typeof span.quote!=='string')throw retainErrorIdentity(new StoreError('Text-only semantic extraction cannot authorize image evidence',502));
   return span as SemanticQuote;
  })}));
- const groups=[{path:'evidence',spans:output.evidence},...claimGroups('events',output.events),
+ const groups=[{path:'evidence',target:undefined as string|undefined,spans:output.evidence},...claimGroups('events',output.events),
   ...(output.workRecords??[]).flatMap((record,i)=>workClaimFields.flatMap(field=>claimGroups('workRecords['+i+'].'+field,record[field]))),
   ...claimGroups('actionCues',output.actionCues),...memoryGroups];
- const cited=citationIds&&new Set(citationIds),issues=new Map<QuoteProblem,string[]>(),ranges:{id:string;offset:number;length:number}[]=[];
- for(const {path,spans} of groups)for(const [i,span] of spans.entries()){
+ const cited=citationIds&&new Set(citationIds),issues=new Map<QuoteProblem,string[]>(),repairTargets=new Set<string>(),ranges:{id:string;offset:number;length:number}[]=[];
+ let hasMissingCitation=false;
+ for(const {path,target,spans} of groups)for(const [i,span] of spans.entries()){
   const matched=quoteOffset(span,records.find(record=>record.id===span.id),authorizedRanges?.filter(range=>range.id===span.id),cited);
-  if(typeof matched==='object'){
+  if('offset' in matched){
    // Keep the verbatim original slice and offset for consumers that open a different window.
    span.offset=matched.offset;span.quote=matched.quote;ranges.push({id:span.id,offset:matched.offset,length:matched.length});
   }else{
-   const location=path+'['+i+'].'+quoteFeedback[matched].field,locations=issues.get(matched);
-   if(locations)locations.push(location);else issues.set(matched,[location]);
+   const {problem,matchOffsets}=matched;
+   if(problem==='missing_citation')hasMissingCitation=true;
+   const location=path+'['+i+'].'+quoteFeedback[problem].field+(matchOffsets?.length?` (offsets: ${matchOffsets.join(', ')})`:'');
+   const locations=issues.get(problem);
+   if(locations)locations.push(location);else issues.set(problem,[location]);
+   const claimTarget=target??(path==='evidence'?`evidence[${i}]`:undefined);
+   if(claimTarget&&!claimTarget.startsWith('actionCues'))repairTargets.add(claimTarget);
   }
  }
  const [firstIssue]=issues;
@@ -92,7 +103,10 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
   // Only schema-owned paths and counts leave the validator. Keep feedback
   // bounded even if a whole response omitted its outer citations.
   const feedback=[...issues].map(([reason,paths])=>paths.slice(0,8).join(', ')+(paths.length>8?' (and '+(paths.length-8)+' more)':'')+' — '+quoteFeedback[reason].instruction).join('\n');
-  throw retainFailureContext(new StoreError(feedback,502),{causeCode:problem,errorName:'StoreError',errorDetail:'fieldPath='+locations[0]+'; problem='+problem});
+  const firstLocation=locations[0].replace(/ \(offsets:.*\)$/,'');
+  const err=retainFailureContext(new StoreError(feedback,502),{causeCode:problem,errorName:'StoreError',errorDetail:'fieldPath='+firstLocation+'; problem='+problem});
+  if(!hasMissingCitation&&repairTargets.size>=1&&repairTargets.size<=8)quoteRepairTargets.set(err,[...repairTargets]);
+  throw err;
  }
  // Stable union coalesces overlapping spans, so downstream checkpoints cannot double count text.
  const evidenceRanges:typeof ranges=[];for(const range of ranges.sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset)){const old=evidenceRanges.at(-1);if(old?.id===range.id&&range.offset<=old.offset+old.length)old.length=Math.max(old.length,range.offset+range.length-old.offset);else evidenceRanges.push({...range});}

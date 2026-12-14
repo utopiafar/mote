@@ -67,6 +67,9 @@ export interface QueryExecutionContext {
   /** Opt-in host-owned deterministic segment anchors ([S01], [S02], ...) for
    * compact verbatim evidence grounding without copying long substrings. */
   evidenceAnchors?:boolean;
+  /** Opt-in host-managed in-memory virtual draft staging tools (draft_write / draft_validate)
+   * over the per-run tool port, without exposing filesystem or shell access. */
+  virtualDraft?:boolean;
   /** Immutable host manifest receipts for a durable query, never read grants. */
   contextCapabilitySnapshot?:readonly {name:string;version:string;fingerprint:string}[];
   /** Revalidate the task's frozen input at each model admission and send. */

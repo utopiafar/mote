@@ -1,6 +1,7 @@
 import type {ContextRecord,QueryInput} from './types.js';
 import {ARCHIVE_RECENCY_INSTRUCTIONS,VALID_MEMORY_CONTEXT_INSTRUCTIONS,compactSeedEvidence} from './tasks/evidence-rules.js';
 import {buildEvidenceAnchors} from './evidence-anchors.js';
+import {VIRTUAL_DRAFT_TOOL_NAMES} from './host/virtual-draft.js';
 import {compactMemoryTaskContext,compactMemoryReadCatalog} from './tasks/memory-context.js';
 import {contextToolDefinitions,registeredContextToolDefinitions,imageToolAvailable} from './tool-contributions.js';
 import './skills.js';
@@ -36,14 +37,15 @@ export function taskProfile(input:QueryInput){return prepareTaskContext(input).p
 export function taskTools(input:QueryInput,definitions=()=>contextToolDefinitions(input)):string[]{
   const profile=taskProfile(input);
   const controls=(input.hostControlChannel?.definitions??[]).map(tool=>tool.name);
+  const draftTools=input.virtualDraft?[...VIRTUAL_DRAFT_TOOL_NAMES]:[];
   if(input.hostToolSelection!==undefined){
     const available=new Set(definitions().map(([name])=>name));
     return [...new Set(input.hostToolSelection.filter(name=>available.has(name)))];
   }
-  if(profile.retrieval==='none')return controls;
+  if(profile.retrieval==='none')return [...controls,...draftTools];
   const contextReads=input.evidenceReadRanges?.length
     ?input.evidenceReadRangeFormat==='paged'?['context_evidence','context_evidence_catalog']:['context_evidence']:[];
-  if(input.evidenceIds!==undefined)return [...(input.skill==='calendar-extraction'&&input.actionCatalog?['evidence','action_catalog']:['evidence']),...(input.executionLane==='interactive'&&input.conversation?.historyContext?['conversation_history','conversation_search']:[]),...contextReads,...(input.processingImages?.length&&imageToolAvailable(input)?['read_image']:[]),...controls];
+  if(input.evidenceIds!==undefined)return [...(input.skill==='calendar-extraction'&&input.actionCatalog?['evidence','action_catalog']:['evidence']),...(input.executionLane==='interactive'&&input.conversation?.historyContext?['conversation_history','conversation_search']:[]),...contextReads,...(input.processingImages?.length&&imageToolAvailable(input)?['read_image']:[]),...controls,...draftTools];
   return definitions().map(([name])=>name).filter(name=>name!=='action_catalog');
 }
 /** Internal dispatch keeps every authorized capability; runtime declarations

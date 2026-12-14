@@ -8,7 +8,8 @@ import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from './activ
 import {contextToolDefinitions, pinContextTools, contextToolSnapshot, releaseContextTools} from './tool-contributions.js';
 import {taskTools} from './task-context.js';
 import {assembleHostContext, settleHostCleanup} from './host/run-session.js';
-import {createHostOutputProvider} from './host/output.js';
+import {createHostOutputProvider, hostOutputPolicy} from './host/output.js';
+import {createVirtualDraftBuffer} from './host/virtual-draft.js';
 import {hostOutputService, type HostRunEvent, type HostRunSession} from './host/run-contracts.js';
 import {createRuntimeUsageEvents} from './host/runtime-events.js';
 import {HOST_DELEGATION_CONTROL_DEFINITIONS} from './host/host-delegation.js';
@@ -409,6 +410,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       // using its documented model output ceiling rather than Host maxTokens.
       if(selectedRuntime.id===CODEX_RUNTIME_ID&&initialEstimate+outputReserve>window)throw new AgentProviderError({category:'permanent',code:'processing_limit',executionStarted:false},{source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:options.model});
       let toolRemaining=Math.max(0,window-outputReserve-initialEstimate-2048);
+      const virtualDraft = input.virtualDraft ? createVirtualDraftBuffer() : undefined;
       const controlled=new Set((input.hostControlChannel?.definitions??[]).map(tool=>tool.name));
       const paged=new Set(['evidence','context_evidence','context_evidence_catalog','material_read','attribution_context']);
       const omitted=()=>({text:JSON.stringify({budgetCoverage:{truncated:true,delivered:false,reason:'The tool result did not fit the remaining model context. No result content was delivered. Request a smaller page or use already delivered evidence.'}})});
@@ -418,6 +420,32 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
         try {
           if (!call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) throw new ContextToolError('invalid_tool_arguments', 'Expected object arguments.', 'correct_arguments');
           toolRemaining=Math.max(0,toolRemaining-estimateSerializedTokens({name:call.name,arguments:call.arguments}).tokens-128);
+          if (virtualDraft && call.name === 'draft_write') {
+            const stagedWrite = virtualDraft.stage(call.arguments as Record<string, unknown>);
+            const payload = {text: JSON.stringify(stagedWrite.payload)};
+            traceTool({type: 'tool.completed', stage: 'tool', phase: 'completed', tool: call.name, status: stagedWrite.payload.ok ? 'succeeded' : 'failed', payload: {result: stagedWrite.payload}});
+            return {payload, confirm() { stagedWrite.commit(); }, discard() {}};
+          }
+          if (virtualDraft && call.name === 'draft_validate') {
+            if (!virtualDraft.hasContent()) {
+              const empty = {ok: false, reason: 'empty_draft', feedback: 'Virtual draft is empty. Stage sections with draft_write before calling draft_validate.'};
+              traceTool({type: 'tool.completed', stage: 'tool', phase: 'completed', tool: call.name, status: 'failed', payload: {result: empty}});
+              return {payload: {text: JSON.stringify(empty)}, confirm() {}, discard() {}};
+            }
+            const candidateText = virtualDraft.serialize();
+            const decision = await output.value.evaluate({
+              identity: {runId, runtime: {id: selection.runtime.runtimeId, revision: selection.runtime.binding.revision, profileId: selection.runtime.profileId, profileRevision: selection.runtime.profileRevision, assemblyFingerprint: selection.runtime.assemblyFingerprint}, model: selection.modelSelection},
+              candidate: {text: candidateText},
+              policy: hostOutputPolicy(input),
+              evidence: bridge!,
+              contextUsage: {...metrics, toolResults: bridge!.deliveredCharacters},
+            });
+            const body = decision.kind === 'accepted'
+              ? {ok: true, ready: true, bytes: Buffer.byteLength(candidateText), instruction: 'Draft passed all host validation checks. Return {"draftComplete":true} as your final response.'}
+              : {ok: false, ready: false, reason: decision.reason, feedback: decision.feedback, ...(decision.memoryRepair ? {repairScope: decision.memoryRepair} : {})};
+            traceTool({type: 'tool.completed', stage: 'tool', phase: 'completed', tool: call.name, status: decision.kind === 'accepted' ? 'succeeded' : 'failed', payload: {result: {ok: body.ok, ready: body.ready, ...(decision.kind === 'rejected' ? {reason: decision.reason} : {})}}});
+            return {payload: {text: JSON.stringify(body)}, confirm() {}, discard() {}};
+          }
           if (call.name === skillTool.name) {
             const args = call.arguments as Record<string, unknown>, skill = skills.find(skill => skill.name === args.name);
             if (Object.keys(args).some(key => key !== 'name') || !skill) throw new ContextToolError('invalid_tool_arguments', 'Use an exact Host-granted skill name.', 'correct_arguments');
@@ -501,7 +529,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
         activeBudget: new ActiveExecutionBudget(options.agentTimeoutMs === undefined ? DEFAULT_AGENT_EXECUTION_TIMEOUT_MS : options.agentTimeoutMs),
       };
       const assembly = {systemPrompt: system, prompt, outputSchema, contextUsage: {...metrics, toolResults: 0}, maxTokens: options.maxTokens,
-        evidence: () => bridge!, readTool: readHostTool,
+        evidence: () => bridge!, readTool: readHostTool, ...(virtualDraft ? {virtualDraft} : {}),
         reserveAssistantContext: (tokens: number) => {
           // Newly delivered tool pages and the preceding assistant output can
           // share the next request. Reserve both before confirming exact reads.

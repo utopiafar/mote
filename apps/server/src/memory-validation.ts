@@ -14,7 +14,7 @@ export const validationFeedback={
   quote_length_mismatch:'The declared length differs from quote.length in UTF-16 code units. Omit length; the host computes it.',
   quote_offset_mismatch:'The quote does not match at the declared absolute UTF-16 offset. Omit offset for unique exact matching, or use the correct absolute UTF-16 offset. Never paraphrase the quote.',
   quote_not_found:'The quote is not an exact substring of the original evidence. Copy from the supplied original, not from your previous answer. Preserve whitespace, newlines and the exact Unicode punctuation: curly double quotation marks U+201C/U+201D, curly single quotation marks U+2018/U+2019 and ASCII U+0022/U+0027 are different characters. JSON escaping must decode back to the original characters; it must not replace them. Use separate short exact evidence entries for disjoint supporting passages, even from one ID, rather than retyping a long intervening passage. Keep every substantive claim supported.',
-  quote_ambiguous:'The quote matches multiple authorized positions. Use a longer unique exact quote or an explicit absolute UTF-16 offset.',
+  quote_ambiguous:'The quote matches multiple authorized positions. Use a host segment anchor ({"ref":"S01"}), a longer unique exact quote, or an explicit absolute UTF-16 offset.',
   quote_range:'A quote was outside its supplied evidence segment. Keep the entire quote within one supplied range and use an absolute UTF-16 offset in the full original text.',
   missing_quote:'When supplying evidence spans, include an exact matching quote for every ID in evidenceIds.',
   image_evidence:'Visual evidence requires this run\'s successfully delivered original-image pixels. Use the exact authorized original-image anchor id and image:{originalSha256,viewId} from that delivery, without a quote or text offsets. A locator, interpretation, metadata-only response, draft, or another run\'s view is not pixel proof. Read the necessary authorized image, retain exact OCR quotes for text targets, or report incomplete when required original proof is unavailable.',
@@ -73,15 +73,20 @@ function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];end
  * Fast-path checks verbatim UTF-16 substring; fallback canonicalizes only harmless
  * quote/newline/whitespace/punctuation drift and always returns the verbatim slice from `text`. */
 export function locateMemoryQuote(text:string,quote:string,offset:number|undefined,length:number,ranges:readonly {offset:number;length:number}[]):
-  {offset:number;length:number;quote:string}|{code:QuoteIssueCode;message:string;authorizedMatches?:number} {
+  {offset:number;length:number;quote:string}|{code:QuoteIssueCode;message:string;authorizedMatches?:number;matchOffsets?:number[]} {
   if(length!==quote.length)return {code:'quote_length_mismatch',message:'Memory quote length differs from its UTF-16 length'};
   if(offset===undefined){
     const positions=new Set<number>();
     for(const range of ranges){
       for(let at=text.indexOf(quote,range.offset);at>=0&&at+length<=range.offset+range.length;at=text.indexOf(quote,at+1)){
         positions.add(at);
-        if(positions.size>1)return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:2};
+        if(positions.size>=4)break;
       }
+      if(positions.size>=4)break;
+    }
+    if(positions.size>1){
+      const offsets=[...positions].sort((a,b)=>a-b).slice(0,3);
+      return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:positions.size,matchOffsets:offsets};
     }
     if(positions.size===1){
       const matched=[...positions][0];
@@ -103,8 +108,13 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
           const origEnd=range.offset+mapped.ends[at+canonicalQuote.length-1];
           const origLen=origEnd-origStart;
           canonicalMatches.set(`${origStart}:${origLen}`,{offset:origStart,length:origLen});
-          if(canonicalMatches.size>1)return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:2};
+          if(canonicalMatches.size>=4)break;
         }
+        if(canonicalMatches.size>=4)break;
+      }
+      if(canonicalMatches.size>1){
+        const offsets=[...new Set([...canonicalMatches.values()].map(m=>m.offset))].sort((a,b)=>a-b).slice(0,3);
+        return {code:'quote_ambiguous',message:'Memory quote matches multiple authorized positions',authorizedMatches:canonicalMatches.size,matchOffsets:offsets};
       }
       if(canonicalMatches.size===1){
         const match=[...canonicalMatches.values()][0];
