@@ -65,24 +65,27 @@ export {
   type EphemeralMcpToolInvoker,
 } from './runtime/cli/mcp-bridge.js';
 
-/** The public Agent facade and import capability are exported only through the
- * official composition. It owns runtime/model/output/import selection and
- * reports unavailable dependencies instead of falling back to private paths. */
+/** Cordis-native Agent plugin kernel and public facades. */
 export {
+  MoteAgentService,
+  moteAgentPlugin,
+  httpRuntimePlugin,
+  codexRuntimePlugin,
+  bundledSkillsPlugin,
+  createDefaultAgentContext,
   createAgent,
-  createOfficialAgent,
   createImportAgent,
-  createOfficialImportAgent,
-  resolveOfficialAgentComposition,
-  OfficialCompositionUnavailableError,
-  OFFICIAL_AGENT_COMPOSITION_VERSION,
-  OFFICIAL_AGENT_CONTRIBUTIONS,
-  DSH_OFFICIAL_RUNTIME,
-  CODEX_OFFICIAL_RUNTIME,
+  createCliRuntimeDescriptor,
+  HTTP_RUNTIME_DESCRIPTOR,
+  CODEX_RUNTIME_DESCRIPTOR,
+  AgentRuntimeUnavailableError,
+  type AgentHandle,
+  type AgentRuntimeDescriptor,
   type ManagedRuntimeProvider,
-  type OfficialAgentCompositionResolution,
-  type OfficialAgentCompositionSelection,
-  type OfficialAgentContribution,
-  type OfficialAgentContributionId,
-  type OfficialAgentRuntimeDescriptor,
-} from './official-composition.js';
+  type AgentRunStartEvent,
+  type AgentToolCallEvent,
+  type AgentToolResultEvent,
+  type AgentTextDeltaEvent,
+  type AgentRunCompleteEvent,
+  type AgentRunErrorEvent,
+} from './cordis-kernel.js';

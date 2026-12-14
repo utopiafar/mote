@@ -328,17 +328,30 @@ export async function createContextToolSession(
   // Character counts are observations. Only an explicit caller limit is enforced.
   const toolUsage=()=>({calls,deliveredCharactersBeforeResult:state().deliveredCharacters,unit:'utf16_characters',...(maxToolCalls!==undefined?{remainingCalls:Math.max(0,maxToolCalls-calls)}:{})});
 
-  const executeTool:BridgeToolHandler = async (request, res) => {
-    let tool=request.tool,args:Record<string,unknown>={},metadataOnly=false,dispatchedViaCatalog=false,disclosureDependencies:unknown,disclosureSourceContextDependencies:unknown;
+  type ToolInvocationOutcome = {
+    readonly status: number;
+    readonly value: unknown;
+    readonly serialized?: string;
+    readonly issue?: ContextToolError;
+    readonly onDelivered?: () => void;
+  };
+
+  const invokeTool = async (
+    requestedTool: string,
+    rawArgs: Record<string, unknown>,
+    invokeSignal: AbortSignal,
+  ): Promise<ToolInvocationOutcome | undefined> => {
+    let tool=requestedTool,args:Record<string,unknown>={},metadataOnly=false,dispatchedViaCatalog=false,disclosureDependencies:unknown,disclosureSourceContextDependencies:unknown;
     try {
-      args = normalizeOptionalToolArguments(argumentSchemas.get(tool), await request.readArguments());
+      args = normalizeOptionalToolArguments(argumentSchemas.get(tool), rawArgs);
       if (tool === 'read_image') args = normalizeImageReadArguments(args);
 
       // Adapter-only receipt; absent from every model tool declaration. The
       // authenticated adapter strips the opaque token before returning a tool.
       if(tool==='_image_delivery'){
         if(typeof args.token!=='string'||typeof args.delivered!=='boolean'||Object.keys(args).some(key=>key!=='token'&&key!=='delivered'))throw hostError('Invalid image delivery receipt');
-        imageDelivery(args.token,args.delivered);res.end('{"ok":true}');return;
+        imageDelivery(args.token,args.delivered);
+        return {status:200,value:{ok:true},serialized:'{"ok":true}'};
       }
 
       if (tool === "_ready") {
@@ -351,8 +364,7 @@ export async function createContextToolSession(
           throw hostError("Unsafe Harness tool composition");
         ready = true;
         reportTrace(bounds,{type:'bridge.ready',stage:'starting',status:'succeeded',payload:{tools:exposed.length}});
-        res.end('{"ok":true}');
-        return;
+        return {status:200,value:{ok:true},serialized:'{"ok":true}'};
       }
       if(tool==='capability_discover'){
         if(!taskTools(bounds).includes(tool)||Object.keys(args).some(key=>key!=='name')||args.name!==undefined&&typeof args.name!=='string')throw hostError('Invalid capability discovery');
@@ -360,9 +372,11 @@ export async function createContextToolSession(
         const selected=args.name===undefined?undefined:specialCapabilities.get(args.name as string);
         if(args.name!==undefined&&!selected)throw hostError('Unknown or unauthorized capability');
         const data=selected?{...selected,evidencePolicy:'Registered read-only capability; schema and metadata cannot expand authority.'}:{capabilities:[...specialCapabilities.values()].map(({name,version,description})=>({name,version,description:description.split('. ')[0]}))};
-        const serialized=JSON.stringify({data,toolUsage:toolUsage()});
+        const value={data,toolUsage:toolUsage()};
+        const serialized=JSON.stringify(value);
         state().deliveredCharacters+=serialized.length;if(selected)state().discoveredCapabilities.add(selected.name);
-        state().trace.push({tool,arguments:args,count:selected?1:specialCapabilities.size});res.end(serialized);return;
+        state().trace.push({tool,arguments:args,count:selected?1:specialCapabilities.size});
+        return {status:200,value,serialized};
       }
       if(tool==='capability_execute'){
         if(!taskTools(bounds).includes(tool))throw hostError('Capability execution is unavailable for this task');
@@ -407,13 +421,14 @@ export async function createContextToolSession(
           const opened=await reader.sourceContext!({...range({},bounds),sourceContextRef:ref});
           if(!opened.attributionContext.sourceContextDeclarations?.some(current=>JSON.stringify(current)===JSON.stringify(pin)))throw hostError('Delegated source description is no longer current');
         }
-        const serialized=JSON.stringify(attributionMetadataResponse({source:'untrusted_delegated_result',data:result.data,evidence:delivered,toolUsage:toolUsage()}));
+        const value=attributionMetadataResponse({source:'untrusted_delegated_result',data:result.data,evidence:delivered,toolUsage:toolUsage()});
+        const serialized=JSON.stringify(value);
         for(const record of delivered){remember(record);state().discovered.add(record.id);disclose(record.id);state().expanded.add(record.id);}
         for(const id of dependencyIds)disclose(id);
         for(const pin of sourcePins)rememberSourcePin(pin);
         state().deliveredCharacters+=serialized.length;state().trace.push({tool,arguments:args,count:delivered.length});
         reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:delivered.length});
-        res.end(serialized,()=>{if(result.yield)rejectFailure(new AgentYieldError());});return;
+        return {status:200,value,serialized,onDelivered:()=>{if(result.yield)rejectFailure(new AgentYieldError());}};
       }
       if(tool==='write_report_file'||tool==='edit_report_file'){
         if(!bounds.reportFiles)throw hostError('Report file tools are unavailable for this task');
@@ -426,15 +441,15 @@ export async function createContextToolSession(
         const written=tool==='write_report_file'
           ?bounds.reportFiles.write(args.slot,args.content,args.append)
           :bounds.reportFiles.edit(args.slot,args.old_text,args.new_text);
-        const serialized=JSON.stringify({data:written,toolUsage:toolUsage()});
+        const value={data:written,toolUsage:toolUsage()};
+        const serialized=JSON.stringify(value);
         state().trace.push({tool,arguments:{slot:written.slot,chars:written.chars},count:1});
         reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:1});
-        res.end(serialized);return;
+        return {status:200,value,serialized};
       }
       if (!contributions.has(tool)) {
         if(TOOL_NAMES.includes(tool))throw hostError('Tool is unavailable for this task');
-        res.writeHead(404).end('{"error":"Unknown tool"}');
-        return;
+        return {status:404,value:{error:'Unknown tool'},serialized:'{"error":"Unknown tool"}'};
       }
       if(!dispatchTools(bounds).includes(tool)||!dispatchedViaCatalog&&!taskTools(bounds).includes(tool))throw hostError('Tool is unavailable for this task; use the discovered capability gateway');
       const pin=contributions.get(tool)!;
@@ -642,7 +657,7 @@ export async function createContextToolSession(
           progress(message){assertLive();if(typeof message!=='string'||!message.trim()||message.length>600)throw hostError('Progress message must contain 1–600 characters');reportProgress(bounds,{stage:'model',message:message.trim()});},
         };
         let result:unknown;try{result=await pinnedTools.resolve(pin).execute(args,port);}catch(error){assertLive();if(tool==='context_evidence'&&error instanceof ContextToolError&&error.code==='invalid_tool_arguments')throw new ContextToolError('invalid_evidence_range',error.message,'correct_arguments');throw error;}assertLive();
-        if(progressOnly){res.end(JSON.stringify(result));return;}
+        if(progressOnly)return {status:200,value:result};
         const body=result&&typeof result==='object'&&!Array.isArray(result)?result as Record<string,unknown>:{data:result};
         if(body.image!==undefined||body.imageDelivery!==undefined)throw hostError('Image delivery requires an actual Host image read');
         type OriginalProof={record:ContextRecord;range?:{start:number;end:number}};
@@ -764,7 +779,8 @@ export async function createContextToolSession(
         const traceArguments=materialPage?{ref:args.ref,offset:Number(args.offset??0),length:Number(args.length??4000),...(args.includeWorkRecords===true?{includeWorkRecords:true}:{})}:{...args,...scope};
         const count=tool==='material_catalog'&&data&&typeof data==='object'&&Array.isArray((data as {items?:unknown}).items)?(data as {items:unknown[]}).items.length:Array.isArray(data)?data.length:data===undefined?0:1;
         state().deliveredCharacters+=serialized.length;state().trace.push({tool,arguments:traceArguments,count,...(materialPage?{materialPage:{requestedLength:Number(args.length??4000),returnedLength:String(materialPage.text??'').length}}:{}),...(tool==='attribution_context'&&data&&typeof data==='object'?{attributionPage:{contextFingerprint:String((data as {contextFingerprint?:unknown}).contextFingerprint),offset:Number((data as {offset?:unknown}).offset),total:Number((data as {total?:unknown}).total),requestedLength:Number(args.length??8000),returnedLength:String((data as {text?:unknown}).text??'').length}}:{})});
-        reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:state().trace.at(-1)!.count});res.end(serialized);return;
+        reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:state().trace.at(-1)!.count});
+        return {status:200,value:publicResult,serialized};
       }
       if(pin.requires.includes('readImage')){
         // A direct dialogue image is already identified by its exact id and has
@@ -790,7 +806,7 @@ export async function createContextToolSession(
         if((restricted||processingImages.length>0)&&(!imageGrant||selection.attachmentId!==undefined||selection.expectedImageSha256!==undefined&&selection.expectedImageSha256!==imageGrant.originalSha256))throw new ContextToolError('evidence_scope_denied','Use only an exact original-image id and hash listed in authorizedImages. This grant does not permit other captures or attachments.','correct_arguments');
         if(typeof args.id!=='string'||!state().expanded.has(args.id)&&!imageGrant||!reader.readImage)throw hostError('Expand derived evidence before reading an authorized image');
         for(;;){
-          if(closing||res.destroyed)return;
+          if(closing||invokeSignal.aborted)return undefined;
           const direct=directImages.some(image=>image.id===args.id);
           const record=direct?directImageRecords.get(args.id):(await wait(reader.evidence({ids:[args.id]})))[0],scope=range({},bounds);
           const document=documentSchema.safeParse((record?.provenance as {document?:unknown}|undefined)?.document),at=record&&sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
@@ -809,7 +825,7 @@ export async function createContextToolSession(
           let packed:ImagePayload;try{packed=await pinnedTools.resolve(pin).execute(args,imagePort) as ImagePayload;}catch(error){assertLive();throw error;}assertLive();
           if(!rawImage||packed.id!==selection.id||packed.attachmentId!==selection.attachmentId||packed.view!==selection.view||packed.expectedImageSha256!==selection.expectedImageSha256||!isDeepStrictEqual(packed.region,selection.region)||packed.image?.data!==rawImage.data||packed.image&&packed.image.mimeType!==rawImage.mimeType)throw hostError('Image result does not match the actual Host read');
           const image={...rawImage,...(packed.image?{mimeType:packed.image.mimeType,data:packed.image.data}:{})};
-          if(closing||res.destroyed)return;
+          if(closing||invokeSignal.aborted)return undefined;
           const metadata=selection.view==='metadata';
           let imageView:ImageView|undefined;
           if(image.imageView){
@@ -824,20 +840,21 @@ export async function createContextToolSession(
           const publicView:ImageViewTrace|undefined=packed.imageView?structuredClone(packed.imageView):undefined;
           if(publicView){const {id,attachmentId,delivery,...view}=publicView;if(id!==selection.id||attachmentId!==selection.attachmentId||delivery!==(metadata?'metadata':'pending')||!isDeepStrictEqual(view,imageView))throw hostError('Image view does not match its actual producer');}else if(imageView)throw hostError('Image result omitted the actual view');
           const imageBudget=()=>({remainingPayloads:Math.max(0,4-disclosedImages.size),maxRegionSide:IMAGE_REGION_MAX_SIDE,maxOutputBytes:IMAGE_MAX_BYTES});
-          const sendImageResult=(result:Record<string,unknown>,entry:ToolTrace)=>{
+          const sendImageResult=(result:Record<string,unknown>,entry:ToolTrace):ToolInvocationOutcome=>{
             const {image:payload,imageDelivery:receipt,...text}=result;
             const characters=JSON.stringify(text).length;
-            state().deliveredCharacters+=characters;state().trace.push(entry);reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:1});res.end(JSON.stringify(result));
+            state().deliveredCharacters+=characters;state().trace.push(entry);reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:1});
+            return {status:200,value:result};
           };
           if(metadata){
             if(image.data!==undefined||imageView?.output)throw hostError('Metadata must not include image bytes');
             // Native metadata is still personal context. Its private receipt
             // tracks the original without granting a pixel or citation ACK.
             execution.getStore()?.privacyIds.add(selection.id);
-            sendImageResult({source:'untrusted_personal_context',...selection,imageView:publicView,imageBudget:imageBudget(),toolUsage:toolUsage()},{tool,arguments:selection,count:1,imageView:publicView});
+            const outcome=sendImageResult({source:'untrusted_personal_context',...selection,imageView:publicView,imageBudget:imageBudget(),toolUsage:toolUsage()},{tool,arguments:selection,count:1,imageView:publicView});
             // Metadata alone cannot claim empty complete disclosure. A later
             // confirmed pixel read supplies this original's actual lineage.
-            state().metadataImageIds.add(selection.id);return;
+            state().metadataImageIds.add(selection.id);return outcome;
           }
           if(!['image/png','image/jpeg','image/webp'].includes(image.mimeType)||typeof image.data!=='string'||!image.data.length||image.data.length>12*1024*1024)throw hostError('Invalid image output');
           const bytes=Buffer.from(image.data,'base64'),sha256=createHash('sha256').update(bytes).digest('hex'),key=image.mimeType+':'+sha256;
@@ -847,8 +864,8 @@ export async function createContextToolSession(
             !imageView.region&&(sha256!==imageView.original.sha256||image.mimeType!==imageView.original.mimeType)))throw hostError('Image output does not match its declared view');
           const existing=disclosedImages.get(key);
           if(existing&&!existing.confirmed){
-            let disconnected!:()=>void;const connectionClosed=new Promise<void>(resolve=>{disconnected=resolve;res.once('close',disconnected);});
-            try{await Promise.race([existing.ready,connectionClosed]);}finally{res.off('close',disconnected);}
+            let disconnected!:()=>void;const connectionClosed=new Promise<void>(resolve=>{disconnected=resolve;if(invokeSignal.aborted)resolve();else invokeSignal.addEventListener('abort',disconnected,{once:true});});
+            try{await Promise.race([existing.ready,connectionClosed]);}finally{invokeSignal.removeEventListener('abort',disconnected);}
             // Authorization may have changed while another adapter prepared its
             // image. Read again rather than reuse the pre-wait permission result.
             continue;
@@ -869,12 +886,12 @@ export async function createContextToolSession(
             execution.getStore()?.reservations.add(delivery);
           }
           if(firstSelection&&publicView)publicView.delivery='already_disclosed';
-          sendImageResult({source:'untrusted_personal_context',...selection,...(publicView?{imageView:publicView}:{}),...(firstSelection?{
+          const outcome=sendImageResult({source:'untrusted_personal_context',...selection,...(publicView?{imageView:publicView}:{}),...(firstSelection?{
             imageDisclosure:{status:'already_disclosed',sha256,mimeType:image.mimeType,firstSelection,...(existing?.imageView?{firstImageView:existing.imageView}:{})},
             message:'These exact image bytes were already supplied in this query. Use the earlier image with this selection’s own source attribution.',
           }:{image:{mimeType:image.mimeType,data:image.data},imageDelivery:delivery!.token}),imageBudget:imageBudget(),toolUsage:toolUsage()},{tool,arguments:selection,count:1,...(publicView?{imageView:publicView}:{})});
           if(existing?.confirmed){if(!state().records.has(selection.id))remember(project({...record,ocrText:''},0,0,bounds.timeZone));disclose(selection.id);}
-          return;
+          return outcome;
         }
       }
       throw hostError('The registered read operation is unavailable');
@@ -885,11 +902,10 @@ export async function createContextToolSession(
       repeatedFailures=signature===previousFailure?repeatedFailures+1:1;previousFailure=signature;
       if(repeatedFailures>=3)issue=new ContextToolError('repeated_tool_failure','The same invalid tool request failed three times. This run has stopped; no output will be committed.','stop',{originalCode:issue.code});
       reportTrace(bounds,{type:'tool.rejected',stage:'tool',tool,status:'rejected',payload:{...issue.toJSON(),call:calls,repeatCount:repeatedFailures,...toolUsage()}});
-      res.writeHead(400).end(JSON.stringify({error:issue.message,toolError:issue.toJSON(),toolUsage:toolUsage()}));
       if(issue.recovery==='stop'||maxToolCalls!==undefined&&calls>maxToolCalls+2)rejectFailure(issue.code==='image_disclosure_disabled'
         ?new AgentResponseError('Original-image access for queries is off.','image_disclosure_disabled')
         :new AgentResponseError('Tool failure recovery exhausted.','tool_failure'));
-
+      return {status:400,value:{error:issue.message,toolError:issue.toJSON(),toolUsage:toolUsage()},issue};
     }
   };
   // Staged execution owns a private working view. The only eligible ledger is
@@ -974,19 +990,15 @@ export async function createContextToolSession(
       const abort=()=>{stage!.cancelled=signal.reason;discard();};
       stage={base,state:working,evidence:[],privacyIds:new Set(),privacyBodies:new Set(),privacySources:new Map(),signal,replay:options?.replay===true,callbacks:[],delivered:[],reservations:new Set(),checks:new Set(),status:'reading',discard};activeStages.add(stage);
       signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();
-      let status=200,body:string|undefined;
-      const reply={get destroyed(){return signal.aborted||closing;},writeHead(code:number){status=code;return reply;},end(value:string,delivered?:()=>void){body=value;if(delivered)stage!.delivered.push(delivered);},once(){},off(){}};
-      await execution.run(stage,()=>executeTool({tool,readArguments:async()=>args},reply));
+      const outcome=await execution.run(stage,()=>invokeTool(tool,args,signal));
       if(stage.status==='discarded'){clearImages();signal.throwIfAborted();throw new ContextToolError('bridge_closing','The tool session closed before delivery','stop');}
       signal.throwIfAborted();bounds.assertContextAuthority?.();
       if(stage.fatal)throw stage.fatal;
-      if(status>=400){
-        let issue:Record<string,unknown>|undefined;try{issue=(JSON.parse(body??'{}') as {toolError?:Record<string,unknown>}).toolError;}catch{}
-        const recovery=issue?.recovery==='correct_arguments'||issue?.recovery==='use_existing_evidence'||issue?.recovery==='stop'?issue.recovery:'stop';
-        throw new ContextToolError(typeof issue?.code==='string'?issue.code:'context_tool_failed',typeof issue?.message==='string'?issue.message:'The tool could not complete.',recovery,issue?.details&&typeof issue.details==='object'?issue.details as Record<string,unknown>:{});
-      }
-      if(typeof body!=='string')throw new ContextToolError('context_tool_failed','The tool produced no deliverable response','stop');
-      const value:unknown=JSON.parse(body);stage.status='pending';
+      if(!outcome)throw new ContextToolError('context_tool_failed','The tool produced no deliverable response','stop');
+      if(outcome.issue)throw outcome.issue;
+      if(outcome.status>=400)throw new ContextToolError('context_tool_failed','The tool could not complete.','stop');
+      if(outcome.onDelivered)stage.delivered.push(outcome.onDelivered);
+      const value:unknown=outcome.value;stage.status='pending';
       const current=stage;
       return {value,
         confirm(){
@@ -1018,17 +1030,43 @@ export async function createContextToolSession(
       };
     }catch(error){stage?.discard();release();throw error;}
   };
+  const sendHttpOutcome=(res:Parameters<BridgeToolHandler>[1],outcome:ToolInvocationOutcome|undefined)=>{
+    if(!outcome||res.destroyed)return;
+    const body=outcome.serialized??JSON.stringify(outcome.value);
+    if(outcome.status!==200)res.writeHead(outcome.status);
+    res.end(body,outcome.onDelivered);
+  };
   // Every ordinary writer shares the complete stage window. Image ACK is an
   // independent completion, not another read, and must remain able to unblock
   // a reader waiting on an existing image reservation.
   const handle:BridgeToolHandler=async(request,res)=>{
-    if(request.tool==='_image_delivery')return execution.exit(()=>executeTool(request,res));
     const disconnected=new AbortController(),abort=()=>disconnected.abort(new DOMException('Tool client disconnected','AbortError'));
     res.once('close',abort);
     const signal=AbortSignal.any([closeSignal.signal,disconnected.signal,...(bounds.signal?[bounds.signal]:[])]);
+    if(request.tool==='_image_delivery'){
+      try{
+        const rawArgs=await request.readArguments();
+        sendHttpOutcome(res,await execution.exit(()=>invokeTool(request.tool,rawArgs,signal)));
+      }catch(error){
+        const issue=error instanceof ContextToolError?error:new ContextToolError('context_tool_failed','Invalid image delivery receipt','correct_arguments');
+        if(!res.destroyed)res.writeHead(400).end(JSON.stringify({error:issue.message,toolError:issue.toJSON(),toolUsage:toolUsage()}));
+      }finally{res.off('close',abort);}
+      return;
+    }
     let release:(()=>void)|undefined;
-    try{release=await acquireWriter(signal,false);if(!res.destroyed)await execution.exit(()=>executeTool(request,res));}
-    catch(error){if(!res.destroyed)res.writeHead(400).end(JSON.stringify({error:'The tool session closed before delivery'}));}
+    try{
+      release=await acquireWriter(signal,false);
+      if(!res.destroyed){
+        let rawArgs:Record<string,unknown>;
+        try{rawArgs=await request.readArguments();}
+        catch(error){
+          const issue=error instanceof ContextToolError?error:new ContextToolError('context_tool_failed','Expected valid JSON object arguments','correct_arguments');
+          if(!res.destroyed)res.writeHead(400).end(JSON.stringify({error:issue.message,toolError:issue.toJSON(),toolUsage:toolUsage()}));
+          return;
+        }
+        sendHttpOutcome(res,await execution.exit(()=>invokeTool(request.tool,rawArgs,signal)));
+      }
+    }catch{if(!res.destroyed)res.writeHead(400).end(JSON.stringify({error:'The tool session closed before delivery'}));}
     finally{res.off('close',abort);release?.();}
   };
   const session={
