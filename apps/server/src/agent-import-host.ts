@@ -20,6 +20,7 @@ export type {ImportCapability};
 export type ImportCapabilityFactory=(options:Omit<AgentOptions,'reader'>)=>ImportCapability;
 
 export interface AgentImportHostDependencies {
+  readonly agentContext?:AgentOptions['ctx'];
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'configuredFor'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'>;
   readonly modelAuthorization:Pick<BackgroundModelAuthorization,'capture'>;
@@ -75,7 +76,7 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
     const abort=()=>{void runtime?.close();};
     effectiveSignal?.addEventListener('abort',abort,{once:true});
     try{
-      runtime=createCapability({...settings,codex:dependencies.codex,...(cliResolved?{cliRuntime:cliResolved.binding}:{}),runModel:dependencies.runModelFor(settings,connection),
+      runtime=createCapability({...settings,...(dependencies.agentContext?{ctx:dependencies.agentContext}:{}),codex:dependencies.codex,...(cliResolved?{cliRuntime:cliResolved.binding}:{}),runModel:dependencies.runModelFor(settings,connection),
         authorizeModelRequest:()=>{lease();dependencies.authorizeModelRequest();}});
       active.add(runtime);
       const {signal:_signal,operationId:_operationId,...preparedRequest}=prepared;

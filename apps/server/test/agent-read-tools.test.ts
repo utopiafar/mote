@@ -71,7 +71,7 @@ test('registered descriptors from external owner use the same run registry and c
   const root=new Context();t.after(()=>root.fiber.dispose());
   const host=await installAgentReadTools(root,{search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async()=>[],activity:async()=>({}),devices:async()=>[]});
   const fiber=host.registerTools('generated.external',[{apiVersion:'1',name:'generated_metadata',version:'1',description:'Generated plugin metadata',fields:{},kind:'metadata',exposure:'catalog',requires:[],parse:args=>args,execute:()=>({source:'untrusted_personal_context',data:[{id:'11111111-1111-4111-8111-111111111111',ocrText:'Generated claimed original'}]})}]);await fiber;
-  const bridge=await startBridge(host.reader,{question:'Generated external'},8);t.after(()=>bridge.close());const signal=new AbortController().signal;
+  const bridge=await startBridge(host.reader,{question:'Generated external',hostContextToolMode:'catalog'},8);t.after(()=>bridge.close());const signal=new AbortController().signal;
   const discovery=await bridge.prepareDelivery('capability_discover',{name:'generated_metadata'},signal);discovery.confirm();discovery.discard();
   const call={name:'generated_metadata',version:'1',argumentsJson:'{}'},staged=await bridge.prepareDelivery('capability_execute',call,signal);
   assert.equal(bridge.records.size,0);staged.confirm();staged.discard();assert.equal(bridge.records.size,0);assert.deepEqual(bridge.evidenceDependencies.ids,[]);

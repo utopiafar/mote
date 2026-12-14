@@ -18,6 +18,7 @@ import {StoreError} from './evidence-store.js';
 import type {UsageStatistics} from './usage-statistics.js';
 
 export interface AgentRuntimeRegistryDependencies {
+  readonly agentContext?:AgentOptions['ctx'];
   readonly codex:AgentOptions['codex'];
   readonly cliRuntimeHost?:Pick<PluginCliRuntimeHost,'resolve'>;
   /** Trusted build adapter only; settings never choose executable code. */
@@ -200,7 +201,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
   }
 
   private createLiveCliPluginAgent(settings:ModelSettings,reader:ContextReader,host:ReturnType<typeof createAgentModelHost>):QueryAgent {
-    const cliHost=this.dependencies.cliRuntimeHost,codex=this.dependencies.codex,cliTiming=this.cliTiming;
+    const cliHost=this.dependencies.cliRuntimeHost,codex=this.dependencies.codex,agentContext=this.dependencies.agentContext,cliTiming=this.cliTiming;
     const activeRuns=new Set<QueryAgent>();
     let closed=false;
     const resolveLive=()=>{
@@ -227,7 +228,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
           return await resolved.gate.run(async()=>{
             recordWait();
             resolved.binding.assertCurrent?.();
-            const inner=await createModelAgent(settings,reader,codex,host.runModel,host.authorizeModelRequest,resolved.binding);
+            const inner=await createModelAgent(settings,reader,codex,host.runModel,host.authorizeModelRequest,resolved.binding,agentContext);
             activeRuns.add(inner);
             try{return await inner.query({...input,signal},lease);}
             finally{activeRuns.delete(inner);await inner.close();}
@@ -255,7 +256,7 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
       ?d.createModelAgent(runtimeSettings,reader,host,identity)
       :runtimeSettings.protocol==='cli-plugin'
         ?Promise.resolve(this.createLiveCliPluginAgent(runtimeSettings,reader,host))
-        :createModelAgent(runtimeSettings,reader,d.codex,host.runModel,host.authorizeModelRequest));
+        :createModelAgent(runtimeSettings,reader,d.codex,host.runModel,host.authorizeModelRequest,undefined,d.agentContext));
     if(this.shuttingDown||this.isClosed){
       const primary=new StoreError('Agent runtime registry is closed',503);
       try{await inner.close();}catch(cleanup){this.lateCleanupErrors.push(cleanup);throw new AggregateError([primary,cleanup],'Agent startup was stopped and cleanup failed',{cause:primary});}

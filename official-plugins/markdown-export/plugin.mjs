@@ -13,4 +13,10 @@ export const outboundExport = Object.freeze({
   format: Object.freeze({extension: 'md', frontmatter: 'yaml', folder: 'Mote'}),
 });
 
-export default outboundExport;
+export const name = 'mote.official.markdown-export';
+export const inject = ['moteOutboundExport'];
+export function apply(ctx) {
+  ctx.moteOutboundExport.register(outboundExport);
+}
+
+export default {name, inject, apply};

@@ -265,9 +265,9 @@ test('actual HTTP plugin controls authorize owner sessions, reject MCP credentia
     const discovery=await node.app.inject({url:'/api/plugins/host-capabilities',headers:headers(token)});
     assert.equal(discovery.statusCode,200);
     assert.deepEqual(discovery.json(),{
-      connectorService:{runtime:'service',factoryExports:['connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
-      processingService:{runtime:'service',factoryExports:['backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
-      agentRuntimeService:{runtime:'service',factoryExports:['cliRuntime','default'],surfaces:['agent'],supportedCapabilities:['agent.runtime','agent.runtime.query','agent.runtime.import']},
+      connectorService:{runtime:'service',factoryExports:['apply','connector','default'],surfaces:['ingress'],supportedCapabilities:['source.connector']},
+      processingService:{runtime:'service',factoryExports:['apply','backendPlugin','outboundExport','default'],surfaces:['processing'],supportedCapabilities:['processing.pack','outbound.export']},
+      agentRuntimeService:{runtime:'service',factoryExports:['apply','cliRuntimeDriver','default'],surfaces:['agent'],supportedCapabilities:['agent.runtime','agent.runtime.query','agent.runtime.import','agent.tools','agent.plugin']},
     });
     assert.ok(!discovery.body.includes(directory),'discovery never exposes private installation paths');
     const binding = await node.app.inject({url: '/api/memory-spaces/default/binding', headers: headers(token)});

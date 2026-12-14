@@ -1,4 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
+import type {Context} from '@deepseek-ai/cordis';
 import type {CliProbeResult, CliRuntimeBinding, CliRuntimeDriver} from '@mote/agent';
 import type {CliRuntimeOption} from '@mote/shared/models';
 import {LaneConcurrencyGate} from '../concurrency.js';
@@ -21,6 +22,7 @@ export interface ActiveCliRuntime {
   readonly binding: CliRuntimeBinding;
   readonly gate: LaneConcurrencyGate;
   readonly controller: AbortController;
+  disposeCordis?: () => void;
 }
 
 export type PluginCliRuntimeHost = {
@@ -62,6 +64,8 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
   private readonly active = new Map<string, ActiveCliRuntime>();
   private readonly listeners = new Set<() => void>();
   private closed = false;
+
+  constructor(private readonly cordis?: Context) {}
 
   private notify(): void {
     for (const listener of [...this.listeners]) {
@@ -139,6 +143,10 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
         },
       }),
     };
+    const agentService = this.cordis?.get('moteAgent');
+    if (agentService) {
+      entry.disposeCordis = agentService.registerCliRuntime(entry.binding);
+    }
     this.active.set(instanceId, entry);
     this.notify();
   }
@@ -147,6 +155,7 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
     const current = this.active.get(instanceId);
     if (!current) return;
     this.active.delete(instanceId);
+    try { current.disposeCordis?.(); } catch { /* ignore cleanup error */ }
     current.controller.abort({kind: 'revoked'});
     current.gate.close();
     this.notify();
@@ -217,6 +226,7 @@ export class CliRuntimeHost implements PluginCliRuntimeHost {
     for (const instanceId of [...this.active.keys()]) {
       const current = this.active.get(instanceId);
       this.active.delete(instanceId);
+      try { current?.disposeCordis?.(); } catch { /* ignore cleanup error */ }
       current?.controller.abort({kind: 'scope_stopped'});
       current?.gate.close();
     }
