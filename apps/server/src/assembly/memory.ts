@@ -16,6 +16,7 @@ import type {ServerResources} from '../server-resources.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import type {UsageLedger} from '../usage.js';
 import type {PluginCenter} from '../plugin-center.js';
+import type {PluginCliRuntimeHost} from '../plugins/cli-runtime-host.js';
 import {modelsConfigDomain,type ModelSettingsStore} from '../model-settings.js';
 import type {AgentRuntimeRegistry} from '../agent-runtime-registry.js';
 import type {BackgroundModelAuthorization,ModelConnection} from '../background-model-authorization.js';
@@ -126,6 +127,7 @@ export interface MemoryRuntimeDependencies {
   readonly modelAuthorization:BackgroundModelAuthorization;
   readonly modelAuthorizationHost:ModelAuthorizationHost;
   readonly modelSettings:ModelSettingsStore;
+  readonly cliRuntimeHost?:PluginCliRuntimeHost;
   readonly availableModelConnections:()=>ModelConnection[];
   readonly queryAgent:(input:QueryInput,operation?:'query'|'insight',moduleId?:string,usageOwner?:'query'|'caller')=>Promise<QueryResult>;
   readonly agent:AgentRuntimeRegistry;
@@ -152,7 +154,7 @@ export interface MemoryRuntimeDependencies {
 /** Local Memory binding control, owner publication, pipeline, lifecycle and
  * automatic topics host. */
 export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
-  const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
+  const {store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader,memoryRead,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,availableModelConnections,queryAgent,agent,runtimeSettings,memoryConfiguration,memoryBindingControl,topics,lifecycle:lifecycleRuntime,understand,query}=dependencies;
   memoryBindingControl.attach({executor,pipeline:()=>memoryPipeline,lifecycle:()=>lifecycle});
   memoryBindingControl.prepare();
   const memoryOwnerPublication=createLocalMemoryOwnerPublication(memories);
@@ -165,6 +167,17 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const requestCapacity=(profileId?:string,modelOverride?:string):MemoryRequestCapacity|undefined=>{
     const settings=modelSettings.select('memory',profileId).settings;
     if(settings.protocol==='codex-app-server')return nativeRequestCapacity(settings,modelOverride);
+    if(settings.protocol==='cli-plugin'){
+      const declaredWindow=settings.contextWindow===undefined&&settings.pluginInstanceId
+        ?cliRuntimeHost?.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
+        :undefined;
+      const contextWindow=settings.contextWindow!==undefined
+        ?settings.contextWindow
+        :declaredWindow!==undefined&&(settings.maxTokens===undefined||declaredWindow>settings.maxTokens)
+          ?declaredWindow
+          :undefined;
+      return httpMemoryRequestCapacity({...settings,contextWindow});
+    }
     if(settings.provider===OPENCODE_GO_PROVIDER.id){
       const requested={...settings,model:modelOverride??settings.model};
       return httpMemoryRequestCapacity({...requested,...modelSettings.memoryRequestBudget(requested)});
