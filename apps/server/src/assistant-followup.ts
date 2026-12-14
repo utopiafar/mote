@@ -724,7 +724,7 @@ export class AssistantFollowup {
   const nowMs=this.clockMs();
   let cachedStamp:string|undefined;
   const currentStamp=()=>cachedStamp??=this.backoffStamp();
-  const ready=await changes.selectReady(5,
+   const ready=await changes.selectReady(5,
    input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
    active,
    row=>{
@@ -736,7 +736,7 @@ export class AssistantFollowup {
     if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
     if(!this.deferredBackoff.has(row.taskId))return true;
     return !this.isDeferred(row.taskId,nowMs,currentStamp());
-   },{excludeSourceKinds:['upload']});
+   },{requireMaterial:true,excludeSourceKinds:['upload'],excludeSourceIds:[...excluded],maxBackfillAgeMs:automaticBackfillMaxAgeMs});
   if(!ready.length)return;
   const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
   const nextSelection=(pool:typeof ready)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));

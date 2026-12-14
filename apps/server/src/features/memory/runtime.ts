@@ -1,7 +1,7 @@
 import type {FastifyInstance} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {sourceContentTime,sourceIdSchema,type QueryResult} from '@mote/shared';
+import {ProviderFailure,sourceContentTime,sourceIdSchema,type QueryResult} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import {MemoryIntegrationSelectionError,requestMemoryIntegration} from '../../memory-integration.js';
 import {scopeFields,validRange} from '../../query-scope.js';
@@ -131,8 +131,113 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
     child.post('/api/memory-jobs/:id/pause',async req=>dependencies.pipeline().pause(jobId(req.params)));
     child.post('/api/memory-jobs/:id/resume',async req=>{const pipeline=dependencies.pipeline(),id=jobId(req.params);pipeline.resume(id);return pipeline.get(id);});
     child.post('/api/memory-jobs/:id/cancel',async req=>dependencies.pipeline().cancel(jobId(req.params)));
+    const retryJob=(
+      pipeline:MemoryPipeline,
+      job:ReturnType<MemoryPipeline['get']>,
+      options:{modelProfileId?:string;selectedProvider?:string;quotaOnly:boolean;batchId?:string},
+    )=>{
+      const id=job.id,operationId='memory:'+id,control=dependencies.modelAuthorizationHost.control;
+      const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
+      return control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),()=>{
+        for(const row of dependencies.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind='memory.batch' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
+          const step=pipeline.engine.get(String(row.id));
+          if(!step)continue;
+          const parent=step.kind==='memory.batch';
+          const batch=batches.get(parent?step.id:String(step.input.batchId??''));
+          if(options.batchId&&batch?.id!==options.batchId)continue;
+          const selectingModel=parent&&batch&&options.selectedProvider!==undefined&&pipeline.retrySelectsModel(job,batch,options.selectedProvider,options.quotaOnly);
+          if(options.quotaOnly&&!selectingModel)continue;
+          if(!control.stepAuthority(step.id)){control.bindCurrentStep(step);continue;}
+          const currentPhase=step.kind.startsWith('memory.phase.')&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
+          const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
+            step.state==='waiting'&&step.error==='background_model_authorization_required';
+          if(selectingModel||waitingForAuthority||options.batchId&&(parent||currentPhase))control.renewOwnerRetryAuthority(step);
+        }
+        return pipeline.acceptRetry(id,true,options.modelProfileId,{quotaOnly:options.quotaOnly,batchId:options.batchId});
+      });
+    };
+    child.post('/api/memory-jobs/retry-failed',{bodyLimit:8192},async(req,reply)=>{
+      const pipeline=dependencies.pipeline();
+      const {errorCodes,limit}=z.object({
+        errorCodes:z.array(z.string().min(1).max(120)).min(1).max(50).optional(),
+        limit:z.number().int().min(1).max(500).default(200),
+      }).strict().parse(req.body??{});
+      const errorCodeSet=errorCodes?new Set(errorCodes):undefined;
+      const candidates=dependencies.store.db.prepare(
+        `SELECT j.id FROM memory_jobs j
+         WHERE json_extract(j.json,'$.status')='failed'
+            OR (json_extract(j.json,'$.status')='completed' AND EXISTS (
+              SELECT 1 FROM memory_batches b WHERE b.job_id=j.id AND json_extract(b.json,'$.status')='failed'
+            ))
+         ORDER BY COALESCE(json_extract(j.json,'$.updatedAt'),j.created_at) DESC, j.id ASC`,
+      ).all() as {id:string}[];
+      const jobIds:string[]=[];
+      const skippedReasons:Record<string,number>={};
+      let skipped=0;
+      const recordSkip=(reason:string)=>{skipped++;skippedReasons[reason]=(skippedReasons[reason]??0)+1;};
+      const retryableInputPlanStmt=dependencies.store.db.prepare(
+        "SELECT 1 FROM memory_input_plans p JOIN jobs j ON j.id=p.id WHERE p.job_id=? AND json_extract(p.json,'$.batchIds') IS NULL AND j.state IN ('waiting','blocked','failed') LIMIT 1",
+      );
+      for(const candidate of candidates){
+        if(jobIds.length>=limit)break;
+        let job:ReturnType<MemoryPipeline['get']>;
+        try{job=pipeline.get(candidate.id);}catch{continue;}
+        const failedBatches=job.batches.filter(batch=>batch.status==='failed');
+        const retryableBatches=failedBatches.filter(batch=>batch.errorCode!=='memory_context_required');
+        const hasRetryableInputPlan=Boolean(retryableInputPlanStmt.get(job.id));
+        if(errorCodeSet){
+          const jobCodes=new Set<string>([
+            ...(job.errorCode?[job.errorCode]:[]),
+            ...failedBatches.flatMap(batch=>batch.errorCode?[batch.errorCode]:[]),
+          ]);
+          const matchesFilter=[...jobCodes].some(code=>errorCodeSet.has(code));
+          if(!matchesFilter)continue;
+          const retryableMatches=retryableBatches.some(batch=>batch.errorCode!==undefined&&errorCodeSet.has(batch.errorCode))
+            ||Boolean(job.errorCode&&errorCodeSet.has(job.errorCode)&&(retryableBatches.length>0||hasRetryableInputPlan));
+          if(!retryableMatches){
+            if(failedBatches.some(batch=>batch.errorCode==='memory_context_required'&&errorCodeSet.has('memory_context_required'))){
+              recordSkip('memory_context_required');
+            }else{
+              recordSkip('no_retryable_batches');
+            }
+            continue;
+          }
+        }
+        if(['paused','pausing','cancelled'].includes(job.status)){recordSkip(job.status);continue;}
+        if(job.status==='running'){recordSkip('already_running');continue;}
+        if(!retryableBatches.length&&!hasRetryableInputPlan){
+          if(failedBatches.length>0&&failedBatches.every(batch=>batch.errorCode==='memory_context_required')){
+            recordSkip('memory_context_required');
+          }else{
+            recordSkip('no_retryable_batches');
+          }
+          continue;
+        }
+        try{
+          // Strictly same-model retry (no modelProfileId escalation).
+          const accepted=retryJob(pipeline,job,{quotaOnly:false});
+          void accepted.completion.catch(()=>{});
+          jobIds.push(job.id);
+        }catch(error){
+          if(error instanceof ProviderFailure){
+            recordSkip(error.details.code||'retry_cooldown');
+          }else if(error instanceof StoreError&&error.statusCode===409){
+            const lower=error.message.toLowerCase();
+            const reason=lower.includes('running')?'already_running'
+              :lower.includes('cancelled')?'cancelled'
+              :lower.includes('paused')?'paused'
+              :lower.includes('model')?'model_unavailable'
+              :'conflict';
+            recordSkip(reason);
+          }else{
+            throw error;
+          }
+        }
+      }
+      return reply.code(202).send({retried:jobIds.length,skipped,jobIds,skippedReasons});
+    });
     child.post('/api/memory-jobs/:id/retry',async(req,reply)=>{
-      const pipeline=dependencies.pipeline(),id=jobId(req.params),operationId='memory:'+id,control=dependencies.modelAuthorizationHost.control;
+      const pipeline=dependencies.pipeline(),id=jobId(req.params),operationId='memory:'+id;
       const {target}=z.object({target:z.enum(['topics','provider-quota']).optional()}).parse(req.query);
       const {modelProfileId,batchId}=z.object({modelProfileId:modelProfileIdSchema.optional(),batchId:z.string().uuid().optional()}).parse(req.body??{});
       const quotaOnly=target==='provider-quota';
@@ -149,24 +254,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       const selectedProvider=modelProfileId===undefined?undefined:dependencies.modelSettings.select('memory',modelProfileId).settings.provider;
       // The retry can select a different model. Renew the owner grant for the
       // exact batch being retried, and for a parked phase of its current generation.
-      const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
-      const accepted=control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),()=>{
-        for(const row of dependencies.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind='memory.batch' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
-          const step=pipeline.engine.get(String(row.id));
-          if(!step)continue;
-          const parent=step.kind==='memory.batch';
-          const batch=batches.get(parent?step.id:String(step.input.batchId??''));
-          if(batchId&&batch?.id!==batchId)continue;
-          const selectingModel=parent&&batch&&selectedProvider!==undefined&&pipeline.retrySelectsModel(job,batch,selectedProvider,quotaOnly);
-          if(quotaOnly&&!selectingModel)continue;
-          if(!control.stepAuthority(step.id)){control.bindCurrentStep(step);continue;}
-          const currentPhase=step.kind.startsWith('memory.phase.')&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
-          const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
-            step.state==='waiting'&&step.error==='background_model_authorization_required';
-          if(selectingModel||waitingForAuthority||batchId&&(parent||currentPhase))control.renewOwnerRetryAuthority(step);
-        }
-        return pipeline.acceptRetry(id,true,modelProfileId,{quotaOnly,batchId});
-      });
+      const accepted=retryJob(pipeline,job,{modelProfileId,selectedProvider,quotaOnly,batchId});
       void accepted.completion.catch(()=>{});return reply.code(202).send(accepted.job);
     });
   });

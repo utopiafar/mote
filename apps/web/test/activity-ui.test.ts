@@ -95,3 +95,31 @@ test('an Activity result preserves the original scroll across page navigation wi
  await act(async()=>root.render(null));y=0;w.location.hash='#/activity?work=memory%3Atwo';await render(owner);assert.equal(y,0,'a different activity starts at its own position');
  await act(async()=>root.render(null));y=0;w.location.hash='#/activity?work=memory%3Aone';await render(anotherOwner);assert.equal(y,0,'another owner never inherits the previous owner position');
 });
+
+test('Activity attention view exposes bulk retry for failed Memory jobs and reports requeued/skipped counts',async t=>{
+ const {root,d}=await fixture(t),calls:{path:string;method?:string}[]=[];
+ const failedMemory:WorkActivity={...generated,id:'memory:failed-1',kind:'memory',goal:'整理失败记忆任务',state:'failed',branches:[],events:[],artifacts:[],evidence:{count:1,refs:[]}};
+ let retried=false;
+ const api={request:async(path:string,init?:RequestInit)=>{
+  calls.push({path,method:init?.method});
+  if(path.startsWith('/api/operations/changes'))return new Promise(()=>{});
+  if(path==='/api/memory-jobs/retry-failed'&&init?.method==='POST'){
+   retried=true;
+   return {retried:3,skipped:1,jobIds:['j1','j2','j3'],skippedReasons:{memory_context_required:1}};
+  }
+  const counts=retried?{running:0,waiting:3,attention:1,completed:0}:{running:0,waiting:0,attention:4,completed:0};
+  return {items:path.includes('state=attention')&&!retried?[failedMemory]:[],nextCursor:null,counts};
+ },setAgentTimeout:()=>{}} as Api;
+ await act(async()=>root.render(React.createElement(Activity,{api,onNavigate:()=>{},onOpen:()=>{}})));
+ assert.equal(button(d,'重试全部失败记忆任务'),undefined,'bulk retry stays hidden on active tab');
+ await act(async()=>button(d,'需要处理').click());
+ const retryBtn=button(d,'重试全部失败记忆任务');
+ assert.ok(retryBtn,'bulk retry button appears on attention tab');
+ // Filtering by non-memory kind hides the Memory-specific bulk retry button.
+ await act(async()=>{const select=d.querySelector<HTMLSelectElement>('select[aria-label="任务类型"]')!;select.value='file';select.dispatchEvent(new d.defaultView!.Event('change',{bubbles:true}));});
+ assert.equal(button(d,'重试全部失败记忆任务'),undefined,'bulk retry hides for non-memory kind');
+ await act(async()=>{const select=d.querySelector<HTMLSelectElement>('select[aria-label="任务类型"]')!;select.value='memory';select.dispatchEvent(new d.defaultView!.Event('change',{bubbles:true}));});
+ await act(async()=>button(d,'重试全部失败记忆任务').click());
+ assert.ok(calls.some(call=>call.path==='/api/memory-jobs/retry-failed'&&call.method==='POST'));
+ assert.match(d.body.textContent!,/已重新排队 3 个失败记忆任务，跳过 1 个暂不可重试任务。/);
+});
