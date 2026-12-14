@@ -53,6 +53,12 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
   if (scope && !requiresToolUse) {
     const {feedback,...location}=scope;
     const patchNote = patchError ? {previousPatchError: patchError} : {};
+    if (input.structuredAnswer?.allowBare) {
+      if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
+        instruction:'Choose the prior top-level evidence entries that support the summary. Return ONLY {"keepEvidence":[zero-based indices]} directly as one JSON object with one to '+scope.maxItems+' distinct indices from that array. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product JSON directly.'});
+      return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
+        instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return ONLY {"replacement": ...} directly as one JSON object containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Keep every other row in place. If the correction affects multiple rows or changes their order, return the complete corrected product JSON directly.'});
+    }
     if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
       instruction:'Choose the prior top-level evidence entries that support the summary. Return the usual outer answer and citationIds object. In answer put only {"keepEvidence":[zero-based indices]} with one to '+scope.maxItems+' distinct indices from that array. Repeat the full citationIds needed by the retained product, including all nested claims. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product.'});
     return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
@@ -133,10 +139,11 @@ export async function resolveHostOutput(options: {
     else {
       const candidate = outcome.candidate!.text;
       const scope = options.input.taskContext;
-      let text = repairBase ? applyMemoryRepair(candidate,repairBase,scope) : candidate;
+      const allowBare = options.input.structuredAnswer?.allowBare === true;
+      let text = repairBase ? applyMemoryRepair(candidate,repairBase,scope,allowBare) : candidate;
       const appliedScopedRepair = text !== candidate;
-      if (text === candidate && options.input.memoryReviewDraft) text = applyMemoryReviewEdits(text,options.input.memoryReviewDraft,scope);
-      const diagnosedPatch = repairBase && text === candidate ? diagnoseMemoryRepairPatch(candidate, repairBase, scope) : undefined;
+      if (text === candidate && options.input.memoryReviewDraft) text = applyMemoryReviewEdits(text,options.input.memoryReviewDraft,scope,allowBare);
+      const diagnosedPatch = repairBase && text === candidate ? diagnoseMemoryRepairPatch(candidate, repairBase, scope, allowBare) : undefined;
       if (diagnosedPatch) {
         // Keep repairBase and lastFullCandidate intact so a malformed scoped
         // patch never wipes the first-attempt full extraction draft.
@@ -155,7 +162,7 @@ export async function resolveHostOutput(options: {
         }
         error = new AgentResponseError(decision.feedback, decision.reason, decision.requiresToolUse === true);
         repairBase = decision.memoryRepair && !error.requiresToolUse && options.input.repairRequiresToolUse?.() !== true
-          ? prepareMemoryRepair(text,decision.memoryRepair) : undefined;
+          ? prepareMemoryRepair(text,decision.memoryRepair,allowBare) : undefined;
       }
     }
     reportTrace(options.input, {runId: options.runId, type: 'validation.failed', stage: 'validating', phase: 'completed', step: repair + 1, status: 'rejected', payload: {reason: error.reason}});

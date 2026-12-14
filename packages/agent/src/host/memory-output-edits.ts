@@ -21,18 +21,23 @@ export interface MemoryReviewDraft {
 }
 
 type MemoryOutput = {memories: unknown[]; coverage: unknown[]} & Record<string, unknown>;
-type Reply = {answer: string; citationIds: string[]};
+type Reply = {answer: string; citationIds: string[]; bare?: boolean};
 type RepairBase = {scope: MemoryRepairScope; reply: Reply};
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const indexIn = (index: unknown, rows: readonly unknown[]): index is number =>
   typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < rows.length;
 
-function readReply(text: string): Reply | undefined {
+function readReply(text: string, allowBare = false): Reply | undefined {
   try {
     const value = object(readAnswerEnvelope(text));
     if (!value) return;
     const keys = Object.keys(value);
+    const hasEnvelopeKey = keys.some(key => key === 'answer' || key === 'citationIds' || key === 'draft');
+    if (!hasEnvelopeKey) {
+      if (allowBare) return {answer: JSON.stringify(value), citationIds: [], bare: true};
+      return;
+    }
     if (keys.some(key => key !== 'answer' && key !== 'citationIds' && key !== 'draft')) return;
     if (Object.hasOwn(value, 'draft') && value.draft !== null) return;
     const rawAnswer = typeof value.answer === 'string'
@@ -42,6 +47,9 @@ function readReply(text: string): Reply | undefined {
         : undefined;
     if (rawAnswer !== undefined && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
       return {answer: rawAnswer, citationIds: value.citationIds};
+    }
+    if (allowBare && value.citationIds === undefined && value.answer && typeof value.answer === 'object' && !Array.isArray(value.answer)) {
+      return {answer: JSON.stringify(value.answer), citationIds: [], bare: true};
     }
   } catch { /* The regular output validator diagnoses an invalid full reply. */ }
 }
@@ -54,8 +62,8 @@ function work(text: string): MemoryOutput | undefined {
 }
 
 /** Reference existing rows only. */
-export function prepareMemoryRepair(text: string, scope: MemoryRepairScope): RepairBase | undefined {
-  const reply = readReply(text);
+export function prepareMemoryRepair(text: string, scope: MemoryRepairScope, allowBare = false): RepairBase | undefined {
+  const reply = readReply(text, allowBare);
   if (!reply) return;
   if (scope.section === 'evidence') {
     const value = json(reply.answer);
@@ -86,16 +94,17 @@ function referencedIds(value: MemoryOutput) {
   }
   return ids;
 }
-function envelope(value: MemoryOutput, baseCitationIds: readonly string[], suppliedCitationIds: readonly string[]) {
+function envelope(value: MemoryOutput, baseCitationIds: readonly string[], suppliedCitationIds: readonly string[], includeReferenced = false) {
   const referenced = referencedIds(value);
-  const citationIds = [...new Set([...baseCitationIds.filter(id => referenced.has(id)), ...suppliedCitationIds])];
+  const citationIds = [...new Set([...baseCitationIds.filter(id => referenced.has(id)), ...suppliedCitationIds, ...(includeReferenced ? referenced : [])])];
   return JSON.stringify({answer: JSON.stringify(value), citationIds});
 }
 
 /** Patch only the Host's requested row. A normal complete response may still
  * pass through. The model cannot select another row via a path in its JSON. */
-export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<string, unknown>): string {
-  const reply = readReply(text);
+export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<string, unknown>, allowBare = false): string {
+  const effectiveBare = allowBare || base.reply.bare === true;
+  const reply = readReply(text, effectiveBare);
   const patch = reply && json(reply.answer);
   if (!reply || !patch || Object.keys(patch).length !== 1) return text;
   if (base.scope.section === 'evidence') {
@@ -107,6 +116,7 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
         reply.citationIds.some(id => !base.reply.citationIds.includes(id))) return text;
     const selected = new Set(keep);
     value.evidence = evidence.filter((_,index) => selected.has(index));
+    if (base.reply.bare && reply.bare) return JSON.stringify(value);
     return JSON.stringify({answer: JSON.stringify(value), citationIds: reply.citationIds});
   }
   const replacement = object(patch.replacement);
@@ -125,13 +135,14 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
     if (section === 'coverage' && resolveCoverageKey(replacement, task) !== resolveCoverageKey(row, task)) return text;
     value[section][index] = replacement;
   }
+  if (base.reply.bare && reply.bare) return JSON.stringify(value);
   return envelope(value,base.reply.citationIds,reply.citationIds);
 }
 
 /** When applyMemoryRepair left a response unchanged, distinguish a deliberate
  * full-response fallback from a malformed scoped patch so the Host keeps the
  * original full draft and repair scope instead of misreporting missing memories. */
-export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?: Record<string, unknown>): string | undefined {
+export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?: Record<string, unknown>, allowBare = false): string | undefined {
   const isFullProduct = (candidate: Record<string, unknown> | undefined) => {
     if (!candidate) return false;
     if (base.scope.section === 'evidence') {
@@ -139,15 +150,20 @@ export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?:
     }
     return 'memories' in candidate || 'coverage' in candidate;
   };
-  const reply = readReply(text);
+  const effectiveBare = allowBare || base.reply.bare === true;
+  const reply = readReply(text, effectiveBare);
   if (!reply) {
     try {
       const outer = object(readAnswerEnvelope(text));
       if (isFullProduct(outer)) return undefined;
     } catch {
-      return 'Scoped repair response was not valid JSON. Return {"answer":..., "citationIds":[...]} with the requested patch object, or return the complete corrected response.';
+      return effectiveBare
+        ? 'Scoped repair response was not valid JSON. Return the requested patch JSON object directly, or return the complete corrected product.'
+        : 'Scoped repair response was not valid JSON. Return {"answer":..., "citationIds":[...]} with the requested patch object, or return the complete corrected response.';
     }
-    return 'Scoped repair response must be {"answer":..., "citationIds":[...]} with no extra top-level fields, or return the complete corrected response.';
+    return effectiveBare
+      ? 'Scoped repair response must be the requested patch JSON object or the complete corrected product.'
+      : 'Scoped repair response must be {"answer":..., "citationIds":[...]} with no extra top-level fields, or return the complete corrected response.';
   }
   const patch = json(reply.answer);
   if (!patch) {
@@ -200,16 +216,16 @@ export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?:
   return 'Scoped repair patch was invalid. Return ONLY {"replacement": ...} for the specified index, or return the complete memories and coverage object.';
 }
 
-export const memoryReviewEditsInstruction = "After independently inspecting the originals and checking every target, you may return a compact review if the candidate count, order and coverage keys stay the same. In answer use a JSON object with exactly memoryChanges:[{index,candidate}] and coverageChanges:[{index,row}], using zero-based indices of the supplied draft. Supply complete replacement objects only for rows that need changes. Keep every unchanged row. Both arrays may be empty after complete independent assessment of a correct non-empty draft. List any newly used evidence in the outer citationIds. The host carries over citations still used by retained rows and validates them against originals delivered in this review. Read original evidence even for rows you keep. If a candidate must be added, dropped, reordered, or otherwise changes the structure, return the full normal memories and coverage object.";
+export const memoryReviewEditsInstruction = "After independently inspecting the originals and checking every target, you may return a compact review if the candidate count, order and coverage keys stay the same. Return a JSON object with exactly memoryChanges:[{index,candidate}] and coverageChanges:[{index,row}], using zero-based indices of the supplied draft. Supply complete replacement objects only for rows that need changes. Keep every unchanged row. Both arrays may be empty after complete independent assessment of a correct non-empty draft. The host validates all citations used by retained and updated rows against originals delivered in this review. Read original evidence even for rows you keep. If a candidate must be added, dropped, reordered, or otherwise changes the structure, return the full normal memories and coverage object.";
 
 function resolveCoverageKey(row: Record<string, unknown>, task?: Record<string, unknown>): unknown {
   const value = restoreMemoryCoverageKeys(JSON.stringify({coverage:[row]}),task);
   return JSON.parse(value).coverage[0].key;
 }
 
-export function applyMemoryReviewEdits(text: string, draft: MemoryReviewDraft, task?: Record<string, unknown>): string {
+export function applyMemoryReviewEdits(text: string, draft: MemoryReviewDraft, task?: Record<string, unknown>, allowBare = false): string {
   const value = work(draft.answer);
-  const reply = readReply(text);
+  const reply = readReply(text, allowBare);
   const patch = reply && json(reply.answer);
   if (!value || !reply || !patch || Object.keys(patch).length !== 2 ||
       !Array.isArray(patch.memoryChanges) || !Array.isArray(patch.coverageChanges)) return text;
@@ -230,5 +246,5 @@ export function applyMemoryReviewEdits(text: string, draft: MemoryReviewDraft, t
       rows[index] = replacement;
     }
   }
-  return envelope(value,draft.citationIds,reply.citationIds);
+  return envelope(value,draft.citationIds,reply.citationIds,reply.bare===true);
 }
