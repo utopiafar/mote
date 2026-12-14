@@ -633,21 +633,23 @@ export function createCliRuntimeProvider(binding: CliRuntimeBinding) {
           runTempRoot = await realpath(await mkdtemp(join(tmpdir(), 'mote-cli-run-')));
           runWorkspace = join(runTempRoot, 'workspace');
           await mkdir(runWorkspace, {mode: 0o700});
-          bridge = await startEphemeralMcpToolBridge({
-            serverName: 'mote',
-            definitions: host.tools.definitions,
-            allowImages: binding.driver.capabilities.images,
-            invoke: async (name, args, callId, send) => {
-              const attempt = active;
-              if (!attempt || released) throw new AgentProviderError();
-              try {
-                await host.tools.deliver(attempt, {callId, name, arguments: args}, send);
-              } catch (error) {
-                reportHostFailure(error);
-                throw error;
-              }
-            },
-          });
+          if (host.tools.definitions.length > 0) {
+            bridge = await startEphemeralMcpToolBridge({
+              serverName: 'mote',
+              definitions: host.tools.definitions,
+              allowImages: binding.driver.capabilities.images,
+              invoke: async (name, args, callId, send) => {
+                const attempt = active;
+                if (!attempt || released) throw new AgentProviderError();
+                try {
+                  await host.tools.deliver(attempt, {callId, name, arguments: args}, send);
+                } catch (error) {
+                  reportHostFailure(error);
+                  throw error;
+                }
+              },
+            });
+          }
           host.assertCurrent();
           model.assertCurrent();
           binding.assertCurrent?.();

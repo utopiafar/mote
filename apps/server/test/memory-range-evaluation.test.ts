@@ -37,7 +37,7 @@ async function fixture(t:TestContext,texts:string[],batchCharacters=12000,review
  let store:Store,sources:SourceStore,memories:MemoryStore,pipeline:MemoryPipeline;
  const extracts:MemoryPipelineQuery[]=[],reviews:MemoryPipelineQuery[]=[];
  let generate:(input:MemoryPipelineQuery)=>Promise<QueryResult>=async input=>result(input),review:(input:MemoryPipelineQuery,draft:QueryResult)=>Promise<QueryResult>=async(_input,draft)=>({...draft,runId:randomUUID()});
- function open(){store=new Store(directory);sources=new SourceStore(store);memories=new MemoryStore(store);pipeline=new MemoryPipeline({store,memories,batchCharacters,requireAdmission:true,models:{configured:()=>true,model:()=> 'generated-range-model',capacity:modelCapacity},phases:{query:async input=>{extracts.push(input);return generate(input);},...(reviewEnabled?{review:(input:MemoryPipelineQuery,draft:QueryResult,strategy:NonNullable<Parameters<typeof reviewMemory>[3]>['strategy'],draftOrigin:NonNullable<Parameters<typeof reviewMemory>[3]>['draftOrigin'])=>reviewMemory(input,draft,async request=>{reviews.push(request as MemoryPipelineQuery);return review(request as MemoryPipelineQuery,draft);},{strategy,draftOrigin})}:{})}});}
+ function open(){store=new Store(directory);sources=new SourceStore(store);memories=new MemoryStore(store);pipeline=new MemoryPipeline({store,memories,batchCharacters,models:{configured:()=>true,model:()=> 'generated-range-model',capacity:modelCapacity},phases:{query:async input=>{extracts.push(input);return generate(input);},...(reviewEnabled?{review:(input:MemoryPipelineQuery,draft:QueryResult,strategy:NonNullable<Parameters<typeof reviewMemory>[3]>['strategy'],draftOrigin:NonNullable<Parameters<typeof reviewMemory>[3]>['draftOrigin'])=>reviewMemory(input,draft,async request=>{reviews.push(request as MemoryPipelineQuery);return review(request as MemoryPipelineQuery,draft);},{strategy,draftOrigin})}:{})}});}
  open();sources!.register({id:'generated-ranges',name:'Generated ranges',kind:'custom',deviceId:'generated',platform:'import'});
  const ids:string[]=[];for(const [index,text] of texts.entries())ids.push((await sources!.upsert('generated-ranges',{externalId:String(index),revision:'1',text,observedAt:at,kind:'file',layer:'original'})).id);
  async function close(){await pipeline.close();store.close();}
@@ -93,17 +93,17 @@ test('coverage validation locates an unsupported candidate and an unknown target
 });
 
 test('repairing an overlong candidate evidence list also repairs its linked coverage rows',async t=>{
- const f=await fixture(t,facts(32));
+ const f=await fixture(t,facts(66));
  const read=(member:MemoryWorkMember)=>f.memories.readEvidence([member.id])[0].ocrText;
  let limitIssue:MemoryOutputValidationError|undefined;
  f.setGenerate(async input=>{
   const members=work(input).members;
-  assert.equal(members.length,32);
-  return result(input,[{member:members[0],quote:read(members[0])},{member:members[31],quote:read(members[31])}]);
+  assert.equal(members.length,66);
+  return result(input,[{member:members[0],quote:read(members[0])},{member:members[65],quote:read(members[65])}]);
  });
  f.setReview(async(input,draft)=>{
   const members=work(input).members,prepared=JSON.parse(draft.answer);
-  const excessive=structuredClone(prepared),support=members.slice(0,31);
+  const excessive=structuredClone(prepared),support=members.slice(0,65);
   excessive.memories[0].evidenceIds=support.map(member=>member.id);
   excessive.memories[0].evidence=support.map(member=>({id:member.id,quote:read(member)}));
   support.forEach((_,index)=>{excessive.coverage[index].state='checked';excessive.coverage[index].candidateIndexes=[0];});
@@ -111,16 +111,16 @@ test('repairing an overlong candidate evidence list also repairs its linked cove
   assert.ok(overLimit instanceof MemoryOutputValidationError);
   assert.equal(overLimit.code,'schema');
   assert.equal(overLimit.details.fieldPath,'memories[0].evidenceIds');
-  assert.equal(overLimit.details.maxItems,30);
+  assert.equal(overLimit.details.maxItems,64);
   limitIssue=overLimit;
 
   excessive.memories[0]=prepared.memories[0];
   const staleLinks=await input.validateOutput!({...draft,runId:randomUUID(),answer:JSON.stringify(excessive)});
   assert.ok(staleLinks instanceof MemoryOutputValidationError);
   assert.equal(staleLinks.details.problem,'unsupported_candidate_for_target');
-  assert.equal(staleLinks.memoryRepair,undefined,'thirty incorrect rows need a correction that can update them together');
-  assert.equal(staleLinks.details.coverageLinks?.length,30);
-  assert.match(staleLinks.feedback,/coverage\[30\] remove candidate 0/);
+  assert.equal(staleLinks.memoryRepair,undefined,'sixty-four incorrect rows need a correction that can update them together');
+  assert.equal(staleLinks.details.coverageLinks?.length,32);
+  assert.match(staleLinks.feedback,/coverage\[32\] remove candidate 0/);
   assert.equal(f.memories.list().length,0);
 
   const repaired={...draft,runId:randomUUID()};
@@ -131,9 +131,9 @@ test('repairing an overlong candidate evidence list also repairs its linked cove
  assert.ok(limitIssue);
  assert.equal(limitIssue.memoryRepair,undefined,'a candidate-only replacement leaves invalid coverage links');
  assert.match(limitIssue.feedback,/every coverage row that references this candidate/);
- assert.match(limitIssue.feedback,/Use at most 30 entries/);
+ assert.match(limitIssue.feedback,/Use at most 64 entries/);
  assert.equal(done.status,'completed');
- assert.equal(done.batches[0].evaluation?.assessedTargets,32);
+ assert.equal(done.batches[0].evaluation?.assessedTargets,66);
  assert.equal(done.batches[0].reviewReceipt?.decision,'independent');
  assert.equal(done.memoryIds.length,2);
  assert.equal(f.reviews.length,1);
@@ -212,27 +212,27 @@ test('ownership repair stays scoped to a single affected row and bounds diagnost
 });
 
 test('oversized candidate evidence receives the actual schema limit while retaining complete range accounting',async t=>{
- const texts=facts(31),f=await fixture(t,texts);
+ const texts=facts(65),f=await fixture(t,texts);
  f.setGenerate(async input=>{
   const members=work(input).members;
-  assert.equal(members.length,31);
+  assert.equal(members.length,65);
   const valid=result(input,[{member:members[0],quote:texts[0]}]);
   const body=JSON.parse(valid.answer);
   body.memories[0].evidenceIds=members.map(member=>member.id);
   const feedback=await input.validateOutput!({...valid,answer:JSON.stringify(body)});
   assert.ok(feedback instanceof MemoryOutputValidationError);
   assert.equal(feedback.code,'schema');
-  assert.deepEqual(feedback.details,{workContract:contract,fieldPath:'memories[0].evidenceIds',problem:'too_big',candidateIndex:0,maxItems:30});
-  assert.match(feedback.repairInstruction,/Use at most 30 entries in this field\./);
+  assert.deepEqual(feedback.details,{workContract:contract,fieldPath:'memories[0].evidenceIds',problem:'too_big',candidateIndex:0,maxItems:64});
+  assert.match(feedback.repairInstruction,/Use at most 64 entries in this field\./);
   assert.ok(!feedback.repairInstruction.includes(texts[0])&&members.every(member=>!feedback.repairInstruction.includes(member.id)));
   assert.equal(f.memories.list().length,0);
   return valid;
  });
  const complete=await f.pipeline.run(f.create().id);
  assert.equal(complete.status,'completed');
- assert.equal(complete.batches[0].evaluation?.assessedTargets,31);
+ assert.equal(complete.batches[0].evaluation?.assessedTargets,65);
  assert.equal(complete.batches[0].reviewReceipt?.decision,'independent');
- assert.equal(complete.batches[0].validationFailures?.[0].details?.maxItems,30);
+ assert.equal(complete.batches[0].validationFailures?.[0].details?.maxItems,64);
  assert.equal(complete.memoryIds.length,1);
 });
 

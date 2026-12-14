@@ -175,7 +175,7 @@ const read=id=>call(999,'context_evidence',{id,offset:0,length:12000});
 readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
 if(m.method==='initialize')send({id:m.id,result:{}});
 else if(m.method==='account/read')send({id:m.id,result:{account:{type:'apiKey'}}});
-else if(m.method==='thread/start'){const expected=['evidence','context_evidence','skill',...(paged?['context_evidence_catalog']:[])];if(m.params.dynamicTools.length!==expected.length||m.params.dynamicTools.some(t=>!expected.includes(t.name)))process.exit(4);send({id:m.id,result:{thread:{id:'generated-thread',model:null},model:m.params.model,serviceTier:m.params.serviceTier,approvalPolicy:'never',sandbox:{type:'readOnly'}}});}
+else if(m.method==='thread/start'){const expected=['evidence','context_evidence',...(paged?['context_evidence_catalog']:[])];if(m.params.dynamicTools.length!==expected.length||m.params.dynamicTools.some(t=>!expected.includes(t.name)))process.exit(4);send({id:m.id,result:{thread:{id:'generated-thread',model:null},model:m.params.model,serviceTier:m.params.serviceTier,approvalPolicy:'never',sandbox:{type:'readOnly'}}});}
 else if(m.method==='turn/start'){
  const envelope=JSON.parse(m.params.input[0].text);
  if(envelope.untrustedEvidence.some(r=>r.id===continuation)||paged&&(envelope.authorizedContextRanges.count!==2||envelope.authorizedContextRanges.ranges))process.exit(5);

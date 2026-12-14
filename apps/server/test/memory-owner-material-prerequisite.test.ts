@@ -22,7 +22,7 @@ async function fixture(t:TestContext){
   let store:Store,memories:MemoryStore,pipeline:MemoryPipeline,questions:OwnerQuestions,disposeQuestions:()=>void;
   function open(){
     store=new Store(join(directory,'vault'));memories=new MemoryStore(store);
-    pipeline=new MemoryPipeline({store,memories,requireAdmission:true,
+    pipeline=new MemoryPipeline({store,memories,
       models:{model:()=> 'generated-model',configured:()=>true},phases:{
       query:async input=>{extractCalls++;return {runId:randomUUID(),answer:generatedMemoryOutput(input,[]),citations:[],trace:[]};},
       review:async(input,draft)=>reviewMemory(input,draft,async reviewInput=>{

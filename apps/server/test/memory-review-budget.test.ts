@@ -21,7 +21,7 @@ test('all valid extraction receipts become reviewer seeds while unread quote aut
  const id=original.id,records=memories.readEvidence([id,other.id]),seeds=[{id,offset:0,length:event.length}],grant=[{id,offset:0,length:text.length},{id:other.id,offset:0,length:otherText.length}];
  const reader:ContextReader={search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async({ids})=>records.filter(record=>ids.includes(record.id)),activity:async()=>({}),devices:async()=>[]};
  const input:QueryInput={question:'Independently review the generated bicycle event and its retrospective year.',skill:'memory-extraction',responseMode:'memory-extraction',contextTime:'2026-10-01T00:00:00Z',evidenceIds:[id],evidenceRanges:seeds,evidenceReadRanges:grant,validateOutput:result=>{
-  try{memories.extract(result,'generated-only',{requireAdmission:true,validateOnly:true,evidenceRanges:memoryReadRanges(result,seeds,grant)});return undefined;}
+  try{memories.extract(result,'generated-only',{validateOnly:true,evidenceRanges:memoryReadRanges(result,seeds,grant)});return undefined;}
   catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}
  }};
  const {startBridge}=await import('../../../packages/agent/dist/bridge.js');

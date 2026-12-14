@@ -232,7 +232,8 @@ export class AssistantUnderstandingReader {
       if(output.evidenceRanges.some(range=>!contains(support,range)))throw invalid();
       if(artifact.processor==='mote.coding-conversation-understanding')validateConversationClaims(output,[...records.values()]);
       for(const candidate of output.memoryCandidates){
-        if(!candidate.admission||!candidate.evidence||candidate.evidenceIds.some(id=>!candidate.evidence!.some(span=>span.id===id))||candidate.evidence.some(span=>!candidate.evidenceIds.includes(span.id)))throw invalid();
+        const ids=candidate.evidenceIds?.length?candidate.evidenceIds:[...new Set((candidate.evidence??[]).map(span=>span.id))];
+        if(!candidate.admission||!candidate.evidence||!ids.length||ids.some(id=>!candidate.evidence!.some(span=>span.id===id))||candidate.evidence.some(span=>!ids.includes(span.id)))throw invalid();
       }
       const sourceEvidence=support.map(range=>{
         const record=records.get(range.id)!;

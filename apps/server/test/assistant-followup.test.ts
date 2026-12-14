@@ -1468,7 +1468,7 @@ test('assistant-card-output accepts optional exact quote on workEvidenceIndex, e
 });
 
 test('assistant-card-output strips markdown fences and resolves unique verbatim offsets while rejecting ambiguous and coding-request mismatches',async()=>{
- const {assistantCardQuoteIssue,assistantOriginalQuote,containsAssistantQuote,containsExactAssistantQuote,readAssistantCardOutput,resolveAssistantOriginalQuote,withAssistantCardOutput}=await import('../src/assistant-card-output.js');
+ const {assistantCardQuoteIssue,assistantExactOriginalQuote,assistantOriginalQuote,containsAssistantQuote,containsExactAssistantQuote,readAssistantCardOutput,resolveAssistantOriginalQuote,withAssistantCardOutput}=await import('../src/assistant-card-output.js');
  const {z}=await import('zod');
  const id=randomUUID();
  const originals=[{id,offset:100,quote:'prefix exact verbatim target suffix repeated_phrase middle repeated_phrase end'}];
@@ -1483,7 +1483,14 @@ test('assistant-card-output strips markdown fences and resolves unique verbatim 
  assert.equal(containsAssistantQuote(originals,{id,offset:0,quote:'forged quote'}),false);
  assert.equal(containsExactAssistantQuote(originals,{id,offset:107,quote:'exact verbatim target'}),true);
  assert.equal(containsExactAssistantQuote(originals,{id,offset:0,quote:'exact verbatim target'}),false);
- assert.throws(()=>assistantOriginalQuote.parse({id,quote:'missing offset'}));
+ // General card quotes allow omitting offset (resolved by host) and strip harmless extra keys; codingNextStep.request still requires exact offset.
+ assert.deepEqual(assistantOriginalQuote.parse({id,quote:'exact verbatim target',notes:'harmless'}),{id,quote:'exact verbatim target'});
+ assert.throws(()=>assistantExactOriginalQuote.parse({id,quote:'missing offset'}));
+ // Host-owned authority keys remain forbidden across assistant outputs even when harmless keys are stripped.
+ const tolerantSchema=z.object({reason:z.string()});
+ assert.deepEqual(readAssistantCardOutput(tolerantSchema,JSON.stringify({reason:'ok',confidence:0.9})),{reason:'ok'});
+ assert.throws(()=>readAssistantCardOutput(tolerantSchema,JSON.stringify({reason:'forged',citationIds:[id]})));
+ assert.throws(()=>readAssistantCardOutput(tolerantSchema,JSON.stringify({reason:'forged',scopeRefs:['repo:x']})));
 
  // codingNextStep.request requires strict exact offset and never uses fallback repair.
  const badCodingCard={

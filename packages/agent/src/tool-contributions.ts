@@ -1,6 +1,5 @@
 import {ContextToolError} from './tool-errors.js';
 import {hostControlDefinitions} from './host-controls.js';
-import {VIRTUAL_DRAFT_TOOL_NAMES,virtualDraftToolDefinitions} from './host/virtual-draft.js';
 import {createRegisteredReadPacks,installReadPacks,ToolRegistry,type ReadPackRegistration,type ToolSnapshot} from './tools/registry.js';
 import type {DerivedNavigationInputs} from './tools/official-read-packs.js';
 import type {ContextReader,QueryInput} from './types.js';
@@ -54,7 +53,7 @@ export function pinContextTools(input:QueryInput,reader:ContextReader):QueryInpu
   }catch(error){assembly.release();throw error;}
 }
 function definitionsFor(input:QueryInput,snapshot:ToolSnapshot):Definition[]{
-  return [...snapshot.entries.map(entry=>[entry.name,entry.description,entry.fields] as Definition),...hostControlDefinitions(input.hostControlChannel),...(input.virtualDraft?virtualDraftToolDefinitions():[])];
+  return [...snapshot.entries.map(entry=>[entry.name,entry.description,entry.fields] as Definition),...hostControlDefinitions(input.hostControlChannel)];
 }
 export function registeredContextToolDefinitions(input:QueryInput):Definition[]{
   return definitionsFor(input,contextToolSnapshot(input));
@@ -68,5 +67,5 @@ export function contextToolDefinitions(input:QueryInput):Definition[]{
   const snapshot=contextToolSnapshot(input),registered=definitionsFor(input,snapshot);
   if(input.hostContextToolMode==='all-native'||input.evidenceIds!==undefined||input.hostRetrieval==='none'||input.skill==='working-memory')return registered;
   const native=new Set(snapshot.entries.filter(entry=>entry.exposure==='native').map(entry=>entry.name));
-  return [...registered.filter(([name])=>native.has(name)||name.startsWith('delegation_')||(VIRTUAL_DRAFT_TOOL_NAMES as readonly string[]).includes(name)),...CAPABILITY_TOOLS];
+  return [...registered.filter(([name])=>native.has(name)||name.startsWith('delegation_')),...CAPABILITY_TOOLS];
 }

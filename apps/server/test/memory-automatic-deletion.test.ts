@@ -38,7 +38,7 @@ async function reviewed(f:Fixture,result:QueryResult,options:{signal?:AbortSigna
  },{deletions:f.memories.deletions});
  return {result:answer,receipt:memoryReviewReceipt(answer)!,comparisons};
 }
-async function save(f:Fixture,result:QueryResult){const r=await reviewed(f,result);return f.memories.extract(fixtureMemoryResult(f.memories,r.result),'fixture',{requireAdmission:true,reviewReceipt:r.receipt}).items;}
+async function save(f:Fixture,result:QueryResult){const r=await reviewed(f,result);return f.memories.extract(fixtureMemoryResult(f.memories,r.result),'fixture',{reviewReceipt:r.receipt}).items;}
 
 test('reviewed memories and supersession become active atomically, preserving time-scoped history',async t=>{
  const f=await fixture(t),oldId=await f.add('I currently prefer afternoon meetings.'),newId=await f.add('From February I prefer morning meetings.','2026-02-01T00:00:00Z');
@@ -196,7 +196,7 @@ test('a cached or in-flight verdict cannot commit after a new deletion, and canc
 test('deletion invalidates dependent consolidation cards and raw retention removes private deletion payloads',async t=>{
  const f=await fixture(t),id=await f.add('Generated owner statement'),[old]=await save(f,output(f,[id]));
  const parent=output(f,[id],'Synthesis with an explicitly new relationship',{relatedMemoryIds:[old.id]});const reviewedParent=await reviewed(f,parent);
- const derived=f.memories.extract(fixtureMemoryResult(f.memories,reviewedParent.result),'fixture',{tier:'consolidated',relatedMemoryIds:[old.id],requireAdmission:true,reviewReceipt:reviewedParent.receipt}).items[0];
+ const derived=f.memories.extract(fixtureMemoryResult(f.memories,reviewedParent.result),'fixture',{tier:'consolidated',relatedMemoryIds:[old.id],reviewReceipt:reviewedParent.receipt}).items[0];
  f.memories.delete(old.id);assert.equal(f.memories.get(derived.id).staleReason,'memory_deleted');assert.equal(f.memories.list().length,0);
  assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),1);
  f.store.prune('2027-01-01T00:00:00Z');assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),0);assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletion_dependencies').get()!.n),0);
@@ -242,7 +242,7 @@ test('portable archives retain deletion intent, reject identity tampering atomic
 test('portable merge applies owner deletion to an existing active card and its consolidation',async t=>{
  const f=await fixture(t),id=await f.add('Generated merge evidence'),[old]=await save(f,output(f,[id])),baseline=f.store.exportArchive(2_000_000),target=await fixture(t);
  await target.store.importArchive(baseline);target.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(old),old.id);
- const draft=output(target,[id],'Generated synthesis',{relatedMemoryIds:[old.id]}),check=await reviewed(target,draft),child=target.memories.extract(fixtureMemoryResult(target.memories,check.result),'fixture',{tier:'consolidated',requireAdmission:true,relatedMemoryIds:[old.id],reviewReceipt:check.receipt}).items[0];
+ const draft=output(target,[id],'Generated synthesis',{relatedMemoryIds:[old.id]}),check=await reviewed(target,draft),child=target.memories.extract(fixtureMemoryResult(target.memories,check.result),'fixture',{tier:'consolidated',relatedMemoryIds:[old.id],reviewReceipt:check.receipt}).items[0];
  f.memories.delete(old.id);await target.store.importArchive(f.store.exportArchive(2_000_000));assert.throws(()=>target.memories.get(old.id),{statusCode:404});assert.equal(target.memories.get(child.id).staleReason,'memory_deleted');assert.equal(target.memories.list().length,0);
 });
 

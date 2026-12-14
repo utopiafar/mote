@@ -109,13 +109,13 @@ type Card=ReturnType<AssistantCards['review']>['items'][number];
 type CardPin=Pick<Card,'id'|'revision'|'state'|'kind'>&{version?:string;matterId?:string|null;evidenceStale?:boolean;acceptedTaskId?:string|null;feedbackDigest?:string;feedback:Pick<Card['feedback'][number],'action'>[]};
 type Commitment=ReturnType<AssistantCommitments['get']>;
 type RecordingInput={captureId:string;materialRef:string;evidenceIds:string[];at:string;changed:boolean};
-type ActivityOriginal=z.infer<typeof proof>&{materialRef:string};
+type ActivityOriginal={id:string;offset:number;quote:string;materialRef:string};
 type Snapshot={input:Input;questionPins?:{id:string;revision:number}[];batchId:string;cards:CardPin[];commitments:Commitment[];matterRevisions:{id:string;revision:number}[];
  memoryRevisions:{id:string;version:number;fingerprint:string}[];materialRefs:string[];evidenceIds:string[];dependencies:string[];suppressionIds:string[];
  materialProducts:{ref:string;products:string[];nextCursor:string|null;coverage:ReturnType<AssistantUnderstandingReader['read']>['coverage']}[];
  codingRequests?:{materialId:string;requests:CodingRequest[]}[];
  recordings?:RecordingInput[];topicMatters?:{id:string;revision:number}[];
- pins:SourceContextDeclaration[];originals:{id:string;offset:number;quote:string}[];workEvidence?:z.infer<typeof proof>[];activityOriginals?:ActivityOriginal[];observations:FileObservation[];historicalIds:string[];admission:BatchAdmission;
+ pins:SourceContextDeclaration[];originals:{id:string;offset:number;quote:string}[];workEvidence?:{id:string;offset:number;quote:string}[];activityOriginals?:ActivityOriginal[];observations:FileObservation[];historicalIds:string[];admission:BatchAdmission;
  queryContext?:NonNullable<QueryInput['taskContext']>};
 const deps=(ids:readonly string[])=>({version:1 as const,complete:true as const,ids:[...new Set(ids)].sort()});
 const unique=(ids:readonly string[])=>[...new Set(ids)].sort();
@@ -1013,7 +1013,7 @@ export class AssistantFollowup {
  }
  private resolveProof(items:readonly {id:string;quote:string;offset?:number}[],snapshot:Snapshot,readRanges?:readonly {id:string;offset:number;length:number}[]){
   const records=new Map(this.reader.memories.readCurrentEvidence(unique(items.map(item=>item.id))).map(record=>[record.id,record]));
-  const resolved:z.infer<typeof proof>[]=[];
+  const resolved:{id:string;offset:number;quote:string}[]=[];
   for(const item of items){
    const matched=this.resolveRetrievedOriginalQuote(item,snapshot,readRanges);
    if(!matched)throw new StoreError('Assistant quotation is not in the supplied original',409);
@@ -1114,7 +1114,7 @@ export class AssistantFollowup {
    historicalIds:lineage.historicalIds,
   };
  }
- private codingCardStep(item:z.infer<typeof cardProposal>,resolvedEvidence:z.infer<typeof proof>[],records:Map<string,CaptureRecord>,snapshot:Snapshot){
+ private codingCardStep(item:z.infer<typeof cardProposal>,resolvedEvidence:{id:string;offset:number;quote:string}[],records:Map<string,CaptureRecord>,snapshot:Snapshot){
   const materialIds=unique([...records.values()].flatMap(record=>{
    const source=record.provenance;
    return source?.document?.coding?[source.externalId]:[];

@@ -56,21 +56,35 @@ test('extraction seed enforces exact ranges, authored dates, original boundaries
 });
 
 for(const protocol of ['deepseek','openai-completions']) {
-test(`real Harness ${protocol} loads skills while memory batches cannot retrieve outside text`, {timeout:90000}, async()=>{
-  const fixture=await provider((request,stage)=>{
-    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['evidence','skill'].sort());
-    assert.ok(!JSON.stringify(request.messages).includes(prefix));assert.ok(!JSON.stringify(request.messages).includes(suffix));
+test(`real Harness ${protocol} loads skills on open queries and inlines skill without skill tool on bounded memory batches`, {timeout:90000}, async()=>{
+  const openFixture=await provider((request,stage)=>{
+    const names=request.tools.map(t=>(t.function?.name??t.name));
+    assert.ok(names.includes('skill'),'open interactive query keeps skill tool');
     if(stage===0)return {tool:{name:'skill',args:{name:'memory-extraction'}}};
-    if(stage===1)return {tool:{name:'evidence',args:{ids:[id],offset:0,length:5}}};
-    if(stage===2)return {tool:{name:'evidence',args:{ids:[id]}}};
+    return {answer:{answer:'已加载技能。',citationIds:[]}};
+  },protocol);
+  const openAgent=createAgent({reader,protocol,model:'fixture-model',apiKey:'generated-only',baseUrl:openFixture.baseUrl,agentTimeoutMs:60000});
+  try{
+    await openAgent.query({question:'Inspect available memory skill'});
+    assert.deepEqual(openFixture.errors,[]);assert.equal(openFixture.requests.length,2);
+    const openTools=openFixture.requests.at(-1).messages.filter(m=>m.role===(protocol==='deepseek'?'user':'tool'));
+    assert.ok(openTools.some(m=>JSON.stringify(m).includes('# Memory extraction')));
+  }finally{await openAgent.close();await openFixture.close();}
+
+  const fixture=await provider((request,stage)=>{
+    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['evidence']);
+    const messages=JSON.stringify(request.messages);
+    assert.ok(messages.includes('# Memory extraction'),'required skill is already inlined in prompt');
+    assert.ok(!messages.includes(prefix));assert.ok(!messages.includes(suffix));
+    if(stage===0)return {tool:{name:'evidence',args:{ids:[id],offset:0,length:5}}};
+    if(stage===1)return {tool:{name:'evidence',args:{ids:[id]}}};
     return {answer:{answer:`合成计划尚未完成 [${id}]`,citationIds:[id]}};
   },protocol);
   const agent=createAgent({reader,protocol,model:'fixture-model',apiKey:'generated-only',baseUrl:fixture.baseUrl,agentTimeoutMs:60000});
   try{
     const result=await agent.query({question:'Process supplied evidence',skill:'memory-extraction',evidenceIds:[id],evidenceRanges:[{id,offset:prefix.length,length:body.length}],timeZone:'Asia/Shanghai'});
-    assert.deepEqual(fixture.errors,[]);assert.equal(fixture.requests.length,4);assert.equal(result.citations[0].excerpt,body);
+    assert.deepEqual(fixture.errors,[]);assert.equal(fixture.requests.length,3);assert.equal(result.citations[0].excerpt,body);
     const tools=fixture.requests.at(-1).messages.filter(m=>m.role===(protocol==='deepseek'?'user':'tool'));
-    assert.ok(tools.some(m=>JSON.stringify(m).includes('# Memory extraction')));
     assert.ok(tools.some(m=>JSON.stringify(m).includes('outside this extraction batch')));
     assert.ok(tools.some(m=>JSON.stringify(m).includes(body)));
     assert.deepEqual(result.trace.map(row=>row.tool),['evidence']);
@@ -79,7 +93,7 @@ test(`real Harness ${protocol} loads skills while memory batches cannot retrieve
 
 test(`${protocol} Memory strategy preserves neutral procedure and read-only scope`, {timeout:90000}, async()=>{
   const fixture=await provider(request=>{
-    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['evidence','skill']);
+    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['evidence']);
     const messages=JSON.stringify(request.messages);
     assert.ok(messages.includes('Generated independently selected admission policy'));
     assert.ok(messages.includes('memory-strategy'));
@@ -129,10 +143,9 @@ test(`dedicated ${protocol} import Harness uses skill, read, write and shell too
 test(`${protocol} calendar skill receives notification evidence without OCR and exposes no write tools`, {timeout:60000},async()=>{
   const text='合成通知：2099年9月18日15点到16点方案评审。';
   const notification={...record,ocrText:'',source:'notification',metadata:{version:1,observedAt:record.capturedAt,notification:{action:'posted',notificationKey:'ab'.repeat(32),postedAt:record.capturedAt,ongoing:false,groupSummary:false,text}}};
-  const fixture=await provider((request,stage)=>{
-    const names=request.tools.map(t=>(t.function?.name??t.name));assert.ok(names.includes('skill'));assert.ok(!names.some(n=>['bash','write','calendar_create','create_event'].includes(n)));
+  const fixture=await provider(request=>{
+    const names=request.tools.map(t=>(t.function?.name??t.name));assert.ok(!names.includes('skill'),'calendar skill is already inlined');assert.ok(!names.some(n=>['bash','write','calendar_create','create_event'].includes(n)));
     assert.ok(JSON.stringify(request.messages).includes(text));assert.ok(JSON.stringify(request.messages).includes('calendar-extraction'));
-    if(stage===0)return {tool:{name:'skill',args:{name:'calendar-extraction'}}};
     return {answer:{answer:'{"actions":[]}',citationIds:[]}};
   },protocol);
   const agent=createAgent({reader:{...reader,evidence:async()=>[notification]},protocol,model:'fixture-model',apiKey:'generated-only',baseUrl:fixture.baseUrl,agentTimeoutMs:45000});
@@ -141,7 +154,7 @@ test(`${protocol} calendar skill receives notification evidence without OCR and 
 
 test(`${protocol} calendar Harness retrieves historical action comparisons through its host grant`, {timeout:60000},async()=>{
   const seen=[];const fixture=await provider((request,stage)=>{
-    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['action_catalog','evidence','skill']);
+    assert.deepEqual(request.tools.map(t=>(t.function?.name??t.name)).sort(),['action_catalog','evidence']);
     if(stage===0)return {tool:{name:'action_catalog',args:{query:'Generated previous participant',limit:1}}};
     if(stage===1){assert.ok(JSON.stringify(request.messages).includes('generated-next-page'));return {tool:{name:'action_catalog',args:{query:'Generated previous participant',cursor:'generated-next-page',limit:1}}};}
     assert.ok(JSON.stringify(request.messages).includes('Generated historical comparison'));return {answer:{answer:'{"actions":[]}',citationIds:[]}};

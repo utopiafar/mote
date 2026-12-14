@@ -20,13 +20,15 @@ import {memoryImageInterpretation,memoryImageLocator} from './memory-image-grant
 export type {Memory,MemoryEvidence,EvidenceRange} from './memory-schema.js';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
-const spanSchema=z.object({id:z.string().uuid(),offset:optionalNullish(z.number().int().min(0).safe()),length:optionalNullish(z.number().int().min(1).max(12000)),quote:optionalNullish(z.string().min(1)),image:optionalNullish(memoryImageSelectorSchema)}).strict().superRefine((value,context)=>{
+const spanObject=z.object({id:z.string().uuid(),offset:optionalNullish(z.number().int().min(0).safe()),length:optionalNullish(z.number().int().min(1).max(12000)),quote:optionalNullish(z.string().min(1)),image:optionalNullish(memoryImageSelectorSchema)});
+const spanSchema=withAuthorityKeyGuard(spanObject).superRefine((value,context)=>{
   if(value.image?value.quote!==undefined||value.offset!==undefined||value.length!==undefined:!value.quote)context.addIssue({code:'custom',message:'Evidence requires either an exact text quote or a delivered image view'});
 });
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
-export const claimSchema=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(memoryAdmissionSchema),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(codingMemorySchema),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),validFrom:optionalNullish(z.string().datetime({offset:true})),validUntil:optionalNullish(z.string().datetime({offset:true})),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:z.array(z.string().uuid()).min(1).max(30),evidence:optionalNullish(z.array(spanSchema).min(1).max(30))}).strict();
+const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),validFrom:optionalNullish(z.string().datetime({offset:true})),validUntil:optionalNullish(z.string().datetime({offset:true})),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(z.array(z.string().uuid()).max(64)),evidence:optionalNullish(z.array(spanSchema).min(1).max(64))});
+export const claimSchema=withAuthorityKeyGuard(claimObject,['status','applicability','id']);
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
+import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
@@ -86,7 +88,7 @@ function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknow
 }
 
 export type PreparedMemoryExtraction={at:string;resultHash:string;items:Memory[];changed:Memory[];expected:Record<string,string|null>;deletionSnapshot:string};
-export type MemoryExtractOptions={workContract?:MemoryWorkContract;prepared?:PreparedMemoryExtraction;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];requireAdmission?:boolean;reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
+export type MemoryExtractOptions={workContract?:MemoryWorkContract;prepared?:PreparedMemoryExtraction;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
   // Retain compiled handles only. Each guard still reads the current transaction.
@@ -308,7 +310,7 @@ export class MemoryStore {
     let input:unknown;try{input=JSON.parse(result.answer);}catch{throw new MemoryOutputValidationError('json','Model returned an invalid memory format; no memories were saved');}
     const claims=z.array(claimSchema),maxCandidates=options.workContract?undefined:8;
     const citationIds=z.array(z.string().uuid());
-    const parsed=z.object({memories:maxCandidates===undefined?claims:claims.max(maxCandidates),citationIds:citationIds.optional(),...(options.workContract?{coverage:memoryRangeEvaluationCoverageSchema}:{})}).strict().safeParse(input);
+    const parsed=withAuthorityKeyGuard(z.object({memories:maxCandidates===undefined?claims:claims.max(maxCandidates),citationIds:citationIds.optional(),...(options.workContract?{coverage:memoryRangeEvaluationCoverageSchema}:{})}),['capacity','saturated']).safeParse(input);
     if(!parsed.success){
       const codingIssue=parsed.error.issues.find(issue=>issue.path[2]==='coding'||issue.code==='unrecognized_keys'&&issue.keys.includes('applicability'));
       const issue=codingIssue??parsed.error.issues[0],candidateIndex=issue.path[1];
@@ -333,7 +335,7 @@ export class MemoryStore {
       const related=[...new Set([...(options.relatedMemoryIds??[]),...parsed.data.memories.flatMap(m=>(m.relations??[]).map(r=>r.memoryId))])].map(id=>this.get(id));
       let imageReads:ReturnType<typeof memoryImageReadReceipts>;
       try{imageReads=memoryImageReadReceipts(result);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid host image read proof');}
-      const cacheKey=sha256(JSON.stringify([result.answer,result.citations.map(c=>c.id),options.profile,options.requireAdmission,options.tier,options.relatedMemoryIds,options.evidenceRanges,options.expectedFingerprints,fingerprints,related,imageReads]));
+      const cacheKey=sha256(JSON.stringify([result.answer,result.citations.map(c=>c.id),options.profile,options.tier,options.relatedMemoryIds,options.evidenceRanges,options.expectedFingerprints,fingerprints,related,imageReads]));
       // Validate all batch inputs after model completion, including zero-candidate batches.
       for(const [id,expected] of Object.entries(options.expectedFingerprints??{})){
         const record=evidenceById.get(id);
@@ -352,7 +354,10 @@ export class MemoryStore {
         if(m.relatedMemoryIds?.some(id=>!options.relatedMemoryIds?.includes(id)))throw new MemoryOutputValidationError('scope','Related memory is outside supplied candidates');
         if(options.tier!=='consolidated'&&m.relatedMemoryIds?.length)throw schemaError('relatedMemoryIds','episode_lineage');
         if(m.validFrom&&m.validUntil&&Date.parse(m.validFrom)>=Date.parse(m.validUntil))throw schemaError('validUntil','reversed_validity');
-        const ids=[...new Set(m.evidenceIds)],records=new Map<string,MemoryRecord>();
+        const derivedIds=m.evidence?[...new Set(m.evidence.map(span=>span.id))]:[];
+        const ids=m.evidenceIds?.length?[...new Set(m.evidenceIds)]:derivedIds;
+        if(!ids.length)throw schemaError('evidenceIds','missing_admission_or_evidence');
+        const records=new Map<string,MemoryRecord>();
         for(const id of ids){
           if(!allowed.has(id))throw new MemoryOutputValidationError('citations','Memory evidence was not retrieved or declared in the outer citations');
           if(options.evidenceRanges&&!options.evidenceRanges.some(range=>range.id===id))throw new MemoryOutputValidationError('scope','Memory evidence is outside this batch');
