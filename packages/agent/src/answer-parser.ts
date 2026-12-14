@@ -1,5 +1,6 @@
 import {assistantDraftProposalSchema,fileEvidenceSchema,recordMetadataSchema,type AssistantDraftProposal} from '@mote/shared';
 import {evidenceExcerpt,excerptSlice} from './evidence-ledger.js';
+import {expandEvidenceAnchors,type EvidenceAnchor} from './evidence-anchors.js';
 import {validateInlineCitations} from './citations.js';
 import {AgentResponseError} from './types.js';
 import type {ContextRecord} from './context-contracts.js';
@@ -138,7 +139,7 @@ export function readAnswerEnvelope(raw: string): unknown {
   );
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean} = {}) {
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;evidenceAnchors?:readonly EvidenceAnchor[]} = {}) {
   const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown;rememberCurrentMessage?:unknown};
   if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
     throw new AgentResponseError(
@@ -154,11 +155,9 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     decoded.citationIds===undefined&&decoded.draft===undefined&&isPlainObject(decoded.answer);
   let value:typeof decoded;
   if (bare) {
-    const serialized = JSON.stringify(decoded);
-    value = {answer: serialized, citationIds: deriveVerifiedBareCitations(serialized, records)};
+    value = {answer: JSON.stringify(decoded), citationIds: []};
   } else if (unwrappedObjectAnswer) {
-    const serialized = JSON.stringify(decoded.answer);
-    value = {answer: serialized, citationIds: deriveVerifiedBareCitations(serialized, records)};
+    value = {answer: JSON.stringify(decoded.answer), citationIds: []};
   } else {
     value = decoded;
   }
@@ -176,6 +175,23 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
         : 'The model response must contain a non-empty string answer field.';
     throw new AgentResponseError(detail, 'invalid_shape');
   }
+  let answerText: string = value.answer;
+  let expandedAnchorIds: string[] = [];
+  if (options.evidenceAnchors?.length) {
+    const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors);
+    if (!expanded.ok) {
+      throw new AgentResponseError(expanded.feedback, 'host_validation');
+    }
+    if (expanded.changed) answerText = expanded.text;
+    expandedAnchorIds = expanded.expandedIds;
+  }
+  if (bare || unwrappedObjectAnswer) {
+    value = {...value, answer: answerText, citationIds: deriveVerifiedBareCitations(answerText, records)};
+  } else if (expandedAnchorIds.length && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
+    const anchorByKey = new Map(options.evidenceAnchors!.map(item => [item.anchor, item.id]));
+    const resolved = (value.citationIds as string[]).map(id => anchorByKey.get(id.toUpperCase()) ?? id);
+    value = {...value, answer: answerText, citationIds: [...new Set([...resolved, ...expandedAnchorIds.filter(id => records.has(id))])]};
+  }
   if (!Array.isArray(value.citationIds) || value.citationIds.some((id) => typeof id !== 'string')) {
     throw new AgentResponseError(
       'The model response must contain citationIds as an array of retrieved evidence ID strings (use [] when none apply).', 'invalid_shape',
@@ -188,7 +204,7 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     );
   // Bare structured answers have no ordinary Chat citation envelope; the
   // product's own validateOutput owns every field and evidence proof.
-  if (!bare && !unwrappedObjectAnswer) validateInlineCitations(value.answer, ids, records.keys());
+  if (!bare && !unwrappedObjectAnswer) validateInlineCitations(answerText, ids, records.keys());
   let draftProposal: AssistantDraftProposal | undefined;
   if (value.draft !== undefined) {
     // A draft is a semantic proposal. It never carries scope, identity,
@@ -212,7 +228,7 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     }
   }
   return {
-    answer: value.answer,
+    answer: answerText,
     citations: ids.map((id) => {
       const record = records.get(id)!;
       const {displayObservedAt:_, ...rawMetadata} = (record.metadata ?? {}) as Record<string,unknown>;

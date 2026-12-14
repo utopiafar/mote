@@ -16,6 +16,8 @@ import {contextToolDefinitions} from '../tool-contributions.js';
 import type {ContextRecord} from '../context-contracts.js';
 import {hostOutputPolicy, snapshotHostEvidence} from './output.js';
 import {applyMemoryRepair, applyMemoryReviewEdits, diagnoseMemoryRepairPatch, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
+import {expandEvidenceAnchors, type EvidenceAnchor} from '../evidence-anchors.js';
+import {readAnswerEnvelope} from '../answer-parser.js';
 import {createHostRunLifecycle} from './run-lifecycle.js';
 import {createRuntimeUsageEvents} from './runtime-events.js';
 import {hostOutputService} from './run-contracts.js';
@@ -96,6 +98,7 @@ export async function resolveHostOutput(options: {
   assertCurrent(): void;
   toolsReady(): boolean;
   evaluate(text: string): Promise<HostOutputDecision>;
+  evidenceAnchors?: () => readonly EvidenceAnchor[] | undefined;
 }): Promise<AgentAnswer> {
   let rejected: AgentResponseError|undefined;
   let repairBase: ReturnType<typeof prepareMemoryRepair>;
@@ -137,9 +140,36 @@ export async function resolveHostOutput(options: {
       error = new AgentResponseError('The model reached its output token limit before completing the response.', 'output_limit', false, outcome.diagnostic);
     }
     else {
-      const candidate = outcome.candidate!.text;
+      const rawCandidate = outcome.candidate!.text;
       const scope = options.input.taskContext;
       const allowBare = options.input.structuredAnswer?.allowBare === true;
+      const anchors = options.evidenceAnchors?.();
+      // If a scoped patch or compact review edit references host anchors, expand
+      // valid anchors before splicing so edit guards inspect real IDs/quotes.
+      // Invalid anchors stay untouched so options.evaluate reports them cleanly.
+      const candidate = (() => {
+        if (!anchors?.length || (!repairBase && !options.input.memoryReviewDraft)) return rawCandidate;
+        try {
+          const decoded = readAnswerEnvelope(rawCandidate);
+          if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) return rawCandidate;
+          const record = decoded as Record<string, unknown>;
+          if (Object.hasOwn(record, 'answer')) {
+            const inner = typeof record.answer === 'string'
+              ? record.answer
+              : record.answer && typeof record.answer === 'object' && !Array.isArray(record.answer)
+                ? JSON.stringify(record.answer)
+                : undefined;
+            if (!inner) return rawCandidate;
+            const expanded = expandEvidenceAnchors(inner, anchors);
+            if (!expanded.ok || !expanded.changed) return rawCandidate;
+            return JSON.stringify({...record, answer: expanded.text});
+          }
+          const expanded = expandEvidenceAnchors(JSON.stringify(record), anchors);
+          return expanded.ok && expanded.changed ? expanded.text : rawCandidate;
+        } catch {
+          return rawCandidate;
+        }
+      })();
       let text = repairBase ? applyMemoryRepair(candidate,repairBase,scope,allowBare) : candidate;
       const appliedScopedRepair = text !== candidate;
       if (text === candidate && options.input.memoryReviewDraft) text = applyMemoryReviewEdits(text,options.input.memoryReviewDraft,scope,allowBare);
@@ -516,6 +546,7 @@ class ManagedHostRunSession implements HostRunSession {
         run: () => this.runAttempt(this.assembly.prompt, 0), repair: (prompt, error, index, previousCandidate) => this.runAttempt(prompt, index, error, previousCandidate),
         assertCurrent: () => this.assertCurrent(), toolsReady: () => this.ready,
         evaluate: text => this.dependencies.output.value.evaluate({identity: this.dependencies.identity, candidate: {text}, policy: hostOutputPolicy(this.dependencies.input), evidence: this.evidence, contextUsage: this.assembly.contextUsage}),
+        evidenceAnchors: () => this.assembly.evidence().evidenceAnchors,
       });
       this.assertCurrent();
     } catch (error) { primary = true; failure = error; }

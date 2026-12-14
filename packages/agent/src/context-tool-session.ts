@@ -13,6 +13,7 @@ import {normalizeImageReadArguments,normalizeOptionalToolArguments} from './tool
 import {toolInputSchema} from './tools/runtime-schema.js';
 import {rememberEvidence,evidenceLayers,copyEvidencePresentation,snapshotEvidenceLedger,restoreEvidenceLedger} from './evidence-ledger.js';
 import {projectEvidence as project} from './evidence-receipt.js';
+import {buildEvidenceAnchors} from './evidence-anchors.js';
 import {AgentYieldError,hostControlDefinitions} from './host-controls.js';
 import {taskTools,dispatchTools} from './task-context.js';
 import {actionEvidenceText,parseEvidenceRef,parseEvidenceId,formatEvidenceRef} from '@mote/shared';
@@ -263,6 +264,7 @@ export async function createContextToolSession(
     for(const r of readRanges){const text=permitted.get(r.id)?.ocrText;if(text!==undefined&&(r.offset+r.length>text.length||splitsPair(text,r.offset)||splitsPair(text,r.offset+r.length)))throw hostError('Context read range must stay inside original text and UTF-16 boundaries');}
   }
   const seedEvidence=ranges.flatMap(r=>{const record=permitted.get(r.id);return record?[project(record,r.offset,r.length,bounds.timeZone)]:[];});
+  const evidenceAnchors=bounds.evidenceAnchors&&seedEvidence.length?buildEvidenceAnchors(seedEvidence).anchors:undefined;
   for(const record of seedEvidence){remember(record);disclose(record.id);}
   rememberSourceContexts(seedEvidence);
   const directImages=bounds.directImages??[];
@@ -1004,6 +1006,7 @@ export async function createContextToolSession(
   };
   const session={
     imageDelivery,prepareDelivery,failure,trace:canonical.trace,records:canonical.records,seedEvidence,
+    ...(evidenceAnchors?{evidenceAnchors}:{}),
     get deliveredRanges(){
       // Archive work passages are discrete citations. Restricted extraction
       // keeps its existing coverage union, independent of work claims.
