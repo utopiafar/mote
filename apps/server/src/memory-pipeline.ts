@@ -64,6 +64,10 @@ export interface MemoryModelSelection {
   configured:(profileId?:string)=>boolean;
 }
 export interface MemoryPhasePorts {
+  /** Default non-recipe review policy when `review` is wired: 'direct' skips the
+   * second LLM call and publishes Host-validated extraction via direct-extraction@1;
+   * 'independent' runs a separate reviewer LLM pass. Explicit recipes override this. */
+  defaultReviewMode?:'direct'|'independent';
   understand?:(input:ConversationPreparation)=>Promise<{id:string;revision:string}[]|undefined>;
   onValidationFailure?:(event:MemoryValidationFailureEvent)=>void;
   review?:(input:MemoryPipelineQuery&Pick<MemoryReviewInput,'resumeReviewFromExtraction'>,result:QueryResult,strategy?:MemoryReviewStrategy|null,draftOrigin?:MemoryDraftOrigin,recipe?:MemoryRecipeBinding)=>Promise<QueryResult>;
@@ -556,7 +560,7 @@ export class MemoryPipeline {
         for(let offset=range.offset;offset<range.offset+range.length;){let end=Math.min(offset+budget,range.offset+range.length);
           if((plan.strategy?plan.strategy.workContract:job.workContract)&&end<range.offset+range.length){const boundary=record.ocrText.lastIndexOf('\n',end-1);if(boundary>=offset)end=boundary+1;}
           if(end<record.ocrText.length&&/[\uD800-\uDBFF]/.test(record.ocrText[end-1])&&/[\uDC00-\uDFFF]/.test(record.ocrText[end]))end--;
-          const reviewFingerprint=this.options.phases.review?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined,strategy=plan.strategy;
+          const reviewFingerprint=this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined,strategy=plan.strategy;
           const materialInputFingerprints=plan.inputs.filter(pin=>pin.evidenceIds.includes(id)).map(pin=>pin.fingerprint);
           const chunk:Chunk={...(materialInputFingerprints.length?{materialInputFingerprints}:{}),id,profile:profile.id,profileVersion:profile.version,strategy,reviewFingerprint:strategy?undefined:reviewFingerprint,group:JSON.stringify([strategy??null,profile.group]),offset,length:end-offset,fingerprint,key:sha256(JSON.stringify([id,fingerprint,offset,end-offset,strategy??(profile.id==='coding'?profile.version:job.skillVersion),strategy?[job.contextTime,job.timeZone??'UTC',job.language]:reviewFingerprint]))};
           if(!strategy&&job.workContract)chunk.key=sha256(JSON.stringify([chunk.key,job.workContract]));
@@ -1172,7 +1176,7 @@ export class MemoryPipeline {
   private assertStrategies(batch:StoredBatch){
     for(const chunk of batch.chunks){
       if(chunk.strategy){try{this.strategies.resolvePinned(chunk.strategy);}catch{throw new ExecutionFailure('permanent','memory_strategy_unavailable');}}
-      else if(chunk.reviewFingerprint!==undefined&&chunk.reviewFingerprint!==(this.options.phases.review?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined))throw new ExecutionFailure('stale','memory_strategy_changed');
+      else if(chunk.reviewFingerprint!==undefined&&chunk.reviewFingerprint!==(this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined))throw new ExecutionFailure('stale','memory_strategy_changed');
     }
   }
   private assertConfiguration(job:MemoryJob){
@@ -1388,7 +1392,11 @@ export class MemoryPipeline {
           const savedDraftKey=priorModel?draftKeyFor(this.generationContract({...job,configuration:priorModel,modelOverride:priorModel.model},batch,chunks)):draftKey;
           // Direct extraction also contains deletion admission. A changed
           // deletion policy must recheck the raw draft, not replay its verdict.
-          const extractionPhaseKey=selected?.review===null?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,this.options.memories.deletions.snapshot()])):savedDraftKey;
+          const directExtraction=selected?selected.review===null:this.options.phases.defaultReviewMode==='direct';
+          const isCapacityRecovery=(error:unknown)=>
+            (error instanceof MemoryOutputValidationError&&error.cause instanceof ProviderFailure&&error.cause.details.code==='processing_limit')||
+            (error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.repairReason==='output_limit');
+          const extractionPhaseKey=directExtraction?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,this.options.memories.deletions.snapshot()])):savedDraftKey;
 
         type Extracted={result:QueryResult;rawDraft?:QueryResult;draftKey?:string;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
         await yieldTurn();assertGrant();
@@ -1406,7 +1414,7 @@ export class MemoryPipeline {
             let attempted:QueryResult|undefined;
             try{
           let cached:QueryResult|undefined;
-          if(!observeCurrent(()=>{batch.phase='extract';this.saveBatch(batch);if(this.options.phases.review&&generation===0){cached=selected?.review===null?this.phaseOutputs.findBatchExtractionByDraftKey<Extracted>(batch.id,draftKey)?.rawDraft:selected?this.phaseOutputs.findSharedExtraction<Extracted>(draftKey)?.result:undefined;}} ))throw new ExecutionFailure('waiting','interrupted');
+          if(!observeCurrent(()=>{batch.phase='extract';this.saveBatch(batch);if(this.options.phases.review&&generation===0){cached=directExtraction?this.phaseOutputs.findBatchExtractionByDraftKey<Extracted>(batch.id,draftKey)?.rawDraft:selected?this.phaseOutputs.findSharedExtraction<Extracted>(draftKey)?.result:undefined;}} ))throw new ExecutionFailure('waiting','interrupted');
           let result=cached??(generation===0&&workMembers&&contract?this.reuseCandidates(batch,ranges,generationContract,workMembers,contract):undefined)??await withExecutionCancellation(stageSignal,()=>this.options.phases.query(phaseInput));
           attempted=result;
           await yieldTurn();
@@ -1425,19 +1433,25 @@ export class MemoryPipeline {
               }else{
                 const issue=await validateOutput({...result,trace:[]});if(issue)throw new MemoryOutputValidationError(issue.code as import('./memory-validation.js').MemoryOutputValidationCode,'Memory extraction failed host validation',{workContract:contract});
               }
-              const rawDraft=selected?.review===null?{...result,trace:[],...retainedMemoryReadReceipt(result)}:undefined;
+              const rawDraft=directExtraction?{...result,trace:[],...retainedMemoryReadReceipt(result)}:undefined;
               let reviewReceipt:MemoryReviewReceipt|undefined;
-              if(this.options.phases.review&&selected?.review===null){
-                result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,'mote',selected.binding));
+              if(this.options.phases.review&&directExtraction){
+                result=await withExecutionCancellation(stageSignal,()=>this.options.phases.review!(phaseInput,result,null,'mote',selected?.binding));
                 reviewReceipt=memoryReviewReceipt(result);
-                if(reviewReceipt?.decision!=='not_required'||reviewReceipt.policy!=='recipe-selected-review@1')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+                const expectedPolicy=selected?'recipe-selected-review@1':'direct-extraction@1';
+                if(reviewReceipt?.decision!=='not_required'||reviewReceipt.policy!==expectedPolicy)throw new ExecutionFailure('permanent','memory_phase_output_invalid');
               }
               attempted=result;
-              // A direct recipe's decision is part of its durable extraction
-              // output, so a rolled-back publication reuses the exact receipt.
+              // A direct extraction's decision is part of its durable output,
+              // so a rolled-back publication reuses the exact receipt.
               return {result:{...result,trace:[],...retainedMemoryReadReceipt(result)},...(rawDraft?{draftKey,rawDraft}:{}),reviewReceipt,draftOrigin:'mote',repair:feedback?.repairInstruction};
             }catch(error){
-              if(error instanceof MemoryOutputValidationError){if(attempted)recordFailure(error,attempted,true);if(generation===0){feedback=error;continue;}}
+              if(error instanceof MemoryOutputValidationError){
+                if(attempted)recordFailure(error,attempted,true);
+                // Normal validation failures are already repaired up to 3 rounds in-session.
+                // Reserve the fresh outer attempt strictly for capacity/output-limit recovery.
+                if(generation===0&&isCapacityRecovery(error)){feedback=error;continue;}
+              }
               throw normalizeFailure(error);
             }
           }
@@ -1447,9 +1461,10 @@ export class MemoryPipeline {
         if(priorModel)this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
         input.question=reviewQuestion+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
-        if(this.options.phases.review&&selected?.review===null){
+        if(this.options.phases.review&&directExtraction){
           reviewReceipt=memoryReviewReceiptSchema.parse(extracted.reviewReceipt);
-          if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!=='recipe-selected-review@1'||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
+          const expectedPolicy=selected?'recipe-selected-review@1':'direct-extraction@1';
+          if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!==expectedPolicy||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }else if(this.options.phases.review){
           await yieldTurn();assertGrant();
           phase='review';batch.phase='review';observe('model');
@@ -1476,9 +1491,15 @@ export class MemoryPipeline {
                     input.memoryReviewRepair='The previous response reached the output limit and the in-session correction did not fit. Review the same valid draft and every supplied original target in a fresh response. Keep the required coverage entry for every target, omit optional detail, and use brief claims, exact supporting quotes and concise reasons. Inspect any required original pages and pixels through the existing tools. Report incomplete inspection explicitly.';
                     continue;
                   }
-                  if(!(error instanceof MemoryOutputValidationError))throw error;
-                  recordFailure(error,result,true);
-                  input.memoryReviewRepair=error.repairInstruction+' Re-review the same valid draft and all supplied original target ranges.'+(workMembers?' Preserve the complete member coverage contract.':'');
+                  if(error instanceof MemoryOutputValidationError){
+                    recordFailure(error,result,true);
+                    // Only start a fresh outer review attempt when in-session repair hit capacity limits.
+                    if(isCapacityRecovery(error)){
+                      input.memoryReviewRepair=error.repairInstruction+' Re-review the same valid draft and all supplied original target ranges.'+(workMembers?' Preserve the complete member coverage contract.':'');
+                      continue;
+                    }
+                  }
+                  throw error;
                 }
               }
               stageSignal.throwIfAborted();

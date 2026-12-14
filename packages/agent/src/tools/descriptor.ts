@@ -52,7 +52,7 @@ export type ToolContractErrorCode =
 const hostPermissions = new Set<string>([...HOST_READ_OPERATIONS, 'contextEvidenceCatalog', 'actionCatalog', 'progress']);
 const namePattern = /^[a-z][a-z0-9_]{0,63}$/;
 const versionPattern = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
-const reservedNames = new Set(['skill', '_ready', 'capability_discover', 'capability_execute']);
+const reservedNames = new Set(['skill', '_ready', 'capability_discover', 'capability_execute', 'write_report_file', 'edit_report_file']);
 const errorRecovery: Readonly<Record<ToolContractErrorCode, 'correct_arguments' | 'stop'>> = Object.freeze({
   invalid_tool_descriptor: 'stop',
   reserved_tool_name: 'stop',

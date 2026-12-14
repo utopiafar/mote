@@ -3,7 +3,7 @@ import {freezeRecipe,recipeFingerprint} from './recipe-contract.js';
 import {memoryIntegrationStrategySchema,memoryIntegrationRecipeSchema,type MemoryIntegrationStrategy,type MemoryIntegrationBinding} from './memory-strategy-contract.js';
 import {defaultMemoryIntegrationStrategy,defaultMemoryIntegrationRecipe,defaultMemoryIntegrationReview} from './memory-integration-policy.js';
 import {RANGE_SELECTION_PERSONAL_RECIPE,RANGE_SELECTION_CODING_RECIPE,RANGE_SELECTION_DAILY_RECIPE,rangeSelectionPersonalExtractionStrategy,rangeSelectionPersonalReviewStrategy,rangeSelectionContextExtractionStrategy,rangeSelectionCodingReviewStrategy,rangeSelectionDailyExtractionStrategy,rangeSelectionDailyReviewStrategy} from './memory-range-selection-policy.js';
-import {SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_DAILY_RECIPE,singlePassPersonalExtractionStrategy,singlePassDailyExtractionStrategy} from './memory-range-selection-policy.js';
+import {SINGLE_PASS_PERSONAL_RECIPE,SINGLE_PASS_CODING_RECIPE,SINGLE_PASS_DAILY_RECIPE,singlePassPersonalExtractionStrategy,singlePassCodingExtractionStrategy,singlePassDailyExtractionStrategy} from './memory-range-selection-policy.js';
 
 const key=(ref:MemoryStrategyRef)=>`${ref.id}@${ref.version}`;
 export type ResolvedMemoryRecipe={binding:MemoryRecipeBinding;extract:MemoryExtractionStrategy;review:MemoryReviewStrategy|null};
@@ -23,13 +23,14 @@ export interface MemoryStrategyContribution {
  * effect. An activation may install additional contributions before use. */
 export const defaultMemoryStrategyContribution:MemoryStrategyContribution=Object.freeze({
   id:'mote.builtin-memory-strategies',
-  extractions:Object.freeze([rangeSelectionPersonalExtractionStrategy,rangeSelectionContextExtractionStrategy,rangeSelectionDailyExtractionStrategy,singlePassPersonalExtractionStrategy,singlePassDailyExtractionStrategy]),
+  extractions:Object.freeze([rangeSelectionPersonalExtractionStrategy,rangeSelectionContextExtractionStrategy,rangeSelectionDailyExtractionStrategy,singlePassPersonalExtractionStrategy,singlePassCodingExtractionStrategy,singlePassDailyExtractionStrategy]),
   reviews:Object.freeze([rangeSelectionPersonalReviewStrategy,rangeSelectionCodingReviewStrategy,rangeSelectionDailyReviewStrategy,defaultMemoryIntegrationReview]),
   recipes:Object.freeze([
     {...RANGE_SELECTION_PERSONAL_RECIPE,workContract:'range-evaluation@1',extract:{id:rangeSelectionPersonalExtractionStrategy.id,version:rangeSelectionPersonalExtractionStrategy.version},review:{id:rangeSelectionPersonalReviewStrategy.id,version:rangeSelectionPersonalReviewStrategy.version}},
     {...RANGE_SELECTION_CODING_RECIPE,workContract:'range-evaluation@1',extract:{id:rangeSelectionContextExtractionStrategy.id,version:rangeSelectionContextExtractionStrategy.version},review:{id:rangeSelectionCodingReviewStrategy.id,version:rangeSelectionCodingReviewStrategy.version}},
     {...RANGE_SELECTION_DAILY_RECIPE,workContract:'range-evaluation@1',requires:['daily-events'],extract:{id:rangeSelectionDailyExtractionStrategy.id,version:rangeSelectionDailyExtractionStrategy.version},review:{id:rangeSelectionDailyReviewStrategy.id,version:rangeSelectionDailyReviewStrategy.version}},
     {...SINGLE_PASS_PERSONAL_RECIPE,workContract:'range-evaluation@1',extract:{id:singlePassPersonalExtractionStrategy.id,version:singlePassPersonalExtractionStrategy.version},review:null},
+    {...SINGLE_PASS_CODING_RECIPE,workContract:'range-evaluation@1',extract:{id:singlePassCodingExtractionStrategy.id,version:singlePassCodingExtractionStrategy.version},review:null},
     {...SINGLE_PASS_DAILY_RECIPE,workContract:'range-evaluation@1',requires:['daily-events'],extract:{id:singlePassDailyExtractionStrategy.id,version:singlePassDailyExtractionStrategy.version},review:null},
   ]),
   integrations:Object.freeze([defaultMemoryIntegrationStrategy]),

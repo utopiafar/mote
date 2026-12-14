@@ -31,9 +31,9 @@ const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/m
 const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>resolve=done);return {promise,resolve};};
 function event(id:string,role:CodingEvidence['role'],text:string):SourceItem{return {externalId:id,revision:'1',observedAt:recordedAt,kind:'message',layer:'original',text,
  document:{recordedAt,timeBasis:'recorded',contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',projectName:'Generated project',projectIdentity:'workspace',sessionId:'generated-session',eventId:id,role,...(role==='assistant'?{channel:'final'}:{}),attribution:role==='user'?'human':role==='assistant'?'agent':'unknown',part:0,parts:1}}};}
-async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextReader,provider:string)=>Promise<QueryResult>,automatic=false,options:Partial<ConfigurationPlatformOptions>={}){
+async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextReader,provider:string)=>Promise<QueryResult>,automatic=false,options:Partial<ConfigurationPlatformOptions>={},extraDependencies:Partial<NonNullable<Parameters<typeof buildApp>[1]>>={}){
  const directory=mkdtempSync(join(tmpdir(),'mote-coding-understanding-e2e-'));
- const dependencies:NonNullable<Parameters<typeof buildApp>[1]>={backgroundWorker:false,createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
+ const dependencies:NonNullable<Parameters<typeof buildApp>[1]>={backgroundWorker:false,...extraDependencies,createModelAgent:async(settings,reader)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
   lease?.onFinalizer?.('host');
   let usage:TokenUsage|undefined;
   const observed={...input,onUsage:(sample:TokenUsage)=>{usage=sample;input.onUsage?.(sample);}};
@@ -158,7 +158,7 @@ test('Coding work can appear in Feed and Discovery with the same original while 
   if(isUnderstanding(input))return response(id,owner,products(id,true));
   assert.equal(input.traceContext?.phase,'review');reviewing.resolve();await release.promise;
   return response(id,owner,input.taskContext!.untrustedMemoryDraft);
- });
+ },false,{},{defaultMemoryReviewMode:'independent'});
  t.after(()=>release.resolve());
  const fresh=[event('owner','user',owner),event('assistant','assistant',report)].map(item=>({...item,observedAt:at,document:{...item.document!,recordedAt:at}}));
  await node.sources.upsertBatch('coding',fresh);await node.sourcePipelines.tick();
@@ -188,6 +188,63 @@ test('Coding work can appear in Feed and Discovery with the same original while 
  await until(()=>view().items[0].state==='completed');
  assert.deepEqual(view().items[0].result!.activityIds,[activityId!]);
  assert.equal(view().counts.memories,1);assert.equal(view().counts.feed,1);
+});
+
+test('default buildApp publishes Coding Memory in a single pass (zero review LLM calls) and supports reportFiles on /api/insights',{timeout:15000},async t=>{
+ const at=new Date(Date.now()-60000).toISOString(),headers={authorization:'Bearer '+token};
+ let reviewCalls=0;
+ const node=await appFixture(t,async(input,reader)=>{
+  if(input.skill==='personal-insight'){
+   assert.ok(input.reportFiles,'/api/insights attaches host-jailed reportFiles');
+   const bridge=await startBridge(reader,input);
+   try{
+    const call=async(name:string,args:object)=>{
+     const res=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
+     assert.equal(res.status,200);return (await res.json() as any).data;
+    };
+    const matRef=node.materials.list({kind:'mote.coding-session'}).items[0].ref;
+    await call('material_catalog',{sourceId:'coding'});
+    const page=await call('material_read',{ref:matRef,length:12000,includeWorkRecords:true});
+    const proof=page.workRecords[0].claims[0].evidence[0];
+    const md=`You prefer concise written decisions [${proof.id}].`;
+    await call('write_report_file',{slot:'markdown',content:`# Recap\n\n${md}`});
+    await call('write_report_file',{slot:'html',content:`<!doctype html><html><body><p>${md}</p></body></html>`});
+    const bare={...response(proof.id,proof.quote,{title:'Single-Pass Coding Recap',citationPassages:[{id:proof.id,offset:proof.offset,length:proof.length}]}),
+     evidenceDependencies:bridge.evidenceDependencies,evidenceReadRanges:bridge.deliveredRanges,sourceContextDependencies:bridge.sourceContextDependencies,trace:bridge.trace};
+    assert.equal(await input.validateOutput?.(bare as any),undefined);
+    return bare;
+   }finally{await bridge.close();}
+  }
+  if(input.question.includes('Review this selected historical material')){
+   const work=input.taskContext!.workEvidence as {id:string;offset:number;quote:string;index:number}[];
+   const chosen=work.find(item=>item.quote===owner)!;
+   return {...response(chosen.id,chosen.quote,{reason:'Published directly',cards:[],activities:[{action:'new',cardId:null,relatedCardIds:[],matterId:null,title:'Workspace preference',body:'Concise written decisions',reason:'Explicit user preference',evidence:[{workEvidenceIndex:chosen.index}]}]}),evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds??[]}};
+  }
+  if(input.traceContext?.phase==='review'){reviewCalls++;throw Error('Default single-stage buildApp must not call independent review');}
+  const originals=await supplied(input,reader),id=originals[0].id;
+  assert.ok(isUnderstanding(input));
+  return response(id,owner,products(id,true));
+ });
+ const fresh=[event('owner','user',owner),event('assistant','assistant',report)].map(item=>({...item,observedAt:at,document:{...item.document!,recordedAt:at}}));
+ await node.sources.upsertBatch('coding',fresh);await node.sourcePipelines.tick();
+ const start=await node.app.inject({method:'POST',url:'/api/assistant/onboarding',headers,payload:{sources:['coding'],window:{days:30}}});
+ assert.equal(start.statusCode,202,start.body);const {id}=start.json();
+ const view=()=>node.featureServices.assistantOnboarding.get(id,{kind:'all'});
+ for(let attempt=0;attempt<160;attempt++){
+  if(view().items[0]?.state==='completed')break;
+  await node.featureServices.assistantOnboarding.tick();void node.executor.tick().catch(()=>{});
+  await wait(40);
+ }
+ assert.equal(view().items[0]?.state,'completed');
+ assert.equal(reviewCalls,0);
+ assert.equal(view().counts.memories,1);
+ assert.equal(node.memories.get(node.memories.list()[0].id).reviewReceipt?.policy,'direct-extraction@1');
+ const insightResponse=await node.app.inject({method:'POST',url:'/api/insights',headers,payload:{prompt:'Summarize coding work'}});
+ assert.equal(insightResponse.statusCode,200,insightResponse.body);
+ const saved=insightResponse.json();
+ assert.equal(saved.artifact?.title,'Single-Pass Coding Recap');
+ assert.match(saved.answer,/concise written decisions/);
+ assert.match(saved.artifact!.html,/concise written decisions/);
 });
 
 for(const failure of ['provider','post-query-parse'] as const)test(`Coding ${failure} failure retains one producer-owned usage receipt per actual call through the real app query wrapper`,async t=>{
@@ -283,7 +340,7 @@ for(const savedFallback of [false,true])test(`an explicit Memory retry releases 
   }
   calls.push({provider,phase:String(input.traceContext?.phase)});
   return response(id,owner,input.taskContext!.untrustedMemoryDraft);
- });
+ },false,{},{defaultMemoryReviewMode:'independent'});
  const headers={authorization:'Bearer '+token},fallbackId='generated-coding-fallback';
  const initial=node.modelSettings.select('memory').settings;
  assert.equal(initial.provider,'deepseek');

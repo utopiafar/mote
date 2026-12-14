@@ -78,7 +78,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
   const contract=(input.taskContext?.memoryWork as {workContract?:MemoryWorkContract}|undefined)?.workContract;
   if(options?.strategy===null){
     const recipe=options.recipe!==undefined?memoryRecipeBindingSchema.parse(options.recipe):undefined;
-    if(!input.validateOutput||(recipe?recipe.review!==null:input.skill!=='memory-extraction'||options.draftOrigin==='native-engine'))throw new StoreError('Direct Memory publication requires an explicit direct decision and host validation',409);
+    if(!input.validateOutput||(recipe?recipe.review!==null:!['memory-extraction','coding-memory','memory-strategy'].includes(input.skill??'')||options.draftOrigin==='native-engine'))throw new StoreError('Direct Memory publication requires an explicit direct decision and host validation',409);
     const snapshot=options.snapshot?.();
     const validate=async(result:QueryResult)=>{
       input.signal?.throwIfAborted();

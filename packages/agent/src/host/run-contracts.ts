@@ -32,6 +32,7 @@ export interface HostEvidenceSnapshot {
   readonly trace: Readonly<AgentAnswer['trace']>;
   readonly deliveredCharacters: number;
   readonly evidenceAnchors?: readonly import('../evidence-anchors.js').EvidenceAnchor[];
+  readonly reportFiles?: import('./report-files.js').HostReportFilesSnapshot;
 }
 export interface HostOutputInput {
   readonly identity: RuntimeRunIdentity;

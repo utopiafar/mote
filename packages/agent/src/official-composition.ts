@@ -9,6 +9,7 @@ import {contextToolDefinitions, pinContextTools, contextToolSnapshot, releaseCon
 import {taskTools} from './task-context.js';
 import {assembleHostContext, settleHostCleanup} from './host/run-session.js';
 import {createHostOutputProvider, hostOutputPolicy} from './host/output.js';
+import {REPORT_FILE_TOOL_NAMES} from './host/report-files.js';
 import {hostOutputService, type HostRunEvent, type HostRunSession} from './host/run-contracts.js';
 import {createRuntimeUsageEvents} from './host/runtime-events.js';
 import {HOST_DELEGATION_CONTROL_DEFINITIONS} from './host/host-delegation.js';
@@ -425,7 +426,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
       // using its documented model output ceiling rather than Host maxTokens.
       if((selectedRuntime.id===CODEX_RUNTIME_ID||selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX))&&initialEstimate+outputReserve>window)throw new AgentProviderError({category:'permanent',code:'processing_limit',executionStarted:false},{source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:options.model});
       let toolRemaining=Math.max(0,window-outputReserve-initialEstimate-2048);
-      const controlled=new Set((input.hostControlChannel?.definitions??[]).map(tool=>tool.name));
+      const controlled=new Set([...(input.hostControlChannel?.definitions??[]).map(tool=>tool.name),...(input.reportFiles?REPORT_FILE_TOOL_NAMES:[])]);
       const paged=new Set(['evidence','context_evidence','context_evidence_catalog','material_read','attribution_context']);
       const omitted=()=>({text:JSON.stringify({budgetCoverage:{truncated:true,delivered:false,reason:'The tool result did not fit the remaining model context. No result content was delivered. Request a smaller page or use already delivered evidence.'}})});
 

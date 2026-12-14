@@ -139,7 +139,7 @@ export function readAnswerEnvelope(raw: string): unknown {
   );
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;evidenceAnchors?:readonly EvidenceAnchor[]} = {}) {
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;evidenceAnchors?:readonly EvidenceAnchor[];extraCitationText?:string} = {}) {
   const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown;rememberCurrentMessage?:unknown};
   if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
     throw new AgentResponseError(
@@ -200,7 +200,8 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     expandedAnchorIds = expanded.expandedIds;
   }
   if (bare || unwrappedObjectAnswer) {
-    value = {...value, answer: answerText, citationIds: deriveVerifiedBareCitations(answerText, records)};
+    const citationSource = options.extraCitationText ? `${answerText}\n${options.extraCitationText}` : answerText;
+    value = {...value, answer: answerText, citationIds: deriveVerifiedBareCitations(citationSource, records)};
   } else if (options.evidenceAnchors?.length && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
     const anchorByKey = new Map(options.evidenceAnchors.map(item => [item.anchor, item.id]));
     const resolved = (value.citationIds as string[]).map(id => {

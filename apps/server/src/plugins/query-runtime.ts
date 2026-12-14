@@ -2,7 +2,7 @@ import {modelPrompt} from '../model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
 import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
-import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
+import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,createHostReportFiles,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
 import type {AgentRunFinalizer,ModelQueryInput,QueryRunLease} from '../query-agent.js';
@@ -116,8 +116,8 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
   function queryAgentAuthorized(input:QueryInput,operation:'query'|'insight'='query',moduleId='conversations',usageOwner:'query'|'caller'='query') {
     if(lifecycle.isClosing())throw new StoreError('Central node is shutting down',503);
     input=pinProcessingEvidence(input);
-    if(input.skill==='personal-insight'&&!input.validateOutput)input={...input,validateOutput:validateInsightOutput,
-      ...(operation==='insight'?{structuredAnswer:{instructions:insightOutputFormat}}:{})};
+    if(input.skill==='personal-insight'&&!input.validateOutput)input={...input,validateOutput:answer=>validateInsightOutput(answer,input.reportFiles?.read()),
+      ...(operation==='insight'&&!input.structuredAnswer?{structuredAnswer:{allowBare:true,instructions:insightOutputFormat}}:{})};
     // Ordinary interactive answers can carry a Host-issued draft. The separate
     // current-owner control below only prepares that same proposal.
     let draftScope:ReturnType<typeof assistantDraftScope>;
@@ -349,8 +349,21 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
   async function insight(range:QueryScope&{prompt?:string;modelProfileId?:string},onProgress?:QueryInput['onProgress'],signal?:AbortSignal,operationId='insight:'+randomUUID(),snapshot?:InsightSnapshot) {
     if(!agent.configured)throw new AgentNotConfiguredError();
     const {prompt,...scope}=range;
-    const result=insightResult(await queryAgent({question:prompt||modelPrompt('defaultInsight'),skill:'personal-insight',...scope,...(snapshot?{...snapshot.scope,contextTime:snapshot.asOf,insightSnapshot:snapshot}:{}),onProgress,signal,traceContext:{operationId}},'insight','insights'));
-    signal?.throwIfAborted();return {...result,...(snapshot?{snapshot}:{})};
+    const reportFiles=createHostReportFiles();
+    try{
+      const raw=await queryAgent({
+        question:prompt||modelPrompt('defaultInsight'),
+        skill:'personal-insight',
+        reportFiles,
+        structuredAnswer:{allowBare:true,instructions:insightOutputFormat},
+        validateOutput:answer=>validateInsightOutput(answer,reportFiles.read()),
+        ...scope,
+        ...(snapshot?{...snapshot.scope,contextTime:snapshot.asOf,insightSnapshot:snapshot}:{}),
+        onProgress,signal,traceContext:{operationId},
+      },'insight','insights');
+      const result=insightResult(raw,reportFiles.read());
+      signal?.throwIfAborted();return {...result,...(snapshot?{snapshot}:{})};
+    }finally{reportFiles.cleanup();}
   }
   const close=async()=>{await Promise.allSettled([...activeQueries]);};
   return Object.freeze({activeQueries,controls,withQueryModelAuthority,queryAgent,insight,close});

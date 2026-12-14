@@ -28,6 +28,7 @@ export function snapshotHostEvidence(source: HostEvidenceSnapshot): HostEvidence
     evidenceDependencies: source.evidenceDependencies, trace: source.trace,
     deliveredCharacters: source.deliveredCharacters,
     ...(source.evidenceAnchors ? {evidenceAnchors: source.evidenceAnchors} : {}),
+    ...(source.reportFiles ? {reportFiles: source.reportFiles} : {}),
   });
   for (const [id, record] of source.records) copyEvidencePresentation(record, snapshot.records.get(id)!);
   return snapshot;
@@ -41,9 +42,13 @@ async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId
     input.policy.responseMode === 'memory-extraction' ||
     input.policy.responseMode === 'calendar-extraction' ||
     (input.policy.responseMode === 'other' && Boolean(input.policy.validateOutput));
+  const extraCitationText = evidence.reportFiles
+    ? [evidence.reportFiles.markdown, evidence.reportFiles.html].filter((part): part is string => typeof part === 'string' && part.length > 0).join('\n')
+    : undefined;
   const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),selectChatMemory:input.policy.selectChatMemory===true,
     allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput),
     allowObjectStructuredAnswer,
+    ...(extraCitationText ? {extraCitationText} : {}),
     ...(evidence.evidenceAnchors?.length ? {evidenceAnchors: evidence.evidenceAnchors} : {})});
   const result: AgentAnswer = {
     ...parsed,

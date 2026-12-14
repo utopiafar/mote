@@ -65,3 +65,21 @@ test('localized insight/file-summary prompts and semantic extraction prompt requ
   assert.match(SEMANTIC_EXTRACTION_PROMPT,/third parties in third person/i);
   assert.match(SEMANTIC_EXTRACTION_PROMPT,/unverified speakers neutral/i);
 });
+
+test('insightResult and validateInsightOutput support host-jailed reportFiles with bare title JSON and edit_report_file citation repair hints',()=>{
+  const files={markdown:`# Weekly Recap\n\nObserved progress [${id}].`,html:`<!doctype html><html><body><p>Observed progress [${id}].</p></body></html>`};
+  const bare={answer:JSON.stringify({title:'Weekly Recap',extraNote:'stripped'}),citations:[{id,capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:'Generated fixture'}],trace:[],runId:'generated-file-backed'};
+  assert.equal(validateInsightOutput(bare,files),undefined);
+  const parsed=insightResult(bare,files);
+  assert.equal(parsed.answer,files.markdown);
+  assert.equal(parsed.artifact?.title,'Weekly Recap');
+  assert.match(parsed.artifact!.html,new RegExp(id));
+  // Bad citation in HTML slot returns an actionable edit_report_file hint.
+  const badFiles={...files,html:`<p>Fabricated [${missing}]</p>`};
+  const issue=validateInsightOutput(bare,badFiles);
+  assert.equal(issue?.code,'insight_citations');
+  assert.match(issue!.feedback,/edit_report_file/);
+  // Host-owned authority keys remain rejected.
+  const forged={...bare,answer:JSON.stringify({title:'Forged',citationIds:[id]})};
+  assert.throws(()=>insightResult(forged,files),{statusCode:502});
+});
