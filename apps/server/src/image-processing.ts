@@ -334,12 +334,19 @@ export class ImageProcessing {
    if(this.workerReady&&!this.closed)for(const job of this.store.db.prepare("SELECT id FROM jobs WHERE kind='images.ocr' AND error='ocr_worker_unavailable' AND state='waiting'").all())this.engine.retry(String(job.id),false);
   })().finally(()=>{this.probe=undefined;});return this.probe;
  }
+ private hasOcrProbeWork(){
+  const db=this.store.db;
+  if(db.prepare("SELECT 1 FROM jobs WHERE kind='images.ocr' AND error='ocr_worker_unavailable' AND state='waiting' LIMIT 1").get())return true;
+  return Boolean(db.prepare(`SELECT 1 FROM item_artifacts i WHERE i.kind='image_input' AND i.current=1 AND (
+    NOT EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job')
+    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','stale') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4)) LIMIT 1`).get());
+ }
  /** Stop admitting newly discovered image work; accepted steps may still drain. */
  quiesce(){this.quiescing=true;}
  prepare(){
   if(this.closed||this.quiescing)return [];
   this.releaseCompletedSnapshotInputs();
-  if(Date.now()-this.checkedAt>=5000)void this.refreshWorker();
+  if(Date.now()-this.checkedAt>=5000&&this.hasOcrProbeWork())void this.refreshWorker();
   void this.attachments.prepare();this.backfillBatch();
   const ids:string[]=[],db=this.store.db;
   const candidates=db.prepare(`SELECT i.rowid position,i.metadata_json FROM item_artifacts i WHERE i.kind='image_input' AND i.current=1 AND (
@@ -442,7 +449,7 @@ export class ImageProcessing {
   }
   return ids;
  }
- async tick(){await this.attachments.prepare();await this.refreshWorker();for(let i=0;i<32;i++){const ids=this.prepare();if(!ids.length)break;const before=ids.map(id=>this.engine.get(id)?.state);await this.engine.drain(ids);if(ids.every((id,index)=>this.engine.get(id)?.state===before[index]))break;}}
+ async tick(){await this.attachments.prepare();if(this.hasOcrProbeWork())await this.refreshWorker();for(let i=0;i<32;i++){const ids=this.prepare();if(!ids.length)break;const before=ids.map(id=>this.engine.get(id)?.state);await this.engine.drain(ids);if(ids.every((id,index)=>this.engine.get(id)?.state===before[index]))break;}}
  private async execute(step:ExecutionStep,signal:AbortSignal){
   const row=this.row(String(step.input.captureId))!,plan=this.recipe(row),stage=plan.steps.find(s=>s.name===step.input.name)!;
   if(stage.kind!=='ocr'&&stage.kind!=='understanding')return this.executeAuthorized(step,signal,()=>signal.throwIfAborted());

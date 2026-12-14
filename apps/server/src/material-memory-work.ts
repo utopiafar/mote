@@ -46,7 +46,9 @@ export class MaterialMemoryWork {
         job_id TEXT,error TEXT,input_key TEXT NOT NULL,auto_authorized INTEGER NOT NULL,binding_json TEXT,context_time TEXT,source_required_json TEXT NOT NULL,input_fingerprint TEXT,
         PRIMARY KEY(material_id,scope));
         CREATE INDEX IF NOT EXISTS material_memory_requests_due ON material_memory_requests(ready_at,job_id);
-        CREATE INDEX IF NOT EXISTS material_memory_requests_input ON material_memory_requests(input_key,scope,material_id);`);
+        CREATE INDEX IF NOT EXISTS material_memory_requests_input ON material_memory_requests(input_key,scope,material_id);
+        CREATE INDEX IF NOT EXISTS material_memory_requests_dormant_err ON material_memory_requests(ready_at,material_id,scope) WHERE auto_authorized=1 AND job_id IS NOT NULL AND error IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS material_memory_requests_job ON material_memory_requests(job_id) WHERE job_id IS NOT NULL;`);
       db.exec(`DROP TRIGGER IF EXISTS material_memory_forget;
         CREATE TRIGGER material_memory_forget BEFORE DELETE ON material_heads BEGIN
         INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
@@ -195,20 +197,24 @@ export class MaterialMemoryWork {
   private rejoinResumed(runner:MaterialMemoryRunner,limit:number){
     const rows=this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at=? AND error IS NOT NULL AND (material_id,scope)>(?,?) ORDER BY material_id,scope LIMIT ?').all(TERMINAL_AT,...this.dormantCursor,limit) as WorkRow[];
     this.dormantCursor=rows.length===limit?[rows.at(-1)!.material_id,rows.at(-1)!.scope]:['',''];
+    if(!rows.length)return;
     const states=new Map<string,{status:string;errorCode?:string;availableAt?:number}|null>();
     const readState=(id:string)=>{
       if(states.has(id))return states.get(id);
       try{const job=runner.state(id);states.set(id,job);return job;}catch{states.set(id,null);return null;}
     };
+    const pendingUpdates:{row:WorkRow;set:string;values:(string|number|null)[]}[]=[];
+    for(const row of rows){
+      let changed:boolean|undefined;
+      if(row.error==='memory_job_configuration_changed'&&runner.configurationStillChanged){changed=configurationStillChanged(runner,row.job_id!);if(changed)continue;}
+      const job=readState(row.job_id!);if(!job)continue;
+      if(job.status==='completed'){pendingUpdates.push({row,set:'error=NULL',values:[]});continue;}
+      if(isParkedInputWait(job))continue;
+      if((!isConfigurationWait(job)||changed===false)&&['queued','running','waiting_for_model','waiting_for_input'].includes(job.status))pendingUpdates.push({row,set:'ready_at=?,error=NULL',values:[this.now()]});
+    }
+    if(!pendingUpdates.length)return;
     this.transaction(()=>{
-      for(const row of rows){
-        let changed:boolean|undefined;
-        if(row.error==='memory_job_configuration_changed'&&runner.configurationStillChanged){changed=configurationStillChanged(runner,row.job_id!);if(changed)continue;}
-        const job=readState(row.job_id!);if(!job)continue;
-        if(job.status==='completed'){this.update(row,'error=NULL');continue;}
-        if(isParkedInputWait(job))continue;
-        if((!isConfigurationWait(job)||changed===false)&&['queued','running','waiting_for_model','waiting_for_input'].includes(job.status))this.update(row,'ready_at=?,error=NULL',[this.now()]);
-      }
+      for(const u of pendingUpdates)this.update(u.row,u.set,u.values);
     });
   }
   /** A metadata catalog supports model planning without another full-corpus read. */

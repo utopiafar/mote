@@ -636,7 +636,11 @@ export class FileStore {
     const selected=rows.slice(0,limit),last=selected.at(-1);
     return {items:this.chunkRecords(selected),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:last.context_at,id:last.id})).toString('base64url'):null};
   }
-  pendingIndex(model:string){return this.store.db.prepare(`SELECT c.id,c.text FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE ${activeChunks} AND c.index_error IS NULL AND (c.embedding IS NULL OR c.embedding_model!=?) ORDER BY c.rowid LIMIT 8`).all(model) as {id:string;text:string}[];}
+  pendingIndex(model:string){
+    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE ${activeChunks} AND c.index_error IS NULL AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
+    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE ${activeChunks} AND c.index_error IS NULL AND c.embedding IS NOT NULL AND (c.embedding_model<? OR c.embedding_model>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
+    return [...unembedded,...staleModel].sort((a,b)=>a.rowid-b.rowid).slice(0,8).map(({id,text})=>({id,text}));
+  }
   indexed(id:string,vector:number[],model:string){const json=JSON.stringify(vector);this.store.db.prepare('UPDATE file_chunks SET embedding=?,embedding_model=?,index_error=NULL WHERE id=? AND artifact_id IN (SELECT id FROM file_artifacts WHERE current=1)').run(json,model,id);}
   indexFailed(id:string){this.store.db.prepare("UPDATE file_chunks SET index_error='provider_failed' WHERE id=?").run(id);}
   vectorQuery(model:string,args:Range){

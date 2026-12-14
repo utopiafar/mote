@@ -40,6 +40,7 @@ export function memoryStorageSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS memories_version ON memories(json_extract(json,'$.version'));
  CREATE INDEX IF NOT EXISTS memories_sort_order ON memories(sort_at DESC,created_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_status_sort_order ON memories(json_extract(json,'$.status'),sort_at DESC,created_at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS memories_fingerprint ON memories(json_extract(json,'$.fingerprint')) WHERE json_extract(json,'$.fingerprint') IS NOT NULL;
  CREATE TRIGGER IF NOT EXISTS memories_sort_at_insert AFTER INSERT ON memories BEGIN
   UPDATE memories SET sort_at=${memorySortAtExpr('new')} WHERE id=new.id;
  END;
@@ -51,6 +52,9 @@ export function memoryStorageSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS memory_dependencies_evidence ON memory_dependencies(evidence_id);
  CREATE TABLE IF NOT EXISTS memory_jobs (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS memory_jobs_automatic ON memory_jobs(id) WHERE json_extract(json,'$.automatic')=1;
+ CREATE INDEX IF NOT EXISTS memory_jobs_origin_key ON memory_jobs(json_extract(json,'$.originKey')) WHERE json_extract(json,'$.originKey') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memory_jobs_import_job_id ON memory_jobs(json_extract(json,'$.importJobId')) WHERE json_extract(json,'$.importJobId') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memory_jobs_created ON memory_jobs(created_at DESC,id DESC);
  CREATE TABLE IF NOT EXISTS memory_batches (id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,idx INTEGER NOT NULL,json TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS memory_batch_dependencies (batch_id TEXT NOT NULL REFERENCES memory_batches(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(batch_id,evidence_id));
  CREATE INDEX IF NOT EXISTS memory_batch_dependencies_evidence ON memory_batch_dependencies(evidence_id);

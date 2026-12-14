@@ -2,7 +2,7 @@ import type {LibraryMaterialType} from '@mote/shared';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import {StoreError} from './evidence-store.js';
 
-const primary=`FROM material_members m JOIN captures c ON m.ref='capture:'||c.id
+const primary=`FROM material_members m JOIN captures c ON m.ref LIKE 'capture:%' AND c.id=substr(m.ref,9)
   LEFT JOIN file_versions f ON f.capture_id=c.id
   WHERE m.material_id=h.id AND m.revision=h.revision AND m.idx=0 AND m.kind='capture'
     AND (m.source_revision IS NULL OR m.source_revision=json_extract(c.json,'$.provenance.revision'))`;

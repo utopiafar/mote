@@ -89,6 +89,7 @@ export function installAssistantCards(store:Store){
   revision INTEGER NOT NULL,current_version TEXT NOT NULL,state TEXT NOT NULL,accepted_task_id TEXT,
   read_at TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS assistant_cards_revision ON assistant_cards(revision);
+ CREATE INDEX IF NOT EXISTS assistant_cards_accepted_task ON assistant_cards(accepted_task_id) WHERE accepted_task_id IS NOT NULL;
  CREATE TABLE IF NOT EXISTS assistant_card_versions(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,card_id TEXT NOT NULL REFERENCES assistant_cards(id) ON DELETE CASCADE,
   version TEXT NOT NULL,request_hash TEXT NOT NULL,state TEXT NOT NULL,stale INTEGER NOT NULL DEFAULT 0,private_json TEXT,created_at TEXT NOT NULL,

@@ -71,6 +71,16 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS item_artifacts_kind ON item_artifacts(kind,updated_at DESC);
     CREATE INDEX IF NOT EXISTS item_artifacts_kind_created ON item_artifacts(kind,created_at DESC);
     CREATE INDEX IF NOT EXISTS item_artifacts_mem_dep_rev ON item_artifacts(revision,item_id) WHERE kind='mem_artifact_dep';
+    CREATE INDEX IF NOT EXISTS item_artifacts_ctx_event_seq ON item_artifacts(kind) WHERE kind='ctx_artifact_event';
+    CREATE INDEX IF NOT EXISTS item_artifacts_mem_event_seq ON item_artifacts(revision) WHERE kind='memory_event';
+    CREATE INDEX IF NOT EXISTS item_artifacts_kind_rev_content ON item_artifacts(kind,revision,content_text);
+    CREATE INDEX IF NOT EXISTS item_artifacts_mat_idx_active ON item_artifacts(kind,current,content_text,updated_at,item_id) WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running');
+    CREATE INDEX IF NOT EXISTS item_artifacts_image_input_active ON item_artifacts(kind,current) WHERE kind='image_input' AND current=1;
+    CREATE INDEX IF NOT EXISTS item_artifacts_pjob_active ON item_artifacts(item_id,kind,content_text) WHERE kind='perception_job' AND content_text IN ('waiting','blocked','failed','stale');
+    CREATE INDEX IF NOT EXISTS item_artifacts_image_product_content ON item_artifacts(kind,content_text,item_id) WHERE kind='image_product' AND current=1;
+    CREATE INDEX IF NOT EXISTS item_artifacts_spw_active ON item_artifacts(kind,revision,updated_at) WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed');
+    CREATE INDEX IF NOT EXISTS item_artifacts_spw_pipeline ON item_artifacts(json_extract(metadata_json,'$.pipeline_id')) WHERE kind='source_pipeline_work';
+    CREATE INDEX IF NOT EXISTS item_artifacts_ctx_dirty_pending ON item_artifacts(kind,content_text,updated_at) WHERE kind='ctx_dirty' AND content_text='';
 
     CREATE TABLE IF NOT EXISTS ctx_artifact_edges(
       artifact_id TEXT NOT NULL,

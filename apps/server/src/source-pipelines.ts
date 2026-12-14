@@ -308,38 +308,55 @@ export class SourcePipelineRuntime {
       return {receipts:archived.receipts};
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
+  private lastPolicyCheckKey?:string;
   async tick(limit=10){
     if(this.stopped||!this.accepting||this.initializing)return 0;
     const db=this.store.db,superseded:string[]=[];
+    const policies=this.registry.list();
+    const readPolicyCheckKey=()=>{
+      const stat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u FROM item_artifacts WHERE kind='source_pipeline_work'").get() as {n:number;u:string};
+      return `${stat.n}:${stat.u}|${policies.map(p=>`${p.id}:${p.version}:${p.recipe?.version??''}`).join(',')}`;
+    };
+    const policyCheckKey=readPolicyCheckKey();
+    const needsPolicyCheck=policyCheckKey!==this.lastPolicyCheckKey;
+    const hasActiveWork=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed') LIMIT 1").get());
+    if(!needsPolicyCheck&&!hasActiveWork){
+      await this.materials.index?.tick();
+      return 0;
+    }
     db.exec('BEGIN IMMEDIATE');
     let rows:WorkRow[]=[];
     try{
-      const allWork=()=>(db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' ORDER BY updated_at").all() as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
-      for(const policy of this.registry.list()){
-        const changed=allWork().filter(r=>r.pipeline_id===policy.id&&(r.version!==policy.version||(r.recipe_id!==null&&r.recipe_version!==(policy.recipe?.version??''))));
-        for(const row of changed){
-          const old=stepId(row.id,row.generation),block=(reason:string)=>{
-            this.saveWork({...row,state:'blocked',error:reason,updated_at:Date.now()});
+      if(needsPolicyCheck){
+        const allWork=(db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' ORDER BY updated_at").all() as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
+        const byPipeline=new Map<string,WorkRow[]>();
+        for(const r of allWork){const list=byPipeline.get(r.pipeline_id)??[];list.push(r);byPipeline.set(r.pipeline_id,list);}
+        for(const policy of policies){
+          const changed=(byPipeline.get(policy.id)??[]).filter(r=>r.version!==policy.version||(r.recipe_id!==null&&r.recipe_version!==(policy.recipe?.version??'')));
+          for(const row of changed){
+            const old=stepId(row.id,row.generation),block=(reason:string)=>{
+              this.saveWork({...row,state:'blocked',error:reason,updated_at:Date.now()});
+              this.revoke(old);superseded.push(old);
+            };
+            if(policy.recipe&&policy.reprocess==='deterministic'&&row.recipe_id===policy.recipe.id){
+              const prior=this.engine.get(old),input=prior?.input as unknown as GroupInput|undefined;
+              const sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(row.source_id) as {json:string}|undefined)?.json??'',
+                configJson=this.configJson(row.source_id);
+              if(!input||input.generation!==row.generation||input.checkpoint!==row.archive_checkpoint||input.reprocess!=='deterministic'){block('recipe_upgrade_unpinned');continue;}
+              if(archiveHash(configJson)!==input.configFingerprint){block('recipe_config_changed');continue;}
+              if(this.sourceFingerprint(sourceJson)!==input.sourceFingerprint||!sourceJson){block('source_unavailable');continue;}
+              if(this.archive.groupCheckpoint(row.source_id,row.group_key)!==row.archive_checkpoint){block('archive_changed');continue;}
+              let metadata:ReturnType<typeof this.recipeMetadata>;
+              try{const source=JSON.parse(sourceJson) as SourceConnection;
+                if(this.select(source)!==this.registry.get(policy.id))throw Error('Source binding changed');
+                metadata=this.recipeMetadata(this.recipeFor(this.registry.get(policy.id)!,source)!,row.source_id,configuration.parse(configJson?JSON.parse(configJson):{}));
+              }catch{block('recipe_unavailable');continue;}
+              this.saveWork({...row,memory_trigger:row.state==='complete'?'rebuild':row.memory_trigger,state:'pending',error:null,version:policy.version,generation:row.generation+1,updated_at:Date.now(),
+                recipe_id:metadata.id,recipe_version:metadata.version,recipe_definition_fingerprint:metadata.definitionFingerprint,recipe_config_fingerprint:metadata.configFingerprint,recipe_component_pins:metadata.componentPins});
+            }else{block('recipe_unavailable');continue;}
             this.revoke(old);superseded.push(old);
-          };
-          if(policy.recipe&&policy.reprocess==='deterministic'&&row.recipe_id===policy.recipe.id){
-            const prior=this.engine.get(old),input=prior?.input as unknown as GroupInput|undefined;
-            const sourceJson=(db.prepare('SELECT json FROM source_connections WHERE id=?').get(row.source_id) as {json:string}|undefined)?.json??'',
-              configJson=this.configJson(row.source_id);
-            if(!input||input.generation!==row.generation||input.checkpoint!==row.archive_checkpoint||input.reprocess!=='deterministic'){block('recipe_upgrade_unpinned');continue;}
-            if(archiveHash(configJson)!==input.configFingerprint){block('recipe_config_changed');continue;}
-            if(this.sourceFingerprint(sourceJson)!==input.sourceFingerprint||!sourceJson){block('source_unavailable');continue;}
-            if(this.archive.groupCheckpoint(row.source_id,row.group_key)!==row.archive_checkpoint){block('archive_changed');continue;}
-            let metadata:ReturnType<typeof this.recipeMetadata>;
-            try{const source=JSON.parse(sourceJson) as SourceConnection;
-              if(this.select(source)!==this.registry.get(policy.id))throw Error('Source binding changed');
-              metadata=this.recipeMetadata(this.recipeFor(this.registry.get(policy.id)!,source)!,row.source_id,configuration.parse(configJson?JSON.parse(configJson):{}));
-            }catch{block('recipe_unavailable');continue;}
-            this.saveWork({...row,memory_trigger:row.state==='complete'?'rebuild':row.memory_trigger,state:'pending',error:null,version:policy.version,generation:row.generation+1,updated_at:Date.now(),
-              recipe_id:metadata.id,recipe_version:metadata.version,recipe_definition_fingerprint:metadata.definitionFingerprint,recipe_config_fingerprint:metadata.configFingerprint,recipe_component_pins:metadata.componentPins});
-          }else{block('recipe_unavailable');continue;}
-          this.revoke(old);superseded.push(old);
-          this.enqueueWork(this.row(row.id)!);
+            this.enqueueWork(this.row(row.id)!);
+          }
         }
       }
       rows=(db.prepare("SELECT a.metadata_json FROM item_artifacts a LEFT JOIN jobs j ON j.id='source.archive-group:'||json_extract(a.metadata_json,'$.id')||':'||json_extract(a.metadata_json,'$.generation') WHERE a.kind='source_pipeline_work' AND a.revision IN ('pending','blocked','failed') ORDER BY CASE WHEN j.state='running' THEN 0 ELSE 1 END, a.updated_at, a.rowid LIMIT ?").all(limit) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as WorkRow);
@@ -349,6 +366,7 @@ export class SourcePipelineRuntime {
         else if(step.state==='stale'&&this.validWork(step)&&!this.admitWork(step))this.engine.retry(id);
       }
       db.exec('COMMIT');
+      if(needsPolicyCheck)this.lastPolicyCheckKey=readPolicyCheckKey();
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     for(const id of superseded)this.engine.abortLocal(id);
     // Drain only the selected source groups. A shared engine may also have a

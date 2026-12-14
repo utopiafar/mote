@@ -688,7 +688,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
   function diagnosticProjection() {
-    const counts=store.indexCounts(),devices=store.devices(),storage=store.stats();
+    const devices=store.devices(),storage=store.stats();
+    const counts={pending:0,failed:0,indexed:0,textReady:0};
+    for(const row of storage.indexing as {status:string;count:number}[]){
+      if(row.status==='pending')counts.pending=row.count;
+      else if(row.status==='failed')counts.failed=row.count;
+      else if(row.status==='indexed')counts.indexed=row.count;
+      else if(row.status==='text_ready')counts.textReady=row.count;
+    }
     return {execution:{failureReceipts:executor.failureDiagnostics(),agents:agentGate.snapshot(),llm:llmGate.snapshot(),interactive:interactiveGate.snapshot(),interactiveHarness:interactiveModelGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
   function systemStatus() {

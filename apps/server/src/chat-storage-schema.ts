@@ -39,7 +39,7 @@ class AssistantTaskStorage {
     UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.snapshot_json',null) WHERE id='ats:'||new.id AND kind='assistant_task_scope';
    END;
    CREATE TRIGGER IF NOT EXISTS assistant_task_turn_deleted BEFORE DELETE ON conversation_turns BEGIN
-    ${retireTaskRecordsSql("SELECT item_id FROM item_artifacts WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.turn_id')=old.id AND json_extract(metadata_json,'$.conversation_id')=old.conversation_id")}
+    ${retireTaskRecordsSql("SELECT item_id FROM item_artifacts WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.turn_id')=+old.id AND json_extract(metadata_json,'$.conversation_id')=+old.conversation_id")}
    END;`);}
 }
 

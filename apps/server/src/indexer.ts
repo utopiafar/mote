@@ -113,11 +113,14 @@ export class Indexer {
     if(this.closing||!this.configured)return Promise.resolve();
     this.current=(this.diagnostics?this.diagnostics.run(randomUUID(),()=>this.run()):this.run()).finally(()=>{this.current=undefined;});return this.current;
   }
+  private lastSnapshotKey?:string;
   private async run() {
     for(const item of this.store.pending(8)){const fingerprint=this.store.archive.fingerprint(item.id);if(fingerprint)this.enqueue('capture',item.id,item.id,fingerprint);}
     for(const item of this.files?.pendingIndex(this.embedding.model)??[]){const current=this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);}
-    const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND state IN ('waiting','running') ORDER BY rowid LIMIT 200").all().map(row=>String(row.id));await this.engine.drain(ids);for(const id of ids)this.engine.project(id);
-    const counts=this.store.indexCounts();this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});
+    const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND (state='running' OR (state='waiting' AND available_at<=?)) ORDER BY rowid LIMIT 200").all(this.engine.clock()).map(row=>String(row.id));
+    if(ids.length){await this.engine.drain(ids);for(const id of ids)this.engine.project(id);}
+    const counts=this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
+    if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}
   }
   close() {return this.closePromise??=(async()=>{this.closing=true;if(this.files?.embeddingConfiguration===this.fileEmbeddingConfiguration)this.files.embeddingConfiguration=undefined;this.abort.abort();const results=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));if(this.owned)await this.engine.close();await Promise.allSettled([this.current,...this.requests]);const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);if(errors.length)throw new AggregateError(errors,'Indexer disposal failed');})();}
   async search(args:Range&{query?:string;signal?:AbortSignal}) {

@@ -33,9 +33,13 @@ export function captureSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS captures_coding_project ON captures(json_extract(json,'$.provenance.document.coding.projectKey'),captured_at DESC);
  CREATE INDEX IF NOT EXISTS captures_coding_session ON captures(json_extract(json,'$.provenance.document.coding.sessionId'),captured_at DESC);
  CREATE INDEX IF NOT EXISTS captures_coding_provider ON captures(json_extract(json,'$.provenance.document.coding.provider'),captured_at DESC);
+ CREATE INDEX IF NOT EXISTS captures_pending_received ON captures(received_at,id) WHERE index_status='pending';
+ CREATE INDEX IF NOT EXISTS captures_index_status ON captures(index_status);
+ CREATE INDEX IF NOT EXISTS captures_source_id ON captures(json_extract(json,'$.provenance.sourceId')) WHERE json_extract(json,'$.provenance.sourceId') IS NOT NULL;
  CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, json TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, operation TEXT NOT NULL, changed_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS changes_entity_operation ON changes(id,operation);
+ CREATE INDEX IF NOT EXISTS changes_operation_seq ON changes(operation,seq DESC);
  DROP TABLE IF EXISTS blobs;
  DROP TABLE IF EXISTS capture_ocr_receipts;
 `);}

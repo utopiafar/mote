@@ -68,14 +68,21 @@ export interface QueuedFileJobCandidate {
   readonly sizeBytes:number;
 }
 export function selectDualLaneFileJobs(db:EvidenceStore['db'],nowMs=Date.now()):QueuedFileJobCandidate[]{
-  const fastRows=db.prepare(`SELECT j.capture_id,j.state,
-    COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
-    json_extract(v.manifest,'$.item.mimeType') AS mime_type
+  const fastRows=db.prepare(`SELECT capture_id,state,size_bytes,mime_type FROM (
+    SELECT j.rowid AS row_id,j.capture_id,j.state,
+      COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
+      json_extract(v.manifest,'$.item.mimeType') AS mime_type
     FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
-    WHERE j.auto_eligible=1 AND (j.state='waiting' OR (j.state='succeeded' AND j.summary_state='waiting')) AND j.available_at<=?
+    WHERE j.auto_eligible=1 AND j.state='waiting' AND j.available_at<=?
       AND NOT (COALESCE(json_extract(v.manifest,'$.item.mimeType'),'') LIKE 'audio/%'
-        AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>? AND j.state!='succeeded')
-    ORDER BY j.rowid LIMIT 80`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
+        AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>?)
+    UNION ALL
+    SELECT j.rowid AS row_id,j.capture_id,j.state,
+      COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
+      json_extract(v.manifest,'$.item.mimeType') AS mime_type
+    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
+    WHERE j.auto_eligible=1 AND j.state='succeeded' AND j.summary_state='waiting' AND j.available_at<=?
+  ) ORDER BY row_id LIMIT 80`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES,nowMs) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
   const longRows=db.prepare(`SELECT j.capture_id,j.state,
     COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
     json_extract(v.manifest,'$.item.mimeType') AS mime_type
@@ -800,6 +807,15 @@ export class FileProcessing {
     if((phase==='pipeline'?job.state:job.summary_state)==='waiting'&&['succeeded','failed','cancelled','blocked','stale'].includes(this.engine.get(stepId)!.state))this.engine.retry(stepId);
     return stepId;
   }
+  private summaryDriftWatermark?:string;
+  private readSummaryDriftWatermark():string{
+    const db=this.files.store.db;
+    const summaryRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind='summary' AND current=1").get() as {n:number;s:number};
+    const transcriptRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind IN ('transcript','dialogue','refined-dialogue','corrected-dialogue','text','image-text') AND current=1").get() as {n:number;s:number};
+    const chunkRow=db.prepare('SELECT COUNT(*) n,COALESCE(MAX(rowid),0) m FROM file_chunks').get() as {n:number;m:number};
+    const overrideRow=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u FROM item_artifacts WHERE kind IN ('file_semantic_withdrawal','file_diarization_override')").get() as {n:number;u:string};
+    return `${summaryRow.n}:${summaryRow.s}|${transcriptRow.n}:${transcriptRow.s}|${chunkRow.n}:${chunkRow.m}|${overrideRow.n}:${overrideRow.u}`;
+  }
   /** Intake discovery only; all claims, retry waits and provider execution live in the engine. */
   prepare(){
     if(this.closing||this.stopping||this.engine.closed)return [];
@@ -809,15 +825,19 @@ export class FileProcessing {
     for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state NOT IN ('succeeded','cancelled','skipped') AND (error IS NULL OR error!='file_processor_version_unavailable') AND policy_json IS NOT NULL").all()){
       if(this.retiredAudioVersion(String(row.capture_id)))this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
     }
-    for(const row of this.files.store.db.prepare("SELECT capture_id,json FROM file_artifacts WHERE kind='summary' AND current=1").all()){
-      const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
-      const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
-        ?parsed.transcriptFingerprint!==fileSummaryTranscriptFingerprint(this.files,id)
-        :!fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
-      if(transcriptChanged){
-        if(this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary'").run(id);
-        else invalidateFileSummary(this.files.store,id);
+    const driftWatermark=this.readSummaryDriftWatermark();
+    if(driftWatermark!==this.summaryDriftWatermark){
+      for(const row of this.files.store.db.prepare("SELECT capture_id,json FROM file_artifacts WHERE kind='summary' AND current=1").all()){
+        const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
+        const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
+          ?parsed.transcriptFingerprint!==fileSummaryTranscriptFingerprint(this.files,id)
+          :!fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
+        if(transcriptChanged){
+          if(this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary'").run(id);
+          else invalidateFileSummary(this.files.store,id);
+        }
       }
+      this.summaryDriftWatermark=this.readSummaryDriftWatermark();
     }
     if(this.options.mediaAssets)for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state='blocked' AND error='model_missing'").all()){
       const id=String(row.capture_id);if(this.imageControl?.owns(id))continue;const file=this.files.detail(id,false),applied=this.scopedPolicy(id,selectFilePolicy(this.policy(),file.sourceId,file.item.mimeType??'application/octet-stream',this.saved.revision));
