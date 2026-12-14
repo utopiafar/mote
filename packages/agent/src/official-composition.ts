@@ -349,6 +349,7 @@ export function createOfficialAgent(original: AgentOptions, selection: OfficialA
     if (closed) throw new AgentClosedError();
     if (!configured) throw new AgentNotConfiguredError();
     if (typeof input.question !== 'string' || !input.question.trim()) throw new AgentInputError();
+    if (input.structuredAnswer?.allowBare && !input.validateOutput) throw new AgentInputError('allowBare structured answers require a Host validateOutput validator.');
     displayTime(new Date().toISOString(), input.timeZone);
     const runId = randomUUID(), scope = createDirectScope(scopeIdentity('mote.agent.query')); scopes.add(scope);
     scope.defer(()=>releaseContextTools(input));

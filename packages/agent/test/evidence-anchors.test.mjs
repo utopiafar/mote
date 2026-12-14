@@ -119,13 +119,67 @@ test('expandEvidenceAnchors expands evidence refs without touching artifactRefs.
   for (const bad of [
     {evidence: [{ref: 'S99'}]},
     {evidence: [{ref: 'S01', extra: true}]},
+    {evidence: [{anchor: 'S01', extra: true}]},
     {evidence: [{ref: 'S01', id: id2}]},
     {evidence: [{refs: []}]},
+    {evidence: [{anchor: 'S02-S01'}]},
+    {evidence: [{anchor: 'S01-S05'}]},
   ]) {
     const res = expandEvidenceAnchors(JSON.stringify(bad), anchors);
     assert.equal(res.ok, false);
-    assert.match(res.feedback, /S01–S02|does not belong/);
+    assert.match(res.feedback, /S01–S02|does not belong|ascending/);
   }
+});
+
+test('expandEvidenceAnchors supports anchor key, [S01] brackets, S01-S02 ranges, mixed quote, empty evidenceIds and inline tags in summary/workRecords/events', () => {
+  const seed = [
+    {id: id1, capturedAt: '2026-12-10T10:00:00Z', appName: 'G', ocrText: 'Owner prefers written decisions for architecture reviews.'},
+    {id: id2, capturedAt: '2026-12-10T10:05:00Z', appName: 'G', ocrText: 'PR #123 is ready for review.'},
+  ];
+  const {anchors} = buildEvidenceAnchors(seed);
+  const payload = {
+    summary: 'Summary cites [S01] and [S02].',
+    evidence: [{anchor: '[S01]', quote: 'written decisions'}, {anchor: 'S01-S02'}],
+    workRecords: [{
+      title: 'Architecture',
+      requirements: [{statement: 'Need written decisions [S01]', actor: 'user', status: 'request', basis: 'direct_expression', uncertainty: 'Check [S02]', evidence: ['[S01]']}],
+      artifactRefs: [{statement: 'Ready [S02]', actor: 'assistant', status: 'reported_outcome', basis: 'assistant_reported', uncertainty: '', ref: 'PR #123', evidence: [{anchor: 'S02', quote: 'slightly paraphrased'}]}],
+    }],
+    events: [{statement: 'Reviewed [S02]', actor: 'assistant', status: 'reported_outcome', basis: 'assistant_reported', uncertainty: '', evidence: [{anchors: ['[S02]']}]}],
+    memoryCandidates: [
+      {title: 'Bracketed', statement: 'Written decisions [S01]', uncertainty: '', evidenceIds: ['[S01]'], evidence: [{anchor: 'S01'}]},
+      {title: 'EmptyIds', statement: 'PR ready [S02]', uncertainty: '', evidenceIds: [], evidence: [{anchor: 'S02'}]},
+    ],
+  };
+
+  const expanded = expandEvidenceAnchors(JSON.stringify(payload), anchors);
+  assert.equal(expanded.ok, true);
+  assert.equal(expanded.changed, true);
+  const out = JSON.parse(expanded.text);
+  assert.equal(out.summary, `Summary cites [${id1}] and [${id2}].`);
+  // Exact tighter sub-quote keeps tighter offset/quote; range S01-S02 expands both spans cleanly.
+  assert.equal(out.evidence[0].quote, 'written decisions');
+  assert.equal(out.evidence[0].offset, seed[0].ocrText.indexOf('written decisions'));
+  assert.ok(out.evidence.some(s => s.id === id2 && s.quote === seed[1].ocrText));
+  // Inline anchors expanded in workRecords & events without touching artifactRefs.ref.
+  assert.equal(out.workRecords[0].requirements[0].statement, `Need written decisions [${id1}]`);
+  assert.equal(out.workRecords[0].requirements[0].uncertainty, `Check [${id2}]`);
+  assert.equal(out.workRecords[0].artifactRefs[0].ref, 'PR #123');
+  assert.equal(out.workRecords[0].artifactRefs[0].evidence[0].quote, seed[1].ocrText, 'drifted quote alongside anchor falls back to host verbatim span');
+  assert.equal(out.events[0].statement, `Reviewed [${id2}]`);
+  // Bracketed evidenceIds & empty evidenceIds both resolved.
+  assert.deepEqual(out.memoryCandidates[0].evidenceIds, [id1]);
+  assert.deepEqual(out.memoryCandidates[1].evidenceIds, [id2]);
+
+  // parseAnswer records pre-expansion rawAnswerBytes and accepts bare JSON with top-level string answer + extra product keys.
+  const records = new Map(seed.map(r => [r.id, r]));
+  const parsedAnchors = parseAnswer(JSON.stringify(payload), records, {allowBareStructuredAnswer: true, evidenceAnchors: anchors});
+  assert.equal(parsedAnchors.rawAnswerBytes, Buffer.byteLength(JSON.stringify(payload)));
+  assert.ok(Buffer.byteLength(parsedAnchors.answer) > parsedAnchors.rawAnswerBytes);
+
+  const taskBare = parseAnswer(JSON.stringify({answer: `Completed task [${id1}]`, actions: []}), records, {allowBareStructuredAnswer: true});
+  assert.deepEqual(JSON.parse(taskBare.answer), {answer: `Completed task [${id1}]`, actions: []});
+  assert.deepEqual(taskBare.citations.map(c => c.id), [id1]);
 });
 
 test('HostRunSession with real bridge expands bare anchor outputs, populates verified citations, and supports anchor quote repair', async () => {

@@ -160,10 +160,10 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
     const evidence = value.evidence as unknown[];
     if (!Array.isArray(keep) || !keep.length || keep.length > base.scope.maxItems ||
         !keep.every(index => indexIn(index,evidence)) || new Set(keep).size !== keep.length ||
-        reply.citationIds.some(id => !base.reply.citationIds.includes(id))) return text;
+        (!effectiveBare && reply.citationIds.some(id => !base.reply.citationIds.includes(id)))) return text;
     const selected = new Set(keep);
     value.evidence = evidence.filter((_,index) => selected.has(index));
-    if (base.reply.bare && reply.bare) return JSON.stringify(value);
+    if (effectiveBare) return JSON.stringify(value);
     return JSON.stringify({answer: JSON.stringify(value), citationIds: reply.citationIds});
   }
   if (base.scope.section === 'conversation_claims') {
@@ -200,7 +200,7 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
       if (ref.kind === 'top' && ref.array === 'evidence' && arr.length <= 1) return text;
       arr.splice(ref.index, 1);
     }
-    if (base.reply.bare && reply.bare) return JSON.stringify(value);
+    if (effectiveBare) return JSON.stringify(value);
     const citationIds = [...new Set([...base.reply.citationIds, ...reply.citationIds])];
     return JSON.stringify({answer: JSON.stringify(value), citationIds});
   }
@@ -220,7 +220,7 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
     if (section === 'coverage' && resolveCoverageKey(replacement, task) !== resolveCoverageKey(row, task)) return text;
     value[section][index] = replacement;
   }
-  if (base.reply.bare && reply.bare) return JSON.stringify(value);
+  if (effectiveBare) return JSON.stringify(value);
   return envelope(value,base.reply.citationIds,reply.citationIds);
 }
 
@@ -347,5 +347,5 @@ export function applyMemoryReviewEdits(text: string, draft: MemoryReviewDraft, t
       rows[index] = replacement;
     }
   }
-  return envelope(value,draft.citationIds,reply.citationIds,reply.bare===true);
+  return envelope(value,draft.citationIds,reply.citationIds,allowBare||reply.bare===true);
 }

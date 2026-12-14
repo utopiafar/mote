@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseAnswer, readAnswerEnvelope} from '../dist/answer-parser.js';
-import {createHostRunSession} from '../dist/host/run-session.js';
+import {createHostRunSession, outputRepairPrompt} from '../dist/host/run-session.js';
+import {applyMemoryRepair, prepareMemoryRepair} from '../dist/host/memory-output-edits.js';
 import {createHostOutputProvider} from '../dist/host/output.js';
 import {ActiveExecutionBudget} from '../dist/active-budget.js';
-import {AgentResponseError} from '../dist/types.js';
+import {AgentInputError, AgentResponseError} from '../dist/types.js';
+import {createAgent} from '../dist/index.js';
 
 const id1 = '11111111-1111-4111-8111-111111111111';
 const id2 = '22222222-2222-4222-8222-222222222222';
@@ -157,4 +159,51 @@ test('bare structured JSON supports scoped evidence repair and compact review ed
     async () => ({terminal: {kind: 'completed'}, candidate: {text: JSON.stringify({memoryChanges: [], coverageChanges: []})}}),
   );
   await assert.rejects(unreadSession.execute(), error => error instanceof AgentResponseError && error.reason === 'unretrieved_citation');
+
+  // 3. Mixed Bare base + wrapped repair patch with empty citationIds normalizes back to Bare JSON without dropping citations or self-locking.
+  const bareBase = JSON.stringify({
+    summary: 'ok',
+    evidence: [{id: id1, quote: 'Alpha original text'}],
+    workRecords: [{title: 'W', requirements: [{statement: 'S', actor: 'user', status: 'request', basis: 'direct_expression', uncertainty: '', evidence: [{id: id1, quote: 'wrong'}]}]}],
+    events: [],
+    memoryCandidates: [],
+    actionCues: [],
+  });
+  const baseScope = prepareMemoryRepair(bareBase, {section: 'conversation_claims', targets: ['workRecords[0].requirements[0]'], feedback: 'Fix quote'}, true);
+  assert.ok(baseScope);
+  const wrappedPatch = JSON.stringify({
+    answer: JSON.stringify({patches: [{path: 'workRecords[0].requirements[0]', value: {statement: 'S', actor: 'user', status: 'request', basis: 'direct_expression', uncertainty: '', evidence: [{id: id1, quote: 'Alpha original text'}]}}]}),
+    citationIds: [],
+  });
+  const merged = applyMemoryRepair(wrappedPatch, baseScope, undefined, true);
+  const mergedObj = JSON.parse(merged);
+  assert.equal(mergedObj.answer, undefined, 'allowBare repair normalizes back to bare product JSON instead of wrapping with empty citationIds');
+  assert.equal(mergedObj.workRecords[0].requirements[0].evidence[0].quote, 'Alpha original text');
+  const parsedMerged = parseAnswer(merged, new Map([[id1, rec1]]), {allowBareStructuredAnswer: true});
+  assert.deepEqual(parsedMerged.citations.map(c => c.id), [id1]);
+
+  // 4. outputRepairPrompt respects allowBare even when requiresToolUse is true.
+  const imageRepair = JSON.parse(outputRepairPrompt(
+    {question: 'Inspect image', structuredAnswer: {allowBare: true, instructions: 'Return bare.'}},
+    new AgentResponseError('Missing image pixels.', 'host_validation', true),
+  ));
+  assert.match(imageRepair.instruction, /return the complete product JSON object directly/);
+  assert.doesNotMatch(imageRepair.instruction, /citationIds/);
+
+  // 5. Host admission rejects allowBare without validateOutput immediately.
+  const agent = createAgent({
+    reader: {search: async () => [], timeline: async () => ({items: [], nextCursor: null}), evidence: async () => [], activity: async () => ({}), devices: async () => []},
+    protocol: 'openai-completions',
+    model: 'generated',
+    apiKey: 'synthetic',
+    baseUrl: 'http://127.0.0.1:9/v1',
+  });
+  try {
+    await assert.rejects(
+      () => agent.query({question: 'Missing validator', structuredAnswer: {allowBare: true, instructions: 'Return bare.'}}),
+      AgentInputError,
+    );
+  } finally {
+    await agent.close();
+  }
 });

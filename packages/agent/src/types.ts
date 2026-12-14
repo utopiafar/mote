@@ -88,6 +88,8 @@ export interface AgentAnswer {
   draftProposal?:import('@mote/shared').AssistantDraftProposal;
   /** Model selection only. The Memory owner authorizes and processes the original. */
   rememberCurrentMessage?: true;
+  /** UTF-8 byte length of the model's answer prior to Host evidence-anchor expansion. */
+  rawAnswerBytes?: number;
   answer: string;
   citations: Citation[];
   trace: ToolTrace[];
@@ -123,8 +125,8 @@ export class AgentConfigurationError extends Error {
 
 /** A host request contract failure cannot be repaired by retrying a provider. */
 export class AgentInputError extends ProviderFailure {
-  constructor() {
-    super({category:'permanent',code:'invalid_agent_input',executionStarted:false},'The agent question must contain non-whitespace text.');
+  constructor(message = 'The agent question must contain non-whitespace text.') {
+    super({category:'permanent',code:'invalid_agent_input',executionStarted:false},message);
     this.name = 'AgentInputError';
   }
 }

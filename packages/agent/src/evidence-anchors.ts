@@ -21,7 +21,9 @@ export type EvidenceAnchorBundle = Readonly<{
 
 const TARGET_SEGMENT_CHARS = 240;
 const HARD_MAX_SEGMENT_CHARS = 360;
-const ANCHOR_TOKEN_PATTERN = /^S0*([1-9]\d*)$/i;
+const ANCHOR_TOKEN_PATTERN = /^\[?\s*S0*([1-9]\d*)\s*\]?$/i;
+const ANCHOR_RANGE_PATTERN = /^\[?\s*S0*([1-9]\d*)\s*[-–—]\s*S0*([1-9]\d*)\s*\]?$/i;
+const MAX_ANCHOR_RANGE_SPAN = 3;
 const INLINE_ANCHOR_PATTERN = /\[(S0*[1-9]\d*)\]/g;
 
 function isHighSurrogate(code: number): boolean {
@@ -251,6 +253,22 @@ function normalizeAnchorKey(token: string): string | undefined {
   return `S${String(Number(match[1])).padStart(2, '0')}`;
 }
 
+function parseAnchorRange(token: string): {start: number; end: number} | undefined {
+  const match = ANCHOR_RANGE_PATTERN.exec(token.trim());
+  if (!match) return undefined;
+  return {start: Number(match[1]), end: Number(match[2])};
+}
+
+function isAnchorTokenOrRange(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return ANCHOR_TOKEN_PATTERN.test(trimmed) || ANCHOR_RANGE_PATTERN.test(trimmed);
+}
+
+function hasAnchorObjectKey(node: Record<string, unknown>): boolean {
+  return Object.hasOwn(node, 'anchor') || Object.hasOwn(node, 'anchors') || Object.hasOwn(node, 'ref') || Object.hasOwn(node, 'refs');
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -258,10 +276,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function safeAnchorLabel(raw: unknown): string {
   if (typeof raw !== 'string') return '(non-string)';
   const trimmed = raw.trim();
-  return /^[A-Za-z0-9_-]{1,24}$/.test(trimmed) ? trimmed : '(invalid)';
+  return /^\[?[A-Za-z0-9_–—-]{1,28}\]?$/.test(trimmed) ? trimmed : '(invalid)';
 }
 
-/** Deterministically expand `{ref:"S01"}` / `{refs:["S01","S02"]}` / `"S01"`
+/** Deterministically expand `{anchor:"S01"}` / `{ref:"S01"}` / `{anchors:["S01","S02"]}` / `"S01"` / `"S01-S02"`
  * anchor references inside `evidence` arrays (and scoped `replacement` patches)
  * into verbatim `{id, offset, quote}` entries from the host anchor map.
  * Never touches `artifactRefs[*].ref` or non-evidence fields. */
@@ -298,37 +316,72 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
     return found;
   };
 
-  const toSpan = (entry: EvidenceAnchor) => ({id: entry.id, offset: entry.offset, quote: entry.quote});
+  const lookupAnchorOrRange = (raw: unknown, expectedId?: unknown): EvidenceAnchor[] => {
+    if (typeof raw === 'string') {
+      const range = parseAnchorRange(raw);
+      if (range) {
+        if (range.end < range.start || range.end - range.start + 1 > MAX_ANCHOR_RANGE_SPAN) {
+          errors.push(`Anchor range ${safeAnchorLabel(raw)} must span 1 to ${MAX_ANCHOR_RANGE_SPAN} ascending anchors (${firstAnchor}–${lastAnchor}).`);
+          return [];
+        }
+        const resolved: EvidenceAnchor[] = [];
+        for (let n = range.start; n <= range.end; n++) {
+          const found = lookupAnchor(`S${String(n).padStart(2, '0')}`, expectedId);
+          if (found) resolved.push(found);
+        }
+        return resolved;
+      }
+    }
+    const found = lookupAnchor(raw, expectedId);
+    return found ? [found] : [];
+  };
+
+  const toSpan = (entry: EvidenceAnchor, candidateQuote?: unknown) => {
+    if (typeof candidateQuote === 'string' && candidateQuote.length > 0 && candidateQuote.length < entry.quote.length) {
+      const firstIdx = entry.quote.indexOf(candidateQuote);
+      if (firstIdx >= 0 && entry.quote.indexOf(candidateQuote, firstIdx + 1) < 0) {
+        return {id: entry.id, offset: entry.offset + firstIdx, quote: candidateQuote};
+      }
+    }
+    return {id: entry.id, offset: entry.offset, quote: entry.quote};
+  };
 
   const expandEvidenceEntry = (item: unknown): unknown[] => {
-    if (typeof item === 'string' && ANCHOR_TOKEN_PATTERN.test(item.trim())) {
-      const found = lookupAnchor(item);
-      if (found) { changed = true; return [toSpan(found)]; }
+    if (isAnchorTokenOrRange(item)) {
+      const found = lookupAnchorOrRange(item);
+      if (found.length) { changed = true; return found.map(entry => toSpan(entry)); }
       return [item];
     }
     if (!isPlainRecord(item)) return [item];
-    const hasRef = Object.hasOwn(item, 'ref');
-    const hasRefs = Object.hasOwn(item, 'refs');
-    if (!hasRef && !hasRefs) return [item];
+    const singleKey = Object.hasOwn(item, 'anchor') ? 'anchor' : Object.hasOwn(item, 'ref') ? 'ref' : undefined;
+    const multiKey = Object.hasOwn(item, 'anchors') ? 'anchors' : Object.hasOwn(item, 'refs') ? 'refs' : undefined;
+    if (!singleKey && !multiKey) return [item];
 
-    const allowedKeys = hasRef ? new Set(['ref', 'id']) : new Set(['refs', 'id']);
+    const allowedKeys = singleKey
+      ? new Set([singleKey, 'id', 'quote', 'offset', 'length'])
+      : new Set([multiKey!, 'id']);
     if (Object.keys(item).some(key => !allowedKeys.has(key))) {
-      errors.push(`Evidence anchor entries may only contain ref (or refs) and optional matching id; valid anchors are ${firstAnchor}–${lastAnchor}.`);
+      errors.push(`Evidence anchor entries may only contain anchor/ref (with optional matching id/quote) or anchors/refs; valid anchors are ${firstAnchor}–${lastAnchor}.`);
       return [item];
     }
-    if (hasRef) {
-      const found = lookupAnchor(item.ref, item.id);
-      if (found) { changed = true; return [toSpan(found)]; }
+    if (singleKey) {
+      const found = lookupAnchorOrRange(item[singleKey], item.id);
+      if (found.length) {
+        changed = true;
+        return found.map(entry => toSpan(entry, found.length === 1 ? item.quote : undefined));
+      }
       return [item];
     }
-    if (!Array.isArray(item.refs) || item.refs.length === 0) {
-      errors.push(`Evidence refs must be a non-empty array of anchor IDs (${firstAnchor}–${lastAnchor}).`);
+    const list = item[multiKey!];
+    if (!Array.isArray(list) || list.length === 0) {
+      errors.push(`Evidence ${multiKey} must be a non-empty array of anchor IDs (${firstAnchor}–${lastAnchor}).`);
       return [item];
     }
     const spans: ReturnType<typeof toSpan>[] = [];
-    for (const token of item.refs) {
-      const found = lookupAnchor(token, item.id);
-      if (found) spans.push(toSpan(found));
+    for (const token of list) {
+      for (const found of lookupAnchorOrRange(token, item.id)) {
+        spans.push(toSpan(found));
+      }
     }
     if (spans.length) changed = true;
     return spans;
@@ -369,8 +422,8 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
     }
     if (!isPlainRecord(node)) return node;
 
-    // Scoped quote repair patch: `{"replacement": {"ref": "S05"}}`.
-    if (parentKey === 'replacement' && (Object.hasOwn(node, 'ref') || Object.hasOwn(node, 'refs'))) {
+    // Scoped quote repair patch: `{"replacement": {"anchor": "S05"}}` (or `ref`).
+    if (parentKey === 'replacement' && hasAnchorObjectKey(node)) {
       const expanded = expandEvidenceEntry(node);
       if (expanded.length === 1) return expanded[0];
       if (expanded.length > 1) {
@@ -380,10 +433,10 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
     }
 
     // Scoped conversation_claims patch targeting a top-level evidence slot:
-    // `{"path": "evidence[0]", "value": {"ref": "S02"}}`.
+    // `{"path": "evidence[0]", "value": {"anchor": "S02"}}`.
     if (typeof node.path === 'string' && /^evidence\[\d+\]$/.test(node.path) && Object.hasOwn(node, 'value')) {
       const val = node.value;
-      if ((typeof val === 'string' && ANCHOR_TOKEN_PATTERN.test(val.trim())) || (isPlainRecord(val) && (Object.hasOwn(val, 'ref') || Object.hasOwn(val, 'refs')))) {
+      if (isAnchorTokenOrRange(val) || (isPlainRecord(val) && hasAnchorObjectKey(val))) {
         const expanded = expandEvidenceEntry(val);
         if (expanded.length === 1) return {...node, value: expanded[0]};
         if (expanded.length > 1) {
@@ -398,22 +451,31 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
       next[key] = walk(value, key);
     }
 
-    // Memory candidate helper: expand anchor IDs inside evidenceIds, derive omitted
-    // evidenceIds when anchors expanded in evidence, and expand [S01] inline tags
-    // in statement/uncertainty.
+    // Expand inline [S01] tags in top-level summaries and claim statements/uncertainty
+    // (covers conversation summary, workRecords claims, events, and memory candidates).
+    if (typeof next.summary === 'string' && Array.isArray(next.evidence)) {
+      next.summary = replaceInlineAnchors(next.summary);
+    }
+    if (typeof next.statement === 'string' && Array.isArray(next.evidence)) {
+      next.statement = replaceInlineAnchors(next.statement);
+      if (typeof next.uncertainty === 'string') next.uncertainty = replaceInlineAnchors(next.uncertainty);
+    }
+
+    // Memory candidate helper: expand anchor IDs (including [S01] and S01-S02) inside
+    // evidenceIds, and derive omitted or empty evidenceIds from expanded evidence spans.
     const isMemoryCandidate = typeof next.title === 'string' && typeof next.statement === 'string' && Array.isArray(next.evidence);
     if (isMemoryCandidate) {
-      if (typeof next.statement === 'string') next.statement = replaceInlineAnchors(next.statement);
-      if (typeof next.uncertainty === 'string') next.uncertainty = replaceInlineAnchors(next.uncertainty);
-      if (Array.isArray(next.evidenceIds)) {
+      if (Array.isArray(next.evidenceIds) && next.evidenceIds.length > 0) {
         const ids: string[] = [];
         const seen = new Set<string>();
         for (const entry of next.evidenceIds) {
-          if (typeof entry === 'string' && ANCHOR_TOKEN_PATTERN.test(entry.trim())) {
-            const found = lookupAnchor(entry);
-            if (found) {
+          if (isAnchorTokenOrRange(entry)) {
+            const foundList = lookupAnchorOrRange(entry);
+            if (foundList.length) {
               changed = true;
-              if (!seen.has(found.id)) { seen.add(found.id); ids.push(found.id); }
+              for (const found of foundList) {
+                if (!seen.has(found.id)) { seen.add(found.id); ids.push(found.id); }
+              }
               continue;
             }
           }
@@ -424,7 +486,7 @@ export function expandEvidenceAnchors(answer: string, anchors: readonly Evidence
           }
         }
         next.evidenceIds = ids;
-      } else if (next.evidenceIds === undefined && Array.isArray(next.evidence)) {
+      } else if ((next.evidenceIds === undefined || (Array.isArray(next.evidenceIds) && next.evidenceIds.length === 0)) && Array.isArray(next.evidence)) {
         const derived = [...new Set(next.evidence.flatMap(span => isPlainRecord(span) && typeof span.id === 'string' ? [span.id] : []))];
         if (derived.length) {
           next.evidenceIds = derived;
