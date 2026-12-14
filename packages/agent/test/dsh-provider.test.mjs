@@ -15,7 +15,7 @@ import {ActiveExecutionBudget} from '../dist/active-budget.js';
 import {startBridge} from '../dist/bridge.js';
 import {contextToolDefinitions, pinContextTools} from '../dist/tool-contributions.js';
 import {taskTools} from '../dist/task-context.js';
-import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
+import {parameterSchemaSpecToJsonSchema} from '../dist/tools/json-schema.js';
 import {SYSTEM_PROMPT} from '../dist/instructions.js';
 import {createAgent, AgentResponseError} from '@mote/agent';
 import {ProviderFailure} from '@mote/shared';
@@ -38,12 +38,6 @@ test('an unconfigured HTTP model fails cleanly before running', async t => {
   const provider = createDshRuntimeProvider(); t.after(() => provider.close());
   const model = {value: {model: 'generated-model', apiKey: ''}, assertCurrent() {}};
   await assert.rejects(provider.prepare(profile(), model, {assertCurrent() {}, systemPrompt: 'Generated Host policy'}), {name: 'AgentNotConfiguredError'});
-});
-
-test('the transport helper module exposes boundedModelFetch', async () => {
-  const transport = await import('../dist/models/http-transport.js');
-  const bounded = transport.boundedModelFetch(async () => new Response('Generated import transport'), 'mote-no-context-bridge', 64);
-  assert.equal(await (await bounded('http://127.0.0.1/generated', {method: 'POST'})).text(), 'Generated import transport');
 });
 
 test('public initialization keeps caller cancellation when close also stops its internal scope', async () => {

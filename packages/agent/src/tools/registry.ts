@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {validateJsonSchemaValue, type JsonSchemaNode} from '@deepseek-ai/dsh-tools';
+import {validateJsonSchemaValue, type JsonSchemaNode} from './json-schema.js';
 import type {RuntimeToolIdentity} from '../runtime/contracts.js';
 import {
   canonicalJson,

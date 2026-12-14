@@ -28,17 +28,14 @@ The retired endpoint applications compiled the CPU implementation from [ggml-org
 
 Current Android and macOS application packages do not compile or link this engine.
 
-## DeepSeek Harness
+## Cordis plugin runtime
 
-The central query agent uses the official [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) runtime and TypeScript SDK:
+The central server, plugin host, and agent runtime use `@deepseek-ai/cordis`:
 
-- `@deepseek-ai/dsh`, `@deepseek-ai/dsh-sdk-client`, `@deepseek-ai/dsh-tools`: `0.2.0-rc.2`.
 - `@deepseek-ai/cordis`: `4.0.4`.
-- These published packages declare MIT. See the upstream [LICENSE](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.0-rc.2/LICENSE) and each installed package's license files, including vendored component notices.
+- Declares MIT. See the installed package's license files for full notices.
 
-The Harness dependency tree also includes optional [LibreOffice Kit](https://github.com/deepseek-ai/dsh-libreoffice-kit), which declares MPL-2.0 and retains its own component notices; it is not enabled in Mote’s minimal query profile.
-
-The integration does not bundle DeepSeek model weights or grant access to a hosted model. The user's separately configured model endpoint and provider terms govern that service.
+The integration does not bundle model weights or grant access to a hosted model. The user's separately configured model endpoint and provider terms govern that service.
 
 ## Application runtimes and libraries
 

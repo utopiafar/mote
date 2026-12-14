@@ -12,7 +12,6 @@ import {createHostOutputProvider, hostOutputPolicy} from './host/output.js';
 import {REPORT_FILE_TOOL_NAMES} from './host/report-files.js';
 import {hostOutputService, type HostRunEvent, type HostRunSession} from './host/run-contracts.js';
 import {createRuntimeUsageEvents} from './host/runtime-events.js';
-import {HOST_DELEGATION_CONTROL_DEFINITIONS} from './host/host-delegation.js';
 import {runtimeService, type RuntimeCapabilities, type RuntimeProvider, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope, type DirectScope} from './runtime/direct-scope.js';
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
@@ -76,8 +75,7 @@ export type OfficialAgentContributionId =
   | 'tools.official'
   | 'tasks.official'
   | 'skills.official'
-  | 'import.capabilities'
-  | 'host.delegation';
+  | 'import.capabilities';
 
 export interface OfficialAgentContribution {
   readonly id: OfficialAgentContributionId;
@@ -208,8 +206,8 @@ export const OFFICIAL_AGENT_CONTRIBUTIONS: readonly OfficialAgentContribution[] 
   {id: 'model.adapters', version: '1', requires: [], verify: () => {
     assertRegistered(typeof DSH_OFFICIAL_RUNTIME.modelAdapter === 'function' && typeof CODEX_OFFICIAL_RUNTIME.modelAdapter === 'function', 'Model adapters are not registered.');
   }},
-  {id: 'runtime.dsh', version: DSH_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(DSH_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof DSH_OFFICIAL_RUNTIME.createProvider === 'function', 'DSH runtime is not registered.'), runtime: DSH_OFFICIAL_RUNTIME},
-  {id: 'runtime.codex', version: CODEX_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official', 'host.delegation'], verify: () => assertRegistered(CODEX_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof CODEX_OFFICIAL_RUNTIME.createProvider === 'function', 'Codex runtime is not registered.'), runtime: CODEX_OFFICIAL_RUNTIME},
+  {id: 'runtime.dsh', version: DSH_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official'], verify: () => assertRegistered(DSH_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof DSH_OFFICIAL_RUNTIME.createProvider === 'function', 'DSH runtime is not registered.'), runtime: DSH_OFFICIAL_RUNTIME},
+  {id: 'runtime.codex', version: CODEX_OFFICIAL_RUNTIME.version, requires: ['model.adapters', 'host.output', 'tools.official', 'tasks.official', 'skills.official'], verify: () => assertRegistered(CODEX_OFFICIAL_RUNTIME.capabilities.taskKinds.includes('query') && typeof CODEX_OFFICIAL_RUNTIME.createProvider === 'function', 'Codex runtime is not registered.'), runtime: CODEX_OFFICIAL_RUNTIME},
   {id: 'tools.official', version: '1', requires: [], verify: () => assertRegistered(createRegisteredReadPacks({}).length > 0, 'Official read packs are not registered.')},
   {id: 'tasks.official', version: '1', requires: [], verify: () => assertRegistered(defaultTaskRegistry.prepare({question: 'Generated official composition probe'}).id.length > 0, 'Official task packs are not registered.')},
   {id: 'skills.official', version: SKILL_VERSION, requires: ['tasks.official'], verify: () => {
@@ -221,7 +219,6 @@ export const OFFICIAL_AGENT_CONTRIBUTIONS: readonly OfficialAgentContribution[] 
     defaultImportCapabilities.descriptor('deepseek');
     defaultImportCapabilities.descriptor('codex-app-server');
   }},
-  {id: 'host.delegation', version: '1', requires: ['tools.official', 'tasks.official'], verify: () => assertRegistered(HOST_DELEGATION_CONTROL_DEFINITIONS.length > 0, 'Host delegation controls are not registered.')},
 ]);
 
 export interface OfficialAgentCompositionSelection {
