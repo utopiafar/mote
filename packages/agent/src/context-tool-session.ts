@@ -946,26 +946,39 @@ export async function createContextToolSession(
     canonical.completeLineage&&=stage.state.completeLineage;
   };
   const closeSignal=new AbortController();
-  // A stage excludes every ordinary HTTP writer until it settles. Existing
-  // HTTP calls remain concurrent with each other (including image readers
-  // whose external producer waits for another request before returning).
-  type Admission={exclusive:boolean;signal:AbortSignal;grant(release:()=>void):void;abort():void};
+  // Pure read-only staged calls run concurrently with each other while staying
+  // isolated from direct HTTP writers (`handle`) and stateful/exclusive tools
+  // (images, report files, capability catalog mutations, and host controls).
+  type AdmissionMode='staged_read'|'http'|'exclusive';
+  type Admission={mode:AdmissionMode;signal:AbortSignal;grant(release:()=>void):void;abort():void};
   const admissions:Admission[]=[];
-  let readers=0,exclusive=false;
+  const EXCLUSIVE_TOOLS=new Set([
+    '_ready','_image_delivery','read_image',
+    'write_report_file','edit_report_file',
+    'capability_discover','capability_execute',
+  ]);
+  let activeMode:AdmissionMode|null=null,activeCount=0;
   const admit=()=>{
-    if(exclusive||closing)return;
+    if(closing)return;
     while(admissions.length){
-      const next=admissions[0];if(next.exclusive&&readers)return;
+      const next=admissions[0]!;
+      const canRun=activeCount===0||(next.mode!=='exclusive'&&activeMode===next.mode);
+      if(!canRun)return;
       admissions.shift();next.signal.removeEventListener('abort',next.abort);
-      if(next.exclusive)exclusive=true;else readers++;
+      activeMode=next.mode;activeCount++;
       let released=false;
-      next.grant(()=>{if(released)return;released=true;if(next.exclusive)exclusive=false;else readers--;admit();});
-      if(next.exclusive)return;
+      next.grant(()=>{
+        if(released)return;released=true;
+        activeCount--;
+        if(activeCount===0)activeMode=null;
+        admit();
+      });
+      if(next.mode==='exclusive')return;
     }
   };
-  const acquireWriter=(signal:AbortSignal,wantsExclusive=true):Promise<()=>void>=>new Promise((grant,reject)=>{
+  const acquireWriter=(signal:AbortSignal,mode:AdmissionMode='exclusive'):Promise<()=>void>=>new Promise((grant,reject)=>{
     if(signal.aborted){reject(signal.reason);return;}
-    const next:Admission={exclusive:wantsExclusive,signal,grant,abort(){
+    const next:Admission={mode,signal,grant,abort(){
       const index=admissions.indexOf(next);if(index<0)return;
       admissions.splice(index,1);signal.removeEventListener('abort',next.abort);reject(signal.reason);admit();
     }};
@@ -974,11 +987,13 @@ export async function createContextToolSession(
   const activeStages=new Set<Stage>();
   const prepareDelivery:PrepareToolDelivery=async(tool,args,requestedSignal,options)=>{
     const signal=AbortSignal.any([requestedSignal,closeSignal.signal,...(bounds.signal?[bounds.signal]:[])]);
-    const release=await acquireWriter(signal);
+    const mode:AdmissionMode=EXCLUSIVE_TOOLS.has(tool)||controls.has(tool)?'exclusive':'staged_read';
+    const release=await acquireWriter(signal,mode);
     let stage:Stage|undefined;
     try{
+      signal.throwIfAborted();
       if(closing)throw new ContextToolError('bridge_closing','The tool session is closing','stop');
-      signal.throwIfAborted();bounds.assertContextAuthority?.();
+      bounds.assertContextAuthority?.();
       const base=cloneState(),working=cloneState();
       let settled=false;
       const clearImages=()=>{for(const value of stage?.reservations??[]){
@@ -987,10 +1002,19 @@ export async function createContextToolSession(
       }};
       const finish=()=>{signal.removeEventListener('abort',abort);if(stage)activeStages.delete(stage);release();};
       const discard=()=>{if(settled)return;settled=true;stage!.status='discarded';clearImages();finish();};
-      const abort=()=>{stage!.cancelled=signal.reason;discard();};
+      let rejectAbort:((reason:unknown)=>void)|undefined;
+      const abort=()=>{stage!.cancelled=signal.reason;discard();rejectAbort?.(signal.reason);};
       stage={base,state:working,evidence:[],privacyIds:new Set(),privacyBodies:new Set(),privacySources:new Map(),signal,replay:options?.replay===true,callbacks:[],delivered:[],reservations:new Set(),checks:new Set(),status:'reading',discard};activeStages.add(stage);
       signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();
-      const outcome=await execution.run(stage,()=>invokeTool(tool,args,signal));
+      const invocation=execution.run(stage,()=>invokeTool(tool,args,signal));
+      // Prevent unhandled rejection if signal aborts before an uncooperative reader settles.
+      void invocation.catch(()=>{});
+      const abortedDuringRead=new Promise<never>((_,reject)=>{
+        rejectAbort=reject;
+        if(signal.aborted)reject(signal.reason);
+      });
+      const outcome=await Promise.race([invocation,abortedDuringRead]);
+      rejectAbort=undefined;
       if(stage.status==='discarded'){clearImages();signal.throwIfAborted();throw new ContextToolError('bridge_closing','The tool session closed before delivery','stop');}
       signal.throwIfAborted();bounds.assertContextAuthority?.();
       if(stage.fatal)throw stage.fatal;
@@ -1055,7 +1079,7 @@ export async function createContextToolSession(
     }
     let release:(()=>void)|undefined;
     try{
-      release=await acquireWriter(signal,false);
+      release=await acquireWriter(signal,'http');
       if(!res.destroyed){
         let rawArgs:Record<string,unknown>;
         try{rawArgs=await request.readArguments();}

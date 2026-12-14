@@ -4,6 +4,7 @@ import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import type {RuntimeToolDefinition, RuntimeToolPayload} from '../contracts.js';
+import type {CliMcpTransport} from './contracts.js';
 import {ContextToolError} from '../../tool-errors.js';
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -23,7 +24,7 @@ export interface EphemeralMcpToolBridge {
   readonly url: string;
   readonly token: string;
   readonly toolNames: readonly string[];
-  writeMcpConfig(directory: string, filename?: string): Promise<string>;
+  writeMcpConfig(directory: string, filename?: string, transport?: CliMcpTransport): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -278,18 +279,27 @@ export async function startEphemeralMcpToolBridge(options: {
     url,
     token,
     toolNames: Object.freeze(options.definitions.map(tool => tool.name)),
-    async writeMcpConfig(directory: string, filename = 'mcp-config.json'): Promise<string> {
+    async writeMcpConfig(directory: string, filename = 'mcp-config.json', transport: CliMcpTransport = 'stdio'): Promise<string> {
       const configPath = join(directory, filename);
+      const serverEntry = transport === 'http'
+        ? {
+          type: 'http',
+          url,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+        : {
+          command: process.execPath,
+          args: [relayPath],
+          env: {
+            MOTE_MCP_BRIDGE_URL: url,
+            MOTE_MCP_BRIDGE_TOKEN: token,
+          },
+        };
       const document = {
         mcpServers: {
-          [serverName]: {
-            command: process.execPath,
-            args: [relayPath],
-            env: {
-              MOTE_MCP_BRIDGE_URL: url,
-              MOTE_MCP_BRIDGE_TOKEN: token,
-            },
-          },
+          [serverName]: serverEntry,
         },
       };
       await writeFile(configPath, JSON.stringify(document, null, 2), {mode: 0o600});

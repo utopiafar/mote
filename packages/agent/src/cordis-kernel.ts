@@ -864,6 +864,9 @@ export class MoteAgentService extends Service {
           reserveAssistantContext: (tokens: number) => {
             toolRemaining = Math.max(0, toolRemaining - tokens);
           },
+          syncContextHeadroom: (remainingTokens: number) => {
+            toolRemaining = remainingTokens;
+          },
           admit: <T>(task: () => Promise<T>, admissionSignal: AbortSignal) => options.runModel ? options.runModel(task, admissionSignal) : task(),
           close: closeBridge,
           observe: observeHostRun,

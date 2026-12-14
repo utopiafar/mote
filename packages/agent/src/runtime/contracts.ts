@@ -109,6 +109,8 @@ export interface HostRunPort {
   runModel<T>(attempt: RuntimeAttempt, task: () => Promise<T>): Promise<T>;
   /** Account for replayed assistant text before granting more pages in this attempt. */
   reserveAssistantContext?(attempt: RuntimeAttempt, tokens: number): void;
+  /** Sync live remaining context headroom (e.g. after proactive compaction reclaims old tool payloads). */
+  syncContextHeadroom?(attempt: RuntimeAttempt, remainingTokens: number): void;
   /** Host validates its issued attempt, stamps identity, normalizes usage and isolates observers.
    * null is only for tool readiness during prepare; Host also rejects readiness after prepare.
    * Late/unknown attempts cannot update Host state. */

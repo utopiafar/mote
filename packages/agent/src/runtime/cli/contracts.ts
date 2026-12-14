@@ -18,10 +18,13 @@ export interface CliProbeResult {
   readonly reason?: string;
 }
 
+export type CliMcpTransport = 'stdio' | 'http';
+
 export interface CliMcpBridgeTarget {
   readonly serverName: string;
   readonly configPath: string;
   readonly toolNames: readonly string[];
+  readonly transport?: CliMcpTransport;
 }
 
 export interface CliInvocationRequest {
@@ -93,6 +96,9 @@ export interface CliRuntimeDriverCapabilities {
   readonly resumeRepair?: boolean;
   readonly contextWindow?: number;
   readonly reasoningEfforts?: readonly ModelReasoningEffort[];
+  /** MCP bridge transport preferred by this CLI driver. Defaults to 'stdio' relay;
+   * set 'http' for CLIs that natively speak Streamable HTTP MCP with Bearer headers. */
+  readonly mcpTransport?: CliMcpTransport;
 }
 
 /** Thin driver contract implemented by installed Coding Agent CLI plugins.
@@ -142,6 +148,9 @@ export function validateCliRuntimeDriver(input: unknown): CliRuntimeDriver {
   }
   if (caps.contextWindow !== undefined && (typeof caps.contextWindow !== 'number' || !Number.isSafeInteger(caps.contextWindow) || caps.contextWindow < 1)) {
     throw new Error('CLI runtime driver contextWindow must be a positive integer');
+  }
+  if (caps.mcpTransport !== undefined && caps.mcpTransport !== 'stdio' && caps.mcpTransport !== 'http') {
+    throw new Error('CLI runtime driver mcpTransport must be "stdio" or "http"');
   }
   if (typeof value.probe !== 'function' || typeof value.buildInvocation !== 'function') {
     throw new Error('CLI runtime driver requires probe and buildInvocation methods');
