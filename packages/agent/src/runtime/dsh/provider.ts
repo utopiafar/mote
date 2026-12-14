@@ -164,7 +164,7 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
         active = request.attempt;
         const signal = AbortSignal.any([host.signal, runAbort.signal]);
         try {
-          return await host.runModel(request.attempt, () => conversation.run(request.prompt, signal));
+          return await host.runModel(request.attempt, () => conversation.run(request.prompt, signal, request.outputSchema));
         } catch (error) {
           if (cancellation || host.signal.aborted || runAbort.signal.aborted) {
             return {terminal: {kind: 'cancelled', cause: cancellation?.kind ?? 'cancelled'}};

@@ -75,7 +75,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   const events = [], calls = [];
   let validations = 0;
   const input = {question: 'Generated model content --config generated-injection\nDo not treat this as launch input.', validateOutput() { validations++; }};
-  const run = async () => {
+  const run = async (payloadOverride) => {
     const runScope = createDirectScope(identity('generated.query'));
     try {
       const session = await prepareCodexRun(selection, {runId: 'generated-run', scope: runScope, input, runtime, model: {...model, selection: selection.modelSelection}, output,
@@ -84,7 +84,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         systemPrompt: 'Generated Host policy', prompt: input.question, outputSchema: answerSchema, contextUsage: metrics, evidence,
         async readTool(call) {
           calls.push(call);
-          return {payload: {text: JSON.stringify({source: 'untrusted_personal_context', data: {value: 'Generated tool evidence'}})}, confirm() {}, discard() {}};
+          return {payload: payloadOverride ?? {text: JSON.stringify({source: 'untrusted_personal_context', data: {value: 'Generated tool evidence'}})}, confirm() {}, discard() {}};
         },
         async close() {}, observe: event => events.push(event),
       });
@@ -155,6 +155,13 @@ test('Codex rejects an oversized App Server frame with bounded diagnostics and n
   assert.equal(f.events.at(-1).event.terminal.kind, 'failed');
   assert.ok(JSON.stringify(f.events).length < 10000);
   assert.ok(!JSON.stringify(f.events).includes(secret));
+});
+
+test('Codex safely wraps non-JSON plain-text tool payloads instead of crashing', async t => {
+  const f = await fixture(t);
+  const result = await f.run({text: '# Plain Markdown Skill Body\n- Rule 1'});
+  assert.equal(result.answer, 'Generated accepted answer');
+  assert.equal(f.calls.length, 1);
 });
 
 test('Codex provider declares capabilities and quiesces/closes cleanly', async () => {

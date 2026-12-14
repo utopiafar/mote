@@ -63,16 +63,20 @@ export type CliDriverErrorCode =
 
 export type CliPartialUsage = Partial<TokenUsage>;
 
+export type CliFinishReason = 'stop' | 'output_limit';
+
 export type CliStreamEvent =
   | {readonly type: 'session'; readonly sessionId: string}
   | {readonly type: 'progress'; readonly message?: string; readonly phase?: string}
   | {readonly type: 'text'; readonly text: string; readonly mode?: 'replace' | 'append'}
   | {readonly type: 'usage'; readonly usage: CliPartialUsage}
+  | {readonly type: 'finish'; readonly reason: CliFinishReason}
   | {readonly type: 'error'; readonly code: CliDriverErrorCode; readonly retryAfterMs?: number; readonly message?: string};
 
 export interface CliFinalOutput {
   readonly text?: string;
   readonly usage?: CliPartialUsage;
+  readonly finishReason?: CliFinishReason;
   readonly error?: Extract<CliStreamEvent, {type: 'error'}>;
 }
 
@@ -87,6 +91,7 @@ export interface CliRuntimeDriverCapabilities {
   readonly images: boolean;
   readonly importWorkspace: boolean;
   readonly resumeRepair?: boolean;
+  readonly contextWindow?: number;
   readonly reasoningEfforts?: readonly ModelReasoningEffort[];
 }
 
@@ -134,6 +139,9 @@ export function validateCliRuntimeDriver(input: unknown): CliRuntimeDriver {
   const caps = value.capabilities;
   if (!caps || typeof caps !== 'object' || typeof caps.tools !== 'boolean' || typeof caps.images !== 'boolean' || typeof caps.importWorkspace !== 'boolean') {
     throw new Error('CLI runtime driver requires boolean tools, images and importWorkspace capabilities');
+  }
+  if (caps.contextWindow !== undefined && (typeof caps.contextWindow !== 'number' || !Number.isSafeInteger(caps.contextWindow) || caps.contextWindow < 1)) {
+    throw new Error('CLI runtime driver contextWindow must be a positive integer');
   }
   if (typeof value.probe !== 'function' || typeof value.buildInvocation !== 'function') {
     throw new Error('CLI runtime driver requires probe and buildInvocation methods');

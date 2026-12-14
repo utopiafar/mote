@@ -214,10 +214,24 @@ function normalizeUsage(raw, numTurns) {
   if (Number.isFinite(cacheRead) && cacheRead >= 0) usage.cacheReadTokens = Math.trunc(cacheRead);
   if (Number.isFinite(cacheWrite) && cacheWrite >= 0) usage.cacheWriteTokens = Math.trunc(cacheWrite);
   if (usage.inputTokens !== undefined && usage.outputTokens !== undefined) {
+    const zeroedTierUsage =
+      usage.inputTokens === 0 &&
+      usage.outputTokens === 0 &&
+      (usage.totalTokens ?? 0) === 0 &&
+      (usage.cacheReadTokens ?? 0) === 0 &&
+      (usage.cacheWriteTokens ?? 0) === 0;
     usage.requests = requests;
-    usage.reportedRequests = requests;
+    usage.reportedRequests = zeroedTierUsage ? 0 : requests;
+    if (zeroedTierUsage) usage.complete = false;
   }
   return Object.keys(usage).length ? usage : undefined;
+}
+
+function detectFinishReason(stopReason) {
+  if (typeof stopReason !== 'string' || !stopReason.trim()) return undefined;
+  const normalized = stopReason.trim().toLowerCase();
+  if (normalized === 'max_tokens' || normalized === 'length' || normalized === 'max_output_tokens') return 'output_limit';
+  return 'stop';
 }
 
 function classifyError(typeOrMessage) {
@@ -256,6 +270,8 @@ function parseStreamObject(obj) {
   if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
     const text = extractTextFromContent(obj.message.content);
     if (text) events.push({type: 'text', text, mode: 'replace'});
+    const finish = detectFinishReason(obj.message.stop_reason ?? obj.stop_reason);
+    if (finish) events.push({type: 'finish', reason: finish});
     const usage = normalizeUsage(obj.message.usage ?? obj.usage);
     if (usage) events.push({type: 'usage', usage});
     return events;
@@ -268,6 +284,8 @@ function parseStreamObject(obj) {
         ? obj.text
         : extractTextFromContent(obj.message?.content ?? obj.content);
     if (text) events.push({type: 'text', text, mode: 'replace'});
+    const finish = detectFinishReason(obj.stop_reason ?? obj.finish_reason ?? obj.message?.stop_reason);
+    if (finish) events.push({type: 'finish', reason: finish});
     const usage = normalizeUsage(obj.usage ?? obj.message?.usage, obj.num_turns);
     if (usage) events.push({type: 'usage', usage});
     return events;
@@ -278,6 +296,8 @@ function parseStreamObject(obj) {
     if (delta && typeof delta === 'object' && delta.type === 'text_delta' && typeof delta.text === 'string') {
       events.push({type: 'text', text: delta.text, mode: 'append'});
     }
+    const finish = detectFinishReason(delta?.stop_reason ?? obj.event.stop_reason);
+    if (finish) events.push({type: 'finish', reason: finish});
     const usage = normalizeUsage(obj.event.usage ?? obj.event.message?.usage);
     if (usage) events.push({type: 'usage', usage});
     return events;
@@ -454,10 +474,12 @@ export const cliRuntimeDriver = Object.freeze({
         const err = events.find(event => event.type === 'error');
         const text = events.filter(event => event.type === 'text').map(event => event.text).join('');
         const usage = events.find(event => event.type === 'usage')?.usage;
-        if (err || text || usage) {
+        const finishReason = [...events].reverse().find(event => event.type === 'finish')?.reason;
+        if (err || text || usage || finishReason) {
           return {
             ...(text ? {text} : {}),
             ...(usage ? {usage} : {}),
+            ...(finishReason ? {finishReason} : {}),
             ...(err ? {error: err} : {}),
           };
         }

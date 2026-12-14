@@ -276,11 +276,29 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
   const parsedTurnUsage = driver.parseStdoutLine?.(JSON.stringify({
     type: 'result',
     num_turns: 4,
+    stop_reason: 'max_tokens',
     result: '{"answer":"ok","citationIds":[]}',
     usage: {input_tokens: 0, output_tokens: 0},
   }));
   const usageEvent = Array.isArray(parsedTurnUsage) ? parsedTurnUsage.find(e => e.type === 'usage') : undefined;
   assert.equal(usageEvent?.type === 'usage' ? usageEvent.usage.requests : 0, 4);
+  assert.equal(usageEvent?.type === 'usage' ? usageEvent.usage.reportedRequests : -1, 0);
+  assert.equal(usageEvent?.type === 'usage' ? usageEvent.usage.complete : true, false);
+  const finishEvent = Array.isArray(parsedTurnUsage) ? parsedTurnUsage.find(e => e.type === 'finish') : undefined;
+  assert.equal(finishEvent?.type === 'finish' ? finishEvent.reason : '', 'output_limit');
+
+  const parsedNonZeroUsage = driver.parseStdoutLine?.(JSON.stringify({
+    type: 'result',
+    num_turns: 2,
+    stop_reason: 'end_turn',
+    result: '{"answer":"done","citationIds":[]}',
+    usage: {input_tokens: 150, output_tokens: 40},
+  }));
+  const realUsage = Array.isArray(parsedNonZeroUsage) ? parsedNonZeroUsage.find(e => e.type === 'usage') : undefined;
+  assert.equal(realUsage?.type === 'usage' ? realUsage.usage.reportedRequests : 0, 2);
+  assert.equal(realUsage?.type === 'usage' ? realUsage.usage.complete : true, undefined);
+  const realFinish = Array.isArray(parsedNonZeroUsage) ? parsedNonZeroUsage.find(e => e.type === 'finish') : undefined;
+  assert.equal(realFinish?.type === 'finish' ? realFinish.reason : '', 'stop');
 });
 
 test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
