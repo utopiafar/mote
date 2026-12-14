@@ -16,7 +16,6 @@ import {contextToolDefinitions} from '../tool-contributions.js';
 import type {ContextRecord} from '../context-contracts.js';
 import {hostOutputPolicy, snapshotHostEvidence} from './output.js';
 import {applyMemoryRepair, applyMemoryReviewEdits, diagnoseMemoryRepairPatch, prepareMemoryRepair, type MemoryRepairScope} from './memory-output-edits.js';
-import {isDraftCompleteSignal, type VirtualDraftBuffer} from './virtual-draft.js';
 import {expandEvidenceAnchors, type EvidenceAnchor} from '../evidence-anchors.js';
 import {readAnswerEnvelope} from '../answer-parser.js';
 import {createHostRunLifecycle} from './run-lifecycle.js';
@@ -56,19 +55,18 @@ export function outputRepairPrompt(input: QueryInput, error: AgentResponseError,
   if (scope && !requiresToolUse) {
     const {feedback,...location}=scope;
     const patchNote = patchError ? {previousPatchError: patchError} : {};
-    const draftHint = input.virtualDraft ? ' Alternatively, update the staged sections with draft_write, verify with draft_validate, and return {"draftComplete":true}.' : '';
     if (scope.section === 'conversation_claims') {
       const shape = input.structuredAnswer?.allowBare
         ? 'Return ONLY {"patches":[{"path":"<listed path>","value":{...}}]} directly as one JSON object (or {"path":"<listed path>","drop":true} to remove an unsupported optional claim). Every other field and claim stays unchanged.'
         : 'Return the usual outer answer and citationIds object with ONLY {"patches":[{"path":"<listed path>","value":{...}}]} (or {"path":"<listed path>","drop":true}) inside answer.';
       return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
-        instruction:`Correct ONLY the listed path(s) from the previous response using authorized originals or host segment anchors ({"anchor":"S01"}). ${shape} If other fields also need changes, return the complete corrected product JSON.${draftHint}`});
+        instruction:`Correct ONLY the listed path(s) from the previous response using authorized originals or host segment anchors ({"anchor":"S01"}). ${shape} If other fields also need changes, return the complete corrected product JSON.`});
     }
     if (input.structuredAnswer?.allowBare) {
       if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
-        instruction:'Choose the prior top-level evidence entries that support the summary. Return ONLY {"keepEvidence":[zero-based indices]} directly as one JSON object with one to '+scope.maxItems+' distinct indices from that array. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product JSON directly.'+draftHint});
+        instruction:'Choose the prior top-level evidence entries that support the summary. Return ONLY {"keepEvidence":[zero-based indices]} directly as one JSON object with one to '+scope.maxItems+' distinct indices from that array. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product JSON directly.'});
       return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
-        instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return ONLY {"replacement": ...} directly as one JSON object containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Keep every other row in place. If the correction affects multiple rows or changes their order, return the complete corrected product JSON directly.'+draftHint});
+        instruction:'Correct the specified row or evidence entry from the previous response using only the authorized originals. Return ONLY {"replacement": ...} directly as one JSON object containing the complete corrected row or evidence entry at the given zero-based index. Keep the evidence ID for a quote repair and the target key for a coverage repair. Keep every other row in place. If the correction affects multiple rows or changes their order, return the complete corrected product JSON directly.'});
     }
     if (scope.section === 'evidence') return JSON.stringify({responseMode, location, validationError:feedback, ...patchNote,
       instruction:'Choose the prior top-level evidence entries that support the summary. Return the usual outer answer and citationIds object. In answer put only {"keepEvidence":[zero-based indices]} with one to '+scope.maxItems+' distinct indices from that array. Repeat the full citationIds needed by the retained product, including all nested claims. The host preserves the original order, every other field and all nested evidence, then validates the complete result. If the summary or other fields also need changes, return the complete corrected product.'});
@@ -110,7 +108,6 @@ export async function resolveHostOutput(options: {
   toolsReady(): boolean;
   evaluate(text: string): Promise<HostOutputDecision>;
   evidenceAnchors?: () => readonly EvidenceAnchor[] | undefined;
-  virtualDraft?: VirtualDraftBuffer;
 }): Promise<AgentAnswer> {
   let rejected: AgentResponseError|undefined;
   let repairBase: ReturnType<typeof prepareMemoryRepair>;
@@ -152,14 +149,7 @@ export async function resolveHostOutput(options: {
       error = new AgentResponseError('The model reached its output token limit before completing the response.', 'output_limit', false, outcome.diagnostic);
     }
     else {
-      let rawCandidate = outcome.candidate!.text;
-      if (options.virtualDraft?.hasContent() && isDraftCompleteSignal(rawCandidate)) {
-        const materialized = options.virtualDraft.serialize();
-        reportTrace(options.input, {runId: options.runId, type: 'validation.virtual_draft', stage: 'validating', step: repair + 1, payload: {bytes: Buffer.byteLength(materialized)}});
-        rawCandidate = materialized;
-        // A finalized virtual draft is a complete product, not a scoped patch.
-        repairBase = undefined;
-      }
+      const rawCandidate = outcome.candidate!.text;
       const scope = options.input.taskContext;
       const allowBare = options.input.structuredAnswer?.allowBare === true;
       const anchors = options.evidenceAnchors?.();
@@ -248,7 +238,6 @@ export interface HostSessionAssembly {
   trace?(event: AgentTraceEvent): void;
   readonly cleanupFailed?: (errors: readonly unknown[]) => void;
   readonly maxTokens?: number;
-  readonly virtualDraft?: VirtualDraftBuffer;
 }
 
 /** Host-only owner. No registry, configuration transaction or product commit. */
@@ -567,7 +556,6 @@ class ManagedHostRunSession implements HostRunSession {
         assertCurrent: () => this.assertCurrent(), toolsReady: () => this.ready,
         evaluate: text => this.dependencies.output.value.evaluate({identity: this.dependencies.identity, candidate: {text}, policy: hostOutputPolicy(this.dependencies.input), evidence: this.evidence, contextUsage: this.assembly.contextUsage}),
         evidenceAnchors: () => this.assembly.evidence().evidenceAnchors,
-        virtualDraft: this.assembly.virtualDraft,
       });
       this.assertCurrent();
     } catch (error) { primary = true; failure = error; }

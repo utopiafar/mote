@@ -17,7 +17,7 @@ export async function seedUtilityOracle(node:Awaited<ReturnType<typeof buildApp>
   assert.equal(response.statusCode,201,response.body);
   const original=node.memories.readEvidence([ids[index]])[0];assert.ok(original);
   const seed={domain:'personal',title:index?'Generated correction event':'Generated prior decision event',statement:`${index?`Owner changed the scoped gate to ${oracle.releaseGate}`:`Owner selected scoped gate ${oracle.priorGate}`} for ${oracle.project} [${ids[index]}]`,uncertainty:'Generated event card; no relationship has yet been reviewed.',admission:{layer:'memory',reason:'Recall the owner\'s scoped publishing preference',scope:oracle.project,attribution:'user'},evidenceIds:[ids[index]],evidence:[{id:ids[index],quote:originals[index]}]};
-  const card=node.memories.extract({answer:JSON.stringify({memories:[seed]}),citations:[{id:original.id,capturedAt:original.capturedAt,appName:original.appName,excerpt:originals[index]}],trace:[],runId:'generated-owner-seed-'+index},'generated-owner-seed',{requireAdmission:true}).items[0];
+  const card=node.memories.extract({answer:JSON.stringify({memories:[seed]}),citations:[{id:original.id,capturedAt:original.capturedAt,appName:original.appName,excerpt:originals[index]}],trace:[],runId:'generated-owner-seed-'+index},'generated-owner-seed',{}).items[0];
   const published=await node.app.inject({method:'POST',url:'/api/memories/'+card.id+'/publish',headers:{authorization:'Bearer '+token},payload:{version:card.version}});assert.equal(published.statusCode,200,published.body);cards.push(node.memories.get(card.id));
  }
  return {oracle,ids,cards};

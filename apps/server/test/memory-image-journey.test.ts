@@ -185,7 +185,7 @@ test('a saved visual extraction resumes only independent review after restart wi
 for(const intake of [undefined,'local'] as const)test(`${intake??'configured'} image-understanding input cannot turn an exact quotation of interpretation JSON into original proof`,async t=>{
  const f=await fixture(t,{ocr:'empty',intake,deferJob:true}),material=f.node.materials.get(f.material.id)!,pin=f.node.materials.input(material.ref,['image-understanding'])!;assert.equal(pin.ready,true);
  const record=f.node.memories.readEvidence(pin.evidenceIds)[0],claim={title:'Generated unverified authorship',statement:`The owner drew the rectangle. [${record.id}]`,uncertainty:'Generated attempted interpretation self-certification.',admission:{layer:'memory',reason:'Generated unsupported owner claim',scope:'This generated image',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]};
- assert.throws(()=>f.node.memories.extract({answer:JSON.stringify({memories:[claim]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:randomUUID()},'generated',{validateOnly:true,requireAdmission:true}),{code:'image_evidence'});
+ assert.throws(()=>f.node.memories.extract({answer:JSON.stringify({memories:[claim]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:randomUUID()},'generated',{validateOnly:true}),{code:'image_evidence'});
  assert.equal(f.node.memories.list().length,0);
 });
 

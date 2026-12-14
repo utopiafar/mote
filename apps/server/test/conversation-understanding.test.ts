@@ -142,15 +142,15 @@ test('Coding repair distinguishes missing citations, unknown originals, ambiguou
 
 test('only an isolated oversized summary list offers evidence selection; incomplete artifact references request their full claim',async t=>{
  const f=await fixture(t),valid=products(f.anchor);
- const oversized={...valid,evidence:Array.from({length:21},()=>valid.evidence[0])};
+ const oversized={...valid,evidence:Array.from({length:65},()=>valid.evidence[0])};
  const incompleteWork=[{...valid.workRecords[0],artifactRefs:[{ref:'PR #123'}]}];
  await processor(f,async request=>{
   const check=(value:unknown)=>request.validateOutput!(result(f.anchor,value));
   const rejected=await check(oversized);
   assert.equal(rejected?.memoryRepair?.section,'evidence');
-  assert.equal(rejected.memoryRepair.maxItems,20);
+  assert.equal(rejected.memoryRepair.maxItems,64);
   assert.match(rejected.feedback,/nested|their own supporting quotes/);
-  assert.equal(await check({...valid,evidence:oversized.evidence.slice(0,20)}),undefined);
+  assert.equal(await check({...valid,evidence:oversized.evidence.slice(0,64)}),undefined);
   for(const value of [{...valid,workRecords:incompleteWork},{...oversized,workRecords:incompleteWork}]){
    const issue=await check(value);assert.ok(issue);assert.equal(issue.memoryRepair,undefined);
    assert.match(issue.feedback,/workRecords\[0\]\.artifactRefs\[0\] requires a complete claim with statement/);
@@ -237,15 +237,20 @@ test('partial pages forbid quotes from the unsupplied beginning, preserve absolu
  await assert.rejects(processor(f,async()=>result(f.anchor,products(f.anchor,false))).process(input(page)),{category:'permanent',message:'invalid_model_output'});
 });
 
-test('fabricated times, artifact references and uncited or incomplete claims are rejected without publishing memory',async t=>{
+test('fabricated times and uncited or incomplete claims are rejected while single ungrounded artifactRefs are cleanly dropped',async t=>{
  const f=await fixture(t);
  for(const mutate of [
   (value:ReturnType<typeof products>)=>{value.events[0].sourceTime='2099-02-01T10:00:00Z';},
-  (value:ReturnType<typeof products>)=>{value.workRecords[0].artifactRefs[0].ref='PR #999';},
   (value:ReturnType<typeof products>)=>{delete (value.events[0] as Partial<typeof value.events[0]>).actor;},
  ]){const value=products(f.anchor);mutate(value);await assert.rejects(processor(f,async()=>result(f.anchor,value)).process(input(f.page())));}
  await assert.rejects(processor(f,async()=>({...result(f.anchor,products(f.anchor)),citations:[]})).process(input(f.page())),{category:'permanent',message:'invalid_model_output'});
  assert.equal(f.memories.list().length,0);
+
+ // Single ungrounded artifactRef is dropped instead of failing the whole conversation batch.
+ const withBadRef=products(f.anchor);
+ withBadRef.workRecords[0].artifactRefs[0].ref='PR #999';
+ const outputs=await processor(f,async()=>result(f.anchor,withBadRef)).process(input(f.page()));
+ assert.equal((outputs[0].metadata.workRecords as {artifactRefs:unknown[]}[])[0].artifactRefs.length,0);
 });
 
 test('failed conversation validation retains the final safe field and run through the real processing commit boundary',async t=>{
@@ -275,7 +280,7 @@ test('conversation failure context keeps the final rejection and excludes model-
    const first=products(f.anchor,false);delete (first.events[0] as Partial<typeof first.events[0]>).status;
    assert.equal((await request.validateOutput!(result(f.anchor,first)))?.code,'conversation_products');
    const last=products(f.anchor,false);
-   if(final==='schema')Object.assign(last.workRecords[0].results[0],{generated_private_key:'Generated private value'});
+   if(final==='schema')Object.assign(last.workRecords[0].results[0],{scopeRefs:['Generated private value']});
    if(final==='quote')last.workRecords[0].results[0].evidence=[{id:f.anchor,quote:'Generated private fabricated quote'}];
    if(final!=='transport')assert.equal((await request.validateOutput!(result(f.anchor,last)))?.code,'conversation_products');
    throw new AgentResponseError('Generated private provider feedback',final==='transport'?'invalid_shape':'host_validation');
@@ -587,21 +592,18 @@ test('compact segment anchor references expand into verbatim quotes, preserve ar
 test('multi-error claim validation aggregates all claim errors, includes ambiguous offset hints and offers conversation_claims scoped repair',async t=>{
  const f=await fixture(t);
  await processor(f,async q=>{
-  assert.equal(q.virtualDraft,true);
   // 1. Multiple claim issues across workRecords and events are aggregated in one pass + scoped repair targets emitted.
   const multiBad=products(f.anchor,false);
   multiBad.workRecords[0].results[0].status='confirmed_outcome';
-  multiBad.workRecords[0].artifactRefs[0].ref='PR #999';
   multiBad.events[0].sourceTime='2099-02-01T10:00:00Z';
   const claimIssue=await q.validateOutput!(result(f.anchor,multiBad));
   assert.equal(claimIssue?.code,'conversation_products');
   assert.match(claimIssue!.feedback,/assistant.*report/i);
-  assert.match(claimIssue!.feedback,/artifactRefs\[0\]\.ref/);
   assert.match(claimIssue!.feedback,/unsupported sourceTime/i);
   assert.equal(claimIssue?.memoryRepair?.section,'conversation_claims');
   assert.deepEqual(
    [...(claimIssue!.memoryRepair as {targets:string[]}).targets].sort(),
-   ['events[0]','workRecords[0].artifactRefs[0]','workRecords[0].results[0]'],
+   ['events[0]','workRecords[0].results[0]'],
   );
 
   // 2. Ambiguous quote reports numeric match offsets + conversation_claims repair scope.
@@ -653,4 +655,26 @@ test('compact raw anchor JSON expanding beyond 64 KB succeeds while raw output o
  }).process(input(page));
  assert.equal(outputs.length,1);
  assert.equal(events.some(e=>e.code==='size_exceeded'),true);
+});
+
+test('host strips harmless extra model keys, derives omitted evidenceIds & coverage candidateIndexes, and omits actionCues cleanly',async t=>{
+ const f=await fixture(t),page=f.page();
+ const member={key:'a'.repeat(64),id:f.anchor,offset:0,length:body.length,fingerprint:'c'.repeat(64),contextTime:userTime,state:'pending' as const,memoryIds:[]};
+ const work={workContract:'range-evaluation@1' as const,members:[member],instruction:'Return {memories:[...],coverage:[...]}'};
+ const base=products(f.anchor) as Record<string,unknown>;
+ delete base.actionCues;
+ const cand={...(base.memoryCandidates as Record<string,unknown>[])[0],confidence:0.92,notes:'harmless annotation'};
+ delete cand.evidenceIds;
+ base.memoryCandidates=[cand];
+ base.workRecords=[{...(base.workRecords as Record<string,unknown>[])[0],extraTag:'ignored'}];
+ base.coverage=[{key:member.key,state:'checked',notes:'host derives candidateIndexes'}];
+ const outputs=await processor(f,async q=>{
+  assert.equal(await q.validateOutput!(result(f.anchor,base)),undefined);
+  return result(f.anchor,base);
+ }).process({...input(page),config:{...input(page).config,memoryWork:work,generationContract:'d'.repeat(64)}});
+ const meta=outputs[0].metadata as Record<string,unknown>;
+ assert.deepEqual(meta.actionCues,[]);
+ assert.deepEqual((meta.memoryCandidates as {evidenceIds:string[]}[])[0].evidenceIds,[f.anchor]);
+ assert.deepEqual((meta.memoryCoverage as {key:string;state:string;candidateIndexes:number[]}[])[0].candidateIndexes,[0]);
+ assert.equal('extraTag' in (meta.workRecords as Record<string,unknown>[])[0],false,'harmless extra keys are stripped');
 });

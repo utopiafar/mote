@@ -110,7 +110,7 @@ async function historicalDuplicate(t:TestContext){
   const control={allowed:false,extracts:0,reviews:0,fingerprint:'a'.repeat(64)};
   const configuration=()=>({owner:'models' as const,fingerprint:control.fingerprint,revision:1,
     profileId:'generated-profile',provider:'generated',model:'generated-model'});
-  const pipeline=fixtureMemoryPipeline({store:f.store,memories:f.reader.memories,requireAdmission:true,admission:{
+  const pipeline=fixtureMemoryPipeline({store:f.store,memories:f.reader.memories,admission:{
     materialSourceCurrent:(pin,id)=>f.reader.materialSourceCurrent(pin,id),
     materialPlanAllowed:id=>control.allowed&&f.reader.materialPlanAllowed(id),
     materialInput:(ref,required)=>f.materials.input(ref,required),

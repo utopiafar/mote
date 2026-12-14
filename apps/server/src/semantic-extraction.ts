@@ -10,12 +10,13 @@ import {claimSchema,MemoryStore,MemoryOutputValidationError} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {retainErrorIdentity,retainFailureContext} from './execution-failures.js';
-import {locateMemoryQuote,validationFeedback} from './memory-validation.js';
+import {locateMemoryQuote,validationFeedback,withAuthorityKeyGuard} from './memory-validation.js';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
 const nullToEmptyArray=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?[]:value,schema);
-const quote=z.object({id:z.string().uuid(),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}).strict();
+const quoteObject=z.object({id:z.string().uuid(),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())});
+const quote=withAuthorityKeyGuard(quoteObject);
 /** Attribution and occurrence are separate from the time at which the source was written. */
 export const conversationClaimContext={
  actor:z.enum(['user','assistant','third_party','unknown']),
@@ -23,24 +24,27 @@ export const conversationClaimContext={
  basis:z.enum(['direct_expression','assistant_reported','user_confirmed','inferred','unknown']),
  sourceTime:z.string().datetime({offset:true}).nullable().optional(),
 };
-export const conversationClaimSchema=z.object({statement:z.string().min(1).max(1200),...conversationClaimContext,
- uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(10)}).strict();
-export const workRecordSchema=z.object({title:z.string().min(1).max(200),
- requirements:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),constraints:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),
- decisions:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),results:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),
- validation:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),openItems:nullToEmptyArray(z.array(conversationClaimSchema).max(12).default([])),
- artifactRefs:nullToEmptyArray(z.array(conversationClaimSchema.extend({ref:z.string().min(1).max(2000)}).strict()).max(12).default([])),
-}).strict();
-export const semanticEventSchema=z.object({statement:z.string().min(1).max(1200),occurredAt:optionalNullish(z.string().datetime({offset:true})),uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(10),
- actor:optionalNullish(conversationClaimContext.actor),status:optionalNullish(conversationClaimContext.status),basis:optionalNullish(conversationClaimContext.basis),sourceTime:conversationClaimContext.sourceTime}).strict();
-export const actionCueSchema=z.object({kind:z.enum(['calendar.create','calendar.update','calendar.cancel','calendar.complete']),event:calendarDraftSchema,uncertainty:nullToEmptyString(z.string().max(2000).default('')),evidence:z.array(quote).min(1).max(20)}).strict();
-export const semanticProductsSchema=z.object({
- summary:z.string().min(1).max(6000),evidence:z.array(quote).max(20),
- events:nullToEmptyArray(z.array(semanticEventSchema).max(12).default([])),
- workRecords:optionalNullish(z.array(workRecordSchema).max(8)),
- memoryCandidates:nullToEmptyArray(z.array(claimSchema).max(8).default([])),
- actionCues:nullToEmptyArray(z.array(actionCueSchema).max(8).default([])),
-}).strict();
+export const conversationClaimObject=z.object({statement:z.string().min(1).max(1200),...conversationClaimContext,
+ uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(24)});
+export const conversationClaimSchema=withAuthorityKeyGuard(conversationClaimObject);
+export const workRecordSchema=withAuthorityKeyGuard(z.object({title:z.string().min(1).max(200),
+ requirements:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),constraints:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),
+ decisions:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),results:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),
+ validation:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),openItems:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),
+ artifactRefs:nullToEmptyArray(z.array(withAuthorityKeyGuard(conversationClaimObject.extend({ref:z.string().min(1).max(2000)}))).max(32).default([])),
+}));
+export const semanticEventObject=z.object({statement:z.string().min(1).max(1200),occurredAt:optionalNullish(z.string().datetime({offset:true})),uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(24),
+ actor:optionalNullish(conversationClaimContext.actor),status:optionalNullish(conversationClaimContext.status),basis:optionalNullish(conversationClaimContext.basis),sourceTime:conversationClaimContext.sourceTime});
+export const semanticEventSchema=withAuthorityKeyGuard(semanticEventObject);
+export const actionCueSchema=withAuthorityKeyGuard(z.object({kind:z.enum(['calendar.create','calendar.update','calendar.cancel','calendar.complete']),event:calendarDraftSchema,uncertainty:nullToEmptyString(z.string().max(2000).default('')),evidence:z.array(quote).min(1).max(32)}));
+export const semanticProductsObject=z.object({
+ summary:z.string().min(1).max(12000),evidence:z.array(quote).max(64),
+ events:nullToEmptyArray(z.array(semanticEventSchema).max(32).default([])),
+ workRecords:optionalNullish(z.array(workRecordSchema).max(24)),
+ memoryCandidates:nullToEmptyArray(z.array(claimSchema).max(24).default([])),
+ actionCues:nullToEmptyArray(z.array(actionCueSchema).max(16).default([])),
+});
+export const semanticProductsSchema=withAuthorityKeyGuard(semanticProductsObject);
 export type SemanticProducts=z.infer<typeof semanticProductsSchema>;
 export const workClaimFields=['requirements','constraints','decisions','results','validation','openItems','artifactRefs'] as const;
 type SemanticQuote=z.infer<typeof quote>;
@@ -70,7 +74,7 @@ function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorize
 /** Every consumer reuses these exact L1 ranges. Products never become original evidence. */
 export function parseSemanticProducts(answer:string,records:CaptureRecord[],citationIds?:string[],authorizedRanges?:{id:string;offset:number;length:number}[],workContract?:MemoryWorkContract,maxBytes=64000){
  if(Buffer.byteLength(answer)>maxBytes)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the response size budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:'problem=size_exceeded'});
- const output=semanticProductsSchema.extend({memoryCandidates:workContract?z.array(claimSchema):semanticProductsSchema.shape.memoryCandidates}).parse(JSON.parse(answer));
+ const output=withAuthorityKeyGuard(semanticProductsObject.extend({memoryCandidates:workContract?z.array(claimSchema):semanticProductsObject.shape.memoryCandidates})).parse(JSON.parse(answer));
  if(new Set(output.actionCues.flatMap(c=>c.evidence.map(e=>e.id))).size>30)throw retainErrorIdentity(new StoreError('At most 30 distinct originals may support the bounded action cues',502));
  const claimGroups=(path:string,claims:{evidence:SemanticQuote[]}[])=>claims.map((claim,i)=>({path:path+'['+i+'].evidence',target:path+'['+i+']',spans:claim.evidence}));
  const memoryGroups=output.memoryCandidates.map((candidate,i)=>({path:'memoryCandidates['+i+'].evidence',target:'memoryCandidates['+i+']',spans:(candidate.evidence??[]).map(span=>{
@@ -108,6 +112,12 @@ export function parseSemanticProducts(answer:string,records:CaptureRecord[],cita
   if(!hasMissingCitation&&repairTargets.size>=1&&repairTargets.size<=8)quoteRepairTargets.set(err,[...repairTargets]);
   throw err;
  }
+ // Deterministically derive omitted/empty evidenceIds on memoryCandidates from verified evidence spans.
+ for(const candidate of output.memoryCandidates){
+  if((!candidate.evidenceIds||!candidate.evidenceIds.length)&&candidate.evidence?.length){
+   candidate.evidenceIds=[...new Set(candidate.evidence.map(span=>span.id))];
+  }
+ }
  // Stable union coalesces overlapping spans, so downstream checkpoints cannot double count text.
  const evidenceRanges:typeof ranges=[];for(const range of ranges.sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset)){const old=evidenceRanges.at(-1);if(old?.id===range.id&&range.offset<=old.offset+old.length)old.length=Math.max(old.length,range.offset+range.length-old.offset);else evidenceRanges.push({...range});}
  return {...output,evidenceRanges};
@@ -136,7 +146,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
     usedAnchorExpansion=expanded.changed;
    }
    const output=parseSemanticProducts(expandedText,records,result.citations.map(c=>c.id),undefined,undefined,usedAnchorExpansion?256000:64000);
-   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,requireAdmission:true,evidenceRanges:ranges,validateOnly:true});
+   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,evidenceRanges:ranges,validateOnly:true});
    return output;
   };
   const host={operationId:input.execution?.operationId??'semantic:'+artifact.id,jobId:input.execution?.jobId,requestId:randomUUID()};

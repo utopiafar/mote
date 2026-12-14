@@ -11,7 +11,6 @@ export type {HostRunControl,HostSteeringTarget} from './host/run-contracts.js';
 export {parseAnswer} from './answer-parser.js';
 export {buildEvidenceAnchors, buildEvidenceAnchorsFromRanges, expandEvidenceAnchors, type EvidenceAnchor, type EvidenceAnchorBundle, type EvidenceAnchorRecordView} from './evidence-anchors.js';
 export {memoryReviewEditsInstruction,type MemoryRepairScope} from './host/memory-output-edits.js';
-export {VIRTUAL_DRAFT_TOOL_NAMES,VIRTUAL_DRAFT_INSTRUCTIONS,virtualDraftToolDefinitions,createVirtualDraftBuffer,isDraftCompleteSignal,type VirtualDraftBuffer} from './host/virtual-draft.js';
 export {skillCatalog, SKILL_VERSION} from './skills.js';
 export {type ImportAgentInput} from './import-agent.js';
 export {IMPORT_CAPABILITY_API_VERSION,ImportCapabilityError,ImportCapabilityRegistry,defineImportCapabilityDescriptor,type ImportAgentLaunch,type ImportAgentObserver,type ImportAgentResult,type ImportCapability,type ImportCapabilityDescriptor} from './runtime/import-capability.js';

@@ -30,7 +30,7 @@ async function source(t:test.TestContext){
 }
 
 function phaseOptions(store:Store,memories:MemoryStore,engine:ExecutionEngine,query:(input:QueryInput)=>Promise<QueryResult>):MemoryPhasePipelineOptions{
-  return {store,memories,executor:engine,requireAdmission:true,models:{configuration:()=>config,model:()=>config.model,configured:()=>true},phases:{query:async input=>fixtureMemoryResult(memories,await query(input),input.evidenceRanges,input)}} as MemoryPhasePipelineOptions;
+  return {store,memories,executor:engine,models:{configuration:()=>config,model:()=>config.model,configured:()=>true},phases:{query:async input=>fixtureMemoryResult(memories,await query(input),input.evidenceRanges,input)}} as MemoryPhasePipelineOptions;
 }
 function reviewed(memories:MemoryStore,record:{id:string;ocrText:string;capturedAt:string;appName?:string},runId:string){
   return async(input:QueryInput)=>fixtureMemoryResult(memories,resultFor(record,runId),input.evidenceRanges,input);

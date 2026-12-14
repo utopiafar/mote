@@ -226,8 +226,8 @@ test('one task pack and QueryInput assemble identical DSH and Codex inputs and s
   assert.equal(codex.system, expected.system, 'the real Codex App Server receives the exact Host system policy');
   const dshTools = readyTools(dsh.observation), codexTools = readyTools(codex.observation);
   assert.deepEqual(dshTools, codexTools, 'both runtimes load exactly the same versioned Host tools');
-  assert.deepEqual(dshTools.map(tool => tool.name).sort(), ['evidence', 'skill']);
-  assert.deepEqual(codex.dynamicTools.map(tool => tool.name).sort(), ['evidence', 'skill']);
+  assert.deepEqual(dshTools.map(tool => tool.name).sort(), ['evidence']);
+  assert.deepEqual(codex.dynamicTools.map(tool => tool.name).sort(), ['evidence']);
   assert.ok(!codex.dynamicTools.some(tool => ['search_context', 'timeline', 'material_catalog', 'material_read'].includes(tool.name)), 'evidence scope admits no archive discovery tool');
 
   assert.equal(dsh.requests.length, 2, 'DSH runs one initial and one repaired turn');

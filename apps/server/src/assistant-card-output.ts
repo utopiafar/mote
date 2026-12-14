@@ -3,19 +3,20 @@ import type {AgentAnswer,QueryInput} from '@mote/agent';
 import {z} from 'zod';
 import {StoreError} from './evidence-store.js';
 import {codingMessageProof} from './coding-session-context.js';
-import {validationLocation,validationProblem} from './memory-validation.js';
+import {HOST_AUTHORITY_KEYS,validationLocation,validationProblem} from './memory-validation.js';
 
 const uuid=z.string().uuid();
 export const assistantOutputText=z.string().trim().min(1).max(8000);
-export const assistantOriginalQuote=z.object({id:uuid,quote:z.string().min(1).max(2000),offset:z.number().int().nonnegative().safe()}).strict();
-export const assistantWorkEvidenceRef=z.object({workEvidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()}).strict();
-export const assistantActivityEvidenceRef=z.object({evidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()}).strict();
+export const assistantExactOriginalQuote=z.object({id:uuid,quote:z.string().min(1).max(2000),offset:z.number().int().nonnegative().safe()});
+export const assistantOriginalQuote=z.object({id:uuid,quote:z.string().min(1).max(2000),offset:z.preprocess(value=>value===null?undefined:value,z.number().int().nonnegative().safe().optional())});
+export const assistantWorkEvidenceRef=z.object({workEvidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()});
+export const assistantActivityEvidenceRef=z.object({evidenceIndex:z.number().int().nonnegative().safe(),quote:z.string().min(1).max(2000).optional()});
 export const assistantCardProposal=z.object({
  action:z.enum(['new','update','resolve','confirm']),cardId:uuid.nullable(),relatedCardIds:z.array(uuid).max(100),
  title:z.string().trim().min(1).max(500),body:assistantOutputText,reason:assistantOutputText,
  evidence:z.array(assistantOriginalQuote).min(1).max(20),matterId:uuid.nullable().default(null),
- codingNextStep:codingNextStepSchema.extend({request:assistantOriginalQuote}).optional(),
-}).strict();
+ codingNextStep:codingNextStepSchema.extend({request:assistantExactOriginalQuote}).optional(),
+});
 
 export type AssistantValidationFailure={
  readonly runId?:string;
@@ -84,8 +85,29 @@ function parseStructuredJsonObject(answer:string):unknown {
  return JSON.parse(clean);
 }
 
+function findForbiddenAuthorityKey(value:unknown,path:(string|number)[]=[]):{path:(string|number)[];keys:string[]}|undefined {
+ if(Array.isArray(value)){
+  for(const [index,item] of value.entries()){
+   const found=findForbiddenAuthorityKey(item,[...path,index]);
+   if(found)return found;
+  }
+  return;
+ }
+ if(!value||typeof value!=='object')return;
+ const bad=Object.keys(value).filter(key=>HOST_AUTHORITY_KEYS.has(key));
+ if(bad.length)return {path,keys:bad};
+ for(const [key,item] of Object.entries(value)){
+  const found=findForbiddenAuthorityKey(item,[...path,key]);
+  if(found)return found;
+ }
+}
+
 export function readAssistantCardOutput<T>(schema:z.ZodType<T,z.ZodTypeDef,unknown>,answer:string):T {
- try{return schema.parse(parseStructuredJsonObject(answer));}
+ try{
+  const decoded=parseStructuredJsonObject(answer);
+  if(findForbiddenAuthorityKey(decoded))throw new Error('Forbidden host-owned keys');
+  return schema.parse(decoded);
+ }
  catch{throw new StoreError('Assistant analysis output is invalid',409);}
 }
 
@@ -105,6 +127,18 @@ export function withAssistantCardOutput<T>(
   try{decoded=parseStructuredJsonObject(result.answer);}catch{
    onValidationFailure?.({runId:result.runId,code:'assistant_output_schema',problem:'invalid_json'});
    return reject('The answer did not contain a JSON object.');
+  }
+  const forbidden=findForbiddenAuthorityKey(decoded);
+  if(forbidden){
+   const issue=describeAssistantSchemaIssue({code:'unrecognized_keys',path:forbidden.path,keys:forbidden.keys,message:`Unrecognized key(s) in object: ${forbidden.keys.join(', ')}`});
+   const fieldPath=issue.path.length?validationLocation(issue.path):undefined;
+   onValidationFailure?.({
+    runId:result.runId,
+    code:'assistant_output_schema',
+    ...(fieldPath&&fieldPath!=='unrecognized_field'?{fieldPath}:{}),
+    problem:issue.problem,
+   });
+   return reject(issue.feedback);
   }
   const parsed=schema.safeParse(decoded);
   if(!parsed.success){
@@ -136,7 +170,7 @@ export function withAssistantCardOutput<T>(
  }};
 }
 
-type Original=z.infer<typeof assistantOriginalQuote>;
+type Original={id:string;quote:string;offset:number};
 export function activityUpdate(record:CaptureRecord,proof:Original,kind:NonNullable<FeedItem['activity']>['kind']){
  const at=codingMessageProof(record,proof)?.recordedAt??sourceContentTime(record);
  return {kind,at:new Date(at).toISOString()};

@@ -51,7 +51,7 @@ test('pipeline saves the host review receipt and activates the validated Memory 
  sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
  const original=await sources.upsert('generated',{externalId:'1',revision:'1',text:'Meeting proposed',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'});
  const d=draft();d.answer=d.answer.replaceAll(id,original.id);d.citations[0].id=original.id;
- const pipeline=fixtureMemoryPipeline({store,memories,requireAdmission:true,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>d,review:(request,value)=>reviewMemory(request,value,async()=>({...value,runId:'independent-review'}),{snapshot:()=> 'fixed'})}});
+ const pipeline=fixtureMemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>d,review:(request,value)=>reviewMemory(request,value,async()=>({...value,runId:'independent-review'}),{snapshot:()=> 'fixed'})}});
  t.after(async()=>{await pipeline.close();store.close();rmSync(dir,{recursive:true,force:true});});
  const job=await pipeline.run(pipeline.create({evidenceIds:[original.id]}).id);assert.equal(job.status,'completed');
  const m=memorySchema.parse(memories.get(job.memoryIds[0]));assert.equal(m.reviewRunId,'independent-review');assert.equal(m.reviewReceipt?.decision,'independent');assert.equal(m.reviewReceipt?.draftRunId,d.runId);assert.equal(m.status,'published');
@@ -63,7 +63,7 @@ test('transaction rollback reuses the validated draft and original independent v
  sources.register({id:'generated',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});
  const original=await sources.upsert('generated',{externalId:'1',revision:'1',text:'Meeting proposed',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'});
  const d=draft();d.answer=d.answer.replaceAll(id,original.id);d.citations[0].id=original.id;let reviews=0,extractions=0;
- const pipeline=fixtureMemoryPipeline({store,memories,requireAdmission:true,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>({...d,runId:'draft-'+ ++extractions}),review:(request,value)=>reviewMemory(request,value,async()=>{reviews++;return {...value,runId:'original-independent-review'};},{snapshot:()=>JSON.stringify(memories.readEvidence([original.id]))})}});
+ const pipeline=fixtureMemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>({...d,runId:'draft-'+ ++extractions}),review:(request,value)=>reviewMemory(request,value,async()=>{reviews++;return {...value,runId:'original-independent-review'};},{snapshot:()=>JSON.stringify(memories.readEvidence([original.id]))})}});
  t.after(async()=>{await pipeline.close();store.close();rmSync(dir,{recursive:true,force:true});});
  store.db.exec("CREATE TRIGGER fixture_commit_failure BEFORE INSERT ON memory_checkpoints BEGIN SELECT RAISE(ABORT,'generated commit failure'); END");
  const job=await pipeline.run(pipeline.create({evidenceIds:[original.id]}).id);assert.equal(job.status,'failed');assert.equal(memories.list().length,0);assert.equal(reviews,1);
@@ -77,7 +77,7 @@ for(const changedDeletion of [false,true])test(`direct publication rollback ${ch
  sources.register({id:'generated-direct',name:'Generated direct source',kind:'custom',deviceId:'generated',platform:'import'});
  const original=await sources.upsert('generated-direct',{externalId:'one',revision:'1',text:'Meeting proposed',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'});
  const d=draft();d.answer=d.answer.replaceAll(id,original.id);d.citations[0].id=original.id;let extractions=0,reviews=0,deletionCalls=0;
- const pipeline=fixtureMemoryPipeline({store,memories,requireAdmission:true,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>({...d,runId:'direct-extraction-'+ ++extractions}),review:(input,draft,strategy,draftOrigin,recipe)=>reviewMemory(input,draft,async request=>{
+ const pipeline=fixtureMemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>({...d,runId:'direct-extraction-'+ ++extractions}),review:(input,draft,strategy,draftOrigin,recipe)=>reviewMemory(input,draft,async request=>{
    if(request.question.startsWith('Host Memory deletion review.')){deletionCalls++;return {answer:'{"sameConclusion":true,"newSupportEvidenceIds":[]}',citations:[],trace:[],runId:'generated-deletion-check'};}
    reviews++;throw Error('The selected direct recipe must not invoke an independent reviewer');
  },{strategy,draftOrigin,recipe,deletions:memories.deletions})}});
@@ -91,7 +91,7 @@ for(const changedDeletion of [false,true])test(`direct publication rollback ${ch
  assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,reviewRunId:'invented-review'}).success,false);
  assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,strategy:undefined}).success,false);
  store.db.exec('DROP TRIGGER fixture_direct_commit_failure');
- if(changedDeletion){const prior=memories.extract(d,'fixture',{requireAdmission:true}).items[0];memories.delete(prior.id);assert.notEqual(memories.deletions.snapshot(),receipt.deletionSnapshot);}
+ if(changedDeletion){const prior=memories.extract(d,'fixture',{}).items[0];memories.delete(prior.id);assert.notEqual(memories.deletions.snapshot(),receipt.deletionSnapshot);}
  const recovered=await pipeline.retry(failed.id);assert.equal(recovered.status,'completed');assert.equal(extractions,1);assert.equal(reviews,0);
  if(changedDeletion){
    assert.equal(deletionCalls,0);assert.equal(recovered.memoryIds.length,0);assert.equal(memories.list().length,0);assert.equal(recovered.batches[0].reviewReceipt?.deletionSnapshot,memories.deletions.snapshot());assert.notEqual(recovered.batches[0].reviewReceipt?.resultHash,receipt.resultHash);return;
@@ -109,7 +109,7 @@ test('direct manual extraction publishes with direct-extraction@1 receipt, honor
  sources.register({id:'generated-direct-manual',name:'Generated manual source',kind:'custom',deviceId:'generated',platform:'import'});
  const original=await sources.upsert('generated-direct-manual',{externalId:'one',revision:'1',text:'Meeting proposed',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'});
  const d=draft();d.answer=d.answer.replaceAll(id,original.id);d.citations[0].id=original.id;
- const req:QueryInput={contextTime:'2026-09-01T00:00:00Z',question:'Extract memory',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[original.id],evidenceRanges:[{id:original.id,offset:0,length:memories.readEvidence([original.id])[0].ocrText.length}],validateOutput:value=>{try{memories.extract(value,'fixture',{requireAdmission:true,validateOnly:true});return undefined;}catch{return {code:'schema',feedback:'invalid'};}}};
+ const req:QueryInput={contextTime:'2026-09-01T00:00:00Z',question:'Extract memory',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[original.id],evidenceRanges:[{id:original.id,offset:0,length:memories.readEvidence([original.id])[0].ocrText.length}],validateOutput:value=>{try{memories.extract(value,'fixture',{validateOnly:true});return undefined;}catch{return {code:'schema',feedback:'invalid'};}}};
  let reviews=0;
  const direct=await reviewMemory(req,d,async()=>{reviews++;throw Error('direct manual extraction must not call reviewer');},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'});
  assert.equal(reviews,0);
@@ -121,18 +121,18 @@ test('direct manual extraction publishes with direct-extraction@1 receipt, honor
  assert.throws(()=>memories.extract(direct,'fixture',{reviewReceipt:receipt,integration}),/does not match/,'direct-extraction@1 cannot authorize integration publication');
  await assert.rejects(()=>reviewMemory({...req,skill:'memory-integration'},d,async()=>{reviews++;return d;},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'}),/explicit direct decision/,'recipe-less direct receipts are limited to manual memory-extraction');
  await assert.rejects(()=>reviewMemory(req,d,async()=>{reviews++;return d;},{strategy:null,draftOrigin:'native-engine',deletions:memories.deletions,snapshot:()=>'fixed'}),/explicit direct decision/,'native-engine drafts cannot mint recipe-less direct receipts');
- const published=memories.extract(direct,'fixture',{requireAdmission:true,reviewReceipt:receipt}).items;
+ const published=memories.extract(direct,'fixture',{reviewReceipt:receipt}).items;
  assert.equal(published.length,1);assert.equal(published[0].status,'published');assert.deepEqual(published[0].reviewReceipt,receipt);
  // A valid consolidated claim with real parent lineage must still be rejected with a direct-extraction@1 receipt.
  const consolidatedDraft={...d,runId:'consolidated-direct',answer:JSON.stringify({memories:[{title:'Generated consolidated synthesis',statement:`Synthesized meeting plan [${original.id}]`,uncertainty:'Generated fixture only',admission:{layer:'memory',reason:'Consolidated synthesis',scope:'Generated fixture',attribution:'user'},relatedMemoryIds:[published[0].id],evidenceIds:[original.id],evidence:[{id:original.id,quote:'Meeting proposed'}]}]})};
  const consolidatedReceipt=memoryReviewReceiptSchema.parse({...receipt,draftRunId:consolidatedDraft.runId,resultHash:createHash('sha256').update(consolidatedDraft.answer).digest('hex')});
- assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{requireAdmission:true,tier:'consolidated',relatedMemoryIds:[published[0].id],integration,reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated integration publication');
- assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{requireAdmission:true,tier:'consolidated',relatedMemoryIds:[published[0].id],reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated publication');
+ assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{tier:'consolidated',relatedMemoryIds:[published[0].id],integration,reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated integration publication');
+ assert.throws(()=>memories.extract(consolidatedDraft,'fixture',{tier:'consolidated',relatedMemoryIds:[published[0].id],reviewReceipt:consolidatedReceipt}),/does not match/,'direct-extraction@1 cannot authorize consolidated publication');
  // Deleting the memory suppresses a subsequent direct extraction deterministically without calling a reviewer.
  memories.delete(published[0].id);
  const suppressed=await reviewMemory(req,d,async()=>{reviews++;throw Error('deletion suppression must not call reviewer');},{strategy:null,draftOrigin:'mote',deletions:memories.deletions,snapshot:()=>'fixed'});
  assert.equal(reviews,0);
- assert.equal(memories.extract(suppressed,'fixture',{requireAdmission:true,reviewReceipt:memoryReviewReceipt(suppressed)}).items.length,0);
+ assert.equal(memories.extract(suppressed,'fixture',{reviewReceipt:memoryReviewReceipt(suppressed)}).items.length,0);
 });
 
 test('native eighteen-fact proposals reach independent review before canonical admission; only reviewed output passes the real store contract', async t => {
@@ -144,7 +144,7 @@ test('native eighteen-fact proposals reach independent review before canonical a
  let reviews=0,draftValidations=0,reviewedValidations=0;
  const request:QueryInput={contextTime:'2026-10-01T00:00:00Z',question:'Review only the supplied generated original.',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[original.id],evidenceRanges:[{id:original.id,offset:0,length:memories.readEvidence([original.id])[0].ocrText.length}],validateOutput:value=>{
   if(value.runId===proposal.runId)draftValidations++;else reviewedValidations++;
-  try{memories.extract(value,'generated',{requireAdmission:true,validateOnly:true});return undefined;}
+  try{memories.extract(value,'generated',{validateOnly:true});return undefined;}
   catch{return {code:'schema',feedback:'Generated host requires an independently admitted exact original quote and bounded canonical candidates.'};}
  }};
  const approved=()=>fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated reviewed fact',statement:`The owner uses a silver telescope [${original.id}]`,uncertainty:'Generated fixture only',evidenceIds:[original.id]}]}),citations:proposal.citations,trace:[],runId:'generated-independent-review'});

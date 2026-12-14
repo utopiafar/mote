@@ -22,7 +22,7 @@ test('an authored note can carry coding meaning without inventing a repository i
  const {store,memories}=fixture(t),text='Generated: for Harbor I prefer importing first, charts later, for this phase only.';
  const id=randomUUID();await store.ingest(noteCapture({id,deviceId:'fixture',deviceName:'Generated',platform:'import',capturedAt:'2026-06-01T10:00:00Z',text}));
  const claim={domain:'coding',title:'Harbor phase preference',statement:`Import first [${id}]`,uncertainty:'This phase only',admission:{layer:'memory',reason:'Owner preference',scope:'Harbor phase',attribution:'user'},evidenceIds:[id],evidence:[{id,quote:text}],coding:{kind:'preference',scope:'session',applicability:'Harbor, current phase; repository not identified',validation:'user_confirmed'}};
- const extract=(candidate:unknown)=>memories.extract(fixtureMemoryResult(memories,{...empty,answer:JSON.stringify({memories:[candidate]}),citations:[{id,capturedAt:'2026-06-01T10:00:00Z',appName:'Generated',excerpt:text}]}),'fixture',{requireAdmission:true});
+ const extract=(candidate:unknown)=>memories.extract(fixtureMemoryResult(memories,{...empty,answer:JSON.stringify({memories:[candidate]}),citations:[{id,capturedAt:'2026-06-01T10:00:00Z',appName:'Generated',excerpt:text}]}),'fixture',{});
  const saved=extract(claim).items[0];assert.equal(saved.domain,'coding');assert.equal(saved.coding?.scope,'session');assert.equal(saved.scopeRefs,undefined);
  assert.throws(()=>extract({...claim,coding:{...claim.coding,scope:'project'}}),{code:'coding_scope'});
  assert.throws(()=>extract({...claim,coding:{...claim.coding,validation:'explanation is not an enum'}}),error=>{

@@ -46,7 +46,7 @@ test('agent transcript can yield a task breadcrumb and personal memory without f
   const draft=result(id,quote,'observation'),personal=result(id,'I feel drained after today’s meetings.');
   const mixed={...draft,answer:JSON.stringify({memories:[...JSON.parse(draft.answer).memories,...JSON.parse(personal.answer).memories]})};
   let reviews=0;
-  const pipeline=fixtureMemoryPipeline({store:f.store,memories:f.memories,requireAdmission:true,admission:{
+  const pipeline=fixtureMemoryPipeline({store:f.store,memories:f.memories,admission:{
     materialAllowedForMemory:ref=>f.materials.get(ref)?.coverage.state==='complete'},models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>mixed,review:async(input,draft)=>reviewMemory(input,draft,async reviewed=>{reviews++;return fixtureMemoryResult(f.memories,mixed,reviewed.evidenceRanges,reviewed);})}});
   t.after(()=>pipeline.close());
   const job=await pipeline.run(pipeline.create({evidenceIds:[id]}).id);
@@ -60,21 +60,21 @@ test('agent transcript can yield a task breadcrumb and personal memory without f
   const index=contextIndex(f.store,f.memories,f.sources,{path:'/context/memory'});
   assert.deepEqual((index.entries as {id:string}[]).map(item=>item.id),[selected[0].id],'task breadcrumb is not a default memory card');
   assert.throws(()=>f.memories.extract(fixtureMemoryResult(f.memories,result(id,quote,'observation',{relatedMemoryIds:[breadcrumbs[0].id]})),'fixture',
-    {profile:'personal',requireAdmission:true,tier:'consolidated',relatedMemoryIds:[breadcrumbs[0].id]}),/Consolidation/);
+    {profile:'personal',tier:'consolidated',relatedMemoryIds:[breadcrumbs[0].id]}),/Consolidation/);
 });
 
 test('distinct observations of the same personal expression retain evidence and survive owner correction',async t=>{
   const f=await fixture(t),quote='I feel drained after today’s meetings.';
   const first=await f.add(quote,'day-one',true),second=await f.add(quote,'day-two',true,'day-two',{},'2026-01-03T08:00:00Z');
-  const a=f.memories.extract(fixtureMemoryResult(f.memories,result(first.id,quote)),'fixture',{profile:'coding',requireAdmission:true}).items[0];
-  const b=f.memories.extract(fixtureMemoryResult(f.memories,result(second.id,quote)),'fixture',{profile:'coding',requireAdmission:true}).items[0];
+  const a=f.memories.extract(fixtureMemoryResult(f.memories,result(first.id,quote)),'fixture',{profile:'coding'}).items[0];
+  const b=f.memories.extract(fixtureMemoryResult(f.memories,result(second.id,quote)),'fixture',{profile:'coding'}).items[0];
   assert.notEqual(a.id,b.id);assert.notDeepEqual(a.evidenceIds,b.evidenceIds);
   assert.notEqual(a.evidence?.[0].capturedAt,b.evidence?.[0].capturedAt);
   assert.equal(a.evidence?.[0].recordedAt,undefined);assert.equal(b.evidence?.[0].recordedAt,undefined,'observation timestamps do not establish recording dates');
   assert.equal(a.scopeRefs?.[0].projectName,'Aster');assert.equal(a.scopeRefs?.[0].repositoryKey,'a'.repeat(64));
   const correction=await f.memories.correct(a.id,{version:1,title:'Owner clarification',statement:'Only the planning meetings felt draining.',uncertainty:'One dated experience'});
   assert.equal(correction.domain,'personal');assert.deepEqual(correction.scopeRefs,a.scopeRefs);
-  const revised=f.memories.extract(fixtureMemoryResult(f.memories,result(correction.evidenceIds[0],'Only the planning meetings felt draining.')),'fixture',{profile:'personal',requireAdmission:true}).items[0];
+  const revised=f.memories.extract(fixtureMemoryResult(f.memories,result(correction.evidenceIds[0],'Only the planning meetings felt draining.')),'fixture',{profile:'personal'}).items[0];
   assert.deepEqual(revised.scopeRefs,a.scopeRefs,'personal correction retains source-project provenance');
 });
 

@@ -76,11 +76,11 @@ test('memory extraction uses coding_scope with candidateIndex for unresolved pro
    }]}),
   });
   assert.throws(
-   ()=>memories.extract(makeResult('project'),'gen-model',{requireAdmission:true,validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]}),
+   ()=>memories.extract(makeResult('project'),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]}),
    error=>error instanceof MemoryOutputValidationError&&error.code==='coding_scope'&&error.details.candidateIndex===0,
    'unresolved project scope must report coding_scope with candidateIndex',
   );
-  const saved=memories.extract(makeResult('session',100_500),'gen-model',{requireAdmission:true,validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]});
+  const saved=memories.extract(makeResult('session',100_500),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]});
   assert.equal(saved.runId,'gen-run');
  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });

@@ -428,7 +428,7 @@ export const cliRuntimeDriver = Object.freeze({
     }
 
     if (request.mode === 'query') {
-      // Strictly disable all built-in shell/file/web tools; allow ONLY Mote's ephemeral read-only MCP bridge.
+      // Strictly disable all built-in shell/file/web tools; allow ONLY Mote's ephemeral read-only MCP bridge when tools exist.
       args.push('--tools', '');
       if (request.mcp) {
         args.push(
@@ -436,6 +436,10 @@ export const cliRuntimeDriver = Object.freeze({
           '--strict-mcp-config',
           '--allowed-mcp-server-names', request.mcp.serverName,
         );
+      } else {
+        const emptyMcpPath = join(request.tempRoot, 'empty-mcp.json');
+        await writeFile(emptyMcpPath, JSON.stringify({mcpServers: {}}), {mode: 0o600});
+        args.push('--mcp-config', emptyMcpPath, '--strict-mcp-config');
       }
     } else {
       // Import runs in Mote's private writable workspace without personal MCP servers.

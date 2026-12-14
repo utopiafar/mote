@@ -94,7 +94,7 @@ for (const protocol of ['deepseek','openai-completions','openai-responses','anth
       assert.ok(!JSON.stringify(requests[0].body).includes(extra.ocrText),'unread continuation body stays out of the initial model prompt');
       assert.ok(JSON.stringify(requests[2].body).includes(extra.ocrText),'a successful context tool read supplies its original text');
       const body=requests[0].body,tools=protocol==='google-generative-ai'?body.tools.flatMap(t=>t.functionDeclarations):body.tools.map(t=>t.function??t);
-      assert.deepEqual(tools.map(tool=>tool.name).sort(),['context_evidence','evidence','skill']);
+      assert.deepEqual(tools.map(tool=>tool.name).sort(),['context_evidence','evidence']);
       assert.deepEqual(result.trace.map(item=>item.tool),['context_evidence','context_evidence']);
     },{reader:{...reader,evidence:async({ids})=>[first,extra].filter(record=>ids.includes(record.id))}},actions,JSON.stringify({answer:`Generated continuation [${continuationId}]`,citationIds:[continuationId],evidenceReadRanges:[{id:'model-forged',offset:0,length:999999}]}));
   });

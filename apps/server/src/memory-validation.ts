@@ -1,10 +1,43 @@
+import {z} from 'zod';
 import type {MemoryRepairScope} from '@mote/agent';
 import {CODING_MEMORY_CONTRACT} from './memory-schema.js';
+
+/** Host-owned authority/envelope keys that model JSON must never forge.
+ * Harmless model annotation keys (e.g. notes, confidence, tags) are stripped by Zod. */
+export const HOST_AUTHORITY_KEYS=new Set([
+  'scopeRefs','reviewReceipt','reviewRunId','staleReason','fingerprint','version',
+  'strategy','integration','correction','supersededBy','supersededAt',
+  'createdAt','updatedAt','model','runId','skillVersion','tier',
+  'capacity','saturated','citationIds','draft','targetId','requestId',
+  'grant','permission','permissions','authority',
+]);
+
+/** Wrap a Zod object schema in strip mode (tolerant of harmless extra model keys)
+ * while still rejecting any forbidden Host-owned authority/envelope keys with
+ * a standard Zod `unrecognized_keys` issue. */
+export function withAuthorityKeyGuard<T extends z.ZodRawShape>(
+  schema:z.ZodObject<T>,
+  extraForbidden:readonly string[]=[],
+){
+  const shapeKeys=new Set(Object.keys(schema.shape));
+  const forbidden=new Set([...HOST_AUTHORITY_KEYS,...extraForbidden].filter(key=>!shapeKeys.has(key)));
+  return z.any().superRefine((raw,ctx)=>{
+    if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
+    const bad=Object.keys(raw).filter(key=>forbidden.has(key));
+    if(bad.length){
+      ctx.addIssue({
+        code:z.ZodIssueCode.unrecognized_keys,
+        keys:bad,
+        message:`Unexpected host-owned keys: ${bad.join(', ')}`,
+      });
+    }
+  }).pipe(schema);
+}
 const MEMORY_SCHEMA_FEEDBACK='Every candidate needs admission (layer observation|memory, reason, scope, attribution user|third_party|observed|inferred) and exact evidence quotes. Consolidated candidates must be layer memory and include only relatedMemoryIds actually used from supplied cards. Empty output is valid.';
 export const validationFeedback={
   coverage:'Work-package output requires coverage for every host member key, with checked or no_candidates or needs_context or needs_owner_input (with question), matching zero-based candidateIndexes. Preserve exactly the host member identities. Do not claim completion when a range was omitted; report needs_context or incomplete.',
   json:'Return one valid JSON object with a memories array following the host output contract. Do not put Markdown fences or prose around that JSON.',
-  schema:MEMORY_SCHEMA_FEEDBACK+' For a work package, always preserve coverage for every listed target key, including when memories is empty. Each object requires string title, string statement, string uncertainty, and evidence entries (host segment anchors {"anchor":"S01"} or {id, quote}; omit offset and length by default). '+CODING_MEMORY_CONTRACT+' Do not add other keys.',
+  schema:MEMORY_SCHEMA_FEEDBACK+' For a work package, always preserve coverage for every listed target key, including when memories is empty. Each object requires string title, string statement, string uncertainty, and evidence entries (host segment anchors {"anchor":"S01"} or {id, quote}; omit offset and length by default). '+CODING_MEMORY_CONTRACT,
   coding_contract:CODING_MEMORY_CONTRACT,
   coding_scope:'The supplied originals lack a resolved host project identity. Keep the supported coding claim, but use coding.scope=session for limited/unresolved applicability, name the evidenced project in coding.applicability prose, and do not invent scopeRefs or repository/session identities.',
   citations:'Use complete supporting evidence UUIDs (or host anchors [S01]) in inline citations and declare those same IDs in evidenceIds. Every declared ID must have been retrieved in this same supplied scope.',

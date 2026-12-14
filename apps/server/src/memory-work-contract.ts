@@ -2,18 +2,19 @@ import {z} from 'zod';
 import {hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.js';
 import {AgentResponseError} from '@mote/agent';
 import {MemoryOutputValidationError} from './memory.js';
-import {validationLocation,validationProblem,type MemoryCoverageLinkChange,type MemoryValidationDetails} from './memory-validation.js';
+import {validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryCoverageLinkChange,type MemoryValidationDetails} from './memory-validation.js';
 import type {AttributionContext,QueryResult} from '@mote/shared';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 export const memoryWorkPackageSchema=z.object({id:z.string().min(1).max(200),goal:z.string().min(1).max(2000),instruction:z.string().min(1).max(4000),inputs:z.array(z.object({materialId:z.string().max(128),ref:z.string().max(256),sourceId:z.string().max(256),inputKey:z.string().max(256),scope:z.string().max(128),contextTime:z.string().datetime({offset:true}),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).max(8).optional()}).strict();
 export type MemoryWorkPackage=z.infer<typeof memoryWorkPackageSchema>;
-export const memoryOwnerQuestionSchema=z.object({prompt:z.string().trim().min(1).max(2000),choices:z.array(z.object({id:z.string().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),label:z.string().trim().min(1).max(300),answer:z.string().trim().min(1).max(1000)}).strict()).max(8).default([]),evidence:z.array(z.object({id:z.string().min(1).max(256),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}).strict()).min(1).max(8),reason:optionalNullish(z.string().max(2000))}).strict();
+export const memoryOwnerQuestionSchema=withAuthorityKeyGuard(z.object({prompt:z.string().trim().min(1).max(2000),choices:z.array(withAuthorityKeyGuard(z.object({id:z.string().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),label:z.string().trim().min(1).max(300),answer:z.string().trim().min(1).max(1000)}))).max(8).default([]),evidence:z.array(withAuthorityKeyGuard(z.object({id:z.string().min(1).max(256),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}))).min(1).max(8),reason:optionalNullish(z.string().max(2000))}));
 export type MemoryOwnerQuestion=z.infer<typeof memoryOwnerQuestionSchema>;
 export type MemoryWorkMember={key:string;id:string;offset:number;length:number;fingerprint:string;imageTarget?:{originalSha256:string};materialRef?:string;inputKey?:string;scope?:string;contextTime?:string;sourceId?:string;attributionContext?:AttributionContext;state:'pending'|'checked'|'no_candidates'|'failed'|'stale'|'needs_context'|'needs_owner_input'|'incomplete';memoryIds:string[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion;questionId?:string;continuationBatchIds?:string[]};
 export type MemoryWorkInspection={batchId:string;reviewRunId?:string;targets:MemoryWorkMember[];contextMembers:MemoryWorkMember[]};
-export const memoryRangeEvaluationCoverageSchema=z.array(z.object({key:z.string().regex(/^[a-f0-9]{64}$/),state:z.enum(['checked','no_candidates','needs_context','needs_owner_input','incomplete']),candidateIndexes:z.array(z.number().int().nonnegative()),reason:optionalNullish(z.string().max(2000)),contextRefs:optionalNullish(z.array(z.string().max(256)).max(8)),question:optionalNullish(memoryOwnerQuestionSchema)}).strict().superRefine((row,ctx)=>{if((row.state==='needs_owner_input')!==Boolean(row.question))ctx.addIssue({code:z.ZodIssueCode.custom,message:'Only needs_owner_input requires a concrete owner question'});if(row.state==='incomplete'&&!row.reason?.trim())ctx.addIssue({code:z.ZodIssueCode.custom,message:'Incomplete evaluation requires the unassessed gap'});if(row.question&&new Set(row.question.choices.map(choice=>choice.id)).size!==row.question.choices.length)ctx.addIssue({code:z.ZodIssueCode.custom,message:'Owner question choice IDs must be unique'});}));
-export type MemoryWorkCoverage=z.infer<typeof memoryRangeEvaluationCoverageSchema>;
+export const memoryRangeEvaluationCoverageSchema=z.array(withAuthorityKeyGuard(z.object({key:z.string().regex(/^[a-f0-9]{64}$/),state:z.enum(['checked','no_candidates','needs_context','needs_owner_input','incomplete']),candidateIndexes:optionalNullish(z.array(z.number().int().nonnegative())),reason:optionalNullish(z.string().max(2000)),contextRefs:optionalNullish(z.array(z.string().max(256)).max(8)),question:optionalNullish(memoryOwnerQuestionSchema)}),['capacity','saturated']).superRefine((row,ctx)=>{if((row.state==='needs_owner_input')!==Boolean(row.question))ctx.addIssue({code:z.ZodIssueCode.custom,message:'Only needs_owner_input requires a concrete owner question'});if(row.state==='incomplete'&&!row.reason?.trim())ctx.addIssue({code:z.ZodIssueCode.custom,message:'Incomplete evaluation requires the unassessed gap'});if(row.question&&new Set(row.question.choices.map(choice=>choice.id)).size!==row.question.choices.length)ctx.addIssue({code:z.ZodIssueCode.custom,message:'Owner question choice IDs must be unique'});}));
+export type MemoryWorkCoverageRow={key:string;state:'checked'|'no_candidates'|'needs_context'|'needs_owner_input'|'incomplete';candidateIndexes:number[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion};
+export type MemoryWorkCoverage=MemoryWorkCoverageRow[];
 /** Same answer-character bound as the Agent adapter; applies also to external query adapters. */
 export const MEMORY_WORK_ANSWER_CHARACTER_LIMIT=1_000_000;
 export function assertMemoryWorkAnswerSize(answer:string){if(answer.length>MEMORY_WORK_ANSWER_CHARACTER_LIMIT)throw new AgentResponseError('The model response exceeds the answer size limit.','response_too_large');}
@@ -26,7 +27,7 @@ Use needs_owner_input when a meaningful potential result requires information th
 export function memoryWorkInstruction(members:MemoryWorkMember[]){
  const common=memoryWorkCommon().replace('no_candidates requires none and means the complete supplied range was inspected','no_candidates requires no selected candidates and means the complete supplied range was inspected');
  return common+'Members without imageTarget are text targets and account only for their exact supplied text, including OCR and attachment links. A link does not add its unseen attachment contents to the target. Fully inspected text may be no_candidates without certifying linked content. Use needs_context for a specific unresolved interpretive dependency, needs_owner_input for an essential owner fact, and incomplete when the listed target itself remains unread or unassessed. Missing attachment contents must never be invented or obtained outside existing read grants and image disclosure permission.\n'+(members.some(member=>member.imageTarget)?'A member with imageTarget is an original-image target, not the locator JSON text. Read its complete original pixels with read_image before checked or no_candidates; metadata, a crop, OCR (even from that same image) and model interpretations cannot certify the unseen remainder. A context-only image grant does not create an image target. Locator navigation instructions do not override this target contract.\n':'')+`The host work contract is range-evaluation@1: fully assess every listed target range and select useful supported Memory or observation candidates. Selection may omit supported information that is not selected for Memory; the original remains fully archived. There is no candidate-count quota or exhaustive-eligible-candidate claim. Neither a particular number of selected candidates nor intentional selection is evidence of incomplete evaluation. Preserve substantive details and uncertainty in selected claims rather than maximizing output count.
-Return {memories:[...],coverage:[{key,state:"checked"|"no_candidates"|"needs_context"|"needs_owner_input"|"incomplete",candidateIndexes:[zero-based indices],reason,contextRefs:[],question?}]}. Do not return capacity or a saturation flag. Report exactly one coverage entry for each listed target key. checked and no_candidates certify completed range evaluation only after reading the entire target; they do not claim that every source fact or eligible candidate was saved. Use incomplete with a concrete reason when any target range was not fully assessed, including unread or truncated input; never disguise unfinished work as model selection. Partial supported proposals may accompany incomplete but do not complete that target. needs_context requires specific additional authorized interpretive evidence and no candidateIndexes. question is required only for needs_owner_input. Every candidate must have a supplied target owner and each supporting target must declare its candidate index. Context-only ranges provide support, not separate candidates or target coverage. Work within the existing output/context/time budgets; select a concise useful set without clipping source evidence. Coverage reports this evaluation, not proof of perfect semantic recall. The selected recipe determines whether an additional independent semantic review is required. The ${members.length} exact targets are supplied in taskContext.memoryWork.members.`;
+Return {memories:[...],coverage:[{key,state:"checked"|"no_candidates"|"needs_context"|"needs_owner_input"|"incomplete",reason?,contextRefs?:[],question?}]}. Omit candidateIndexes so the host derives target-to-candidate links deterministically from verified evidence. Do not return capacity or a saturation flag. Report exactly one coverage entry for each listed target key. checked and no_candidates certify completed range evaluation only after reading the entire target; they do not claim that every source fact or eligible candidate was saved. Use incomplete with a concrete reason when any target range was not fully assessed, including unread or truncated input; never disguise unfinished work as model selection. Partial supported proposals may accompany incomplete but do not complete that target. needs_context requires specific additional authorized interpretive evidence. question is required only for needs_owner_input. Every candidate must have verified evidence inside a supplied target range. Context-only ranges provide support, not separate candidates or target coverage. Work within the existing output/context/time budgets; select a concise useful set without clipping source evidence. Coverage reports this evaluation, not proof of perfect semantic recall. The selected recipe determines whether an additional independent semantic review is required. The ${members.length} exact targets are supplied in taskContext.memoryWork.members.`;
 }
 /** The model reports semantics; the host validates identities and complete accounting. */
 export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMember[],readText?:(id:string)=>string|undefined){
@@ -53,6 +54,19 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
    return text.slice(member.offset,member.offset+member.length).includes(span.quote);
   });
  }
+ function candidateMatchesMemberId(candidate:any,member:MemoryWorkMember){
+  if(Array.isArray(candidate?.evidenceIds)&&candidate.evidenceIds.includes(member.id))return true;
+  return Array.isArray(candidate?.evidence)&&candidate.evidence.some((span:any)=>span?.id===member.id);
+ }
+ function deriveMemberCandidateIndexes(member:MemoryWorkMember):number[]{
+  const indexes:number[]=[];
+  for(const [idx,candidate] of value.memories.entries()){
+   const supported=readText?hasExactSupport(candidate,member):candidateMatchesMemberId(candidate,member);
+   if(supported)indexes.push(idx);
+  }
+  return indexes;
+ }
+ const normalizedRows:MemoryWorkCoverageRow[]=[];
  let firstIssue:MemoryValidationDetails|undefined,linkCount=0,invalidDisposition=false;
  const corrections:MemoryCoverageLinkChange[]=[];
  function recordLink(rowIndex:number,candidateIndex:number,position?:number){
@@ -63,25 +77,30 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   // Bound both persisted diagnostics and the size of a repair prompt.
   if(corrections.length<32)corrections.push({rowIndex,action:position===undefined?'add':'remove',candidateIndex});
  }
- for(const [rowIndex,row] of parsed.data.entries()){
-  const member=members.find(member=>member.key===row.key);
-  if(!member||coverageRowIndexes.has(row.key)){
+ for(const [rowIndex,rawRow] of parsed.data.entries()){
+  const member=members.find(member=>member.key===rawRow.key);
+  if(!member||coverageRowIndexes.has(rawRow.key)){
    throw new MemoryOutputValidationError('coverage','Unknown or duplicate Memory coverage member',{
     workContract:'range-evaluation@1',
     fieldPath:validationLocation(['coverage',rowIndex,'key']),
     problem:member?'duplicate_target_key':'unknown_target_key',
    });
   }
-  coverageRowIndexes.set(row.key,rowIndex);
+  coverageRowIndexes.set(rawRow.key,rowIndex);
+  const candidateIndexes=rawRow.candidateIndexes??deriveMemberCandidateIndexes(member);
+  const row:MemoryWorkCoverageRow={...rawRow,candidateIndexes};
+  normalizedRows.push(row);
   if(row.question)for(const span of row.question.evidence){
    if(span.id!==member.id)throw new MemoryOutputValidationError('coverage','Owner question evidence must belong to its target member',{workContract:'range-evaluation@1'});
    if(!readText)continue;
    const text=originalText(span.id),inRange=typeof text==='string'&&(span.offset!==undefined?span.offset>=member.offset&&span.offset+span.quote.length<=member.offset+member.length&&text.slice(span.offset,span.offset+span.quote.length)===span.quote:text.slice(member.offset,member.offset+member.length).includes(span.quote));
    if(!inRange)throw new MemoryOutputValidationError('quote_not_found','Owner question requires an exact quote within its target range');
   }
-  for(const [position,index] of row.candidateIndexes.entries()){
-   const candidate=value.memories[index];
-   if(!candidate?.evidenceIds?.includes(member.id)||readText&&!hasExactSupport(candidate,member))recordLink(rowIndex,index,position);
+  if(rawRow.candidateIndexes!==undefined){
+   for(const [position,index] of row.candidateIndexes.entries()){
+    const candidate=value.memories[index];
+    if(!candidateMatchesMemberId(candidate,member)||readText&&!hasExactSupport(candidate,member))recordLink(rowIndex,index,position);
+   }
   }
   if(new Set(row.candidateIndexes).size!==row.candidateIndexes.length||row.state==='checked'&&!row.candidateIndexes.length||row.state==='no_candidates'&&row.candidateIndexes.length||row.state==='needs_context'&&row.candidateIndexes.length)invalidDisposition=true;
  }
@@ -91,7 +110,7 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   if(!hasExactSupport(candidate,member))continue;
   const rowIndex=coverageRowIndexes.get(member.key);
   if(rowIndex===undefined)throw new MemoryOutputValidationError('coverage','Every supporting target must declare the candidate context ownership',{workContract:'range-evaluation@1'});
-  if(!parsed.data[rowIndex]!.candidateIndexes.includes(index))recordLink(rowIndex,index);
+  if(!normalizedRows[rowIndex]!.candidateIndexes.includes(index))recordLink(rowIndex,index);
  }
  if(firstIssue){
   if(linkCount>1)firstIssue.coverageLinks=corrections;
@@ -99,7 +118,7 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
   throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',firstIssue);
  }
  if(invalidDisposition)throw new MemoryOutputValidationError('coverage','Memory coverage does not match its candidate evidence',{workContract:'range-evaluation@1'});
- const consumed=new Set(parsed.data.flatMap(row=>row.candidateIndexes));if(value.memories.some((_candidate:unknown,index:number)=>!consumed.has(index)))throw new MemoryOutputValidationError('coverage','Every candidate must be supported by a target coverage member',{workContract:'range-evaluation@1'});
+ const consumed=new Set(normalizedRows.flatMap(row=>row.candidateIndexes));if(value.memories.some((_candidate:unknown,index:number)=>!consumed.has(index)))throw new MemoryOutputValidationError('coverage','Every candidate must be supported by a target coverage member',{workContract:'range-evaluation@1'});
  const missing=members.filter(member=>!coverageRowIndexes.has(member.key));
- return {coverage:parsed.data,missing,needsOwnerInput:parsed.data.filter(row=>row.state==='needs_owner_input'),notAssessed:parsed.data.filter(row=>row.state==='incomplete'),incomplete:missing.length>0||parsed.data.some(row=>row.state==='needs_context'||row.state==='needs_owner_input'||row.state==='incomplete')};
+ return {coverage:normalizedRows,missing,needsOwnerInput:normalizedRows.filter(row=>row.state==='needs_owner_input'),notAssessed:normalizedRows.filter(row=>row.state==='incomplete'),incomplete:missing.length>0||normalizedRows.some(row=>row.state==='needs_context'||row.state==='needs_owner_input'||row.state==='incomplete')};
 }

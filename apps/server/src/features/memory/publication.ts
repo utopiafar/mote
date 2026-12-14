@@ -88,12 +88,12 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
         const question=MEMORY_EXTRACTION_PROMPT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
         const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question};
-        input.validateOutput=result=>{try{pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);dependencies.memories.extract(result,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
+        input.validateOutput=result=>{try{pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);dependencies.memories.extract(result,profile.settings.model,{validateOnly:true,expectedFingerprints});}catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;return {code:error.code,feedback:error.repairInstruction};}};
         const draft=await dependencies.query(input);
         pipeline.inputs.assert(draft.citations.map(c=>c.id),profile.id);
-        dependencies.memories.extract(draft,profile.settings.model,{requireAdmission:true,validateOnly:true,expectedFingerprints});
+        dependencies.memories.extract(draft,profile.settings.model,{validateOnly:true,expectedFingerprints});
         const result=await dependencies.reviewExtraction(input,draft,review?undefined:null,'mote');
-        const options={requireAdmission:true,expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
+        const options={expectedFingerprints,reviewRunId:memoryReviewReceipt(result)?.reviewRunId,reviewReceipt:memoryReviewReceipt(result)};
         pipeline.inputs.assert(result.citations.map(c=>c.id),profile.id);
         return pipeline.inputs.withCurrent(result.citations.map(c=>c.id),()=>dependencies.memories.extract(result,profile.settings.model,options),profile.id);
       };

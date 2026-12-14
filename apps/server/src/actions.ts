@@ -8,7 +8,7 @@ import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {calendarExpired,sourceContentTime,actionEvidenceText,actionZone,calendarDraftSchema,calendarEventSchema,calendarChoiceSchema,calendarDescription,actionProposalTargetSchema,centralConnectorActionTargetSchema,isCentralConnectorActionTarget,messageSendDraftSchema,type AssistantActionDraft,type ActionConnectorChoice,type ActionProposal,type ActionProposalTarget,type ActionSettings,type ActionTarget,type CaptureRecord,type CentralConnectorActionTarget,type QueryResult} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
-import {semanticProductsSchema} from './semantic-extraction.js';
+import {semanticProductsObject} from './semantic-extraction.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {FileStore} from './files.js';
 import type {Connections,ConnectionCredential} from './connections.js';
@@ -372,7 +372,7 @@ export class Actions {
       refs.push({id:artifact.id,revision:artifact.revision});
       // The complete artifact owns at most eight cues. Consume it atomically even
       // when exact supporting spans cross several observations in its segment.
-      for(const cue of semanticProductsSchema.shape.actionCues.parse(artifact.metadata.actionCues)){
+      for(const cue of semanticProductsObject.shape.actionCues.parse(artifact.metadata.actionCues)){
         cues.push(cue);for(const e of cue.evidence){const record=this.read([e.id])[0];if(!record||!this.current(e.id))throw new StoreError('Action cue evidence changed',409);const text=actionEvidenceText(record),offset=text.indexOf(e.quote);if(offset<0)throw new StoreError('Action cue evidence changed',409);if(!ranges.some(r=>r.id===e.id&&r.offset===offset&&r.length===e.quote.length))ranges.push({id:e.id,offset,length:e.quote.length});}
       }
     }
