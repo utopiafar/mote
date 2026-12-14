@@ -747,6 +747,11 @@ export class FileProcessing {
         if(state!=='succeeded')this.log(state==='waiting'?'file.waiting':state==='blocked'?'file.blocked':state==='cancelled'||state==='stale'?'file.cancelled':'file.failed',id,{operation:phase==='summary'?'summary':'file_process',attempt:step.attempts,category:step.error??state,durationMs:performance.now()-started,...(state==='waiting'?{retryAfterMs:Math.max(0,step.availableAt-Date.now())}:{})},state==='failed'?'error':'info');
       }
     }
+    if(['succeeded','failed','cancelled','stale'].includes(state)){
+      const slot=phase==='summary'?'file-summary':'file-pipeline';
+      const orphanIds=(db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND slot=? AND kind LIKE 'file-step.%' AND state='waiting'").all('file:'+id,slot) as {id:string}[]).map(r=>r.id);
+      if(orphanIds.length)this.engine.retireWaitingSteps(orphanIds,'superseded');
+    }
     if(phase==='summary'){db.prepare('UPDATE file_jobs SET summary_state=?,error=? WHERE capture_id=?').run(state,['running','succeeded','blocked'].includes(state)&&step.error!=='processor_still_running'?null:step.error??null,id);return;}
     const previous=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
     db.prepare('UPDATE file_jobs SET state=?,attempts=?,available_at=?,error=? WHERE capture_id=?').run(state,step.attempts,step.availableAt,step.error??null,id);

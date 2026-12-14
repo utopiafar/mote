@@ -227,6 +227,7 @@ export class MemoryPipeline {
     this.inputPlans=new MemoryInputPlans(this.store);
     this.engine=options.executor??new ExecutionEngine(this.store);this.owned=!options.executor;
     this.phaseOutputs=new MemoryPhaseOutputs(this.store,this.engine);
+    this.phaseOutputs.reconcileOrphans();
     this.engine.configurePool('memory.phase',{concurrency:{background:options.concurrency??(()=>1),interactive:options.concurrency??(()=>1)},lane:()=> 'background'});
     this.recover();
     this.unregister.push(this.engine.register({kind:'memory.batch',pool:'memory.batch',concurrency:()=>this.options.concurrency?.()??1,policy:EXECUTION_POLICIES.orchestration,
@@ -1055,7 +1056,7 @@ export class MemoryPipeline {
           if(quotaOnly||batchId)throw error;
           batch.status='invalidated';batch.errorCode='evidence_changed';this.saveBatch(batch);continue;
         }
-        if(batch.errorCode==='memory_evaluation_incomplete')this.phaseOutputs.retryReview(batch.id,ownerAction);
+        if(batch.errorCode==='memory_evaluation_incomplete')this.phaseOutputs.retryReview(batch.id,ownerAction,this.generationContract(job,batch,batch.chunks));
         // This owner action authorizes another failed preparation call. Parent
         // re-entry and resource waiting alone must never reopen these children.
         if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode)))for(const child of db.prepare("SELECT id FROM jobs WHERE kind LIKE 'context-dag.%' AND payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId')=? AND state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
@@ -1125,6 +1126,7 @@ export class MemoryPipeline {
     if(step.state==='blocked'&&['memory_context_required','memory_owner_material_required','image_disclosure_disabled'].includes(step.error??'')&&!['cancelled','paused','pausing'].includes(job.status)){job.status='waiting_for_input';job.errorCode=step.error;this.saveJob(job);}
     if(step.state==='blocked'&&['semantic_processing_blocked','configuration_changed','model_unconfigured','provider_authentication','provider_quota','provider_endpoint','provider_redirect','memory_provider_unavailable'].includes(step.error??'')&&!['cancelled','paused','pausing'].includes(job.status)){job.status='waiting_for_model';job.errorCode=step.error;this.saveJob(job);}
     else if(['waiting','running'].includes(step.state)&&job.status==='waiting_for_model'&&this.active.has(id)){job.status='queued';delete job.errorCode;this.saveJob(job);}
+    if(['succeeded','failed','blocked','stale','cancelled'].includes(step.state))this.phaseOutputs.retireWaiting(id,batchId);
     this.refreshJob(id);this.dirtyJobs.add(id);this.wake();
   }
   private ownerInputPending(id:string){

@@ -28,6 +28,7 @@ export interface LogStoreOptions {
 export class DiagnosticLogStore {
   constructor(directory: string, options?: LogStoreOptions);
   files: LogFile[];
+  deletedFiles: number;
   init(): Promise<void>;
   append(records: {
     channel: LogChannel;

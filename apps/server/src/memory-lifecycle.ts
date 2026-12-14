@@ -282,7 +282,9 @@ export class MemoryLifecycle {
           delete state.drainThrough;if(!window.manual)state.lastSuccess=this.now();
           if(state.resumeAfter!==undefined){state.cursor=Math.max(state.cursor,state.resumeAfter);delete state.resumeAfter;}
         }
+        const finishedWindowId=window.id;
         state.lastRun={id:window.id,through:window.through,completedAt:this.now()};delete state.active;delete state.cancelled;delete state.cancellationCause;delete state.manualRetryRequired;delete state.error;delete state.retryAt;state.failures=0;delete state.countedFailure;
+        this.executor?.retireWaitingSteps(['lifecycle:'+finishedWindowId],'superseded');
       }catch(error){
         if(this.closed||this.quiescing)return;
         if(state.active){
@@ -301,7 +303,7 @@ export class MemoryLifecycle {
         const maxAttempts=extension.maxAttempts??EXECUTION_POLICIES.modelCall.maxAttempts;
         const semanticTerminal=error instanceof ExecutionFailure&&error.category==='blocked'&&(extension.id==='extraction'&&['semantic_processing_failed','semantic_processing_blocked'].includes(error.code)||extension.id==='consolidation'&&['memory_integration_unreadable','memory_integration_no_delivery'].includes(error.code));
         if(!waiting&&(!semanticTerminal||error.code==='semantic_processing_failed'))state.failures++;
-        if(semanticTerminal||!waiting&&(!retryable||state.failures>=maxAttempts||Boolean(invocation&&invocation.state==='failed'&&invocation.attempts>=maxAttempts)))state.manualRetryRequired=true;
+        if(semanticTerminal||!waiting&&(!retryable||state.failures>=maxAttempts||Boolean(invocation&&invocation.state==='failed'&&invocation.attempts>=maxAttempts))){state.manualRetryRequired=true;if(state.active)this.executor?.retireWaitingSteps(['lifecycle:'+state.active.id],'superseded');}
         state.error=error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:error instanceof AgentTimeoutError?'provider_timeout':error instanceof StoreError?'workflow_'+error.statusCode:'workflow_failed';
         if(!state.cancelled&&!state.manualRetryRequired&&(waiting||state.failures<maxAttempts)){
           const requestedDelay=error instanceof ExecutionFailure?error.retryAfterMs:error instanceof ProviderFailure?error.details.retryAfterMs:undefined;

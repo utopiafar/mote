@@ -254,6 +254,7 @@ export class EvidenceArchive {
     const last=items.at(-1);
     return {items,nextCursor:truncated&&last?Buffer.from(JSON.stringify({at:last.lastAt,id:last.id,scope:scopeHash})).toString('base64url'):null,truncated,characters:used,budget,coverage:{...(args.sourceIds===undefined?{pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)}:{}),scope:'processed_segments_only',fallback:'search_context',originalsPreserved:true}};
   }
+  artifactCount(){return Number(this.store.db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_artifact'").get()!.n);}
   stats(){const db=this.store.db;return {observations:Number(db.prepare('SELECT COUNT(*) AS n FROM captures').get()!.n),contents:Number(db.prepare("SELECT COUNT(DISTINCT json_extract(metadata_json,'$.contentHash')) AS n FROM item_artifacts WHERE kind='ctx_artifact'").get()!.n),artifacts:Number(db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_artifact'").get()!.n),pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM item_artifacts WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)};}
   collect(){}
 }
