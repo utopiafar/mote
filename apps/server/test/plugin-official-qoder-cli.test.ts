@@ -576,3 +576,120 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
     return rt.json.features.memory.configured === false;
   }, 'disable fencing configured state');
 });
+
+test('cli-plugin memory extraction splits oversized multi-chunk jobs against the CLI context window', async t => {
+  const workDir = mkdtempSync(join(tmpdir(), 'mote-qoder-mem-cap-'));
+  const fakeCli = createFakeQoderCli(workDir, {loggedIn: true});
+  const ownerToken = 'qoder-cli-mem-cap-token';
+  const configOptions: ConfigurationPlatformOptions = {
+    path: join(workDir, 'mote.yaml'),
+    privateCredential: {token: ownerToken, tokenPath: 'fixture'},
+    initialDocument: {
+      version: 1,
+      revision: 0,
+      storage: {dataDir: join(workDir, 'data'), maxExportBytes: 1_000_000},
+      server: {host: '127.0.0.1', port: 0, allowedOrigins: []},
+      execution: {insightIntervalHours: 0},
+      models: {
+        deployment: {provider: 'deepseek', protocol: 'deepseek', baseUrl: 'https://api.deepseek.com/anthropic', model: '', reasoningEffort: 'high', maxTokens: 4096, apiKey: ''},
+        embedding: {model: '', baseUrl: '', apiKey: ''},
+      },
+      diagnostics: {enabled: false},
+      connectors: {directory: join(workDir, 'connectors'), mcpEnabled: false, mcpReadToken: '', mcpWriteEnabled: false, mcpWriteToken: '', mcpWriteSourceIds: []},
+    },
+  };
+  const node = await buildApp(configOptions, {backgroundWorker: false});
+  t.after(async () => {
+    await node.app.close();
+    rmSync(workDir, {recursive: true, force: true});
+  });
+
+  const headers = {authorization: `Bearer ${ownerToken}`};
+  const api = async <T>(method: string, url: string, body?: unknown): Promise<{status: number; json: T}> => {
+    const res = await node.app.inject({
+      method: method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+      url,
+      headers: {...headers, ...(body !== undefined ? {'content-type': 'application/json'} : {})},
+      ...(body !== undefined ? {payload: JSON.stringify(body)} : {}),
+    });
+    return {status: res.statusCode, json: res.body ? JSON.parse(res.body) as T : ({} as T)};
+  };
+
+  // Install & enable qoder-cli plugin instance.
+  const resolved = await api<{id: string}>('POST', '/api/plugins/resolve', {repository: official.repository, tag: official.tag});
+  assert.equal(resolved.status, 200);
+  const beforeInstall = await api<{revision: number}>('GET', '/api/plugins');
+  await api('POST', '/api/plugins/install', {previewId: resolved.json.id, expectedRevision: beforeInstall.json.revision, operationId: randomUUID()});
+  await waitFor(async () => (await api<{packages: {state: string}[]}>('GET', '/api/plugins')).json.packages.some(p => p.state === 'installed'), 'qoder install');
+  const pv = await api<{revision: number; packages: {id: string; state: string}[]}>('GET', '/api/plugins');
+  const pkgId = pv.json.packages.find(p => p.state === 'installed')!.id;
+  const inst = await api<{id: string; revision: number}>('POST', '/api/plugin-instances', {
+    packageId: pkgId, name: 'Qoder Cap Test', scope: 'default', configuration: {executable: fakeCli, maxConcurrency: 2}, expectedRevision: pv.json.revision, operationId: randomUUID(),
+  });
+  await api('POST', `/api/plugin-instances/${inst.json.id}/check`, {expectedRevision: inst.json.revision, operationId: randomUUID()});
+  await waitFor(async () => (await api<{instances: {id: string; observed: string}[]}>('GET', '/api/plugins')).json.instances.find(i => i.id === inst.json.id)?.observed === 'ready', 'qoder ready');
+  const readyInst = (await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins')).json.instances.find(i => i.id === inst.json.id)!;
+  await api('POST', `/api/plugin-instances/${readyInst.id}/enable`, {expectedRevision: readyInst.revision, operationId: randomUUID()});
+  await waitFor(async () => Boolean((await api<ModelSettingsView>('GET', '/api/model-settings')).json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id)), 'cliRuntimes active');
+
+  // Bind a cli-plugin profile with a tight contextWindow (12k total, 4k maxTokens -> ~6.8k input allowance)
+  // so 4 captures totaling ~9.6k chars (< default 12k batchCharacters) still exceed the CLI context window
+  // and must be split by requestCapacity (with explicit readRanges) rather than failing pre-spawn.
+  const mv1 = await api<ModelSettingsView>('GET', '/api/model-settings');
+  const profRes = await api('PUT', '/api/model-settings/profiles/qoder-cap', {
+    revision: mv1.json.revision,
+    name: 'Qoder Cap',
+    settings: {
+      provider: 'cli-plugin',
+      protocol: 'cli-plugin',
+      pluginInstanceId: readyInst.id,
+      baseUrl: '',
+      model: 'efficient',
+      reasoningEffort: 'auto',
+      contextWindow: 12_000,
+      maxTokens: 4_000,
+      modelRequestTimeoutMs: null,
+      agentTimeoutMs: 30_000,
+      allowUnauthenticatedLocal: false,
+      apiKey: null,
+      headers: null,
+      extraBody: null,
+    },
+  });
+  assert.equal(profRes.status, 200);
+  const mv2 = await api<ModelSettingsView>('GET', '/api/model-settings');
+  const defRes = await api('PUT', '/api/model-settings/defaults', {
+    revision: mv2.json.revision,
+    defaults: {chat: 'qoder-cap', memory: 'qoder-cap', insight: 'qoder-cap', import: 'qoder-cap', file: 'qoder-cap'},
+    defaultModels: {},
+  });
+  assert.equal(defRes.status, 200);
+
+  // Ingest 4 notes (~2.4k chars each, total ~9.6k chars < 12k batchCharacters so batchCharacters alone keeps 1 batch).
+  const captureIds: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const id = randomUUID();
+    const ingest = await api('POST', '/api/notes', {
+      id,
+      deviceId: 'cap-test-device',
+      deviceName: 'Cap Test',
+      platform: 'macos',
+      capturedAt: new Date(Date.UTC(2026, 11, 14, 10, i, 0)).toISOString(),
+      text: `Note ${i} 详细记录了项目进度、架构讨论、复盘结论与待跟进决策。`.repeat(75),
+    });
+    assert.equal(ingest.status, 201, JSON.stringify(ingest.json));
+    captureIds.push(id);
+  }
+
+  const startRes = await api<{id: string}>('POST', '/api/memory-jobs', {
+    evidenceIds: captureIds,
+    modelProfileId: 'qoder-cap',
+  });
+  assert.equal(startRes.status, 202, JSON.stringify(startRes.json));
+  const rows = node.store.db.prepare('SELECT json FROM memory_batches WHERE job_id = ?').all(startRes.json.id) as {json: string}[];
+  assert.ok(rows.length >= 2, `expected cli-plugin requestCapacity to split <12k-char captures into >=2 batches, got ${rows.length}`);
+  for (const row of rows) {
+    const parsed = JSON.parse(row.json) as {readRanges?: unknown[]};
+    assert.ok(Array.isArray(parsed.readRanges) && parsed.readRanges.length > 0, 'expected requestCapacity to populate bounded readRanges on every cli-plugin batch');
+  }
+});
