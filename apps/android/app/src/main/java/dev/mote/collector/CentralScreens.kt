@@ -45,7 +45,11 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     private var player: android.media.MediaPlayer? = null
     private var originalImage: android.app.Dialog? = null
     @Volatile private var audioFile: File? = null
-    fun close() { askFailureDialog?.dismiss(); askFailureDialog = null; originalImage?.dismiss(); originalImage = null; player?.release(); player = null; audioFile?.delete(); audioFile = null; admin.close() }
+    private var askStreamRunId: String? = null
+    private var askStreamCancelled = java.util.concurrent.atomic.AtomicBoolean(true)
+    private val askStreamText = linkedMapOf<String, String>()
+    private val askStreamViews = linkedMapOf<String, TextView>()
+    fun close() { stopAskStream(); askFailureDialog?.dismiss(); askFailureDialog = null; originalImage?.dismiss(); originalImage = null; player?.release(); player = null; audioFile?.delete(); audioFile = null; admin.close() }
     private val askState get() = ask.state
     private val noteWriter = LatestWriter<JSONObject>(CentralDraftWrites.executor) {
         runCatching { noteStore.edit(it.getString("text"), it.getString("mood"), it.getJSONArray("attachments")) }
@@ -108,6 +112,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     fun restoreAssistantState(value: JSONObject) = assistant.restore(value)
 
     fun show(page: String) {
+        if (page != "ask") stopAskStream()
         currentPage = page; detailBack = null; question = null; messages = null; noteText = null; noteMood = null
         when (page) {
             "ask" -> loadAsk()
@@ -870,9 +875,10 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         val target = messages ?: return
         val id = conversation.getString("id")
         ask.restoreScope(conversation); ask.scopeLabel(materialLabel); persistAsk(); updateScope()
-        target.removeAllViews(); askFailureAction = null
+        target.removeAllViews(); askFailureAction = null; askStreamViews.clear()
         val turns = conversation.getJSONArray("turns")
         adoptPendingReceipt(turns, id)
+        var activeStreamRunId: String? = null
         if (turns.length() == 0 && captureReceipts.isEmpty() && !ask.hasPending()) {
             ui.text(MoteI18n.text("想从留下的内容里找什么？"), NativeFontRole.TITLE_MOBILE, target).tag = "chat-empty"
         }
@@ -902,6 +908,25 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 }), NativeFontRole.SUPPORT, target)
             }
             if (presentation.result == null && (presentation.status in NativeAskRunState.active && !supplementsTask || presentation.status == "cancelled")) {
+                val runId = turn.optString("runId").takeIf { presentation.status in NativeAskRunState.active && !supplementsTask && MoteLink.runId(it) }
+                if (runId != null) {
+                    activeStreamRunId = runId
+                    val streamView = ui.text("", parent = target).apply {
+                        tag = "ask-stream:$turnId"
+                        MoteUi.type(this, 16)
+                        MoteUi.textColor(this, NativeColorRole.INK)
+                        NativePresentationStyles.bind(this, "ask-answer-lines") { view ->
+                            (view as TextView).apply {
+                                includeFontPadding = false
+                                lineHeight = (textSize * 1.7f).toInt()
+                            }
+                        }
+                        setPadding(0, ui.moteDp(16), 0, ui.moteDp(8))
+                        setTextIsSelectable(true)
+                    }
+                    askStreamViews[runId] = streamView
+                    applyAskStreamText(streamView, askStreamText[runId].orEmpty())
+                }
                 progressRow(target, id, turnId, presentation.status, details?.progress)
             }
             presentation.result?.takeUnless { supplementsTask }?.let { answer ->
@@ -992,6 +1017,8 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 if (!supplementsTask) ui.button(MoteI18n.text("再次提问"), parent = target) { retryQuestion(turn.getString("question")) }
             }
         }
+        if (activeStreamRunId != null) ensureAskStream(id, activeStreamRunId!!)
+        else stopAskStream()
         if ((0 until turns.length()).any { turns.getJSONObject(it).optString("status") in NativeAskRunState.active } || hasRunningChatTask()) ui.scheduleAskPoll()
         next(conversation)?.let { older -> ui.button(MoteI18n.text("加载更早的对话"), parent = target) { loadConversation(id, older) } }
         receipts.forEach { renderCaptureReceipt(target, it) }
@@ -999,6 +1026,68 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         renderPendingAdmission()
         if(askBusy())updateAskFailureAction()
         controlsAsk()
+    }
+    private fun applyAskStreamText(view: TextView, rawText: String) {
+        if (rawText.isBlank()) {
+            view.text = ""
+            view.visibility = View.GONE
+            return
+        }
+        val display = ask.formatAnswer(rawText, emptyList())
+        val styled = android.text.SpannableString(display.text)
+        display.emphasis.forEach { span ->
+            styled.setSpan(
+                android.text.style.StyleSpan(if (span.bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.ITALIC),
+                span.start,
+                span.end,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        view.text = styled
+        view.visibility = View.VISIBLE
+    }
+    private fun stopAskStream() {
+        askStreamCancelled.set(true)
+        askStreamRunId = null
+        askStreamViews.clear()
+        askStreamText.clear()
+    }
+    private fun ensureAskStream(conversationId: String, runId: String) {
+        if (askStreamRunId == runId && !askStreamCancelled.get()) return
+        askStreamCancelled.set(true)
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        askStreamCancelled = cancelFlag
+        askStreamRunId = runId
+        val api = ui.client ?: return
+        Thread({
+            val accumulator = QueryRunStreamAccumulator()
+            runCatching {
+                api.streamQueryRun(runId, cancelled = { cancelFlag.get() }) { event ->
+                    when (event) {
+                        is QueryRunStreamEvent.Snapshot, is QueryRunStreamEvent.Delta, QueryRunStreamEvent.Reset -> {
+                            if (accumulator.apply(event)) {
+                                val nextText = accumulator.text
+                                body.post {
+                                    if (cancelFlag.get() || askStreamRunId != runId) return@post
+                                    askStreamText[runId] = nextText
+                                    askStreamViews[runId]?.let { applyAskStreamText(it, nextText) }
+                                }
+                            }
+                        }
+                        is QueryRunStreamEvent.Done -> {
+                            body.post {
+                                if (cancelFlag.get() || askStreamRunId != runId) return@post
+                                stopAskStream()
+                                if (currentPage == "ask" && askState.optString("conversationId") == conversationId && !ui.isWorking) {
+                                    loadConversation(conversationId, lastConversationCursor) { submitLocalMessage() }
+                                }
+                            }
+                        }
+                        is QueryRunStreamEvent.Progress -> Unit
+                    }
+                }
+            }
+        }, "mote-ask-stream").start()
     }
     /** A lost admission response becomes a normal accepted message as soon as
      * the conversation page contains the same client request id. */

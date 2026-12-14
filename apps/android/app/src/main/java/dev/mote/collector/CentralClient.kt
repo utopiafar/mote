@@ -132,6 +132,36 @@ internal class CentralClient(
             }; checkActive(); return bytes
         } finally { connection.disconnect() }
     }
+    fun streamQueryRun(
+        runId: String,
+        cancelled: () -> Boolean = { false },
+        onEvent: (QueryRunStreamEvent) -> Unit,
+    ) {
+        checkActive()
+        val encodedId = java.net.URLEncoder.encode(runId, "UTF-8")
+        val connection = URL(destination("/api/query-runs/$encodedId/stream")).openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Accept", "text/event-stream")
+            checkActive()
+            if (cancelled()) return
+            val status = connection.responseCode
+            checkActive()
+            if (status !in 200..299) fail(status)
+            val mime = connection.contentType?.substringBefore(';')?.trim().orEmpty()
+            if (!mime.equals("text/event-stream", ignoreCase = true)) return
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                parseQueryRunSseStream(reader, cancelled = { cancelled() || !active() }) { event ->
+                    if (!cancelled() && active()) onEvent(event)
+                }
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
     private fun checkActive() { TransferRequestGuard.check(); check(active()) { MoteI18n.text("登录会话已变更，重新打开中央页面") } }
     private fun fail(status: Int, value: JSONObject? = null): Nothing {
         val code = centralResponseFailureCode(value)

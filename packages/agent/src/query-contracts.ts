@@ -84,6 +84,8 @@ export interface QueryExecutionContext {
   signal?: AbortSignal;
   /** Host-only correlation data for logs; never serialized into model prompts or tool arguments. */
   traceContext?: AgentTraceContext;
+  /** Interactive Chat opt-in: stream raw Markdown directly instead of wrapping in an outer JSON answer envelope. */
+  streamMarkdown?: boolean;
 }
 
 /** Host-only tool and original-read authority. Captured prose cannot create these fields. */
@@ -166,6 +168,10 @@ export interface QueryHooks {
   repairRequiresToolUse?: () => boolean;
   /** Host-only observation, never serialized into model prompts or tool arguments. */
   onProgress?: (event: AgentProgress) => void;
+  /** Live streamed Markdown text chunks for interactive Chat (streamMarkdown mode). */
+  onTextDelta?: (delta: string) => void;
+  /** Emitted when a streamed interim turn resets (e.g. before tool calls or output repair). */
+  onTextReset?: () => void;
   /** Host-only detailed execution trace. The host must explicitly opt in before persisting it. */
   onTrace?: (event: AgentTraceEvent) => void;
   onUsage?: (usage: import('@mote/shared').TokenUsage) => void;

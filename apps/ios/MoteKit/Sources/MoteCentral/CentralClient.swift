@@ -322,6 +322,12 @@ public struct CentralClient: Sendable {
         return try await perform(request)
     }
 
+    func streamBytes(_ path: String) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        var request = try makeRequest("GET", path, query: [], authenticated: true)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        return try await session.bytes(for: request, delegate: RejectRedirects.shared)
+    }
+
     private func makeRequest(_ method: String, _ path: String, query: [URLQueryItem], authenticated: Bool) throws -> URLRequest {
         guard var components = URLComponents(string: serverUrl + path) else { throw CentralError.invalidEndpoint }
         if !query.isEmpty { components.queryItems = query }

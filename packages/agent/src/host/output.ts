@@ -8,6 +8,7 @@ import {copyEvidencePresentation} from '../evidence-ledger.js';
 export function hostOutputPolicy(input: QueryInput): HostOutputInput['policy'] {
   return {responseMode: input.responseMode, skill: input.skill, taskContext: input.taskContext,
     ...(input.structuredAnswer ? {structuredAnswer:input.structuredAnswer} : {}),
+    ...(input.streamMarkdown ? {streamMarkdown: true} : {}),
     ...(input.assistantDraft ? {assistantDraft: true} : {}),
     ...(input.assistantCurrentInstruction ? {assistantCurrentInstruction: true} : {}),
     ...(input.selectChatMemory ? {selectChatMemory: true} : {}),
@@ -48,6 +49,7 @@ async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId
   const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),selectChatMemory:input.policy.selectChatMemory===true,
     allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput),
     allowObjectStructuredAnswer,
+    streamMarkdown: input.policy.streamMarkdown === true && !input.policy.structuredAnswer && (input.policy.responseMode ?? (input.policy.skill ? 'other' : 'answer')) === 'answer',
     ...(extraCitationText ? {extraCitationText} : {}),
     ...(evidence.evidenceAnchors?.length ? {evidenceAnchors: evidence.evidenceAnchors} : {})});
   const result: AgentAnswer = {

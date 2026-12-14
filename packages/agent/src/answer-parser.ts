@@ -139,7 +139,100 @@ export function readAnswerEnvelope(raw: string): unknown {
   );
 }
 
-export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;evidenceAnchors?:readonly EvidenceAnchor[];extraCitationText?:string} = {}) {
+const MOTE_META_FENCE_PATTERN = /\n*```mote-meta\s*\n([\s\S]*?)\n?```\s*$/;
+
+function parseStreamedMarkdownEnvelope(raw: string): {answer: string; draft?: unknown; rememberCurrentMessage?: unknown} | undefined {
+  if (typeof raw !== 'string' || raw.length > 1_000_000) {
+    throw new AgentResponseError('The model response exceeds the answer size limit.', 'response_too_large');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new AgentResponseError('The model response must contain a non-empty answer.', 'invalid_shape');
+  }
+  // Backwards-compatible fallback: if a model or fixture still emits the classic
+  // {"answer": "...", "citationIds": [...]} envelope, delegate to the JSON parser.
+  if (trimmed.startsWith('{') || trimmed.startsWith('```json')) {
+    const clean = trimmed.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```$/, '');
+    const parsed = tryParseJson(clean);
+    if (parsed.ok && isPlainObject(parsed.value) && typeof parsed.value.answer === 'string' && Array.isArray(parsed.value.citationIds)) {
+      return undefined;
+    }
+  }
+  let body = trimmed;
+  let draft: unknown;
+  let rememberCurrentMessage: unknown;
+  const metaMatch = MOTE_META_FENCE_PATTERN.exec(body);
+  if (metaMatch) {
+    body = body.slice(0, metaMatch.index).trimEnd();
+    const parsedMeta = tryParseJson(metaMatch[1]!.trim());
+    if (!parsedMeta.ok || !isPlainObject(parsedMeta.value)) {
+      throw new AgentResponseError('The trailing mote-meta block must be one valid JSON object.', 'invalid_shape');
+    }
+    const unknownKeys = Object.keys(parsedMeta.value).filter(key => key !== 'draft' && key !== 'rememberCurrentMessage');
+    if (unknownKeys.length) {
+      throw new AgentResponseError('The trailing mote-meta block may contain only draft and rememberCurrentMessage.', 'invalid_shape');
+    }
+    draft = parsedMeta.value.draft;
+    rememberCurrentMessage = parsedMeta.value.rememberCurrentMessage;
+  }
+  if (!body.trim()) {
+    throw new AgentResponseError('The model response must contain a non-empty answer.', 'invalid_shape');
+  }
+  return {answer: body, ...(draft !== undefined ? {draft} : {}), ...(rememberCurrentMessage !== undefined ? {rememberCurrentMessage} : {})};
+}
+
+export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean;streamMarkdown?:boolean;evidenceAnchors?:readonly EvidenceAnchor[];extraCitationText?:string} = {}) {
+  if (options.streamMarkdown) {
+    const markdown = parseStreamedMarkdownEnvelope(raw);
+    if (markdown) {
+      let answerText = markdown.answer;
+      let rawAnswerBytes: number | undefined;
+      if (options.evidenceAnchors?.length) {
+        rawAnswerBytes = Buffer.byteLength(answerText);
+        const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors);
+        if (!expanded.ok) throw new AgentResponseError(expanded.feedback, 'host_validation');
+        if (expanded.changed) answerText = expanded.text;
+      }
+      const citationSource = options.extraCitationText ? `${answerText}\n${options.extraCitationText}` : answerText;
+      const ids = deriveVerifiedBareCitations(citationSource, records);
+      validateInlineCitations(answerText, ids, records.keys());
+      let draftProposal: AssistantDraftProposal | undefined;
+      if (markdown.draft !== undefined) {
+        if (!options.draft) {
+          if (markdown.draft !== null) {
+            throw new AgentResponseError('The model returned a draft when the host did not request one. Omit the draft field.', 'invalid_shape');
+          }
+        } else if (markdown.draft !== null) {
+          const parsed = assistantDraftProposalSchema.safeParse(markdown.draft);
+          if (!parsed.success || parsed.data.input && !options.currentInstruction || parsed.data.input === 'current-action' && !options.currentAction) {
+            throw new AgentResponseError('The model draft must contain a nonempty goal and only the Host-permitted current-input selection.', 'invalid_shape');
+          }
+          draftProposal = {...parsed.data, goal: parsed.data.goal.trim()};
+        }
+      }
+      return {
+        answer: answerText,
+        ...(rawAnswerBytes !== undefined ? {rawAnswerBytes} : {}),
+        citations: ids.map(id => {
+          const record = records.get(id)!;
+          const {displayObservedAt: _, ...rawMetadata} = (record.metadata ?? {}) as Record<string, unknown>;
+          const metadata = recordMetadataSchema.safeParse(rawMetadata);
+          const mediaExcerpt = metadata.success ? metadata.data.media?.sessions.map(session => [session.title, session.artist, session.album, session.appName].filter(Boolean).join(' · ')).join(' / ') : undefined;
+          return {
+            id,
+            capturedAt: record.capturedAt,
+            appName: record.appName,
+            excerpt: excerptSlice(evidenceExcerpt(record) || record.summary || mediaExcerpt || '', 600),
+            ...(typeof record.contentAt === 'string' ? {contentAt: record.contentAt} : {}),
+            ...(fileEvidenceSchema.safeParse(record.fileEvidence).success ? {fileEvidence: fileEvidenceSchema.parse(record.fileEvidence)} : {}),
+            ...(record.provenance ? {provenance: record.provenance as import('./types.js').Citation['provenance']} : {}),
+          };
+        }),
+        ...(draftProposal ? {draftProposal} : {}),
+        ...(options.selectChatMemory && markdown.rememberCurrentMessage === true ? {rememberCurrentMessage: true as const} : {}),
+      };
+    }
+  }
   const decoded=readAnswerEnvelope(raw) as {answer?:unknown;citationIds?:unknown;draft?:unknown;rememberCurrentMessage?:unknown};
   if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
     throw new AgentResponseError(

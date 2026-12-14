@@ -88,6 +88,8 @@ export interface HostToolPort {
 export type RuntimeEvent =
   | {readonly type: 'tools.ready'; readonly tools: readonly RuntimeToolIdentity[]}
   | {readonly type: 'progress'; readonly progress: AgentProgress}
+  | {readonly type: 'text.delta'; readonly delta: string}
+  | {readonly type: 'text.reset'}
   | {readonly type: 'usage'; readonly usage: TokenUsage}
   | {readonly type: 'opencode.request_usage'; readonly usage: OpenCodeRequestUsage};
 

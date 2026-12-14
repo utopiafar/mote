@@ -48,6 +48,39 @@ export function registerQueryRunRoutes(app:FastifyInstance,dependencies:QueryRun
   app.post('/api/query-runs/:id/cancel',async req=>queryRuns().cancel(z.object({id:z.string().uuid()}).parse(req.params).id));
   app.get('/api/query-runs',async()=>({items:queryRuns().list()}));
   app.get('/api/query-runs/:id',async req=>queryRuns().get(z.object({id:z.string().uuid()}).parse(req.params).id));
+  app.get('/api/query-runs/:id/stream',async(req,reply)=>{
+    const {id}=z.object({id:z.string().uuid()}).parse(req.params);
+    // Validate run existence before hijacking so 404 uses standard JSON error handling.
+    queryRuns().get(id);
+    reply.hijack();
+    const res=reply.raw;
+    res.writeHead(200,{
+      'content-type':'text/event-stream; charset=utf-8',
+      'cache-control':'no-cache, no-transform',
+      connection:'keep-alive',
+      'x-accel-buffering':'no',
+    });
+    res.flushHeaders?.();
+    let closed=false;
+    let unsubscribe=()=> {};
+    const heartbeat=setInterval(()=>{
+      if(!closed&&!res.writableEnded&&!res.destroyed)res.write(': keepalive\n\n');
+    },15_000);
+    heartbeat.unref();
+    const cleanup=()=>{
+      if(closed)return;
+      closed=true;
+      clearInterval(heartbeat);
+      unsubscribe();
+      if(!res.writableEnded&&!res.destroyed)res.end();
+    };
+    req.raw.once('close',cleanup);
+    unsubscribe=queryRuns().subscribe(id,event=>{
+      if(closed||res.writableEnded||res.destroyed)return;
+      res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      if(event.type==='done')cleanup();
+    });
+  });
   app.post('/api/query-runs',async(req,reply)=>{
     const {id,input}=z.object({id:z.string().uuid(),input:queryWithAttachmentsSchema}).strict().parse(req.body);
     if(dependencies.conversations.hasMessage(id))throw new StoreError('Run ID belongs to a conversation message',409);

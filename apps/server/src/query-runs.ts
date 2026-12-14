@@ -58,6 +58,13 @@ export type QueryRunOptions={
   interactiveConcurrency?:()=>number;
 };
 
+export type QueryRunStreamEvent=
+  | {readonly type:'snapshot';readonly status:QueryRun['status'];readonly text:string;readonly events:QueryRun['events']}
+  | {readonly type:'progress';readonly event:QueryRun['events'][number]}
+  | {readonly type:'delta';readonly delta:string}
+  | {readonly type:'reset'}
+  | {readonly type:'done';readonly run:QueryRun};
+
 type LiveRun={
   id:string;
   workId:string;
@@ -68,6 +75,7 @@ type LiveRun={
   work:QueryWork;
   evidenceIds:Set<string>;
   sourceContextDependencies:SourceContextDeclaration[];
+  streamText:string;
   attempts:number;
   waitingCode?:string;
   availableAt?:number;
@@ -77,6 +85,7 @@ type LiveRun={
 };
 
 const MAX_RETAINED_PAYLOADS=128;
+const MAX_STREAM_TEXT_CHARS=1_000_000;
 
 /** Direct in-process interactive query runner backed only by `query_runs` and AbortController. */
 export class QueryRuns {
@@ -86,6 +95,7 @@ export class QueryRuns {
   private errors=new Map<string,unknown>();
   private foreground=new Set<string>();
   private waiters=new Map<string,Set<()=>void>>();
+  private subscribers=new Map<string,Set<(event:QueryRunStreamEvent)=>void>>();
   private runningSlots=0;
   private slotQueue:Array<{signal:AbortSignal;resolve:()=>void;reject:(error:unknown)=>void}>=[];
   private stopped=false;
@@ -242,6 +252,50 @@ export class QueryRuns {
     }
   }
 
+  private emitStream(id:string,event:QueryRunStreamEvent){
+    const listeners=this.subscribers.get(id);
+    if(!listeners?.size)return;
+    for(const listener of [...listeners]){
+      try{listener(event);}catch{/* Subscriber errors never break runs. */}
+    }
+    if(event.type==='done')this.subscribers.delete(id);
+  }
+
+  private emitTextDelta(id:string,delta:string){
+    const live=this.active.get(id);
+    if(!live||live.cancelled||!delta)return;
+    if(live.streamText.length<MAX_STREAM_TEXT_CHARS){
+      live.streamText+=delta.slice(0,MAX_STREAM_TEXT_CHARS-live.streamText.length);
+    }
+    this.emitStream(id,{type:'delta',delta});
+  }
+
+  private emitTextReset(id:string){
+    const live=this.active.get(id);
+    if(!live||live.cancelled)return;
+    live.streamText='';
+    this.emitStream(id,{type:'reset'});
+  }
+
+  subscribe(id:string,listener:(event:QueryRunStreamEvent)=>void):()=>void{
+    const current=this.get(id);
+    if(current.status!=='running'){
+      try{listener({type:'done',run:current});}catch{/* ignore */}
+      return()=>{};
+    }
+    let listeners=this.subscribers.get(id);
+    if(!listeners){listeners=new Set();this.subscribers.set(id,listeners);}
+    listeners.add(listener);
+    const live=this.active.get(id);
+    try{listener({type:'snapshot',status:current.status,text:live?.streamText??'',events:current.events});}catch{/* ignore */}
+    return()=>{
+      const group=this.subscribers.get(id);
+      if(!group)return;
+      group.delete(listener);
+      if(!group.size)this.subscribers.delete(id);
+    };
+  }
+
   private observe(id:string,event:AgentProgress){
     if(!this.exists(id))return;
     const run=this.raw(id);
@@ -249,9 +303,14 @@ export class QueryRuns {
     const next:AgentProgress&{at:string}={stage:event.stage,at:new Date().toISOString(),...(event.tool?{tool:event.tool.slice(0,80)}:{}),...(event.phase?{phase:event.phase}:{}),...(Number.isSafeInteger(event.step)?{step:event.step}:{}),...(Number.isSafeInteger(event.count)?{count:event.count}:{})};
     run.events.push(next);run.events=run.events.slice(-120);run.updatedAt=next.at;
     this.save(run);
+    this.emitStream(id,{type:'progress',event:next});
   }
 
   private notify(id:string){
+    if(this.subscribers.has(id)&&this.exists(id)){
+      const run=this.get(id);
+      if(run.status!=='running')this.emitStream(id,{type:'done',run});
+    }
     const listeners=this.waiters.get(id);
     if(!listeners)return;
     this.waiters.delete(id);
@@ -318,7 +377,7 @@ export class QueryRuns {
     const live:LiveRun={
       id,workId:'query:'+id,operationId:'query:'+id,token:randomUUID(),controller,payload:saved,work,
       evidenceIds:new Set([...(request.evidenceIds??[]),...(request.anchorEvidenceIds??[])]),
-      sourceContextDependencies:[],attempts:0,cancelled:false,task:Promise.resolve(),
+      sourceContextDependencies:[],streamText:'',attempts:0,cancelled:false,task:Promise.resolve(),
     };
     this.active.set(id,live);
     this.savePayload(live.workId,saved);
@@ -359,6 +418,8 @@ export class QueryRuns {
           const result=await withExecutionCancellation(signal,()=>this.callbacks.query({
             ...prepared,signal,
             onProgress:event=>this.observe(id,event),
+            onTextDelta:delta=>{this.emitTextDelta(id,delta);prepared.onTextDelta?.(delta);},
+            onTextReset:()=>{this.emitTextReset(id);prepared.onTextReset?.();},
             onEvidence:records=>{this.recordEvidence(live.workId,records.map(record=>record.id));prepared.onEvidence?.(records);},
             onSourceContextDependencies:pins=>{this.recordSourceContextDependencies(live.workId,pins);prepared.onSourceContextDependencies?.(pins);},
           }));
@@ -572,6 +633,10 @@ export class QueryRuns {
     this.unsubscribeInvalidation?.();this.unsubscribeInvalidation=undefined;
     for(const live of this.active.values())live.controller.abort(new StoreError('Query runs closed',503));
     await Promise.allSettled([...this.active.values()].map(live=>live.task));
+    for(const id of [...this.subscribers.keys()]){
+      if(this.exists(id))this.emitStream(id,{type:'done',run:this.get(id)});
+    }
+    this.subscribers.clear();
     for(const id of [...this.waiters.keys()])this.notify(id);
   }
 

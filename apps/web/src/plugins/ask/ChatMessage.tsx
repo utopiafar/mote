@@ -159,10 +159,11 @@ function startsGroup(turn: ChatTurn, previous?: ChatTurn) {
 }
 
 export function ChatMessage({api, turn, previous, conversationId, pending, turns, highlighted, cancelling, canRetry, footerTaskIds,
-  onCancel, onRetry, onOpen, openReference, renderAnswer}: {
+  streamText, onCancel, onRetry, onOpen, openReference, renderAnswer}: {
   api: Api; turn: ChatTurn; previous?: ChatTurn; conversationId: string; pending: ChatTurn[];
   turns: ChatTurn[]; highlighted: boolean; cancelling: boolean; canRetry: boolean; onCancel: () => void; onRetry: () => void;
   footerTaskIds?: ReadonlySet<string>;
+  streamText?: string;
   onOpen: (ref: string) => void; openReference: (ref: string) => void;
   renderAnswer: (answer: Answer, open: (ref: string) => void) => ReactNode;
 }) {
@@ -195,7 +196,10 @@ export function ChatMessage({api, turn, previous, conversationId, pending, turns
       </div>}
     </div>
     {hiddenAnswer(turn) ? <p className="chat-message-status" role="status" data-message-kind="stale">{moteText('已失效')}</p>
-      : showProgress ? <ProgressRow api={api} runId={turn.runId} state={status} cancelling={cancelling} onCancel={onCancel}/>
+      : showProgress ? <div className="chat-response chat-streaming" data-streaming={streamText ? 'true' : undefined}>
+        {streamText && <div className="chat-answer">{renderAnswer({answer: streamText, citations: [], trace: [], runId: turn.runId ?? turn.id}, openCitation)}</div>}
+        <ProgressRow api={api} runId={turn.runId} state={status} cancelling={cancelling} onCancel={onCancel}/>
+      </div>
       : inFlight && !turn.taskSteering ? <div className="chat-message-status" role="status">
         <span>{turn.supplementTaskId ? moteText('已收到') : messageStateLabel(status)}</span>
         <button className="text-button" aria-label={moteText('停止这条回答')} disabled={cancelling} onClick={onCancel}>{moteText('停止')}</button>

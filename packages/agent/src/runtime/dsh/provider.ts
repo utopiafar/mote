@@ -147,6 +147,16 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
             try { host.syncContextHeadroom?.(active, remainingTokens); } catch { /* settled attempt */ }
           }
         },
+        onTextDelta: delta => {
+          if (active && delta) {
+            try { host.emit({type: 'text.delta', delta}, active); } catch { /* settled attempt */ }
+          }
+        },
+        onTextReset: () => {
+          if (active) {
+            try { host.emit({type: 'text.reset'}, active); } catch { /* settled attempt */ }
+          }
+        },
         onOpenCodeUsage: adapter.provider === OPENCODE_GO_PROVIDER.id
           ? usage => { if (active) host.emit({type: 'opencode.request_usage', usage}, active); }
           : undefined,
