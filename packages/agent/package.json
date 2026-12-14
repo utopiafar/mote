@@ -28,7 +28,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -b --stopBuildOnErrors && cp src/runtime/cli/mcp-stdio-relay.mjs dist/runtime/cli/mcp-stdio-relay.mjs",
+    "build": "tsc -b --stopBuildOnErrors",
     "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors"
   },
@@ -39,7 +39,7 @@
     "eventsource-parser": "3.1.1"
   },
   "devDependencies": {
-    "@types/node": "^22.18.0",
+    "@types/node": "^24.0.0",
     "typescript": "^5.9.2"
   }
 }

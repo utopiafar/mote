@@ -16,7 +16,7 @@
     "start": "npm run start -w @mote/server",
     "desktop": "npm run start -w @mote/desktop",
     "check:i18n": "node scripts/check-i18n.mjs",
-    "check:local": "npm run check:i18n && npm run build:libs && npm run typecheck && npm test",
+    "check:local": "npm run check:i18n && npm run build:central && npm run typecheck && npm test",
     "check:affected": "node scripts/release/check-affected.mjs",
     "typecheck": "tsc -b --stopBuildOnErrors",
     "test": "npm run test --workspaces --if-present && node --test scripts/release/*.test.mjs scripts/media-workers.test.mjs scripts/security-tests.mjs ops/reset-mvp-vault.test.mjs scripts/check-i18n.test.mjs scripts/media-worker-health.test.mjs && node --import tsx --test scripts/client.test.ts && node scripts/test-central-runner.mjs",

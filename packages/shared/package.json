@@ -7,7 +7,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
-      "require": "./dist/index.js"
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./actions": {
       "types": "./dist/actions.d.ts",
@@ -17,7 +18,9 @@
     },
     "./environment": {
       "types": "./dist/environment.d.ts",
-      "import": "./dist/environment.js"
+      "import": "./dist/environment.js",
+      "require": "./dist/environment.js",
+      "default": "./dist/environment.js"
     },
     "./connection": {
       "types": "./dist/connection.d.ts",
@@ -82,12 +85,14 @@
     "./storage-statistics": {
       "types": "./dist/storage-statistics.d.ts",
       "import": "./dist/storage-statistics.js",
-      "require": "./dist/storage-statistics.js"
+      "require": "./dist/storage-statistics.js",
+      "default": "./dist/storage-statistics.js"
     },
     "./state-series": {
       "types": "./dist/state-series.d.ts",
       "import": "./dist/state-series.js",
-      "require": "./dist/state-series.js"
+      "require": "./dist/state-series.js",
+      "default": "./dist/state-series.js"
     },
     "./climate-map": {
       "types": "./dist/climate-map.d.ts",
@@ -157,7 +162,9 @@
     },
     "./config-file": {
       "types": "./dist/config-file.d.ts",
-      "import": "./dist/config-file.js"
+      "import": "./dist/config-file.js",
+      "require": "./dist/config-file.js",
+      "default": "./dist/config-file.js"
     },
     "./i18n-all": {
       "types": "./dist/i18n-all.d.ts",
@@ -180,21 +187,25 @@
     "./i18n/web-en": {
       "types": "./i18n/catalog.d.mts",
       "import": "./i18n/web-en.mjs",
+      "require": "./i18n/web-en.mjs",
       "default": "./i18n/web-en.mjs"
     },
     "./i18n/desktop": {
       "types": "./i18n/catalogs.d.mts",
       "import": "./i18n/desktop.mjs",
+      "require": "./i18n/desktop.mjs",
       "default": "./i18n/desktop.mjs"
     },
     "./i18n/server": {
       "types": "./i18n/catalogs.d.mts",
       "import": "./i18n/server.mjs",
+      "require": "./i18n/server.mjs",
       "default": "./i18n/server.mjs"
     },
     "./i18n/all": {
       "types": "./i18n/catalogs.d.mts",
       "import": "./i18n/all.mjs",
+      "require": "./i18n/all.mjs",
       "default": "./i18n/all.mjs"
     },
     "./plugin-i18n": {
@@ -214,6 +225,9 @@
     "*": {
       "actions": [
         "dist/actions.d.ts"
+      ],
+      "environment": [
+        "dist/environment.d.ts"
       ],
       "feedback": [
         "dist/feedback.d.ts"
@@ -239,6 +253,9 @@
       "capture-sessions": [
         "dist/capture-sessions.d.ts"
       ],
+      "capture-policy": [
+        "dist/capture-policy.d.ts"
+      ],
       "i18n": [
         "dist/i18n.d.ts"
       ],
@@ -247,6 +264,18 @@
       ],
       "state-series": [
         "dist/state-series.d.ts"
+      ],
+      "climate-map": [
+        "dist/climate-map.d.ts"
+      ],
+      "browsing-footprint": [
+        "dist/browsing-footprint.d.ts"
+      ],
+      "spending-ledger": [
+        "dist/spending-ledger.d.ts"
+      ],
+      "time-allocation": [
+        "dist/time-allocation.d.ts"
       ],
       "execution": [
         "dist/execution.d.ts"
@@ -305,6 +334,7 @@
   "scripts": {
     "build": "tsc -b --stopBuildOnErrors",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors",
+    "pretest": "npm run build",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

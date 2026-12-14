@@ -17,7 +17,8 @@ try{
   }else if(mode==='adhoc'){config.mac.identity='-';config.mac.notarize=false;process.env.CSC_IDENTITY_AUTO_DISCOVERY='false';delete process.env.CSC_LINK;delete process.env.CSC_KEY_PASSWORD;}
   else throw Error('Unsupported Mac signing mode');
   writeFileSync(join(temp,'builder.json'),JSON.stringify(config));
-  execFileSync('npm',['run','build','-w','@mote/desktop'],{stdio:'inherit'});
+  execFileSync('npm',['run','clean','-w','@mote/desktop'],{stdio:'inherit'});
+  execFileSync('npm',['run','build','-w','@mote/desktop'],{stdio:'inherit',env:{...process.env,MOTE_FORCE_NATIVE:'1'}});
   execFileSync(resolve('node_modules/.bin/electron-builder'),['--dir','--config',join(temp,'builder.json'),'--'+process.arch],{cwd:resolve('apps/desktop'),stdio:'inherit',env:process.env});
   const app=resolve(`apps/desktop/${development?'release-dev':'release'}/${process.arch==='arm64'?'mac-arm64':'mac'}/${config.productName}.app`);
   execFileSync('codesign',['--verify','--deep','--strict',app],{stdio:'pipe'});
