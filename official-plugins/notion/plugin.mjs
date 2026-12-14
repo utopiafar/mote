@@ -812,4 +812,11 @@ const connector = {
   },
 };
 
-export {connector, connector as default};
+export const name = 'mote.official.notion';
+export const inject = ['moteConnectors'];
+export function apply(ctx) {
+  ctx.moteConnectors.register(connector);
+}
+
+export {connector};
+export default {name, inject, apply};

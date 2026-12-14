@@ -10,7 +10,7 @@ import {registerVoiceprintRoutes} from './voiceprints.js';
 import {registerRefinementRoutes} from './transcript-refinement.js';
 import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
 import {queryModelBudget} from './query-model-budget.js';
-import {codexContextCapacity} from '@mote/agent';
+import {codexContextCapacity,moteAgentPlugin} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
 import {AssistantOnboarding} from './assistant-onboarding.js';
 import {AssistantCommitments} from './assistant-commitments.js';
@@ -233,6 +233,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
   resources.defer(()=>backend.dispose());
   await backend;
+  await backendContext.plugin(moteAgentPlugin);
   const {sourcePipelines,sources,sourceControl,sourceIdentity,c10Authorization,capturePort,captureC04,filesPlatform,files,fileEvidence,fileRawReader,captureIntake,ingress,notesSource,modelAuthorizationHost,filesPlayback}=await assembleSources({foundation,routes,store,materials,materialMemoryWork,executionPlatform,authorizationPlatform,diagnostics,resources});
   const {mediaAssets,mediaPreparation,media}=await assembleMedia({bootstrap:facts,store,configService,resources,backgroundWorker:dependencies?.backgroundWorker,prepareMediaRuntime:dependencies?.prepareMediaRuntime});
   const admittedUsage=(...args:Parameters<UsageLedger['start']>)=>{
@@ -289,8 +290,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   pluginCenter.outboundHost=new OutboundExportHost({store,materials,repoRoot:repositoryRoot,dataDir:facts.dataDir,
     sourceKind:sourceId=>{try{return sources.getSource(sourceId).kind;}catch{return undefined;}}});
   pluginCenter.resumeOutboundInstances();
-  const cliRuntimeHost=new CliRuntimeHost();
+  const cliRuntimeHost=new CliRuntimeHost(backendContext);
   pluginCenter.cliRuntimeHost=cliRuntimeHost;
+  pluginCenter.agentContext=backendContext;
   await pluginCenter.resumeCliRuntimeInstances();
   resources.beforeClose(()=>pluginControlHandle.close('shutdown'));
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
@@ -378,7 +380,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const reader:ContextReader=baseReader;
   const {agent,factory,codex}=await assembleAgent({
-    bootstrap:facts,resources,diagnostics,routes,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
+    agentContext:backendContext,bootstrap:facts,resources,diagnostics,routes,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
     createModelAgent:dependencies?.createModelAgent,authorization:modelAuthorization,admission:providerAdmission,
     runModelFor,authorizeModelRequest,assertPurpose:assertModelPurpose,assertEvidence:assertModelEvidence,assertEvidenceAsync:assertModelEvidenceAsync,pinEvidence:pinProcessingEvidence,
     agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,providerAdmission,
@@ -671,7 +673,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
-  const {imports,importServices}=assembleImports({store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
+  const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
   const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,

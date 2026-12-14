@@ -567,4 +567,10 @@ export const cliRuntimeDriver = Object.freeze({
   },
 });
 
-export default cliRuntimeDriver;
+export const name = 'mote.official.qoder-cli';
+export const inject = ['moteAgent'];
+export function apply(ctx) {
+  ctx.moteAgent.registerCliDriver(cliRuntimeDriver);
+}
+
+export default {name, inject, apply};
