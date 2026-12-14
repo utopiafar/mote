@@ -55,3 +55,26 @@ test('4097 originals with a reviewer draft remain readable through the full cata
  const outside=await fetch(bridge.url+'/context_evidence',{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify({id:randomUUID(),offset:0,length:1})});assert.equal(outside.status,400);
  assert.equal(bridge.seedEvidence.length,257);assert.equal(input.taskContext.memoryWork.authorizedMembers.length,4097);assert.equal(input.taskContext.memoryWork.authorizedMembers[0].fingerprint,members[0].fingerprint);
 });
+
+test('small batches (<3 records/members) flatten metadata inline while preserving member_N coverage round-trips',()=>{
+ const context={version:1,ownerRelation:'owner',basis:'owner_material'};
+ const recs=Array.from({length:2},(_,i)=>({id:randomUUID(),capturedAt:'2026-10-01T10:00:00Z',appName:'Generated',ocrText:'Note '+i,evidenceFingerprint:key('fp-'+i),attributionContext:context,provenance:{sourceId:'s1',uri:'u:'+i}}));
+ const seed=compactSeedEvidence(recs);
+ assert.equal(seed.contexts,undefined);
+ assert.equal(seed.records.length,2);
+ assert.equal(seed.records[0].commonContextRef,undefined);
+ assert.equal(seed.records[0].evidenceFingerprint,undefined);
+ assert.deepEqual(seed.records[0].attributionContext,context);
+
+ const m0={key:key('m0'),id:recs[0].id,offset:0,length:6,fingerprint:key('mfp0'),materialRef:'material:m@v',sourceId:'s1',contextTime:'2026-10-01T10:00:00Z',attributionContext:context,state:'pending',memoryIds:[]};
+ const task={turns:[],memoryWork:{members:[m0],contextMembers:[],authorizedMembers:[],history:[],instruction:'Evaluate'}};
+ const wire=compactMemoryTaskContext(task),work=wire.memoryWork;
+ assert.equal(work.contextEncoding,'memory-context@flat');
+ assert.equal(work.commonContexts,undefined);
+ assert.equal(work.attributionContexts,undefined);
+ assert.equal(work.members[0].key,'member_0');
+ assert.equal(work.members[0].fingerprint,undefined);
+ assert.deepEqual(work.members[0].attributionContext,context);
+ const restored=JSON.parse(restoreMemoryCoverageKeys(JSON.stringify({coverage:[{key:'member_0',state:'checked'}]}),task));
+ assert.equal(restored.coverage[0].key,m0.key);
+});

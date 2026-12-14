@@ -118,7 +118,7 @@ test('discarded staged reads do not leak private evidence layers through close',
 });
 
 test('discarded capability discovery cannot authorize a later execute',async()=>{
-  const bridge=await startBridge({...reader,mediaActivity:async()=>({observations:1})},{question:'Generated staged capability',deviceId:'selected'},12);
+  const bridge=await startBridge({...reader,mediaActivity:async()=>({observations:1})},{question:'Generated staged capability',deviceId:'selected',hostContextToolMode:'catalog'},12);
   try{
     const discovery=await bridge.prepareDelivery('capability_discover',{name:'media_activity'},signal());
     discovery.discard();

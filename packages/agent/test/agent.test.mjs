@@ -8,6 +8,7 @@ import {
 } from "../dist/index.js";
 import { startBridge, TOOL_NAMES } from "../dist/bridge.js";
 import {taskTools} from '../dist/task-context.js';
+import {pinContextTools,releaseContextTools} from '../dist/tool-contributions.js';
 import {writeMessagesResponse} from '../../../scripts/fixtures/messages-provider.ts';
 
 const record = {
@@ -136,9 +137,11 @@ test("bridge authentication, bounded scope, evidence discovery and field project
       400,
     );
     assert.equal(readiness.length,0);
-    assert.equal((await request("_ready", { tools: [...taskTools({question:'Generated'}),"skill"] })).status, 200);
+    const pinned=pinContextTools({question:'Generated'},reader);
+    const expectedTools=taskTools(pinned);releaseContextTools(pinned);
+    assert.equal((await request("_ready", { tools: [...expectedTools,"skill"] })).status, 200);
     assert.equal(readiness.length,1);
-    assert.deepEqual({...readiness[0],at:undefined},{at:undefined,type:'bridge.ready',stage:'starting',status:'succeeded',payload:{tools:taskTools({question:'Generated'}).length+1}});
+    assert.deepEqual({...readiness[0],at:undefined},{at:undefined,type:'bridge.ready',stage:'starting',status:'succeeded',payload:{tools:expectedTools.length+1}});
     const response = await request("search_context", {
       query: "orbital observatory",
       after: "2020-01-01T00:00:00Z",
@@ -222,7 +225,8 @@ test(
         assert.equal(body.output_config.effort, "high");
         assert.equal(body.dsh_session_log,undefined);
         const exposed = body.tools.map((tool) => tool.name).sort();
-        assert.deepEqual(exposed, [...taskTools({question:'Generated'}),"skill"].sort());
+        const pinned=pinContextTools({question:'Generated'},reader),expected=[...taskTools(pinned),"skill"].sort();releaseContextTools(pinned);
+        assert.deepEqual(exposed, expected);
         assert.ok(!JSON.stringify(body.system??[]).includes(record.ocrText),'Captured evidence never becomes the trusted system prompt');
       }
       const toolMessages = requests[2].messages.filter(
@@ -332,7 +336,7 @@ test('real Harness discovers a special capability and repairs invalid JSON argum
   writeMessagesResponse(res,{stage,tool,text:JSON.stringify({answer:'Generated playback measurement is provider-reported, not proof of listening.',citationIds:[]})});
  });
  await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
- const agent=createAgent({reader:{...reader,mediaActivity:async args=>{reads++;assert.equal(args.screenLocked,true);return {observations:1};}},baseUrl:`http://127.0.0.1:${fixture.address().port}/v1`,apiKey:'generated-key',model:'fixture',agentTimeoutMs:60000});
+ const agent=createAgent({reader:{...reader,mediaActivity:async args=>{reads++;assert.equal(args.screenLocked,true);return {observations:1};}},baseUrl:`http://127.0.0.1:${fixture.address().port}/v1`,apiKey:'generated-key',model:'fixture',contextToolMode:'catalog',agentTimeoutMs:60000});
  try{const answer=await agent.query({question:'Generated media measurement'});assert.equal(reads,1);assert.equal(requests.length,4);assert.deepEqual(answer.trace.map(row=>row.tool),['capability_discover','media_activity']);assert.deepEqual(answer.citations,[]);assert.ok(JSON.stringify(requests[2].messages).includes('invalid_tool_arguments'));assert.ok(requests[0].tools.some(t=>t.name==='read_image'));assert.ok(!requests[0].tools.some(t=>t.name==='media_activity'));}
  finally{await agent.close();fixture.closeAllConnections();await new Promise(resolve=>fixture.close(resolve));}
 });
