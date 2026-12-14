@@ -10,7 +10,7 @@ import {releasedMemoryOriginal} from '../memory-original-retention.js';
 
 export const memoryDeletionSchema=z.object({id:z.string().uuid(),memoryId:z.string().uuid(),title:z.string(),statement:z.string(),uncertainty:z.string(),deletedAt:z.string().datetime({offset:true}),originKeys:z.array(z.string().regex(/^(bytes|event|source):[a-f0-9]{64}$/)).min(1).max(60000),lineageKeys:z.array(z.string().regex(/^source:[a-f0-9]{64}$/)).max(20000),originalTexts:z.array(z.string().max(12000)).max(100),dependencies:z.array(z.string().uuid()).min(1).max(20000),derivationSourceIds:z.array(sourceIdSchema).max(40000),sourceLineageComplete:z.boolean()}).strict();
 type Rejection=z.infer<typeof memoryDeletionSchema>;
-type Candidate={title:string;statement:string;uncertainty:string;evidenceIds:string[];evidence?:{id:string;quote?:string;image?:{originalSha256:string;viewId:string}}[]};
+type Candidate={title:string;statement:string;uncertainty:string;evidenceIds?:string[];evidence?:{id:string;quote?:string;image?:{originalSha256:string;viewId:string}}[]};
 /** Canonical original reads stay a host port; the ledger never reaches through
  * a domain feature bag or constructs its own storage reader. */
 export interface MemoryDeletionRecordPort {read(ids:readonly string[]):CaptureRecord[];}
@@ -192,22 +192,37 @@ export class MemoryDeletions {
     const snapshot=this.snapshot(),value=JSON.parse(result.answer) as {memories:Candidate[];citationIds?:string[]};
     if(!value.memories.length)return result;
     const rejections=this.store.db.prepare('SELECT json FROM memory_deletions ORDER BY id').all().map(row=>JSON.parse(String(row.json)) as Rejection);
+    const candidateEvidenceIds=(candidate:Candidate)=>Array.isArray(candidate.evidenceIds)&&candidate.evidenceIds.length
+      ?candidate.evidenceIds
+      :[...new Set((candidate.evidence??[]).map(item=>item.id).filter((id):id is string=>typeof id==='string'&&id.length>0))];
     const kept:Candidate[]=[];
     for(const candidate of value.memories){
       let rejected=false;
-      const keys=new Map(candidate.evidenceIds.map(id=>[id,this.keys(id)])),lineage=new Map(candidate.evidenceIds.map(id=>[id,this.lineage(id)]));
+      const evidenceIds=candidateEvidenceIds(candidate);
+      const keys=new Map(evidenceIds.map(id=>[id,this.keys(id)])),lineage=new Map(evidenceIds.map(id=>[id,this.lineage(id)]));
       for(const deletion of rejections){
         input.signal?.throwIfAborted();
-        if(!candidate.evidenceIds.some(id=>keys.get(id)!.some(key=>deletion.originKeys.includes(key))||lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key))))continue;
-        const newEvidenceIds=candidate.evidenceIds.filter(id=>{const values=keys.get(id)!;if(!values.length||values.some(key=>deletion.originKeys.includes(key)))return false;if(!lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key)))return true;const oldTexts=[...deletion.originalTexts,...this.read(deletion.dependencies).map(r=>r.ocrText)];return candidate.evidence?.some(e=>e.id===id&&typeof e.quote==='string'&&!oldTexts.some(text=>text.includes(e.quote!)))??false;});
+        if(!evidenceIds.some(id=>keys.get(id)!.some(key=>deletion.originKeys.includes(key))||lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key))))continue;
+        const newEvidenceIds=evidenceIds.filter(id=>{const values=keys.get(id)!;if(!values.length||values.some(key=>deletion.originKeys.includes(key)))return false;if(!lineage.get(id)!.some(key=>deletion.lineageKeys.includes(key)))return true;const oldTexts=[...deletion.originalTexts,...this.read(deletion.dependencies).map(r=>r.ocrText)];return candidate.evidence?.some(e=>e.id===id&&typeof e.quote==='string'&&!oldTexts.some(text=>text.includes(e.quote!)))??false;});
         if(!newEvidenceIds.length){rejected=true;break;}
       }
       if(!rejected)kept.push(candidate);
     }
     if(this.snapshot()!==snapshot)throw new StoreError('Memory deletion policy changed during review',409);
-    const coverage=(value as typeof value&{coverage?:{state:string;candidateIndexes:number[]}[]}).coverage;
+    const coverage=(value as typeof value&{coverage?:{key?:string;state:string;candidateIndexes?:number[]}[]}).coverage;
+    const members=(input.taskContext?.memoryWork as {members?:{key:string;id:string}[]}|undefined)?.members;
+    const memberIdByKey=new Map((members??[]).map(member=>[member.key,member.id]));
     const indexes=new Map(kept.map((candidate,index)=>[candidate,index]));
-    const mapped=coverage?.map(row=>{const candidateIndexes=row.candidateIndexes.flatMap(index=>{const mapped=indexes.get(value.memories[index]);return mapped===undefined?[]:[mapped];});return {...row,candidateIndexes,state:row.state==='checked'&&!candidateIndexes.length?'no_candidates':row.state};});
+    const mapped=coverage?.map(row=>{
+      if(!Array.isArray(row.candidateIndexes)){
+        if(row.state!=='checked'||kept.length===value.memories.length)return row;
+        const memberId=typeof row.key==='string'?memberIdByKey.get(row.key):undefined;
+        const stillSupported=memberId?kept.some(candidate=>candidateEvidenceIds(candidate).includes(memberId)):kept.length>0;
+        return {...row,state:stillSupported?row.state:'no_candidates'};
+      }
+      const candidateIndexes=row.candidateIndexes.flatMap(index=>{const mapped=indexes.get(value.memories[index]);return mapped===undefined?[]:[mapped];});
+      return {...row,candidateIndexes,state:row.state==='checked'&&!candidateIndexes.length?'no_candidates':row.state};
+    });
     return {...result,answer:JSON.stringify({...value,memories:kept,...(mapped?{coverage:mapped}:{})})};
   }
 }
