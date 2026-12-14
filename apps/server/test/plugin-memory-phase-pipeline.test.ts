@@ -152,3 +152,51 @@ test('defaultReviewMode=direct publishes host-validated extraction via direct-ex
   assert.equal(resolved.review,null);
   assert.equal(resolved.binding.review,null);
 });
+
+test('MemoryDeletions.review handles Host-derived omitted evidenceIds and omitted coverage.candidateIndexes',async t=>{
+  const {store,sources,record}=await source(t),memories=new MemoryStore(store),engine=new ExecutionEngine(store);
+  t.after(()=>engine.close());
+  const secondReceipt=await sources.upsert('generated',{externalId:'two',revision:'1',observedAt:'2026-10-02T00:00:00Z',title:'Second',kind:'file',layer:'original',text:'Second generated original for derived evidenceIds.'});
+  const second=store.evidence([secondReceipt.id])[0]!;
+  const makeDerivedAnswer=(input:QueryInput)=>{
+    const members=(input.taskContext?.memoryWork as {members?:{key:string;id:string}[]}|undefined)?.members??[];
+    const rows=members.map(m=>({key:m.key,state:'checked'}));
+    const list=members.map(m=>{
+      const rec=m.id===record.id?record:second;
+      const quote=rec.ocrText.slice(0,24);
+      return {title:`Derived ${rec.id.slice(0,6)}`,statement:`Derived statement [${rec.id}]`,uncertainty:'Fixture only',admission:{layer:'memory',reason:'Derived test',scope:'Fixture',attribution:'user'},evidence:[{id:rec.id,quote}]};
+    });
+    return {
+      answer:JSON.stringify({memories:list,coverage:rows}),
+      citations:members.map(m=>{const rec=m.id===record.id?record:second;return {id:rec.id,capturedAt:rec.capturedAt,appName:'Generated',excerpt:rec.ocrText.slice(0,24)};}),
+      trace:[],runId:`derived-${randomUUID()}`,
+    };
+  };
+  const directOptions:MemoryPhasePipelineOptions={store,memories,executor:engine,models:{configuration:()=>config,model:()=>config.model,configured:()=>true},phases:{defaultReviewMode:'direct',query:async input=>makeDerivedAnswer(input)}};
+  const platform=createMemoryPhasePipeline({
+    pipeline:directOptions,
+    review:{query:async()=>{throw Error('Direct mode must not call independent review');},deletions:memories.deletions},
+  });
+  t.after(()=>platform.close());
+  platform.prepare();platform.start();
+
+  // First run: omitted evidenceIds and omitted candidateIndexes publish cleanly with 0 deletions.
+  const firstJob=await platform.pipeline.run(platform.pipeline.create({evidenceIds:[record.id,second.id]}).id);
+  assert.equal(firstJob.status,'completed',JSON.stringify(firstJob));
+  assert.equal(firstJob.memoryIds.length,2);
+
+  // Delete the first record's memory to create a tombstone, then re-evaluate both records.
+  const firstMemory=firstJob.memoryIds.map(id=>memories.get(id)).find(m=>m.evidenceIds.includes(record.id))!;
+  memories.delete(firstMemory.id);
+  const workMembers=[
+    {key:'k1',id:record.id,offset:0,length:record.ocrText.length},
+    {key:'k2',id:second.id,offset:0,length:second.ocrText.length},
+  ];
+  const fakeInput={question:'test',taskContext:{memoryWork:{members:workMembers}}} as QueryInput;
+  const reviewed=await memories.deletions.review(fakeInput,makeDerivedAnswer(fakeInput));
+  const parsed=JSON.parse(reviewed.answer) as {memories:{evidence:{id:string}[]}[];coverage:{key:string;state:string}[]};
+  assert.equal(parsed.memories.length,1,'tombstoned record candidate is rejected using derived evidence[*].id');
+  assert.equal(parsed.memories[0]!.evidence[0]!.id,second.id);
+  assert.equal(parsed.coverage.find(r=>r.key==='k1')?.state,'no_candidates','rejected member flips to no_candidates when candidateIndexes was omitted');
+  assert.equal(parsed.coverage.find(r=>r.key==='k2')?.state,'checked','surviving member stays checked');
+});
