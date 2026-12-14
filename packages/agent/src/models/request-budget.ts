@@ -69,8 +69,15 @@ function historySlots(value:unknown, slots:Slot[]=[], withinUser=false):Slot[]{
  * must decide their disclosure and citation receipts before sending them. */
 export function createRequestBudget(window:number,output:number,protocol?:ModelProtocol){
   const delivered=new Set<string>();
-  const measure=(body:unknown)=>estimateHttpRequestTokens(body,protocol)+output;
+  const measureInput=(body:unknown)=>estimateHttpRequestTokens(body,protocol);
+  const measure=(body:unknown)=>measureInput(body)+output;
   const remember=(body:unknown)=>{for(const slot of resultSlots(body))delivered.add(fingerprint(slot.get()));};
+  const isAlreadyOmitted=(value:unknown)=>
+    value===omission||(Boolean(value&&typeof value==='object'&&!Array.isArray(value)&&(value as Record<string,unknown>).budgetCoverage===omission));
+  const omitSlot=(slot:Slot,old:unknown)=>{
+    // Google expects an object for function responses, other protocols accept text.
+    slot.set(old&&typeof old==='object'&&!Array.isArray(old)?{budgetCoverage:omission}:omission);
+  };
   const fit=(body:Record<string,unknown>,target=window):boolean=>{
     if(measure(body)<=target)return true;
     for(const slot of historySlots(body)){
@@ -85,12 +92,28 @@ export function createRequestBudget(window:number,output:number,protocol?:ModelP
     for(const slot of resultSlots(body)){
       if(measure(body)<=target)break;
       const old=slot.get();
-      const alreadyOmitted=old===omission||(Boolean(old&&typeof old==='object'&&!Array.isArray(old)&&(old as Record<string,unknown>).budgetCoverage===omission));
-      if(alreadyOmitted||!delivered.has(fingerprint(old)))continue;
-      // Google expects an object for function responses, other protocols accept text.
-      slot.set(old&&typeof old==='object'&&!Array.isArray(old)?{budgetCoverage:omission}:omission);
+      if(isAlreadyOmitted(old)||!delivered.has(fingerprint(old)))continue;
+      omitSlot(slot,old);
     }
     return measure(body)<=target;
   };
-  return {measure,remember,fit};
+  /** Proactively compact oldest already-delivered bulky tool results in-place
+   * inside conversation messages until estimated input tokens drop to targetInputTokens.
+   * Never mutates unsent tool results or small outputs below minChars. */
+  const compactDelivered=(messages:unknown[],baseOverheadTokens:number,targetInputTokens:number,calibrationFactor=1,minChars=4000):number=>{
+    let compacted=0;
+    const currentInput=()=>Math.round((baseOverheadTokens+measureInput(messages))*calibrationFactor);
+    if(currentInput()<=targetInputTokens)return 0;
+    for(const slot of resultSlots(messages)){
+      if(currentInput()<=targetInputTokens)break;
+      const old=slot.get();
+      if(isAlreadyOmitted(old)||!delivered.has(fingerprint(old)))continue;
+      const serialized=typeof old==='string'?old:JSON.stringify(old);
+      if(serialized.length<=minChars)continue;
+      omitSlot(slot,old);
+      compacted++;
+    }
+    return compacted;
+  };
+  return {measure,measureInput,remember,fit,compactDelivered};
 }

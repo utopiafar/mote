@@ -229,11 +229,13 @@ async function executeCliInvocation(options: {
   try {
     await mkdir(configDir, {mode: 0o700});
     if (!options.workspace) await mkdir(cwd, {mode: 0o700});
+    const mcpTransport = options.driver.capabilities.mcpTransport ?? 'stdio';
     const mcpTarget = options.mcp
       ? {
         serverName: options.mcp.serverName,
-        configPath: await options.mcp.writeMcpConfig(tempRoot),
+        configPath: await options.mcp.writeMcpConfig(tempRoot, undefined, mcpTransport),
         toolNames: options.mcp.toolNames,
+        transport: mcpTransport,
       }
       : undefined;
 

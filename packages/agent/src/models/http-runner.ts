@@ -21,6 +21,24 @@ import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from './request-budget
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_TURNS = 64;
 const COMPLETION_TOKEN_PROVIDERS = new Set(['openai', 'azure-openai', 'minimax']);
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
+const DEFAULT_MAX_TURN_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 400;
+const MAX_INLINE_RETRY_AFTER_MS = 5_000;
+const PROACTIVE_COMPACTION_HIGH_RATIO = 0.78;
+const PROACTIVE_COMPACTION_LOW_RATIO = 0.62;
+const DEFAULT_PROACTIVE_COMPACTION_MIN_CHARS = 4_000;
+const SERIAL_ONLY_TOOLS = new Set([
+  'read_image',
+  'write_report_file',
+  'edit_report_file',
+  'capability_discover',
+  'capability_execute',
+  'bash',
+  'write',
+  '_image_delivery',
+  '_ready',
+]);
 
 export interface HttpToolCall {
   readonly callId: string;
@@ -40,7 +58,12 @@ export interface HttpRunnerOptions extends Pick<
   readonly onUsage?: (usage: TokenUsage) => void;
   readonly onProgress?: (progress: AgentProgress) => void;
   readonly onAssistantTokens?: (tokens: number) => void;
+  readonly onContextHeadroom?: (remainingTokens: number) => void;
   readonly onOpenCodeUsage?: ObserveOpenCodeUsage;
+  readonly serialTools?: ReadonlySet<string>;
+  readonly maxTurnRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly proactiveCompactionMinChars?: number;
   readonly executeTool: (call: HttpToolCall, signal: AbortSignal) => Promise<RuntimeToolPayload>;
 }
 
@@ -541,6 +564,43 @@ function buildEndpointAndHeaders(
   return {url, headers};
 }
 
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    signal.throwIfAborted();
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, {once: true});
+  });
+}
+
+function markAnthropicMessageCache(message: Record<string, unknown>): void {
+  if (typeof message.content === 'string') {
+    if (!message.content) return;
+    message.content = [{type: 'text', text: message.content, cache_control: {type: 'ephemeral'}}];
+    return;
+  }
+  if (Array.isArray(message.content) && message.content.length > 0) {
+    const last = message.content[message.content.length - 1];
+    if (last && typeof last === 'object' && !Array.isArray(last)) {
+      (last as Record<string, unknown>).cache_control = {type: 'ephemeral'};
+    }
+  }
+}
+
 /** Direct in-process HTTP multi-turn conversation runner for all 5 HTTP LLM protocols.
  * Zero child processes, zero loopback servers, zero global fetch monkey-patching. */
 export function createHttpConversation(options: HttpRunnerOptions) {
@@ -551,6 +611,9 @@ export function createHttpConversation(options: HttpRunnerOptions) {
   const maxTokens = capacity.maxOutputTokens ?? DEFAULT_MODEL_MAX_TOKENS;
   const requestTimeoutMs = options.requestTimeoutMs === undefined ? DEFAULT_MODEL_REQUEST_TIMEOUT_MS : options.requestTimeoutMs;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const maxTurnRetries = Math.max(0, Math.trunc(options.maxTurnRetries ?? DEFAULT_MAX_TURN_RETRIES));
+  const retryBaseDelayMs = Math.max(0, Math.trunc(options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS));
+  const proactiveCompactionMinChars = Math.max(0, Math.trunc(options.proactiveCompactionMinChars ?? DEFAULT_PROACTIVE_COMPACTION_MIN_CHARS));
   const budget = createRequestBudget(capacity.contextWindow, maxTokens, protocol);
   const openCodeGo = options.provider === OPENCODE_GO_PROVIDER.id && protocol === OPENCODE_GO_PROVIDER.protocol;
   const {url, headers} = buildEndpointAndHeaders(protocol, connection.baseUrl, options.model!, options, openCodeGo);
@@ -559,6 +622,21 @@ export function createHttpConversation(options: HttpRunnerOptions) {
   const messages: Array<Record<string, unknown>> = [];
   const totalUsage: TokenUsage = {requests: 0, reportedRequests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0};
   let activeOutputSchema: Readonly<Record<string, unknown>> | undefined;
+  let calibrationFactor = 1;
+  let calibrated = false;
+
+  const isSerialTool = (name: string): boolean =>
+    SERIAL_ONLY_TOOLS.has(name) || options.serialTools?.has(name) === true;
+
+  const updateCalibration = (estimatedInputTokens: number, actualInputTokens?: number) => {
+    if (actualInputTokens === undefined || actualInputTokens <= 0 || estimatedInputTokens < 200) return;
+    const rawRatio = actualInputTokens / estimatedInputTokens;
+    // Ignore obviously synthetic fixture usage outside plausible tokenizer ratios.
+    if (rawRatio < 0.35 || rawRatio > 1.5) return;
+    const clamped = Math.min(1.35, Math.max(0.45, rawRatio));
+    calibrationFactor = calibrated ? 0.7 * clamped + 0.3 * calibrationFactor : clamped;
+    calibrated = true;
+  };
 
   const effectiveSystemPrompt = (): string => {
     if (!activeOutputSchema) return options.systemPrompt;
@@ -586,13 +664,35 @@ export function createHttpConversation(options: HttpRunnerOptions) {
     let body: Record<string, unknown>;
     if (protocol === 'deepseek' || protocol === 'anthropic-messages') {
       const effort = connection.effort;
+      const anthropicCache = protocol === 'anthropic-messages';
+      const clonedMessages = structuredClone(messages);
+      const toolDefs: Array<Record<string, unknown>> = options.tools.map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.inputSchema,
+      }));
+      if (anthropicCache) {
+        if (toolDefs.length > 0) {
+          toolDefs[toolDefs.length - 1]!.cache_control = {type: 'ephemeral'};
+        }
+        const userIndices: number[] = [];
+        for (let i = 0; i < clonedMessages.length; i++) {
+          if (clonedMessages[i]?.role === 'user') userIndices.push(i);
+        }
+        if (userIndices.length >= 2) {
+          markAnthropicMessageCache(clonedMessages[userIndices[userIndices.length - 2]!]!);
+          markAnthropicMessageCache(clonedMessages[userIndices[userIndices.length - 1]!]!);
+        }
+      }
       body = {
         model: options.model!,
         max_tokens: maxTokens,
         stream: true,
-        ...(systemPrompt ? {system: systemPrompt} : {}),
-        ...(options.tools.length ? {tools: options.tools.map(tool => ({name: tool.name, description: tool.description, input_schema: tool.inputSchema}))} : {}),
-        messages: structuredClone(messages),
+        ...(systemPrompt
+          ? {system: anthropicCache ? [{type: 'text', text: systemPrompt, cache_control: {type: 'ephemeral'}}] : systemPrompt}
+          : {}),
+        ...(toolDefs.length ? {tools: toolDefs} : {}),
+        messages: clonedMessages,
       };
       if (effort === 'low' || effort === 'high' || effort === 'max') {
         const budgetTokens = effort === 'low' ? Math.min(2048, Math.max(1024, maxTokens - 1)) : Math.min(8192, Math.max(1024, maxTokens - 1));
@@ -733,7 +833,29 @@ export function createHttpConversation(options: HttpRunnerOptions) {
     }
   };
 
+  const syncHeadroom = () => {
+    if (!options.onContextHeadroom) return;
+    const remaining = Math.max(0, capacity.contextWindow - budget.measure(buildRequestBody()) - 2048);
+    try { options.onContextHeadroom(remaining); } catch { /* Observer failure never aborts a run. */ }
+  };
+
+  const maybeCompactProactively = () => {
+    if (messages.length < 4) return;
+    const inputLimit = Math.max(0, capacity.contextWindow - maxTokens);
+    if (inputLimit <= 0) return;
+    const highWatermark = Math.floor(inputLimit * PROACTIVE_COMPACTION_HIGH_RATIO);
+    const lowWatermark = Math.floor(inputLimit * PROACTIVE_COMPACTION_LOW_RATIO);
+    const bodyInputTokens = budget.measureInput(buildRequestBody());
+    const messagesInputTokens = budget.measureInput(messages);
+    const baseOverhead = Math.max(0, bodyInputTokens - messagesInputTokens);
+    const calibratedActive = Math.round((baseOverhead + messagesInputTokens) * calibrationFactor);
+    if (calibratedActive <= highWatermark) return;
+    const compacted = budget.compactDelivered(messages, baseOverhead, lowWatermark, calibrationFactor, proactiveCompactionMinChars);
+    if (compacted > 0) syncHeadroom();
+  };
+
   const sendTurn = async (signal: AbortSignal): Promise<ParsedTurn> => {
+    maybeCompactProactively();
     const body = buildRequestBody();
     if (!budget.fit(body)) {
       throw new AgentProviderError({category: 'permanent', code: 'processing_limit', executionStarted: false}, {source: 'runtime', stage: 'model', code: 'input_too_large'});
@@ -770,46 +892,176 @@ export function createHttpConversation(options: HttpRunnerOptions) {
       return {response, measurement, abortRequest: () => requestAbort.abort()};
     };
 
-    let {response, measurement, abortRequest} = await dispatch(body);
-    if (!response.ok && await isContextOverflow(response)) {
-      await response.body?.cancel().catch(() => undefined);
-      const before = JSON.stringify(body);
-      const target = Math.max(0, Math.floor(budget.measure(body) * 0.75));
-      budget.fit(body, target);
-      if (JSON.stringify(body) !== before && budget.measure(body) <= capacity.contextWindow) {
+    const retryDelay = (attempt: number, retryAfterMs?: number): number =>
+      retryAfterMs !== undefined ? retryAfterMs : Math.min(MAX_INLINE_RETRY_AFTER_MS, retryBaseDelayMs * (2 ** attempt));
+
+    let overflowRecovered = false;
+    for (let attempt = 0; ; attempt++) {
+      let response: Response;
+      let measurement: ReturnType<typeof openCodeRequestMeasurement> | undefined;
+      let abortRequest: () => void;
+      try {
         ({response, measurement, abortRequest} = await dispatch(body));
-        if (!response.ok && await isContextOverflow(response)) {
-          const diag = upstreamFailure(response);
-          await response.body?.cancel().catch(() => undefined);
-          throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, diag);
+      } catch (error) {
+        const transientNetwork = error instanceof AgentProviderError && error.details.category === 'transient' && error.details.code === 'provider_network';
+        if (transientNetwork && attempt < maxTurnRetries && !signal.aborted) {
+          await waitAbortable(retryDelay(attempt), signal);
+          continue;
         }
-      } else {
-        throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, upstreamFailure(response));
+        throw error;
+      }
+
+      if (!response.ok && !overflowRecovered && await isContextOverflow(response)) {
+        overflowRecovered = true;
+        await response.body?.cancel().catch(() => undefined);
+        const before = JSON.stringify(body);
+        const target = Math.max(0, Math.floor(budget.measure(body) * 0.75));
+        budget.fit(body, target);
+        if (JSON.stringify(body) !== before && budget.measure(body) <= capacity.contextWindow) {
+          ({response, measurement, abortRequest} = await dispatch(body));
+          if (!response.ok && await isContextOverflow(response)) {
+            const diag = upstreamFailure(response);
+            await response.body?.cancel().catch(() => undefined);
+            throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, diag);
+          }
+        } else {
+          throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, upstreamFailure(response));
+        }
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new AgentProviderError({category: 'permanent', code: 'provider_failed'}, upstreamFailure(response));
+      }
+      if (!response.ok) {
+        const retryAfter = response.headers.get('retry-after') ?? undefined;
+        const details = providerHttpFailure(response.status, retryAfter);
+        const diag = upstreamFailure(response);
+        await response.body?.cancel().catch(() => undefined);
+        const canRetry =
+          attempt < maxTurnRetries &&
+          RETRYABLE_HTTP_STATUSES.has(response.status) &&
+          (details.retryAfterMs === undefined || details.retryAfterMs <= MAX_INLINE_RETRY_AFTER_MS) &&
+          !signal.aborted;
+        if (canRetry) {
+          await waitAbortable(retryDelay(attempt, details.retryAfterMs), signal);
+          continue;
+        }
+        throw new AgentProviderError(details, diag);
+      }
+
+      const estimatedInputTokens = budget.measureInput(body);
+      budget.remember(body);
+      try {
+        let parsed: ParsedTurn;
+        if (protocol === 'deepseek' || protocol === 'anthropic-messages') parsed = await parseAnthropicResponse(response, measurement, abortRequest);
+        else if (protocol === 'openai-completions') parsed = await parseOpenAiCompletionsResponse(response, measurement, abortRequest);
+        else if (protocol === 'openai-responses') parsed = await parseOpenAiResponsesResponse(response, measurement);
+        else parsed = await parseGoogleResponse(response, measurement);
+        updateCalibration(estimatedInputTokens, parsed.usage?.inputTokens);
+        return parsed;
+      } catch (error) {
+        if (signal.aborted) throw signal.reason ?? error;
+        if (error instanceof ProviderFailure || error instanceof AgentProviderError || error instanceof AgentTimeoutError || error instanceof AgentResponseError) {
+          throw error;
+        }
+        if (error instanceof Error && error.name === 'TimeoutError') throw new AgentTimeoutError({source: 'http', stage: 'model', code: 'request_timeout'});
+        if (attempt < maxTurnRetries && !signal.aborted) {
+          await waitAbortable(retryDelay(attempt), signal);
+          continue;
+        }
+        throw new AgentProviderError({category: 'transient', code: 'provider_network'}, {...errorDiagnostics(error), source: 'http', stage: 'model'});
       }
     }
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new AgentProviderError({category: 'permanent', code: 'provider_failed'}, upstreamFailure(response));
-    }
-    if (!response.ok) {
-      const retryAfter = response.headers.get('retry-after') ?? undefined;
-      const diag = upstreamFailure(response);
-      await response.body?.cancel().catch(() => undefined);
-      throw new AgentProviderError(providerHttpFailure(response.status, retryAfter), diag);
-    }
+  };
 
-    budget.remember(body);
-    try {
-      if (protocol === 'deepseek' || protocol === 'anthropic-messages') return await parseAnthropicResponse(response, measurement, abortRequest);
-      if (protocol === 'openai-completions') return await parseOpenAiCompletionsResponse(response, measurement, abortRequest);
-      if (protocol === 'openai-responses') return await parseOpenAiResponsesResponse(response, measurement);
-      return await parseGoogleResponse(response, measurement);
-    } catch (error) {
-      if (signal.aborted) throw signal.reason ?? error;
-      if (error instanceof ProviderFailure || error instanceof AgentProviderError || error instanceof AgentTimeoutError || error instanceof AgentResponseError) throw error;
-      if (error instanceof Error && error.name === 'TimeoutError') throw new AgentTimeoutError({source: 'http', stage: 'model', code: 'request_timeout'});
-      throw new AgentProviderError({category: 'transient', code: 'provider_network'}, {...errorDiagnostics(error), source: 'http', stage: 'model'});
+  type ExecutedToolResult = {id: string; name: string; payload: RuntimeToolPayload; isError?: boolean};
+
+  const executeSingleToolCall = async (
+    tc: ParsedTurn['toolCalls'][number],
+    toolSignal: AbortSignal,
+  ): Promise<ExecutedToolResult> => {
+    toolSignal.throwIfAborted();
+    if (tc.parseError) {
+      return {
+        id: tc.id,
+        name: tc.name,
+        payload: {
+          text: JSON.stringify({
+            toolError: {
+              code: 'invalid_tool_arguments',
+              message: 'Tool call arguments must be a valid JSON object.',
+              recovery: 'correct_arguments',
+              details: {},
+            },
+          }),
+        },
+        isError: true,
+      };
     }
+    try {
+      const payload = await options.executeTool({callId: tc.id, name: tc.name, arguments: tc.arguments}, toolSignal);
+      return {id: tc.id, name: tc.name, payload};
+    } catch (error) {
+      if (error instanceof AgentYieldError || error instanceof AgentResponseError) throw error;
+      if (error instanceof ContextToolError) {
+        if (error.recovery === 'stop') throw error;
+        return {id: tc.id, name: tc.name, payload: {text: JSON.stringify({toolError: error.toJSON()})}, isError: true};
+      }
+      if (toolSignal.aborted) throw toolSignal.reason ?? error;
+      return {
+        id: tc.id,
+        name: tc.name,
+        payload: {text: JSON.stringify({toolError: {code: 'host_tool_rejected', message: 'The Host rejected this tool call.', recovery: 'stop', details: {}}})},
+        isError: true,
+      };
+    }
+  };
+
+  const executeToolCalls = async (
+    toolCalls: ParsedTurn['toolCalls'],
+    signal: AbortSignal,
+  ): Promise<ExecutedToolResult[]> => {
+    const results: ExecutedToolResult[] = [];
+    let index = 0;
+    while (index < toolCalls.length) {
+      signal.throwIfAborted();
+      const first = toolCalls[index]!;
+      if (isSerialTool(first.name)) {
+        results.push(await executeSingleToolCall(first, signal));
+        index++;
+        continue;
+      }
+      const batch: ParsedTurn['toolCalls'] = [first];
+      index++;
+      while (index < toolCalls.length && !isSerialTool(toolCalls[index]!.name)) {
+        batch.push(toolCalls[index]!);
+        index++;
+      }
+      if (batch.length === 1) {
+        results.push(await executeSingleToolCall(batch[0]!, signal));
+        continue;
+      }
+      const batchAbort = new AbortController();
+      const batchSignal = AbortSignal.any([signal, batchAbort.signal]);
+      const settled = await Promise.allSettled(
+        batch.map(async tc => {
+          try {
+            return await executeSingleToolCall(tc, batchSignal);
+          } catch (error) {
+            if (!batchAbort.signal.aborted) batchAbort.abort(error);
+            throw error;
+          }
+        }),
+      );
+      for (const item of settled) {
+        if (item.status === 'rejected') throw item.reason;
+      }
+      for (const item of settled) {
+        if (item.status === 'fulfilled') results.push(item.value);
+      }
+    }
+    return results;
   };
 
   const run = async (prompt: string, signal: AbortSignal, outputSchema?: Readonly<Record<string, unknown>>): Promise<RuntimeOutcome> => {
@@ -833,53 +1085,22 @@ export function createHttpConversation(options: HttpRunnerOptions) {
             ? {...turn, text: '[Output truncated at token limit.]'}
             : turn;
         pushAssistantTurn(recordedTurn);
+        syncHeadroom();
         return {terminal: {kind: 'output_limit'}, candidate: {text: turn.text}};
       }
       pushAssistantTurn(turn);
 
       if (turn.toolCalls.length === 0) {
+        syncHeadroom();
         return {terminal: {kind: 'completed'}, candidate: {text: turn.text}};
       }
 
-      const results: Array<{id: string; name: string; payload: RuntimeToolPayload; isError?: boolean}> = [];
-      for (const tc of turn.toolCalls) {
-        signal.throwIfAborted();
-        if (tc.parseError) {
-          results.push({
-            id: tc.id,
-            name: tc.name,
-            payload: {
-              text: JSON.stringify({
-                toolError: {
-                  code: 'invalid_tool_arguments',
-                  message: 'Tool call arguments must be a valid JSON object.',
-                  recovery: 'correct_arguments',
-                  details: {},
-                },
-              }),
-            },
-            isError: true,
-          });
-          continue;
-        }
-        try {
-          const payload = await options.executeTool({callId: tc.id, name: tc.name, arguments: tc.arguments}, signal);
-          results.push({id: tc.id, name: tc.name, payload});
-        } catch (error) {
-          if (error instanceof AgentYieldError || error instanceof AgentResponseError) throw error;
-          if (error instanceof ContextToolError) {
-            if (error.recovery === 'stop') throw error;
-            results.push({id: tc.id, name: tc.name, payload: {text: JSON.stringify({toolError: error.toJSON()})}, isError: true});
-            continue;
-          }
-          if (signal.aborted) throw signal.reason ?? error;
-          results.push({id: tc.id, name: tc.name, payload: {text: JSON.stringify({toolError: {code: 'host_tool_rejected', message: 'The Host rejected this tool call.', recovery: 'stop', details: {}}})}, isError: true});
-        }
-      }
+      syncHeadroom();
+      const results = await executeToolCalls(turn.toolCalls, signal);
       pushToolResults(results);
     }
     throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, {source: 'runtime', stage: 'model', code: 'max_tool_turns'});
   };
 
-  return {run};
+  return {run, getCalibrationFactor: () => calibrationFactor};
 }

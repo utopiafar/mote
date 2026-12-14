@@ -142,6 +142,11 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
             try { host.reserveAssistantContext?.(active, tokens); } catch { /* settled attempt */ }
           }
         },
+        onContextHeadroom: remainingTokens => {
+          if (active) {
+            try { host.syncContextHeadroom?.(active, remainingTokens); } catch { /* settled attempt */ }
+          }
+        },
         onOpenCodeUsage: adapter.provider === OPENCODE_GO_PROVIDER.id
           ? usage => { if (active) host.emit({type: 'opencode.request_usage', usage}, active); }
           : undefined,
