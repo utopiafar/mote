@@ -1,3 +1,4 @@
+import type {Context} from '@deepseek-ai/cordis';
 import {ProviderFailure,type ProviderFailureDetails,type FailureDiagnostics} from '@mote/shared';
 import type {SourceDocument,fileEvidenceSchema} from '@mote/shared';
 import type {ContextReader} from './context-contracts.js';
@@ -13,6 +14,8 @@ export interface QueryRunLease {
 }
 
 export interface AgentOptions {
+  /** Optional shared Cordis Context hosting `moteAgent` plugins (runtimes, tools, skills, event listeners). */
+  ctx?: Context;
   /** Trusted benchmark arm only; no profile, HTTP or product setting. */
   contextToolMode?:'all-native'|'catalog';
   /** Host-only evidence authorization before each outbound HTTP model attempt, including SDK turns/repairs. */
