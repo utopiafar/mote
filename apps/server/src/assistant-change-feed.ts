@@ -119,6 +119,7 @@ export class AssistantChangeFeed {
   const db=store.db;
   db.exec(`CREATE TABLE IF NOT EXISTS assistant_change_log(
    seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,identity TEXT NOT NULL,source_id TEXT,object_id TEXT,previous_revision TEXT,at INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS assistant_change_log_identity ON assistant_change_log(kind,identity);
    CREATE TABLE IF NOT EXISTS assistant_change_state(id INTEGER PRIMARY KEY CHECK(id=1),cursor INTEGER NOT NULL,initial_captures INTEGER NOT NULL,initial_materials INTEGER NOT NULL,
     initial_complete INTEGER NOT NULL,initial_partial INTEGER NOT NULL,initial_pending INTEGER NOT NULL,initial_at TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS assistant_change_work(

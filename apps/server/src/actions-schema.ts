@@ -42,7 +42,8 @@ function actionsSchema(db:DatabaseSync){
       CREATE TABLE IF NOT EXISTS action_chunk_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS action_chunk_added AFTER INSERT ON file_chunks BEGIN INSERT INTO action_chunk_changes(id) VALUES(NEW.id); END;
       CREATE TRIGGER IF NOT EXISTS action_artifact_changed AFTER UPDATE OF current ON file_artifacts BEGIN INSERT INTO action_chunk_changes(id) SELECT id FROM file_chunks WHERE artifact_id=NEW.id; END;
-      CREATE INDEX IF NOT EXISTS action_jobs_status ON action_jobs(status);`);
+      CREATE INDEX IF NOT EXISTS action_jobs_status ON action_jobs(status);
+      CREATE INDEX IF NOT EXISTS action_jobs_active ON action_jobs(status,key) WHERE status NOT IN ('completed','cancelled','stale');`);
 }
 
 

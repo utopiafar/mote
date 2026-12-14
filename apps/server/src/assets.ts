@@ -226,28 +226,41 @@ export class AssetStore {
  }
  sweep(now=Date.now()){
   this.directories();
-  const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
-  try{
-  db.prepare("DELETE FROM item_artifacts WHERE kind='asset_pin' AND CAST(revision AS INTEGER)<=?").run(now);
-  const referenced=this.liveReferencedHashes();
-  let removed=0;
+  const db=this.store.db,own=!db.isTransaction;
   const assertNoAesDir=(dir:string)=>{
    if(!existsSync(dir))return;
    if(readdirSync(dir).some(entry=>entry.endsWith('.aes')))throw new StoreError(LEGACY_ENCRYPTION_ERROR,409);
   };
-  for(const row of this.store.db.prepare('SELECT hash,bytes,parts,format,metadata_json FROM assets').all() as Asset[]){
-   if(referenced.has(row.hash)||this.isPinned(row.hash,now))continue;
-   if(row.format==='chunks'){
-    const assetDir=join(this.directory,row.hash);assertNoAesDir(assetDir);
-    rmSync(assetDir,{recursive:true,force:true});
+  const removedDirs:string[]=[];
+  let removed=0;
+  if(own)db.exec('BEGIN IMMEDIATE');
+  try{
+   db.prepare("DELETE FROM item_artifacts WHERE kind='asset_pin' AND CAST(revision AS INTEGER)<=?").run(now);
+   const referenced=this.liveReferencedHashes();
+   for(const row of this.store.db.prepare('SELECT hash,bytes,parts,format,metadata_json FROM assets').all() as Asset[]){
+    if(referenced.has(row.hash)||this.isPinned(row.hash,now))continue;
+    if(row.format==='chunks'){
+     const assetDir=join(this.directory,row.hash);assertNoAesDir(assetDir);
+     removedDirs.push(assetDir);
+    }
+    this.store.db.prepare('DELETE FROM assets WHERE hash=?').run(row.hash);removed++;
    }
-   this.store.db.prepare('DELETE FROM assets WHERE hash=?').run(row.hash);removed++;
+   if(own)db.exec('COMMIT');
+  }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  // Run recursive disk cleanup and orphan scans outside the SQLite write lock.
+  for(const dir of removedDirs)rmSync(dir,{recursive:true,force:true});
+  for(const name of readdirSync(this.directory)){
+   if(!/^[a-f0-9]{64}(?:\.[a-f0-9-]+\.tmp)?$/.test(name))continue;
+   const hash=name.split('.')[0];
+   if(this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)||this.isPinned(hash,now))continue;
+   const path=join(this.directory,name);
+   if(/^[a-f0-9]{64}$/.test(name)||now-statSync(path).mtimeMs>3600000){
+    assertNoAesDir(path);
+    if(!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)&&!this.isPinned(hash,now))rmSync(path,{recursive:true,force:true});
+   }
   }
-  for(const name of readdirSync(this.directory))if(/^[a-f0-9]{64}(?:\.[a-f0-9-]+\.tmp)?$/.test(name)&&!this.store.db.prepare('SELECT 1 FROM assets WHERE hash=?').get(name)&&!this.isPinned(name.split('.')[0],now)){const path=join(this.directory,name);if(/^[a-f0-9]{64}$/.test(name)||now-statSync(path).mtimeMs>3600000){assertNoAesDir(path);rmSync(path,{recursive:true,force:true});}}
-  if(own)db.exec('COMMIT');
   const liveAssets=new Set((this.store.db.prepare('SELECT hash FROM assets').all() as {hash:string}[]).map(row=>row.hash));
   purgeThumbnailCache(join(this.store.directory,'cache','thumbnails'),'a',liveAssets);
   return removed;
-  }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
  }
 }

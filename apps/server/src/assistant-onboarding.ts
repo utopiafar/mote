@@ -147,7 +147,7 @@ export class AssistantOnboarding {
   * not a new selection or permission to cancel/reprocess the original job. */
  private memoryState(item:Item){
   const ids=item.memory_job_id?this.store.db.prepare(`WITH RECURSIVE family(id) AS (
-   SELECT id FROM memory_jobs WHERE id=? UNION SELECT m.id FROM memory_jobs m JOIN family f ON json_extract(m.json,'$.continuationOf')=f.id
+   SELECT id FROM memory_jobs WHERE id=? UNION SELECT m.id FROM memory_jobs m JOIN family f ON json_extract(m.json,'$.continuationOf')=+f.id
   ) SELECT id FROM family`).all(item.memory_job_id).map(row=>String(row.id)):[];
   const jobs=ids.flatMap(id=>{const job=this.memoryJob(id);return job?[job]:[];});
   const contextQuestions=[];

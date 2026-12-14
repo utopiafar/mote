@@ -135,6 +135,23 @@ export class EvidenceArchive {
    * derived artifacts and their descendants through the existing archive graph. */
   enableMaterialLineage(){installSchemaPlan(this.store.db,[evidenceMaterialLineageSchemaInstallation]);}
   fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,json_extract(json,'$.source') source FROM captures WHERE id=?").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_artifacts WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
+  fingerprints(ids:readonly string[]):Map<string,string>{
+    const out=new Map<string,string>(),unique=[...new Set(ids)];
+    if(!unique.length)return out;
+    const currentSet=this.store.currentEvidenceIds(unique);
+    const currentIds=unique.filter(id=>currentSet.has(id));
+    if(!currentIds.length)return out;
+    const encoded=JSON.stringify(currentIds),db=this.store.db;
+    const rows=db.prepare("SELECT id,fingerprint,json_extract(json,'$.source') source FROM captures WHERE id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
+    const perceptions=new Map<string,{kind:string;text:unknown}[]>();
+    for(const p of db.prepare("SELECT item_id,revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_artifacts WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND current=1 ORDER BY item_id,revision").all(encoded) as {item_id:string;kind:string;text:unknown}[]){
+      const list=perceptions.get(p.item_id)??[];list.push({kind:p.kind,text:p.text});perceptions.set(p.item_id,list);
+    }
+    for(const row of rows){
+      out.set(row.id,hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),perceptions.get(row.id)??[]]));
+    }
+    return out;
+  }
   /** Incremental, deterministic exact-text reduction. No semantic inference or model calls. */
   aggregate(limit=32,settledBefore?:number){
     const db=this.store.db,groups=db.prepare("SELECT item_id AS group_key,CAST(revision AS INTEGER) AS generation FROM item_artifacts WHERE kind='ctx_dirty' AND content_text='' AND (? IS NULL OR CAST(updated_at AS INTEGER)<=?) LIMIT ?").all(settledBefore??null,settledBefore??null,Math.min(100,Math.max(1,limit))) as {group_key:string;generation:number}[];
@@ -169,6 +186,7 @@ export class EvidenceArchive {
           db.exec('ROLLBACK');continue;
         }
         const retained=new Set<string>();
+        const fpMap=parts.length?this.fingerprints(parts.flatMap(records=>records.map(r=>r.id))):new Map<string,string>();
         for(const records of parts){
           records.sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)||a.id.localeCompare(b.id));
           const entries=new Map<string,{text:string;ids:string[];firstAt:string;lastAt:string;complete:boolean}>();
@@ -177,7 +195,7 @@ export class EvidenceArchive {
             entry.ids.push(record.id);entry.lastAt=record.capturedAt;entries.set(contentHash,entry);
           }
           if(!records.some(r=>r.ocrText.length))continue;
-          const inputs=records.map(r=>({id:r.id,fingerprint:this.fingerprint(r.id)!}));
+          const inputs=records.map(r=>({id:r.id,fingerprint:fpMap.get(r.id)??this.fingerprint(r.id)!}));
           const text=[...entries.values()].map(e=>e.text).filter(Boolean).join('\n\n').slice(0,12000);
           const metadata={grouping:'fixed_time_and_explicit_identity',semanticGrouping:false,observationCount:records.length,uniqueTexts:entries.size,complete:[...entries.values()].every(e=>e.complete)&&[...entries.values()].reduce((n,e)=>n+e.text.length+2,0)<=12002,entries:[...entries.values()].map(({text,...e})=>({...e,characters:text.length})),originalCharacters:records.reduce((n,r)=>n+r.ocrText.length,0),characters:text.length};
           const revision=hash([inputs,'mote.exact-segment','1',metadata]),id=hash([group.group_key,records[0].id]);retained.add(id);

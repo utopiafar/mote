@@ -164,7 +164,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   const screenGroup=()=>{
     if(!group.groupKey||!group.deviceId)return {records:[]};
     const rows=store.db.prepare(`SELECT c.id FROM captures c
-      WHERE mote_observation_key(c.json)=? AND c.device_id=?
+      WHERE c.observation_key=? AND c.device_id=?
       AND (json_extract(c.json,'$.source')='screen' OR (json_extract(c.json,'$.source')='ui_page' AND json_extract(c.json,'$.metadata.uiPage.version')=1))
       ORDER BY c.captured_at,c.id`).all(group.groupKey,group.deviceId) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};

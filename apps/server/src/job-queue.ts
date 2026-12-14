@@ -81,10 +81,12 @@ export const executionSchemaInstallation={
   CREATE INDEX IF NOT EXISTS jobs_operation ON jobs(operation_id,active,created_at);
   CREATE INDEX IF NOT EXISTS jobs_with_ancestors ON jobs(id) WHERE ancestors_json!='[]';
   CREATE INDEX IF NOT EXISTS jobs_ancestors_covering ON jobs(id,ancestors_json) WHERE ancestors_json!='[]';
+  CREATE INDEX IF NOT EXISTS jobs_ancestors_active ON jobs(active,ancestors_json) WHERE ancestors_json!='[]';
   CREATE INDEX IF NOT EXISTS jobs_parent_grant_step ON jobs(json_extract(payload_json,'$.parentGrant.stepId'),state) WHERE payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_waiting_deps ON jobs(state,id,depends_on) WHERE state='waiting' AND depends_on!='[]';
   CREATE INDEX IF NOT EXISTS jobs_recovery_deadline ON jobs(state,recovery_deadline);
   CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs(kind,state);
+  CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs(json_extract(input,'$.batchId')) WHERE json_extract(input,'$.batchId') IS NOT NULL;
   DROP INDEX IF EXISTS execution_resources_step;
   DROP TABLE IF EXISTS execution_resources;`);
  },
@@ -191,6 +193,7 @@ export class JobQueue {
   installExecutionSchema(store.db);
  }
 
+ clock(){return this.now();}
  get closed(){return this.stopping;}
  private policy(handler:ExecutionHandler,step:ExecutionStep){const base=handler.policy??EXECUTION_POLICIES.orchestration;return {timeoutMs:handler.timeoutMs===undefined?base.timeoutMs:typeof handler.timeoutMs==='function'?handler.timeoutMs(step):handler.timeoutMs,maxAttempts:handler.maxAttempts??base.maxAttempts,maxRecoveryWindowMs:handler.maxRecoveryWindowMs===undefined?base.maxRecoveryWindowMs:handler.maxRecoveryWindowMs};}
  configurePool(pool:string,admission:ExecutionPoolAdmission){this.admissions.set(pool,admission);}

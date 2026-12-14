@@ -213,10 +213,10 @@ export function readOperationProgress(store:Store,id:string):OperationProgressRo
    FROM jobs j WHERE j.active=1 AND j.operation_id=?
    UNION ALL
    SELECT json_extract(a.value,'$.op') AS operation_id, j.rowid AS op_rowid, j.id AS step_id, j.created_at, j.updated_at, j.state, j.error, COALESCE(json_extract(a.value,'$.opt'), j.optional) AS optional
-   FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1 AND j.ancestors_json!='[]' AND json_extract(a.value,'$.op')=?
+   FROM jobs j, json_each(j.ancestors_json) a WHERE j.active=1 AND j.ancestors_json!='[]' AND instr(j.ancestors_json,?)>0 AND json_extract(a.value,'$.op')=?
   ), grouped AS (
    SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM m GROUP BY m.operation_id
-  ) SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM grouped`).get(id,id) as OperationProgressRow|undefined;
+  ) SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM grouped`).get(id,id,id) as OperationProgressRow|undefined;
  return row&&Number(row.total)>0?row:undefined;
 }
 

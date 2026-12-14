@@ -554,13 +554,15 @@ export class ActivityProjection {
   const parameters:[string|null,string|null]=[args.materialId??null,args.sourceId??null];
   const jobIds=new Set<string>();
   if(this.has('memory_jobs')){
+   const relatedEvidenceCte=this.has('material_evidence')
+    ?'related_evidence AS (SELECT id FROM related_captures UNION SELECT me.id FROM material_evidence me JOIN related_materials m ON m.id=me.material_id)'
+    :'related_evidence AS (SELECT id FROM related_captures)';
    const jobQueries=[
-    "SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e WHERE CAST(e.value AS TEXT) IN (SELECT id FROM related_captures)",
+    "SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e WHERE CAST(e.value AS TEXT) IN (SELECT id FROM related_evidence)",
     `SELECT j.id job_id FROM memory_jobs j,json_each(${grantArraySql('j')}) g,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(g.value,'$.sourceId')=s.source_id`,
    ];
-   if(this.has('material_evidence'))jobQueries.push("SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e JOIN material_evidence me ON me.id=CAST(e.value AS TEXT) JOIN related_materials m ON m.id=me.material_id");
    if(this.has('material_memory_requests'))jobQueries.push('SELECT r.job_id FROM material_memory_requests r JOIN related_materials m ON m.id=r.material_id WHERE r.job_id IS NOT NULL');
-   for(const row of this.store.db.prepare(`WITH ${baseCtes},related_jobs AS (${jobQueries.join(' UNION ')}) SELECT DISTINCT job_id FROM related_jobs`).all(...parameters))jobIds.add(String(row.job_id));
+   for(const row of this.store.db.prepare(`WITH ${baseCtes},${relatedEvidenceCte},related_jobs AS (${jobQueries.join(' UNION ')}) SELECT DISTINCT job_id FROM related_jobs`).all(...parameters))jobIds.add(String(row.job_id));
   }
   return {
    jobIds,
@@ -590,7 +592,7 @@ export class ActivityProjection {
    ), queries(id,lookup_id,category,kind,updated_at,rank) AS (${queryRunsSql}), op_members AS (${OPERATION_MEMBERSHIP_CTE_SQL}), operation_grouped AS (
     SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM op_members m WHERE (m.operation_id<'memory:' OR m.operation_id>='memory;') GROUP BY m.operation_id
    ), operation_projected AS (
-    SELECT id,updated_at,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM operation_grouped
+    SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM operation_grouped
    ), candidates AS (
     SELECT * FROM memory UNION ALL SELECT * FROM queries UNION ALL
     SELECT p.id,p.id,'operation',p.kind,strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM queries q WHERE q.id=p.id)
@@ -606,9 +608,19 @@ export class ActivityProjection {
     COALESCE(SUM(CASE WHEN rank<=0 THEN 1 ELSE 0 END),0) AS completed
    FROM scoped`).get(...baseParams) as Record<string,unknown>|undefined;
   const counts:WorkActivityCounts={running:Number(countRow?.running??0),waiting:Number(countRow?.waiting??0),attention:Number(countRow?.attention??0),completed:Number(countRow?.completed??0)};
-  const rows=this.store.db.prepare(`${baseCte} SELECT id,lookup_id,category FROM scoped WHERE ${filter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`).all(...baseParams,limit+1,start);
+  const pageOrderBy=args.state==='active'?'r.rank DESC,r.updated_at DESC,r.id':'r.updated_at DESC,r.id';
+  const rows=this.store.db.prepare(`${baseCte}, page_rows AS (
+    SELECT id,lookup_id,category,rank,updated_at FROM scoped WHERE ${filter} ORDER BY ${orderBy} LIMIT ? OFFSET ?
+   )
+   SELECT r.id,r.lookup_id,r.category,
+    p.created_at AS op_created_at,p.updated_at AS op_updated_at,p.total,p.not_scheduled,p.waiting,p.running,p.blocked,p.succeeded,p.failed,p.cancelled,p.stale,p.state AS op_state,p.kind AS op_kind
+   FROM page_rows r LEFT JOIN operation_projected p ON r.category='operation' AND p.id=r.id
+   ORDER BY ${pageOrderBy}`).all(...baseParams,limit+1,start);
   const items=rows.slice(0,limit).map(row=>{
-   let work:WorkActivity;if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);else if(row.category==='query')work=this.queryRun(String(row.lookup_id));else work=this.operation(this.operations.detail(String(row.id),0,1).operation);
+   let work:WorkActivity;
+   if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);
+   else if(row.category==='query')work=this.queryRun(String(row.lookup_id));
+   else work=this.operation(this.operations.summaryFromRow({id:row.id,kind:row.op_kind,state:row.op_state,total:row.total,not_scheduled:row.not_scheduled,waiting:row.waiting,running:row.running,blocked:row.blocked,succeeded:row.succeeded,failed:row.failed,cancelled:row.cancelled,stale:row.stale,created_at:row.op_created_at,updated_at:row.op_updated_at}));
    return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:[],evidence:{...work.evidence,refs:[]},events:[]};
   });
   return {items,nextCursor:rows.length>limit?start+limit:null,counts,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
@@ -632,7 +644,7 @@ export class ActivityProjection {
   const ids=rows.slice(0,limit);return {ids,total,nextCursor:rows.length>limit?ids[ids.length-1]:null};
  }
 
- detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId))work=this.queryRun(rawQueryId);else {const group=this.memoryGroupData(id);work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
+ detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId))work=this.queryRun(rawQueryId);else {const group=/^memory(?::|-import:|-sources?:)/.test(id)?this.memoryGroupData(id):undefined;work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
 }
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){

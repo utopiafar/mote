@@ -351,16 +351,20 @@ export class Actions {
   }
 
   private discover(){
-    const db=this.store.db;db.exec('BEGIN IMMEDIATE');try{
-    const changes=this.store.updates(this.meta('cursor',0),200);for(const row of changes.items)if(row.operation==='upsert')this.enqueue(row.id);this.setMeta('cursor',changes.nextCursor);
-    const chunks=this.store.db.prepare('SELECT seq,id FROM action_chunk_changes WHERE seq>? ORDER BY seq LIMIT 200').all(this.meta('chunkCursor',0)) as {seq:number;id:string}[];for(const r of chunks)this.enqueue(r.id);if(chunks.length){this.setMeta('chunkCursor',chunks.at(-1)!.seq);this.store.db.prepare('DELETE FROM action_chunk_changes WHERE seq<=?').run(chunks.at(-1)!.seq);}
+    const db=this.store.db,cursor=this.meta('cursor',0),chunkCursor=this.meta('chunkCursor',0);
+    const hasChanges=Boolean(db.prepare('SELECT 1 FROM changes WHERE seq>? LIMIT 1').get(cursor));
+    const hasChunks=Boolean(db.prepare('SELECT 1 FROM action_chunk_changes WHERE seq>? LIMIT 1').get(chunkCursor));
+    if(!hasChanges&&!hasChunks)return;
+    db.exec('BEGIN IMMEDIATE');try{
+    if(hasChanges){const changes=this.store.updates(this.meta('cursor',0),200);for(const row of changes.items)if(row.operation==='upsert')this.enqueue(row.id);if(changes.items.length)this.setMeta('cursor',changes.nextCursor);}
+    if(hasChunks){const chunks=this.store.db.prepare('SELECT seq,id FROM action_chunk_changes WHERE seq>? ORDER BY seq LIMIT 200').all(this.meta('chunkCursor',0)) as {seq:number;id:string}[];for(const r of chunks)this.enqueue(r.id);if(chunks.length){this.setMeta('chunkCursor',chunks.at(-1)!.seq);this.store.db.prepare('DELETE FROM action_chunk_changes WHERE seq<=?').run(chunks.at(-1)!.seq);}}
     db.exec('COMMIT');}catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
   }
   private async sharedCues(jobs:Job[],operationId:string){
     const ranges:{id:string;offset:number;length:number}[]=[],cues:unknown[]=[],refs:{id:string;revision:string}[]=[];
     if(this.options.semanticArtifacts)this.store.archive.aggregate(32);
     for(const job of jobs){
-      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id')=? AND json_extract(a.metadata_json,'$.kind')='segment' AND json_extract(a.metadata_json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
+      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM ctx_artifact_edges e JOIN item_artifacts a ON a.id=e.artifact_id WHERE e.edge_kind='input' AND e.target_id=? AND +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='segment' AND json_extract(a.metadata_json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
       if(!row){ranges.push({id:job.id,offset:job.offset,length:job.length});continue;}
       const ids=await this.options.semanticArtifacts!([String(row.id)],operationId,'lifecycle'),artifact=ids.map(id=>this.store.archive.get(id)).find(a=>a?.kind==='semantic'&&a.metadata.productsVersion===1);
       if(!artifact)throw new StoreError('Unified semantic input is not ready',409);

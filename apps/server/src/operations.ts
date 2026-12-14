@@ -5,7 +5,11 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {OPERATION_MEMBERSHIP_CTE_SQL,OPERATION_PROGRESS_SELECT_SQL,OPERATION_STATE_CASE_SQL,currentOperationChangeCursor,readOperationChanges,readOperationProgress} from './operation-projection.js';
 
 const states=operationStepStateSchema.options;
-const waitingReason=(idExpr:string)=>`CASE WHEN state IN ('blocked','waiting','failed') THEN (SELECT CASE e.error WHEN 'processor_still_running' THEN 'processor_response_unknown' ELSE e.error END FROM jobs e WHERE (e.operation_id=${idExpr} OR (e.ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(e.ancestors_json) a WHERE json_extract(a.value,'$.op')=${idExpr}))) AND e.active=1 AND e.state='blocked' AND e.error IN ('awaiting_confirmation','processor_response_unknown') ORDER BY e.updated_at DESC LIMIT 1) END AS waiting_reason`;
+const waitingReason=(idExpr:string)=>`CASE WHEN state IN ('blocked','waiting','failed') THEN (SELECT CASE e.error WHEN 'processor_still_running' THEN 'processor_response_unknown' ELSE e.error END FROM (
+  SELECT e.error,e.updated_at FROM jobs e WHERE e.operation_id=${idExpr} AND e.active=1 AND e.state='blocked' AND e.error IN ('awaiting_confirmation','processor_response_unknown')
+  UNION ALL
+  SELECT e.error,e.updated_at FROM jobs e WHERE e.ancestors_json!='[]' AND instr(e.ancestors_json,${idExpr})>0 AND e.active=1 AND e.state='blocked' AND e.error IN ('awaiting_confirmation','processor_response_unknown') AND EXISTS(SELECT 1 FROM json_each(e.ancestors_json) a WHERE json_extract(a.value,'$.op')=${idExpr})
+) e ORDER BY e.updated_at DESC LIMIT 1) END AS waiting_reason`;
 const summary=(row:Record<string,unknown>,title?:string):OperationSummary=>({id:String(row.id),kind:String(row.kind)||'processing',...(title?{title}:{}),state:row.state as OperationState,total:Number(row.total),notScheduled:Number(row.not_scheduled),optionalIssues:Number(row.total)-Number(row.not_scheduled)-states.reduce((sum,state)=>sum+Number(row[state]),0),counts:Object.fromEntries(states.map(state=>[state,Number(row[state])])) as OperationSummary['counts'],createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),...(row.waiting_reason?{waitingReason:row.waiting_reason as OperationSummary['waitingReason']}:{})});
 
 function groupClause(group?:'active'|'attention'|'completed'){
@@ -66,11 +70,22 @@ export class Operations {
    SELECT *,${waitingReason('projected.id')} FROM projected${outerClauses.length?' WHERE '+outerClauses.join(' AND '):''} ORDER BY op_rowid DESC LIMIT ?`).all(...innerValues,...outerValues,limit+1);
   return {items:rows.slice(0,limit).map(row=>summary(row,this.resolveTitle(String(row.id),String(row.kind)||'processing'))),nextCursor:rows.length>limit?Number(rows[limit-1].op_rowid):null,changeCursor:currentOperationChangeCursor(this.store),counts};
  }
+ summaryFromRow(row:Record<string,unknown>):OperationSummary{
+  const id=String(row.id),kind=String(row.kind)||'processing',state=String(row.state);
+  const waitingRow=state==='blocked'||state==='waiting'||state==='failed'
+   ?this.store.db.prepare(`SELECT ${waitingReason('target.id')} FROM (SELECT ? AS id, ? AS state) target`).get(id,state)
+   :undefined;
+  return summary({...row,waiting_reason:waitingRow?.waiting_reason??null},this.resolveTitle(id,kind));
+ }
  detail(id:string,cursor=0,limit=50):OperationDetail{
   const base=readOperationProgress(this.store,id);if(!base)throw new StoreError('Operation not found',404);
   const waitingRow=this.store.db.prepare(`SELECT ${waitingReason('target.id')} FROM (SELECT ? AS id, ? AS state) target`).get(id,base.state);
   const row={...base,waiting_reason:waitingRow?.waiting_reason??null};
-  const rows=this.store.db.prepare("SELECT rowid,id,kind,CASE WHEN kind LIKE 'memory.phase.%' THEN json_extract(input,'$.phase') END AS phase,state,attempts,available_at,error,updated_at,active,optional,depends_on FROM jobs WHERE (operation_id=? OR (ancestors_json!='[]' AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?))) AND rowid>? ORDER BY rowid LIMIT ?").all(id,id,cursor,limit+1);
+  const rows=this.store.db.prepare(`SELECT rowid,id,kind,CASE WHEN kind LIKE 'memory.phase.%' THEN json_extract(input,'$.phase') END AS phase,state,attempts,available_at,error,updated_at,active,optional,depends_on FROM (
+    SELECT rowid,id,kind,input,state,attempts,available_at,error,updated_at,active,optional,depends_on FROM jobs WHERE operation_id=? AND rowid>?
+    UNION ALL
+    SELECT rowid,id,kind,input,state,attempts,available_at,error,updated_at,active,optional,depends_on FROM jobs WHERE rowid IN (SELECT rowid FROM jobs WHERE ancestors_json!='[]' AND instr(ancestors_json,?)>0) AND rowid>? AND operation_id!=? AND EXISTS(SELECT 1 FROM json_each(ancestors_json) a WHERE json_extract(a.value,'$.op')=?)
+  ) ORDER BY rowid LIMIT ?`).all(id,cursor,id,cursor,id,id,limit+1);
   const page=rows.slice(0,limit);
   return {
    operation:summary(row,this.resolveTitle(id,String(row.kind)||'processing')),

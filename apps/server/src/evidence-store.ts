@@ -776,7 +776,12 @@ export class EvidenceStore {
   registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
   storageBreakdown():StorageMeterBreakdown{return this.ledger.breakdown();}
   stats() {
-    const counts=this.db.prepare("SELECT COUNT(*) captures,COALESCE(SUM(blob_hash IS NOT NULL),0) imageCaptures,COALESCE(SUM(CASE WHEN json_extract(json,'$.source')='activity' THEN 1 ELSE 0 END),0) activityEvents,COALESCE(SUM(CASE WHEN json_extract(json,'$.source')='media' THEN 1 ELSE 0 END),0) mediaEvents FROM captures").get() as {captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number};
+    const counts={
+      captures:Number((this.db.prepare('SELECT COUNT(*) n FROM captures').get() as {n:number}).n),
+      imageCaptures:Number((this.db.prepare('SELECT COUNT(*) n FROM captures WHERE blob_hash IS NOT NULL').get() as {n:number}).n),
+      activityEvents:Number((this.db.prepare("SELECT COUNT(*) n FROM captures WHERE json_extract(json,'$.source')='activity'").get() as {n:number}).n),
+      mediaEvents:Number((this.db.prepare("SELECT COUNT(*) n FROM captures WHERE json_extract(json,'$.source')='media'").get() as {n:number}).n),
+    };
     const times={firstCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at LIMIT 1').get()?.captured_at??null,lastCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at DESC LIMIT 1').get()?.captured_at??null};
     const blob=this.db.prepare('SELECT COUNT(*) blobs,COALESCE(SUM(bytes),0) imageBytes FROM assets WHERE hash IN (SELECT DISTINCT blob_hash FROM captures WHERE blob_hash IS NOT NULL)').get() as {blobs:number;imageBytes:number};
     const indexing=this.db.prepare('SELECT index_status status,COUNT(*) count FROM captures GROUP BY index_status HAVING COUNT(*)>0').all();

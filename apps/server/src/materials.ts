@@ -394,14 +394,15 @@ export class MaterialStore {
   /** Shared originals can embed one interpretation in several Materials. Retiring
    * that product withdraws every such view without changing their owner declarations. */
   private refreshRetiredImageMaterials(changedId:string){
-    if(!this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='image_product' AND current=0 AND json_extract(metadata_json,'$.kind')!='ocr' LIMIT 1").get())return;
+    const retiredProducts=(this.store.db.prepare(`SELECT DISTINCT p.id FROM material_heads changed
+      JOIN material_members m ON m.material_id=changed.id AND m.revision=changed.revision AND m.kind='capture' AND m.ref LIKE 'capture:%'
+      JOIN item_artifacts p ON p.item_id=substr(m.ref,9) AND p.kind='image_product' AND p.current=0
+      WHERE changed.id=? AND json_extract(p.metadata_json,'$.kind')!='ocr'`).all(changedId) as {id:string}[]).map(r=>r.id);
+    if(!retiredProducts.length)return;
     const ids=this.store.db.prepare(`SELECT DISTINCT h.id FROM material_heads h
       JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision
       JOIN json_each(r.manifest,'$.artifacts') artifact
-      JOIN item_artifacts p ON p.id=json_extract(artifact.value,'$.revision') AND p.kind='image_product'
-      WHERE h.retired=0 AND h.id!=? AND p.current=0 AND json_extract(p.metadata_json,'$.kind')!='ocr'
-      AND EXISTS(SELECT 1 FROM material_members m JOIN material_heads changed ON changed.id=m.material_id AND changed.revision=m.revision
-        WHERE changed.id=? AND m.kind='capture' AND m.ref='capture:'||p.item_id)`).all(changedId,changedId);
+      WHERE h.retired=0 AND h.id!=? AND json_extract(artifact.value,'$.revision') IN (SELECT value FROM json_each(?))`).all(changedId,JSON.stringify(retiredProducts));
     for(const row of ids){const material=this.get(String(row.id));if(material)this.republishContext(material,'derived');}
   }
   correctContext(id:string,expectedRevision:string,ownerRelation:OwnerRelation|null):MaterialRecord {
@@ -1069,7 +1070,7 @@ export class MaterialStore {
         const match='"'+term.replaceAll('"','""')+'"';
         clauses.push(`EXISTS(SELECT 1 FROM item_artifacts s WHERE s.id='mat_srch:'||h.id AND s.kind='material_searchable') AND (
           h.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind='material')
-          OR EXISTS(SELECT 1 FROM items_fts JOIN material_block_versions b ON CAST(b.id AS TEXT)=items_fts.item_id
+          OR EXISTS(SELECT 1 FROM items_fts JOIN material_block_versions b ON b.id=CAST(items_fts.item_id AS INTEGER)
             WHERE items_fts MATCH ? AND items_fts.kind='material_block' AND b.material_id=h.id AND b.from_sequence<=h.sequence
             AND (b.until_sequence IS NULL OR b.until_sequence>h.sequence))
           OR ${codingBoundary}${term.length>12000?` OR ${longCoding}`:''})`);
