@@ -1256,5 +1256,10 @@
   "{0} 步未安排": "{0} steps not scheduled",
   "整理资料": "Organized material",
   "{0} 步未完成": "{0} steps failed",
-  "{0} 步等待处理": "{0} steps waiting"
+  "{0} 步等待处理": "{0} steps waiting",
+  "重试全部失败记忆任务": "Retry all failed Memory jobs",
+  "已重新排队 {0} 个失败记忆任务，跳过 {1} 个暂不可重试任务。": "Requeued {0} failed Memory jobs; skipped {1} currently unavailable.",
+  "已重新排队 {0} 个失败记忆任务。": "Requeued {0} failed Memory jobs.",
+  "没有可立即重试的失败记忆任务（跳过 {0} 个）。": "No failed Memory jobs can be retried right now ({0} skipped).",
+  "当前没有失败的记忆任务。": "There are no failed Memory jobs right now."
 }

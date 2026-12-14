@@ -386,9 +386,23 @@ internal class CentralAdmin(
             }
         }
     }
-    fun memoryJobs() {
+    fun memoryJobs(notice: String? = null) {
         body.removeAllViews(); screens.setBack { screens.refresh() }
         ui.button(MoteI18n.text("开始提取"), true) { action("/api/memory-jobs") { run("/api/memory-jobs", it.getString("id")) } }
+        ui.button(MoteI18n.text("重试全部失败记忆任务")) {
+            action("/api/memory-jobs/retry-failed") { result ->
+                val retried = result.optInt("retried")
+                val skipped = result.optInt("skipped")
+                val message = when {
+                    retried > 0 && skipped > 0 -> MoteI18n.text("已重新排队 {0} 个失败记忆任务，跳过 {1} 个暂不可重试任务。", retried, skipped)
+                    retried > 0 -> MoteI18n.text("已重新排队 {0} 个失败记忆任务。", retried)
+                    skipped > 0 -> MoteI18n.text("没有可立即重试的失败记忆任务（跳过 {0} 个）。", skipped)
+                    else -> MoteI18n.text("当前没有失败的记忆任务。")
+                }
+                memoryJobs(message)
+            }
+        }
+        notice?.let { ui.text(it) }
         library.paged("/api/memory-jobs", ui.card()) { row, card ->
             ui.text(CentralMemoryJobPresentation.status(row), parent = card)
             ui.button(MoteI18n.text("查看详情"), parent = card) { run("/api/memory-jobs", row.getString("id")) }

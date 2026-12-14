@@ -20,6 +20,7 @@ const readyFrom=`FROM assistant_change_work w JOIN task_records t ON t.id=w.task
  LEFT JOIN source_connections s ON s.id=w.source_id`;
 const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,w.last_at DESC,w.key ASC`;
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
+export type AssistantReadySqlFilter={requireMaterial?:boolean;excludeSourceKinds?:readonly string[];excludeSourceIds?:readonly string[];maxBackfillAgeMs?:number};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
   material?:MaterialState;readiness:'pending'|'ready'|'partial';evidenceIds:string[]};
 
@@ -128,6 +129,7 @@ export class AssistantChangeFeed {
    CREATE INDEX IF NOT EXISTS assistant_change_work_task ON assistant_change_work(task_id);
    CREATE INDEX IF NOT EXISTS assistant_change_work_started ON assistant_change_work(started_batch) WHERE started_batch IS NOT NULL;
    CREATE INDEX IF NOT EXISTS assistant_change_work_unclaimed ON assistant_change_work(last_at DESC,key) WHERE started_batch IS NULL AND needs_review=0;
+   CREATE INDEX IF NOT EXISTS assistant_change_work_unstarted ON assistant_change_work(source_id,material_id) WHERE started_batch IS NULL AND needs_review=0;
    DROP TRIGGER IF EXISTS assistant_change_original;
    DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
    CREATE TRIGGER IF NOT EXISTS assistant_change_material AFTER UPDATE OF revision,retired,min_visible_sequence ON material_heads
@@ -395,15 +397,31 @@ export class AssistantChangeFeed {
   accept:(input:AssistantChangeInput)=>boolean,
   assertActive:()=>void=()=>{},
   acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
-  options?:{excludeSourceKinds?:readonly string[]},
+  options?:AssistantReadySqlFilter,
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
   assertActive();
-  const excludeClause=options?.excludeSourceKinds?.length?" AND COALESCE(json_extract(s.json,'$.kind'),'') NOT IN (SELECT value FROM json_each(?))":'';
+  const clauses:string[]=['w.started_batch IS NULL','w.needs_review=0'];
+  const filterParams:(string|number)[]=[];
+  if(options?.requireMaterial)clauses.push('w.material_id IS NOT NULL');
+  if(options?.excludeSourceKinds?.length){
+   clauses.push("COALESCE(json_extract(s.json,'$.kind'),'') NOT IN (SELECT value FROM json_each(?))");
+   filterParams.push(JSON.stringify([...new Set(options.excludeSourceKinds)]));
+  }
+  if(options?.excludeSourceIds?.length){
+   clauses.push('w.source_id NOT IN (SELECT value FROM json_each(?))');
+   filterParams.push(JSON.stringify([...new Set(options.excludeSourceIds)]));
+  }
+  if(options?.maxBackfillAgeMs!==undefined&&Number.isFinite(options.maxBackfillAgeMs)&&options.maxBackfillAgeMs>=0){
+   // Conservative SQL pushdown (+0.001 day ≈ 86s) skips obvious historical backfills
+   // inside SQLite while leaving exact millisecond boundary checks to acceptRow.
+   clauses.push(`(${contentTimeSql}='' OR ${ingestedTimeSql}='' OR julianday(${ingestedTimeSql}) IS NULL OR julianday(${contentTimeSql}) IS NULL OR (julianday(${ingestedTimeSql})-julianday(${contentTimeSql}))<=?)`);
+   filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
+  }
   const rows=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind
-   ${readyFrom} WHERE w.started_batch IS NULL AND w.needs_review=0${excludeClause}
+   ${readyFrom} WHERE ${clauses.join(' AND ')}
    ORDER BY ${readyOrder}`)
-   .all(...(options?.excludeSourceKinds?.length?[JSON.stringify(options.excludeSourceKinds)]:[])) as ReadyRow[];
+   .all(...filterParams) as ReadyRow[];
   const selected:ReadyChange[]=[];let skipped=0;
   for(const row of rows){
    assertActive();

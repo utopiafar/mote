@@ -151,6 +151,7 @@ export function Activity({ api, onNavigate, onOpen }: {
     onOpen: (ref: string) => void;
 }) {
     const [state, setState] = useState<ActivityFilterState>('active'), [kind, setKind] = useState(''), [selected, setSelected] = useState(() => new URLSearchParams(window.location.hash.split('?')[1]).get('work') ?? ''), [advanced, setAdvanced] = useState(()=>new URLSearchParams(window.location.hash.split('?')[1]).get('coding')==='receipts'), paging = useCursorPages();
+    const [bulkRetryBusy, setBulkRetryBusy] = useState(false), [bulkRetryNotice, setBulkRetryNotice] = useState(''), [bulkRetryError, setBulkRetryError] = useState('');
     const feed = useMemo(() => operationFeed(api), [api]), feedError = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
     const [related,setRelated] = useState(()=>new URLSearchParams(window.location.hash.split('?')[1] ?? ''));
     const materialId=related.get('materialId'),sourceId=related.get('sourceId');
@@ -189,6 +190,29 @@ export function Activity({ api, onNavigate, onOpen }: {
     };
 
     const items = data?.items ?? [];
+    const showBulkRetry = state === 'attention' && (kind === '' || kind === 'memory') && ((data?.counts?.attention ?? 0) > 0 || items.some(work => work.kind === 'memory' && work.state === 'failed'));
+    const retryFailedMemories = async () => {
+        setBulkRetryBusy(true);
+        setBulkRetryError('');
+        setBulkRetryNotice('');
+        try {
+            const result = await api.request<{ retried: number; skipped: number; jobIds: string[]; skippedReasons: Record<string, number> }>('/api/memory-jobs/retry-failed', { method: 'POST', body: JSON.stringify({}) });
+            if (result.retried > 0 && result.skipped > 0) {
+                setBulkRetryNotice(moteText('已重新排队 {0} 个失败记忆任务，跳过 {1} 个暂不可重试任务。', result.retried, result.skipped));
+            } else if (result.retried > 0) {
+                setBulkRetryNotice(moteText('已重新排队 {0} 个失败记忆任务。', result.retried));
+            } else if (result.skipped > 0) {
+                setBulkRetryNotice(moteText('没有可立即重试的失败记忆任务（跳过 {0} 个）。', result.skipped));
+            } else {
+                setBulkRetryNotice(moteText('当前没有失败的记忆任务。'));
+            }
+            refresh();
+        } catch (cause) {
+            setBulkRetryError(errorMessage(cause));
+        } finally {
+            setBulkRetryBusy(false);
+        }
+    };
     const runningItems = state === 'active' ? items.filter(work => work.state === 'running') : [];
     const waitingItems = state === 'active' ? items.filter(work => work.state !== 'running') : [];
     const groupedActive = state === 'active' && items.length > 0;
@@ -227,6 +251,13 @@ export function Activity({ api, onNavigate, onOpen }: {
                 {Object.entries(activityKinds).map(([value, entry]) => <option key={value} value={value}>{moteText(entry.label)}</option>)}
             </select>
         </div>
+        {showBulkRetry && <div className="activity-bulk-actions">
+            <button type="button" className="button subtle" disabled={bulkRetryBusy} onClick={() => void retryFailedMemories()}>
+                {bulkRetryBusy ? moteText('正在重新排队…') : moteText('重试全部失败记忆任务')}
+            </button>
+        </div>}
+        {bulkRetryNotice && <p className="notice" role="status">{bulkRetryNotice}</p>}
+        {bulkRetryError && <p className="notice error" role="alert">{bulkRetryError}</p>}
         {feedError !== undefined && <p role="status">{moteText('进度连接暂时中断，正在自动重连。')}</p>}
         {error !== undefined && <p className="notice error" role="alert">{errorMessage(error)} <button className="text-button" onClick={refresh}>{moteText('重试')}</button></p>}
         {loading && !data && <Loading/>}

@@ -3293,5 +3293,6 @@
   "{0} 需处理": "{0} attention",
   "目前没有正在运行的任务": "No running tasks",
   "目前没有排队中的任务": "No queued tasks",
-  "这里会显示已完成的任务": "Completed tasks appear here"
+  "这里会显示已完成的任务": "Completed tasks appear here",
+  "正在重新排队…": "Requeuing…"
 }
