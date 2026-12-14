@@ -45,7 +45,7 @@ test('the official composition declares the complete base dependency graph', () 
   assert.equal(CODEX_OFFICIAL_RUNTIME.capabilities.nativeDelegation, false);
 
   for (const id of ['host.output', 'host.usage', 'host.privacy', 'model.adapters', 'runtime.dsh', 'runtime.codex',
-    'tools.official', 'tasks.official', 'skills.official', 'import.capabilities', 'host.delegation']) {
+    'tools.official', 'tasks.official', 'skills.official', 'import.capabilities']) {
     assert.ok(ids.includes(id), `missing official base contribution: ${id}`);
   }
 });

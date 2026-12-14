@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
+import {parameterSchemaSpecToJsonSchema} from '../dist/tools/json-schema.js';
 import {ToolRegistry} from '../dist/tools/registry.js';
 import {toolInputSchema} from '../dist/tools/runtime-schema.js';
 import {ContextToolError} from '../dist/tool-errors.js';

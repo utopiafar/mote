@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {JsonSchemaError, parameterSchemaSpecToJsonSchema, type ParameterSchemaSpec} from '@deepseek-ai/dsh-tools';
+import {JsonSchemaError, parameterSchemaSpecToJsonSchema, type ParameterSchemaSpec} from './json-schema.js';
 import type {RuntimeToolIdentity} from '../runtime/contracts.js';
 import {ContextToolError} from '../tool-errors.js';
 import type {HostReadOperation, HostSessionPort} from './host-session.js';

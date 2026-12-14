@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
+import {parameterSchemaSpecToJsonSchema} from '../dist/tools/json-schema.js';
 import {ToolRegistry} from '../dist/tools/registry.js';
 import {toolInputSchema} from '../dist/tools/runtime-schema.js';
 import {ContextToolError} from '../dist/tool-errors.js';
@@ -9,8 +9,6 @@ import {createImageReadPack} from '../dist/tools/packs/images.js';
 import {
   codexImageMetadata,
   codexImageSteerInputs,
-  dshImageAttachmentInput,
-  dshPreparedValue,
 } from '../dist/tools/image-result.js';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -116,14 +114,6 @@ test('a reader without view support cannot be asked for regions or metadata', as
 test('pure runtime adapters prepare payloads without sending, confirming or copying pixels into metadata', () => {
   const view = {...viewFor(), id: 'generated-image', delivery: 'pending'};
   const payload = {source: 'untrusted_personal_context', id: 'generated-image', imageView: view, image, imageBudget: {remainingPayloads: 3}, toolUsage: {}, imageDelivery: 'generated-token'};
-  const attachment = dshImageAttachmentInput(image);
-  assert.equal(attachment.mediaType, 'image/png');
-  assert.equal(attachment.name, 'capture');
-  assert.deepEqual(attachment.data, bytes);
-
-  const rendered = dshPreparedValue({text: 'untrusted image payload text', images: [image]}, [{id: 'generated-attachment'}]);
-  assert.deepEqual(rendered, {text: 'untrusted image payload text', attachments: [{id: 'generated-attachment'}]});
-  assert.deepEqual(dshPreparedValue({text: 'metadata only'}, []), {text: 'metadata only'});
 
   const metadata = codexImageMetadata(payload);
   assert.equal(JSON.stringify(metadata).includes(encoded), false, 'metadata never duplicates base64');

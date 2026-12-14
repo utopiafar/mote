@@ -9,7 +9,7 @@ import {ProviderFailure} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {resolveHostOutput} from '../../../packages/agent/dist/host/run-session.js';
-import {boundedModelFetch} from '../../../packages/agent/dist/models/http-transport.js';
+import {createRequestBudget} from '../../../packages/agent/dist/models/request-budget.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {retainFailureContext} from '../src/execution-failures.js';
@@ -38,8 +38,6 @@ test('OpenCode Go Memory fits a long recording through the HTTP transport guard 
  };
  const {contextWindow}=resolveModelCapabilities({maxTokens});
  let sent=0,refused=0;
- const transport=boundedModelFetch(async()=>{sent++;return new Response('{}');},'http://127.0.0.1:4001',undefined,
-  {baseUrl,provider,protocol,contextWindow,maxTokens},()=>{refused++;});
  const calls:{phase:string;ids:string[]}[]=[];
  const failures:unknown[]=[];
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({
@@ -47,12 +45,10 @@ test('OpenCode Go Memory fits a long recording through the HTTP transport guard 
    const bridge=await startBridge(reader,input);
    try{
     const {system,tools,prompt,outputSchema}=assembleHostContext(input,bridge.seedEvidence,maxTokens);
-    const response=await transport(baseUrl+'/chat/completions',{method:'POST',body:JSON.stringify({
-     model,max_tokens:maxTokens,tools,response_format:outputSchema,
-     messages:[{role:'system',content:system},{role:'user',content:prompt}],
-    })});
-    await response.body?.cancel();
-    if(!response.ok)throw new ProviderFailure({category:'permanent',code:'processing_limit',executionStarted:false});
+    const budget=createRequestBudget(contextWindow,maxTokens,protocol);
+    const body={model,max_tokens:maxTokens,tools,response_format:outputSchema,messages:[{role:'system',content:system},{role:'user',content:prompt}]};
+    if(!budget.fit(body)){refused++;throw new ProviderFailure({category:'permanent',code:'processing_limit',executionStarted:false});}
+    sent++;
     const members=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members;
     assert.deepEqual(bridge.seedEvidence.map(record=>record.id),members.map(member=>member.id));
     assert.deepEqual(bridge.seedEvidence.map(record=>record.ocrText.length),members.map(member=>member.length));

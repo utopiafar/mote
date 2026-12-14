@@ -1,4 +1,4 @@
-import {parameterSchemaSpecToJsonSchema, type ParameterSchemaSpec} from '@deepseek-ai/dsh-tools';
+import {parameterSchemaSpecToJsonSchema, type ParameterSchemaSpec} from './json-schema.js';
 import type {CodexTool} from '../codex-session.js';
 import type {RuntimeToolDefinition, RuntimeToolIdentity} from '../runtime/contracts.js';
 import {deepFreeze, type ToolFields, type ToolSnapshotEntry} from './descriptor.js';

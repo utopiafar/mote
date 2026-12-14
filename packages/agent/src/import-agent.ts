@@ -1,5 +1,7 @@
 import {execFile} from 'node:child_process';
+import {existsSync, realpathSync} from 'node:fs';
 import {mkdir, readdir, readFile, stat, writeFile} from 'node:fs/promises';
+import {homedir} from 'node:os';
 import {dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {promisify} from 'node:util';
 import {randomUUID} from 'node:crypto';
@@ -31,15 +33,82 @@ export type {ImportAgentInput, ImportAgentLaunch, ImportAgentObserver, ImportAge
 const MAX_READ_BYTES = 512 * 1024;
 const execFileAsync = promisify(execFile);
 
+const IMPORT_SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'TERM'] as const;
+
+function buildImportSandboxEnv(workspaceReal: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {CI: '1', HOME: workspaceReal, TMPDIR: workspaceReal};
+  for (const key of IMPORT_SAFE_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function escapeSandboxPath(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function ancestorLiterals(root: string, descendant: string): string[] {
+  const rel = relative(root, descendant);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return [];
+  const result = [root];
+  let current = root;
+  for (const part of rel.split(sep).slice(0, -1)) {
+    current = join(current, part);
+    result.push(current);
+  }
+  return result;
+}
+
+function buildMacSandboxProfile(workspaceReal: string): string {
+  const homeReal = existsSync(homedir()) ? realpathSync(homedir()) : resolve(homedir());
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+    '(deny network*)',
+    '(deny file-write*)',
+    `(allow file-write* (subpath "${escapeSandboxPath(workspaceReal)}") (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr"))`,
+    `(deny file-read* (subpath "${escapeSandboxPath(homeReal)}"))`,
+  ];
+  for (const ancestor of ancestorLiterals(homeReal, workspaceReal)) {
+    lines.push(`(allow file-read-metadata (literal "${escapeSandboxPath(ancestor)}"))`);
+  }
+  const execReal = existsSync(process.execPath) ? realpathSync(process.execPath) : '';
+  if (execReal && !relative(homeReal, execReal).startsWith('..') && !isAbsolute(relative(homeReal, execReal))) {
+    const execRoot = dirname(dirname(execReal));
+    for (const ancestor of ancestorLiterals(homeReal, execRoot)) {
+      lines.push(`(allow file-read-metadata (literal "${escapeSandboxPath(ancestor)}"))`);
+    }
+    lines.push(`(allow file-read* (subpath "${escapeSandboxPath(execRoot)}"))`);
+  }
+  lines.push(`(allow file-read* (subpath "${escapeSandboxPath(workspaceReal)}"))`);
+  return lines.join('\n');
+}
+
+function isContained(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
 function resolveWorkspacePath(workspace: string, requested: unknown): string {
   if (typeof requested !== 'string' || !requested.trim()) throw new Error('Path must be a non-empty string');
-  const root = resolve(workspace);
+  const rawRoot = resolve(workspace);
+  const root = existsSync(rawRoot) ? realpathSync(rawRoot) : rawRoot;
   const target = isAbsolute(requested) ? resolve(requested) : resolve(root, requested);
-  const rel = relative(root, target);
-  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+  // Resolve the nearest existing ancestor canonically so OS symlinks (/var -> /private/var)
+  // work seamlessly while symlinks pointing outside the workspace are rejected.
+  let probe = target;
+  const suffix: string[] = [];
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    suffix.unshift(probe.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+    probe = parent;
+  }
+  const canonical = existsSync(probe) ? join(realpathSync(probe), ...suffix) : target;
+  if (!isContained(root, canonical)) {
     throw new Error('Path escapes the import workspace');
   }
-  return target;
+  return canonical;
 }
 
 const IMPORT_WORKSPACE_TOOLS: readonly RuntimeToolDefinition[] = Object.freeze([
@@ -141,9 +210,17 @@ async function runWorkspaceTool(workspace: string, name: string, args: Record<st
   }
   if (name === 'bash') {
     if (typeof args.command !== 'string' || !args.command.trim()) throw new Error('command must be a non-empty string');
+    const workspaceReal = existsSync(workspace) ? realpathSync(resolve(workspace)) : resolve(workspace);
+    const env = buildImportSandboxEnv(workspaceReal);
+    const useMacSandbox = process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec');
+    const bin = useMacSandbox ? '/usr/bin/sandbox-exec' : 'sh';
+    const cmdArgs = useMacSandbox
+      ? ['-p', buildMacSandboxProfile(workspaceReal), '/bin/sh', '-c', args.command]
+      : ['-c', args.command];
     try {
-      const {stdout, stderr} = await execFileAsync('sh', ['-c', args.command], {
-        cwd: resolve(workspace),
+      const {stdout, stderr} = await execFileAsync(bin, cmdArgs, {
+        cwd: workspaceReal,
+        env,
         timeout: 60_000,
         maxBuffer: 2 * 1024 * 1024,
         signal,

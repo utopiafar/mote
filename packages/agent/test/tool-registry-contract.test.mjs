@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assertObjectJsonSchema, parameterSchemaSpecToJsonSchema} from '@deepseek-ai/dsh-tools';
+import {assertObjectJsonSchema, parameterSchemaSpecToJsonSchema} from '../dist/tools/json-schema.js';
 import {
   HOST_READ_OPERATIONS,
   TOOL_DESCRIPTOR_API_VERSION,

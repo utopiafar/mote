@@ -5,7 +5,7 @@ import sharp from 'sharp';
 import {estimateToolPayloadTokens, estimateCodexRequestTokens} from '../dist/models/image-budget.js';
 import {estimateSerializedTokens} from '../dist/models/context-budget.js';
 import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from '../dist/models/request-budget.js';
-import {boundedModelFetch} from '../dist/models/http-transport.js';
+import {createHttpConversation} from '../dist/models/http-runner.js';
 
 // Generated transport data at the original full-image regression scale. The
 // journey separately verifies these bytes reach the selected model and ACK.
@@ -111,24 +111,45 @@ test('request accounting uses only the selected protocol and never infers it fro
   }
 });
 
-test('the HTTP admission adapter forwards the selected protocol and charges extraBody pseudo slots before I/O', async t => {
+test('the HTTP budget guard forwards the selected protocol and charges extraBody pseudo slots before I/O', async t => {
   const body = requests['OpenAI completions user image'][1];
-  for (const [name, protocol, input, extraBody, expected] of [
-    ['selected completions image', 'openai-completions', body, {}, 200],
-    ['unknown protocol', undefined, body, {}, 400],
-    ['wrong selected protocol', 'anthropic-messages', body, {}, 400],
-    ['extraBody cannot choose the protocol', 'anthropic-messages', body, {protocol: 'openai-completions'}, 400],
-    ['extraBody wrong-protocol image', 'openai-completions', {messages: [{role: 'user', content: 'Generated request'}]}, requests['OpenAI Responses user image without optional message type'][1], 400],
-    ['extraBody nested capture', 'openai-completions', {messages: [{role: 'user', content: 'Generated request'}]}, {metadata: body}, 400],
-  ]) await t.test(name, async () => {
-    const sent = [];
-    const transport = boundedModelFetch(async (_input, init) => {sent.push(JSON.parse(init.body)); return new Response('{}');}, 'http://generated-context.invalid', 32 * 1024 * 1024, {baseUrl: 'http://127.0.0.1:9/v1', provider: 'custom', protocol, contextWindow: window, maxTokens: output, extraBody});
-    const response = await transport('http://127.0.0.1:9/v1/chat/completions', {method: 'POST', body: JSON.stringify(input)});
-    assert.equal(response.status, expected);
-    await response.text();
-    assert.equal(sent.length, expected === 200 ? 1 : 0, 'irreducible overflow is rejected before provider I/O');
-    if (sent.length) assert.equal(fingerprint(sent[0]), fingerprint(body), 'all original image bytes reach the transport');
+  for (const [name, protocol, input, extraBody, expectedFit] of [
+    ['selected completions image', 'openai-completions', body, {}, true],
+    ['unknown protocol', undefined, body, {}, false],
+    ['wrong selected protocol', 'anthropic-messages', body, {}, false],
+    ['extraBody cannot choose the protocol', 'anthropic-messages', body, {protocol: 'openai-completions'}, false],
+    ['extraBody wrong-protocol image', 'openai-completions', {messages: [{role: 'user', content: 'Generated request'}]}, requests['OpenAI Responses user image without optional message type'][1], false],
+    ['extraBody nested capture', 'openai-completions', {messages: [{role: 'user', content: 'Generated request'}]}, {metadata: body}, false],
+  ]) await t.test(name, () => {
+    const merged = {...input, ...extraBody};
+    const before = fingerprint(merged);
+    const budget = createRequestBudget(window, output, protocol);
+    assert.equal(budget.fit(merged), expectedFit);
+    if (expectedFit) assert.equal(fingerprint(merged), before, 'all original image bytes stay intact when admitted');
   });
+
+  // Also verify createHttpConversation rejects irreducible extraBody overflow before any outbound fetch.
+  let sent = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { sent++; return new Response('{}'); };
+  t.after(() => { globalThis.fetch = origFetch; });
+  const conversation = createHttpConversation({
+    model: 'generated',
+    apiKey: 'generated',
+    protocol: 'openai-completions',
+    baseUrl: 'http://127.0.0.1:9/v1',
+    contextWindow: 12_000,
+    maxTokens: output,
+    extraBody: {metadata: {payload: 'x'.repeat(20_000)}},
+    systemPrompt: 'Generated',
+    tools: [],
+    executeTool: async () => ({text: '{}'}),
+  });
+  await assert.rejects(
+    conversation.run('Generated request', new AbortController().signal),
+    error => error.details?.code === 'processing_limit',
+  );
+  assert.equal(sent, 0, 'irreducible overflow is rejected before provider I/O');
 });
 
 test('delivered OpenAI Completions tool-image follow-ups and Google functionResponse images are evicted on overflow', () => {

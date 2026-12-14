@@ -1,7 +1,6 @@
 import type {ImageViewTrace} from '@mote/shared';
-import type {RuntimeToolPayload} from '../runtime/contracts.js';
 
-/** Pure DSH/Codex image payload adapters. They convert an already-authorized
+/** Pure Codex image payload adapters. They convert an already-authorized
  * Host image payload into the runtime value shapes. They never save an
  * attachment, send pixels, confirm a receipt, write a ledger or claim remote
  * model attention: the owning producer calls the real sender and the Host
@@ -22,30 +21,11 @@ export interface ImagePayload {
   readonly toolUsage?:unknown;
 }
 
-export interface DshImageAttachmentInput {
-  readonly data:Buffer;
-  readonly mediaType:string;
-  readonly name:'capture';
-}
-
 const imageMime=/^image\/(png|jpeg|webp)$/;
 
 function requireImage(image:{readonly mimeType:string;readonly data:string}|undefined):{readonly mimeType:string;readonly data:string}{
   if(!image||!imageMime.test(image.mimeType)||!image.data)throw new Error('Image payload has no authorized pixels');
   return image;
-}
-
-/** DSH `attachments.saveImage` input. The producer still owns the send and the
- * Host receipt; this only converts the authorized bytes. */
-export function dshImageAttachmentInput(image:{readonly mimeType:string;readonly data:string}):DshImageAttachmentInput{
-  const authorized=requireImage(image);
-  return {data:Buffer.from(authorized.data,'base64'),mediaType:authorized.mimeType,name:'capture'};
-}
-
-/** DSH SDK render value after the real saveImage call. It carries no token or
- * acknowledgment and never claims remote model attention. */
-export function dshPreparedValue(payload:RuntimeToolPayload,attachments:readonly unknown[]){
-  return {text:payload.text,...(attachments.length?{attachments}:{})};
 }
 
 /** Codex dynamic-tool metadata: identity and view only, never base64 bytes or a
