@@ -38,13 +38,35 @@ export class EvidenceArchive {
       const captureCols=db.prepare('PRAGMA table_info(captures)').all() as {name:string}[];
       if(!captureCols.some(col=>col.name==='observation_key'))db.exec('ALTER TABLE captures ADD COLUMN observation_key TEXT');
       const existingInsert=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='context_observation_insert'").get() as {sql?:string}|undefined;
-      if(existingInsert?.sql&&!existingInsert.sql.includes('observation_key')){
+      const existingDelete=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='context_observation_delete'").get() as {sql?:string}|undefined;
+      const existingDescendants=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='artifact_invalidate_descendants'").get() as {sql?:string}|undefined;
+      if((existingInsert?.sql&&!existingInsert.sql.includes('observation_key'))||(existingDelete?.sql&&existingDelete.sql.includes('json_each'))||(existingDescendants?.sql&&existingDescendants.sql.includes('json_each'))){
         db.exec(`
           DROP TRIGGER IF EXISTS context_observation_insert;
           DROP TRIGGER IF EXISTS context_observation_delete;
           DROP TRIGGER IF EXISTS context_observation_update;
           DROP TRIGGER IF EXISTS context_evidence_change;
+          DROP TRIGGER IF EXISTS artifact_invalidate_descendants;
         `);
+      }
+      if(!db.prepare("SELECT 1 FROM settings WHERE key='ctx-artifact-edges-v1'").get()){
+        if(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='ctx_artifact' LIMIT 1").get()){
+          db.exec(`
+            INSERT OR IGNORE INTO ctx_artifact_edges(artifact_id,edge_kind,target_id,target_revision)
+              SELECT a.id,'input',json_extract(i.value,'$.id'),''
+                FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i
+                WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id') IS NOT NULL
+              UNION ALL
+              SELECT a.id,'parent',json_extract(p.value,'$.id'),''
+                FROM item_artifacts a,json_each(a.metadata_json,'$.parents') p
+                WHERE a.kind='ctx_artifact' AND json_extract(p.value,'$.id') IS NOT NULL
+              UNION ALL
+              SELECT a.id,'material',json_extract(m.value,'$.materialId'),COALESCE(json_extract(m.value,'$.revision'),'')
+                FROM item_artifacts a,json_each(a.metadata_json,'$._materialDeps') m
+                WHERE a.kind='ctx_artifact' AND json_extract(m.value,'$.materialId') IS NOT NULL;
+          `);
+        }
+        db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('ctx-artifact-edges-v1','1')").run();
       }
       db.exec(`
         DROP TRIGGER IF EXISTS dirty_created;
@@ -71,16 +93,16 @@ export class EvidenceArchive {
         END;
         CREATE TRIGGER IF NOT EXISTS context_observation_delete BEFORE DELETE ON captures BEGIN
           ${upsertDirty('COALESCE(old.observation_key,mote_observation_key(old.json))')}
-          DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=old.id);
+          DELETE FROM item_artifacts WHERE id IN (SELECT artifact_id FROM ctx_artifact_edges WHERE edge_kind='input' AND target_id=old.id) AND +kind='ctx_artifact';
         END;
         CREATE TRIGGER IF NOT EXISTS context_observation_update AFTER UPDATE OF json ON captures WHEN new.json!=old.json BEGIN
           UPDATE captures SET observation_key=mote_observation_key(new.json) WHERE id=new.id;
-          DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=new.id);
+          DELETE FROM item_artifacts WHERE id IN (SELECT artifact_id FROM ctx_artifact_edges WHERE edge_kind='input' AND target_id=new.id) AND +kind='ctx_artifact';
           ${upsertDirty('COALESCE(old.observation_key,mote_observation_key(old.json))')}
           ${upsertDirty('mote_observation_key(new.json)')}
         END;
         CREATE TRIGGER IF NOT EXISTS context_evidence_change AFTER INSERT ON changes WHEN new.operation='supersede' BEGIN
-          DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id')=new.id);
+          DELETE FROM item_artifacts WHERE id IN (SELECT artifact_id FROM ctx_artifact_edges WHERE edge_kind='input' AND target_id=new.id) AND +kind='ctx_artifact';
           INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
             SELECT 'ctx_dirty:'||COALESCE(c.observation_key,mote_observation_key(c.json)),COALESCE(c.observation_key,mote_observation_key(c.json)),'ctx_dirty','1','','{}',1,CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT),CAST(CAST(unixepoch('subsec')*1000 AS INTEGER) AS TEXT)
             FROM captures c WHERE c.id=new.id
@@ -92,7 +114,7 @@ export class EvidenceArchive {
           DELETE FROM item_artifacts WHERE kind='mem_artifact_dep' AND item_id=old.id;
         END;
         CREATE TRIGGER IF NOT EXISTS artifact_invalidate_descendants BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
-          DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$.parents') p WHERE json_extract(p.value,'$.id')=old.id);
+          DELETE FROM item_artifacts WHERE id IN (SELECT artifact_id FROM ctx_artifact_edges WHERE edge_kind='parent' AND target_id=old.id) AND +kind='ctx_artifact';
         END;
         CREATE TRIGGER IF NOT EXISTS artifacts_fts_unified_insert AFTER INSERT ON item_artifacts WHEN new.kind='ctx_artifact' BEGIN
           INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'artifact','',new.content_text);

@@ -70,6 +70,49 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS item_artifacts_item ON item_artifacts(item_id,kind,current);
     CREATE INDEX IF NOT EXISTS item_artifacts_kind ON item_artifacts(kind,updated_at DESC);
     CREATE INDEX IF NOT EXISTS item_artifacts_kind_created ON item_artifacts(kind,created_at DESC);
+    CREATE INDEX IF NOT EXISTS item_artifacts_mem_dep_rev ON item_artifacts(revision,item_id) WHERE kind='mem_artifact_dep';
+
+    CREATE TABLE IF NOT EXISTS ctx_artifact_edges(
+      artifact_id TEXT NOT NULL,
+      edge_kind TEXT NOT NULL CHECK(edge_kind IN ('input','parent','material')),
+      target_id TEXT NOT NULL,
+      target_revision TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY(artifact_id,edge_kind,target_id,target_revision)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS ctx_artifact_edges_target ON ctx_artifact_edges(edge_kind,target_id,target_revision,artifact_id);
+
+    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_insert AFTER INSERT ON item_artifacts WHEN new.kind='ctx_artifact' BEGIN
+      INSERT OR IGNORE INTO ctx_artifact_edges(artifact_id,edge_kind,target_id,target_revision)
+        SELECT new.id,'input',json_extract(i.value,'$.id'),''
+          FROM json_each(new.metadata_json,'$._inputs') i
+          WHERE json_extract(i.value,'$.id') IS NOT NULL
+        UNION ALL
+        SELECT new.id,'parent',json_extract(p.value,'$.id'),''
+          FROM json_each(new.metadata_json,'$.parents') p
+          WHERE json_extract(p.value,'$.id') IS NOT NULL
+        UNION ALL
+        SELECT new.id,'material',json_extract(m.value,'$.materialId'),COALESCE(json_extract(m.value,'$.revision'),'')
+          FROM json_each(new.metadata_json,'$._materialDeps') m
+          WHERE json_extract(m.value,'$.materialId') IS NOT NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_update AFTER UPDATE OF metadata_json,kind ON item_artifacts WHEN old.kind='ctx_artifact' OR new.kind='ctx_artifact' BEGIN
+      DELETE FROM ctx_artifact_edges WHERE artifact_id=old.id;
+      INSERT OR IGNORE INTO ctx_artifact_edges(artifact_id,edge_kind,target_id,target_revision)
+        SELECT new.id,'input',json_extract(i.value,'$.id'),''
+          FROM json_each(new.metadata_json,'$._inputs') i
+          WHERE new.kind='ctx_artifact' AND json_extract(i.value,'$.id') IS NOT NULL
+        UNION ALL
+        SELECT new.id,'parent',json_extract(p.value,'$.id'),''
+          FROM json_each(new.metadata_json,'$.parents') p
+          WHERE new.kind='ctx_artifact' AND json_extract(p.value,'$.id') IS NOT NULL
+        UNION ALL
+        SELECT new.id,'material',json_extract(m.value,'$.materialId'),COALESCE(json_extract(m.value,'$.revision'),'')
+          FROM json_each(new.metadata_json,'$._materialDeps') m
+          WHERE new.kind='ctx_artifact' AND json_extract(m.value,'$.materialId') IS NOT NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_delete AFTER DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
+      DELETE FROM ctx_artifact_edges WHERE artifact_id=old.id;
+    END;
 
     CREATE TABLE IF NOT EXISTS item_chunks(
       id TEXT PRIMARY KEY,

@@ -1,0 +1,181 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
+import type {QueryInput} from '@mote/agent';
+import type {QueryResult,QueryScope} from '@mote/shared';
+import {buildApp} from '../src/app.js';
+import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {MaterialStore,materialId} from '../src/materials.js';
+import {SourceStore} from '../src/sources.js';
+import {installEvidenceDependencies} from '../src/evidence-dependencies.js';
+import {resolveDependencies} from '../src/conversation-lineage.js';
+import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
+import {ModelAuthorizationHost,agentModelConnection} from '../src/model-authorization-host.js';
+
+function fixture(t:import('node:test').TestContext){
+  const dir=mkdtempSync(join(tmpdir(),'mote-pr2-ctx-edges-'));
+  const store=new Store(dir);
+  const sources=new SourceStore(store);
+  const materials=new MaterialStore(store);
+  installEvidenceDependencies(store);
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  return {dir,store,sources,materials};
+}
+
+test('ctx_artifact_edges stays synchronized via triggers, powers indexed plans, and cascades invalidation',async t=>{
+  const {dir,store,sources,materials}=fixture(t);
+  sources.register({id:'src-1',name:'Generated Source',kind:'upload',deviceId:'dev-1',platform:'import',retention:'archive'});
+  const cap=await sources.upsert('src-1',{externalId:'ext-1',revision:'r1',observedAt:'2026-10-01T10:00:00Z',kind:'message',layer:'original',text:'Generated capture body'});
+  const mat=materials.publish({
+    id:materialId('src-1','ext-1'),kind:'mote.note',schemaVersion:1,title:'Generated Material',
+    origin:{sourceId:'src-1',externalId:'ext-1',firstAt:'2026-10-01T10:00:00Z',lastAt:'2026-10-01T10:00:00Z'},
+    blocks:[{id:'b0',kind:'text',format:'plain',text:'Generated capture body',memberIds:['m0']}],
+    members:[{id:'m0',kind:'capture',ref:'capture:'+cap.id}],
+    coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+  });
+
+  // Save a segment artifact (with _inputs + _materialDeps) and a child semantic artifact (with parents).
+  const capFp=store.archive.fingerprint(cap.id)!;
+  const seg=store.archive.save('art-seg-1','grp-1','rev-1',{kind:'segment',text:'Generated seg',metadata:{}},[{id:cap.id,fingerprint:capFp}],'proc','1','cfg',[cap.id],[],[{ref:mat.ref,offset:0,length:10}]);
+  const sem=store.archive.save('art-sem-1','grp-1','rev-1',{kind:'semantic',text:'Generated sem',metadata:{summary:'ok'}},[{id:cap.id,fingerprint:capFp}],'proc','1','cfg',[cap.id],[{id:seg.id,revision:seg.revision}],[{ref:mat.ref,offset:0,length:10}]);
+  assert.equal(seg.id,'art-seg-1');
+  assert.equal(sem.id,'art-sem-1');
+
+  const edges=store.db.prepare('SELECT artifact_id,edge_kind,target_id,target_revision FROM ctx_artifact_edges ORDER BY artifact_id,edge_kind,target_id').all() as {artifact_id:string;edge_kind:string;target_id:string;target_revision:string}[];
+  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.edge_kind==='input'&&e.target_id===cap.id));
+  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.edge_kind==='material'&&e.target_id===mat.id&&e.target_revision===mat.revision));
+  assert.ok(edges.some(e=>e.artifact_id==='art-sem-1'&&e.edge_kind==='parent'&&e.target_id==='art-seg-1'));
+
+  // Verify EXPLAIN QUERY PLAN for candidates() uses ctx_artifact_edges_target (no json_each on item_artifacts).
+  const candidatesPlan=store.db.prepare(`EXPLAIN QUERY PLAN WITH RECURSIVE related(id) AS (
+    SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
+    UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=? AND e.target_revision=?
+    UNION SELECT e.artifact_id FROM ctx_artifact_edges e JOIN related r ON e.target_id=r.id WHERE e.edge_kind='parent'
+  ) SELECT a.id,a.revision FROM related r JOIN item_artifacts a ON a.id=r.id
+    WHERE +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`)
+    .all(JSON.stringify([cap.id]),mat.id,mat.revision).map(r=>String(r.detail)).join(' | ');
+  assert.match(candidatesPlan,/ctx_artifact_edges_target/);
+  assert.doesNotMatch(candidatesPlan,/item_artifacts_kind/);
+
+  // Verify resolveDependencies finds parents & capture via ctx_artifact_edges without scanning unrelated branches.
+  const otherCap=await sources.upsert('src-1',{externalId:'ext-2',revision:'r1',observedAt:'2026-10-01T11:00:00Z',kind:'message',layer:'original',text:'Unrelated capture body'});
+  store.archive.save('art-other','grp-2','rev-1',{kind:'segment',text:'Unrelated seg',metadata:{}},[{id:otherCap.id,fingerprint:store.archive.fingerprint(otherCap.id)!}],'proc','1','cfg',[otherCap.id],[],[]);
+  const resolved=resolveDependencies(store,{version:1,complete:true,ids:['art-sem-1']})!;
+  assert.ok(resolved.ids.includes('art-seg-1'));
+  assert.ok(resolved.ids.includes(cap.id));
+  assert.ok(!resolved.ids.includes('art-other'));
+  assert.ok(!resolved.ids.includes(otherCap.id));
+
+  // Verify legacy backfill when ctx-artifact-edges-v1 marker is absent and edges table is cleared.
+  store.db.exec("DELETE FROM ctx_artifact_edges; DELETE FROM settings WHERE key='ctx-artifact-edges-v1';");
+  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM ctx_artifact_edges').get()!.n),0);
+  const reopened=new Store(dir);
+  try{
+    assert.ok(Number(reopened.db.prepare('SELECT COUNT(*) n FROM ctx_artifact_edges').get()!.n)>=6,'reopen must backfill ctx_artifact_edges from existing ctx_artifact rows');
+  }finally{reopened.close();}
+
+  // Deleting parent segment cascades to child semantic artifact and removes all deleted artifact edges.
+  store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run('art-seg-1');
+  assert.equal(store.archive.get('art-sem-1'),undefined,'descendant semantic artifact must cascade delete');
+  assert.equal(Number(store.db.prepare("SELECT COUNT(*) n FROM ctx_artifact_edges WHERE artifact_id IN ('art-seg-1','art-sem-1')").get()!.n),0,'all deleted artifact edges must be cleaned up');
+});
+
+test('ModelAuthorizationHost.disclosure uses metadata-only reads and batched SQL without loading full capture bodies',async t=>{
+  const {store,sources,materials}=fixture(t);
+  sources.register({id:'src-auth',name:'Auth Source',kind:'upload',deviceId:'dev-auth',platform:'import',retention:'archive'});
+  const cap=await sources.upsert('src-auth',{externalId:'ext-a',revision:'r1',observedAt:'2026-10-01T10:00:00Z',kind:'message',layer:'original',text:'Generated large body '.repeat(50)});
+  const mat=materials.publish({
+    id:materialId('src-auth','ext-a'),kind:'mote.note',schemaVersion:1,title:'Auth Material',
+    origin:{sourceId:'src-auth',externalId:'ext-a',firstAt:'2026-10-01T10:00:00Z',lastAt:'2026-10-01T10:00:00Z'},
+    blocks:[{id:'b0',kind:'text',format:'plain',text:'Generated block',memberIds:['m0']}],
+    members:[{id:'m0',kind:'capture',ref:'capture:'+cap.id}],
+    coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+  });
+  const anchorId=materials.evidenceIds(mat.ref)[0]!;
+  const control=new BackgroundModelAuthorization(store);
+  const host=new ModelAuthorizationHost(control,store,materials);
+
+  // Spy on store.evidence (full body loader) — disclosure() must NOT invoke it.
+  const fullReads=t.mock.method(store,'evidence');
+  const disclosures=host.disclosure([cap.id,anchorId,randomUUID()]);
+  assert.equal(fullReads.mock.callCount(),0,'disclosure() must use evidenceMetadata rather than loading full ocrText bodies');
+  assert.ok(disclosures.length>=2);
+  assert.ok(disclosures.every(d=>d.sourceId==='src-auth'));
+});
+
+test('assistant followup cards on a multi-anchor Material bind cited anchor and capture without absorbing uncited anchors',async t=>{
+  const dataDir=mkdtempSync(join(tmpdir(),'mote-pr2-followup-anchors-'));
+  const config:ConfigurationPlatformOptions={path:join(dataDir,'mote.yaml'),privateCredential:{token:'generated-pr2-owner',tokenPath:'fixture'},
+    initialDocument:{version:1,revision:0,storage:{dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},
+      execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async(input:QueryInput):Promise<QueryResult>=>{
+    const ctx=input.taskContext as {originals:{id:string;offset:number;quote:string}[]};
+    const proof=ctx.originals.find(o=>o.quote.includes('Block 00 target'))!;
+    assert.ok(proof,'first block quote must be present in context');
+    return {
+      answer:JSON.stringify({
+        reason:'Generated single-anchor card',
+        cards:[{action:'new',cardId:null,relatedCardIds:[],title:'Generated block-0 action',body:'Follow up on block 0.',reason:'Block 0 asks for follow-up.',evidence:[{id:proof.id,offset:proof.offset,quote:'Block 00 target'}],matterId:null}],
+        commitments:[],
+      }),
+      citations:[],trace:[],runId:randomUUID(),
+      evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??[])]},
+    };
+  },close:async()=>{}}});
+  await node.app.ready();
+  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
+
+  const sourceId='src-multi-anchor',at='2026-10-01T10:00:00.000Z',all:QueryScope={kind:'all'};
+  node.sources.register({id:sourceId,name:'Multi-Anchor Source',kind:'custom',deviceId:'dev-ma',platform:'import'});
+  const cap=await node.sources.upsert(sourceId,{externalId:'doc-1',revision:'r1',observedAt:at,kind:'message',layer:'original',text:'Block 00 target needs follow-up.'});
+  const blocks=Array.from({length:60},(_,i)=>({
+    id:`b${String(i).padStart(2,'0')}`,kind:'text' as const,format:'plain' as const,
+    text:i===0?'Block 00 target needs follow-up.':`Uncited filler segment ${i}`,
+    memberIds:['m0'],
+  }));
+  const mat=node.materials.publish({
+    id:materialId(sourceId,'doc-1'),kind:'mote.note',schemaVersion:1,title:'Large Multi-Block Material',
+    origin:{sourceId,externalId:'doc-1',deviceId:'dev-ma',firstAt:at,lastAt:at},
+    members:[{id:'m0',kind:'capture',ref:'capture:'+cap.id}],
+    blocks,coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
+  });
+  const allAnchors=node.materials.evidenceIds(mat.ref);
+  assert.equal(allAnchors.length,60);
+
+  const profile=node.modelSettings.select('chat');
+  const admission={identities:[],connections:[agentModelConnection({kind:'profile',id:profile.id},profile.settings)]};
+  const started=await node.featureServices.assistantFollowup.start(
+    {operationId:'generated:'+randomUUID(),requestId:randomUUID(),scope:all,materialRefs:[mat.ref],mode:{kind:'change'}},
+    admission,
+  );
+  const batchId=node.featureServices.assistantFollowup.progress(started.id).batch!.task.id;
+  const deadline=Date.now()+10_000;
+  while(Date.now()<deadline){
+    const state=node.batchProcessing.progress(batchId).task.state;
+    if(['succeeded','failed','stale','cancelled'].includes(state))break;
+    await new Promise(r=>setTimeout(r,15));
+  }
+  assert.equal(node.batchProcessing.progress(batchId).task.state,'succeeded');
+  const result=await node.featureServices.assistantFollowup.finish(started.id);
+  const cardId=result.cardIds[0]!;
+  assert.ok(cardId,'expected one published card');
+
+  const storedEvidence=node.store.db.prepare('SELECT evidence_id FROM assistant_card_evidence WHERE card_id=?').all(cardId).map(r=>String(r.evidence_id));
+  assert.ok(storedEvidence.includes(cap.id),'card must remain bound to underlying capture member');
+  assert.ok(storedEvidence.includes(allAnchors[0]!),'card must remain bound to cited anchor');
+  assert.ok(storedEvidence.length<=10,`expected bounded card evidence (<=10), got ${storedEvidence.length} out of ${allAnchors.length} anchors`);
+
+  // Verify card is visible, hides when source is disabled, and permanently retires when the underlying capture is deleted.
+  assert.equal(node.featureServices.assistantCards.get(cardId,all).id,cardId);
+  node.sources.update(sourceId,{enabled:false});
+  assert.throws(()=>node.featureServices.assistantCards.get(cardId,all),/not found/i,'disabling the source must hide the published card');
+  node.sources.update(sourceId,{enabled:true});
+  assert.equal(node.featureServices.assistantCards.get(cardId,all).id,cardId);
+  node.store.delete(cap.id);
+  assert.throws(()=>node.featureServices.assistantCards.get(cardId,all),/not found/i,'deleting the underlying capture must permanently retire the published card');
+  assert.equal(Number(node.store.db.prepare('SELECT COUNT(*) n FROM assistant_card_evidence WHERE card_id=?').get(cardId)!.n),0,'deletion must purge assistant_card_evidence rows');
+});

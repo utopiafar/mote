@@ -18,13 +18,13 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
   let statements=lineageStatements.get(store);
   if(!statements){
     statements={schema:store.db.prepare(`SELECT name FROM sqlite_master WHERE name IN
-      ('evidence_dependency_edges','material_evidence','material_evidence_dependencies') ORDER BY name`),parents:new Map()};
+      ('ctx_artifact_edges','evidence_dependency_edges','material_evidence','material_evidence_dependencies') ORDER BY name`),parents:new Map()};
     lineageStatements.set(store,statements);
   }
   // Retain compiled SQL only. Schema availability and every edge are read from
   // the current transaction, including after a plugin installs its tables.
   const tables=statements.schema.all().map(row=>row.name),key=tables.join(',');
-  const graph=tables.includes('evidence_dependency_edges'),materialInputs=tables.includes('material_evidence'),materialEvidence=tables.includes('material_evidence_dependencies');
+  const ctxEdges=tables.includes('ctx_artifact_edges'),graph=tables.includes('evidence_dependency_edges'),materialInputs=tables.includes('material_evidence'),materialEvidence=tables.includes('material_evidence_dependencies');
   // A recursive join to the compound graph view materializes every edge and
   // parses unrelated file/Memory JSON before looking up even one original.
   // Push each bounded set of selected child IDs into the view so its branches
@@ -38,7 +38,9 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
     UNION SELECT parent_id FROM file_evidence_links WHERE capture_id IN (SELECT id FROM selected)
     UNION SELECT capture_id FROM file_chunks WHERE id IN (SELECT id FROM selected)
     ${materialEvidence?'UNION SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id IN (SELECT id FROM selected)':''}
-    ${materialInputs?"UNION SELECT e.id FROM item_artifacts ia,json_each(ia.metadata_json,'$._materialDeps') m JOIN material_evidence e ON e.material_id=json_extract(m.value,'$.materialId') AND e.revision=json_extract(m.value,'$.revision') WHERE ia.kind='ctx_artifact' AND ia.id IN (SELECT id FROM selected)":''}`);
+    ${materialInputs?(ctxEdges
+      ?"UNION SELECT e.id FROM ctx_artifact_edges ce JOIN material_evidence e ON e.material_id=ce.target_id AND e.revision=ce.target_revision WHERE ce.edge_kind='material' AND ce.artifact_id IN (SELECT id FROM selected)"
+      :"UNION SELECT e.id FROM selected s JOIN item_artifacts ia ON ia.id=s.id JOIN json_each(ia.metadata_json,'$._materialDeps') m JOIN material_evidence e ON e.material_id=json_extract(m.value,'$.materialId') AND e.revision=json_extract(m.value,'$.revision') WHERE +ia.kind='ctx_artifact'"):''}`);
     statements.parents.set(key,parents);
   }
   const seen=new Set(value.ids),pending=[...seen];

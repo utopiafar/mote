@@ -54,16 +54,16 @@ function evidenceMaterialLineageSchema(db:DatabaseSync){db.exec(`
     DROP TABLE IF EXISTS artifact_material_inputs;
     CREATE TRIGGER artifact_material_revision_change AFTER UPDATE OF revision,retired ON material_heads
       WHEN new.revision!=old.revision OR new.retired!=old.retired BEGIN
-      DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(
-        SELECT 1 FROM json_each(metadata_json,'$._materialDeps') m
-        WHERE json_extract(m.value,'$.materialId')=new.id AND json_extract(m.value,'$.revision')!=new.revision
-      );
+      DELETE FROM item_artifacts WHERE id IN (
+        SELECT artifact_id FROM ctx_artifact_edges
+        WHERE edge_kind='material' AND target_id=new.id AND (new.retired!=0 OR target_revision!=new.revision)
+      ) AND +kind='ctx_artifact';
     END;
     CREATE TRIGGER artifact_material_removed BEFORE DELETE ON material_heads BEGIN
-      DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(
-        SELECT 1 FROM json_each(metadata_json,'$._materialDeps') m
-        WHERE json_extract(m.value,'$.materialId')=old.id
-      );
+      DELETE FROM item_artifacts WHERE id IN (
+        SELECT artifact_id FROM ctx_artifact_edges
+        WHERE edge_kind='material' AND target_id=old.id
+      ) AND +kind='ctx_artifact';
     END;
   `);}
 
@@ -74,8 +74,8 @@ export const evidenceDependenciesWithoutMaterialsInstallation={owner:"evidence-d
 function evidenceDependenciesWithoutMaterialsSchema(db:DatabaseSync){db.exec(`
  DROP VIEW IF EXISTS evidence_dependency_edges;
  CREATE VIEW evidence_dependency_edges AS
- SELECT 'capture' parent_kind,json_extract(i.value,'$.id') parent_id,'context_artifact' child_kind,a.id child_id FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact'
- UNION ALL SELECT 'context_artifact',json_extract(p.value,'$.id'),'context_artifact',a.id FROM item_artifacts a,json_each(a.metadata_json,'$.parents') p WHERE a.kind='ctx_artifact'
+ SELECT 'capture' parent_kind,target_id parent_id,'context_artifact' child_kind,artifact_id child_id FROM ctx_artifact_edges WHERE edge_kind='input'
+ UNION ALL SELECT 'context_artifact',target_id,'context_artifact',artifact_id FROM ctx_artifact_edges WHERE edge_kind='parent'
  UNION ALL SELECT 'capture',capture_id,'file_artifact',id FROM file_artifacts
  UNION ALL SELECT 'file_artifact',p.value,'file_artifact',a.id FROM file_artifacts a,json_each(a.json,'$.inputArtifacts') p
  UNION ALL SELECT 'file_artifact',artifact_id,'file_chunk',id FROM file_chunks
@@ -90,8 +90,8 @@ export const evidenceDependenciesWithMaterialsInstallation={owner:"evidence-depe
 function evidenceDependenciesWithMaterialsSchema(db:DatabaseSync){db.exec(`
  DROP VIEW IF EXISTS evidence_dependency_edges;
  CREATE VIEW evidence_dependency_edges AS
- SELECT 'capture' parent_kind,json_extract(i.value,'$.id') parent_id,'context_artifact' child_kind,a.id child_id FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact'
- UNION ALL SELECT 'context_artifact',json_extract(p.value,'$.id'),'context_artifact',a.id FROM item_artifacts a,json_each(a.metadata_json,'$.parents') p WHERE a.kind='ctx_artifact'
+ SELECT 'capture' parent_kind,target_id parent_id,'context_artifact' child_kind,artifact_id child_id FROM ctx_artifact_edges WHERE edge_kind='input'
+ UNION ALL SELECT 'context_artifact',target_id,'context_artifact',artifact_id FROM ctx_artifact_edges WHERE edge_kind='parent'
  UNION ALL SELECT 'capture',capture_id,'file_artifact',id FROM file_artifacts
  UNION ALL SELECT 'file_artifact',p.value,'file_artifact',a.id FROM file_artifacts a,json_each(a.json,'$.inputArtifacts') p
  UNION ALL SELECT 'file_artifact',artifact_id,'file_chunk',id FROM file_chunks

@@ -1,5 +1,3 @@
-import {retiredConversationRoot} from './conversation-retention.js';
-import {releasedMemoryOriginal} from './memory-original-retention.js';
 import {moteConversationSourceId,type CaptureInput} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import type {ModelSettings} from '@mote/shared/models';
@@ -69,8 +67,20 @@ export class ModelAuthorizationHost {
     return this.control.run(id,task,signal);
   }
   disclosure(ids:readonly string[]):ModelDisclosure[]{
-    const records=[...this.store.evidence([...ids]),...this.materials.evidence([...ids]),...(this.files?.evidence([...ids])??[])];
-    return [...records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId})),...ids.flatMap(id=>{const root=retiredConversationRoot(this.store,id),released=releasedMemoryOriginal(this.store,id);return [...(root?[{sourceId:root.scope.sourceId??'device:'+root.scope.deviceId}]:[]),...(released?[{sourceId:released.record.provenance?.sourceId??'device:'+released.record.deviceId}]:[])];})];
+    const uniqueIds=[...new Set(ids)];
+    if(!uniqueIds.length)return [];
+    const records=[...this.store.evidenceMetadata(uniqueIds),...this.materials.evidence(uniqueIds,false,true),...(this.files?.evidence(uniqueIds,true)??[])];
+    const encoded=JSON.stringify(uniqueIds),db=this.store.db;
+    const disclosures:ModelDisclosure[]=records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId}));
+    for(const row of db.prepare('SELECT json FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
+      const root=JSON.parse(row.json) as {scope?:{sourceId?:string;deviceId?:string}};
+      if(root.scope)disclosures.push({sourceId:root.scope.sourceId??'device:'+root.scope.deviceId});
+    }
+    for(const row of db.prepare('SELECT json FROM memory_provider_evidence_revocations WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
+      const released=(JSON.parse(row.json) as {releasedOriginal?:{record?:{provenance?:{sourceId?:string};deviceId?:string}}}).releasedOriginal;
+      if(released?.record)disclosures.push({sourceId:released.record.provenance?.sourceId??'device:'+released.record.deviceId});
+    }
+    return disclosures;
   }
   assertEvidence(ids:readonly string[]|(()=>readonly string[])){
     this.control.assertDisclosure(()=>this.disclosure(typeof ids==='function'?ids():ids));
