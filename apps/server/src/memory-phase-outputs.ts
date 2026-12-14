@@ -72,25 +72,74 @@ export class MemoryPhaseOutputs {
  }
  run<T>(options:{batchId:string;jobId:string;phase:'extract'|'review';inputHash:string;generation:string;signal:AbortSignal;validate:()=>boolean;execute:(signal:AbortSignal)=>Promise<T>;assertCommit:()=>void}):Promise<T>{
   const {batchId,jobId,phase,inputHash}=options,id=this.id(batchId,phase,inputHash);
-  return this.engine.runStep({id,operationId:'memory:'+jobId,kind:'memory.phase',pool:'memory.phase',input:{batchId,jobId,phase,inputHash,generation:options.generation},signal:options.signal,
+  this.retireWaiting(jobId,batchId,phase,id);
+  return this.engine.runStep({id,operationId:'memory:'+jobId,kind:'memory.phase',pool:'memory.phase',generation:{slot:`memory-phase:${batchId}:${phase}`,version:inputHash},input:{batchId,jobId,phase,inputHash,generation:options.generation},signal:options.signal,
    policy:EXECUTION_POLICIES.modelCall,missingDurableResultCode:'memory_phase_output_missing',validate:options.validate,
    execute:options.execute,commit:output=>{options.assertCommit();const plain=JSON.stringify(output),json=JSON.stringify({output_hash:sha256(plain),private:encodeMemoryPrivate(this.store,output)}),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,?,?,1,?,?)").run('mpo:'+id,batchId,phase,inputHash,json,now,now);},
    read:()=>{if(!options.validate())throw new ExecutionFailure('stale','input_changed');return this.read<T>(id,inputHash);},project:()=>{},classify:error=>error instanceof StoreError&&error.statusCode===507?new ExecutionFailure('blocked','storage_full'):new ExecutionFailure('permanent','memory_phase_failed')});
  }
+ retireWaiting(jobId:string,batchId:string,phase?:'extract'|'review',keepStepId?:string){
+  const rows=this.store.db.prepare(
+   `SELECT id FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'memory.phase.%' AND state='waiting'
+    AND json_extract(input,'$.batchId')=?${phase?" AND json_extract(input,'$.phase')=?":''}`
+  ).all(...(phase?['memory:'+jobId,batchId,phase]:['memory:'+jobId,batchId])) as {id:string}[];
+  const ids=rows.map(r=>r.id).filter(id=>id!==keepStepId);
+  if(ids.length)this.engine.retireWaitingSteps(ids,'superseded');
+ }
+ /** Reconcile orphaned dynamic memory.phase.* steps left in state='waiting'
+  * after their parent job or batch reached a terminal/non-runnable state. */
+ reconcileOrphans(){
+  const db=this.store.db;
+  const rows=db.prepare("SELECT id,operation_id,input FROM jobs WHERE state='waiting' AND active=1 AND kind LIKE 'memory.phase.%'").all() as {id:string;operation_id:string;input:string}[];
+  if(!rows.length)return 0;
+  const orphanIds:string[]=[];
+  for(const row of rows){
+   let jobId:string|undefined,batchId:string|undefined;
+   try{
+    const parsed=JSON.parse(row.input) as {jobId?:string;batchId?:string};
+    jobId=parsed.jobId;batchId=parsed.batchId;
+   }catch{orphanIds.push(row.id);continue;}
+   if(!jobId||!batchId){orphanIds.push(row.id);continue;}
+   const jobStatus=db.prepare("SELECT json_extract(json,'$.status') status FROM memory_jobs WHERE id=?").get(jobId)?.status;
+   if(!jobStatus||['completed','failed','cancelled','waiting_for_input'].includes(String(jobStatus))){orphanIds.push(row.id);continue;}
+   const batchStep=db.prepare('SELECT state FROM jobs WHERE id=?').get(batchId) as {state?:string}|undefined;
+   if(!batchStep||['succeeded','failed','blocked','stale','cancelled'].includes(String(batchStep.state))){orphanIds.push(row.id);continue;}
+  }
+  return this.engine.retireWaitingSteps(orphanIds,'orphaned');
+ }
  retryFailed(batchId:string,ownerAction:boolean,generation:string){
   let extractionFailure:ExecutionFailureReceipt|undefined;
-  for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.generation')=? AND state IN ('failed','blocked')").all(batchId,generation)){
-   const id=String(row.id),failure=this.engine.failure(id);
+  const rows=this.store.db.prepare("SELECT id,active,json_extract(input,'$.generation') generation,state FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND state IN ('waiting','failed','blocked') ORDER BY rowid DESC").all(batchId) as {id:string;active:number;generation:string|null;state:string}[];
+  const retireIds:string[]=[];
+  for(const row of rows){
+   if(row.state==='waiting'){
+    if(!row.active||row.generation!==generation)retireIds.push(row.id);
+    continue;
+   }
+   if(!row.active||row.generation!==generation)continue;
+   const failure=this.engine.failure(row.id);
    if(failure?.phase==='extract'&&failure.state==='failed'&&(!extractionFailure||failure.at>extractionFailure.at))extractionFailure=failure;
-   this.engine.retry(id,ownerAction);
+   this.engine.retry(row.id,ownerAction);
   }
+  if(retireIds.length)this.engine.retireWaitingSteps(retireIds,'superseded');
   return extractionFailure;
  }
  /** A successful model transport can explicitly report incomplete evaluation.
   * An owner retry must re-review it, never replay that saved verdict forever. */
- retryReview(batchId:string,ownerAction:boolean){
-  for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')='review' AND state IN ('succeeded','failed','blocked')").all(batchId)){
-   this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+String(row.id));this.engine.retry(String(row.id),ownerAction);
+ retryReview(batchId:string,ownerAction:boolean,generation?:string){
+  const rows=this.store.db.prepare(`SELECT id,state,active,json_extract(input,'$.generation') generation FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')='review' AND state IN ('waiting','succeeded','failed','blocked') ORDER BY rowid DESC`).all(batchId) as {id:string;state:string;active:number;generation:string|null}[];
+  let retried=false;
+  const retireIds:string[]=[];
+  for(const row of rows){
+   const matches=!generation||row.generation===generation;
+   if(!retried&&row.active&&matches&&['succeeded','failed','blocked'].includes(row.state)){
+    this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+row.id);
+    this.engine.retry(row.id,ownerAction);
+    retried=true;
+    continue;
+   }
+   if(row.state==='waiting')retireIds.push(row.id);
   }
+  if(retireIds.length)this.engine.retireWaitingSteps(retireIds,'superseded');
  }
 }

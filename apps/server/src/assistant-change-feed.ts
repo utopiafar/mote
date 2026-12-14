@@ -126,6 +126,8 @@ export class AssistantChangeFeed {
    CREATE INDEX IF NOT EXISTS assistant_change_work_material ON assistant_change_work(material_id);
    CREATE INDEX IF NOT EXISTS assistant_change_work_capture ON assistant_change_work(capture_id);
    CREATE INDEX IF NOT EXISTS assistant_change_work_task ON assistant_change_work(task_id);
+   CREATE INDEX IF NOT EXISTS assistant_change_work_started ON assistant_change_work(started_batch) WHERE started_batch IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS assistant_change_work_unclaimed ON assistant_change_work(last_at DESC,key) WHERE started_batch IS NULL AND needs_review=0;
    DROP TRIGGER IF EXISTS assistant_change_original;
    DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
    CREATE TRIGGER IF NOT EXISTS assistant_change_material AFTER UPDATE OF revision,retired,min_visible_sequence ON material_heads
@@ -382,47 +384,43 @@ export class AssistantChangeFeed {
    if(current&&JSON.stringify(current)===JSON.stringify(input))return {task,input};
   }catch{}
  }
- /** The background consumer needs only its next group. Page metadata in the
-  * same retry order, validate each complete input and yield outside any read
-  * transaction. Rejected/unready rows stay durable for later polls; submission
-  * revalidates the selected IDs under its existing writer transaction. */
+ /** The background consumer needs only its next group. Read unclaimed
+  * metadata once in retry order (avoiding O(N^2/32) repeated expression sorts
+  * when leading rows are skipped), validate each complete input and yield
+  * outside any read transaction. Rejected/unready rows stay durable for later
+  * polls; submission revalidates the selected IDs under its existing writer
+  * transaction. */
  async selectReady(
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean,
   assertActive:()=>void=()=>{},
   acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
+  options?:{excludeSourceKinds?:readonly string[]},
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
-  const selected:ReadyChange[]=[];let cursor:ReadyRow|undefined,skipped=0;
-  do{
+  assertActive();
+  const excludeClause=options?.excludeSourceKinds?.length?" AND COALESCE(json_extract(s.json,'$.kind'),'') NOT IN (SELECT value FROM json_each(?))":'';
+  const rows=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind
+   ${readyFrom} WHERE w.started_batch IS NULL AND w.needs_review=0${excludeClause}
+   ORDER BY ${readyOrder}`)
+   .all(...(options?.excludeSourceKinds?.length?[JSON.stringify(options.excludeSourceKinds)]:[])) as ReadyRow[];
+  const selected:ReadyChange[]=[];let skipped=0;
+  for(const row of rows){
    assertActive();
-   const page=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind
-    ${readyFrom} WHERE w.started_batch IS NULL AND w.needs_review=0
-    ${cursor?`AND ((t.state='blocked')>?
-     OR ((t.state='blocked')=? AND ${contentTimeSql}<?)
-     OR ((t.state='blocked')=? AND ${contentTimeSql}=? AND w.last_at<?)
-     OR ((t.state='blocked')=? AND ${contentTimeSql}=? AND w.last_at=? AND w.key>?))`:''}
-    ORDER BY ${readyOrder} LIMIT 32`)
-    .all(...(cursor?[cursor.blocked,cursor.blocked,cursor.content_at,cursor.blocked,cursor.content_at,cursor.last_at,cursor.blocked,cursor.content_at,cursor.last_at,cursor.key]:[])) as ReadyRow[];
-   if(!page.length)break;
-   for(const row of page){
-    assertActive();
-    if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
-     if(++skipped%32===0){await yieldTurn();assertActive();}
-     continue;
-    }
-    const wasPending=this.pendingRevision.has(row.task_id);
-    const ready=this.readyInput(row,this.now());
-    if(ready&&accept(ready.input))selected.push(ready);
-    if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
-     if(++skipped%32===0){await yieldTurn();assertActive();}
-    }else{
-     await yieldTurn();assertActive();
-    }
-    if(selected.length===limit)return selected;
+   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
+    if(++skipped%32===0){await yieldTurn();assertActive();}
+    continue;
    }
-   cursor=page.at(-1);
-  }while(cursor);
+   const wasPending=this.pendingRevision.has(row.task_id);
+   const ready=this.readyInput(row,this.now());
+   if(ready&&accept(ready.input))selected.push(ready);
+   if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
+    if(++skipped%32===0){await yieldTurn();assertActive();}
+   }else{
+    await yieldTurn();assertActive();
+   }
+   if(selected.length===limit)return selected;
+  }
   return selected;
  }
  /** A due review can already include another current Material as context.

@@ -97,6 +97,7 @@ const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kin
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const interrupted=new Error('Execution interrupted');
+const waitStepMeta=new WeakMap<object,{pool:string;resourceKeys:readonly string[]}>();
 
 const vaultHeldResources=new Map<string,Map<string,string>>();
 const vaultActiveSteps=new Map<string,Map<string,Set<ActiveExecution>>>();
@@ -149,6 +150,32 @@ export class JobQueue {
  }
 
  private readonly continuation=new AsyncLocalStorage<()=>void>();
+ private readonly currentStepId=new AsyncLocalStorage<string>();
+ private readonly poolWaiters=new Map<string,Set<string>>();
+ private readonly resourceWaiters=new Map<string,Set<string>>();
+ private registerCapacityWaiter(stepId:string,meta:{pool:string;resourceKeys:readonly string[]}){
+  const add=(map:Map<string,Set<string>>,key:string)=>{
+   let set=map.get(key);
+   if(!set){set=new Set();map.set(key,set);}
+   if(set.size<1024)set.add(stepId);
+  };
+  add(this.poolWaiters,meta.pool);
+  for(const key of meta.resourceKeys)add(this.resourceWaiters,key);
+ }
+ private wakeWaiterSet(map:Map<string,Set<string>>,key:string){
+  const set=map.get(key);
+  if(!set?.size)return;
+  map.delete(key);
+  for(const stepId of set)this.wakeWaitingStep(stepId);
+ }
+ private hasPoolCapacityNow(pool:string,resourceKeys:readonly string[]){
+  if(resourceKeys.length&&this.hasResourceConflict('',resourceKeys))return false;
+  const active=this.activeCount(pool,'background');
+  if(active===0)return true;
+  const hasPoolHandler=[...this.handlers.values()].some(h=>h.pool===pool);
+  if(!hasPoolHandler&&!this.admissions.has(pool))return false;
+  return active<this.limit(pool,'background');
+ }
  private assertAdmission(){
   if(this.stopping)throw new StoreError('Execution engine is closed',503);
   if(this.quiescing){const assert=this.continuation.getStore();if(!assert)throw new StoreError('Execution engine is quiescing',503);assert();}
@@ -243,12 +270,14 @@ export class JobQueue {
  }
  private releaseResources(stepId:string,entry:ActiveExecution){
   if(!entry.resources.length)return;
+  const released=entry.resources;
   const held=this.heldResourceMap();
   if(held){
-   for(const key of entry.resources)if(held.get(key)===stepId)held.delete(key);
+   for(const key of released)if(held.get(key)===stepId)held.delete(key);
    if(!held.size)vaultHeldResources.delete(this.vaultId);
   }
   entry.resources=[];
+  for(const key of released)this.wakeWaiterSet(this.resourceWaiters,key);
  }
 
  poolSnapshot(pool:string){
@@ -378,6 +407,23 @@ export class JobQueue {
   if(abortLocal)this.abortLocal(id);this.project(id);
  }
 
+ /** Deactivate and mark stale any unclaimed waiting dynamic steps that are no
+  * longer needed by their parent operation. Preserves durable phase artifacts. */
+ retireWaitingSteps(ids:readonly string[],reason='superseded'){
+  if(!ids.length)return 0;
+  const db=this.store.db,now=this.now();
+  let retired=0;
+  for(const id of ids){
+   if(this.isActiveStep(id))continue;
+   const row=db.prepare('SELECT state,active FROM jobs WHERE id=?').get(id) as {state?:string;active?:number}|undefined;
+   if(!row||row.state!=='waiting')continue;
+   if(row.active)publishStepOperationChanges(db,id);
+   const changed=db.prepare("UPDATE jobs SET state='stale',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state='waiting'").run(reason,now,id).changes;
+   if(changed)retired++;
+  }
+  return retired;
+ }
+
  bindCancellationAlias(aliasId:string,stepId:string){
   if(this.cancellationAliasRevoked(aliasId))throw new ExecutionFailure('stale','cancelled');
   this.cancellationAliases.set(aliasId,{stepId,cancelled:false});
@@ -456,6 +502,7 @@ export class JobQueue {
  }
 
  async drain(ids:string[]){
+  if(!ids.length)return;
   for(;;){
    void this.tick().catch(()=>{});
    const tasks=ids.flatMap(id=>{const task=this.active.get(id)?.task;return task?[task]:[];});
@@ -473,22 +520,39 @@ export class JobQueue {
 
  private recover(){
   const db=this.store.db,now=this.now();
-  for(const row of db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=?").all(now) as Row[]){
+  if(!this.startupRecovered){
+   this.startupRecovered=true;
+   for(const row of db.prepare("SELECT * FROM jobs WHERE state='running'").all() as Row[]){
+    if(this.isActiveStep(row.id))continue;
+    if(row.kind.startsWith('embedding.query.')){
+     publishStepOperationChanges(db,row.id);
+     db.prepare("UPDATE jobs SET state='cancelled',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id);
+     continue;
+    }
+    const recovered=db.prepare("UPDATE jobs SET state='waiting',attempts=max(0,attempts-1),fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id).changes;
+    if(recovered){publishStepOperationChanges(db,row.id);this.project(row.id);}
+   }
+  }
+  const registeredKinds=[...this.handlers.keys()];
+  const expiredRows=(registeredKinds.length
+   ?db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM json_each(?)))").all(now,JSON.stringify(registeredKinds))
+   :db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%')").all(now)) as Row[];
+  for(const row of expiredRows){
+   if(row.kind.startsWith('embedding.query.')){
+    publishStepOperationChanges(db,row.id);
+    db.prepare("UPDATE jobs SET state='cancelled',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error='interrupted',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id);
+    continue;
+   }
    const handler=this.handlers.get(row.kind);
-   if(!handler)continue;
+   if(!handler){
+    if(!row.active)db.prepare('UPDATE jobs SET recovery_deadline=0 WHERE id=?').run(row.id);
+    continue;
+   }
    if(this.policy(handler,view(row)).maxRecoveryWindowMs===null){db.prepare('UPDATE jobs SET recovery_deadline=0 WHERE id=?').run(row.id);continue;}
    if(!handler.validate(view(row))){
     if(db.prepare("UPDATE jobs SET state='stale',fence=NULL,error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
     this.project(row.id);
    }else this.fail(row.id,'recovery_window_exhausted');
-  }
-  if(!this.startupRecovered){
-   this.startupRecovered=true;
-   for(const row of db.prepare("SELECT * FROM jobs WHERE state='running'").all() as Row[]){
-    if(this.isActiveStep(row.id))continue;
-    const recovered=db.prepare("UPDATE jobs SET state='waiting',attempts=max(0,attempts-1),fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=? WHERE id=? AND state='running'").run(now,row.id).changes;
-    if(recovered){publishStepOperationChanges(db,row.id);this.project(row.id);}
-   }
   }
  }
 
@@ -612,7 +676,7 @@ export class JobQueue {
      const controller=new AbortController();let completed=true;
      const entry:ActiveExecution={controller,task:Promise.resolve(),pool,kind:row.kind,lane,fence:'',claimed:false,resources:[]};
      this.markVaultActive(row.id,entry);
-     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);if(completed)this.scheduleTick();});
+     const task=this.execute(row,handler,entry).catch(error=>{completed=false;throw error;}).finally(()=>{if(this.active.get(row.id)===entry)this.active.delete(row.id);this.unmarkVaultActive(row.id,entry);this.wakeWaiterSet(this.poolWaiters,pool);if(completed)this.scheduleTick();});
      entry.task=task;
      void task.catch(()=>{});
      this.active.set(row.id,entry);started.push(task);
@@ -710,7 +774,7 @@ export class JobQueue {
     try{assertGrant();const result=write();assertGrant();db.exec('COMMIT');return result;}
     catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
    }});
-   const result=await withExecutionCancellation(signal,()=>this.continuation.run(assertContinuation,()=>this.modelAuthority?this.modelAuthority.runStep(step,authorizedSignal=>handler.execute(step,authorizedSignal,grant),signal):handler.execute(step,signal,grant)));
+   const result=await withExecutionCancellation(signal,()=>this.currentStepId.run(row.id,()=>this.continuation.run(assertContinuation,()=>this.modelAuthority?this.modelAuthority.runStep(step,authorizedSignal=>handler.execute(step,authorizedSignal,grant),signal):handler.execute(step,signal,grant))));
    signal.throwIfAborted();
    db.exec('BEGIN IMMEDIATE');
    try{
@@ -750,6 +814,11 @@ export class JobQueue {
    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
    entry.claimed=false;
    this.releaseResources(row.id,entry);
+   const waitMeta=changed&&state==='waiting'&&error&&typeof error==='object'?waitStepMeta.get(error):undefined;
+   if(waitMeta){
+    if(this.hasPoolCapacityNow(waitMeta.pool,waitMeta.resourceKeys))this.wakeWaitingStep(row.id);
+    else this.registerCapacityWaiter(row.id,waitMeta);
+   }
    if(changed)handler.project?.(this.get(row.id)!);
   }finally{accepted=false;clearTimeout(deadline);}
  }
@@ -780,12 +849,17 @@ export class JobQueue {
    this.enqueue(options.operationId,kind,options.input,{id:options.id,generation:options.generation,optional:options.optional,initial:{state:options.cached?'succeeded':'waiting',attempts:options.initialAttempts??0,availableAt:0}});
    const current=this.get(options.id)!;
    if(current.state==='succeeded'&&options.missingDurableResultCode&&options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
-   if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined)this.retry(options.id,false);
+   if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined||current.state==='stale'&&(current.error==='superseded'||current.error==='orphaned'))this.retry(options.id,false);
    await this.drain([options.id]);options.signal.throwIfAborted();
    const step=this.get(options.id)!,value=step.state==='succeeded'?options.read():undefined;
    if(value!==undefined)return value;
    if(step.state==='succeeded'&&options.missingDurableResultCode)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
-   if(step.state==='waiting')throw retainFailureContext(new ExecutionFailure('waiting',step.error??'step_pending',Math.max(1,step.availableAt-this.now())),{causeStepId:step.id,causeCode:step.error??'step_pending',causeState:step.state});
+   if(step.state==='waiting'){
+    const remaining=step.availableAt-this.now();
+    const waitError=retainFailureContext(new ExecutionFailure('waiting',step.error??'step_pending',remaining>0?Math.max(1,remaining):this.currentStepId.getStore()?15000:1000),{causeStepId:step.id,causeCode:step.error??'step_pending',causeState:step.state});
+    if(remaining<=0&&this.currentStepId.getStore())waitStepMeta.set(waitError,{pool:options.pool,resourceKeys:options.resourceKeys??[]});
+    throw waitError;
+   }
    if(step.state==='stale')throw new ExecutionFailure('stale','input_changed');
    if(step.state==='cancelled')throw new ExecutionFailure('permanent','cancelled');
    if(step.state==='blocked')throw retainFailureContext(new ExecutionFailure('blocked',step.error??'step_blocked'),{causeStepId:step.id,causeCode:step.error??'step_blocked',causeState:step.state});

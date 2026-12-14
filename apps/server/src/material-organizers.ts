@@ -959,21 +959,31 @@ export class MaterialOrganizerRuntime {
    * empty. Groups fenced by quiesce or a recipe epoch keep their exact inputs;
    * a new generation revalidates them before anything can publish. */
   private readonly repairedGenerations=new Set<string>();
+  private lastRepairStaleSignature='';
   private repairStale(){
     const db=this.store.db;
     if((db.prepare('SELECT COUNT(*) n FROM changes WHERE seq>?').get(this.cursor()) as {n:number}).n)return;
     if(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='mo_backfill' AND current=0 LIMIT 1").get())return;
-    // Probe each organizer operation directly. Starting from stale steps can
-    // scan every group for every retired generation, even with no repair due.
-    const rows=(db.prepare(`SELECT g.metadata_json FROM item_artifacts g JOIN jobs e
-      ON e.operation_id='material-organizer:'||g.content_text
-      WHERE g.kind='mo_group' AND e.kind=? AND e.state='stale' AND g.current=1 AND json_extract(e.input,'$.generation')=CAST(json_extract(g.metadata_json,'$.generation') AS INTEGER)
+    const staleStat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) max_rowid FROM jobs WHERE kind=? AND state='stale'").get(ORGANIZER_STEP) as {n:number;max_rowid:number};
+    if(!staleStat.n){this.lastRepairStaleSignature='0:0:';return;}
+    const groupLatest=String((db.prepare("SELECT updated_at FROM item_artifacts WHERE kind='mo_group' ORDER BY updated_at DESC LIMIT 1").get() as {updated_at?:string}|undefined)?.updated_at??'');
+    const signature=`${staleStat.n}:${staleStat.max_rowid}:${groupLatest}`;
+    if(signature===this.lastRepairStaleSignature)return;
+    // Drive from indexed stale organizer jobs and seek each group row by its
+    // primary key instead of scanning mo_group against a concatenated join key.
+    const rows=(db.prepare(`SELECT g.metadata_json FROM jobs e
+      JOIN item_artifacts g ON g.id='mo_grp:'||substr(e.operation_id,20)
+      WHERE e.kind=? AND e.state='stale' AND g.kind='mo_group' AND g.current=1
+        AND json_extract(e.input,'$.generation')=CAST(json_extract(g.metadata_json,'$.generation') AS INTEGER)
       ORDER BY e.rowid DESC LIMIT 500`).all(ORGANIZER_STEP) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as OrganizerGroupRow);
-    if(!rows.length)return;
+    if(!rows.length){this.lastRepairStaleSignature=signature;return;}
+    const candidates=rows.filter(prior=>!this.repairedGenerations.has(`${prior.group_key}:${prior.generation}`));
+    if(!candidates.length){this.lastRepairStaleSignature=signature;return;}
+    const committedRepairs:string[]=[];
     db.exec('BEGIN IMMEDIATE');
     try{
       const nowIso=new Date().toISOString();
-      for(const prior of rows){
+      for(const prior of candidates){
         const attempt=`${prior.group_key}:${prior.generation}`;
         if(this.repairedGenerations.has(attempt))continue;
         const step=this.executor.get(digest([ORGANIZER_STEP,prior.group_key,prior.generation]));
@@ -991,14 +1001,15 @@ export class MaterialOrganizerRuntime {
           generation:prior.generation+1,checkpoint:prior.checkpoint,active:true,...(sourceChanged?{sourceChanged:true}:{}),...(recipe?{recipe}:{})};
         const replayDigest=digest([prior.organizer_id,groupJson,prior.material_id,prior.version,true,prior.checkpoint,recipe??null,sourceChanged,
           mapped.map(row=>row.capture_id).sort()]);
-        this.repairedGenerations.add(attempt);
-        this.repairedGenerations.add(`${prior.group_key}:${input.generation}`);
+        committedRepairs.push(attempt,`${prior.group_key}:${input.generation}`);
         db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.generation',?),updated_at=? WHERE id=? AND kind='mo_group'").run(input.generation,nowIso,`mo_grp:${prior.group_key}`);
         db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_digest',?,?,'{}',1,?,?)
           ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`).run(`mo_dig:${prior.group_key}`,prior.group_key,String(input.generation),replayDigest,nowIso,nowIso);
         this.executor.enqueue(`material-organizer:${prior.group_key}`,ORGANIZER_STEP,input,{id:digest([ORGANIZER_STEP,prior.group_key,input.generation]),generation:{slot:'organize',version:String(input.generation)}});
       }
       db.exec('COMMIT');
+      for(const marker of committedRepairs)this.repairedGenerations.add(marker);
+      if(!committedRepairs.length)this.lastRepairStaleSignature=signature;
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
   private selectedFor(captureId:string){

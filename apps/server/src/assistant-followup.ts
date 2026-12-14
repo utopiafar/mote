@@ -615,7 +615,7 @@ export class AssistantFollowup {
  }
  private backoffStamp(){
   const capacity=this.requestCapacity?.();
-  return `${this.store.deletionRevision()}:${this.store.archive.stats().artifacts}:${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
+  return `${this.store.deletionRevision()}:${this.store.archive.artifactCount()}:${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
  }
  private isDeferred(taskId:string,nowMs:number,stamp:string){
   const entry=this.deferredBackoff.get(taskId);
@@ -652,9 +652,10 @@ export class AssistantFollowup {
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
-  const pending=this.store.db.prepare(`SELECT DISTINCT f.id,b.id batch_id FROM assistant_change_work w JOIN task_records c ON c.id=w.task_id
+  const pending=this.store.db.prepare(`SELECT f.id,b.id batch_id,COUNT(DISTINCT w.task_id) work_count FROM assistant_change_work w JOIN task_records c ON c.id=w.task_id
    JOIN task_records b ON b.id=w.started_batch JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE c.state IN ('running','blocked') AND f.kind='assistant.followup'`).all();
+   WHERE c.state IN ('running','blocked') AND f.kind='assistant.followup'
+   GROUP BY f.id,b.id`).all() as {id:string;batch_id:string;work_count:number}[];
   // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
   // run before reopening the batch and follow-up evidence in a fresh read.
   if(pending.length){await yieldTurn();active();}
@@ -664,9 +665,9 @@ export class AssistantFollowup {
    // An accepted owner retry returns a blocked analysis to waiting.
    // Legacy multi-item blocked batches (from before split-retry existed) split
    // once into isolated singleton items while single-item blocked batches wait
-   // for explicit owner retry.
+   // for explicit owner retry without reopening a writer transaction every poll.
    if(task.state==='blocked'){
-    if(this.control?.view().state==='on'){
+    if(Number(row.work_count)>1&&this.control?.view().state==='on'){
      const released=changes.releaseForSplit(batchId,()=>{
       this.batch.supersede(batchId);
       const refreshed=this.tasks.get(task.id);
@@ -735,7 +736,7 @@ export class AssistantFollowup {
     if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
     if(!this.deferredBackoff.has(row.taskId))return true;
     return !this.isDeferred(row.taskId,nowMs,currentStamp());
-   });
+   },{excludeSourceKinds:['upload']});
   if(!ready.length)return;
   const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
   const nextSelection=(pool:typeof ready)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));

@@ -59,6 +59,7 @@ export class DiagnosticLogStore {
     this.diskPressure = false;
     this.current = new Map();
     this.otherBytes = 0;
+    this.inventoried = false;
   }
 
   enqueue(task) {
@@ -118,6 +119,7 @@ export class DiagnosticLogStore {
     }
     files.sort(compareLogFiles);
     this.files = files;
+    this.inventoried = true;
     return files;
   }
 
@@ -162,10 +164,11 @@ export class DiagnosticLogStore {
       for (const stale of ['retention.lock', 'retention-mutex.sqlite']) {
         await unlink(join(this.directory, stale)).catch(() => {});
       }
+      const deletedBefore = this.deletedFiles;
       await this.inventory();
       this.lastCleanup = await this.readState();
       await this.prune();
-      if (this.deletedFiles) await this.saveState();
+      if (this.deletedFiles > deletedBefore) await this.saveState();
     });
   }
 
@@ -231,26 +234,84 @@ export class DiagnosticLogStore {
   async append(records) {
     return this.enqueue(async () => {
       const written = [];
-      await this.inventory();
+      if (!records.length) return written;
+      const deletedBefore = this.deletedFiles;
+      const reserve = Math.min(4096, Math.floor(this.policy.maxTotalBytes / 4));
+      let batchBytes = 0;
+      for (const record of records) {
+        if (typeof record?.line === 'string') batchBytes += Buffer.byteLength(record.line);
+      }
+      const cachedTotal = this.files.reduce((n, f) => n + f.bytes, 0) + this.otherBytes + reserve;
+      const needsInventory = !this.inventoried || cachedTotal + batchBytes > this.policy.maxTotalBytes
+        || this.files.some(f => f.family !== this.family);
+      if (needsInventory) await this.inventory();
       await this.prune();
+      let pending = null;
+      const flushPending = async () => {
+        if (!pending) return;
+        const job = pending;
+        pending = null;
+        const path = join(this.directory, job.target.name);
+        // Clear cached active segment before writing so any failed/partial write
+        // forces cold-pickup tail validation and rotation on the next append.
+        this.current.delete(job.channel);
+        let modifiedAt;
+        try {
+          const file = await open(path, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+          try {
+            if (job.isNew) await file.chmod(0o600);
+            await file.writeFile(job.chunks.length === 1 ? job.chunks[0] : job.chunks.join(''));
+            modifiedAt = (await file.stat()).mtimeMs;
+          } finally { await file.close(); }
+        } catch (error) {
+          this.inventoried = false;
+          throw error;
+        }
+        const next = {
+          name: job.target.name, family: this.family, channel: job.channel, day: job.day, seq: job.target.seq, legacy: false,
+          firstAt: job.firstAt, lastAt: job.lastAt, bytes: job.baseBytes + job.bytes, modifiedAt,
+        };
+        this.files = this.files.filter(f => f.name !== job.target.name);
+        this.files.unshift(next);
+        this.files.sort(compareLogFiles);
+        this.current.set(job.channel, next);
+      };
       for (const record of records) {
         const { channel, line, at } = record;
         if (!LOG_CHANNELS.includes(channel) || !Number.isFinite(Date.parse(at)) || !line.endsWith('\n')) {
+          await flushPending();
           throw Error('Invalid diagnostic record');
         }
         const bytes = Buffer.byteLength(line);
         const limit = Math.min(this.policy.maxBytes, this.policy.retention[channel].maxBytes, this.policy.maxTotalBytes);
         if (bytes > limit || (this.diskPressure && (channel === 'trace' || channel === 'debug'))) {
+          await flushPending();
           this.dropped++;
           written.push(null);
           continue;
         }
-        if (!(await this.prune({ channel, bytes }))) {
-          this.dropped++;
-          written.push(null);
-          continue;
+        const pendingBytes = pending?.bytes ?? 0;
+        const pendingSameChannel = pending?.channel === channel ? pending.bytes : 0;
+        const totalWithIncoming = this.files.reduce((n, f) => n + f.bytes, 0) + this.otherBytes + reserve + pendingBytes + bytes;
+        const channelWithIncoming = this.files.filter(f => f.channel === channel).reduce((n, f) => n + f.bytes, 0) + pendingSameChannel + bytes;
+        if (totalWithIncoming > this.policy.maxTotalBytes || channelWithIncoming > this.policy.retention[channel].maxBytes) {
+          await flushPending();
+          if (!(await this.prune({ channel, bytes }))) {
+            this.dropped++;
+            written.push(null);
+            continue;
+          }
         }
         const day = at.slice(0, 10);
+        if (pending && pending.channel === channel && pending.day === day && pending.baseBytes + pending.bytes + bytes <= limit) {
+          pending.chunks.push(line);
+          pending.bytes += bytes;
+          if (at < pending.firstAt) pending.firstAt = at;
+          if (at > pending.lastAt) pending.lastAt = at;
+          written.push(pending.target.name);
+          continue;
+        }
+        await flushPending();
         let current = this.current.get(channel);
         if (!current) {
           current = this.files.find(f => f.family === this.family && f.channel === channel && !f.legacy && f.day === day);
@@ -270,40 +331,29 @@ export class DiagnosticLogStore {
         const target = current
           ? { name: current.name, seq: current.seq }
           : this.nextSegmentName(channel, day);
-        const path = join(this.directory, target.name);
-        // Clear cached active segment before writing so any failed/partial write
-        // forces cold-pickup tail validation and rotation on the next append.
-        this.current.delete(channel);
-        let modifiedAt;
-        const file = await open(path, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-        try {
-          await file.chmod(0o600);
-          await file.writeFile(line);
-          modifiedAt = (await file.stat()).mtimeMs;
-        } finally { await file.close(); }
-        const next = {
-          name: target.name, family: this.family, channel, day, seq: target.seq, legacy: false,
+        pending = {
+          channel, day, target, isNew: !current,
+          baseBytes: current?.bytes ?? 0, bytes,
           firstAt: current ? (at < current.firstAt ? at : current.firstAt) : at,
           lastAt: current ? (at > current.lastAt ? at : current.lastAt) : at,
-          bytes: (current?.bytes ?? 0) + bytes, modifiedAt,
+          chunks: [line],
         };
-        this.files = this.files.filter(f => f.name !== target.name);
-        this.files.unshift(next);
-        this.files.sort(compareLogFiles);
-        this.current.set(channel, next);
         written.push(target.name);
       }
-      await this.prune();
-      if (this.deletedFiles) await this.saveState();
+      await flushPending();
+      const totalAfter = this.files.reduce((n, f) => n + f.bytes, 0) + this.otherBytes + reserve;
+      if (totalAfter > this.policy.maxTotalBytes) await this.prune();
+      if (this.deletedFiles > deletedBefore) await this.saveState();
       return written;
     });
   }
 
   async refresh() {
     await this.enqueue(async () => {
+      const deletedBefore = this.deletedFiles;
       await this.inventory();
       await this.prune();
-      if (this.deletedFiles) await this.saveState();
+      if (this.deletedFiles > deletedBefore) await this.saveState();
     });
     return this.snapshot();
   }

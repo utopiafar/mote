@@ -438,9 +438,11 @@ export class ServerDiagnostics {
         while(count<64&&count<this.queue.length&&this.queue[count].writeNumber<=through)count++;
         if(!count){this.settleWrites(this.queue[0].writeNumber-1);continue;}
         const lines=this.queue.splice(0,count);this.writingCount=lines.length;
+        const deletedBefore=this.disk.deletedFiles;
         const files=await this.disk.append(lines);
         for(let i=0;i<lines.length;i++)if(files[i]&&lines[i].eventKey)this.entryFiles.set(lines[i].eventKey!,files[i]!);
-        this.refreshRetainedMemory();this.writingCount=0;this.settleWrites(lines.at(-1)!.writeNumber);
+        if(this.disk.deletedFiles!==deletedBefore)this.refreshRetainedMemory();
+        this.writingCount=0;this.settleWrites(lines.at(-1)!.writeNumber);
       }
       this.settleWrites(this.acceptedWrites);
     }
