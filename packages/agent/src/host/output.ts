@@ -27,6 +27,7 @@ export function snapshotHostEvidence(source: HostEvidenceSnapshot): HostEvidence
     imageReadReceipts: source.imageReadReceipts, sourceContextDependencies: source.sourceContextDependencies,
     evidenceDependencies: source.evidenceDependencies, trace: source.trace,
     deliveredCharacters: source.deliveredCharacters,
+    ...(source.evidenceAnchors ? {evidenceAnchors: source.evidenceAnchors} : {}),
   });
   for (const [id, record] of source.records) copyEvidencePresentation(record, snapshot.records.get(id)!);
   return snapshot;
@@ -42,7 +43,8 @@ async function buildHostOutput(input: Omit<HostOutputInput, 'identity'> & {runId
     (input.policy.responseMode === 'other' && Boolean(input.policy.validateOutput));
   const parsed = parseAnswer(input.candidate.text, evidence.records, {draft: input.policy.assistantDraft === true,currentInstruction:input.policy.assistantCurrentInstruction===true,currentAction:Boolean(input.policy.ownerActionTargets?.length),selectChatMemory:input.policy.selectChatMemory===true,
     allowBareStructuredAnswer:input.policy.structuredAnswer?.allowBare===true&&Boolean(input.policy.validateOutput),
-    allowObjectStructuredAnswer});
+    allowObjectStructuredAnswer,
+    ...(evidence.evidenceAnchors?.length ? {evidenceAnchors: evidence.evidenceAnchors} : {})});
   const result: AgentAnswer = {
     ...parsed,
     answer: restoreMemoryCoverageKeys(parsed.answer, input.policy.taskContext),

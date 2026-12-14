@@ -31,6 +31,7 @@ export interface HostEvidenceSnapshot {
   readonly evidenceDependencies: NonNullable<AgentAnswer['evidenceDependencies']>;
   readonly trace: Readonly<AgentAnswer['trace']>;
   readonly deliveredCharacters: number;
+  readonly evidenceAnchors?: readonly import('../evidence-anchors.js').EvidenceAnchor[];
 }
 export interface HostOutputInput {
   readonly identity: RuntimeRunIdentity;

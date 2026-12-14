@@ -527,3 +527,59 @@ test('lossless null uncertainty/arrays, workRecord string-claim guidance and can
  assert.equal(meta.memoryCandidates[0].uncertainty,'');
  assert.equal(meta.memoryCandidates[0].evidence[0].quote,verbatimQuote);
 });
+
+test('compact segment anchor references expand into verbatim quotes, preserve artifactRefs.ref, derive sourceTime and reject unknown anchors',async t=>{
+ const f=await fixture(t);
+ // Set codingMessages covering user and assistant segments so host derives exact sourceTimes automatically.
+ const userEnd=user.length;
+ const assistantEnd=user.length+assistant.length;
+ f.records[0].provenance!.document={
+  ...f.records[0].provenance!.document,
+  codingMessages:[
+   {start:0,end:userEnd,speaker:'user',recordedAt:userTime},
+   {start:userEnd,end:assistantEnd,speaker:'assistant',recordedAt:assistantTime},
+  ],
+ };
+ const compactOutput={
+  summary:'Owner requested independent client releases; assistant reports PR #123 ready and device checks pending',
+  evidence:[{refs:['S01','S02']}],
+  workRecords:[{
+   title:'Generated independent releases',
+   requirements:[{statement:'Owner requests independent client releases',actor:'user',status:'request',basis:'direct_expression',uncertainty:'',evidence:[{ref:'S01'}]}],
+   constraints:[],decisions:[],
+   results:[{statement:'Assistant reports automatic tests passed',actor:'assistant',status:'reported_outcome',basis:'assistant_reported',uncertainty:'',evidence:[{ref:'S02'}]}],
+   validation:[],openItems:[],
+   artifactRefs:[{statement:'Assistant reports PR #123 is ready',actor:'assistant',status:'reported_outcome',basis:'assistant_reported',uncertainty:'',ref:'PR #123',evidence:[{ref:'S02'}]}],
+  }],
+  events:[{statement:'Owner requested independent client releases',actor:'user',status:'request',basis:'direct_expression',uncertainty:'',evidence:[{ref:'S01'}]}],
+  memoryCandidates:[{
+   domain:'personal',title:'Generated release requirement',
+   statement:'You requested independent client releases in the generated project [S01]',
+   uncertainty:'Project only',
+   admission:{layer:'memory',reason:'Explicit project constraint for later work',scope:'Generated project only',attribution:'user'},
+   evidence:[{ref:'S01'}],
+  }],
+  actionCues:[],
+ };
+ const outputs=await processor(f,async q=>{
+  assert.equal(q.evidenceAnchors,true);
+  // Unknown anchor fails cleanly with valid anchor range feedback.
+  const badAnchor={...compactOutput,evidence:[{ref:'S99'}]};
+  const rejected=await q.validateOutput!(result(f.anchor,badAnchor));
+  assert.equal(rejected?.code,'conversation_products');
+  assert.match(rejected!.feedback,/Unknown evidence anchor S99/);
+
+  assert.equal(await q.validateOutput!(result(f.anchor,compactOutput)),undefined);
+  return result(f.anchor,compactOutput);
+ }).process(input(f.page()));
+
+ const meta=outputs[0].metadata as any;
+ assert.equal(meta.workRecords[0].requirements[0].sourceTime,userTime);
+ assert.equal(meta.workRecords[0].requirements[0].evidence[0].quote,user.trim());
+ assert.equal(meta.workRecords[0].results[0].sourceTime,assistantTime);
+ assert.equal(meta.workRecords[0].artifactRefs[0].ref,'PR #123');
+ assert.equal(meta.workRecords[0].artifactRefs[0].evidence[0].quote,assistant.trim());
+ assert.equal(meta.memoryCandidates[0].evidenceIds[0],f.anchor);
+ assert.ok(meta.memoryCandidates[0].statement.includes(`[${f.anchor}]`));
+ assert.ok(JSON.stringify(compactOutput).length<JSON.stringify(products(f.anchor,true)).length,'anchor payload is materially more compact than repeating verbatim quotes');
+});

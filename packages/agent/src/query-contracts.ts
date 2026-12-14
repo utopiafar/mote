@@ -64,6 +64,9 @@ export interface QueryExecutionContext {
   /** Trusted product contract. Only products with their own complete evidence
    * validator may accept an object without the ordinary answer envelope. */
   structuredAnswer?:{instructions:string;allowBare?:true};
+  /** Opt-in host-owned deterministic segment anchors ([S01], [S02], ...) for
+   * compact verbatim evidence grounding without copying long substrings. */
+  evidenceAnchors?:boolean;
   /** Immutable host manifest receipts for a durable query, never read grants. */
   contextCapabilitySnapshot?:readonly {name:string;version:string;fingerprint:string}[];
   /** Revalidate the task's frozen input at each model admission and send. */
