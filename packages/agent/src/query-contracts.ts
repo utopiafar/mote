@@ -90,6 +90,8 @@ export interface QueryExecutionContext {
 export interface QueryGrants {
   /** Explicit host-only mutation authority, separate from archive retrieval. */
   hostControlChannel?:import('./host-controls.js').HostControlChannel;
+  /** Host-jailed single-file output slots for large reports (e.g. personal-insight). */
+  reportFiles?:import('./host/report-files.js').HostReportFileChannel;
   /** Host-only metadata planning sessions can disable every archive read. */
   hostRetrieval?:'none';
   /** Host-only pinned tool contributions; never accepted from query HTTP input. */

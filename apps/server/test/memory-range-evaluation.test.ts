@@ -379,31 +379,34 @@ for(const disposition of ['no_candidates','needs_context','needs_owner_input'] a
  await node.memoryPipeline.run(done.id);await node.memoryPipeline.retry(done.id);assert.equal(calls.length,before,'completed and owner/context waiting work stays dormant');assert.deepEqual(node.memoryPipeline.get(done.id).memoryIds,ids);
 });
 
-test('missing target coverage is repaired from the same grant and cannot complete through a subset response',async t=>{
+test('missing target coverage fails without completing through a subset response or multiplying outer retries',async t=>{
  const f=await fixture(t,['Generated first independent input.','Generated second independent input.']);
  f.setGenerate(async input=>{const draft=result(input),value=JSON.parse(draft.answer);value.coverage.pop();return {...draft,answer:JSON.stringify(value)};});
  const failed=await f.pipeline.run(f.create().id);
  assert.notEqual(failed.status,'completed');assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
- assert.equal(f.extracts.length,2,'missing member accounting receives the existing bounded extraction repair');
- assert.deepEqual(f.extracts[0].evidenceRanges,f.extracts[1].evidenceRanges);
+ assert.equal(f.extracts.length,1,'normal validation exhaustion does not trigger a redundant outer retry loop');
  assert.ok(failed.batches.every(batch=>!batch.supersededBy),'invalid accounting cannot silently turn into successful smaller semantic scopes');
 });
 
 for(const malformed of ['incomplete-without-reason','legacy-capacity-envelope'])test(`new work rejects ${malformed} without completing its supplied range`,async t=>{
  const f=await fixture(t,['Generated fully supplied source.']);
  f.setGenerate(async input=>{const draft=result(input),value=JSON.parse(draft.answer);if(malformed==='incomplete-without-reason')value.coverage[0].state='incomplete';else value.capacity={saturated:false};return {...draft,answer:JSON.stringify(value)};});
- const failed=await f.pipeline.run(f.create().id);assert.notEqual(failed.status,'completed');assert.equal(f.extracts.length,2);assert.equal(f.reviews.length,0);
+ const failed=await f.pipeline.run(f.create().id);assert.notEqual(failed.status,'completed');assert.equal(f.extracts.length,1);assert.equal(f.reviews.length,0);
  assert.ok(failed.batches.every(batch=>!batch.supersededBy));assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 
 test('every supporting target range declares cross-range ownership, including two windows of one evidence record',async t=>{
  const text='Generated first option.\nGenerated second option.',f=await fixture(t,[text]);
  const firstLength=text.indexOf('\n'),secondOffset=firstLength+1;
- let reviewAttempt=0;
  f.setGenerate(async input=>{const members=work(input).members,draft=result(input,[{member:members[0],quote:'Generated first option.',offset:0}]),value=JSON.parse(draft.answer);value.memories[0].statement=`The owner selected both generated options [${f.ids[0]}]`;value.memories[0].evidence.push({id:f.ids[0],quote:'Generated second option.',offset:secondOffset});value.coverage[1]={key:members[1].key,state:'checked',candidateIndexes:[0]};return {...draft,answer:JSON.stringify(value)};});
- f.setReview(async(_input,draft)=>{if(++reviewAttempt>1)return {...draft,runId:'generated-repaired-review'};const value=JSON.parse(draft.answer);value.coverage[1]={...value.coverage[1],state:'no_candidates',candidateIndexes:[]};return {...draft,runId:'generated-missing-context-owner',answer:JSON.stringify(value)};});
+ f.setReview(async(input,draft)=>{
+  const value=JSON.parse(draft.answer);value.coverage[1]={...value.coverage[1],state:'no_candidates',candidateIndexes:[]};
+  const rejected=await input.validateOutput!({...draft,runId:'generated-missing-context-owner',answer:JSON.stringify(value)});
+  assert.equal(rejected?.code,'coverage');
+  return {...draft,runId:'generated-repaired-review'};
+ });
  const done=await f.pipeline.run(f.create({evidenceRanges:[{id:f.ids[0],offset:0,length:firstLength},{id:f.ids[0],offset:secondOffset,length:text.length-secondOffset}]}).id);
- assert.equal(done.status,'completed');assert.equal(done.memoryIds.length,1);assert.equal(f.extracts.length,1);assert.equal(f.reviews.length,2);
+ assert.equal(done.status,'completed');assert.equal(done.memoryIds.length,1);assert.equal(f.extracts.length,1);assert.equal(f.reviews.length,1);
  assert.equal(done.batches[0].validationFailures![0].code,'coverage');assert.ok(done.batches[0].coverage!.every(member=>member.state==='checked'&&member.memoryIds[0]===done.memoryIds[0]));
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2);
 });
@@ -415,12 +418,12 @@ test('a source replacement during independent review fences all selected candida
  const failed=await f.pipeline.run(f.create().id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'evidence_changed');assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 
-test('a pinned policy reviewer receives host repair after an inner validation failure without repeating extraction',async t=>{
+test('a pinned policy reviewer receives host repair after a capacity-limited inner validation failure without repeating extraction',async t=>{
  const lines=facts(2),f=await fixture(t,[lines.join('\n')]);let attempts=0,originalDraft:unknown;
  f.setGenerate(async input=>result(input,lines.map((quote,index)=>({member:work(input).members[0],quote,index}))));
  f.setReview(async(input,draft)=>{
   const supplied=input.taskContext!.untrustedMemoryDraft;
-  if(++attempts===1){originalDraft=structuredClone(supplied);throw new MemoryOutputValidationError('quote_not_found','Generated reviewer could not verify an exact quote',{workContract:contract,candidateIndex:0,evidenceId:f.ids[0]});}
+  if(++attempts===1){originalDraft=structuredClone(supplied);throw new MemoryOutputValidationError('quote_not_found','Generated reviewer could not verify an exact quote',{workContract:contract,candidateIndex:0,evidenceId:f.ids[0]},{cause:new ProviderFailure({category:'permanent',code:'processing_limit'})});}
   const repair=input.memoryReviewRepair;
   assert.ok(repair);assert.match(repair,/quote|exact/i);assert.match(input.question,/Host review repair:/);assert.ok(input.question.includes(repair));
   assert.deepEqual(supplied,originalDraft,'repair retains the same valid draft for independent review');assert.deepEqual(input.evidenceRanges,f.extracts[0].evidenceRanges);assert.equal(work(input).workContract,contract);
@@ -432,13 +435,13 @@ test('a pinned policy reviewer receives host repair after an inner validation fa
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
 });
 
-test('raw extraction and independent review repairs retain exact scope within the existing Agent question budget',async t=>{
+test('raw extraction and independent review capacity-recovery repairs retain exact scope within the existing Agent question budget',async t=>{
  const quote='Generated owner choice: retain explicit transaction boundaries.',f=await fixture(t,[quote]);let generation=0,reviewAttempt=0;
  const capacity=httpMemoryRequestCapacity({contextWindow:32_768,maxTokens:4_096});
  const assertRequestFits=(input:MemoryPipelineQuery)=>assert.ok(memoryRequestUsage(input,f.memories.readEvidence(input.evidenceIds),capacity).fits);
- f.setGenerate(async input=>{assertRequestFits(input);const draft=result(input,[{member:work(input).members[0],quote}]);if(++generation===1){const value=JSON.parse(draft.answer);value.memories[0].admission.attribution='generated-invalid-enum';return {...draft,answer:JSON.stringify(value)};}assert.match(input.question,/Host validation rejected the previous output/);return draft;});
+ f.setGenerate(async input=>{assertRequestFits(input);const draft=result(input,[{member:work(input).members[0],quote}]);if(++generation===1){const value=JSON.parse(draft.answer);value.memories[0].admission.attribution='generated-invalid-enum';const rejected=await input.validateOutput!({...draft,answer:JSON.stringify(value)});assert.equal(rejected?.code,'schema');throw new MemoryOutputValidationError('schema','Generated extraction schema failure',{workContract:contract,fieldPath:'memories[0].admission.attribution',problem:'invalid_enum_value'},{cause:new ProviderFailure({category:'permanent',code:'processing_limit'})});}assert.match(input.question,/Host validation rejected the previous output/);return draft;});
  f.setReview(async(input,draft)=>{assertRequestFits(input);assert.doesNotMatch(input.question,/Host validation rejected the previous output/,'extraction repair does not become repeated independent-review policy');
-  if(++reviewAttempt===1)throw new MemoryOutputValidationError('schema','Generated reviewer schema failure',{workContract:contract,fieldPath:'memories[0].admission.attribution',problem:'invalid_enum_value'});
+  if(++reviewAttempt===1)throw new MemoryOutputValidationError('schema','Generated reviewer schema failure',{workContract:contract,fieldPath:'memories[0].admission.attribution',problem:'invalid_enum_value'},{cause:new ProviderFailure({category:'permanent',code:'processing_limit'})});
   assert.ok(input.memoryReviewRepair);assert.match(input.memoryReviewRepair,/attribution user\|third_party\|observed\|inferred/);assert.ok(input.question.includes(input.memoryReviewRepair));assert.deepEqual(input.evidenceRanges,f.extracts[0].evidenceRanges);return {...draft,runId:'generated-two-stage-repaired-review'};
  });
  const done=await f.pipeline.run(f.pipeline.create({evidenceIds:f.ids}).id);assert.equal(done.status,'completed');assert.equal(f.extracts.length,2);assert.equal(f.reviews.length,2);assert.equal(done.memoryIds.length,1);

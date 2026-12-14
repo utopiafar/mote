@@ -415,6 +415,22 @@ export async function createContextToolSession(
         reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:delivered.length});
         res.end(serialized,()=>{if(result.yield)rejectFailure(new AgentYieldError());});return;
       }
+      if(tool==='write_report_file'||tool==='edit_report_file'){
+        if(!bounds.reportFiles)throw hostError('Report file tools are unavailable for this task');
+        if(closing)throw new ContextToolError('bridge_closing','The tool session is closing','stop');
+        bounds.signal?.throwIfAborted();
+        bounds.assertContextAuthority?.();
+        countToolCall();
+        const allowedKeys=tool==='write_report_file'?new Set(['slot','content','append']):new Set(['slot','old_text','new_text']);
+        if(Object.keys(args).some(key=>!allowedKeys.has(key)))throw new ContextToolError('invalid_tool_arguments','Unexpected report file tool argument.','correct_arguments');
+        const written=tool==='write_report_file'
+          ?bounds.reportFiles.write(args.slot,args.content,args.append)
+          :bounds.reportFiles.edit(args.slot,args.old_text,args.new_text);
+        const serialized=JSON.stringify({data:written,toolUsage:toolUsage()});
+        state().trace.push({tool,arguments:{slot:written.slot,chars:written.chars},count:1});
+        reportProgress(bounds,{stage:'tool',tool,phase:'completed',count:1});
+        res.end(serialized);return;
+      }
       if (!contributions.has(tool)) {
         if(TOOL_NAMES.includes(tool))throw hostError('Tool is unavailable for this task');
         res.writeHead(404).end('{"error":"Unknown tool"}');
@@ -1032,6 +1048,7 @@ export async function createContextToolSession(
     get imageReadReceipts(){return [...canonical.imageReadReceipts.values()].map(value=>structuredClone(value));},
     get evidenceDependencies(){return {version:1 as const,complete:canonical.completeLineage&&[...canonical.metadataImageIds].every(id=>canonical.disclosedIds.has(id)),ids:[...canonical.disclosedIds]};},
     get deliveredCharacters(){return canonical.deliveredCharacters;},get ready(){return ready;},
+    get reportFiles(){return bounds.reportFiles?.read();},
   };
   const close=()=>execution.exit(()=>{
     closing=true;if(!inheritedRegistry)releaseContextTools(bounds);for(const stage of [...activeStages])stage.discard();closeSignal.abort(new DOMException('Tool session closed','AbortError'));

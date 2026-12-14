@@ -1,5 +1,6 @@
 import {ContextToolError} from './tool-errors.js';
 import {hostControlDefinitions} from './host-controls.js';
+import {REPORT_FILE_TOOLS,REPORT_FILE_TOOL_NAMES} from './host/report-files.js';
 import {createRegisteredReadPacks,installReadPacks,ToolRegistry,type ReadPackRegistration,type ToolSnapshot} from './tools/registry.js';
 import type {DerivedNavigationInputs} from './tools/official-read-packs.js';
 import type {ContextReader,QueryInput} from './types.js';
@@ -53,7 +54,7 @@ export function pinContextTools(input:QueryInput,reader:ContextReader):QueryInpu
   }catch(error){assembly.release();throw error;}
 }
 function definitionsFor(input:QueryInput,snapshot:ToolSnapshot):Definition[]{
-  return [...snapshot.entries.map(entry=>[entry.name,entry.description,entry.fields] as Definition),...hostControlDefinitions(input.hostControlChannel)];
+  return [...snapshot.entries.map(entry=>[entry.name,entry.description,entry.fields] as Definition),...hostControlDefinitions(input.hostControlChannel),...(input.reportFiles?REPORT_FILE_TOOLS:[])];
 }
 export function registeredContextToolDefinitions(input:QueryInput):Definition[]{
   return definitionsFor(input,contextToolSnapshot(input));
@@ -66,6 +67,6 @@ export const CAPABILITY_TOOLS:[string,string,Record<string,Record<string,unknown
 export function contextToolDefinitions(input:QueryInput):Definition[]{
   const snapshot=contextToolSnapshot(input),registered=definitionsFor(input,snapshot);
   if(input.hostContextToolMode!=='catalog'||input.evidenceIds!==undefined||input.hostRetrieval==='none'||input.skill==='working-memory')return registered;
-  const native=new Set(snapshot.entries.filter(entry=>entry.exposure==='native').map(entry=>entry.name));
+  const native=new Set([...snapshot.entries.filter(entry=>entry.exposure==='native').map(entry=>entry.name),...(input.reportFiles?REPORT_FILE_TOOL_NAMES:[])]);
   return [...registered.filter(([name])=>native.has(name)||name.startsWith('delegation_')),...CAPABILITY_TOOLS];
 }

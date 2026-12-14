@@ -16,6 +16,7 @@ export {type ImportAgentInput} from './import-agent.js';
 export {IMPORT_CAPABILITY_API_VERSION,ImportCapabilityError,ImportCapabilityRegistry,defineImportCapabilityDescriptor,type ImportAgentLaunch,type ImportAgentObserver,type ImportAgentResult,type ImportCapability,type ImportCapabilityDescriptor} from './runtime/import-capability.js';
 export * from './types.js';
 export {AgentYieldError, hostControlDefinitions, hostControlInstructions, type HostControlChannel, type HostControlDefinition, type HostControlResult} from './host-controls.js';
+export {createHostReportFiles, REPORT_FILE_SLOT_LIMITS, REPORT_FILE_TOOLS, REPORT_FILE_TOOL_NAMES, type HostReportFileChannel, type HostReportFileSlot, type HostReportFilesSnapshot, type HostReportFileWriteResult} from './host/report-files.js';
 export {
   HOST_DELEGATION_API_VERSION, HOST_DELEGATION_MAX_DEPTH, HOST_DELEGATION_ARGUMENTS, HOST_DELEGATION_CONTROL_DEFINITIONS,
   HostDelegationRegistrationError, HostDelegationScopeError,

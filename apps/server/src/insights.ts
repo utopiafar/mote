@@ -1,18 +1,19 @@
 import sanitizeHtml from 'sanitize-html';
 import {z} from 'zod';
-import {skillCatalog,validateInlineCitations,type AgentAnswer} from '@mote/agent';
+import {AgentResponseError,skillCatalog,validateInlineCitations,type AgentAnswer,type HostReportFilesSnapshot} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {StoreError} from './evidence-store.js';
+import {withAuthorityKeyGuard} from './memory-validation.js';
 
 export type InsightArtifact={id:string;title:string;html:string;createdAt:string;skillId:string;skillVersion:string};
 export type InsightResult=QueryResult&{artifact?:InsightArtifact};
-const passage=z.object({id:z.string().uuid(),offset:z.number().int().nonnegative().safe(),length:z.number().int().min(1).max(2000)}).strict();
-const reportSchema=z.object({title:z.string().trim().min(1).max(200),markdown:z.string().trim().min(1).max(60000),html:z.string().trim().min(1).max(120000),
-  citationPassages:passage.array().max(100).optional()}).strict();
+const passage=z.object({id:z.string().uuid(),offset:z.number().int().nonnegative().safe(),length:z.number().int().min(1).max(2000)});
+const reportSchema=withAuthorityKeyGuard(z.object({title:z.string().trim().min(1).max(200),markdown:z.string().trim().min(1).max(60000),html:z.string().trim().min(1).max(120000),
+  citationPassages:passage.array().max(100).optional()}));
 type ReportQuery=QueryResult&Pick<Partial<AgentAnswer>,'evidenceReadRanges'>;
 const passageError='Insight passage must match an original work citation delivered by material_read';
 const missingPassage='Insight work citation is missing its original passage';
-export const insightOutputFormat='Return {"title":"...","markdown":"...","html":"..."} inside answer. For every cited ID with workRecords evidence delivered by material_read, include citationPassages:[{id,offset,length}]. Copy the exact three coordinates from the selected supporting work evidence. Use only one passage per ID. Keep other citations as ordinary original links.';
+export const insightOutputFormat='Write the Markdown report via write_report_file(slot="markdown") and the static HTML report via write_report_file(slot="html") (use edit_report_file for targeted edits), then return ONE small bare JSON object {"title":"..."} directly (optionally with citationPassages:[{id,offset,length}] for every cited ID with workRecords evidence delivered by material_read, one passage per ID). Do not double-escape large Markdown/HTML inside JSON when report file tools are available (inline {"title","markdown","html"} remains accepted as fallback).';
 export const REPORT_CSP="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'";
 
 /** Static presentation only; real references and controls are rendered by the host. */
@@ -35,9 +36,15 @@ export function staticReportHtml(html:string,evidenceIds:string[]):string {
   return clean.includes('<head>')?clean.replace('<head>',`<head>${policy}`):`<!doctype html><html><head>${policy}</head><body>${clean}</body></html>`;
 }
 
-export function insightResult(result:ReportQuery):InsightResult {
+export function insightResult(result:ReportQuery,reportFiles?:HostReportFilesSnapshot):InsightResult {
   let value:unknown;try{value=JSON.parse(result.answer);}catch{throw new StoreError('Insight report has an invalid structure; retry generation',502);}
-  const parsed=reportSchema.safeParse(value);
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new StoreError('Insight report has an invalid structure; retry generation',502);
+  const merged={
+    ...(value as Record<string,unknown>),
+    ...(reportFiles?.markdown!==undefined?{markdown:reportFiles.markdown}:{}),
+    ...(reportFiles?.html!==undefined?{html:reportFiles.html}:{}),
+  };
+  const parsed=reportSchema.safeParse(merged);
   if(!parsed.success)throw new StoreError('Insight report has an invalid structure; retry generation',502);
   const ids=result.citations.map(c=>c.id);
   const passages=new Map<string,{offset:number;length:number}>();
@@ -58,13 +65,16 @@ export function insightResult(result:ReportQuery):InsightResult {
 }
 
 /** Read-only acceptance check, usable while the provider conversation is still open. */
-export function validateInsightOutput(result:ReportQuery){
-  try{insightResult(result);}catch(error){
+export function validateInsightOutput(result:ReportQuery,reportFiles?:HostReportFilesSnapshot){
+  try{insightResult(result,reportFiles);}catch(error){
     if(error instanceof StoreError&&error.statusCode===502)return error.message===missingPassage?
       {code:'insight_passage',feedback:'Include citationPassages for the cited work records. '+insightOutputFormat}:
       error.message===passageError?
       {code:'insight_passage',feedback:'Use citationPassages only for exact workRecords evidence from material_read. Copy id, offset and length exactly as provided. Each id must be cited and may appear once. Omit any unverified passage.'}:
-      {code:'insight_shape',feedback:'Return a JSON object in answer with nonempty title (<=200 characters), markdown (<=60000), html (<=120000), and optional citationPassages. Preserve exact evidence citations in both presentations.'};
+      {code:'insight_shape',feedback:reportFiles?'Write nonempty markdown (<=60000) via write_report_file(slot="markdown") and html (<=120000) via write_report_file(slot="html"), then return {"title":"<=200 chars"} (with optional citationPassages). Preserve exact evidence citations in both presentations.':'Return a JSON object with nonempty title (<=200 characters), markdown (<=60000), html (<=120000), and optional citationPassages. Preserve exact evidence citations in both presentations.'};
+    if(error instanceof AgentResponseError&&reportFiles&&(reportFiles.markdown!==undefined||reportFiles.html!==undefined)){
+      return {code:'insight_citations',feedback:error.message+' Use edit_report_file on the markdown or html slot to fix the citation, then return the final JSON object.'};
+    }
     throw error;
   }
 }

@@ -9,6 +9,7 @@ export const RANGE_SELECTION_PERSONAL_RECIPE={id:'mote.personal-memory',version:
 export const RANGE_SELECTION_CODING_RECIPE={id:'mote.coding-memory',version:'3'} as const;
 export const RANGE_SELECTION_DAILY_RECIPE={id:'mote.daily-event-memory',version:'2'} as const;
 export const SINGLE_PASS_PERSONAL_RECIPE={id:'mote.personal-memory-direct',version:'1'} as const;
+export const SINGLE_PASS_CODING_RECIPE={id:'mote.coding-memory-direct',version:'1'} as const;
 export const SINGLE_PASS_DAILY_RECIPE={id:'mote.daily-event-memory-direct',version:'1'} as const;
 export const DAILY_EVENT_RECIPE_IDS=[RANGE_SELECTION_DAILY_RECIPE.id,SINGLE_PASS_DAILY_RECIPE.id] as const;
 
@@ -43,6 +44,14 @@ export const rangeSelectionContextExtractionStrategy:MemoryExtractionStrategy={
  prompt:MEMORY_EXTRACTION_PROMPT
   .replace('Inspect every supplied original evidence segment and propose at most 8 useful, distinct memories.','Inspect every supplied original evidence segment and select useful, distinct memories under the supplied policy.')
   .replace('If no supported memory exists, return an empty list.','After full range assessment, return an empty list when no additional memory is selected under the supplied policy.')+'\n'+selectionPolicy,
+};
+/** Direct single-pass coding extraction; existing 2-pass coding recipe stays
+ * intact and opt-in for high-sensitivity review. */
+export const singlePassCodingExtractionStrategy:MemoryExtractionStrategy={
+ ...rangeSelectionContextExtractionStrategy,version:'2',
+ prompt:rangeSelectionContextExtractionStrategy.prompt
+  .replace('Independently review the full ranges even when the draft has no candidates; correct unsupported claims, material omissions within selected claims, and the semantic selection.','Assess the full ranges even when selecting no candidates; correct unsupported claims and material omissions within selected claims before returning the final selection.')
+  +'\nThis selected recipe publishes host-validated extraction directly without an additional independent semantic review. Assess admission, attribution, coding scope/validation, uncertainty and coverage in this call.',
 };
 export const rangeSelectionCodingReviewStrategy:MemoryReviewStrategy={
  id:'mote.coding-review',version:'3',input:'memory-candidates@1',output:'memory-candidates@1',permissions:['evidence.read'],

@@ -102,3 +102,53 @@ test('quiesce refuses new reviews, stop fences a held review, re-enable resumes 
   assert.equal(saved.reviewReceipt?.reviewRunId,'generated-review');
   assert.equal((await platform.pipeline.get(late.id)).batches[0]!.configuration?.fingerprint,config.fingerprint);
 });
+
+test('defaultReviewMode=direct publishes host-validated extraction via direct-extraction@1 with zero review LLM calls and no outer retry multiplication',async t=>{
+  const {store,record}=await source(t),memories=new MemoryStore(store),engine=new ExecutionEngine(store);
+  t.after(()=>engine.close());
+  let extractCalls=0,reviewCalls=0;
+  const directOptions=phaseOptions(store,memories,engine,async()=>{extractCalls++;return resultFor(record,'generated-direct-extract');});
+  const platform=createMemoryPhasePipeline({
+    pipeline:{...directOptions,phases:{...directOptions.phases,defaultReviewMode:'direct'}},
+    review:{query:async()=>{reviewCalls++;throw Error('Direct mode must not invoke an independent review model');},deletions:memories.deletions},
+  });
+  t.after(()=>platform.close());
+  platform.prepare();platform.start();
+  const job=await platform.pipeline.run(platform.pipeline.create({evidenceIds:[record.id]}).id);
+  assert.equal(job.status,'completed',JSON.stringify(job));
+  assert.equal(extractCalls,1);
+  assert.equal(reviewCalls,0);
+  const memory=memories.get(job.memoryIds[0]!);
+  assert.equal(memory.status,'published');
+  assert.equal(memory.reviewReceipt?.policy,'direct-extraction@1');
+  assert.equal(memory.reviewReceipt?.decision,'not_required');
+  assert.equal(memory.reviewReceipt?.draftRunId,'generated-direct-extract');
+  assert.equal(memory.reviewReceipt?.reviewRunId,undefined);
+
+  // Normal validation errors exhausted in-session must NOT multiply into a second outer extraction attempt.
+  await platform.close();
+  const badRecord=await (new SourceStore(store)).upsert('generated',{externalId:'bad',revision:'1',observedAt:'2026-10-03T00:00:00Z',title:'Bad',kind:'file',layer:'original',text:'Different original text.'});
+  let badExtractCalls=0;
+  const badEngine=new ExecutionEngine(store);
+  t.after(()=>badEngine.close());
+  const badOptions=phaseOptions(store,memories,badEngine,async()=>{
+    badExtractCalls++;
+    return {answer:JSON.stringify({memories:[{title:'Bad quote',statement:`Wrong [${badRecord.id}]`,uncertainty:'',admission:{layer:'memory',reason:'x',scope:'x',attribution:'user'},evidence:[{id:badRecord.id,quote:'FABRICATED_NONEXISTENT_QUOTE'}]}]}),citations:[{id:badRecord.id,capturedAt:'2026-10-03T00:00:00Z',appName:'Gen',excerpt:'Different original text.'}],trace:[],runId:'bad-extract'};
+  });
+  const badPlatform=createMemoryPhasePipeline({
+    pipeline:{...badOptions,phases:{...badOptions.phases,defaultReviewMode:'direct'}},
+    review:{query:async()=>{throw Error('No review call');},deletions:memories.deletions},
+  });
+  t.after(()=>badPlatform.close());
+  badPlatform.prepare();badPlatform.start();
+  const failed=await badPlatform.pipeline.run(badPlatform.pipeline.create({evidenceIds:[badRecord.id]}).id);
+  assert.equal(failed.status,'failed');
+  assert.equal(badExtractCalls,1,'normal validation error must not trigger a redundant outer retry loop');
+
+  // SINGLE_PASS_CODING_RECIPE resolves cleanly with review=null.
+  const {MemoryStrategies}=await import('../src/memory-strategies.js');
+  const {SINGLE_PASS_CODING_RECIPE}=await import('../src/memory-range-selection-policy.js');
+  const resolved=new MemoryStrategies().resolve(SINGLE_PASS_CODING_RECIPE);
+  assert.equal(resolved.review,null);
+  assert.equal(resolved.binding.review,null);
+});
