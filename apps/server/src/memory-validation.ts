@@ -41,7 +41,14 @@ export type MemoryValidationDetails={
   coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number;quoteIssues?:MemoryQuoteIssue[];omittedQuoteIssues?:number;
 };
 
-/** Map harmless serialization differences (CRLF, curly quotes, NBSP) to canonical
+const CANONICAL_PUNCTUATION:Record<string,string>={
+  '\u201c':'"','\u201d':'"','\u2018':"'",'\u2019':"'",
+  '\uff1a':':','\uff0c':',','\uff1b':';','\uff08':'(','\uff09':')','\uff01':'!','\uff1f':'?',
+};
+const isHorizontalSpace=(ch:string)=>ch===' '||ch==='\t'||ch==='\u00a0'||ch==='\u3000';
+
+/** Map harmless serialization differences (CRLF, horizontal whitespace runs,
+ * curly quotes, NBSP, full-width CJK/ASCII punctuation drift) to canonical
  * ASCII while tracking exact UTF-16 start/end code-unit offsets in the original text. */
 function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];ends:number[]} {
   let out='';
@@ -49,9 +56,14 @@ function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];end
   for(let i=0;i<value.length;i++){
     const ch=value[i];
     if(ch==='\r'&&value[i+1]==='\n'){out+='\n';starts.push(i);ends.push(i+2);i++;continue;}
-    if(ch==='\u201c'||ch==='\u201d'){out+='"';starts.push(i);ends.push(i+1);continue;}
-    if(ch==='\u2018'||ch==='\u2019'){out+="'";starts.push(i);ends.push(i+1);continue;}
-    if(ch==='\u00a0'){out+=' ';starts.push(i);ends.push(i+1);continue;}
+    if(ch==='\r'){out+='\n';starts.push(i);ends.push(i+1);continue;}
+    if(isHorizontalSpace(ch)){
+      const start=i;
+      while(i+1<value.length&&isHorizontalSpace(value[i+1]))i++;
+      out+=' ';starts.push(start);ends.push(i+1);continue;
+    }
+    const mapped=CANONICAL_PUNCTUATION[ch];
+    if(mapped!==undefined){out+=mapped;starts.push(i);ends.push(i+1);continue;}
     out+=ch;starts.push(i);ends.push(i+1);
   }
   return {text:out,starts,ends};
@@ -59,7 +71,7 @@ function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];end
 
 /** A quote without an offset must occur at exactly one authorized UTF-16 position.
  * Fast-path checks verbatim UTF-16 substring; fallback canonicalizes only harmless
- * quote/newline/NBSP drift and always returns the verbatim slice from `text`. */
+ * quote/newline/whitespace/punctuation drift and always returns the verbatim slice from `text`. */
 export function locateMemoryQuote(text:string,quote:string,offset:number|undefined,length:number,ranges:readonly {offset:number;length:number}[]):
   {offset:number;length:number;quote:string}|{code:QuoteIssueCode;message:string;authorizedMatches?:number} {
   if(length!==quote.length)return {code:'quote_length_mismatch',message:'Memory quote length differs from its UTF-16 length'};
@@ -75,8 +87,9 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
       const matched=[...positions][0];
       return {offset:matched,length,quote};
     }
-    // Lossless canonical fallback for curly/straight quotes, CRLF and NBSP
-    // strictly inside authorized ranges; persisted quote remains verbatim original.
+    // Lossless canonical fallback for curly/straight quotes, CRLF, whitespace
+    // runs and full-width/ASCII punctuation drift strictly inside authorized
+    // ranges; persisted quote remains verbatim original.
     // Run before checking unauthorized exact occurrences so unauthorized text
     // cannot mask a unique authorized canonical match.
     const canonicalQuote=canonicalizeWithUtf16Map(quote).text;
@@ -101,8 +114,23 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
     return {code:text.includes(quote)?'quote_range':'quote_not_found',message:'Memory quote has no exact match within the supplied segment',authorizedMatches:0};
   }
   if(text.slice(offset,offset+length)!==quote){
-    if(!text.includes(quote))return {code:'quote_not_found',message:'Memory quote is not an exact substring of original evidence'};
-    return {code:'quote_offset_mismatch',message:'Memory quote does not match original evidence at the declared offset'};
+    if(text.includes(quote))return {code:'quote_offset_mismatch',message:'Memory quote does not match original evidence at the declared offset'};
+    // When an explicit offset points at the start of a canonical-drift match inside
+    // an authorized range, recover the verbatim slice at that exact offset.
+    const canonicalQuote=canonicalizeWithUtf16Map(quote).text;
+    if(canonicalQuote.length){
+      for(const range of ranges){
+        if(offset<range.offset||offset>=range.offset+range.length)continue;
+        const tail=text.slice(offset,range.offset+range.length);
+        const mapped=canonicalizeWithUtf16Map(tail);
+        if(mapped.text.startsWith(canonicalQuote)){
+          const origEnd=offset+mapped.ends[canonicalQuote.length-1];
+          const origLen=origEnd-offset;
+          return {offset,length:origLen,quote:text.slice(offset,origEnd)};
+        }
+      }
+    }
+    return {code:'quote_not_found',message:'Memory quote is not an exact substring of original evidence'};
   }
   if(!ranges.some(range=>range.offset<=offset&&offset+length<=range.offset+range.length))return {code:'quote_range',message:'Memory quote is outside the supplied segment'};
   return {offset,length,quote};

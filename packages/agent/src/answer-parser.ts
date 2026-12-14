@@ -22,6 +22,105 @@ function escapeJsonStringControls(raw: string): string {
   return normalized;
 }
 
+/** Lossless syntax fallback: strip trailing commas immediately before `}` or `]`
+ * strictly outside JSON string literals, without altering string contents or
+ * closing truncated structures. */
+function stripTrailingJsonCommas(raw: string): string {
+  let inside = false, escaped = false, normalized = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inside) {
+      normalized += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inside = false;
+      continue;
+    }
+    if (ch === '"') {
+      inside = true;
+      normalized += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let next = i + 1;
+      while (next < raw.length && (raw[next] === ' ' || raw[next] === '\t' || raw[next] === '\n' || raw[next] === '\r')) next++;
+      if (raw[next] === '}' || raw[next] === ']') continue;
+    }
+    normalized += ch;
+  }
+  return normalized;
+}
+
+function tryParseJson(raw: string): {ok: true; value: unknown} | {ok: false} {
+  const escaped = escapeJsonStringControls(raw);
+  try { return {ok: true, value: JSON.parse(escaped)}; } catch {}
+  try { return {ok: true, value: JSON.parse(stripTrailingJsonCommas(escaped))}; } catch {}
+  return {ok: false};
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function extractUniqueJsonObject(raw: string): Record<string, unknown> | undefined {
+  // 1. Single valid fenced code block (e.g. CLI preamble/epilogue prose around ```json ... ```).
+  const fencedMatches: Record<string, unknown>[] = [];
+  for (const match of raw.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n?```/g)) {
+    const parsed = tryParseJson(match[1]!.trim());
+    if (parsed.ok && isPlainObject(parsed.value)) fencedMatches.push(parsed.value);
+  }
+  if (fencedMatches.length === 1) return fencedMatches[0];
+  if (fencedMatches.length > 1) return undefined;
+
+  // 2. Single balanced top-level `{...}` JSON object surrounded by non-JSON prose.
+  const objectMatches: Record<string, unknown>[] = [];
+  let inside = false, escaped = false, depth = 0, start = -1;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inside) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inside = false;
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inside = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        const parsed = tryParseJson(raw.slice(start, i + 1));
+        if (parsed.ok && isPlainObject(parsed.value)) objectMatches.push(parsed.value);
+        start = -1;
+      }
+    }
+  }
+  return objectMatches.length === 1 ? objectMatches[0] : undefined;
+}
+
+const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+/** Deterministically resolve citations for a bare structured JSON payload strictly
+ * from UUIDs already present in the Host's verified delivery ledger. */
+function deriveVerifiedBareCitations(serialized: string, records: ReadonlyMap<string, ContextRecord>): string[] {
+  if (!records.size) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const match of serialized.matchAll(UUID_PATTERN)) {
+    const raw = match[0]!;
+    const resolved = records.has(raw) ? raw : records.has(raw.toLowerCase()) ? raw.toLowerCase() : undefined;
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      ids.push(resolved);
+    }
+  }
+  return ids;
+}
+
 /** Parse the common outer response before resolving citations against the Host ledger. */
 export function readAnswerEnvelope(raw: string): unknown {
   if (typeof raw !== 'string' || raw.length > 1_000_000)
@@ -30,13 +129,13 @@ export function readAnswerEnvelope(raw: string): unknown {
     .trim()
     .replace(/^```(?:json)?\s*\n?/, "")
     .replace(/\n?```$/, "");
-  try {
-    return JSON.parse(escapeJsonStringControls(clean));
-  } catch {
-    throw new AgentResponseError(
-      "The model did not return a valid evidence-backed response. Please retry.", 'invalid_json',
-    );
-  }
+  const direct = tryParseJson(clean);
+  if (direct.ok) return direct.value;
+  const extracted = extractUniqueJsonObject(raw);
+  if (extracted) return extracted;
+  throw new AgentResponseError(
+    "The model did not return a valid evidence-backed response. Please retry.", 'invalid_json',
+  );
 }
 
 export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRecord>, options: {draft?: boolean;currentInstruction?:boolean;currentAction?:boolean;selectChatMemory?:boolean;allowBareStructuredAnswer?:boolean;allowObjectStructuredAnswer?:boolean} = {}) {
@@ -47,14 +146,26 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     );
   }
   // The product's validator still owns every field and proof. A bare object
-  // cannot acquire ordinary Chat citations or draft authority from this adapter.
+  // cannot acquire ordinary Chat citations or draft authority from this adapter;
+  // it may only reference records already verified in the Host ledger.
   const bare=options.allowBareStructuredAnswer&&!options.draft&&
     !['answer','citationIds','draft'].some(key=>Object.hasOwn(decoded,key));
-  let value:typeof decoded=bare?{answer:JSON.stringify(decoded),citationIds:[]}:decoded;
+  const unwrappedObjectAnswer=!bare&&options.allowBareStructuredAnswer&&!options.draft&&
+    decoded.citationIds===undefined&&decoded.draft===undefined&&isPlainObject(decoded.answer);
+  let value:typeof decoded;
+  if (bare) {
+    const serialized = JSON.stringify(decoded);
+    value = {answer: serialized, citationIds: deriveVerifiedBareCitations(serialized, records)};
+  } else if (unwrappedObjectAnswer) {
+    const serialized = JSON.stringify(decoded.answer);
+    value = {answer: serialized, citationIds: deriveVerifiedBareCitations(serialized, records)};
+  } else {
+    value = decoded;
+  }
   // For structured non-prose tasks, accept a plain JSON object inside answer
   // and serialize it deterministically so the product validator owns every
   // field and proof without requiring manual double-escaping of large JSON.
-  if (!bare && options.allowObjectStructuredAnswer && value.answer !== null && typeof value.answer === 'object' && !Array.isArray(value.answer)) {
+  if (!bare && !unwrappedObjectAnswer && options.allowObjectStructuredAnswer && value.answer !== null && typeof value.answer === 'object' && !Array.isArray(value.answer)) {
     value = {...value, answer: JSON.stringify(value.answer)};
   }
   if (typeof value.answer !== 'string' || !value.answer.trim()) {
@@ -77,7 +188,7 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
     );
   // Bare structured answers have no ordinary Chat citation envelope; the
   // product's own validateOutput owns every field and evidence proof.
-  if (!bare) validateInlineCitations(value.answer, ids, records.keys());
+  if (!bare && !unwrappedObjectAnswer) validateInlineCitations(value.answer, ids, records.keys());
   let draftProposal: AssistantDraftProposal | undefined;
   if (value.draft !== undefined) {
     // A draft is a semantic proposal. It never carries scope, identity,

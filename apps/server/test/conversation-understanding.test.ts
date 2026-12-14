@@ -253,7 +253,7 @@ test('failed conversation validation retains the final safe field and run throug
  const generated=processor(f,async request=>{
   const output=products(f.anchor,false);
   output.summary='Generated private summary must never be retained in a failure receipt';
-  delete (output.workRecords[0].results[0] as Partial<typeof output.workRecords[0]['results'][0]>).sourceTime;
+  delete (output.workRecords[0].results[0] as Partial<typeof output.workRecords[0]['results'][0]>).status;
   const response=result(f.anchor,output),issue=await request.validateOutput!(response);
   assert.equal(issue?.code,'conversation_products');
   throw new AgentResponseError('Generated private provider feedback and bearer credential','host_validation');
@@ -263,7 +263,7 @@ test('failed conversation validation retains the final safe field and run throug
  await runtime.engine.drain([id]);
  const receipt=runtime.engine.failure(id)!;
  assert.equal(runtime.engine.get(id)?.state,'failed');assert.equal(receipt.code,'invalid_model_output');assert.equal(receipt.causeCode,'schema');assert.equal(receipt.runId,'generated-understanding');
- assert.equal(receipt.errorName,'ZodError');assert.match(receipt.errorDetail!,/workRecords\[0\]\.results\[0\]\.sourceTime/);assert.match(receipt.errorDetail!,/missing_required_field/);
+ assert.equal(receipt.errorName,'ZodError');assert.match(receipt.errorDetail!,/workRecords\[0\]\.results\[0\]\.status/);assert.match(receipt.errorDetail!,/missing_required_field/);
  assert.doesNotMatch(JSON.stringify(receipt),/private|provider feedback|bearer|credential/);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,0);assert.equal(f.memories.list().length,0);
 });
@@ -272,7 +272,7 @@ test('conversation failure context keeps the final rejection and excludes model-
  const f=await fixture(t);
  for(const final of ['schema','quote','transport'] as const){
   await assert.rejects(processor(f,async request=>{
-   const first=products(f.anchor,false);delete (first.events[0] as Partial<typeof first.events[0]>).sourceTime;
+   const first=products(f.anchor,false);delete (first.events[0] as Partial<typeof first.events[0]>).status;
    assert.equal((await request.validateOutput!(result(f.anchor,first)))?.code,'conversation_products');
    const last=products(f.anchor,false);
    if(final==='schema')Object.assign(last.workRecords[0].results[0],{generated_private_key:'Generated private value'});
@@ -288,7 +288,7 @@ test('conversation failure context keeps the final rejection and excludes model-
     assert.match(context.errorDetail!,/responseBytes=/);
    }
    if(final==='transport')assert.equal(context.errorDetail,undefined);
-   assert.doesNotMatch(JSON.stringify(context),/private|sourceTime|provider feedback/);
+   assert.doesNotMatch(JSON.stringify(context),/private|status|provider feedback/);
    return true;
   });
  }
@@ -451,4 +451,79 @@ test('conversation understanding reports structured validation failure details w
   fieldPath:'workRecords[0].results[0].sourceTime',
   problem:'unsupported_source_time',
  });
+});
+
+test('omitted sourceTime derives deterministically from verified quotes/metadata while explicit wrong times still fail',async t=>{
+ const f=await fixture(t);
+ // 1. Omitted sourceTime with quoted headers derives the exact header instant;
+ //    a span spanning two different timestamps resolves to null rather than guessing.
+ const omitted=products(f.anchor,false) as Record<string,unknown>;
+ const req=(omitted.workRecords as any)[0].requirements[0];
+ const res=(omitted.workRecords as any)[0].results[0];
+ delete req.sourceTime;
+ delete res.sourceTime;
+ delete (omitted.events as any)[0].sourceTime;
+ (omitted.events as any)[0].evidence=[{id:f.anchor,quote:user},{id:f.anchor,quote:assistant}];
+ const outputs=await processor(f,async q=>{
+  assert.equal(q.responseMode,'memory-extraction');
+  assert.equal(q.structuredAnswer?.allowBare,true);
+  assert.equal(await q.validateOutput!(result(f.anchor,omitted)),undefined);
+  return result(f.anchor,omitted);
+ }).process(input(f.page()));
+ const work=(outputs[0].metadata.workRecords as any)[0];
+ assert.equal(work.requirements[0].sourceTime,userTime);
+ assert.equal(work.results[0].sourceTime,assistantTime);
+ assert.equal((outputs[0].metadata.events as any)[0].sourceTime,null,'conflicting span instants resolve cleanly to null');
+
+ // 2. Omitted sourceTime uses codingMessages covering metadata when header is not quoted.
+ const bodyOnly='Keep the monorepo and release each client independently.';
+ const msgStart=body.indexOf(bodyOnly);
+ f.records[0].provenance!.document={
+  ...f.records[0].provenance!.document,
+  codingMessages:[{start:msgStart,end:msgStart+bodyOnly.length,speaker:'user',recordedAt:userTime}],
+ };
+ const viaCodingMsg=products(f.anchor,false) as any;
+ delete viaCodingMsg.events[0].sourceTime;
+ viaCodingMsg.events[0].evidence=[{id:f.anchor,quote:bodyOnly}];
+ viaCodingMsg.workRecords=[];
+ const outputs2=await processor(f,async()=>result(f.anchor,viaCodingMsg)).process(input(f.page()));
+ assert.equal((outputs2[0].metadata.events as any)[0].sourceTime,userTime);
+});
+
+test('lossless null uncertainty/arrays, workRecord string-claim guidance and canonical whitespace/punctuation quotes',async t=>{
+ const bilingual=`## user · Recorded: ${userTime}\n\n步骤：使用“经济档位”（不要升档），并发   保持稳定！\n`;
+ const f=await fixture(t,bilingual);
+ const base=products(f.anchor,true) as any;
+ // Drifted quote: ASCII punctuation + single spaces instead of full-width CJK punctuation + curly quotes + triple space.
+ const driftedQuote='步骤:使用"经济档位"(不要升档),并发 保持稳定!';
+ const verbatimQuote='步骤：使用“经济档位”（不要升档），并发   保持稳定！';
+ base.evidence=[{id:f.anchor,quote:driftedQuote}];
+ base.workRecords=[{
+  title:'Generated bilingual work',
+  requirements:[{statement:'Owner specifies efficient tier',actor:'user',status:'request',basis:'direct_expression',uncertainty:null,evidence:[{id:f.anchor,quote:driftedQuote}]}],
+  constraints:null,decisions:null,results:[],validation:[],openItems:[],artifactRefs:[],
+ }];
+ base.events=[{statement:'Owner stated constraint',actor:'user',status:'request',basis:'direct_expression',uncertainty:null,evidence:[{id:f.anchor,quote:driftedQuote}]}];
+ base.memoryCandidates=[{...base.memoryCandidates[0],uncertainty:null,evidence:[{id:f.anchor,quote:driftedQuote}]}];
+ base.actionCues=null;
+
+ const outputs=await processor(f,async q=>{
+  // Plain string in workRecords[0].requirements[0] gets actionable claim-object feedback.
+  const badString=structuredClone(base);
+  badString.workRecords[0].requirements=['plain string instead of claim object'];
+  const rejected=await q.validateOutput!(result(f.anchor,badString));
+  assert.equal(rejected?.code,'conversation_products');
+  assert.match(rejected!.feedback,/workRecords\[0\]\.requirements\[0\] must be a claim object/);
+
+  assert.equal(await q.validateOutput!(result(f.anchor,base)),undefined);
+  return result(f.anchor,base);
+ }).process(input(f.page()));
+
+ const meta=outputs[0].metadata as any;
+ assert.equal(meta.workRecords[0].requirements[0].uncertainty,'');
+ assert.deepEqual(meta.workRecords[0].constraints,[]);
+ assert.equal(meta.workRecords[0].requirements[0].evidence[0].quote,verbatimQuote,'persisted quote must remain verbatim original');
+ assert.equal(meta.events[0].uncertainty,'');
+ assert.equal(meta.memoryCandidates[0].uncertainty,'');
+ assert.equal(meta.memoryCandidates[0].evidence[0].quote,verbatimQuote);
 });
