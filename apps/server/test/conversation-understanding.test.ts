@@ -6,14 +6,14 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AgentResponseError,type QueryInput} from '@mote/agent';
+import {AgentResponseError,buildEvidenceAnchorsFromRanges,expandEvidenceAnchors,type QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MaterialStore,materialId,type MaterialReadPage} from '../src/materials.js';
 import {MemoryStore} from '../src/memory.js';
 import {UsageLedger} from '../src/usage.js';
 import {parseSemanticProducts} from '../src/semantic-extraction.js';
-import {conversationUnderstandingProcessor,type ConversationUnderstandingOptions} from '../src/conversation-understanding.js';
+import {conversationUnderstandingProcessor,type ConversationUnderstandingOptions,type ConversationValidationFailureEvent} from '../src/conversation-understanding.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {failureContext} from '../src/execution-failures.js';
 
@@ -133,7 +133,7 @@ test('Coding repair distinguishes missing citations, unknown originals, ambiguou
   assert.ok(!quotes.feedback.includes(unknown)&&!quotes.feedback.includes(fabricated)&&!quotes.feedback.includes(f.anchor));
   const uncited=await request.validateOutput!({...result(f.anchor,valid),citations:[]});
   assert.equal(uncited?.code,'conversation_products');
-  assert.match(uncited.feedback,/events\[0\]\.evidence\[0\]\.id.*outer citationIds/);
+  assert.match(uncited.feedback,/events\[0\]\.evidence\[0\]\.id.*authorized originals/);
   assert.equal(await request.validateOutput!(result(f.anchor,valid)),undefined);
   return result(f.anchor,valid);
  }).process(input(f.page()));
@@ -615,4 +615,42 @@ test('multi-error claim validation aggregates all claim errors, includes ambiguo
 
   return result(f.anchor,products(f.anchor,false));
  }).process(input(f.page()));
+});
+
+test('compact raw anchor JSON expanding beyond 64 KB succeeds while raw output over 64 KB fails with size_exceeded',async t=>{
+ const longText='## user · Recorded: 2026-10-01T09:00:00Z\n\n'+Array.from({length:24},(_,i)=>`Decision paragraph ${i+1}: `+'架构设计约束与方案说明，保留上下文并避免冗余拷贝。'.repeat(7)).join('\n\n');
+ const f=await fixture(t,longText);
+ const page=f.page();
+ const scope=f.resolveEvidence(page);
+ const {anchors}=buildEvidenceAnchorsFromRanges(scope.records,scope.ranges);
+ assert.ok(anchors.length>=10);
+ const manyWorkRecords=Array.from({length:8},(_,w)=>({
+  title:`Work ${w+1}`,
+  requirements:Array.from({length:5},(_,c)=>({
+   statement:`Req ${w}-${c}`,actor:'user',status:'request',basis:'direct_expression',uncertainty:'',
+   evidence:[{anchor:anchors[(w*5+c)%anchors.length].anchor},{anchor:anchors[(w*5+c+1)%anchors.length].anchor},{anchor:anchors[(w*5+c+2)%anchors.length].anchor}],
+  })),
+  constraints:[],decisions:[],results:[],validation:[],openItems:[],artifactRefs:[],
+ }));
+ const compactRaw=JSON.stringify({summary:'Compact summary',evidence:[{anchor:anchors[0].anchor}],workRecords:manyWorkRecords,events:[],memoryCandidates:[],actionCues:[]});
+ assert.ok(Buffer.byteLength(compactRaw)<20000,'raw model output stays compact');
+ const expanded=expandEvidenceAnchors(compactRaw,anchors);
+ assert.equal(expanded.ok,true);
+ assert.ok(Buffer.byteLength(expanded.text)>64000,'expanded JSON exceeds 64 KB');
+
+ const events:ConversationValidationFailureEvent[]=[];
+ const outputs=await conversationUnderstandingProcessor({
+  query:async q=>{
+   const tooBig={...result(f.anchor,compactRaw),answer:expanded.text,rawAnswerBytes:70000};
+   const rejected=await q.validateOutput!(tooBig);
+   assert.ok(rejected);
+   const hostExpanded={...result(f.anchor,compactRaw),answer:expanded.text,rawAnswerBytes:Buffer.byteLength(compactRaw)};
+   assert.equal(await q.validateOutput!(hostExpanded),undefined);
+   return hostExpanded;
+  },
+  selection:()=>config,usage:new UsageLedger(f.store),memories:f.memories,resolveEvidence:f.resolveEvidence,
+  onValidationFailure:e=>events.push(e),
+ }).process(input(page));
+ assert.equal(outputs.length,1);
+ assert.equal(events.some(e=>e.code==='size_exceeded'),true);
 });

@@ -36,7 +36,7 @@ export function systemInstructions(input:QueryInput,evidence:ContextRecord[]=[])
  if(input.hostControlChannel){const {hostControlChannel:controls,...ordinary}=input;return systemInstructions(ordinary,evidence)+'\n'+hostControlInstructions(controls);}
  if(input.structuredAnswer){
   const {structuredAnswer:format,...ordinary}=input;
-  const shape=format.allowBare?'For this review, return the product JSON object directly. If the transport requires the ordinary answer envelope, serialize it as answer. Its evidence fields supply the citations.':
+  const shape=format.allowBare?'For this task, return the product JSON object directly (do not wrap it inside an outer {"answer":...,"citationIds":...} envelope). Its evidence fields supply the citations.':
    'The outer response is {"answer": string, "citationIds": []}. Encode the product JSON object as the answer STRING.';
   const base=systemInstructions(ordinary,evidence);
   const cleaned=format.allowBare?base.replace(' '+ENVELOPE_OUTPUT_FOOTER,'').replace(ENVELOPE_OUTPUT_FOOTER,''):base;

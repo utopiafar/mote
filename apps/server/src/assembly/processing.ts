@@ -184,6 +184,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     let model:QueryAgent|undefined;
     const request:QueryInput={question:prompt,language:requestLocale.getStore()??'zh-CN',signal,traceContext:host,onUsage:meter.update,validateOutput,
       ...(options?.responseMode?{responseMode:options.responseMode}:{}),
+      ...(options?.structuredAnswer?{structuredAnswer:options.structuredAnswer}:{}),
       onSourceContextDependencies:pins=>{
         const current=combineSourceContextDependencies([request.contextSourceContextDependencies,pins]);
         assertSourceContextDependencies(sourceContexts,current);request.contextSourceContextDependencies=current;

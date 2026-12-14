@@ -149,10 +149,22 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
   // The product's validator still owns every field and proof. A bare object
   // cannot acquire ordinary Chat citations or draft authority from this adapter;
   // it may only reference records already verified in the Host ledger.
-  const bare=options.allowBareStructuredAnswer&&!options.draft&&
-    !['answer','citationIds','draft'].some(key=>Object.hasOwn(decoded,key));
-  const unwrappedObjectAnswer=!bare&&options.allowBareStructuredAnswer&&!options.draft&&
-    decoded.citationIds===undefined&&decoded.draft===undefined&&isPlainObject(decoded.answer);
+  const hasNonEnvelopeKey = Object.keys(decoded).some(key => key !== 'answer' && key !== 'citationIds' && key !== 'draft');
+  const bare = Boolean(
+    options.allowBareStructuredAnswer &&
+    !options.draft &&
+    !Object.hasOwn(decoded, 'citationIds') &&
+    !Object.hasOwn(decoded, 'draft') &&
+    (!Object.hasOwn(decoded, 'answer') || hasNonEnvelopeKey),
+  );
+  const unwrappedObjectAnswer = Boolean(
+    !bare &&
+    options.allowBareStructuredAnswer &&
+    !options.draft &&
+    decoded.citationIds === undefined &&
+    decoded.draft === undefined &&
+    isPlainObject(decoded.answer),
+  );
   let value:typeof decoded;
   if (bare) {
     value = {answer: JSON.stringify(decoded), citationIds: []};
@@ -177,7 +189,9 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
   }
   let answerText: string = value.answer;
   let expandedAnchorIds: string[] = [];
+  let rawAnswerBytes: number | undefined;
   if (options.evidenceAnchors?.length) {
+    rawAnswerBytes = Buffer.byteLength(answerText);
     const expanded = expandEvidenceAnchors(answerText, options.evidenceAnchors);
     if (!expanded.ok) {
       throw new AgentResponseError(expanded.feedback, 'host_validation');
@@ -187,9 +201,12 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
   }
   if (bare || unwrappedObjectAnswer) {
     value = {...value, answer: answerText, citationIds: deriveVerifiedBareCitations(answerText, records)};
-  } else if (expandedAnchorIds.length && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
-    const anchorByKey = new Map(options.evidenceAnchors!.map(item => [item.anchor, item.id]));
-    const resolved = (value.citationIds as string[]).map(id => anchorByKey.get(id.toUpperCase()) ?? id);
+  } else if (options.evidenceAnchors?.length && Array.isArray(value.citationIds) && value.citationIds.every(id => typeof id === 'string')) {
+    const anchorByKey = new Map(options.evidenceAnchors.map(item => [item.anchor, item.id]));
+    const resolved = (value.citationIds as string[]).map(id => {
+      const m = /^\[?\s*S0*([1-9]\d*)\s*\]?$/i.exec(id.trim());
+      return m ? (anchorByKey.get(`S${String(Number(m[1])).padStart(2, '0')}`) ?? id) : id;
+    });
     value = {...value, answer: answerText, citationIds: [...new Set([...resolved, ...expandedAnchorIds.filter(id => records.has(id))])]};
   }
   if (!Array.isArray(value.citationIds) || value.citationIds.some((id) => typeof id !== 'string')) {
@@ -229,6 +246,7 @@ export function parseAnswer(raw: string, records: ReadonlyMap<string, ContextRec
   }
   return {
     answer: answerText,
+    ...(rawAnswerBytes !== undefined ? {rawAnswerBytes} : {}),
     citations: ids.map((id) => {
       const record = records.get(id)!;
       const {displayObservedAt:_, ...rawMetadata} = (record.metadata ?? {}) as Record<string,unknown>;
