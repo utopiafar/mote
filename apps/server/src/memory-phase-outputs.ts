@@ -12,7 +12,9 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
   installUnifiedStorageSchema(db);
   db.exec(`DROP TABLE IF EXISTS memory_phase_outputs;
    DROP TRIGGER IF EXISTS memory_phase_batch_retired;
+   DROP TRIGGER IF EXISTS memory_phase_batch_completed;
    DROP TRIGGER IF EXISTS memory_phase_job_cancelled;
+   DROP TRIGGER IF EXISTS memory_phase_job_retired;
    DROP TRIGGER IF EXISTS memory_phase_dependency_removed;
    DROP TRIGGER IF EXISTS memory_phase_late_insert;
    CREATE TRIGGER IF NOT EXISTS memory_phase_job_deleted AFTER DELETE ON jobs BEGIN
@@ -22,8 +24,15 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
    CREATE TRIGGER IF NOT EXISTS memory_phase_batch_retired AFTER UPDATE OF json ON memory_batches
    WHEN json_extract(new.json,'$.status')='invalidated' OR coalesce(json_extract(new.json,'$.privateRetired'),0)=1 BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=new.id; END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_job_cancelled AFTER UPDATE OF json ON memory_jobs
-   WHEN json_extract(new.json,'$.status')='cancelled' BEGIN
+   CREATE TRIGGER IF NOT EXISTS memory_phase_batch_completed AFTER UPDATE OF json ON memory_batches
+   WHEN json_extract(new.json,'$.status')='completed' BEGIN
+    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=new.id AND revision='review';
+    DELETE FROM item_artifacts WHERE kind='memory_phase_output'
+     AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.job_id)
+     AND NOT EXISTS(SELECT 1 FROM memory_batches s WHERE s.job_id=new.job_id AND json_extract(s.json,'$.status') IN ('pending','running','failed'));
+   END;
+   CREATE TRIGGER IF NOT EXISTS memory_phase_job_retired AFTER UPDATE OF json ON memory_jobs
+   WHEN json_extract(new.json,'$.status') IN ('cancelled','completed') BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.id); END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_dependency_removed AFTER DELETE ON memory_batch_dependencies BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=old.batch_id; END;
@@ -34,10 +43,28 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
    BEGIN SELECT RAISE(ABORT,'Memory phase authority retired'); END;`);
 }
 
+/** Idempotently prune phase outputs belonging to already-settled batches/jobs.
+ * Preserves extract outputs for jobs that still have pending/running/failed
+ * sibling batches so findSharedExtraction can reuse them across retries. */
+export function pruneCompletedMemoryPhaseOutputs(db:DatabaseSync){
+  if(!db.prepare("SELECT 1 FROM item_artifacts WHERE kind='memory_phase_output' LIMIT 1").get())return 0;
+  let removed=0;
+  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
+    AND item_id IN (SELECT b.id FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id
+      WHERE json_extract(j.json,'$.status') IN ('completed','cancelled'))`).run().changes);
+  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND revision='review'
+    AND item_id IN (SELECT id FROM memory_batches WHERE json_extract(json,'$.status')='completed')`).run().changes);
+  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
+    AND item_id IN (SELECT b.id FROM memory_batches b WHERE json_extract(b.json,'$.status')='completed'
+      AND NOT EXISTS(SELECT 1 FROM memory_batches s WHERE s.job_id=b.job_id AND json_extract(s.json,'$.status') IN ('pending','running','failed')))`).run().changes);
+  return removed;
+}
+
 /** Owned execution checkpoints, not an evictable cache or query evidence. */
 export class MemoryPhaseOutputs {
  constructor(private store:Store,private engine:ExecutionEngine){
   installSchemaPlan(store.db,[memoryPhaseOutputsSchemaInstallation]);
+  pruneCompletedMemoryPhaseOutputs(store.db);
  }
  id(batchId:string,phase:'extract'|'review',inputHash:string){return 'memory-phase:'+sha256([batchId,phase,inputHash].join(':'));}
  hasExtraction(batchId:string,inputHash?:string){return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' AND (? IS NULL OR content_text=?) LIMIT 1").get(batchId,inputHash??null,inputHash??null));}

@@ -154,6 +154,7 @@ export class FileProcessing {
     installSchemaPlan(files.store.db,[fileConfigurationSnapshotsSchemaInstallation]);
     installSchemaPlan(files.store.db,[fileSummaryPagesSchemaInstallation]);
     installSchemaPlan(files.store.db,[fileSemanticWithdrawalsSchemaInstallation]);
+    slimFunasrFileArtifacts(files.store.db);
     this.engine=options.executor??new ExecutionEngine(files.store);this.owned=!options.executor;
     files.processingReceiptCurrent=(input,phase)=>this.validInput(input,phase);
     files.snapshotInputResupplied=id=>{if(this.closing||this.stopping)return;if(this.imageControl?.owns(id))this.imageControl.prepare();else this.enqueue(id,'pipeline');};
@@ -866,7 +867,23 @@ export class FileProcessing {
     return input.ownerIntentId===this.modelIntent(id,phase)&&this.exists(id,String(input.revision),phase)&&(phase!=='summary'||!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)&&input.inputFingerprint===fileSummaryInputFingerprint(this.files,id));
   }
   private validStep(step:ExecutionStep,phase:'pipeline'|'summary'){return this.validInput(step.input,phase);}
-  artifact(id:string){const row=this.files.store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Processing input artifact is missing',409);return JSON.parse(row.json);}
+  artifact(id:string){
+    const row=this.files.store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(id) as {json:string}|undefined;
+    if(!row)throw new StoreError('Processing input artifact is missing',409);
+    const parsed=JSON.parse(row.json);
+    const payload=parsed?.output?.payload;
+    if(payload&&typeof payload==='object'&&payload.operation==='diarize'&&!('checkpoint' in payload)&&typeof payload.checkpointSha256==='string'&&Array.isArray(parsed.inputArtifacts)&&typeof parsed.inputArtifacts[0]==='string'){
+      const sourceRow=this.files.store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(parsed.inputArtifacts[0]) as {json:string}|undefined;
+      if(sourceRow){
+        const recognition=JSON.parse(sourceRow.json)?.output?.payload;
+        if(recognition?.checkpoint?.sha256===payload.checkpointSha256){
+          const {checkpointSha256:_sha,...rest}=payload;
+          parsed.output={...parsed.output,payload:{...rest,checkpoint:recognition.checkpoint}};
+        }
+      }
+    }
+    return parsed;
+  }
   private transcript(id:string):Transcript{return transcriptSchema.parse(this.artifact(id).transcript);}
   private saveArtifact(id:string,kind:string,payload:unknown,revision:string,transcript?:Transcript){
     const db=this.files.store.db,artifactId=randomUUID(),json=JSON.stringify(payload);
@@ -1016,7 +1033,16 @@ export class FileProcessing {
       const outputArtifact=await this.runtime.recipes.run(defaultFileRecipe(processor),{semanticTurns:settings.semanticTurns,deduplicate:parameters.deduplicate!==false},(stage,dependencies)=>{
         this.assertOpen();signal.throwIfAborted();
         const read=(name:string)=>{const artifactId=dependencies[name];if(!artifactId)throw new StoreError('File stage input is missing',409);return artifactId;};
-        const context:FileRecipeContext={input,dependencies,readArtifact:artifactId=>{this.assertOpen();signal.throwIfAborted();if(!Object.values(dependencies).includes(artifactId))throw new StoreError('Artifact is outside stage inputs',409);return this.artifact(artifactId);},
+        const allowedArtifact=(artifactId:string)=>{
+          const direct=Object.values(dependencies);
+          if(direct.includes(artifactId))return true;
+          for(const depId of direct){
+            const inputs=(this.artifact(depId) as {inputArtifacts?:unknown}).inputArtifacts;
+            if(Array.isArray(inputs)&&inputs.includes(artifactId))return true;
+          }
+          return false;
+        };
+        const context:FileRecipeContext={input,dependencies,readArtifact:artifactId=>{this.assertOpen();signal.throwIfAborted();if(!allowedArtifact(artifactId))throw new StoreError('Artifact is outside stage inputs',409);return this.artifact(artifactId);},
           transform:(type,execute,options)=>this.step(id,stage.name,stage.stage.id,stage.stage.version,[file.sha256,dependencies,type,revision],revision,execute,value=>{
             const decoded=this.runtime.outputs.decode(type,value),coverage=transcriptCoverage(decoded.transcript);return this.saveArtifact(id,decoded.kind,{transcript:decoded.transcript,output:{type,payload:decoded.payload},...(decoded.kind==='dialogue'?{uncorrected:true,semanticGrouping:false}:{}),complete:coverage==='full',coverage,inputArtifacts:Object.values(dependencies),snapshot:file.item.layer==='snapshot'},revision,decoded.transcript);
           },false,!options?.deterministic),
@@ -1060,7 +1086,8 @@ export class FileProcessing {
                   if(settings.speakerMin!==null&&(data.declaredRange?.min!==settings.speakerMin||data.declaredRange?.max!==settings.speakerMax))throw new StoreError('Diarization range was ignored',502);
                   db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
                   db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE kind='file_review' AND item_id=? AND content_text='proposed'").run(id);
-                  const artifactId=this.saveArtifact(id,'diarization',{...data,samples:data.samples.map(({wavBase64,...sample})=>sample),complete:true,...(response?{output:{type:{id:funasrDialogueOutput.id,version:funasrDialogueOutput.version},payload:response},inputArtifacts:[extractId]}:{})},revision);
+                  const slimDiarizePayload=response?{protocol:response.protocol,operation:response.operation,status:response.status,checkpointSha256:response.checkpoint.sha256,diarization:{...response.diarization,samples:[]}}:undefined;
+                  const artifactId=this.saveArtifact(id,'diarization',{...data,samples:data.samples.map(({wavBase64,...sample})=>sample),complete:true,...(slimDiarizePayload?{output:{type:{id:funasrDialogueOutput.id,version:funasrDialogueOutput.version},payload:slimDiarizePayload},inputArtifacts:[extractId]}:{})},revision);
                   for(const sample of data.samples){const bytes=Buffer.from(sample.wavBase64,'base64');if(bytes.length>768*1024||bytes.subarray(0,4).toString()!=='RIFF'||bytes.subarray(8,12).toString()!=='WAVE')throw new StoreError('Invalid speaker sample',502);this.files.saveAsset(artifactId,`speaker_samples/${sample.speaker}.wav`,'audio/wav',bytes);}
                   if(response?.status==='succeeded'&&response.operation==='diarize'&&this.options.onDiarizationCommitted){
                     try{this.options.onDiarizationCommitted({captureId:id,artifactId,title:file.item.title,sourceId:file.sourceId,diarization:response.diarization});}catch{/* Optional voiceprint hook never blocks core diarization. */}
@@ -1074,7 +1101,7 @@ export class FileProcessing {
                 const response=parseFunasrResponse(diarization.output?.payload),recognition=parseFunasrResponse(this.artifact(extractId).output?.payload);
                 if(response.status!=='succeeded'||response.operation!=='diarize'||recognition.status!=='succeeded'||recognition.operation!=='recognize'||response.checkpoint.sha256!==recognition.checkpoint.sha256)throw new StoreError('FunASR alignment requires the same recognition checkpoint',409);
                 const aligned=this.runtime.outputs.decode(funasrDialogueOutput,response);
-                return this.step(id,stage.name,stage.stage.id,stage.stage.version,[extractId,diarizeId,response.checkpoint.sha256,stage.stage],revision,async()=>aligned.transcript,result=>this.saveArtifact(id,'dialogue',{transcript:result,output:{type:{id:funasrDialogueOutput.id,version:funasrDialogueOutput.version},payload:response},complete:true,uncorrected:true,semanticGrouping:false,inputArtifacts:[extractId,diarizeId],snapshot:file.item.layer==='snapshot'},revision,result),false,false);
+                return this.step(id,stage.name,stage.stage.id,stage.stage.version,[extractId,diarizeId,response.checkpoint.sha256,stage.stage],revision,async()=>aligned.transcript,result=>this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:false,inputArtifacts:[extractId,diarizeId],snapshot:file.item.layer==='snapshot'},revision,result),false,false);
               }
               const aligned=alignDialogue(this.transcript(extractId),diarizationSchema.parse({...diarization,samples:[]}));
               return this.step(id,stage.name,stage.stage.id,stage.stage.version,[extractId,diarizeId,stage.stage],revision,async()=>aligned,result=>this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:false,inputArtifacts:[extractId,diarizeId],snapshot:file.item.layer==='snapshot'},revision,result),false,false);
@@ -1202,4 +1229,71 @@ export class FileProcessing {
   })();}
   /** Final host shutdown joins physical calls before disposing the shared root. */
   async settle(){await this.close();await this.retirement;}
+}
+
+const FUNASR_SLIM_KEY='file-artifacts-funasr-slim-v1';
+
+/** Idempotently strip duplicate FunASR checkpoint / WAV sample copies from
+ * persisted diarization and align dialogue rows. The canonical checkpoint stays
+ * on the extract transcript artifact and WAV previews stay in assets. */
+export function slimFunasrFileArtifacts(db:FileStore['store']['db']):number{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_artifacts'").get())return 0;
+  const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get());
+  if(hasSettings&&db.prepare('SELECT 1 FROM settings WHERE key=?').get(FUNASR_SLIM_KEY))return 0;
+  const ids=(db.prepare("SELECT id,kind FROM file_artifacts WHERE kind IN ('diarization','dialogue') AND json_extract(json,'$.output.type.id')=?").all(funasrDialogueOutput.id) as {id:string;kind:string}[]);
+  let updated=0;
+  const readRow=db.prepare('SELECT json FROM file_artifacts WHERE id=?');
+  const writeRow=db.prepare('UPDATE file_artifacts SET json=? WHERE id=?');
+  const extractSha=(artifactId:string):string|undefined=>{
+    const row=readRow.get(artifactId) as {json:string}|undefined;
+    if(!row)return;
+    try{const sha=JSON.parse(row.json)?.output?.payload?.checkpoint?.sha256;return typeof sha==='string'?sha:undefined;}catch{return;}
+  };
+  const batchSize=25;
+  for(let i=0;i<ids.length;i+=batchSize){
+    const slice=ids.slice(i,i+batchSize);
+    const own=!db.isTransaction;
+    if(own)db.exec('BEGIN IMMEDIATE');
+    try{
+      for(const {id,kind} of slice){
+        const row=readRow.get(id) as {json:string}|undefined;
+        if(!row)continue;
+        let parsed:Record<string,any>;
+        try{parsed=JSON.parse(row.json);}catch{continue;}
+        let changed=false;
+        if(kind==='diarization'&&parsed.output?.payload?.operation==='diarize'){
+          const payload=parsed.output.payload as Record<string,any>;
+          const nextPayload:Record<string,any>={...payload};
+          if(Array.isArray(payload.diarization?.samples)&&payload.diarization.samples.length>0){
+            nextPayload.diarization={...payload.diarization,samples:[]};
+            changed=true;
+          }
+          const cpSha=typeof payload.checkpoint?.sha256==='string'?payload.checkpoint.sha256:undefined;
+          const extractId=Array.isArray(parsed.inputArtifacts)&&typeof parsed.inputArtifacts[0]==='string'?parsed.inputArtifacts[0]:undefined;
+          if(cpSha&&extractId&&extractSha(extractId)===cpSha){
+            delete nextPayload.checkpoint;
+            nextPayload.checkpointSha256=cpSha;
+            changed=true;
+          }
+          if(changed)parsed.output={...parsed.output,payload:nextPayload};
+        }else if(kind==='dialogue'&&parsed.transcript&&parsed.output?.type?.id===funasrDialogueOutput.id){
+          const extractId=Array.isArray(parsed.inputArtifacts)&&typeof parsed.inputArtifacts[0]==='string'?parsed.inputArtifacts[0]:undefined;
+          if(extractId&&parsed.inputArtifacts.length>=2&&extractSha(extractId)){
+            delete parsed.output;
+            changed=true;
+          }
+        }
+        if(changed){
+          writeRow.run(JSON.stringify(parsed),id);
+          updated++;
+        }
+      }
+      if(own)db.exec('COMMIT');
+    }catch(error){
+      if(own&&db.isTransaction)db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  if(hasSettings)db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(FUNASR_SLIM_KEY,'1');
+  return updated;
 }

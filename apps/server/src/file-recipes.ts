@@ -92,10 +92,17 @@ export function installFileRecipes(recipes:FileRecipeRegistry,outputs:FileOutput
     if(cleanup){if(cleanup.output.kind!=='dialogue')throw Error('Dialogue cleanup must project dialogue');dispose.push(outputs.register(cleanup.output));}
     dispose.push(recipes.registerStage({...cleanupStage,async run(context){
       if(!cleanup)throw new ExecutionFailure('blocked','dialogue_cleanup_unavailable');
-      const artifact=context.readArtifact(context.dependencies.align) as {output?:{payload:unknown}};
-      const response=parseFunasrResponse(artifact.output?.payload);
-      if(response.status!=='succeeded'||response.operation!=='diarize')throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
-      return context.transform(cleanup.output,async signal=>cleanup.process({transcript:funasrDialogueOutput.project(response),checkpoint:parseFunasrArchive(response.checkpoint),signal}),{deterministic:true});
+      const artifact=context.readArtifact(context.dependencies.align) as {transcript?:Transcript;output?:{payload?:unknown};inputArtifacts?:string[]};
+      if(artifact.output?.payload!==undefined){
+        const response=parseFunasrResponse(artifact.output.payload);
+        if(response.status!=='succeeded'||response.operation!=='diarize')throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
+        return context.transform(cleanup.output,async signal=>cleanup.process({transcript:funasrDialogueOutput.project(response),checkpoint:parseFunasrArchive(response.checkpoint),signal}),{deterministic:true});
+      }
+      const extractId=artifact.inputArtifacts?.[0],diarizeId=artifact.inputArtifacts?.[1];
+      if(!artifact.transcript||!extractId||!diarizeId)throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
+      const recognition=parseFunasrResponse((context.readArtifact(extractId) as {output?:{payload?:unknown}}).output?.payload);
+      if(recognition.status!=='succeeded'||recognition.operation!=='recognize')throw new StoreError('Complete FunASR dialogue is required for cleanup',409);
+      return context.transform(cleanup.output,async signal=>cleanup.process({transcript:transcriptSchema.parse(artifact.transcript),checkpoint:parseFunasrArchive(recognition.checkpoint),signal}),{deterministic:true});
     }}));
     dispose.push(recipes.registerRecipe({...FUNASR_PINS.recipe,steps:[stage('extract'),stage('diarize',['extract']),
       {name:'align',stage:FUNASR_PINS.align,dependsOn:['extract','diarize']},
