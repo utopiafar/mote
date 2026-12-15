@@ -906,7 +906,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!paused?.has(id)&&!dependencies.some(id=>releasedMemoryOriginal(this.store,id)))continue;
       const group=[id,...dependencies];groups.push([...new Set(group)]);for(const member of group)remaining.delete(member);
     }
-    const rest=[...remaining];for(let offset=0;offset<rest.length;offset+=256)groups.push(rest.slice(offset,offset+256));return groups;
+    const rest=[...remaining];if(rest.length)groups.push(rest);return groups;
   }
   /** Validate every disclosed dependency without loading its body. Reuse only
    * within this synchronous check: the next external request/commit gets a fresh

@@ -2,7 +2,7 @@ import {moteConversationSourceId,type CaptureInput} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ModelAgentIdentity} from './model-agent.js';
-import {formatMaterialRef,type MaterialStore} from './materials.js';
+import type {MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {BackgroundModelAuthorization,modelConnection,type AutomaticModelPurpose,type ModelConnection,type ModelDisclosure} from './background-model-authorization.js';
@@ -12,56 +12,122 @@ export const sourceModelIdentity=(sourceId:string,inputKey:string)=>'source:'+JS
 export const conversationModelIdentity=(id:string)=>'conversation-turn:'+id;
 export const agentModelConnection=(identity:ModelAgentIdentity,settings:ModelSettings)=>modelConnection(`${identity.kind}:${identity.id}:${settings.model}`,settings);
 
+function parseMaterialTarget(id:string):{id:string;revision?:string}|undefined{
+  if(id.startsWith('material:')){
+    const body=id.slice('material:'.length).split('#')[0];
+    const at=body.indexOf('@');
+    return at>0?{id:body.slice(0,at),revision:body.slice(at+1)}:{id:body};
+  }
+  if(id.startsWith('mat_'))return {id};
+  return undefined;
+}
+
 /** Only the host's typed objects and durable lineage are inspected here.
  * Source text, dates, lane names and arbitrary operation-id prefixes never
  * create a foreground request or original intake permission. */
 export class ModelAuthorizationHost {
+  private readonly knownTables=new Set<string>();
   constructor(readonly control:BackgroundModelAuthorization,private readonly store:Store,private readonly materials:MaterialStore,private readonly files?:FileStore){}
+  private hasTable(name:string):boolean{
+    if(this.knownTables.has(name))return true;
+    const exists=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    if(exists)this.knownTables.add(name);
+    return exists;
+  }
   capture(input:CaptureInput){this.control.receive(captureModelIdentity(input.id),{sourceId:input.provenance?.sourceId??'device:'+input.deviceId});}
   source(input:{sourceId:string;inputKey:string;captureId?:string},automatic:boolean){const identity=sourceModelIdentity(input.sourceId,input.inputKey);if(input.captureId)this.control.derive(identity,[captureModelIdentity(input.captureId)]);else this.control.receive(identity,{sourceId:input.sourceId},automatic);}
   conversation(turnId:string){this.control.receive(conversationModelIdentity(turnId),{sourceId:moteConversationSourceId});}
-  /** Resolve original trigger candidates without changing or backfilling data.
-   * A historical artifact with no original receipt remains reference-only. */
+  /** Resolve original trigger candidates in batched SQL passes without per-ID
+   * recursive lineage queries or full material manifest parsing. */
   evidenceTriggers(ids:readonly string[],seen=new Set<string>()):string[]{
-    const result=new Set<string>();
-    for(const id of ids){
-      if(seen.has(id))continue;seen.add(id);
-      const capture=captureModelIdentity(id);if(this.store.db.prepare('SELECT 1 FROM captures WHERE id=?').get(id)){result.add(capture);continue;}
-      const chunk=this.store.db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id);if(chunk){for(const root of this.evidenceTriggers([String(chunk.capture_id)],seen))result.add(root);continue;}
-      const anchor=this.store.db.prepare('SELECT material_id,revision FROM material_evidence WHERE id=?').get(id);
-      const material=anchor?this.materials.get(formatMaterialRef(String(anchor.material_id),String(anchor.revision))):/^(?:mat_|material:)/.test(id)?this.materials.get(id):undefined;
-      if(material){
-        const requests=this.store.db.prepare('SELECT input_key FROM material_memory_requests WHERE material_id=? AND revision=?').all(material.id,material.revision);
-        for(const row of requests)result.add(sourceModelIdentity(material.origin.sourceId,String(row.input_key)));
-        // A retained block can outlive its revision's Memory work request.
-        // Its pinned dependencies still lead to the original intake receipts.
-        if(!requests.length&&anchor){
-          for(const root of this.evidenceTriggers(this.materials.retainedEvidenceDependencies(id),seen))result.add(root);
+    const fresh:string[]=[];
+    for(const id of ids)if(id&&!seen.has(id)){seen.add(id);fresh.push(id);}
+    if(!fresh.length)return [];
+    const result=new Set<string>(),matched=new Set<string>(),db=this.store.db;
+    const materialTargets:{raw:string;id:string;revision?:string}[]=[],rawIds:string[]=[];
+    for(const id of fresh){
+      const target=parseMaterialTarget(id);
+      if(target)materialTargets.push({raw:id,...target});
+      else rawIds.push(id);
+    }
+    const hasCaptures=this.hasTable('captures'),hasChunks=this.hasTable('file_chunks');
+    const hasMaterials=this.hasTable('material_heads')&&this.hasTable('material_evidence');
+    const hasRequests=hasMaterials&&this.hasTable('material_memory_requests');
+    const hasDeps=hasMaterials&&this.hasTable('material_evidence_dependencies');
+    if(rawIds.length){
+      const encoded=JSON.stringify(rawIds);
+      if(hasCaptures){
+        for(const row of db.prepare('SELECT c.id FROM json_each(?) w JOIN captures c ON c.id=w.value').all(encoded) as {id:string}[]){
+          matched.add(row.id);result.add(captureModelIdentity(row.id));
         }
-        continue;
       }
-      const artifact=this.store.archive.get(id);
-      if(artifact){
-        for(const root of this.evidenceTriggers(artifact.members,seen))result.add(root);
-        for(const input of artifact.materialInputs??[])for(const root of this.evidenceTriggers([input.ref],seen))result.add(root);
+      if(hasCaptures&&hasChunks){
+        for(const row of db.prepare('SELECT fc.id,c.id AS capture_id FROM json_each(?) w JOIN file_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.capture_id').all(encoded) as {id:string;capture_id:string}[]){
+          matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
+        }
+      }
+      if(hasMaterials){
+        if(hasRequests){
+          for(const row of db.prepare(`SELECT e.id,h.source_id,r.input_key
+            FROM json_each(?) w JOIN material_evidence e ON e.id=w.value
+            JOIN material_heads h ON h.id=e.material_id AND h.retired=0
+            JOIN material_memory_requests r ON r.material_id=e.material_id AND r.revision=e.revision`).all(encoded) as {id:string;source_id:string;input_key:string}[]){
+            matched.add(row.id);result.add(sourceModelIdentity(row.source_id,row.input_key));
+          }
+        }
+        if(hasDeps&&hasCaptures){
+          const withoutRequests=hasRequests?'AND NOT EXISTS(SELECT 1 FROM material_memory_requests r WHERE r.material_id=e.material_id AND r.revision=e.revision)':'';
+          const chunkJoin=hasChunks?'LEFT JOIN file_chunks fc ON fc.id=d.evidence_id':'';
+          const captureExpr=hasChunks?'coalesce(fc.capture_id,d.evidence_id)':'d.evidence_id';
+          for(const row of db.prepare(`SELECT e.id,c.id AS capture_id
+            FROM json_each(?) w JOIN material_evidence e ON e.id=w.value
+            JOIN material_heads h ON h.id=e.material_id AND h.retired=0
+            JOIN material_evidence_dependencies d ON d.anchor_id=e.id
+            ${chunkJoin}
+            JOIN captures c ON c.id=${captureExpr}
+            WHERE e.revision!=h.revision AND e.invalidated=0 AND h.sequence>=h.min_visible_sequence ${withoutRequests}`).all(encoded) as {id:string;capture_id:string}[]){
+            matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
+          }
+        }
+        for(const row of db.prepare('SELECT e.id FROM json_each(?) w JOIN material_evidence e ON e.id=w.value JOIN material_heads h ON h.id=e.material_id AND h.retired=0').all(encoded) as {id:string}[]){
+          matched.add(row.id);
+        }
+      }
+      for(const id of rawIds){
+        if(matched.has(id))continue;
+        const artifact=this.store.archive.get(id);
+        if(artifact){
+          for(const root of this.evidenceTriggers(artifact.members,seen))result.add(root);
+          for(const input of artifact.materialInputs??[])for(const root of this.evidenceTriggers([input.ref],seen))result.add(root);
+        }
+      }
+    }
+    if(materialTargets.length&&hasRequests){
+      const stmt=db.prepare(`SELECT h.source_id,r.input_key FROM material_heads h
+        JOIN material_memory_requests r ON r.material_id=h.id AND r.revision=coalesce(?,h.revision)
+        WHERE h.id=? AND h.retired=0`);
+      for(const target of materialTargets){
+        for(const row of stmt.all(target.revision??null,target.id) as {source_id:string;input_key:string}[]){
+          result.add(sourceModelIdentity(row.source_id,row.input_key));
+        }
       }
     }
     return [...result];
   }
   queryTriggers(input:QueryInput):string[]{
-    const roots=this.evidenceTriggers([...(input.evidenceIds??[]),...(input.directImages?.map(image=>image.id)??[])]);
-    for(const material of input.processingMaterialInputs??[])roots.push(...this.evidenceTriggers([material.materialId]));
+    const candidates=[
+      ...(input.evidenceIds??[]),
+      ...(input.directImages?.map(image=>image.id)??[]),
+      ...(input.processingMaterialInputs?.map(material=>material.materialId)??[]),
+    ];
+    const roots=this.evidenceTriggers(candidates);
     const task=input.taskContext as {turns?:{turnId?:string}[];memoryWork?:{catalog?:{sourceId:string;inputKey:string}[]}}|undefined;
     for(const turn of task?.turns??[])if(turn.turnId)roots.push(conversationModelIdentity(turn.turnId));
     for(const member of task?.memoryWork?.catalog??[])roots.push(sourceModelIdentity(member.sourceId,member.inputKey));
     return [...new Set(roots)];
   }
   async automatic<T>(id:string,purpose:AutomaticModelPurpose,candidates:readonly string[]|(()=>readonly string[]),task:(signal:AbortSignal)=>Promise<T>,signal?:AbortSignal):Promise<T>{
-    // Dependent work uses the exact accepted parent's authority. A new model
-    // fragment is never permission to re-admit its complete input history.
     if(this.control.currentId)return this.control.run(this.control.currentId,task,signal);
-    // Resolve original metadata only for first admission, never for a resumed
-    // or dependent fragment whose durable roots already exist.
     const roots=this.control.automaticTriggers(id,purpose)??this.control.freshTriggers(typeof candidates==='function'?candidates():candidates,purpose);
     this.control.automatic(id,roots,purpose);
     return this.control.run(id,task,signal);
@@ -69,18 +135,35 @@ export class ModelAuthorizationHost {
   disclosure(ids:readonly string[]):ModelDisclosure[]{
     const uniqueIds=[...new Set(ids)];
     if(!uniqueIds.length)return [];
-    const records=[...this.store.evidenceMetadata(uniqueIds),...this.materials.evidence(uniqueIds,false,true),...(this.files?.evidence(uniqueIds,true)??[])];
-    const encoded=JSON.stringify(uniqueIds),db=this.store.db;
-    const disclosures:ModelDisclosure[]=records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId}));
-    for(const row of db.prepare('SELECT json FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
-      const root=JSON.parse(row.json) as {scope?:{sourceId?:string;deviceId?:string}};
-      if(root.scope)disclosures.push({sourceId:root.scope.sourceId??'device:'+root.scope.deviceId});
+    const encoded=JSON.stringify(uniqueIds),db=this.store.db,sources=new Set<string>();
+    if(this.hasTable('captures')){
+      for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN captures c ON c.id=w.value").all(encoded) as {source_id:string|null}[]){
+        if(row.source_id)sources.add(row.source_id);
+      }
+      if(this.hasTable('file_chunks')){
+        for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN file_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.capture_id").all(encoded) as {source_id:string|null}[]){
+          if(row.source_id)sources.add(row.source_id);
+        }
+      }
     }
-    for(const row of db.prepare('SELECT json FROM memory_provider_evidence_revocations WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
-      const released=(JSON.parse(row.json) as {releasedOriginal?:{record?:{provenance?:{sourceId?:string};deviceId?:string}}}).releasedOriginal;
-      if(released?.record)disclosures.push({sourceId:released.record.provenance?.sourceId??'device:'+released.record.deviceId});
+    if(this.hasTable('material_evidence')&&this.hasTable('material_heads')){
+      for(const row of db.prepare('SELECT DISTINCT h.source_id FROM json_each(?) w JOIN material_evidence e ON e.id=w.value JOIN material_heads h ON h.id=e.material_id').all(encoded) as {source_id:string|null}[]){
+        if(row.source_id)sources.add(row.source_id);
+      }
     }
-    return disclosures;
+    if(this.hasTable('conversation_retired_roots')){
+      for(const row of db.prepare('SELECT json FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
+        const root=JSON.parse(row.json) as {scope?:{sourceId?:string;deviceId?:string}};
+        if(root.scope)sources.add(root.scope.sourceId??'device:'+root.scope.deviceId);
+      }
+    }
+    if(this.hasTable('memory_provider_evidence_revocations')){
+      for(const row of db.prepare('SELECT json FROM memory_provider_evidence_revocations WHERE id IN (SELECT value FROM json_each(?))').all(encoded) as {json:string}[]){
+        const released=(JSON.parse(row.json) as {releasedOriginal?:{record?:{provenance?:{sourceId?:string};deviceId?:string}}}).releasedOriginal;
+        if(released?.record)sources.add(released.record.provenance?.sourceId??'device:'+released.record.deviceId);
+      }
+    }
+    return [...sources].map(sourceId=>({sourceId}));
   }
   assertEvidence(ids:readonly string[]|(()=>readonly string[])){
     this.control.assertDisclosure(()=>this.disclosure(typeof ids==='function'?ids():ids));

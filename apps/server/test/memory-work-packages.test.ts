@@ -272,6 +272,24 @@ test('compatible reviewers reuse a complete draft when transport target ordering
  assert.equal(f.seen.length,1,'transport order does not change an otherwise exact generation contract');assert.equal(f.reviews.length,2,'each reviewer remains independent');
 });
 
+test('generationContract stays stable across prompt wording, model overrides and minor strategy versions while isolating major versions',async t=>{
+ const f=await fixture(t,1),review={id:'generated.contract-review',version:'1'};
+ f.pipeline.strategies.registerReview({...review,input:'memory-candidates@1',output:'memory-candidates@1',permissions:['evidence.read'],policy:'Generated contract reviewer'});
+ for(const [version,prompt] of [['1.0','Extract owner facts v1.0'],['1.1','Extract owner facts v1.1 with tweaked wording'],['2.0','Extract owner facts v2.0 breaking contract']] as const){
+  f.pipeline.strategies.registerExtraction({id:'generated.contract-extract',version,input:'memory-evidence@1',output:'memory-candidates@1',permissions:['evidence.read'],prompt});
+  f.pipeline.strategies.registerRecipe({id:'generated.contract-recipe',version,workContract:'range-evaluation@1',extract:{id:'generated.contract-extract',version},review});
+ }
+ const seenContracts:string[]=[];
+ f.setUnderstand(async preparation=>{seenContracts.push(preparation.generationContract);return undefined;});
+ const first=f.pipeline.create({evidenceIds:f.ids,contextTime:'2026-10-01T00:00:00Z',recipes:[{id:'generated.contract-recipe',version:'1.0'}],modelOverride:'model-alpha',timeZone:'UTC',workPackage:{id:'pkg-1',goal:'Goal A',instruction:'Instruction A'}});
+ const second=f.pipeline.create({evidenceIds:f.ids,contextTime:'2026-10-01T00:00:00Z',recipes:[{id:'generated.contract-recipe',version:'1.1'}],modelOverride:'model-beta',timeZone:'Asia/Tokyo',workPackage:{id:'pkg-2',goal:'Goal B',instruction:'Instruction B'}});
+ const major=f.pipeline.create({evidenceIds:f.ids,contextTime:'2026-10-01T00:00:00Z',recipes:[{id:'generated.contract-recipe',version:'2.0'}],modelOverride:'model-beta'});
+ for(const job of [first,second,major])assert.equal((await f.pipeline.run(job.id)).status,'completed');
+ assert.equal(seenContracts.length,3);
+ assert.equal(seenContracts[0],seenContracts[1],'minor prompt tweaks, model switches and workPackage wording share the same generationContract');
+ assert.notEqual(seenContracts[0],seenContracts[2],'a major extraction strategy version bump isolates generationContract');
+});
+
 for(const count of [1,4])test(`actual provider context rejection for ${count} target members stays terminal without splitting`,async t=>{
  const f=await fixture(t,count);f.setGenerate(()=>{throw new ProviderFailure({category:'permanent',code:'processing_limit'});});
  const done=await f.pipeline.run(f.create().id);assert.equal(done.status,'failed');assert.equal(done.batches.length,1);assert.equal(done.batches[0].errorCode,'processing_limit');assert.equal(done.batches[0].attempts,1);assert.equal(f.reviews.length,0);assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
