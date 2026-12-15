@@ -368,9 +368,9 @@ test('owner retry of an explicit incomplete evaluation performs a fresh review a
  const job=pipeline.create({evidenceIds:[original.id]}),failed=await pipeline.run(job.id);
  assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'memory_evaluation_incomplete');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
  assert.equal(reviews,2,'an unresolved text assessment uses only the existing two-attempt review budget');await pipeline.run(job.id);assert.equal(reviews,2,'ordinary reentry cannot reopen the failed assessment');
- assert.equal((await pipeline.retry(job.id)).status,'failed','another independently reported incomplete outcome stays failed');assert.equal(reviews,4);assert.equal(extracts,2,'the first owner retry includes the saved exact incomplete inspection history in its new generation');
+ assert.equal((await pipeline.retry(job.id)).status,'failed','another independently reported incomplete outcome stays failed');assert.equal(reviews,4);assert.equal(extracts,1,'slimmed generationContract preserves the valid extraction draft across incomplete review retries');
  incomplete=false;const done=await pipeline.retry(job.id);
- assert.equal(done.status,'completed');assert.equal(reviews,5);assert.equal(extracts,2,'the unchanged generation retains its valid extraction while review runs again');assert.equal(done.batches[0].coverage![0].state,'no_candidates');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+ assert.equal(done.status,'completed');assert.equal(reviews,5);assert.equal(extracts,1,'the unchanged generation retains its valid extraction while review runs again');assert.equal(done.batches[0].coverage![0].state,'no_candidates');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
 });
 
 test('owner retry reopens a timed-out review against its saved bounded scope before recalculating the allowance',async t=>{
@@ -387,7 +387,7 @@ test('owner retry reopens a timed-out review against its saved bounded scope bef
 
 test('808 generated recording segments retain every exact range and bounded read grant across independent review and restart',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-request-budget-'));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-budget-owner',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server',reasoningEffort:'auto',maxTokens:65536,modelRequestTimeoutMs:null,agentTimeoutMs:null,apiKey:'',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-budget-owner',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:3},models:{deployment:{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server',reasoningEffort:'auto',maxTokens:65536,modelRequestTimeoutMs:null,agentTimeoutMs:null,apiKey:'',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
  const calls:{phase:string;targets:string[];readIds:string[];tokens:number}[]=[];
  const failures:unknown[]=[];
  let holdReview=true,enteredReview!:()=>void;
