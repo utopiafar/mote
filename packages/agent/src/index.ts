@@ -22,7 +22,15 @@ export {originalEvidenceReceipt} from './bridge.js';
 export {extractionSeedScopeValid} from './extraction-seed-scope.js';
 export {validateInlineCitations} from './citations.js';
 export {validateModelOptions} from './models/provider-registry.js';
-export {CONSERVATIVE_CONTEXT_WINDOW, resolveModelCapabilities, type ModelCapabilities} from './models/provider-registry.js';
+export {
+  CONSERVATIVE_CONTEXT_WINDOW,
+  TASK_OUTPUT_RESERVE_CAPS,
+  resolveModelCapabilities,
+  resolveTaskBudget,
+  type ModelCapabilities,
+  type ModelTaskKind,
+  type ResolvedTaskBudget,
+} from './models/provider-registry.js';
 export {
   TOKEN_COUNTING_STRATEGIES, DEFAULT_TOKEN_COUNTING_STRATEGY, DEFAULT_CONTEXT_BUDGET_CONFIGURATION,
   estimateTextTokens, estimateSerializedTokens, normalizeContextBudgetConfiguration, calculateContextBudget,

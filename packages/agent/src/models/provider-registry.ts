@@ -41,6 +41,27 @@ export interface ModelCapabilities {
   contextWindowSource: 'configured' | 'conservative-fallback';
 }
 
+export type ModelTaskKind = 'chat' | 'memory' | 'followup' | 'insight' | 'semantic';
+
+export const TASK_OUTPUT_RESERVE_CAPS: Readonly<Record<ModelTaskKind, number>> = Object.freeze({
+  chat: 16_384,
+  insight: 16_384,
+  memory: 8_192,
+  followup: 8_192,
+  semantic: 8_192,
+});
+
+export interface ResolvedTaskBudget {
+  /** Total input-plus-output context window. */
+  contextWindow: number;
+  /** Maximum output tokens passed to the provider/runtime API. */
+  maxOutputTokens: number;
+  /** Realistic output token reserve subtracted when planning input headroom. */
+  outputReserve: number;
+  /** How contextWindow was determined. */
+  contextWindowSource: 'configured' | 'known' | 'conservative';
+}
+
 /** Resolve capacity separately from maxTokens. Explicit configuration wins;
  * an unrecognized model gets the named conservative fallback instead of a
  * silent 128k assumption. */
@@ -51,6 +72,54 @@ export function resolveModelCapabilities(options: Pick<ConnectionOptions, 'conte
   const contextWindow = options.contextWindow ?? Math.max(CONSERVATIVE_CONTEXT_WINDOW, maxOutputTokens + CONSERVATIVE_INPUT_RESERVE);
   if (maxOutputTokens >= contextWindow) throw new AgentConfigurationError('Model output limit must be smaller than its context window.');
   return {contextWindow, maxOutputTokens, contextWindowSource: options.contextWindow === undefined ? 'conservative-fallback' : 'configured'};
+}
+
+/** Unified budget resolver across all protocols (HTTP, Codex, CLI Plugin) and
+ * task kinds. Keeps maxOutputTokens as the downstream API ceiling while capping
+ * input-planning outputReserve by taskKind so large maxTokens values (e.g. 64k)
+ * do not artificially starve the input context window. */
+export function resolveTaskBudget(options: {
+  protocol?: ModelProtocol;
+  contextWindow?: number;
+  maxTokens?: number;
+  declaredContextWindow?: number;
+  codexCapacity?: {contextWindow: number; maxOutputTokens: number};
+  taskKind?: ModelTaskKind;
+}): ResolvedTaskBudget {
+  const maxOutputTokens = options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS;
+  const reserveCap = options.taskKind ? TASK_OUTPUT_RESERVE_CAPS[options.taskKind] : maxOutputTokens;
+  if (options.protocol === 'codex-app-server' && options.codexCapacity) {
+    const contextWindow = options.contextWindow ?? options.codexCapacity.contextWindow;
+    return {
+      contextWindow,
+      maxOutputTokens: options.codexCapacity.maxOutputTokens,
+      outputReserve: Math.min(options.codexCapacity.maxOutputTokens, Math.max(1, contextWindow - 1)),
+      contextWindowSource: options.contextWindow !== undefined ? 'configured' : 'known',
+    };
+  }
+  if (options.contextWindow !== undefined && Number.isInteger(options.contextWindow) && options.contextWindow > 0) {
+    return {
+      contextWindow: options.contextWindow,
+      maxOutputTokens,
+      outputReserve: Math.min(maxOutputTokens, reserveCap, Math.max(1, options.contextWindow - 1)),
+      contextWindowSource: 'configured',
+    };
+  }
+  if (options.declaredContextWindow !== undefined && Number.isInteger(options.declaredContextWindow) && options.declaredContextWindow > 0) {
+    return {
+      contextWindow: options.declaredContextWindow,
+      maxOutputTokens,
+      outputReserve: Math.min(maxOutputTokens, reserveCap, Math.max(1, options.declaredContextWindow - 1)),
+      contextWindowSource: 'known',
+    };
+  }
+  const fallback = resolveModelCapabilities({maxTokens: maxOutputTokens});
+  return {
+    contextWindow: fallback.contextWindow,
+    maxOutputTokens: fallback.maxOutputTokens,
+    outputReserve: Math.min(fallback.maxOutputTokens, reserveCap),
+    contextWindowSource: 'conservative',
+  };
 }
 
 /** Keep errors value-free: advanced fields can contain credentials. */

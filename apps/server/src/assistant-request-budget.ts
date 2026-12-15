@@ -2,7 +2,7 @@ import {assembleHostContext,estimateSerializedTokens,originalEvidenceReceipt,typ
 import {StoreError} from './evidence-store.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 
-export type AssistantRequestCapacity={contextWindow:number;maxOutputTokens:number;draftTokens:number;language?:QueryInput['language']};
+export type AssistantRequestCapacity={contextWindow:number;maxOutputTokens:number;outputReserve?:number;draftTokens:number;language?:QueryInput['language']};
 type Original={id:string;offset:number;quote:string};
 
 /** A native review can stage its original receipts from the saved Assistant
@@ -41,9 +41,10 @@ export function assistantRequestUsage(input:QueryInput,records:readonly ContextR
  const ranges=input.evidenceRanges??input.evidenceIds?.map(id=>({id,offset:0,length:12000}))??[];
  const seeds=ranges.map(range=>{const record=byId.get(range.id);if(!record)throw new StoreError('Assistant evidence is no longer permitted',409);return originalEvidenceReceipt(record,range.offset,range.length,input.timeZone);});
  const {system,tools,prompt,outputSchema}=assembleHostContext({...input,language:input.language??capacity.language??'zh-CN'},seeds,capacity.draftTokens);
+ const outputReserve=capacity.outputReserve??capacity.maxOutputTokens;
  const inputTokens=estimateSerializedTokens({system,tools,prompt,outputSchema}).tokens,bufferTokens=Math.ceil(capacity.contextWindow/10);
- const totalTokens=inputTokens+capacity.maxOutputTokens+bufferTokens;
- return {inputTokens,outputTokens:capacity.maxOutputTokens,bufferTokens,totalTokens,fits:totalTokens<=capacity.contextWindow};
+ const totalTokens=inputTokens+outputReserve+bufferTokens;
+ return {inputTokens,outputTokens:outputReserve,bufferTokens,totalTokens,fits:totalTokens<=capacity.contextWindow};
 }
 
 export function assistantQueryWithinCapacity(input:QueryInput,originals:readonly Original[],records:readonly ContextRecord[],capacity:AssistantRequestCapacity,allowCatalogPaging=false):QueryInput|undefined {

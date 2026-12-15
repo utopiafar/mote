@@ -13,7 +13,7 @@ import {agentModelConnection} from './model-authorization-host.js';
 import type {PreparedModelSettings} from './model-settings.js';
 import type {ProviderAdmission} from './provider-admission.js';
 import type {PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
-import type {ModelRequestBudget,QueryAgent,QueryRunLease} from './query-agent.js';
+import type {QueryAgent,QueryRunLease} from './query-agent.js';
 import {StoreError} from './evidence-store.js';
 import type {UsageStatistics} from './usage-statistics.js';
 
@@ -192,9 +192,9 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
     return this.prepareAdapter(settings,reader,identity);
   };
 
-  private prepareAdapter(settings:ModelSettings,reader:ContextReader,identity:ModelAgentIdentity,budget?:ModelRequestBudget){
+  private prepareAdapter(settings:ModelSettings,reader:ContextReader,identity:ModelAgentIdentity){
     this.assertOpen();
-    const pending=this.create(settings,reader,identity,budget);
+    const pending=this.create(settings,reader,identity);
     this.preparing.add(pending);
     void pending.then(()=>this.preparing.delete(pending),()=>this.preparing.delete(pending));
     return pending;
@@ -246,17 +246,14 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
     };
   }
 
-  private async create(settings:ModelSettings,reader:ContextReader,identity:ModelAgentIdentity,budget?:ModelRequestBudget){
+  private async create(settings:ModelSettings,reader:ContextReader,identity:ModelAgentIdentity){
     const d=this.dependencies,connection=agentModelConnection(identity,settings);
-    // Only request capacity can vary. The exact authorized model and host
-    // connection remain the same for admission and each physical request.
-    const runtimeSettings=budget?{...settings,maxTokens:budget.maxTokens,contextWindow:budget.contextWindow}:settings;
     const host=createAgentModelHost(settings,connection,d);
     const inner=await (d.createModelAgent
-      ?d.createModelAgent(runtimeSettings,reader,host,identity)
-      :runtimeSettings.protocol==='cli-plugin'
-        ?Promise.resolve(this.createLiveCliPluginAgent(runtimeSettings,reader,host))
-        :createModelAgent(runtimeSettings,reader,d.codex,host.runModel,host.authorizeModelRequest,undefined,d.agentContext));
+      ?d.createModelAgent(settings,reader,host,identity)
+      :settings.protocol==='cli-plugin'
+        ?Promise.resolve(this.createLiveCliPluginAgent(settings,reader,host))
+        :createModelAgent(settings,reader,d.codex,host.runModel,host.authorizeModelRequest,undefined,d.agentContext));
     if(this.shuttingDown||this.isClosed){
       const primary=new StoreError('Agent runtime registry is closed',503);
       try{await inner.close();}catch(cleanup){this.lateCleanupErrors.push(cleanup);throw new AggregateError([primary,cleanup],'Agent startup was stopped and cleanup failed',{cause:primary});}
@@ -349,10 +346,10 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
       async query(input,lease){
         const id=input.modelProfileId??defaultProfileId,agent=agents.get(id),profile=profiles.find(p=>p.id===id);
         if(!agent||!profile||!agent.configured)throw new AgentNotConfiguredError();
-        const {modelProfileId:_,modelOverride,memoryRequestBudget,...request}=input;
+        const {modelProfileId:_,modelOverride,...request}=input;
         const model=modelOverride??profile.settings.model;
-        const temporary=model!==profile.settings.model||memoryRequestBudget
-          ?await prepareAdapter({...profile.settings,model},reader,{kind:'profile',id:profile.id},memoryRequestBudget)
+        const temporary=model!==profile.settings.model
+          ?await prepareAdapter({...profile.settings,model},reader,{kind:'profile',id:profile.id})
           :undefined;
         try {
           const result=await (temporary??agent).query(request,lease);

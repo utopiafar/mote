@@ -96,8 +96,6 @@ export interface ModelSettingsView {
   defaults: ModelFeatureDefaults;
   /** An omitted entry follows the selected preset's default model. */
   defaultModels: ModelFeatureModels;
-  /** Owner-selected request budget for Memory on the same model connection. */
-  memoryBudgetProfileId?: string;
   /** Enabled local CLI runtime plugin instances available for cli-plugin profiles. */
   cliRuntimes?: CliRuntimeOption[];
 }

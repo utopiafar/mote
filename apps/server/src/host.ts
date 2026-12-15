@@ -10,7 +10,7 @@ import {registerVoiceprintRoutes} from './voiceprints.js';
 import {registerRefinementRoutes} from './transcript-refinement.js';
 import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
 import {queryModelBudget} from './query-model-budget.js';
-import {codexContextCapacity,moteAgentPlugin} from '@mote/agent';
+import {codexContextCapacity,moteAgentPlugin,resolveTaskBudget} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
 import {AssistantOnboarding} from './assistant-onboarding.js';
 import {AssistantCommitments} from './assistant-commitments.js';
@@ -493,8 +493,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   workflows.registry.register(semanticProcessor({store,memories,query:input=>{
     const selected=modelSettings.select('memory',input.modelProfileId),model=input.modelOverride??selected.settings.model;
     const traceContext={...input.traceContext,traceId:randomUUID(),operation:'query' as const,moduleId:'memories',profileId:selected.id,provider:selected.settings.provider,protocol:selected.settings.protocol,model};
-    const memoryRequestBudget=modelSettings.memoryRequestBudget({...selected.settings,model});
-    return query.withQueryModelAuthority(input,'semantic',signal=>agent.query({...input,signal,memoryRequestBudget,onTrace:event=>{diagnostics.agentTrace(event,traceContext);input.onTrace?.(event);}}));
+    return query.withQueryModelAuthority(input,'semantic',signal=>agent.query({...input,signal,onTrace:event=>{diagnostics.agentTrace(event,traceContext);input.onTrace?.(event);}}));
   },records:ids=>store.evidence(ids),selection:semanticSelection,usage:usageLedger}));
   workflows.registry.register(conversationUnderstandingProcessor({memories,usage:usageLedger,
     resolveMemoryPreparation:contract=>memoryPipeline.conversationPreparation(contract),
@@ -781,20 +780,30 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
-    if(settings.protocol!=='codex-app-server'&&settings.protocol!=='cli-plugin'&&settings.provider!==OPENCODE_GO_PROVIDER.id)return;
-    const budget=input?.modelBudget??queryModelBudget(settings.maxTokens,configService.current(conversationsConfigDomain).context);
-    const capacity=settings.protocol==='codex-app-server'
-      ?codexContextCapacity(input?.modelOverride??settings.model,budget.contextWindowSource==='configured'?budget.contextWindow:undefined)
-      :settings.protocol==='cli-plugin'
-        ?(()=>{
-          const declaredWindow=budget.contextWindowSource==='conservative'&&settings.pluginInstanceId
-            ?cliRuntimeHost.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
-            :undefined;
-          const contextWindow=declaredWindow!==undefined&&declaredWindow>budget.maxTokens?declaredWindow:budget.contextWindow;
-          return {contextWindow,maxOutputTokens:budget.maxTokens};
-        })()
-        :{contextWindow:budget.contextWindow,maxOutputTokens:budget.maxTokens};
-    return capacity?{...capacity,draftTokens:settings.maxTokens,language:requestLocale.getStore()??'zh-CN'}:undefined;
+    if(settings.protocol!=='codex-app-server'&&settings.protocol!=='cli-plugin'&&settings.provider!==OPENCODE_GO_PROVIDER.id&&settings.contextWindow===undefined)return;
+    const model=input?.modelOverride??settings.model;
+    const declaredContextWindow=settings.protocol==='cli-plugin'&&settings.pluginInstanceId
+      ?cliRuntimeHost.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
+      :undefined;
+    const budget=input?.modelBudget??queryModelBudget({maxTokens:settings.maxTokens,contextWindow:settings.contextWindow,protocol:settings.protocol,model,declaredContextWindow,taskKind:'followup'},configService.current(conversationsConfigDomain).context);
+    const configuredWindow=budget.contextWindowSource==='configured'?budget.contextWindow:undefined;
+    const codexCapacity=settings.protocol==='codex-app-server'?codexContextCapacity(model,configuredWindow):undefined;
+    if(settings.protocol==='codex-app-server'&&!codexCapacity)return;
+    const resolved=resolveTaskBudget({
+      protocol:settings.protocol,
+      contextWindow:configuredWindow,
+      maxTokens:budget.maxTokens,
+      declaredContextWindow,
+      codexCapacity,
+      taskKind:'followup',
+    });
+    return {
+      contextWindow:resolved.contextWindow,
+      maxOutputTokens:resolved.maxOutputTokens,
+      outputReserve:resolved.outputReserve,
+      draftTokens:settings.maxTokens,
+      language:requestLocale.getStore()??'zh-CN',
+    };
   },()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}));
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};

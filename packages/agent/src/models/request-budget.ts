@@ -46,7 +46,7 @@ function resultSlots(value:unknown, slots:Slot[]=[]):Slot[]{
   return slots;
 }
 
-/** Locate only Mote's JSON request envelope inside a provider message. */
+/** Locate Mote's JSON request envelope inside a user message for reactive 400 recovery. */
 function historySlots(value:unknown, slots:Slot[]=[], withinUser=false):Slot[]{
   if(Array.isArray(value)){for(const item of value)historySlots(item,slots,withinUser);return slots;}
   if(!value||typeof value!=='object')return slots;
@@ -65,8 +65,7 @@ function historySlots(value:unknown, slots:Slot[]=[], withinUser=false):Slot[]{
 }
 
 /** One isolated transport tracks only hashes of tool results accepted by a
- * preceding provider request. Unsent reads are never shortened here: the Host
- * must decide their disclosure and citation receipts before sending them. */
+ * preceding provider request. Unsent reads are never shortened here. */
 export function createRequestBudget(window:number,output:number,protocol?:ModelProtocol){
   const delivered=new Set<string>();
   const measureInput=(body:unknown)=>estimateHttpRequestTokens(body,protocol);

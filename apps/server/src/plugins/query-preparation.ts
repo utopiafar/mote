@@ -117,7 +117,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
         return {...page,items:page.items.filter((item,index)=>visible[index].items.some(value=>Boolean(value&&typeof value==='object'&&(value as {id?:unknown}).id===item.id)))};
       }},question,{...scope,contextTime,includeCodingStanding});
     const preferences=conversationSettings().context;
-    const modelBudget=queryModelBudget(profile.settings.maxTokens,preferences);
+    const modelBudget=queryModelBudget({maxTokens:profile.settings.maxTokens,contextWindow:profile.settings.contextWindow,protocol:profile.settings.protocol,model},preferences);
     // Estimate fixed and current portions before preparing the history tail.
     // The transport subsequently checks the actual serialized provider body.
     const emptySelection=(scope.evidenceIds?.length===0||sourceIds?.length===0)&&!historicalSelection;
