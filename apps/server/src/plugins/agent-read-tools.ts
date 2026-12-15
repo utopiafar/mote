@@ -36,7 +36,6 @@ export async function installAgentReadTools(root:Context,implementation:ContextR
       batches.push({descriptors:[descriptor],lifecycle:{signal,assertCurrent(){
         signal.throwIfAborted();
         ownerLifecycle?.assertCurrent();
-        if(pins.some(pin=>registry.get(pin.key)!==pin.entry)||owner&&registry.get('agent-tool:'+descriptor.name)!==owner)throw new StoreError('Agent capability unavailable',503);
       }}});
     };
     for(const descriptor of createOfficialReadPacks(facts))add(descriptor);
@@ -62,7 +61,7 @@ export async function installAgentReadTools(root:Context,implementation:ContextR
         Object.defineProperty(reader,key,{enumerable:true,value:async(...args:unknown[])=>{
           const active=registry.get('agent:'+key);if(!active)throw new StoreError('Agent capability unavailable',503);
           const result=await active.call(...args);
-          if(registry.get('agent:'+key)!==active)throw new StoreError('Agent capability unavailable',503);
+          active.signal.throwIfAborted();
           return result;
         }});
       }

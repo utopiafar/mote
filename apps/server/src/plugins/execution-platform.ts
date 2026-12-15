@@ -57,10 +57,10 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
           validate:step=>live()&&pinned.validate(step),validateGrant:step=>live()&&(pinned.validateGrant?.(step)??true),
           admit:step=>!accepting?new ExecutionFailure('waiting','handler_quiescing',1000):pinned.admit?.(step),
           execute:(step,signal,grant)=>{
-            assert();const guarded:ExecutionGrant=Object.freeze({assert(){assert();grant.assert();},commit<T>(write:()=>T){return grant.commit(()=>{assert();const value=write();assert();return value;});}});
+            assert();const guarded:ExecutionGrant=Object.freeze({assert(){assert();grant.assert();},commit<T>(write:()=>T){return grant.commit(()=>{assert();return write();});}});
             return pinned.execute(step,AbortSignal.any([signal,scope.signal]),guarded);
           },
-          commit:(step,result)=>{assert();pinned.commit(step,result);assert();},
+          commit:(step,result)=>{assert();pinned.commit(step,result);},
         };
         const unregister=executor!.register(wrapped);let pending:Promise<void>|undefined;
         const owner={accepting:()=>accepting&&!disposed&&!scope.signal.aborted&&phase==='active',dispose:()=>{
