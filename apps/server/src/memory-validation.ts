@@ -1,9 +1,10 @@
 import {z} from 'zod';
+import {Temporal} from '@js-temporal/polyfill';
 import type {MemoryRepairScope} from '@mote/agent';
 import {CODING_MEMORY_CONTRACT} from './memory-schema.js';
 
-/** Host-owned authority/envelope keys that model JSON must never forge.
- * Harmless model annotation keys (e.g. notes, confidence, tags) are stripped by Zod. */
+/** Host-owned authority/envelope keys retained for strict assistant-card schemas.
+ * Memory and semantic schemas strip extra host keys silently and overwrite them with host authority. */
 export const HOST_AUTHORITY_KEYS=new Set([
   'scopeRefs','reviewReceipt','reviewRunId','staleReason','fingerprint','version',
   'strategy','integration','correction','supersededBy','supersededAt',
@@ -12,15 +13,16 @@ export const HOST_AUTHORITY_KEYS=new Set([
   'grant','permission','permissions','authority',
 ]);
 
-/** Wrap a Zod object schema in strip mode (tolerant of harmless extra model keys)
- * while still rejecting any forbidden Host-owned authority/envelope keys with
- * a standard Zod `unrecognized_keys` issue. */
+/** Wrap a Zod object schema in strip mode so harmless extra/host-owned model keys
+ * are silently discarded while optionally rejecting misplaced semantic keys. */
 export function withAuthorityKeyGuard<T extends z.ZodRawShape>(
   schema:z.ZodObject<T>,
   extraForbidden:readonly string[]=[],
 ){
+  const stripped=schema.strip();
   const shapeKeys=new Set(Object.keys(schema.shape));
-  const forbidden=new Set([...HOST_AUTHORITY_KEYS,...extraForbidden].filter(key=>!shapeKeys.has(key)));
+  const forbidden=new Set(extraForbidden.filter(key=>!shapeKeys.has(key)));
+  if(!forbidden.size)return stripped;
   return z.any().superRefine((raw,ctx)=>{
     if(!raw||typeof raw!=='object'||Array.isArray(raw))return;
     const bad=Object.keys(raw).filter(key=>forbidden.has(key));
@@ -28,16 +30,77 @@ export function withAuthorityKeyGuard<T extends z.ZodRawShape>(
       ctx.addIssue({
         code:z.ZodIssueCode.unrecognized_keys,
         keys:bad,
-        message:`Unexpected host-owned keys: ${bad.join(', ')}`,
+        message:`Unexpected keys: ${bad.join(', ')}`,
       });
     }
-  }).pipe(schema);
+  }).pipe(stripped);
+}
+
+const rfc3339DatetimeSchema=z.string().datetime({offset:true});
+const DATE_ONLY_PATTERN=/^(\d{4}-\d{2}-\d{2})$/;
+const LOCAL_DATETIME_PATTERN=/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(\.\d+)?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i;
+
+function resolveValidTimeZone(timeZone?:string):string {
+  if(!timeZone||timeZone==='UTC'||timeZone==='Z')return 'UTC';
+  try{new Intl.DateTimeFormat('en-US',{timeZone});return timeZone;}catch{return 'UTC';}
+}
+
+/** Tolerantly normalize model-authored validity/occurrence datetimes:
+ * - Preserves valid RFC 3339 timestamps with offset/Z as-is.
+ * - Expands YYYY-MM-DD and offsetless YYYY-MM-DD[T ]HH:mm(:ss) using `timeZone` (default UTC).
+ * - Drops unparseable or fuzzy string dates (e.g. "2026-03", "unknown") to `undefined`
+ *   instead of rejecting the entire extraction batch; non-strings still fail `invalid_type`. */
+export function normalizeModelDatetime(value:unknown,timeZone='UTC'):unknown {
+  if(value===undefined||value===null)return undefined;
+  if(typeof value!=='string')return value;
+  const trimmed=value.trim();
+  if(!trimmed)return undefined;
+  if(rfc3339DatetimeSchema.safeParse(trimmed).success)return trimmed;
+  const dateOnly=DATE_ONLY_PATTERN.exec(trimmed);
+  const localMatch=dateOnly?undefined:LOCAL_DATETIME_PATTERN.exec(trimmed);
+  if(!dateOnly&&!localMatch)return undefined;
+  const datePart=dateOnly?dateOnly[1]:localMatch![1];
+  const timePart=dateOnly?'00:00:00':`${localMatch![2]}:${localMatch![3]??'00'}${localMatch![4]??''}`;
+  const isoLocal=`${datePart}T${timePart}`;
+  let plain:Temporal.PlainDateTime;
+  try{
+    plain=Temporal.PlainDateTime.from(isoLocal,{overflow:'reject'});
+  }catch{
+    return undefined;
+  }
+  const rawOffset=localMatch?.[5];
+  if(rawOffset){
+    const normalizedOffset=rawOffset.toUpperCase()==='Z'
+      ?'Z'
+      :rawOffset.includes(':')
+        ?rawOffset
+        :`${rawOffset.slice(0,3)}:${rawOffset.slice(3)}`;
+    const candidate=`${isoLocal}${normalizedOffset}`;
+    return rfc3339DatetimeSchema.safeParse(candidate).success?candidate:undefined;
+  }
+  const tz=resolveValidTimeZone(timeZone);
+  if(tz==='UTC'){
+    const candidate=`${isoLocal}Z`;
+    return rfc3339DatetimeSchema.safeParse(candidate).success?candidate:undefined;
+  }
+  try{
+    const zoned=plain.toZonedDateTime(tz);
+    const candidate=`${isoLocal}${zoned.offset}`;
+    return rfc3339DatetimeSchema.safeParse(candidate).success?candidate:undefined;
+  }catch{
+    const candidate=`${isoLocal}Z`;
+    return rfc3339DatetimeSchema.safeParse(candidate).success?candidate:undefined;
+  }
+}
+
+export function tolerantModelDatetimeSchema(timeZone='UTC'){
+  return z.preprocess(value=>normalizeModelDatetime(value,timeZone),rfc3339DatetimeSchema.optional());
 }
 const MEMORY_SCHEMA_FEEDBACK='Every candidate needs admission (layer observation|memory, reason, scope, attribution user|third_party|observed|inferred) and exact evidence quotes. Consolidated candidates must be layer memory and include only relatedMemoryIds actually used from supplied cards. Empty output is valid.';
 export const validationFeedback={
-  coverage:'Work-package output requires coverage for every host member key, with checked or no_candidates or needs_context or needs_owner_input (with question), matching zero-based candidateIndexes. Preserve exactly the host member identities. Do not claim completion when a range was omitted; report needs_context or incomplete.',
+  coverage:'Work-package coverage rows use target anchors (T01, T02, ...) or listed member keys, with state checked, no_candidates, needs_context, needs_owner_input (with question), or incomplete (with reason). Omitted targets are derived automatically from verified candidate quotes; report explicit rows for needs_context, needs_owner_input, or incomplete.',
   json:'Return one valid JSON object with a memories array following the host output contract. Do not put Markdown fences or prose around that JSON.',
-  schema:MEMORY_SCHEMA_FEEDBACK+' For a work package, always preserve coverage for every listed target key, including when memories is empty. Each object requires string title, string statement, string uncertainty, and evidence entries (host segment anchors {"anchor":"S01"} or {id, quote}; omit offset and length by default). '+CODING_MEMORY_CONTRACT,
+  schema:MEMORY_SCHEMA_FEEDBACK+' Each object requires string title, string statement, string uncertainty, and evidence entries (host segment anchors {"anchor":"S01"} or {id, quote}; omit offset and length by default). '+CODING_MEMORY_CONTRACT,
   coding_contract:CODING_MEMORY_CONTRACT,
   coding_scope:'The supplied originals lack a resolved host project identity. Keep the supported coding claim, but use coding.scope=session for limited/unresolved applicability, name the evidenced project in coding.applicability prose, and do not invent scopeRefs or repository/session identities.',
   citations:'Use complete supporting evidence UUIDs (or host anchors [S01]) in inline citations and declare those same IDs in evidenceIds. Every declared ID must have been retrieved in this same supplied scope.',
@@ -219,7 +282,7 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
   'This coverage row omits a candidate whose verified evidence is within its target range. Add the reported candidate index to this row while preserving its exact target key and existing supported links. Keep the state consistent with the range-evaluation contract.':
  code==='schema'&&/^memories\[\d+\]\.admission(?:\.|$)/.test(details.fieldPath??'')?MEMORY_SCHEMA_FEEDBACK:
  details.workContract==='range-evaluation@1'&&(code==='coverage'||code==='schema')?
-  'The range-evaluation@1 output is {memories:[...],coverage:[{key,state:checked|no_candidates|incomplete|needs_context|needs_owner_input,candidateIndexes:[zero-based indices],reason,contextRefs:[],question?}]}. Do not return capacity or saturated. There is no candidate-count quota. Every target must be fully assessed and independently reviewed before checked/no_candidates; deliberate selection is permitted. Unassessed ranges require incomplete with a concrete reason; needs_context identifies useful additional authorized interpretation evidence. Preserve exact keys, candidate ownership and the owner-question contract. '+MEMORY_SCHEMA_FEEDBACK+' '+CODING_MEMORY_CONTRACT:code==='scope'&&details.problem==='missing_target_support'?'Every candidate needs an exact supporting quote wholly within a listed target range. Successfully read context may explain or complete a target claim, but a context-only claim cannot become an independent candidate. Remove that candidate or provide genuine target support; do not invent a target quote.':validationFeedback[code]);
+  'The range-evaluation@1 output is {memories:[...],coverage?:[{key:"T01"|member_key,state:checked|no_candidates|incomplete|needs_context|needs_owner_input,reason?,contextRefs?:[],question?}]}. Omitted targets default to checked/no_candidates from verified candidate evidence; report explicit coverage entries for incomplete (with concrete reason), needs_context, or needs_owner_input (with question). Preserve valid target anchors/keys, candidate ownership and the owner-question contract. '+MEMORY_SCHEMA_FEEDBACK+' '+CODING_MEMORY_CONTRACT:code==='scope'&&details.problem==='missing_target_support'?'Every candidate needs an exact supporting quote wholly within a listed target range. Successfully read context may explain or complete a target claim, but a context-only claim cannot become an independent candidate. Remove that candidate or provide genuine target support; do not invent a target quote.':validationFeedback[code]);
  return feedback+(details.fieldPath?' Host field: '+details.fieldPath+'.':'')+(details.problem?' Host issue: '+details.problem+'.':'')+(details.maxItems===undefined?'':' Use at most '+details.maxItems+' entries in this field.')+(details.candidateIndex===undefined?'':' Candidate index: '+details.candidateIndex+'.')+(details.spanIndex===undefined?'':' Evidence entry index: '+details.spanIndex+'.')+(complete?' Return the complete corrected object; preserve all required fields and exact target keys.':'')+' Do not repair an evidence ID by guessing.';
 }
 

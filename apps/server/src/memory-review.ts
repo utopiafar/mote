@@ -92,7 +92,7 @@ export async function reviewMemory({resumeReviewFromExtraction,...input}:MemoryR
     // output contract; an upstream draft does not bypass canonical validation.
     await validate(draft);
     const result=await finish({...draft});
-    await validate(result);
+    if(result.answer!==draft.answer)await validate(result);
     receipts.set(result,recipe
       ?{strategy:recipe.recipe,policy:'recipe-selected-review@1',decision:'not_required',validation:'host-evidence@1',deletionSnapshot,resultHash:sha256(result.answer),draftRunId:draft.runId,checkedAt:new Date().toISOString(),...(input.contextTime?{contextTime:input.contextTime}:{}),inputHash:sha256(JSON.stringify(recipe)),...(draft.usage?.model?{model:draft.usage.model}:{})}
       :{policy:'direct-extraction@1',decision:'not_required',validation:'host-evidence@1',deletionSnapshot,resultHash:sha256(result.answer),draftRunId:draft.runId,checkedAt:new Date().toISOString(),...(input.contextTime?{contextTime:input.contextTime}:{}),...(draft.usage?.model?{model:draft.usage.model}:{})});

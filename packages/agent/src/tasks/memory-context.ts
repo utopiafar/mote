@@ -26,6 +26,14 @@ export function restoreMemoryCoverageKeys(answer:string,task?:Record<string,unkn
  let value:any;try{value=JSON.parse(answer);}catch{return answer;}
  if(!Array.isArray(value?.coverage))return answer;
  const reverse=new Map([...aliases].map(([key,alias])=>[alias,key]));
+ const w=task.memoryWork as Record<string,any>|undefined;
+ if(Array.isArray(w?.members)){
+  for(const [index,member] of w.members.entries()){
+   if(typeof member?.key!=='string'||!/^[a-f0-9]{64}$/.test(member.key))continue;
+   const anchor=typeof member.anchor==='string'&&member.anchor.length?member.anchor:'T'+String(index+1).padStart(2,'0');
+   if(!reverse.has(anchor))reverse.set(anchor,member.key);
+  }
+ }
  const restored=coverageKeys(value,reverse);
  return isDeepStrictEqual(restored,value)?answer:JSON.stringify(restored);
 }

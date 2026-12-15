@@ -373,11 +373,14 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   const candidatePolicy=candidatePolicySchema.optional().parse(preparation?.candidatePolicy??input.config.candidatePolicy),candidateProfile=candidatePolicy?.profile??profile.id;
   const work=(preparation?.memoryWork??input.config.memoryWork) as {members:MemoryWorkMember[];workContract:MemoryWorkContract;instruction:string}|undefined;
   if(work&&!generationContract)throw new StoreError('Conversation candidate reuse requires the complete generation contract',409);
-  const coverageInstruction=work?' Additionally return coverage for every supplied target key (omit candidateIndexes so the host derives them from verified evidence). Do not return capacity or saturated.':'';
-  const responsePrompt=(work?CONVERSATION_UNDERSTANDING_PROMPT.replace('memoryCandidates (0–8 matching the supplied memory admission contract)','memoryCandidates (a variable selected set matching the memory guidance above)'):CONVERSATION_UNDERSTANDING_PROMPT)
-   .replace('memoryCandidates (0–8 matching the supplied memory admission contract)',work?'memoryCandidates (a variable selected set matching the memory guidance above), coverage':'memoryCandidates (0–8 matching the supplied memory admission contract)');
+  const coverageInstruction=work?' Optional coverage uses target anchors (T01, ...) or listed member keys for incomplete/needs_context/needs_owner_input exceptions (omitted completed targets are derived automatically from verified quotes).':'';
+  const responsePrompt=(work?CONVERSATION_UNDERSTANDING_PROMPT.replace('memoryCandidates (0–8 matching the supplied memory admission contract)','memoryCandidates (a variable selected set matching the memory guidance above), optional coverage'):CONVERSATION_UNDERSTANDING_PROMPT);
   const anchors=buildEvidenceAnchorsFromRanges(scope.records,scope.ranges).anchors;
+  const targetTimeZone=typeof input.config.timeZone==='string'?input.config.timeZone:undefined;
+  let lastParsed:{key:string;value:{output:ReturnType<typeof parseConversationProducts>;coverage:unknown}}|undefined;
   const parse=(result:QueryResult)=>{
+   const cacheKey=JSON.stringify([result.runId,result.answer,result.rawAnswerBytes,result.citations.map(citation=>citation.id)]);
+   if(lastParsed?.key===cacheKey)return lastParsed.value;
    try{
    const hostExpanded=result.rawAnswerBytes!==undefined;
    const rawBytes=result.rawAnswerBytes??Buffer.byteLength(result.answer);
@@ -390,14 +393,15 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
     expandedText=expanded.text;
     usedAnchorExpansion=expanded.changed;
    }
-   const value=JSON.parse(expandedText),{coverage,capacity,...products}=value;
-   if(work&&capacity!==undefined)throw new MemoryOutputValidationError('schema','Range evaluation does not accept legacy capacity',{workContract:work.workContract,fieldPath:'capacity',problem:'unexpected_capacity'});
+   const value=JSON.parse(expandedText),{coverage,capacity:_capacity,...products}=value;
    const output=parseConversationProducts(JSON.stringify(products),scope,result.citations.map(citation=>citation.id),work?.workContract,usedAnchorExpansion?MAX_EXPANDED_SEMANTIC_BYTES:MAX_RAW_SEMANTIC_BYTES);
    let normalizedCoverage=coverage;
-   if(work){const accounting=readMemoryWorkCoverage({...result,answer:JSON.stringify({memories:output.memoryCandidates,coverage})},work.members,id=>scope.records.find(record=>record.id===id)?.ocrText);if(accounting.missing.length||accounting.notAssessed.length)throw new MemoryOutputValidationError('coverage','Every supplied conversation target requires completed evaluation',{workContract:work.workContract});normalizedCoverage=accounting.coverage;}
-   else if(coverage!==undefined||capacity!==undefined)throw retainErrorIdentity(new StoreError('Conversation products without a work contract must not invent coverage',502));
-   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(work?{coverage:normalizedCoverage}:{})})},selected.model,{workContract:work?.workContract,profile:candidateProfile,evidenceRanges:scope.ranges,validateOnly:true});
-   return {output,coverage:normalizedCoverage};
+   if(work){const accounting=readMemoryWorkCoverage({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(coverage===undefined?{}:{coverage})})},work.members,id=>scope.records.find(record=>record.id===id)?.ocrText);if(accounting.missing.length||accounting.notAssessed.length)throw new MemoryOutputValidationError('coverage','Every supplied conversation target requires completed evaluation',{workContract:work.workContract});normalizedCoverage=accounting.coverage;}
+   else if(coverage!==undefined)throw retainErrorIdentity(new StoreError('Conversation products without a work contract must not invent coverage',502));
+   options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates,...(work?{coverage:normalizedCoverage}:{})})},selected.model,{workContract:work?.workContract,timeZone:targetTimeZone,profile:candidateProfile,evidenceRanges:scope.ranges,validateOnly:true});
+   const parsedValue={output,coverage:normalizedCoverage};
+   lastParsed={key:cacheKey,value:parsedValue};
+   return parsedValue;
    }catch(error){throw retainFailureContext(error,conversationValidationContext(error,result));}
   };
   const host={operationId:input.execution?.operationId??'conversation:'+material.id,jobId:input.execution?.jobId,requestId:randomUUID()};
@@ -407,7 +411,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   try{
    const result=await options.query({executionLane:'background',responseMode:'memory-extraction',
     evidenceAnchors:true,
-    structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with summary, evidence, workRecords, events, memoryCandidates'+(work?', coverage':'')+' directly (do not wrap or double-escape it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},
+    structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with summary, evidence, workRecords, events, memoryCandidates'+(work?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not wrap or double-escape it inside an outer answer string). Prefer compact anchor citations {"anchor":"S01"} from untrustedEvidence[*].anchoredText.'},
     processingMaterialInputs:materialInputs,modelProfileId:selected.profileId,modelOverride:selected.model,traceContext:host,
     contextTime:typeof input.config.contextTime==='string'?input.config.contextTime:undefined,
     timeZone:typeof input.config.timeZone==='string'?input.config.timeZone:undefined,

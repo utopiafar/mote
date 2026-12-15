@@ -25,10 +25,10 @@ const spanSchema=withAuthorityKeyGuard(spanObject).superRefine((value,context)=>
   if(value.image?value.quote!==undefined||value.offset!==undefined||value.length!==undefined:!value.quote)context.addIssue({code:'custom',message:'Evidence requires either an exact text quote or a delivered image view'});
 });
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
-const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),validFrom:optionalNullish(z.string().datetime({offset:true})),validUntil:optionalNullish(z.string().datetime({offset:true})),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(z.array(z.string().uuid()).max(64)),evidence:optionalNullish(z.array(spanSchema).min(1).max(64))});
-export const claimSchema=withAuthorityKeyGuard(claimObject,['status','applicability','id']);
+const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),validFrom:tolerantModelDatetimeSchema(),validUntil:tolerantModelDatetimeSchema(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(z.array(z.string().uuid()).max(64)),evidence:optionalNullish(z.array(spanSchema).min(1).max(64))});
+export const claimSchema=withAuthorityKeyGuard(claimObject,['applicability']);
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
+import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,normalizeModelDatetime,tolerantModelDatetimeSchema,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
@@ -87,8 +87,7 @@ function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknow
   return Buffer.from(JSON.stringify({sortAt:Number(row.sort_at),at:String(row.created_at),id:String(row.id)})).toString('base64url');
 }
 
-export type PreparedMemoryExtraction={at:string;resultHash:string;items:Memory[];changed:Memory[];expected:Record<string,string|null>;deletionSnapshot:string};
-export type MemoryExtractOptions={workContract?:MemoryWorkContract;prepared?:PreparedMemoryExtraction;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
+export type MemoryExtractOptions={workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
   // Retain compiled handles only. Each guard still reads the current transaction.
@@ -288,29 +287,22 @@ export class MemoryStore {
         OR EXISTS(SELECT 1 FROM json_each(insights.json,'$.originalEvidenceDependencies.ids') d JOIN json_each(?) changed ON changed.value=d.value)`).run(JSON.stringify(rows),JSON.stringify(rows),JSON.stringify(rows));
     }
   }
-  private validatedClaims=new Map<string,unknown>();
-  /** Produce immutable reviewed bodies without publishing the control records.
-   * The savepoint covers catalog, dependency and lifecycle trigger effects too. */
-  prepareExtract(result:QueryResult,model:string,options:MemoryExtractOptions={}):PreparedMemoryExtraction {
-    const db=this.store.db,at=new Date().toISOString(),deletionSnapshot=this.deletions.snapshot();db.exec('SAVEPOINT memory_provider_prepare');
-    let items:Memory[],changed:Memory[];
-    try{items=this.extract(result,model,{...options,at,onSaved:undefined,prepared:undefined}).items;
-      const ids=new Set([...items.map(item=>item.id),...items.flatMap(item=>(item.relations??[]).filter(relation=>relation.kind==='supersedes').map(relation=>relation.memoryId))]);
-      changed=[...ids].map(id=>this.get(id));
-    }finally{db.exec('ROLLBACK TO memory_provider_prepare');db.exec('RELEASE memory_provider_prepare');}
-    const expected=Object.fromEntries(changed.map(memory=>{const prior=db.prepare('SELECT json FROM memories WHERE id=?').get(memory.id);return [memory.id,prior?sha256(String(prior.json)):null];}));
-    return {at,resultHash:sha256(result.answer),items,changed:changed.filter(memory=>expected[memory.id]!==sha256(JSON.stringify(memory))),expected,deletionSnapshot};
-  }
-  assertPrepared(prepared:PreparedMemoryExtraction,result:QueryResult){if(prepared.resultHash!==sha256(result.answer)||prepared.deletionSnapshot!==this.deletions.snapshot())throw new StoreError('Reviewed Memory publication changed before commit',409);
-    for(const [id,expected] of Object.entries(prepared.expected)){const row=this.store.db.prepare('SELECT json FROM memories WHERE id=?').get(id);if((row?sha256(String(row.json)):null)!==expected)throw new StoreError('Memory changed while preparing its provider write',409);}
-  }
   extract(result:QueryResult,model:string,options:MemoryExtractOptions={}) {
-    if(options.prepared)this.assertPrepared(options.prepared,result);
     assertMemoryWorkAnswerSize(result.answer);
     let input:unknown;try{input=JSON.parse(result.answer);}catch{throw new MemoryOutputValidationError('json','Model returned an invalid memory format; no memories were saved');}
+    if(options.timeZone&&input&&typeof input==='object'&&!Array.isArray(input)&&Array.isArray((input as {memories?:unknown}).memories)){
+      const rawInput=input as {memories:unknown[]};
+      input={...rawInput,memories:rawInput.memories.map(entry=>{
+        if(!entry||typeof entry!=='object'||Array.isArray(entry))return entry;
+        const row={...(entry as Record<string,unknown>)};
+        if('validFrom' in row)row.validFrom=normalizeModelDatetime(row.validFrom,options.timeZone);
+        if('validUntil' in row)row.validUntil=normalizeModelDatetime(row.validUntil,options.timeZone);
+        return row;
+      })};
+    }
     const claims=z.array(claimSchema),maxCandidates=options.workContract?undefined:8;
     const citationIds=z.array(z.string().uuid());
-    const parsed=withAuthorityKeyGuard(z.object({memories:maxCandidates===undefined?claims:claims.max(maxCandidates),citationIds:citationIds.optional(),...(options.workContract?{coverage:memoryRangeEvaluationCoverageSchema}:{})}),['capacity','saturated']).safeParse(input);
+    const parsed=withAuthorityKeyGuard(z.object({memories:maxCandidates===undefined?claims:claims.max(maxCandidates),citationIds:citationIds.optional(),...(options.workContract?{coverage:optionalNullish(memoryRangeEvaluationCoverageSchema)}:{})})).safeParse(input);
     if(!parsed.success){
       const codingIssue=parsed.error.issues.find(issue=>issue.path[2]==='coding'||issue.code==='unrecognized_keys'&&issue.keys.includes('applicability'));
       const issue=codingIssue??parsed.error.issues[0],candidateIndex=issue.path[1];
@@ -334,7 +326,7 @@ export class MemoryStore {
         ...(schemaIssues.length>1?{schemaIssues,...(omittedSchemaIssues?{omittedSchemaIssues}:{})}:{}),
       });
     }
-    const allowed=new Set(result.citations.map(c=>c.id)),now=options.prepared?.at??options.at??new Date().toISOString(),items:Memory[]=[];
+    const allowed=new Set(result.citations.map(c=>c.id)),now=options.at??new Date().toISOString(),items:Memory[]=[];
     if(parsed.data.citationIds){const repeated=new Set(parsed.data.citationIds);if(repeated.size!==allowed.size||[...repeated].some(id=>!allowed.has(id)))throw new MemoryOutputValidationError('citations','Repeated memory citation envelope does not match verified evidence');}
 
     const own=!options.validateOnly&&!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
@@ -345,11 +337,8 @@ export class MemoryStore {
       // whole set against the live resolver. Later validation/commit calls read afresh.
       const materialUris=this.materialEvidenceUris(evidence),currentIds=this.currentEvidenceBatch?.([...evidenceById.keys()]);
       for(const record of evidence)if(!current.has(record.id))current.set(record.id,this.recordIsCurrent(record,currentIds,materialUris));
-      const fingerprints=evidenceIds.map(id=>{const record=evidenceById.get(id);return [id,record?memoryEvidenceFingerprint(record):null,current.get(id)??false];});
-      const related=[...new Set([...(options.relatedMemoryIds??[]),...parsed.data.memories.flatMap(m=>(m.relations??[]).map(r=>r.memoryId))])].map(id=>this.get(id));
       let imageReads:ReturnType<typeof memoryImageReadReceipts>;
       try{imageReads=memoryImageReadReceipts(result);}catch{throw new MemoryOutputValidationError('image_evidence','Invalid host image read proof');}
-      const cacheKey=sha256(JSON.stringify([result.answer,result.citations.map(c=>c.id),options.profile,options.tier,options.relatedMemoryIds,options.evidenceRanges,options.expectedFingerprints,fingerprints,related,imageReads]));
       // Validate all batch inputs after model completion, including zero-candidate batches.
       for(const [id,expected] of Object.entries(options.expectedFingerprints??{})){
         const record=evidenceById.get(id);
@@ -453,15 +442,11 @@ export class MemoryStore {
         }
         return {...m,admission:m.admission!,evidenceIds:ids,evidence,domain,...(scopeRefs.length?{scopeRefs}:{})};
       });
-      const claims=(this.validatedClaims.get(cacheKey) as ReturnType<typeof validateClaims>|undefined)??validateClaims();
+      const claims=validateClaims();
       if(firstQuoteFailure){
         if(quoteIssues.length>1)firstQuoteFailure.details.quoteIssues=quoteIssues;
         if(omittedQuoteIssues)firstQuoteFailure.details.omittedQuoteIssues=omittedQuoteIssues;
         throw firstQuoteFailure;
-      }
-      if(!this.validatedClaims.has(cacheKey)){
-        if(this.validatedClaims.size>=16)this.validatedClaims.delete(this.validatedClaims.keys().next().value!);
-        this.validatedClaims.set(cacheKey,claims);
       }
       if(options.validateOnly){return {items:[] as Memory[],runId:result.runId};}
       const receipt=options.reviewReceipt?memoryReviewReceiptSchema.parse(options.reviewReceipt):undefined;
@@ -484,12 +469,11 @@ export class MemoryStore {
         const fingerprint=sha256(JSON.stringify([...(options.integration?[options.integration]:[]),...(options.strategy?[options.strategy]:[]),options.tier??'episode',m.admission??null,...(m.contextPriority?[m.contextPriority]:[]),m.coding??null,...(m.relations?.length||m.validFrom||m.validUntil?[m.relations??null,m.validFrom??null,m.validUntil??null]:[]),m.statement,[...m.evidenceIds].sort(),m.evidence.map(e=>[e.id,e.contentHash,e.offset,e.length,...(e.image?[e.image]:[])])]));
         const duplicate=this.store.db.prepare("SELECT json FROM memories WHERE json_extract(json,'$.fingerprint')=? AND json_extract(json,'$.status')!='stale'").get(fingerprint) as {json:string}|undefined;
         if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(existing),existing.id);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
-        const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:options.prepared?.items.find(item=>item.fingerprint===fingerprint)?.id??randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
+        const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
         this.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(value.id,now,JSON.stringify(value));
         for(const id of new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id))))this.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(value.id,id);
         items.push(publish?this.publish(value.id,value.version,now):value);
       }
-      if(options.prepared){if(JSON.stringify(items)!==JSON.stringify(options.prepared.items)||options.prepared.changed.some(memory=>JSON.stringify(this.get(memory.id))!==JSON.stringify(memory)))throw new StoreError('The provider staged different Memory bodies than the host commit',409);}
       options.onSaved?.(items);
       if(own)this.store.db.exec('COMMIT');return {items,runId:result.runId};
     }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}

@@ -3,7 +3,7 @@ import {MEMORY_VISUAL_EVIDENCE_CONTRACT} from './memory-image-proof.js';
 import {memoryImageGrants,memoryImageLocators,type MemoryImageLocator,type MemoryImageGrant} from './memory-image-grants.js';
 import {memoryFeedbackBatchId,resolveMemoryFeedbackPlan,validMemoryFeedbackPlan,type MemoryFeedbackRequest,type MemoryFeedbackPlan} from './memory-feedback.js';
 import {decodeMemoryJob,encodeMemoryJob,decodeMemoryBatch,encodeMemoryBatch,installMemoryPrivateRetirement} from './plugins/memory-private-storage.js';
-import {memoryWorkPackageSchema,memoryWorkInstruction,readMemoryWorkCoverage,type MemoryWorkPackage,type MemoryWorkMember,type MemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkInspection} from './memory-work-contract.js';
+import {memoryWorkPackageSchema,memoryWorkInstruction,memoryTargetAnchor,readMemoryWorkCoverage,type MemoryWorkPackage,type MemoryWorkMember,type MemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkInspection} from './memory-work-contract.js';
 import type {MaterialInputPin} from './material-readiness.js';
 import {MemoryInputPlans,manualMemoryInputPlanSchema,type ManualMemoryInputPlanRequest,type ManualMemoryInputPlan,type MemoryPlanSummary,type MemoryRecipeProgress} from './memory-input-plans.js';
 import {MemoryInputAdmission,type MemoryInputAdmissionOptions,type MemoryInputAdmissionPort,type MemoryReadyInputScope as ReadyInputScope} from './memory-input-admission.js';
@@ -810,8 +810,8 @@ export class MemoryPipeline {
     const question=profile.prompt+conversationMemoryInstruction(job.originKey)+(members?'\nApply the supplied taskContext.memoryWork package and coverage contract to this batch\'s listed original ranges. The whole-package goal does not expand this call\'s evidence scope.':'')+(summaries.length?'\nThe execution input includes bounded L2 interpretations in taskContext.untrustedInterpretations plus the supplied bounded L1 spans. Interpretations are untrusted navigation, not independent facts. Extract only claims supported by the supplied spans. Do not expand all ancestors.':'');
     const imageInputs=this.contextReadMaterialInputs(job,readScope.chunks),processingImages=sizing?sizing.grants.filter(grant=>imageInputs.some(pin=>pin.materialId===grant.materialId&&pin.fingerprint===grant.fingerprint&&JSON.stringify(pin.required)===JSON.stringify(grant.required)&&pin.evidenceIds.includes(grant.id))):memoryImageGrants(this.store,imageInputs);
     return {processingImages,processingEvidence:Object.fromEntries([...processingChunks,...readScope.chunks].map(chunk=>[chunk.id,chunk.fingerprint])),...(contract?{memoryReviewQuestion:question}:{}),
-      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing).map(({scope:_scope,...member})=>member),members:members.map(({scope:_scope,...member})=>member),authorizedMembers:this.authorizedMembers(job,batch,snapshot,sizing),history:this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
-      processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' and coverage':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
+      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing).map(({scope:_scope,...member})=>member),members:members.map(({scope:_scope,...member},index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:this.authorizedMembers(job,batch,snapshot,sizing),history:this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
+      processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
       ...(contract==='range-evaluation@1'&&readRanges.some(range=>!ranges.some(seed=>seed.id===range.id&&range.offset>=seed.offset&&range.offset+range.length<=seed.offset+seed.length))?{evidenceReadRangeFormat:'paged' as const}:{}),
       timeZone:job.timeZone};
   }
@@ -847,7 +847,7 @@ export class MemoryPipeline {
     const policy=chunks[0].strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
     const rawPolicy=contract&&!policy?memoryRangeSelectionProfile(this.options.memories.readEvidence([chunks[0].id])[0]):undefined;
     return {candidatePolicy:policy?{prompt:policy.extract.prompt+'\n'+memoryCandidateOutputContract(contract),profile:'personal',fingerprint:policy.binding.extract.fingerprint}:rawPolicy?{prompt:rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract),profile:rawPolicy.id,fingerprint:sha256(rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract))}:undefined,
-      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:members.map(({scope:_scope,...member})=>member),contextMembers:this.workMembers(job,batch,batch.contextChunks??[]).map(({scope:_scope,...member})=>member),authorizedMembers:this.authorizedMembers(job,batch),history:this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
+      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:members.map(({scope:_scope,...member},index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:this.workMembers(job,batch,batch.contextChunks??[]).map(({scope:_scope,...member})=>member),authorizedMembers:this.authorizedMembers(job,batch),history:this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
   }
   /** Resolve a host-owned semantic snapshot without copying private model policy
    * and inspection history into a transport configuration. Exact generations share it. */
@@ -1497,7 +1497,7 @@ export class MemoryPipeline {
     this.assertStrategies(batch);this.admitBatch(job,batch);this.assertImageDisclosure(chunks);this.assertContextReadScope(job,batch,output.contextReadChunks??[]);
     assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
     this.assertOwnerQuestionMaterials(job,batch,output);
-    this.options.memories.extract(result,model,{workContract:output.workContract,strategy:output.strategy,profile,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
+    this.options.memories.extract(result,model,{workContract:output.workContract,timeZone:job.timeZone,strategy:output.strategy,profile,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
       const nowIso=new Date().toISOString();
       for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_artifact_dep',?,'','{}',1,?,?)").run(`mem_art_dep:${item.id}:${ref.id}`,ref.id,item.id,nowIso,nowIso);
       this.options.onPublished?.(step,items,job);
@@ -1650,20 +1650,31 @@ export class MemoryPipeline {
           const imageInputs=readRanges?this.contextReadMaterialInputs(job,readScope.chunks):this.batchScope(job,batch).materialInputs;
           const processingImages=memoryImageGrants(this.store,imageInputs);
           const validateArtifacts=()=>{this.assertImageDisclosure(chunks);assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);this.admitBatch(job,batch);if((batch.artifactRefs??[]).some(ref=>this.store.archive.revision(ref.id)!==ref.revision))throw new StoreError('Semantic input changed during extraction',409);};
+          const validatedResults=new Set<string>();
+          const assertValidatedResult=(result:QueryResult)=>{
+            const readChunks=observedReadChunks(result);
+            const key=JSON.stringify([result.runId,result.answer,result.citations.map(c=>c.id),readChunks.map(c=>c.key)]);
+            if(validatedResults.has(key)){
+              if(!this.validMany([...processingChunks,...readChunks]))throw new StoreError('Memory evidence changed during extraction',409);
+              return;
+            }
+            const parsedEnvelope=(()=>{try{return JSON.parse(result.answer) as {memories?:unknown;coverage?:unknown};}catch{return undefined;}})();
+            if(workMembers&&parsedEnvelope&&typeof parsedEnvelope==='object'&&!Array.isArray(parsedEnvelope)&&(!Array.isArray(parsedEnvelope.memories)||parsedEnvelope.coverage!==undefined&&parsedEnvelope.coverage!==null&&!Array.isArray(parsedEnvelope.coverage))){
+              readMemoryWorkCoverage(result,workMembers);
+            }
+            // Quote validation precedes coverage ownership checks: an invented
+            // quote produces actionable quote feedback rather than coverage drift.
+            this.options.memories.extract(result,model,{workContract:contract,timeZone:job.timeZone,profile:profile.id,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
+            if(readRanges)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
+            if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
+            validatedResults.add(key);
+          };
           const validateOutput:QueryInput['validateOutput']=async result=>{
             await yieldTurn();
             validateArtifacts();
             this.assertContextReadScope(job,batch,observedReadChunks(result));
             try{
-              // A missing coverage envelope stays actionable before quote scope,
-              // but ownership of a present envelope follows exact quote validation.
-              const envelope=(()=>{try{return (JSON.parse(result.answer) as {coverage?:unknown}).coverage;}catch{return undefined;}})();
-              if(workMembers&&!Array.isArray(envelope))readMemoryWorkCoverage(result,workMembers);
-              // Quote validation must precede coverage ownership checks: an
-              // invented quote is actionable quote feedback, not missing coverage.
-              this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
-              if(readRanges)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
-              if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
+              assertValidatedResult(result);
             }
             catch(error){if(!(error instanceof MemoryOutputValidationError))throw error;recordFailure(error,result);return error;}
           };
@@ -1704,10 +1715,7 @@ export class MemoryPipeline {
           stageSignal.throwIfAborted();
           validateArtifacts();
           if(this.options.phases.review){
-              if(workMembers)readMemoryWorkCoverage(result,workMembers);
-              this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
-              if(readRanges)assertMemoryTargetSupport(result,chunks,id=>this.options.memories.readEvidence([id])[0]?.ocrText);
-              if(workMembers){const accounting=readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText);if(accounting.missing.length)throw new MemoryOutputValidationError('coverage','Every supplied target requires coverage',{workContract:contract});}
+              assertValidatedResult(result);
               // Let requests through between output validation and the durable phase write.
               await yieldTurn();
               stageSignal.throwIfAborted();
@@ -1795,7 +1803,7 @@ export class MemoryPipeline {
           if(reviewReceipt?.resultHash&&reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }
             validateArtifacts();
-            this.options.memories.extract(result,model,{workContract:contract,profile:profile.id,evidenceRanges:memoryReadRanges(result,ranges,readRanges),expectedFingerprints:expectedFingerprints(result),validateOnly:true});
+            assertValidatedResult(result);
             await yieldTurn();
             if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');
             const accounting=workMembers?readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText):undefined;

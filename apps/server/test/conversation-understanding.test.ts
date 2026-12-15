@@ -281,14 +281,14 @@ test('conversation failure context keeps the final rejection and excludes model-
    const first=products(f.anchor,false);delete (first.events[0] as Partial<typeof first.events[0]>).status;
    assert.equal((await request.validateOutput!(result(f.anchor,first)))?.code,'conversation_products');
    const last=products(f.anchor,false);
-   if(final==='schema')Object.assign(last.workRecords[0].results[0],{scopeRefs:['Generated private value']});
+   if(final==='schema')Object.assign(last.workRecords[0].results[0],{actor:'Generated private value'});
    if(final==='quote')last.workRecords[0].results[0].evidence=[{id:f.anchor,quote:'Generated private fabricated quote'}];
    if(final!=='transport')assert.equal((await request.validateOutput!(result(f.anchor,last)))?.code,'conversation_products');
    throw new AgentResponseError('Generated private provider feedback',final==='transport'?'invalid_shape':'host_validation');
   }).process(input(f.page())),error=>{
    const context=failureContext(error);
    assert.equal(context.causeCode,final==='schema'?'schema':final==='quote'?'quote_not_found':'invalid_shape');
-   if(final==='schema')assert.match(context.errorDetail!,/unrecognized_keys/);
+   if(final==='schema')assert.match(context.errorDetail!,/invalid_enum_value/);
    if(final==='quote'){
     assert.match(context.errorDetail!,/fieldPath=workRecords\[0\]\.results\[0\]\.evidence\[0\]\.quote; problem=quote_not_found/);
     assert.match(context.errorDetail!,/responseBytes=/);
@@ -354,23 +354,22 @@ test('conversation coverage repairs keep the unified envelope through invalid co
   const coverage=[{key:member.key,state:'checked',candidateIndexes:[0]}],valid={...value,coverage};
   const outputs=await processor(f,async request=>{
    for(const invalid of [
-    {...valid,coverage:undefined},
     {...valid,coverage:[{...coverage[0],candidateIndexes:[1]}]},
     {...valid,memoryCandidates:[{...value.memoryCandidates[0],admission:undefined}]},
     {...valid,memoryCandidates:[{...value.memoryCandidates[0],evidence:[{id:f.anchor,quote:'Generated fabricated quote'}]}]},
     {...valid,memories:value.memoryCandidates},
-    {...valid,capacity:{saturated:false}},
    ]){
     const rejection=await request.validateOutput!(result(f.anchor,invalid));assert.equal(rejection?.code,'conversation_products');
     assert.match(rejection!.feedback,/memoryCandidates/);assert.match(rejection!.feedback,/coverage/);
     assert.doesNotMatch(rejection!.feedback,/\bmemories\s*:|\bmemories array/);
-    assert.match(rejection!.feedback,/Do not return capacity/);
    }
    // Both delivered instructions must describe the same candidate field as the strict producer schema.
    assert.doesNotMatch(request.question.slice(request.question.indexOf('FINAL UNIFIED RESPONSE CONTRACT')),/\bmemories\s*:/);
    assert.doesNotMatch((request.taskContext!.memoryWork as {instruction:string}).instruction,/\bmemories\s*:/);
-   assert.equal(await request.validateOutput!(result(f.anchor,valid)),undefined);
-   return result(f.anchor,valid);
+   // Sparse coverage (omitted coverage), short anchors (T01), and extra host keys (e.g. capacity) are accepted and normalized cleanly.
+   assert.equal(await request.validateOutput!(result(f.anchor,{...valid,coverage:undefined,capacity:{saturated:false}})),undefined);
+   assert.equal(await request.validateOutput!(result(f.anchor,{...valid,coverage:[{key:'T01',state:'checked'}]})),undefined);
+   return result(f.anchor,{...valid,coverage:undefined,capacity:{saturated:false}});
   }).process({...base,config:{...base.config,memoryWork:work,generationContract:'d'.repeat(64)}});
   assert.deepEqual(outputs[0].metadata.memoryCoverage,coverage);assert.equal((outputs[0].metadata.memoryCandidates as unknown[]).length,1);
  }

@@ -145,13 +145,15 @@ for(const phase of ['extract','review'] as const)test(`${phase} reports an inexa
  assert.equal(f.memories.list().length,1);
 });
 
-test('a missing package coverage envelope still receives coverage repair feedback',async t=>{
+test('a malformed package coverage envelope still receives coverage repair feedback while omitted coverage succeeds via sparse derivation',async t=>{
  const f=await fixture(t,1);
  f.setGenerate(async input=>{
-  const result=output(input,'generated-coverage'),invalid=JSON.parse(result.answer);delete invalid.coverage;
+  const result=output(input,'generated-coverage'),omitted=JSON.parse(result.answer);delete omitted.coverage;
+  assert.equal(await input.validateOutput!({...result,answer:JSON.stringify(omitted)}),undefined);
+  const invalid={...omitted,coverage:'not-an-array'};
   const issue=await input.validateOutput!({...result,answer:JSON.stringify(invalid)});
   assert.equal(issue?.code,'coverage');assert.match(issue!.feedback,/coverage/);
-  return result;
+  return {...result,answer:JSON.stringify(omitted)};
  });
  const done=await f.pipeline.run(f.create().id);
  assert.equal(done.status,'completed');assert.equal(done.batches[0].validationFailures![0].code,'coverage');
@@ -204,8 +206,8 @@ test('checked member links only its independently reviewed memories while other 
  assert.deepEqual(done.batches[0].coverage!.find(member=>member.state==='checked')!.memoryIds,done.memoryIds);assert.equal(done.batches[0].coverage!.filter(member=>member.state==='no_candidates').length,3);
 });
 
-test('missing coverage remains unfinished without creating recursive packages',async t=>{
- const f=await fixture(t);f.setGenerate(input=>output(input,'large',false,members(input).slice(0,2)));
+test('incomplete coverage remains unfinished without creating recursive packages',async t=>{
+ const f=await fixture(t);f.setGenerate(input=>{const draft=output(input,'large',false,members(input).slice(0,2)),parsed=JSON.parse(draft.answer);parsed.coverage.push({key:'T03',state:'incomplete',reason:'Unread third target range'});return {...draft,answer:JSON.stringify(parsed)};});
  const done=await f.pipeline.run(f.create().id);assert.equal(done.status,'failed');assert.equal(done.batches.length,1);assert.ok(!done.batches[0].supersededBy);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.memories.list().length,0);
 });
 
@@ -238,14 +240,15 @@ for(const broken of ['json','coverage','quote'] as const)test(`invalid ${broken}
  assert.deepEqual(done.batches[0].validationFailures?.map(failure=>({phase:failure.phase,runId:failure.runId})),[{phase:'review',runId:'invalid-review'}],'one invalid reviewer response records one reviewer failure, never a failure on the valid draft');
 });
 
-for(const variant of ['valid','missing'] as const)test(`Coding candidate reuse consumes only an exact complete artifact: ${variant}`,async t=>{
+for(const variant of ['valid','sparse','incomplete'] as const)test(`Coding candidate reuse consumes complete and sparse artifacts while skipping incomplete: ${variant}`,async t=>{
  const f=await fixture(t,1);
  f.setUnderstand(async preparation=>{
-  const member=preparation.memoryWork!.members[0],coverage=variant==='missing'?[]:[{key:member.key,state:'no_candidates',candidateIndexes:[]}];
+  const member=preparation.memoryWork!.members[0];
+  const coverage=variant==='sparse'?[]:variant==='incomplete'?[{key:'T01',state:'incomplete',candidateIndexes:[],reason:'Unread range'}]:[{key:member.key,state:'no_candidates',candidateIndexes:[]}];
   const artifact=f.store.archive.save('3'.repeat(64),'generated-coding-'+variant,'1'.repeat(64),{kind:'semantic',text:'Generated interpretation',metadata:{productsVersion:3,workContract:'range-evaluation@1',generationContract:preparation.generationContract,complete:true,runId:'authentic-understanding-run',memoryCandidates:[],memoryCoverage:coverage,evidenceRanges:preparation.ranges}},f.ids.map(id=>({id,fingerprint:f.store.archive.fingerprint(id)!})),'generated-only','1','2'.repeat(64));
   return [{id:artifact.id,revision:artifact.revision}];
  });
- const done=await f.pipeline.run(f.create().id);assert.equal(done.status,'completed');assert.equal(f.seen.length,variant==='valid'?0:1);assert.equal(f.reviews.length,1);assert.equal(done.batches[0].reviewReceipt?.draftRunId,variant==='valid'?'authentic-understanding-run':'extract');
+ const done=await f.pipeline.run(f.create().id);assert.equal(done.status,'completed');assert.equal(f.seen.length,variant==='incomplete'?1:0);assert.equal(f.reviews.length,1);assert.equal(done.batches[0].reviewReceipt?.draftRunId,variant==='incomplete'?'extract':'authentic-understanding-run');
 });
 
 for(const variant of ['selected','legacy-products','legacy-contract','incomplete'] as const)test(`range evaluation reuses only a product carrying its frozen assessment contract: ${variant}`,async t=>{
@@ -278,7 +281,7 @@ test('schema and coverage repair identify exact host fields without leaking reje
  const f=await fixture(t,2);f.setGenerate(async input=>{
   const valid=output(input,'generated-contract',true),draft=JSON.parse(valid.answer);draft.memories[0].evidence[0].id='generated-invalid-id-do-not-echo';
   let issue=await input.validateOutput!({...valid,answer:JSON.stringify(draft)});assert.equal(issue?.code,'schema');assert.match(issue!.feedback,/memories\[0\]\.evidence\[0\]\.id/);assert.match(issue!.feedback,/coverage/i);assert.ok(!issue!.feedback.includes('generated-invalid-id-do-not-echo'));
-  draft.memories[0].evidence[0].id=members(input)[0].id;delete draft.coverage;issue=await input.validateOutput!({...valid,answer:JSON.stringify(draft)});assert.equal(issue?.code,'coverage');assert.match(issue!.feedback,/Host field: coverage/);assert.match(issue!.feedback,/needs_owner_input/);
+  draft.memories[0].evidence[0].id=members(input)[0].id;draft.coverage='not-an-array';issue=await input.validateOutput!({...valid,answer:JSON.stringify(draft)});assert.equal(issue?.code,'coverage');assert.match(issue!.feedback,/Host field: coverage/);assert.match(issue!.feedback,/needs_owner_input/);
   const bad=JSON.parse(valid.answer);bad.coverage[1].key+='a';issue=await input.validateOutput!({...valid,answer:JSON.stringify(bad)});assert.match(issue!.feedback,/coverage\[1\]\.key/);return valid;
  });const done=await f.pipeline.run(f.create().id);assert.equal(done.status,'completed');assert.equal(f.reviews.length,1);
 });

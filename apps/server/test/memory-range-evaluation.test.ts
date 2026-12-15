@@ -379,18 +379,32 @@ for(const disposition of ['no_candidates','needs_context','needs_owner_input'] a
  await node.memoryPipeline.run(done.id);await node.memoryPipeline.retry(done.id);assert.equal(calls.length,before,'completed and owner/context waiting work stays dormant');assert.deepEqual(node.memoryPipeline.get(done.id).memoryIds,ids);
 });
 
-test('missing target coverage fails without completing through a subset response or multiplying outer retries',async t=>{
- const f=await fixture(t,['Generated first independent input.','Generated second independent input.']);
- f.setGenerate(async input=>{const draft=result(input),value=JSON.parse(draft.answer);value.coverage.pop();return {...draft,answer:JSON.stringify(value)};});
- const failed=await f.pipeline.run(f.create().id);
- assert.notEqual(failed.status,'completed');assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
- assert.equal(f.extracts.length,1,'normal validation exhaustion does not trigger a redundant outer retry loop');
- assert.ok(failed.batches.every(batch=>!batch.supersededBy),'invalid accounting cannot silently turn into successful smaller semantic scopes');
+test('sparse coverage derives omitted targets automatically and accepts short target anchors (T01, T02) while stripping legacy host keys',async t=>{
+ const firstQuote='Generated first independent input.';
+ const f=await fixture(t,[firstQuote,'Generated second independent input.','Generated third independent input.']);
+ f.setGenerate(async input=>{
+  const members=work(input).members;
+  assert.deepEqual(members.map(member=>member.anchor),['T01','T02','T03']);
+  const draft=result(input,[{member:members[0],quote:firstQuote}]);
+  // Omit coverage completely and include legacy capacity key: T01 derives checked, T02 & T03 derive no_candidates.
+  return {...draft,answer:JSON.stringify({memories:JSON.parse(draft.answer).memories,capacity:{saturated:false}})};
+ });
+ f.setReview(async(input,draft)=>{
+  // Reviewer emits only a partial coverage entry using short anchor T02; T01 and T03 still derive automatically.
+  const value=JSON.parse(draft.answer);
+  return {...draft,runId:randomUUID(),answer:JSON.stringify({memories:value.memories,coverage:[{key:'T02',state:'no_candidates'}]})};
+ });
+ const done=await f.pipeline.run(f.create().id);
+ assert.equal(done.status,'completed');
+ assert.equal(done.memoryIds.length,1);
+ assert.deepEqual(done.batches[0].coverage?.map(member=>member.state),['checked','no_candidates','no_candidates']);
+ assert.deepEqual(done.batches[0].coverage?.[0].memoryIds,[done.memoryIds[0]]);
+ assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,3);
 });
 
-for(const malformed of ['incomplete-without-reason','legacy-capacity-envelope'])test(`new work rejects ${malformed} without completing its supplied range`,async t=>{
+test('new work rejects incomplete-without-reason without completing its supplied range',async t=>{
  const f=await fixture(t,['Generated fully supplied source.']);
- f.setGenerate(async input=>{const draft=result(input),value=JSON.parse(draft.answer);if(malformed==='incomplete-without-reason')value.coverage[0].state='incomplete';else value.capacity={saturated:false};return {...draft,answer:JSON.stringify(value)};});
+ f.setGenerate(async input=>{const draft=result(input),value=JSON.parse(draft.answer);value.coverage=[{key:'T01',state:'incomplete'}];return {...draft,answer:JSON.stringify(value)};});
  const failed=await f.pipeline.run(f.create().id);assert.notEqual(failed.status,'completed');assert.equal(f.extracts.length,1);assert.equal(f.reviews.length,0);
  assert.ok(failed.batches.every(batch=>!batch.supersededBy));assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
