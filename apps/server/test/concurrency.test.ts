@@ -1,7 +1,7 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {ConcurrencyGate,LaneConcurrencyGate} from '../src/concurrency.js';
+import {ConcurrencyGate,LaneConcurrencyGate,ProviderConcurrencyGates} from '../src/concurrency.js';
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 test('capacity updates admit FIFO waiters, cancellation releases queue and lowering never interrupts active work',async()=>{
  const gate=new ConcurrencyGate(1),started:number[]=[],release:(()=>void)[]=[];
@@ -80,4 +80,44 @@ test('LaneConcurrencyGate preempts background waiters at limit=1 and wakes backg
  assert.deepEqual(started,['bg1','ask1','bg2']);
  release.bg2();await bg2;
  gate.close();
+});
+
+test('ProviderConcurrencyGates isolates distinct providers while prioritizing interactive lane per provider',async()=>{
+ const gates=new ProviderConcurrencyGates(2,1),started:string[]=[],release:Record<string,()=>void>={};
+ const work=(name:string,lane:'interactive'|'background',scope?:string)=>gates.run(async()=>{
+  started.push(name);await new Promise<void>(r=>{release[name]=r;});return name;
+ },undefined,name,lane,scope);
+
+ // Fill Provider A background capacity (2/2) with one queued waiter.
+ const aBg1=work('a-bg1','background','provider:a');
+ const aBg2=work('a-bg2','background','provider:a');
+ const aBg3=work('a-bg3','background','provider:a');
+ await tick();
+ assert.deepEqual(started,['a-bg1','a-bg2']);
+
+ // Provider B runs immediately without being blocked by Provider A's saturated background queue.
+ const bBg1=work('b-bg1','background','provider:b');
+ await tick();
+ assert.deepEqual(started,['a-bg1','a-bg2','b-bg1']);
+
+ // Provider A interactive chat ALSO runs immediately via dedicated interactive headroom (1) and blocks aBg3 while waiting.
+ const aAsk1=work('a-ask1','interactive','provider:a');
+ const aAsk2=work('a-ask2','interactive','provider:a');
+ await tick();
+ assert.deepEqual(started,['a-bg1','a-bg2','b-bg1','a-ask1']);
+
+ // Releasing aBg1 does NOT admit aBg3 while aAsk2 is queued on Provider A.
+ release['a-bg1']();await aBg1;await tick();
+ assert.deepEqual(started,['a-bg1','a-bg2','b-bg1','a-ask1']);
+
+ // Releasing aAsk1 admits aAsk2 AND unblocks aBg3 once interactive queue drains.
+ release['a-ask1']();await aAsk1;await tick();
+ assert.deepEqual(started,['a-bg1','a-bg2','b-bg1','a-ask1','a-ask2','a-bg3']);
+
+ for(const key of ['a-bg2','b-bg1','a-ask2','a-bg3'])release[key]();
+ await Promise.all([aBg2,bBg1,aAsk2,aBg3]);
+ await tick();
+ assert.equal(gates.snapshot().active,0);
+ assert.equal(gates.snapshot().providers,0);
+ gates.close();
 });

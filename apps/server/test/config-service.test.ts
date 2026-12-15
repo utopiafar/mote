@@ -249,7 +249,7 @@ test('real profile CLI changes reload cleanly and allow subsequent runtime API s
   assert.equal(service.revision, 1);
   assert.equal((service.saved('server') as { publicUrl: string }).publicUrl, 'https://synthetic-node.example.invalid');
   assert.equal(service.current(serverConfigDomain).publicUrl, '');
-  await service.update('execution', { agentConcurrency: 4 }, 1); assert.equal(service.revision, 2);
+  await service.update('execution', { llmConcurrency: 5 }, 1); assert.equal(service.revision, 2);
 });
 test('complete domain replacements preserve intentional object deletions, including credentials', async t => {
   const { service } = await fixture(t);

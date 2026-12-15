@@ -6,7 +6,6 @@ import type {ServerDiagnostics} from './diagnostics.js';
 import type {AgentRuntimeRegistry} from './agent-runtime-registry.js';
 import type {AdmittedUsageMeter} from './assembly/processing.js';
 import type {BackgroundModelAuthorization,ModelConnection} from './background-model-authorization.js';
-import type {ConcurrencyGate} from './concurrency.js';
 import {requestLocale} from './i18n.js';
 import {prepareImportInput} from './import-runtime.js';
 import type {ImportPreparation,ImportPreparationResult} from './imports.js';
@@ -29,7 +28,6 @@ export interface AgentImportHostDependencies {
   readonly codex:AgentOptions['codex'];
   readonly cliRuntimeHost?:Pick<PluginCliRuntimeHost,'resolve'>;
   readonly admittedUsage:AdmittedUsageMeter;
-  readonly agentGate:Pick<ConcurrencyGate,'run'>;
   readonly modelOperation:Pick<AsyncLocalStorage<string>,'run'>;
   readonly providerAdmission:Pick<ProviderAdmission,'run'>;
   readonly observeImport?:(workspace:string,event:unknown)=>void;
@@ -84,9 +82,8 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
         onOpenCodeUsage:(usage,runId)=>dependencies.diagnostics?.record('agent.opencode_request_usage',{...usage,runId,operationId,operation:'import'})};
       const runImport=()=>dependencies.providerAdmission.run(settings,()=>runtime!.prepare({...request,language:requestLocale.getStore()??'zh-CN'},
         dependencies.observeImport?event=>dependencies.observeImport!(input.workspace,event):undefined,usage=>meter.update(usage)));
-      const result=await meter.run(()=>dependencies.agentGate.run(()=>dependencies.modelOperation.run(operationId,
-        ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()),
-      effectiveSignal,input.operationId));
+      const result=await meter.run(()=>dependencies.modelOperation.run(operationId,
+        ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.
       effectiveSignal?.throwIfAborted();lease();meter.completed();

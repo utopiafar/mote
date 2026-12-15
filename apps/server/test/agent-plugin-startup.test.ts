@@ -26,11 +26,11 @@ const manual=process.env.MOTE_TEST_AGENT_STARTUP_JOURNEY==='1';
 const settings:ModelSettings={provider:'custom',protocol:'deepseek',model:'generated-startup-model',baseUrl:'http://127.0.0.1:1',apiKey:'generated-local-only-key',headers:{},extraBody:{},reasoningEffort:'auto',maxTokens:4096,modelRequestTimeoutMs:10000,agentTimeoutMs:20000,allowUnauthenticatedLocal:false};
 const identity={kind:'profile' as const,id:'generated-profile'};
 const reader:ContextReader={search:async()=>[],timeline:async()=>({items:[],nextCursor:null,totalCount:0}),evidence:async()=>[],activity:async()=>({captures:0}),devices:async()=>[]};
-function unitHost(factory:NonNullable<AgentRuntimeRegistryDependencies['createModelAgent']>,gate=new ConcurrencyGate(1)){
+function unitHost(factory:NonNullable<AgentRuntimeRegistryDependencies['createModelAgent']>,gate?:ConcurrencyGate){
   const host=new AgentRuntimeRegistry({codex:undefined,createModelAgent:factory,
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
-    runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
-    agentGate:gate,interactiveGate:gate,modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
+    runModelFor:()=>gate?(task,signal)=>gate.run(task,signal):async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
+    modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},
   });
   return host;
@@ -73,10 +73,10 @@ test('host shutdown cancels queued runtime work without waiting for an unrelated
   const gate=new ConcurrencyGate(1);let release!:()=>void,entered!:()=>void,calls=0;
   const occupied=new Promise<void>(done=>{entered=done;});
   const unrelated=gate.run(()=>{entered();return new Promise<void>(done=>{release=done;});});await occupied;
-  const host=unitHost(async()=>({configured:true,query:async()=>{calls++;throw Error('Unreachable');},close:async()=>{}}),gate);
-  const adapter=await host.factory(settings,reader,undefined,identity);
   let queued!:()=>void;const started=new Promise<void>(done=>{queued=done;});
-  const query=adapter.query({question:'Generated queued query',onProgress:()=>queued()}),rejected=assert.rejects(query,{statusCode:503});
+  const host=unitHost(async(_settings,_reader,hooks)=>({configured:true,query:async input=>{queued();return hooks!.runModel!(async()=>{calls++;throw Error('Unreachable');},input.signal);},close:async()=>{}}),gate);
+  const adapter=await host.factory(settings,reader,undefined,identity);
+  const query=adapter.query({question:'Generated queued query'}),rejected=assert.rejects(query);
   try{await started;assert.equal(gate.snapshot().waiting,1);await host.close();await rejected;assert.equal(calls,0);}
   finally{release();await unrelated;gate.close();}
 });

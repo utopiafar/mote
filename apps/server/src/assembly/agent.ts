@@ -6,7 +6,7 @@ import type {QueryAgent} from '../query-agent.js';
 import {DEPLOYMENT_MODEL_PROFILE_ID} from '@mote/shared/models';
 import {modelsConfigDomain,type ConfigurationBootstrap} from '../config.js';
 import type {ConfigService} from '../config-service.js';
-import type {ConcurrencyGate} from '../concurrency.js';
+import type {ProviderConcurrencyGates} from '../concurrency.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import type {ExecutionSettings} from '../execution-settings.js';
@@ -23,7 +23,7 @@ import type {AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.j
 import {createAgentRuntimeServices} from '../plugins/agent-runtime.js';
 import type {PluginCliRuntimeHost} from '../plugins/cli-runtime-host.js';
 
-export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDependencies,'codex'|'archiveImagesEnabled'|'retainSnapshot'|'releaseSnapshot'|'agentStarted'|'recordTiming'|'agentGate'|'interactiveGate'> {
+export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDependencies,'codex'|'archiveImagesEnabled'|'retainSnapshot'|'releaseSnapshot'|'agentStarted'|'recordTiming'> {
   readonly bootstrap:ConfigurationBootstrap;
   readonly resources:ServerResources;
   readonly diagnostics:ServerDiagnostics;
@@ -31,10 +31,7 @@ export interface AgentAssemblyDependencies extends Omit<AgentRuntimeRegistryDepe
   readonly configurationPlatform:Pick<ConfigurationPlatform,'bindModels'|'modelSettings'>;
   readonly configService:ConfigService;
   readonly runtimeSettings:ExecutionSettings;
-  readonly agentGate:ConcurrencyGate;
-  readonly llmGate:ConcurrencyGate;
-  readonly interactiveGate:ConcurrencyGate;
-  readonly interactiveModelGate:ConcurrencyGate;
+  readonly llmGate:ProviderConcurrencyGates;
   readonly providerAdmission:ProviderAdmission;
   readonly insightSettings:()=>LifecycleSettings['insights'];
   readonly maintenanceSnapshot:()=>ReturnType<MaintenanceWorker['snapshot']>|null;
@@ -52,7 +49,7 @@ export async function assembleAgent(dependencies:AgentAssemblyDependencies){
   const {bootstrap,resources,diagnostics}=dependencies;
   const services=createAgentRuntimeServices({
     bootstrap,diagnostics,
-    agentGate:dependencies.agentGate,llmGate:dependencies.llmGate,interactiveGate:dependencies.interactiveGate,interactiveModelGate:dependencies.interactiveModelGate,
+    llmGate:dependencies.llmGate,
     onCloseError:()=>diagnostics.record('agent.failed',{category:'internal'},'error'),
     registry:{
       agentContext:dependencies.agentContext,createModelAgent:dependencies.createModelAgent,cliRuntimeHost:dependencies.cliRuntimeHost,authorization:dependencies.authorization,admission:dependencies.admission,

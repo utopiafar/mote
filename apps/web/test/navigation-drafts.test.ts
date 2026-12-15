@@ -21,7 +21,7 @@ async function setup(t:any){
 }
 
 test('restoring runtime fields to the saved value clears the navigation warning',async t=>{
- const {dom,root}=await setup(t),baseline={interactiveConcurrency:2,agentConcurrency:8,llmConcurrency:4,memoryConcurrency:3};
+ const {dom,root}=await setup(t),baseline={interactiveConcurrency:2,llmConcurrency:4,memoryConcurrency:16};
  const writes:any[]=[];const api={request:async(_path:string,init:any)=>{if(init?.method==='PUT'){writes.push(JSON.parse(init.body));return {...JSON.parse(init.body),queues:{generated:true}};}return {...baseline,queues:{generated:true}};}} as Api;
  await act(async()=>root.render(React.createElement(RuntimeSettings,{api,kind:'execution'})));
  let prompts=0;dom.window.confirm=()=>{prompts++;return false;};

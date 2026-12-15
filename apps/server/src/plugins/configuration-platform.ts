@@ -4,7 +4,7 @@ import type {ModelFeature} from '@mote/shared/models';
 import type {z} from 'zod';
 import {ConfigService,ConfigServiceError,type ConfigDomainReference,type ConfigDomainRegistration,type ConfigServiceOptions,type ConfigUpdatePaths} from '../config-service.js';
 import {registerBuiltinDomains,serverConfigDomain,executionConfigDomain,diagnosticsConfigDomain,validateResolvedConfigDocument} from '../config.js';
-import {ExecutionSettings,executionSettingsSchema,diagnosticsSettingsSchema,type ExecutionSettingsValue,type DiagnosticsSettingsValue} from '../execution-settings.js';
+import {ExecutionSettings,executionSettingsObjectSchema,executionSettingsPartialSchema,diagnosticsSettingsSchema,type ExecutionSettingsValue,type DiagnosticsSettingsValue} from '../execution-settings.js';
 import {ModelSettingsStore,ModelSettingsError,type ModelSettingsStoreOptions} from '../model-settings.js';
 import type {ConfigurationDomain} from './central-contracts.js';
 
@@ -64,7 +64,7 @@ export function createConfigurationPlatform(options:ConfigurationPlatformOptions
       },
     });
   };
-  const execution=domain(executionConfigDomain,value=>executionSettingsSchema.strip().parse(value),value=>executionSettingsSchema.partial().parse(value));
+  const execution=domain(executionConfigDomain,value=>executionSettingsObjectSchema.strip().parse(value),value=>executionSettingsPartialSchema.parse(value));
   const diagnostics=domain(diagnosticsConfigDomain,value=>diagnosticsSettingsSchema.strip().parse(value),value=>diagnosticsSettingsSchema.partial().parse(value));
   // Builtin domains contain a few additional deployment fields. These public ports deliberately project only their schema.
   const runtimeSettings=new ExecutionSettings({execution,diagnostics});

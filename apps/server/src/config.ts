@@ -161,7 +161,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(serverConfigDomain.id, serverConfigDomain.schema, true, [{ path: 'token', sensitive: true }, { path: 'hostConfigFile', effect: 'restart' }, { path: 'legacySynchronousQuery', effect: 'restart' }]),
     definition(storageConfigDomain.id, storageConfigDomain.schema, true, [{ path: 'dataDir', effect: 'migration' }]),
     definition(executionConfigDomain.id, executionConfigDomain.schema, false, [
-      { path: 'interactiveConcurrency', effect: 'next-admission' }, { path: 'agentConcurrency', effect: 'next-admission' }, { path: 'llmConcurrency', effect: 'next-admission' }, { path: 'memoryConcurrency', effect: 'next-admission' }, { path: 'insightIntervalHours', effect: 'restart' },
+      { path: 'interactiveConcurrency', effect: 'next-admission' }, { path: 'llmConcurrency', effect: 'next-admission' }, { path: 'memoryConcurrency', effect: 'next-admission' }, { path: 'insightIntervalHours', effect: 'restart' },
     ]),
     definition(diagnosticsConfigDomain.id, diagnosticsConfigDomain.schema, false, [
       { path: 'enabled', effect: 'immediate' }, { path: 'debug', effect: 'immediate' }, { path: 'traceEnabled', effect: 'immediate' }, {path:'traceExpiresAt',effect:'immediate'}, { path: 'level', effect: 'immediate' },

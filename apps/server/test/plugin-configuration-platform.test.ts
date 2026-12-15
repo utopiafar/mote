@@ -9,7 +9,7 @@ import {z} from 'zod';
 import {PluginHost} from '@mote/plugin-host';
 import {createConfigurationPlatform} from '../src/plugins/configuration-platform.js';
 import {defaultModelSettings} from '../src/model-settings.js';
-import {ExecutionSettings,executionSettingsSchema} from '../src/execution-settings.js';
+import {ExecutionSettings,executionSettingsObjectSchema,executionSettingsSchema} from '../src/execution-settings.js';
 import {ConfigService} from '../src/config-service.js';
 import {registerBuiltinDomains,executionConfigDomain,pluginsConfigDomain,serverConfigDomain} from '../src/config.js';
 import {ReloadableAgent} from '../src/agent-runtime-registry.js';
@@ -34,16 +34,16 @@ test('real ExecutionSettings consumes detached domain values, saves once and res
   const {platform,path}=await fixture(t),events:unknown[]=[];
   platform.execution.subscribe(value=>events.push(JSON.parse(JSON.stringify(value))));
   const settings=new ExecutionSettings({execution:platform.execution,diagnostics:platform.diagnostics});
-  const saved=await settings.saveExecution({revision:0,interactiveConcurrency:1,agentConcurrency:5,llmConcurrency:2,memoryConcurrency:2});
-  assert.equal(saved.agentConcurrency,5);assert.equal(saved.revision,1);assert.equal(events.length,1);
+  const saved=await settings.saveExecution({revision:0,interactiveConcurrency:1,agentConcurrency:5,llmConcurrency:5,memoryConcurrency:2});
+  assert.equal(saved.llmConcurrency,5);assert.equal('agentConcurrency' in saved,false);assert.equal(saved.revision,1);assert.equal(events.length,1);
   assert.deepEqual(events[0],{revision:1,value:settings.execution()});
-  const copy=platform.execution.snapshot();copy.value.agentConcurrency=64;
-  assert.equal(settings.execution().agentConcurrency,5);
+  const copy=platform.execution.snapshot();copy.value.llmConcurrency=64;
+  assert.equal(settings.execution().llmConcurrency,5);
   await platform.configService.reload();
   await platform.configService.update('diagnostics',{debug:true},1);
   assert.equal(events.length,1,'unrelated domains and no-op reloads do not publish execution changes');
   await platform.close();const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());
-  await restarted.prepare();assert.equal(restarted.runtimeSettings.execution().agentConcurrency,5);assert.equal(restarted.execution.snapshot().revision,2);
+  await restarted.prepare();assert.equal(restarted.runtimeSettings.execution().llmConcurrency,5);assert.equal(restarted.execution.snapshot().revision,2);
   assert.equal((await stat(path)).mode&0o777,0o600);
 });
 
@@ -76,17 +76,17 @@ test('close removes callbacks before held accepted configuration work drains and
   const service=platform.configService;
   service.setHandler(executionConfigDomain,async()=>{entered.release();await finish.promise;return {apply(){}};});
   platform.execution.subscribe(value=>events.push(value));
-  const pending=platform.execution.update({agentConcurrency:6},0);
+  const pending=platform.execution.update({llmConcurrency:6},0);
   // Observe rejection immediately so node:test does not mistake the controlled close fence for an unhandled rejection.
   const rejected=assert.rejects(pending,{code:'config_unavailable'});
   await entered.promise;const closing=platform.close();
   assert.throws(()=>platform.execution.snapshot(),{code:'config_unavailable'});
   assert.throws(()=>platform.execution.subscribe(()=>{}),{code:'config_unavailable'});
   finish.release();await closing;await rejected;assert.deepEqual(events,[]);
-  assert.equal(parse(await readFile(path,'utf8')).execution.agentConcurrency,6,'accepted file transaction drains before shutdown completes');
+  assert.equal(parse(await readFile(path,'utf8')).execution.llmConcurrency,6,'accepted file transaction drains before shutdown completes');
   await service.reload().then(()=>assert.fail('closed service accepted reload'),error=>assert.equal(error.code,'config_unavailable'));
   const restarted=createConfigurationPlatform({path});t.after(()=>restarted.close());await restarted.prepare();
-  assert.equal(restarted.runtimeSettings.execution().agentConcurrency,6);
+  assert.equal(restarted.runtimeSettings.execution().llmConcurrency,6);
 });
 
 test('declared plugin domains validate values, reject unknown schemas and publish only their own changes',async t=>{
@@ -251,7 +251,7 @@ test('effective hot and restart-only inputs satisfy cross-field invariants befor
 
 test('quiescence cancels in-flight startup reconcile and fences further start admissions',async t=>{
   const {platform,path}=await fixture(t),entered=barrier(),finish=barrier();
-  await edit(path,document=>{document.execution.agentConcurrency=6;});
+  await edit(path,document=>{document.execution.llmConcurrency=6;});
   platform.configService.setHandler(executionConfigDomain,async()=>{entered.release();await finish.promise;return {apply(){}};});
   let starting:Promise<{ok:boolean;error:any}>|undefined,quiescing:Promise<void>|undefined;
   try{
@@ -300,8 +300,8 @@ test('adopted initialized service supplies early execution settings, late AGENT 
   const platform=createConfigurationPlatform({path:join(directory,'unused.yaml'),initialDocument:seed()},{configService:service}),agent=new ReloadableAgent();
   t.after(async()=>{await platform.close();if(!closes)await service.close();await agent.close();await rm(directory,{recursive:true,force:true});});
   await platform.prepare();await platform.prepare();assert.equal(platform.configService,service);assert.equal(platform.configService.path,path);
-  const settings=platform.runtimeSettings;await settings.saveExecution({...settings.execution(),agentConcurrency:3,revision:service.revision});
-  assert.equal(service.current(executionConfigDomain).agentConcurrency,3);
+  const settings=platform.runtimeSettings;await settings.saveExecution({...settings.execution(),llmConcurrency:3,revision:service.revision});
+  assert.equal(service.current(executionConfigDomain).llmConcurrency,3);
   assert.throws(()=>platform.modelSettings,{code:'model_settings_unavailable'});assert.throws(()=>platform.selection.select('chat'),{code:'model_settings_unavailable'});
   let activeModel='';
   await platform.bindModels({...modelDependencies(),codex:{home:directory},prepare:async(settings,profiles,defaultProfileId)=>{
@@ -311,10 +311,10 @@ test('adopted initialized service supplies early execution settings, late AGENT 
   const models=platform.modelSettings;assert.equal(agent.configured,true);assert.equal(activeModel,'generated-model');assert.equal(platform.selection.select('chat').revision,service.revision);
   await models.update({revision:service.revision,settings:{...models.current(),model:'late-model'}});assert.equal(activeModel,'late-model');
   assert.throws(()=>platform.bindModels(modelDependencies()),{code:'config_conflict'});
-  let applied=settings.execution().agentConcurrency;service.setHandler(executionConfigDomain,(next,previous)=>({apply(){},publish(){applied=next.agentConcurrency;},rollback(){applied=previous.agentConcurrency;}}));
-  const changed=barrier();platform.execution.subscribe(next=>{if(next.value.agentConcurrency===4)changed.release();});
-  await platform.start();await edit(path,document=>{document.execution.agentConcurrency=4;});await service.reload();await changed.promise;
-  assert.equal(applied,4);assert.equal(settings.execution().agentConcurrency,4);assert.equal(platform.configService,service);
+  let applied=settings.execution().llmConcurrency;service.setHandler(executionConfigDomain,(next,previous)=>({apply(){},publish(){applied=next.llmConcurrency;},rollback(){applied=previous.llmConcurrency;}}));
+  const changed=barrier();platform.execution.subscribe(next=>{if(next.value.llmConcurrency===5)changed.release();});
+  await platform.start();await edit(path,document=>{document.execution.llmConcurrency=5;});await service.reload();await changed.promise;
+  assert.equal(applied,5);assert.equal(settings.execution().llmConcurrency,5);assert.equal(platform.configService,service);
   const lastSettings=models.current(),lastRevision=service.revision;
   await Promise.all([platform.close(),platform.close()]);assert.equal(closes,1);
   await assert.rejects(service.reload(),{code:'config_unavailable'});await assert.rejects(models.update({revision:lastRevision,settings:lastSettings}),{code:'model_settings_unavailable'});
@@ -343,25 +343,25 @@ test('platform quiesce fences raw and model writes and publishes accepted settin
   t.after(async()=>{await platform.close();await execution.close();authority.close();await vault.close();store.close();await rm(directory,{recursive:true,force:true});});
   await execution.prepare();execution.start();await platform.bindModels(modelDependencies());
   const service=platform.configService,models=platform.modelSettings,oldModels=models.current(),entered=barrier(),finish=barrier(),events:string[]=[];
-  const gate=execution.assembly.agentGate;
+  const gate=execution.assembly.llmGate;
   service.setHandler(executionConfigDomain,async(next,previous)=>{
     entered.release();await finish.promise;
-    return {apply(){},publish(){execution.refreshSettings(executionSettingsSchema.strip().parse(next));assert.equal(gate.snapshot().limit,6);events.push('published');},rollback(){execution.refreshSettings(executionSettingsSchema.strip().parse(previous));}};
+    return {apply(){},publish(){execution.refreshSettings(executionSettingsObjectSchema.strip().parse(next));assert.equal(gate.snapshot().limit,6);events.push('published');},rollback(){execution.refreshSettings(executionSettingsObjectSchema.strip().parse(previous));}};
   });
-  const first=platform.execution.update({agentConcurrency:6},service.revision),observed=first.then(value=>({value}),error=>({error}));
+  const first=platform.execution.update({llmConcurrency:6},service.revision),observed=first.then(value=>({value}),error=>({error}));
   let stopping:Promise<void>|undefined,second:Promise<{error?:unknown;value?:unknown}>|undefined,closed=false;
   try{
     await entered.promise;
     stopping=Promise.resolve(platform.quiesce('shutdown')).then(async()=>{events.push('configuration_quiesced');await execution.close();events.push('execution_closed');closed=true;});
-    const raw=service.update('execution',{agentConcurrency:7},service.revision);let rawSettled:unknown;
+    const raw=service.update('execution',{llmConcurrency:7},service.revision);let rawSettled:unknown;
     second=raw.then(value=>{rawSettled={value};return {value};},error=>{rawSettled=error;return {error};});
     await setImmediate();assert.equal((rawSettled as {code?:string}|undefined)?.code,'config_unavailable','second raw write must reject without waiting behind the held transaction');
-    assert.equal(closed,false);assert.deepEqual(events,[]);assert.equal(platform.runtimeSettings.execution().agentConcurrency,gate.snapshot().limit);
+    assert.equal(closed,false);assert.deepEqual(events,[]);assert.equal(platform.runtimeSettings.execution().llmConcurrency,gate.snapshot().limit);
     await assert.rejects(models.update({revision:service.revision,settings:{...oldModels,model:'must-not-publish'}}),{code:'model_settings_unavailable'});
     assert.equal(platform.selection.select('chat').settings.model,'generated-model','reads survive quiescence');
     finish.release();await first;await stopping;
-    assert.deepEqual(events,['published','configuration_quiesced','execution_closed']);assert.equal(platform.execution.snapshot().value.agentConcurrency,6);
-    assert.equal(parse(await readFile(path,'utf8')).execution.agentConcurrency,6);
+    assert.deepEqual(events,['published','configuration_quiesced','execution_closed']);assert.equal(platform.execution.snapshot().value.llmConcurrency,6);
+    assert.equal(parse(await readFile(path,'utf8')).execution.llmConcurrency,6);
   }finally{finish.release();await observed;if(second)await second;if(stopping)await stopping;}
 });
 

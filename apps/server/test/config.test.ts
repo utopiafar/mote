@@ -107,11 +107,11 @@ test('profile diagnostic defaults preserve explicit opt-outs and survive unrelat
   const config = readEffective(file);
   const service = new ConfigService({ path: file });
   registerBuiltinDomains(service); t.after(() => service.close()); await service.initialize();
-  await service.update('execution', { agentConcurrency: 9 }, service.revision);
+  await service.update('execution', { llmConcurrency: 9 }, service.revision);
   assert.equal(service.current(diagnosticsConfigDomain).debug,false);
   assert.equal(Object.hasOwn(readConfigDocument(file).diagnostics as object, 'debug'), false);
   await service.update('diagnostics', { debug: false }, service.revision);
-  await service.update('execution', { agentConcurrency: 10 }, service.revision);
+  await service.update('execution', { llmConcurrency: 10 }, service.revision);
   assert.equal(readEffective(file).diagnostics.debug, false);
   assert.equal((readConfigDocument(file).diagnostics as { debug: boolean }).debug, false);
 });
@@ -165,7 +165,7 @@ for (const setting of [undefined, 2 * 1024 * 1024, 100 * 1024 * 1024]) {
       assert.equal(service.saved<{ maxBytes: number }>('diagnostics').maxBytes, capacity);
       assert.equal(service.current(diagnosticsConfigDomain).maxBytes, capacity);
     };
-    await service.update('execution', { agentConcurrency: 9 }, service.revision); assertProvenance();
+    await service.update('execution', { llmConcurrency: 9 }, service.revision); assertProvenance();
     await service.update('diagnostics', { debug: true }, service.revision); assertProvenance();
     const before = readFileSync(file, 'utf8'), revision = service.revision;
     await service.update('diagnostics', { debug: true }, revision);
@@ -185,12 +185,12 @@ for (const setting of [undefined, 2 * 1024 * 1024, 100 * 1024 * 1024]) {
 
 test('selected YAML ignores ordinary ambient environment variables and old environment files', t => {
   const { file, write, root } = fixture(t);
-  write({ server: { port: 48123 }, execution: { agentConcurrency: 6 }, models: { deployment: { model: 'file-model' } } });
+  write({ server: { port: 48123 }, execution: { llmConcurrency: 6, agentConcurrency: 8 }, models: { deployment: { model: 'file-model' } } });
   const old = join(root, 'mote.env'); writeFileSync(old, 'MOTE_PORT=49999\nMOTE_MODEL=old-file-model\n');
   const result = readConfig({ MOTE_CONFIG_FILE: file, MOTE_ENV_FILE: old, MOTE_PORT: '49998', MOTE_MODEL: 'ambient-model', MOTE_AGENT_CONCURRENCY: '64', MOTE_MODEL_API_KEY: 'synthetic-ambient-secret' });
   assert.equal(result.status, 0, result.stderr);
   const config = JSON.parse(result.stdout);
-  assert.equal(config.domains.server.port, 48123); assert.equal(config.domains.execution.agentConcurrency, 6); assert.equal(config.domains.models.deployment.model, 'file-model'); assert.equal(config.domains.models.deployment.apiKey, '');
+  assert.equal(config.domains.server.port, 48123); assert.equal(config.domains.execution.llmConcurrency, 6); assert.equal('agentConcurrency' in config.domains.execution, false); assert.equal(config.domains.models.deployment.model, 'file-model'); assert.equal(config.domains.models.deployment.apiKey, '');
   assert.equal(config.bootstrap.configFile, file); assert.equal(Object.hasOwn(config.bootstrap, 'envFile'), false);
 });
 
@@ -245,7 +245,7 @@ test('version, revision, strict fields, types and bounded values validate before
     { version: 2 }, { revision: -1 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
     { server: { port: 65536 } }, { server: { profile: '../prod' } }, { server: { privateTypo: 'synthetic-private' } },
     { diagnostics: { debug: 'synthetic-private' } }, { diagnostics: { level: 'verbose' } }, { diagnostics: { maxFiles: 1.5 } },
-    { execution: { agentConcurrency: 65 } }, { execution: { interactiveConcurrency: 0 } }, { storage: { maxExportBytes: 0 } },
+    { execution: { llmConcurrency: 65 } }, { execution: { interactiveConcurrency: 0 } }, { storage: { maxExportBytes: 0 } },
   ]) {
     write(patch); const result = readConfig({ MOTE_CONFIG_FILE: file }); assert.notEqual(result.status, 0, JSON.stringify(patch));
     assert.equal(existsSync(vault), false); assert.equal(result.stderr.includes('synthetic-private'), false);
@@ -390,10 +390,11 @@ test('registered metadata covers every default field with a real apply policy', 
     for (const key of Object.keys(domain.defaultValue as object)) assert.ok(domain.fields?.some(field => field.path === key || field.path.startsWith(key + '.')), `${id}.${key}`);
   }
   assert.equal(domains.find(value => value.id === 'storage')?.fields?.find(field => field.path === 'dataDir')?.effect, 'migration');
-  assert.equal(domains.find(value => value.id === 'execution')?.fields?.find(field => field.path === 'agentConcurrency')?.effect, 'next-admission');
+  assert.equal(domains.find(value => value.id === 'execution')?.fields?.find(field => field.path === 'llmConcurrency')?.effect, 'next-admission');
   assert.equal(domains.find(value => value.id === 'connectors')?.fields?.find(field => field.path === 'syncIntervalMs')?.effect, 'immediate');
   const saved = parseConfigDocument('version: 1\nrevision: 0\n');
-  assert.equal((resolveConfigDocument(saved).execution as { agentConcurrency: number }).agentConcurrency, 8);
+  assert.equal((resolveConfigDocument(saved).execution as { llmConcurrency: number }).llmConcurrency, 4);
+  assert.equal((resolveConfigDocument(saved).execution as { memoryConcurrency: number }).memoryConcurrency, 16);
   assert.throws(() => parseConfigDocument('version: 2\nrevision: 0\n'), ConfigError);
 });
 

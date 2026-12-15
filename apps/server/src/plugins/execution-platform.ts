@@ -4,7 +4,7 @@ import {ExecutionFailure,type ExecutionEngine,type ExecutionHandler,type Executi
 import type {ProviderAdmission} from '../provider-admission.js';
 import type {Operations} from '../operations.js';
 import {executionSettingsSchema,type ExecutionSettings} from '../execution-settings.js';
-import {ConcurrencyGate} from '../concurrency.js';
+import {ProviderConcurrencyGates} from '../concurrency.js';
 import type {ExecutionSubmission} from './central-contracts.js';
 import type {VaultExecutionFactories} from './vault-platform.js';
 import {admissionPort,executionPort,operationsPort,type AdmissionPort,type ExecutionModelAuthority,type ExecutionPort,type OperationsPort} from '../plugin-runtime-ports.js';
@@ -25,7 +25,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
   let executor:ExecutionEngine|undefined,providerAdmission:ProviderAdmission|undefined,operations:Operations|undefined;
   let executorPortValue:ExecutionPort|undefined,admissionPortValue:AdmissionPort|undefined,operationsPortValue:OperationsPort|undefined;
-  let gates:{agentGate:ConcurrencyGate;llmGate:ConcurrencyGate;interactiveGate:ConcurrencyGate;interactiveModelGate:ConcurrencyGate}|undefined;
+  let llmGate:ProviderConcurrencyGates|undefined;
   let closing:Promise<void>|undefined;
   const owners=new Map<string,{accepting:()=>boolean;dispose:()=>Promise<void>}>(),bindings=new Set<{quiesce:()=>void;close:()=>Promise<void>}>();
   const ready=()=>{if(!executor||phase==='stopped'||phase==='disposed')throw unavailable();};
@@ -34,8 +34,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
   /** The configuration owner's synchronous publish/rollback supplies its exact next/previous snapshot. */
   function refreshSettings(next:ReturnType<ExecutionSettings['execution']>=dependencies.settings.execution()){
     ready();const value=executionSettingsSchema.parse(next);
-    gates!.agentGate.configure(value.agentConcurrency);gates!.llmGate.configure(value.llmConcurrency);
-    gates!.interactiveGate.configure(value.interactiveConcurrency);gates!.interactiveModelGate.configure(value.interactiveConcurrency);
+    llmGate!.configure(value.llmConcurrency,value.interactiveConcurrency);
   }
   const submission=Object.freeze({
     enqueue(...args:Parameters<ExecutionEngine['enqueue']>){active();if(!owners.get(args[1])?.accepting())throw unavailable();return executor!.enqueue(...args);},
@@ -93,7 +92,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
     if(closing)return closing;quiesce();phase='stopped';
     // All local fences are revoked before awaiting any handler's drain.
     const tasks=[...bindings].map(binding=>binding.close());
-    if(gates)for(const gate of Object.values(gates))gate.close();
+    llmGate?.close();
     providerAdmission?.close();
     if(executor)tasks.push(executor.close());
     closing=Promise.allSettled(tasks).then(results=>{phase='disposed';const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);if(errors.length)throw new AggregateError(errors,'Execution platform disposal failed');});return closing;
@@ -107,7 +106,7 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
         const created=dependencies.vault.executionForAssembly({...(dependencies.clock?{clock:dependencies.clock}:{}),modelAuthority:dependencies.modelAuthorization});
         executor=created.executor;providerAdmission=created.providerAdmission;operations=created.operations;
         executorPortValue=executionPort(executor);admissionPortValue=admissionPort(providerAdmission);operationsPortValue=operationsPort(operations);
-        gates={agentGate:new ConcurrencyGate(value.agentConcurrency),llmGate:new ConcurrencyGate(value.llmConcurrency),interactiveGate:new ConcurrencyGate(value.interactiveConcurrency),interactiveModelGate:new ConcurrencyGate(value.interactiveConcurrency)};
+        llmGate=new ProviderConcurrencyGates(value.llmConcurrency,value.interactiveConcurrency);
         phase='prepared';
       }catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Execution preparation and cleanup failed',{cause:error});}throw error;}
     },
@@ -119,10 +118,10 @@ export function createExecutionPlatform(dependencies:ExecutionPlatformDependenci
     receipt(id:string){current();return {step:executor!.get(id),failure:executor!.failure(id)};},
     /** Public plugin/port consumers receive frozen closure facades, never the
      * engine, Store, gates or mutable controls. */
-    get assembly(){ready();if(!executorPortValue||!admissionPortValue||!operationsPortValue)throw unavailable();return Object.freeze({executor:executorPortValue,providerAdmission:admissionPortValue,operations:operationsPortValue,...gates!});},
+    get assembly(){ready();if(!executorPortValue||!admissionPortValue||!operationsPortValue||!llmGate)throw unavailable();return Object.freeze({executor:executorPortValue,providerAdmission:admissionPortValue,operations:operationsPortValue,llmGate});},
     /** Trusted host assembly only. The real engine remains closure-owned by
      * this host plugin; it is never a plugin service, port or native capability. */
-    trusted(){ready();return Object.freeze({executor:executor!,providerAdmission:providerAdmission!,operations:operations!,...gates!});},
+    trusted(){ready();return Object.freeze({executor:executor!,providerAdmission:providerAdmission!,operations:operations!,llmGate:llmGate!});},
   });
 }
 export type ExecutionPlatform=ReturnType<typeof createExecutionPlatform>;
