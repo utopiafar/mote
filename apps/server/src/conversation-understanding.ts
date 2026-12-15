@@ -9,6 +9,7 @@ import type {MaterialReadPage} from './materials.js';
 import {materialRequirementsSchema} from './material-readiness.js';
 import type {ModelConfiguration} from './model-configuration.js';
 import type {UsageLedger} from './usage.js';
+import {ARTIFACT_OUTPUT_TEXT_MAX_CHARS} from './evidence-archive.js';
 import {StoreError} from './evidence-store.js';
 import {languagePreference} from '@mote/shared/i18n';
 import {memoryRangeEvaluationCoverageSchema,readMemoryWorkCoverage,type MemoryWorkMember} from './memory-work-contract.js';
@@ -17,7 +18,7 @@ import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {actionCueSchema,conversationClaimContext,parseSemanticProducts,semanticEventObject,semanticProductsObject,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
 import {failureContext,retainErrorIdentity,retainFailureContext,type FailureContext} from './execution-failures.js';
-import {validationLocation,validationProblem,withAuthorityKeyGuard} from './memory-validation.js';
+import {candidateSchemaRules,validationLocation,validationProblem,withAuthorityKeyGuard} from './memory-validation.js';
 
 export type ConversationEvidenceScope={records:CaptureRecord[];ranges:EvidenceRange[]};
 export type ConversationValidationFailureEvent={
@@ -79,6 +80,9 @@ function conversationSchemaCorrection(error:z.ZodError):{feedback:string;memoryR
   const itemPath=validationLocation(workClaimIssue.path.slice(0,4));
   const isRef=workClaimIssue.path[2]==='artifactRefs';
   details.push(itemPath+' must be a claim object {statement, actor, status, basis, uncertainty, evidence:[{id, quote}]'+(isRef?', ref':'')+'}, never a plain string or null.');
+ }
+ if(error.issues.some(issue=>validationProblem(issue)==='invalid_datetime')){
+  details.push(candidateSchemaRules.invalid_datetime);
  }
  return {feedback:details.join('; ')};
 }
@@ -321,8 +325,19 @@ export function validateConversationClaims(output:Pick<ReturnType<typeof parseSe
  }
 }
 
-/** Derived prose is searchable navigation. UUIDs still point to original messages. */
-function conversationProductText(output:ReturnType<typeof parseSemanticProducts>){
+function truncateUtf16(text:string,maxChars:number){
+ if(text.length<=maxChars)return text;
+ if(maxChars<=1)return '…'.slice(0,maxChars);
+ let cut=maxChars-1;
+ // Never split a UTF-16 surrogate pair.
+ const code=text.charCodeAt(cut-1);
+ if(code>=0xd800&&code<=0xdbff)cut--;
+ return text.slice(0,cut)+'…';
+}
+
+/** Derived prose is searchable navigation. UUIDs still point to original messages.
+ * Bounded to the archive artifact text limit; complete structured products remain in metadata. */
+export function conversationProductText(output:Pick<ReturnType<typeof parseSemanticProducts>,'summary'|'workRecords'|'events'>,maxChars=ARTIFACT_OUTPUT_TEXT_MAX_CHARS){
  const describe=(claim:{statement:string;actor?:string;status?:string;basis?:string;sourceTime?:string|null;uncertainty:string;evidence:{id:string}[]},ref?:string)=>
   `- ${claim.statement}${ref?' · '+ref:''} (${claim.actor}; ${claim.status}; ${claim.basis}; ${claim.sourceTime??'source time unknown'})${claim.uncertainty?' · '+claim.uncertainty:''} ${[...new Set(claim.evidence.map(evidence=>'['+evidence.id+']'))].join(' ')}`;
  const lines=[output.summary];
@@ -333,7 +348,12 @@ function conversationProductText(output:ReturnType<typeof parseSemanticProducts>
   }
  }
  if(output.events.length)lines.push('\n## Events',...output.events.map(event=>describe(event)+(event.occurredAt?' · occurredAt: '+event.occurredAt:'')));
- return lines.join('\n');
+ const raw=lines.join('\n');
+ if(raw.length<=maxChars)return raw;
+ const budget=maxChars-2;
+ const lastNewline=budget>0?raw.lastIndexOf('\n',budget):-1;
+ if(lastNewline>=Math.floor(budget*0.6))return raw.slice(0,lastNewline)+'\n…';
+ return truncateUtf16(raw,maxChars);
 }
 
 /** One model interpretation feeds work/event consumers and independently reviewed Memory. */

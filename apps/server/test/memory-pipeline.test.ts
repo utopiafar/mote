@@ -870,3 +870,47 @@ test('wake() settles only dirty active jobs instead of scanning every queued job
  }
  await Promise.all(runs);
 });
+
+test('Memory reports invalid_datetime guidance and batches multi-candidate schema issues into one full repair pass',async t=>{
+  const {sources,memories}=fixture(t);
+  const {id}=await sources.upsert('generated',item('datetime-schema','Generated diary on 2026-03-15 with multiple items.'));
+  const base=result(id),candidate=JSON.parse(base.answer).memories[0];
+  const extract=(rows:Record<string,unknown>[])=>memories.extract(fixtureMemoryResult(memories,{...base,answer:JSON.stringify({memories:rows})}),'fixture');
+  const rejected=(rows:Record<string,unknown>[])=>{
+    try{extract(rows);}catch(error){assert.ok(error instanceof MemoryOutputValidationError);return error;}
+    assert.fail('Expected schema rejection');
+  };
+
+  // Single invalid_datetime reports specific problem + RFC 3339 guidance and scopes to candidate 0.
+  const single=rejected([{...candidate,validFrom:'2026-03-15'}]);
+  assert.equal(single.code,'schema');
+  assert.equal(single.details.problem,'invalid_datetime');
+  assert.equal(single.details.fieldPath,'memories[0].validFrom');
+  assert.equal(single.details.schemaIssues,undefined);
+  assert.match(single.feedback,/RFC 3339/);
+  assert.match(single.feedback,/omit validFrom\/validUntil/);
+  assert.equal(single.memoryRepair?.section,'memories');
+  assert.equal(single.memoryRepair?.index,0);
+
+  // Multiple schema issues on the SAME candidate stay scoped to that candidate while reporting every bad field.
+  const sameCandidate=rejected([{...candidate,validFrom:'2026-03-15',validUntil:'2026-04-01'}]);
+  assert.deepEqual(sameCandidate.details.schemaIssues,[
+    {fieldPath:'memories[0].validFrom',problem:'invalid_datetime',candidateIndex:0},
+    {fieldPath:'memories[0].validUntil',problem:'invalid_datetime',candidateIndex:0},
+  ]);
+  assert.equal(sameCandidate.memoryRepair?.section,'memories');
+  assert.equal(sameCandidate.memoryRepair?.index,0);
+  assert.ok(sameCandidate.feedback.includes('memories[0].validFrom (invalid_datetime)'));
+  assert.ok(sameCandidate.feedback.includes('memories[0].validUntil (invalid_datetime)'));
+
+  // Multiple candidates failing schema validation together disable single-candidate scoping so all are repaired in one turn.
+  const multiCandidate=rejected([
+    {...candidate,title:'Item 0',validFrom:'2026-03-15'},
+    {...candidate,title:'Item 1',validFrom:'2026-03-16'},
+    {...candidate,title:'Item 2',validFrom:'2026-03-17T08:00:00'},
+  ]);
+  assert.equal(multiCandidate.details.schemaIssues?.length,3);
+  assert.equal(multiCandidate.memoryRepair,undefined,'multi-candidate schema issues require a full-object repair');
+  for(let i=0;i<3;i++)assert.ok(multiCandidate.feedback.includes(`memories[${i}].validFrom (invalid_datetime)`));
+  assert.match(multiCandidate.feedback,/RFC 3339/);
+});

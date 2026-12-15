@@ -182,7 +182,7 @@ function fields(raw:unknown,event?:string):EventFields {
   if(value.validationPhase==='extract'||value.validationPhase==='review'||value.validationPhase==='followup'||value.validationPhase==='conversation')out.validationPhase=value.validationPhase;
   if(typeof value.fieldPath==='string'&&value.fieldPath.length<=200&&/^[a-zA-Z_][a-zA-Z0-9_.\[\]]*$/.test(value.fieldPath)){const path=value.fieldPath.replace(/\[(\d+)\]/g,'.$1').split('.').map(key=>/^\d+$/.test(key)?Number(key):key);if(validationLocation(path)===value.fieldPath)out.fieldPath=value.fieldPath;}
   if(typeof value.problem==='string'&&[
-    'invalid_uuid','invalid_pattern','missing_required_field','invalid_type','invalid_string','invalid_enum_value',
+    'invalid_uuid','invalid_datetime','invalid_pattern','missing_required_field','invalid_type','invalid_string','invalid_enum_value',
     'unrecognized_keys','too_big','too_small','custom',
     'invalid_union','invalid_union_discriminator','invalid_literal','invalid_date','invalid_json',
     'unsupported_source_time','unexpected_capacity','missing_citation','quote_mismatch','card_identity','activity_evidence','recording_evidence','commitment_evidence',
