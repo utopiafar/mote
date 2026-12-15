@@ -23,9 +23,16 @@ function flush(){
   child?.kill('SIGTERM');process.exitCode=1;
  }).finally(()=>{pending=undefined;if(buffered.length&&!logFailed)flush();});
 }
+function redactStderr(text) {
+  return text
+    .replace(/(\b(?:bearer)\s+)[^\s"',;}\]]+/gi, '$1[REDACTED]')
+    .replace(/(\b(?:api[_-]?key|access[_-]?token|owner[_-]?token|token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, '$1[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\b[a-f0-9]{32,}\b/gi, '[REDACTED_HEX]');
+}
 function safeWrite(line){
  if(logFailed)return;
- const value=JSON.parse(line),at=new Date().toISOString(),channel=value.event.endsWith('failed')||value.event==='process.exited'?'error':value.event==='process.output_suppressed'?'debug':'info';
+ const value=JSON.parse(line),at=new Date().toISOString(),channel=value.event.endsWith('failed')||value.event==='process.exited'||value.event==='process.stderr'?'error':value.event==='process.output_suppressed'?'debug':'info';
  if(channel==='debug'&&!loaded?.document.diagnostics?.debug)return;
  if(buffered.length>=1024){const index=buffered.findIndex(item=>item.channel==='debug');if(channel==='debug'||index<0){dropped++;return;}buffered.splice(index,1);dropped++;}
  buffered.push({channel,at,line:JSON.stringify({...value,seq:++seq,at,instanceId,level:channel,stage:'system'})+'\n'});flush();
@@ -44,9 +51,13 @@ function safeLine(line, stream, byteCount = Buffer.byteLength(line)) {
       if (candidate.tokenConfigured === true) event.tokenConfigured = true;
       if (categories.has(candidate.category)) event.category = candidate.category;
       if (candidate.category === 'configuration' && typeof candidate.field === 'string' && fields.has(candidate.field.split('.')[0])) event.field = candidate.field;
+      safeWrite(JSON.stringify(event) + '\n');
+      return;
     }
-  } catch { /* Arbitrary SDK/runtime output is never a diagnostic payload. */ }
-  // Only allowlisted/suppressed JSON enters this bounded buffer; raw output never does.
+  } catch { /* Non-JSON output falls through to stderr crash recording or stdout suppression. */ }
+  if (stream === 'stderr' && line) {
+    event = { event: 'process.stderr', stream: 'stderr', bytes: byteCount, message: redactStderr(line).slice(0, 4096) };
+  }
   safeWrite(JSON.stringify(event) + '\n');
 }
 for (const stream of ['stdout', 'stderr']) {
