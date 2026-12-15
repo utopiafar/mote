@@ -22,6 +22,7 @@ export function captureSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS captures_blob_hash ON captures(blob_hash) WHERE blob_hash IS NOT NULL;
  CREATE INDEX IF NOT EXISTS captures_observation_key ON captures(observation_key,captured_at,id);
  CREATE INDEX IF NOT EXISTS captures_state_series ON captures(id) WHERE json_extract(json,'$.stateSeries.samples') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS captures_privacy_excluded ON captures(id) WHERE json_extract(json,'$.privacy.excluded')=1;
  CREATE INDEX IF NOT EXISTS captures_device ON captures(device_id,captured_at DESC);
  CREATE INDEX IF NOT EXISTS captures_device_source_time ON captures(device_id,json_extract(json,'$.source'),captured_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS captures_app ON captures(json_extract(json,'$.appId'),captured_at DESC);

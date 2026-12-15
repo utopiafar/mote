@@ -186,10 +186,32 @@ export class AssistantCards {
     const info=checks.memoryIds.get(id);
     if(info?.present){hasMemory=true;if(!historical&&info.unpublished)return false;}
    }
+   const allowedMap=historical?checks.allowedDirectHistorical:checks.allowedDirectCurrent;
    if(hasMemory){
-    if(!this.reader.contextDependenciesAllowed(ids,undefined,historical))return false;
+    const cardMemoryIds:string[]=[],unknownMemories:string[]=[],unknownDirect:string[]=[];
+    for(const id of ids){
+     if(checks.memoryIds.get(id)?.present){
+      cardMemoryIds.push(id);
+      if(allowedMap.get(id)!==true)unknownMemories.push(id);
+     }else if(allowedMap.get(id)!==true){
+      unknownDirect.push(id);
+     }
+    }
+    if(unknownDirect.length){
+     if(this.reader.contextDependenciesAllowed(unknownDirect,undefined,historical)){
+      for(const id of unknownDirect)allowedMap.set(id,true);
+      if(unknownMemories.length){
+       if(!this.reader.contextDependenciesAllowed(unknownMemories,undefined,historical))return false;
+       for(const id of unknownMemories)allowedMap.set(id,true);
+      }
+     }else if(!this.reader.contextDependenciesAllowed([...unknownDirect,...cardMemoryIds],undefined,historical)){
+      return false;
+     }
+    }else if(unknownMemories.length){
+     if(!this.reader.contextDependenciesAllowed(unknownMemories,undefined,historical))return false;
+     for(const id of unknownMemories)allowedMap.set(id,true);
+    }
    }else{
-    const allowedMap=historical?checks.allowedDirectHistorical:checks.allowedDirectCurrent;
     const unknownAllowed:string[]=[];
     for(const id of ids){
      const cached=allowedMap.get(id);
@@ -488,7 +510,7 @@ export class AssistantCards {
  }
  /** Use the current publication's sequence so a new version is outside the
   * watermark of a page that only saw its predecessor. */
- ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,onSnoozedUntil}:{upToSeq?:number;includeStarted?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
+ ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,includeStartable=true,onSnoozedUntil}:{upToSeq?:number;includeStarted?:boolean;includeStartable?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
   return this.transaction(()=>{
    const db=this.store.db,items:IdeaCard[]=[];
@@ -522,7 +544,7 @@ export class AssistantCards {
      }
     }
     items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
-     body:visible.body.body,taskId,startable:!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence).taskScope!==null});
+     body:visible.body.body,taskId,startable:includeStartable&&!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence).taskScope!==null});
    }
    return items;
   });
@@ -673,6 +695,32 @@ export class AssistantCards {
   if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='insights'").get())
    insights=Number((this.store.db.prepare('SELECT coalesce(max(rowid),0) AS n FROM insights').get() as {n:number}).n);
   return `feed:${this.store.deletionRevision()}:${cards.seq}:${cards.revision}:${feedback}:${insights}`;
+ }
+ /** Fast domain-scoped cache key for pre-computation 304 ETag checks on GET /api/assistant-cards. */
+ feedCacheKey(query:FeedQuery,extra?:unknown):string{
+  const db=this.store.db;
+  const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
+  const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
+  const cards=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r,COALESCE(MAX(seq),0) AS s,COALESCE(MAX(updated_at),'') AS u,COALESCE(SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END),0) AS rd FROM assistant_cards").get() as {c:number;r:number;s:number;u:string;rd:number};
+  const feedback=db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(seq),0) AS s FROM assistant_card_feedback').get() as {c:number;s:number};
+  const insights=hasTable('insights')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM insights').get() as {c:number;r:number}:{c:0,r:0};
+  const sources=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
+  const sourceHeads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
+  const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
+  const contexts=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
+  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+  const materials=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
+  const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
+  const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};
+  const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
+  const settings=hasTable('settings')?db.prepare("SELECT key,value FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key").all() as {key:string;value:string}[]:[];
+  const timeZone=query.tz??query.scope.timeZone??'UTC';
+  const bounds=feedWindow(query.window,timeZone,this.now());
+  return sha256(canonicalRecipeJson({
+   schema,data,del:this.store.deletionRevision(),cards,feedback,insights,sources,sourceHeads,
+   memories,contexts,excluded,materials,files,accepted,revocations,settings,bounds,query,extra:extra??null,
+  }));
  }
  /** Discoveries are saved owner reports, not evidence-bearing cards. They are
   * projected into the same list shape and filtered only by the same time window

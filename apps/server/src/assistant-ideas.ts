@@ -54,12 +54,26 @@ export class AssistantIdeas{
   private readonly reader:EvidenceReader){
   this.records=new TaskRecords(store);
  }
- private dbVersionKey():string{
+ private domainVersionKey():string{
   const db=this.store.db;
+  const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  const hasIndex=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name));
   const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
   const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
-  const changes=Number((db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
-  return `${schema}:${data}:${changes}`;
+  const del=this.store.deletionRevision();
+  const cards=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r,COALESCE(MAX(seq),0) AS s,COALESCE(SUM(CASE WHEN accepted_task_id IS NOT NULL THEN 1 ELSE 0 END),0) AS a FROM assistant_cards").get() as {c:number;r:number;s:number;a:number};
+  const fb=db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(seq),0) AS s FROM assistant_card_feedback').get() as {c:number;s:number};
+  const questions=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u,COALESCE(SUM(json_extract(json,'$.revision')),0) AS r FROM owner_questions").get() as {c:number;u:string;r:number};
+  const sources=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
+  const sourceHeads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
+  const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
+  const contexts=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
+  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+  const qJobs=hasTable('memory_jobs')?db.prepare(`SELECT COUNT(*) AS c,COALESCE(GROUP_CONCAT(json_extract(j.json,'$.status')),'') AS s FROM memory_jobs j ${hasIndex('memory_jobs_scheduling')?'INDEXED BY memory_jobs_scheduling ':''}WHERE j.id IN (SELECT substr(json_extract(q.json,'$.operationId'),8) FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.operationId') LIKE 'memory:%')`).get() as {c:number;s:string}:{c:0,s:''};
+  const qMats=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(revision),'') AS m FROM material_heads WHERE id IN (SELECT json_extract(q.json,'$.materialId') FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.materialId') IS NOT NULL)").get() as {c:number;r:number;m:string}:{c:0,r:0,m:''};
+  const qReqs=hasTable('material_memory_requests')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(auto_authorized),0) AS a FROM material_memory_requests WHERE material_id IN (SELECT json_extract(q.json,'$.materialId') FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.materialId') IS NOT NULL)").get() as {c:number;a:number}:{c:0,a:0};
+  const settings=hasTable('settings')?db.prepare("SELECT key,value FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key").all() as {key:string;value:string}[]:[];
+  return JSON.stringify([schema,data,del,cards,fb,questions,sources,sourceHeads,memories,contexts,excluded,qJobs,qMats,qReqs,settings]);
  }
 
  private snapshot<T>(read:()=>T):T{
@@ -126,13 +140,13 @@ export class AssistantIdeas{
   }
  }
 
- private read(scope:QueryScope,now:number,includeStarted=false,onSnoozedUntil?:(at:number)=>void){
+ private read(scope:QueryScope,now:number,includeStarted=false,onSnoozedUntil?:(at:number)=>void,includeStartable=includeStarted){
   const mine:IdeaItem[]=[],yours:IdeaItem[]=[],started:StartedIdea[]=[];
   const canIgnoreAll=unfiltered(scope);
   const questionSeen={watermark:0,items:[] as Array<{id:string;revision:number}>,operationIds:new Set<string>()};
   const clarifications=[...this.questionIdeas(scope,questionSeen)];
   let watermark=0;
-  for(const card of this.cards.ideaCandidates(scope,now,{includeStarted,onSnoozedUntil})){
+  for(const card of this.cards.ideaCandidates(scope,now,{includeStarted,includeStartable,onSnoozedUntil})){
    if(card.taskId){
     const item=this.startedIdea(card,scope,questionSeen.operationIds);
     if(item)started.push(item);
@@ -163,16 +177,16 @@ export class AssistantIdeas{
  count():number{
   const db=this.store.db,now=Date.now();
   if(!db.isTransaction){
-   const key=this.dbVersionKey();
+   const key=this.domainVersionKey();
    if(this.countCache&&this.countCache.versionKey===key&&now<this.countCache.expiresAt)return this.countCache.count;
   }
   let nextSnooze=Infinity;
   const total=this.snapshot(()=>{
-   const {mine,yours}=this.read(all,now,false,at=>{if(at<nextSnooze)nextSnooze=at;});
+   const {mine,yours}=this.read(all,now,false,at=>{if(at<nextSnooze)nextSnooze=at;},false);
    return mine.length+yours.length;
   });
   if(!db.isTransaction){
-   this.countCache={versionKey:this.dbVersionKey(),count:total,expiresAt:Math.min(nextSnooze,now+30_000)};
+   this.countCache={versionKey:this.domainVersionKey(),count:total,expiresAt:Math.min(nextSnooze,now+30_000)};
   }
   return total;
  }
@@ -181,7 +195,7 @@ export class AssistantIdeas{
   return this.snapshot(()=>{
    const now=Date.now();
    let ignored=0;
-   for(const card of this.cards.ideaCandidates(all,now,{upToSeq})){
+   for(const card of this.cards.ideaCandidates(all,now,{upToSeq,includeStartable:false})){
     if(!cardIdea(card))continue;
     this.cards.feedback(card.id,{action:'ignore',expectedRevision:card.revision},all);
     ignored++;

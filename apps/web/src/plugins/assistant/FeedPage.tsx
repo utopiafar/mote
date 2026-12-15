@@ -82,7 +82,7 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const cursor=page?.filter===filter?page.cursor:undefined;
   const path=cursor?filter+'&'+new URLSearchParams({cursor}):filter;
   const [pollPending,setPollPending]=useState(false);
-  const read=useResource<FeedPageData>(api,path,pollPending?5000:undefined,revision);
+  const read=useResource<FeedPageData>(api,path,pollPending?30000:undefined,revision);
   useForegroundResources(api,[path]);
   const items=read.error===undefined?read.data?.items:undefined;
   const followupStatus=read.error===undefined?read.data?.followupStatus:undefined;
