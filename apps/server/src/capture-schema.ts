@@ -46,7 +46,12 @@ export function captureSchema(db:DatabaseSync){
 `);}
 
 /** Capture search sync onto the single unified items_fts index (capture_gallery & captures_trigram retired). */
-export function captureProjectionSchema(db:DatabaseSync){db.exec(`
+export function captureProjectionSchema(db:DatabaseSync){
+ const existingFts=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='captures_fts_delete'").get() as {sql?:string}|undefined;
+ if(existingFts?.sql&&!existingFts.sql.includes('items_fts_keys')){
+  db.exec('DROP TRIGGER IF EXISTS captures_fts_insert; DROP TRIGGER IF EXISTS captures_fts_delete; DROP TRIGGER IF EXISTS captures_fts_update;');
+ }
+ db.exec(`
  DROP TRIGGER IF EXISTS gallery_insert;
  DROP TABLE IF EXISTS capture_gallery;
  DROP TRIGGER IF EXISTS captures_trigram_insert;
@@ -55,12 +60,16 @@ export function captureProjectionSchema(db:DatabaseSync){db.exec(`
  DROP TABLE IF EXISTS captures_trigram;
  CREATE TRIGGER IF NOT EXISTS captures_fts_insert AFTER INSERT ON captures BEGIN
    INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'capture','',mote_search_text(new.json));
+   INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('capture',new.id,last_insert_rowid());
  END;
  CREATE TRIGGER IF NOT EXISTS captures_fts_delete AFTER DELETE ON captures BEGIN
-   DELETE FROM items_fts WHERE item_id=old.id AND kind='capture';
+   DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='capture' AND item_id=old.id);
+   DELETE FROM items_fts_keys WHERE kind='capture' AND item_id=old.id;
  END;
  CREATE TRIGGER IF NOT EXISTS captures_fts_update AFTER UPDATE OF json ON captures WHEN new.json!=old.json BEGIN
-   DELETE FROM items_fts WHERE item_id=old.id AND kind='capture';
+   DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='capture' AND item_id=old.id);
+   DELETE FROM items_fts_keys WHERE kind='capture' AND item_id=old.id;
    INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'capture','',mote_search_text(new.json));
+   INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('capture',new.id,last_insert_rowid());
  END;
 `);}

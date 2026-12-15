@@ -17,6 +17,7 @@ import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSc
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
 import {retireLegacyExternalMemoryStorage} from './plugins/memory-private-storage.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
+import {deleteItemFts,insertItemFts} from './unified-storage.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
@@ -122,7 +123,7 @@ export class EvidenceStore {
         throw new StoreError(LEGACY_ENCRYPTION_ERROR,409);
       }
     }
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON');
+    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON');
     // A failed first installation must not leave a populated, epoch-less vault.
     // Closing this connection rolls back its own unfinished schema transaction.
     if(!priorTable)this.db.exec('BEGIN IMMEDIATE');
@@ -417,8 +418,8 @@ export class EvidenceStore {
         if(current){
           this.db.prepare("UPDATE item_artifacts SET content_text='succeeded' WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${row.kind}`);
           const record=this.evidence([row.capture_id])[0];
-          this.db.prepare("DELETE FROM items_fts WHERE item_id=? AND kind='capture'").run(row.capture_id);
-          this.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'capture','',?)").run(row.capture_id,searchText(record)+'\n'+(record.summary??''));
+          deleteItemFts(this.db,row.capture_id,'capture');
+          insertItemFts(this.db,row.capture_id,'capture','',searchText(record)+'\n'+(record.summary??''));
         }
       }
       const materials=restorePortableMaterials(this,portableMaterials);
@@ -650,8 +651,8 @@ export class EvidenceStore {
       if(projectState)this.db.prepare("UPDATE item_artifacts SET content_text='succeeded',metadata_json=json_set(metadata_json,'$.error',NULL) WHERE id=? AND kind='perception_job'").run(`pjob:${id}:${kind}`);
       const record=this.evidence([id])[0];
       if(searchText(record)+'\n'+(record.summary??'')!==previousText){
-      this.db.prepare("DELETE FROM items_fts WHERE item_id=? AND kind='capture'").run(id);
-      this.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'capture','',?)").run(id,searchText(record)+'\n'+(record.summary??''));
+      deleteItemFts(this.db,id,'capture');
+      insertItemFts(this.db,id,'capture','',searchText(record)+'\n'+(record.summary??''));
       this.db.prepare("UPDATE captures SET index_status=?,embedding=NULL,embedding_model=NULL WHERE id=?").run(this.options.embeddingEnabled&&record.ocrText.trim()?'pending':'text_ready',id);
       this.invalidateMemoryEvidence(id);
       for(const operation of ['supersede','upsert'])this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,operation,new Date().toISOString());

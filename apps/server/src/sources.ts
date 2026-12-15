@@ -147,7 +147,7 @@ export class SourceStore {
       const selected=this.pipelines.select(source);
       if(selected?.storage==='archive'){
         if(transaction)throw new StoreError('Record transaction callbacks are unavailable for archive sources',409);
-        return this.pipelines.receive(source,items,validate)!;
+        return (await this.pipelines.receiveAsync(source,items,validate))!;
       }
     }
     const plans=items.map(item=>{

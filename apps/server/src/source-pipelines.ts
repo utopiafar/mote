@@ -266,6 +266,12 @@ export class SourcePipelineRuntime {
     if(!pipeline&&this.registry.declared(source.kind))throw new StoreError('Source pipeline unavailable',409);
     return pipeline;
   }
+  async receiveAsync(source:SourceConnection,items:SourceItem[],validate:()=>void){
+    const pipeline=this.select(source);if(!pipeline||pipeline.storage==='records')return undefined;
+    validate();
+    await this.archive.stageBatch(source.id,items);
+    return this.receive(source,items,validate);
+  }
   receive(source:SourceConnection,items:SourceItem[],validate:()=>void){
     const pipeline=this.select(source);if(!pipeline||pipeline.storage==='records')return undefined;
     const recipe=this.recipeFor(pipeline,source),metadata=recipe?this.recipeMetadata(recipe,source.id):undefined;

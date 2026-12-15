@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {closeSync,chmodSync,existsSync,fsyncSync,mkdirSync,openSync,readFileSync,renameSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
-import {access,chmod,readFile,stat} from 'node:fs/promises';
+import {access,chmod,open,readFile,rename,stat,unlink} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
 
@@ -47,6 +47,29 @@ export function replaceContentFile(path:string,bytes:Buffer) {
   }finally{if(existsSync(temporary))unlinkSync(temporary);}
 }
 
+export async function replaceContentFileAsync(path:string,bytes:Buffer) {
+  const temporary=path+'.'+randomUUID()+'.tmp';
+  let renamed=false;
+  try {
+    const handle=await open(temporary,'wx',0o600);
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    }finally{await handle.close();}
+    await rename(temporary,path);
+    renamed=true;
+    try {
+      const parent=await open(dirname(path),'r');
+      try{await parent.sync();}finally{await parent.close();}
+    }catch(error){
+      const code=(error as NodeJS.ErrnoException).code;
+      if(code!=='EISDIR'&&code!=='EINVAL'&&code!=='EPERM')throw error;
+    }
+  }finally{
+    if(!renamed){try{await unlink(temporary);}catch{/* already absent */}}
+  }
+}
+
 export function contentFileExists(path:string):boolean {
   if(existsSync(path+'.aes'))throw new Error(LEGACY_ENCRYPTION_ERROR);
   return existsSync(path+'.plain');
@@ -82,6 +105,10 @@ export async function statPrivateFileAsync(path:string) {
 
 export function writeContentFile(path:string,bytes:Buffer) {
   replaceContentFile(path+'.plain',bytes);
+}
+
+export function writeContentFileAsync(path:string,bytes:Buffer) {
+  return replaceContentFileAsync(path+'.plain',bytes);
 }
 
 export function removeContentFile(path:string) {
