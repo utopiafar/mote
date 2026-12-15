@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {existsSync,lstatSync,rmSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
-import {privateDirectory,readContentFile,writeContentFile} from './private-storage.js';
+import {contentFileExists,privateDirectory,readContentFile,writeContentFile,writeContentFileAsync} from './private-storage.js';
 import type {SourceItem} from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
@@ -153,6 +153,26 @@ export class SourceArchive {
     const cache=new Map<string,SourceItem[]>();
     return {items:rows.map(row=>this.item(sourceId,row,cache)),checkpoint};
   }
+  /** Asynchronously write and fsync an immutable content-addressed batch file
+   * outside SQLite's write transaction so disk fsync never holds BEGIN IMMEDIATE
+   * or blocks the main event loop. Safe on crash/rollback because unreferenced
+   * batch files have no index rows. */
+  async stageBatch(sourceId:string,items:SourceItem[]):Promise<void> {
+    if(!items.length)return;
+    const db=this.store.db;
+    const versionLookup=db.prepare("SELECT json_extract(metadata_json,'$.contentHash') AS content_hash FROM item_artifacts WHERE id=? AND kind='source_archive_version'");
+    let hasNew=false;
+    for(const item of items){
+      const versionKey=this.key(item),{observedAt:_,...body}=item,contentHash=archiveHash(body);
+      const existing=versionLookup.get(`sa_ver:${sourceId}:${versionKey}`) as {content_hash:string}|undefined;
+      if(existing&&existing.content_hash!==contentHash)throw new StoreError('Revision already has different content',409);
+      if(!existing)hasNew=true;
+    }
+    if(!hasNew)return;
+    const directory=this.directory(sourceId),batch=archiveHash(items),batchPath=join(directory,batch);
+    if(contentFileExists(batchPath))return;
+    await writeContentFileAsync(batchPath,Buffer.from(JSON.stringify(items)));
+  }
   receive(sourceId:string,items:SourceItem[],groups:string[]){
     const db=this.store.db;if(!db.isTransaction)throw Error('Archive receive requires host transaction');
     if(items.length!==groups.length)throw new StoreError('Archive groups do not match items',400);
@@ -171,7 +191,8 @@ export class SourceArchive {
     const bytes=Buffer.from(JSON.stringify(items)),hasNew=versions.some(version=>!version.duplicate);
     const directory=this.directory(sourceId),batch=archiveHash(items);
     if(hasNew){
-      writeContentFile(join(directory,batch),bytes);
+      const batchPath=join(directory,batch);
+      if(!contentFileExists(batchPath))writeContentFile(batchPath,bytes);
       const size=this.batchBytes(directory,batch);
       db.prepare("UPDATE items SET metadata_json=json_set(metadata_json,'$.bytes',coalesce(CAST(json_extract(metadata_json,'$.bytes') AS INTEGER),0)+?) WHERE id=?").run(size,`sa_src:${sourceId}`);
     }

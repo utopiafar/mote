@@ -35,9 +35,26 @@ export function fileSchema(db:DatabaseSync){db.exec(`
  DROP TRIGGER IF EXISTS file_chunk_trigram_delete;
  DROP TRIGGER IF EXISTS file_chunk_trigram_update;
  DROP TABLE IF EXISTS file_chunks_trigram;
- CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_insert AFTER INSERT ON file_chunks BEGIN INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text); END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_delete AFTER DELETE ON file_chunks BEGIN DELETE FROM items_fts WHERE item_id=OLD.id AND kind='file_chunk'; END;
- CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN DELETE FROM items_fts WHERE item_id=OLD.id AND kind='file_chunk'; INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text); END;
+ `);
+ const existingChunkFts=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='file_chunk_fts_unified_delete'").get() as {sql?:string}|undefined;
+ if(existingChunkFts?.sql&&!existingChunkFts.sql.includes('items_fts_keys')){
+  db.exec('DROP TRIGGER IF EXISTS file_chunk_fts_unified_insert; DROP TRIGGER IF EXISTS file_chunk_fts_unified_delete; DROP TRIGGER IF EXISTS file_chunk_fts_unified_update;');
+ }
+ db.exec(`
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_insert AFTER INSERT ON file_chunks BEGIN
+  INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text);
+  INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('file_chunk',NEW.id,last_insert_rowid());
+ END;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_delete AFTER DELETE ON file_chunks BEGIN
+  DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='file_chunk' AND item_id=OLD.id);
+  DELETE FROM items_fts_keys WHERE kind='file_chunk' AND item_id=OLD.id;
+ END;
+ CREATE TRIGGER IF NOT EXISTS file_chunk_fts_unified_update AFTER UPDATE OF text ON file_chunks WHEN NEW.text!=OLD.text BEGIN
+  DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='file_chunk' AND item_id=OLD.id);
+  DELETE FROM items_fts_keys WHERE kind='file_chunk' AND item_id=OLD.id;
+  INSERT INTO items_fts(item_id,kind,title,body) VALUES(NEW.id,'file_chunk','',NEW.text);
+  INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('file_chunk',NEW.id,last_insert_rowid());
+ END;
  CREATE INDEX IF NOT EXISTS file_artifact_capture_kind ON file_artifacts(capture_id,kind,current);
  CREATE INDEX IF NOT EXISTS file_artifacts_kind_current ON file_artifacts(kind,current,capture_id);
  DROP TABLE IF EXISTS file_steps;

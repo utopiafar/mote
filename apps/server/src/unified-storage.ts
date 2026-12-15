@@ -144,19 +144,41 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
       body,
       tokenize='trigram'
     );
+
+    CREATE TABLE IF NOT EXISTS items_fts_keys(
+      kind TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      fts_rowid INTEGER NOT NULL,
+      PRIMARY KEY(kind, item_id, fts_rowid)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS items_fts_keys_item ON items_fts_keys(item_id, kind);
   `);
+  // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
+  if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
+    db.exec('INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) SELECT kind,item_id,rowid FROM items_fts');
+  }
 }
 
 export function ftsQuote(term:string):string{
   return '"'+term.replaceAll('"','""')+'"';
 }
 
+export function insertItemFts(db:DatabaseSync,itemId:string,kind:string,title:string,body:string){
+  const res=db.prepare('INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,?,?,?)').run(itemId,kind,title,body);
+  db.prepare('INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES(?,?,?)').run(kind,itemId,Number(res.lastInsertRowid));
+}
+
 export function upsertItemFts(db:DatabaseSync,itemId:string,kind:string,title:string,body:string){
-  db.prepare('DELETE FROM items_fts WHERE item_id=? AND kind=?').run(itemId,kind);
-  if(title||body)db.prepare('INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,?,?,?)').run(itemId,kind,title,body);
+  deleteItemFts(db,itemId,kind);
+  if(title||body)insertItemFts(db,itemId,kind,title,body);
 }
 
 export function deleteItemFts(db:DatabaseSync,itemId:string,kind?:string){
-  if(kind)db.prepare('DELETE FROM items_fts WHERE item_id=? AND kind=?').run(itemId,kind);
-  else db.prepare('DELETE FROM items_fts WHERE item_id=?').run(itemId);
+  if(kind){
+    db.prepare('DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind=? AND item_id=?)').run(kind,itemId);
+    db.prepare('DELETE FROM items_fts_keys WHERE kind=? AND item_id=?').run(kind,itemId);
+  }else{
+    db.prepare('DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE item_id=?)').run(itemId);
+    db.prepare('DELETE FROM items_fts_keys WHERE item_id=?').run(itemId);
+  }
 }

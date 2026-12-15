@@ -93,3 +93,32 @@ test('upgrading a legacy vault drops source_archive_batches and source_archive_r
   // Idempotent on second construction.
   new SourceArchive(store);
 });
+
+test('stageBatch writes and fsyncs immutable batch file asynchronously before BEGIN IMMEDIATE and receive reuses it',async t=>{
+  const {directory,store,archive,receive}=fixture(t);
+  const items=[item(1),item(2)];
+  const parent=join(directory,'source-archive',archiveHash(sourceId));
+  const batchFile=join(parent,archiveHash(items)+'.plain');
+
+  await archive.stageBatch(sourceId,items);
+  const stagedStat=statSync(batchFile,{bigint:true});
+  assert.ok(stagedStat.size>0);
+  assert.equal(store.db.isTransaction,false);
+
+  const res=receive(items);
+  assert.equal(res.receipts.every(r=>!r.duplicate),true);
+  const afterStat=statSync(batchFile,{bigint:true});
+  assert.equal(afterStat.mtimeNs,stagedStat.mtimeNs,'receive reuses staged file without rewriting inside transaction');
+  const trackedBytes=Number(store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.bytes') AS INTEGER) b FROM items WHERE id=?").get(`sa_src:${sourceId}`)!.b);
+  assert.equal(trackedBytes,Number(afterStat.size));
+
+  // All-duplicate batch stages no new files.
+  const filesBefore=readdirSync(parent).sort();
+  await archive.stageBatch(sourceId,items);
+  assert.deepEqual(readdirSync(parent).sort(),filesBefore);
+
+  // Conflicting revision throws 409 before writing any file.
+  const conflicting=sourceItemSchema.parse({...item(1),text:'Different conflicting content for same revision'});
+  await assert.rejects(()=>archive.stageBatch(sourceId,[conflicting]),{statusCode:409});
+  assert.deepEqual(readdirSync(parent).sort(),filesBefore);
+});

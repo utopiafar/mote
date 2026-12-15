@@ -109,6 +109,39 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   assert.doesNotMatch(moValidPlan,/SCAN c /);
   const moFallbackPlan=planText(db,'SELECT id FROM changes WHERE seq>?',0);
   assert.match(moFallbackPlan,/SEARCH changes USING INTEGER PRIMARY KEY/);
+
+  // items_fts_keys eliminates O(N) full FTS5 table scans for material_block checks and deletes
+  const matBlockNotExistsPlan=planText(db,`SELECT b.id FROM material_block_versions b
+    WHERE b.material_id=? AND NOT EXISTS(SELECT 1 FROM items_fts_keys f WHERE f.kind='material_block' AND f.item_id=CAST(b.id AS TEXT))`,'mat-1');
+  assert.match(matBlockNotExistsPlan,/SEARCH f USING (?:PRIMARY KEY|COVERING INDEX items_fts_keys_item)/);
+  assert.doesNotMatch(matBlockNotExistsPlan,/items_fts VIRTUAL TABLE/);
+  const ftsDeletePlan=planText(db,"DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material' AND item_id=?)",'mat-1');
+  assert.match(ftsDeletePlan,/SEARCH items_fts_keys USING (?:PRIMARY KEY|COVERING INDEX items_fts_keys_item)/);
+  assert.match(ftsDeletePlan,/VIRTUAL TABLE INDEX 0:=/);
+
+  // WAL autocheckpoint is tuned above SQLite default 1000 pages to curb burst COMMIT stalls
+  const walAuto=Number((db.prepare('PRAGMA wal_autocheckpoint').get() as {wal_autocheckpoint?:number}).wal_autocheckpoint);
+  assert.equal(walAuto,4000);
+
+  // Captures FTS trigger keeps items_fts and items_fts_keys in sync across insert, update, and delete
+  const capId=randomUUID();
+  await node.store.ingest({id:capId,deviceId:'dev-1',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'unique searchable fts key token'});
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind='capture' AND item_id=?").get(capId)!.n),1);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts WHERE kind='capture' AND items_fts MATCH '\"fts key token\"'").get()!.n),1);
+  db.prepare('DELETE FROM captures WHERE id=?').run(capId);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind='capture' AND item_id=?").get(capId)!.n),0);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts WHERE kind='capture' AND items_fts MATCH '\"fts key token\"'").get()!.n),0);
+
+  // Backfill populates items_fts_keys on vault upgrade when items_fts already has rows
+  db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES('legacy-id','material','','legacy searchable body')").run();
+  db.exec('DELETE FROM items_fts_keys');
+  const {installUnifiedStorageSchema}=await import('../src/unified-storage.js');
+  installUnifiedStorageSchema(db);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind='material' AND item_id='legacy-id'").get()!.n),1);
+  const {deleteItemFts}=await import('../src/unified-storage.js');
+  deleteItemFts(db,'legacy-id','material');
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts WHERE item_id='legacy-id'").get()!.n),0);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE item_id='legacy-id'").get()!.n),0);
 });
 
 test('ActivityProjection.page projects operations without N+1 operations.detail calls and detail skips memoryGroups for non-memory IDs',async t=>{

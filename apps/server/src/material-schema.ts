@@ -33,7 +33,8 @@ function materialSchema(db:DatabaseSync){
       DROP TABLE IF EXISTS material_index_garbage;
       DROP TRIGGER IF EXISTS material_search_delete;
       CREATE TRIGGER material_search_delete BEFORE DELETE ON material_heads BEGIN
-        DELETE FROM items_fts WHERE kind='material' AND item_id=old.id;
+        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material' AND item_id=old.id);
+        DELETE FROM items_fts_keys WHERE kind='material' AND item_id=old.id;
         DELETE FROM item_artifacts WHERE item_id=old.id AND kind IN ('material_searchable','material_index_request','material_coding_snapshot','material_coding_relation','material_owner_decl');
       END;
       CREATE INDEX IF NOT EXISTS material_heads_source ON material_heads(source_id,updated_at DESC,id DESC);
@@ -89,7 +90,8 @@ function materialSchema(db:DatabaseSync){
       END;
       DROP TRIGGER IF EXISTS material_block_version_delete;
       CREATE TRIGGER material_block_version_delete AFTER DELETE ON material_block_versions BEGIN
-        DELETE FROM items_fts WHERE kind='material_block' AND item_id=CAST(old.id AS TEXT);
+        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material_block' AND item_id=CAST(old.id AS TEXT));
+        DELETE FROM items_fts_keys WHERE kind='material_block' AND item_id=CAST(old.id AS TEXT);
         DELETE FROM material_block_payloads WHERE hash=old.payload_hash
           AND NOT EXISTS(SELECT 1 FROM material_blocks WHERE payload_hash=old.payload_hash)
           AND NOT EXISTS(SELECT 1 FROM material_block_versions WHERE payload_hash=old.payload_hash);

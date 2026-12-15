@@ -2,6 +2,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {StoreError} from './evidence-store.js';
 import type {MaterialStore} from './materials.js';
+import {deleteItemFts,insertItemFts} from './unified-storage.js';
 
 export type MaterialIndexStatus={state:'disabled'|'pending'|'running'|'indexed'|'failed';revision?:string;reason?:string};
 type Request={material_id:string;revision:string;enabled:number;generation:number;state:MaterialIndexStatus['state'];error:string|null};
@@ -52,7 +53,7 @@ export class MaterialIndexRuntime {
       // is read, while query joins continue to filter old closed intervals.
       const blocks=db.prepare(`SELECT b.id,p.text FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
         WHERE b.material_id=? AND b.kind='text' AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
-        AND NOT EXISTS(SELECT 1 FROM items_fts f WHERE f.kind='material_block' AND f.item_id=CAST(b.id AS TEXT))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
+        AND NOT EXISTS(SELECT 1 FROM items_fts_keys f WHERE f.kind='material_block' AND f.item_id=CAST(b.id AS TEXT))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
       return {rowid,coding,blocks};
     }
     const text=db.prepare(`SELECT p.text,b.format FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
@@ -65,9 +66,21 @@ export class MaterialIndexRuntime {
     const input=step.input as Input,db=this.materials.store.db,nowIso=new Date().toISOString();
     // All FTS writes and restored search authority commit together, separately
     // from the organizer/publication transaction.
-    db.prepare("DELETE FROM items_fts WHERE kind='material' AND item_id=?").run(input.materialId);
-    if(result.coding){const remove=db.prepare("DELETE FROM items_fts WHERE kind='material_block' AND item_id=?"),insert=db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'material_block','',?)");for(const block of result.blocks){remove.run(String(block.id));insert.run(String(block.id),block.text);}}
-    else db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'material','',?)").run(input.materialId,result.text!);
+    deleteItemFts(db,input.materialId,'material');
+    if(result.coding){
+      const removeFts=db.prepare("DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material_block' AND item_id=?)");
+      const removeKey=db.prepare("DELETE FROM items_fts_keys WHERE kind='material_block' AND item_id=?");
+      const insertFts=db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'material_block','',?)");
+      const insertKey=db.prepare("INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('material_block',?,?)");
+      for(const block of result.blocks){
+        const key=String(block.id);
+        removeFts.run(key);
+        removeKey.run(key);
+        const inserted=insertFts.run(key,block.text);
+        insertKey.run(key,Number(inserted.lastInsertRowid));
+      }
+    }
+    else insertItemFts(db,input.materialId,'material','',result.text!);
     db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_searchable','1','','{}',1,?,?)").run(`mat_srch:${input.materialId}`,input.materialId,nowIso,nowIso);
   }
   private project(step:ExecutionStep){

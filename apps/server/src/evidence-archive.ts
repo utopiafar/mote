@@ -41,6 +41,10 @@ export class EvidenceArchive {
       const existingInsert=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='context_observation_insert'").get() as {sql?:string}|undefined;
       const existingDelete=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='context_observation_delete'").get() as {sql?:string}|undefined;
       const existingDescendants=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='artifact_invalidate_descendants'").get() as {sql?:string}|undefined;
+      const existingArtifactFts=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='artifacts_fts_unified_delete'").get() as {sql?:string}|undefined;
+      if(existingArtifactFts?.sql&&!existingArtifactFts.sql.includes('items_fts_keys')){
+        db.exec('DROP TRIGGER IF EXISTS artifacts_fts_unified_insert; DROP TRIGGER IF EXISTS artifacts_fts_unified_delete;');
+      }
       if((existingInsert?.sql&&!existingInsert.sql.includes('observation_key'))||(existingDelete?.sql&&existingDelete.sql.includes('json_each'))||(existingDescendants?.sql&&existingDescendants.sql.includes('json_each'))){
         db.exec(`
           DROP TRIGGER IF EXISTS context_observation_insert;
@@ -119,9 +123,11 @@ export class EvidenceArchive {
         END;
         CREATE TRIGGER IF NOT EXISTS artifacts_fts_unified_insert AFTER INSERT ON item_artifacts WHEN new.kind='ctx_artifact' BEGIN
           INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'artifact','',new.content_text);
+          INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('artifact',new.id,last_insert_rowid());
         END;
         CREATE TRIGGER IF NOT EXISTS artifacts_fts_unified_delete AFTER DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
-          DELETE FROM items_fts WHERE item_id=old.id AND kind='artifact';
+          DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='artifact' AND item_id=old.id);
+          DELETE FROM items_fts_keys WHERE kind='artifact' AND item_id=old.id;
         END;
       `);
       if(db.prepare('SELECT 1 FROM captures WHERE observation_key IS NULL LIMIT 1').get()){
