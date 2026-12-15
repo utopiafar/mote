@@ -101,6 +101,7 @@ export function recoverableMemoryJobs(store:Store,_lifecycle:MemoryLifecycle,now
         )
       )
       AND coalesce(json_extract(json,'$.originKey'),'') NOT GLOB 'material:*'
+      AND coalesce(json_extract(json,'$.originKey'),'') NOT GLOB 'memory-package:*'
       AND coalesce(json_extract(json,'$.importJobId'),'') NOT GLOB 'lifecycle:*'
     ORDER BY rowid`).all(now) as {id:string}[]).map(row=>row.id);
 }

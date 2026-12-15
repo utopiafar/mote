@@ -86,6 +86,12 @@ export class MemoryPhaseOutputs {
   const ids=rows.map(r=>r.id).filter(id=>id!==keepStepId);
   if(ids.length)this.engine.retireWaitingSteps(ids,'superseded');
  }
+ retireWaitingForJob(jobId:string){
+  const rows=this.store.db.prepare(
+   "SELECT id FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'memory.phase.%' AND state='waiting'"
+  ).all('memory:'+jobId) as {id:string}[];
+  if(rows.length)this.engine.retireWaitingSteps(rows.map(r=>r.id),'superseded');
+ }
  /** Reconcile orphaned dynamic memory.phase.* steps left in state='waiting'
   * after their parent job or batch reached a terminal/non-runnable state. */
  reconcileOrphans(){

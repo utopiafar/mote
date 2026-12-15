@@ -83,6 +83,13 @@ test('a job-wide configuration_changed blocker immediately blocks all waiting si
  assert.equal(blockedSteps,24,'all remaining waiting sibling steps must be blocked together');
  const waitingSteps=Number((store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='waiting'").get('memory:'+job.id) as {n:number}).n);
  assert.equal(waitingSteps,0);
+ // Repeated run() calls while configuration_changed persists must short-circuit without retrying blocked steps.
+ const rerunStart=performance.now();
+ const rerun=await pipeline.run(job.id);
+ assert.equal(rerun.status,'waiting_for_model');
+ assert.equal(rerun.errorCode,'configuration_changed');
+ assert.ok(performance.now()-rerunStart<500);
+ assert.equal(Number((store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='blocked' AND error='configuration_changed'").get('memory:'+job.id) as {n:number}).n),24);
  const completed=await pipeline.retry(job.id);
  assert.equal(completed.status,'completed');
  assert.equal(completed.completedBatches,25);

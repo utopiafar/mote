@@ -458,12 +458,12 @@ export class JobQueue {
   }
  }
 
- retry(id:string,resetAttempts=false){
+ retry(id:string,resetAttempts=false,options?:{project?:boolean}){
   if(this.get(id)?.state==='running')throw new StoreError('Cancel the active step before retrying',409);
   this.active.get(id)?.controller.abort();
   const changed=this.store.db.prepare("UPDATE jobs SET state='waiting',attempts=CASE WHEN ? THEN 0 ELSE attempts END,available_at=0,lease_until=0,fence=NULL,error=NULL,recovery_deadline=CASE WHEN ? THEN 0 ELSE recovery_deadline END,updated_at=? WHERE id=? AND state!='running'").run(Number(resetAttempts),Number(resetAttempts),this.now(),id).changes;
   if(changed)publishStepOperationChanges(this.store.db,id);
-  this.project(id);
+  if(options?.project!==false)this.project(id);
  }
 
  preferOperationOnce(pool:string,operationId:string){
@@ -477,9 +477,10 @@ export class JobQueue {
   * pending work of that operation, avoiding O(N) one-by-one tick churn. */
  blockWaitingOperationSteps(operationId:string,kind:string,error:string,excludeStepId?:string):string[]{
   const db=this.store.db,now=this.now();
+  const stateCond="(state='waiting' OR (state='blocked' AND error IN ('paused','cancelled','awaiting_activation','model_unconfigured','configuration_changed') AND error!=?))";
   const rows=(excludeStepId
-   ?db.prepare("UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND state='waiting' AND id!=? RETURNING id").all(error,now,operationId,kind,excludeStepId)
-   :db.prepare("UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND state='waiting' RETURNING id").all(error,now,operationId,kind)) as {id:string}[];
+   ?db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} AND id!=? RETURNING id`).all(error,now,operationId,kind,error,excludeStepId)
+   :db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} RETURNING id`).all(error,now,operationId,kind,error)) as {id:string}[];
   if(rows.length){
    publishOperationChangeDb(db,operationId);
    for(const row of db.prepare("SELECT DISTINCT ancestors_json FROM jobs WHERE operation_id=? AND kind=? AND ancestors_json!='[]'").all(operationId,kind) as {ancestors_json:string}[]){

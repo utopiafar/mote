@@ -255,10 +255,7 @@ export class MemoryPipeline {
         const job=this.storedJob(String(step.input.jobId));
         const blockJob=(code:string)=>{
           const siblings=this.engine.blockWaitingOperationSteps(step.operationId,'memory.batch',code,step.id);
-          if(siblings.length){
-            this.store.db.prepare("UPDATE memory_batches SET json=json_remove(json_set(json,'$.errorCode',?),'$.availableAt') WHERE job_id=? AND id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='invalidated'").run(code,job.id,JSON.stringify(siblings));
-            for(const siblingId of siblings)this.phaseOutputs.retireWaiting(job.id,siblingId);
-          }
+          if(siblings.length)this.phaseOutputs.retireWaitingForJob(job.id);
           return new ExecutionFailure('blocked',code);
         };
         if(['paused','pausing'].includes(job.status))return blockJob('paused');
@@ -1003,29 +1000,59 @@ export class MemoryPipeline {
   }
   private prepareJob(id:string,job=this.storedJob(id)){
     if(['paused','pausing','cancelled','completed'].includes(job.status))return;
-    for(const plan of this.inputPlans.list(id))if(!this.engine.get(plan.id))this.engine.enqueue('memory:'+id,'memory.input',{jobId:id,planId:plan.id},{id:plan.id,initial:{state:plan.batchIds===undefined?'waiting':'succeeded',attempts:0,availableAt:0}});
-    const rows=this.store.db.prepare(`SELECT b.json FROM memory_batches b LEFT JOIN jobs e ON e.id=b.id
-      WHERE b.job_id=? AND json_extract(b.json,'$.status') IN ('pending','running')
-        AND (e.id IS NULL OR e.state IN ('failed','blocked','cancelled'))
-      ORDER BY b.idx`).all(id) as {json:string}[];
-    for(const row of rows)this.prepareBatch(id,decodeMemoryBatch<StoredBatch>(this.store,row.json));
+    const db=this.store.db,own=!db.isTransaction;
+    if(own)db.exec('BEGIN IMMEDIATE');
+    let retriedAny=false;
+    try{
+      for(const plan of this.inputPlans.list(id))if(!this.engine.get(plan.id))this.engine.enqueue('memory:'+id,'memory.input',{jobId:id,planId:plan.id},{id:plan.id,initial:{state:plan.batchIds===undefined?'waiting':'succeeded',attempts:0,availableAt:0}});
+      const rows=db.prepare(`SELECT b.json FROM memory_batches b LEFT JOIN jobs e ON e.id=b.id
+        WHERE b.job_id=? AND json_extract(b.json,'$.status') IN ('pending','running')
+          AND (e.id IS NULL OR e.state IN ('failed','blocked','cancelled'))
+        ORDER BY b.idx`).all(id) as {json:string}[];
+      for(const row of rows)if(this.prepareBatch(id,decodeMemoryBatch<StoredBatch>(this.store,row.json),false))retriedAny=true;
+      if(retriedAny)this.refreshJob(id);
+      if(own)db.exec('COMMIT');
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
-  private prepareBatch(id:string,batch:StoredBatch){
+  private prepareBatch(id:string,batch:StoredBatch,projectRetry=true){
     const stepId=this.engine.enqueue('memory:'+id,'memory.batch',{jobId:id,batchId:batch.id,evidenceIds:batch.resourceEvidenceIds??[...new Set([...batch.chunks,...(batch.contextChunks??[])].map(c=>c.id))]},{id:batch.id,initial:{state:batch.status==='running'?'running':'waiting',attempts:0,availableAt:0}});
-    const state=this.engine.get(stepId)!.state;if(['failed','blocked','cancelled'].includes(state))this.engine.retry(stepId);
+    const state=this.engine.get(stepId)!.state;
+    if(['failed','blocked','cancelled'].includes(state)){this.engine.retry(stepId,false,{project:projectRetry});return true;}
+    return false;
   }
   run(id:string):Promise<MemoryJobDetail> {
     try{this.assertAdmission();}catch(error){return Promise.reject(error);}
     const existing=this.active.get(id);if(existing)return existing;
-    const db=this.store.db,own=!db.isTransaction;let job:MemoryJob;if(own)db.exec('BEGIN IMMEDIATE');
+    const db=this.store.db,own=!db.isTransaction;let job:MemoryJob;let blockedEarly=false;if(own)db.exec('BEGIN IMMEDIATE');
     try{
       job=this.storedJob(id);let changed=false;
       // An explicit start is durable. Startup recovery must distinguish it
       // from a prepared selection that the owner has not activated yet.
       if(job.activationRequired&&!['paused','pausing','cancelled','completed'].includes(job.status)){job.activationRequired=false;changed=true;}
-      if(job.status==='waiting_for_model'){job.status='queued';delete job.errorCode;changed=true;}
+      // Never unblock/retry hundreds of pending batches only for admit() to
+      // immediately re-block them under an unchanged model blocker.
+      if(!['paused','pausing','cancelled','completed'].includes(job.status)){
+        let blocker:'model_unconfigured'|'configuration_changed'|undefined;
+        if(!this.options.models.configured(job.modelProfileId))blocker='model_unconfigured';
+        else if(job.configuration&&this.options.models.configuration){
+          try{if(this.options.models.configuration(job.modelProfileId,job.modelOverride).fingerprint!==job.configuration.fingerprint)blocker='configuration_changed';}
+          catch{blocker='model_unconfigured';}
+        }
+        if(blocker){
+          const counts=this.counts(id);
+          const hasSteps=Boolean(db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND kind='memory.batch' LIMIT 1").get('memory:'+id));
+          if(Number(counts.pending)>0&&Number(counts.running)===0&&hasSteps){
+            this.engine.blockWaitingOperationSteps('memory:'+id,'memory.batch',blocker);
+            this.phaseOutputs.retireWaitingForJob(id);
+            if(job.status!=='waiting_for_model'||job.errorCode!==blocker){job.status='waiting_for_model';job.errorCode=blocker;changed=true;}
+            blockedEarly=true;
+          }
+        }
+      }
+      if(!blockedEarly&&job.status==='waiting_for_model'){job.status='queued';delete job.errorCode;changed=true;}
       if(changed)this.saveJob(job);if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');return Promise.reject(error);}
+    if(blockedEarly)return Promise.resolve(this.get(id));
     let resolve!:(job:MemoryJobDetail)=>void,reject!:(error:unknown)=>void;
     const task=new Promise<MemoryJobDetail>((yes,no)=>{resolve=yes;reject=no;});
     this.completions.set(id,{resolve,reject});this.active.set(id,task);this.dirtyJobs.add(id);

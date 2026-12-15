@@ -394,3 +394,18 @@ test('POST /api/memory-jobs/retry-failed retries eligible failed jobs on same mo
   assert.deepEqual(queuedRetry.jobIds,[remainingOne]);
   await until(()=>node.memoryPipeline.get(remainingOne).status==='completed');
 });
+
+test('recoverableMemoryJobs excludes MaterialMemoryWork-owned material:* and memory-package:* jobs',async t=>{
+  const {recoverableMemoryJobs}=await import('../src/lifecycle-extensions.js');
+  const node=await createNode(t,async()=>({answer:'{"memories":[]}',citations:[],trace:[],runId:randomUUID()}));
+  const now=new Date().toISOString();
+  const insert=(id:string,row:Record<string,unknown>)=>{
+    node.store.db.prepare('INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)').run(id,now,JSON.stringify({id,activationRequired:false,...row}));
+  };
+  insert('manual-1',{status:'queued',originKey:null});
+  insert('material-1',{status:'queued',originKey:'material:mat-1@1'});
+  insert('package-1',{status:'queued',originKey:'memory-package:pkg-1'});
+  insert('lifecycle-1',{status:'queued',importJobId:'lifecycle:win-1'});
+  insert('config-wait',{status:'waiting_for_model',errorCode:'configuration_changed',originKey:null});
+  assert.deepEqual(recoverableMemoryJobs(node.store,{} as never),['manual-1']);
+});
