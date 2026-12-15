@@ -40,7 +40,7 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
     ${materialEvidence?'UNION SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id IN (SELECT id FROM selected)':''}
     ${materialInputs?(ctxEdges
       ?"UNION SELECT e.id FROM ctx_artifact_edges ce JOIN material_evidence e ON e.material_id=ce.target_id AND e.revision=ce.target_revision WHERE ce.edge_kind='material' AND ce.artifact_id IN (SELECT id FROM selected)"
-      :"UNION SELECT e.id FROM selected s JOIN item_artifacts ia ON ia.id=s.id JOIN json_each(ia.metadata_json,'$._materialDeps') m JOIN material_evidence e ON e.material_id=json_extract(m.value,'$.materialId') AND e.revision=json_extract(m.value,'$.revision') WHERE +ia.kind='ctx_artifact'"):''}`);
+      :"UNION SELECT e.id FROM selected s CROSS JOIN item_artifacts ia ON ia.id=s.id JOIN json_each(ia.metadata_json,'$._materialDeps') m JOIN material_evidence e ON e.material_id=json_extract(m.value,'$.materialId') AND e.revision=json_extract(m.value,'$.revision') WHERE +ia.kind='ctx_artifact'"):''}`);
     statements.parents.set(key,parents);
   }
   const seen=new Set(value.ids),pending=[...seen];

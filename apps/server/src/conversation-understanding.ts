@@ -16,7 +16,7 @@ import {memoryRangeEvaluationCoverageSchema,readMemoryWorkCoverage,type MemoryWo
 import {claimSchema,MemoryOutputValidationError,type MemoryStore,type EvidenceRange} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
-import {actionCueSchema,conversationClaimContext,parseSemanticProducts,semanticEventObject,semanticProductsObject,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
+import {actionCueSchema,conversationClaimContext,MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,parseSemanticProducts,semanticEventObject,semanticProductsObject,semanticQuoteRepairTargets,workClaimFields,workRecordSchema} from './semantic-extraction.js';
 import {failureContext,retainErrorIdentity,retainFailureContext,type FailureContext} from './execution-failures.js';
 import {candidateSchemaRules,validationLocation,validationProblem,withAuthorityKeyGuard} from './memory-validation.js';
 
@@ -181,8 +181,6 @@ function originalScope(pages:MaterialReadPage[],resolve:ConversationUnderstandin
  return {records:[...records.values()],ranges:union,characters};
 }
 
-const MAX_RAW_SEMANTIC_BYTES=64000;
-const MAX_EXPANDED_SEMANTIC_BYTES=256000;
 const MAX_CONVERSATION_RENDERED_CHARS=64000;
 
 function parseConversationProducts(answer:string,scope:ConversationEvidenceScope,citationIds:string[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES){

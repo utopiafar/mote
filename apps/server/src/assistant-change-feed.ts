@@ -397,7 +397,7 @@ export class AssistantChangeFeed {
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean,
   assertActive:()=>void=()=>{},
-  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
+  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;captureId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
   options?:AssistantReadySqlFilter,
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
@@ -426,7 +426,7 @@ export class AssistantChangeFeed {
   const selected:ReadyChange[]=[];let skipped=0;
   for(const row of rows){
    assertActive();
-   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
+   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,captureId:row.capture_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
     if(++skipped%32===0){await yieldTurn();assertActive();}
     continue;
    }

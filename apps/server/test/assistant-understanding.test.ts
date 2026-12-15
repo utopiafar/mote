@@ -15,7 +15,7 @@ import {MemoryStore} from '../src/memory.js';
 import {UsageLedger} from '../src/usage.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {conversationUnderstandingProcessor} from '../src/conversation-understanding.js';
-import {semanticProcessor} from '../src/semantic-extraction.js';
+import {MAX_EXPANDED_SEMANTIC_BYTES,MAX_RAW_SEMANTIC_BYTES,semanticProcessor} from '../src/semantic-extraction.js';
 import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
 
 const model={owner:'models' as const,fingerprint:'a'.repeat(64),revision:1,profileId:'fixture',provider:'openai',model:'generated',configured:true};
@@ -99,9 +99,9 @@ test('equivalent source-time offsets survive real product publication and assist
  const read=f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref});
  assert.equal(read.events[0].sourceTime,reported);assert.equal(read.workRecords[0].requirements[0].sourceTime,reported);
  assert.deepEqual(read.sourceEvidence.map(item=>item.quote),[pieces[0]]);assert.equal(f.memories.list().length,0);
- const saved=f.store.db.prepare('SELECT json FROM context_artifacts WHERE id=?').get(product.artifact.id)!,data=JSON.parse(String(saved.json));
+ const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!,data=JSON.parse(String(saved.json));
  data.metadata.events[0].sourceTime='2001-01-01T10:00:00.000000001Z';
- f.store.db.prepare('UPDATE context_artifacts SET json=? WHERE id=?').run(JSON.stringify(data),product.artifact.id);
+ f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
  assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
 });
 
@@ -119,10 +119,10 @@ test('pending and partial extraction are independent of semantic coverage, and a
 
 test('persisted Coding reports with contradictory confirmation are rejected again before assistant disclosure',async t=>{
   const f=await fixture(t),offset=pieces[0].length+pieces[1].length,product=await f.produce(offset,pieces[2].length);
-  const saved=f.store.db.prepare('SELECT json FROM context_artifacts WHERE id=?').get(product.artifact.id)!;
+  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
   for(const change of [{status:'confirmed_outcome'},{basis:'user_confirmed'}]){
     const data=JSON.parse(String(saved.json));Object.assign(data.metadata.workRecords[0].results[0],change);
-    f.store.db.prepare('UPDATE context_artifacts SET json=? WHERE id=?').run(JSON.stringify(data),product.artifact.id);
+    f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
     assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
   }
 });
@@ -198,15 +198,15 @@ test('malformed, wrong-version, out-of-lineage and out-of-range references are r
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:formatArtifactRef(product.artifact.id,'wrong')}),{statusCode:404});
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:'not-an-artifact'}),{statusCode:404});
   assert.throws(()=>f.adapter.readOriginal({ref:f.material.ref,scope,id:f.anchor,offset:f.body.length-1,length:2}),{statusCode:416});
-  const saved=f.store.db.prepare('SELECT json FROM context_artifacts WHERE id=?').get(product.artifact.id)!;
+  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
   const data=JSON.parse(String(saved.json));data.metadata.events[0].evidence[0].offset=pieces[0].length;
-  f.store.db.prepare('UPDATE context_artifacts SET json=? WHERE id=?').run(JSON.stringify(data),product.artifact.id);
+  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
   const forged=JSON.parse(String(saved.json));forged.metadata.events[0].evidence[0].id=f.b.id;
-  f.store.db.prepare('UPDATE context_artifacts SET json=? WHERE id=?').run(JSON.stringify(forged),product.artifact.id);
+  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(forged),product.artifact.id);
   assert.throws(()=>f.adapter.read({ref:f.material.ref,scope}),{statusCode:409});
   const incorrectCoverage=JSON.parse(String(saved.json));incorrectCoverage.metadata.coverage.ranges[0].length++;
-  f.store.db.prepare('UPDATE context_artifacts SET json=? WHERE id=?').run(JSON.stringify(incorrectCoverage),product.artifact.id);
+  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(incorrectCoverage),product.artifact.id);
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
 });
 
@@ -245,4 +245,107 @@ test('a mixed-source interpretation retains uncited dependencies and cannot disc
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope:restricted,artifactRef:full.products[0].ref}),{statusCode:404});
   assert.deepEqual(f.adapter.read({ref:f.material.ref,scope:{kind:'selection',evidenceIds:[f.a.id]}}).products,[]);
   f.store.delete(f.b.id);assert.equal(f.adapter.read({ref:f.material.ref,scope}).products.length,0);
+});
+
+test('candidates query uses PK index lookup on item_artifacts without full-table scan',async t=>{
+  const f=await fixture(t);
+  await f.produce(0,pieces[0].length);
+  const insertUnrelated=f.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_archive_version','1','unrelated','{}',1,?,?)");
+  f.store.db.exec('BEGIN IMMEDIATE');
+  for(let i=0;i<500;i++)insertUnrelated.run(`unrelated:${i}`,`item:${i}`,recordedAt,recordedAt);
+  f.store.db.exec('COMMIT');
+  const seenSql:string[]=[];
+  const origPrepare=f.store.db.prepare.bind(f.store.db);
+  const spy=t.mock.method(f.store.db,'prepare',(sql:string)=>{seenSql.push(sql);return origPrepare(sql);});
+  const view=f.adapter.read({ref:f.material.ref,scope});
+  spy.mock.restore();
+  assert.equal(view.products.length,1);
+  const candidatesSql=seenSql.find(sql=>sql.includes('WITH RECURSIVE related(id)')&&sql.includes('item_artifacts a'));
+  assert.ok(candidatesSql,'expected candidates CTE query to execute');
+  const plan=(f.store.db.prepare(`EXPLAIN QUERY PLAN ${candidatesSql}`).all(JSON.stringify([f.a.id]),f.material.id,f.material.revision) as {detail:string}[]).map(row=>row.detail);
+  assert.ok(plan.some(line=>/SEARCH a USING INDEX .* \(id=\?\)/.test(line)),`expected indexed PK lookup on item_artifacts, got:\n${plan.join('\n')}`);
+  assert.ok(!plan.some(line=>/\bSCAN a\b|\bSCAN item_artifacts\b/.test(line)),`unexpected full scan on item_artifacts:\n${plan.join('\n')}`);
+  assert.ok(plan.some(line=>/SEARCH e USING COVERING INDEX ctx_artifact_edges_target \(edge_kind=\? AND target_id=\?\)/.test(line)),`expected targeted edge index lookup, got:\n${plan.join('\n')}`);
+});
+
+test('persisted anchor-expanded conversation products exceeding 64 KB remain readable within the 256 KB expanded budget',async t=>{
+  const f=await fixture(t);
+  // Build a coding transcript with 12 distinct 500-char lines so anchor expansion
+  // across summary, events and workRecords grows past MAX_RAW_SEMANTIC_BYTES (64 KB)
+  // while the raw anchor-cited model response stays well under 64 KB.
+  const lines=Array.from({length:12},(_,i)=>`User turn ${String(i+1).padStart(2,'0')}: `+'detail-'.repeat(70)+`end-${i}.\n`);
+  const longBody=lines.join('');
+  const longMaterial=f.materials.publish({
+    ...f.draft,
+    id:materialId('generated-a','expanded-budget'),
+    origin:{...f.draft.origin,externalId:'expanded-budget'},
+    blocks:[{id:'section-0',kind:'text',format:'markdown-fragment',text:longBody,memberIds:['source']}],
+  });
+  const anchor=f.materials.evidenceIds(longMaterial.ref)[0];
+  const resolveEvidence=(page:MaterialReadPage)=>{
+    const ranges=page.spans.map(span=>({id:span.evidenceId!,offset:span.evidenceOffset!,length:span.pageRange.end-span.pageRange.start}));
+    return {records:f.materials.evidence([...new Set(ranges.map(range=>range.id))]),ranges};
+  };
+  const anchorList=(start:number,count:number)=>Array.from({length:count},(_,i)=>({anchor:`S${String(start+i).padStart(2,'0')}`}));
+  const expandedRuntime=new ProcessingRuntime(f.store,[],{},Date.now,undefined,f.materials,testScope(t));
+  t.after(async()=>{await expandedRuntime.close();});
+  let rawBytes=0;
+  expandedRuntime.registry.register(conversationUnderstandingProcessor({memories:f.memories,usage:new UsageLedger(f.store),resolveEvidence,selection:()=>model,query:async()=>{
+    const makeClaim=(index:number)=>({
+      statement:`Owner requirement ${index}`,
+      actor:'user' as const,
+      status:'request' as const,
+      basis:'direct_expression' as const,
+      sourceTime:null,
+      uncertainty:'Generated test requirement',
+      evidence:anchorList(1,12),
+    });
+    const raw=JSON.stringify({
+      summary:'Generated expanded anchor summary.',
+      evidence:anchorList(1,12),
+      workRecords:[{
+        title:'Generated large anchor work record',
+        requirements:Array.from({length:6},(_,i)=>makeClaim(i+1)),
+        constraints:Array.from({length:6},(_,i)=>makeClaim(i+7)),
+        decisions:[],results:[],validation:[],openItems:[],artifactRefs:[],
+      }],
+      events:Array.from({length:6},(_,i)=>makeClaim(i+13)),
+      memoryCandidates:[],
+      actionCues:[],
+    });
+    rawBytes=Buffer.byteLength(raw);
+    return {answer:raw,citations:[{id:anchor,capturedAt:recordedAt,appName:'Generated',excerpt:''}],trace:[],runId:'generated-expanded-budget'};
+  }}));
+  const job=expandedRuntime.enqueue([{name:'understand',processor:'mote.coding-conversation-understanding',materialInputs:[{ref:longMaterial.ref,offset:0,length:longBody.length}],
+    config:{modelFingerprint:model.fingerprint,processingMaterialInputs:[{materialId:longMaterial.id,required:['conversation'],fingerprint:'d'.repeat(64),evidenceIds:[anchor]}]}}]).understand;
+  await expandedRuntime.tick();
+  assert.equal(expandedRuntime.engine.get(job)?.state,'succeeded');
+  assert.ok(rawBytes<MAX_RAW_SEMANTIC_BYTES,`raw anchor response (${rawBytes}) should be under ${MAX_RAW_SEMANTIC_BYTES}`);
+  const outputId=(JSON.parse(String(f.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(job)!.json)).outputs as string[])[0];
+  const savedArtifact=f.store.archive.get(outputId)!;
+  const serializedForParse=JSON.stringify({
+    summary:savedArtifact.metadata.summary??savedArtifact.text,
+    evidence:[],
+    events:savedArtifact.metadata.events,
+    workRecords:savedArtifact.metadata.workRecords,
+    memoryCandidates:savedArtifact.metadata.memoryCandidates,
+    actionCues:savedArtifact.metadata.actionCues,
+  });
+  const expandedBytes=Buffer.byteLength(serializedForParse);
+  assert.ok(expandedBytes>MAX_RAW_SEMANTIC_BYTES,`expected expanded persisted payload (${expandedBytes}) > ${MAX_RAW_SEMANTIC_BYTES}`);
+  assert.ok(expandedBytes<=MAX_EXPANDED_SEMANTIC_BYTES,`expected expanded persisted payload (${expandedBytes}) <= ${MAX_EXPANDED_SEMANTIC_BYTES}`);
+
+  const view=f.adapter.read({ref:longMaterial.ref,scope});
+  assert.equal(view.products.length,1);
+  assert.equal(view.products[0].events.length,6);
+  assert.equal(view.products[0].workRecords[0].requirements.length,6);
+  const single=f.adapter.readProduct({ref:longMaterial.ref,scope,artifactRef:formatArtifactRef(savedArtifact.id,savedArtifact.revision)});
+  assert.equal(single.events.length,6);
+
+  // An artifact tampered beyond MAX_EXPANDED_SEMANTIC_BYTES must still be rejected with 409.
+  const rawRow=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(outputId)!;
+  const tampered=JSON.parse(String(rawRow.json));
+  tampered.metadata.summary='x'.repeat(MAX_EXPANDED_SEMANTIC_BYTES+1024);
+  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),outputId);
+  assert.throws(()=>f.adapter.readProduct({ref:longMaterial.ref,scope,artifactRef:formatArtifactRef(savedArtifact.id,savedArtifact.revision)}),{statusCode:409});
 });

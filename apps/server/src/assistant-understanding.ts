@@ -3,7 +3,7 @@ import {evidenceRefId,formatArtifactRef,formatEvidenceRef,parseArtifactRef,query
 import {EvidenceExposurePolicy,defaultEvidenceExposurePolicy} from './evidence-exposure.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import {parseMaterialRef,type MaterialRecord,type MaterialStore} from './materials.js';
-import {parseSemanticProducts} from './semantic-extraction.js';
+import {MAX_EXPANDED_SEMANTIC_BYTES,parseSemanticProducts} from './semantic-extraction.js';
 import {validateConversationClaims} from './conversation-understanding.js';
 import {combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -149,8 +149,8 @@ export class AssistantUnderstandingReader {
     return this.store.db.prepare(`WITH RECURSIVE related(id) AS (
       SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
       UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=? AND e.target_revision=?
-      UNION SELECT e.artifact_id FROM ctx_artifact_edges e JOIN related r ON e.target_id=r.id WHERE e.edge_kind='parent'
-    ) SELECT a.id,a.revision FROM related r JOIN item_artifacts a ON a.id=r.id
+      UNION SELECT e.artifact_id FROM related r CROSS JOIN ctx_artifact_edges e ON e.edge_kind='parent' AND e.target_id=r.id
+    ) SELECT a.id,a.revision FROM related r CROSS JOIN item_artifacts a ON a.id=r.id
       WHERE +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`).all(JSON.stringify(members),material.id,material.revision) as {id:string;revision:string}[];
   }
   private originalAllowed(context:ReturnType<AssistantUnderstandingReader['material']>,id:string){
@@ -228,7 +228,7 @@ export class AssistantUnderstandingReader {
       }
       const output=parseSemanticProducts(JSON.stringify({summary:metadata.summary??artifact.text,evidence:[],events:metadata.events,
         workRecords:metadata.workRecords,memoryCandidates:metadata.memoryCandidates,actionCues:metadata.actionCues}),[...records.values()],cited,ranges,
-        metadata.productsVersion===3?'range-evaluation@1':undefined);
+        metadata.productsVersion===3?'range-evaluation@1':undefined,MAX_EXPANDED_SEMANTIC_BYTES);
       if(output.evidenceRanges.some(range=>!contains(support,range)))throw invalid();
       if(artifact.processor==='mote.coding-conversation-understanding')validateConversationClaims(output,[...records.values()]);
       for(const candidate of output.memoryCandidates){

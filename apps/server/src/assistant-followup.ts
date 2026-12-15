@@ -16,7 +16,7 @@ import {BackgroundModelAuthorization} from './background-model-authorization.js'
 import {FileObservationReader,type FileObservation} from './file-observations.js';
 import {readCurrentMemoryPage} from './current-memory.js';
 import {EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
-import type {CodingRequest,MaterialStore} from './materials.js';
+import {parseMaterialRef,type CodingRequest,type MaterialStore} from './materials.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
@@ -613,9 +613,37 @@ export class AssistantFollowup {
   const parsed=Date.parse(this.now());
   return Number.isFinite(parsed)?parsed:Date.now();
  }
- private backoffStamp(){
+ private globalBackoffStamp(){
   const capacity=this.requestCapacity?.();
-  return `${this.store.deletionRevision()}:${this.store.archive.artifactCount()}:${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
+  return `${this.control?.view().revision??0}:${capacity?.contextWindow??0}:${capacity?.maxOutputTokens??0}`;
+ }
+ private targetBackoffStamp(target:{materialId:string|null;captureId:string|null}){
+  const db=this.store.db;
+  const material=target.materialId
+   ?db.prepare('SELECT revision,retired FROM material_heads WHERE id=?').get(target.materialId) as {revision:string;retired:number}|undefined
+   :undefined;
+  const targetCaptureIds=new Set<string>();
+  if(target.captureId)targetCaptureIds.add(target.captureId);
+  if(target.materialId&&material&&!material.retired){
+   for(const row of db.prepare("SELECT substr(ref,9) AS id FROM material_members WHERE material_id=? AND revision=? AND kind='capture' AND substr(ref,1,8)='capture:'").all(target.materialId,material.revision) as {id:string}[]){
+    if(row.id)targetCaptureIds.add(row.id);
+   }
+  }
+  const captureList=[...targetCaptureIds];
+  const targetDeletionSeq=captureList.length
+   ?Number((db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM changes WHERE id IN (SELECT value FROM json_each(?)) AND operation IN ('delete','supersede')").get(JSON.stringify(captureList)) as {n:number}).n)
+   :0;
+  const artifacts=(db.prepare(`WITH RECURSIVE related(id) AS (
+    SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
+    UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=?
+    UNION SELECT e.artifact_id FROM related r CROSS JOIN ctx_artifact_edges e ON e.edge_kind='parent' AND e.target_id=r.id
+   ) SELECT a.id,a.revision FROM related r CROSS JOIN item_artifacts a ON a.id=r.id
+    WHERE +a.kind='ctx_artifact' ORDER BY a.id`).all(JSON.stringify(captureList),target.materialId??'') as {id:string;revision:string}[])
+   .map(row=>`${row.id}@${row.revision}`).join(',');
+  return `${material?.revision??''}:${material?.retired??0}:${targetDeletionSeq}:${artifacts}`;
+ }
+ private backoffStamp(target:{materialId:string|null;captureId:string|null},globalStamp=this.globalBackoffStamp()){
+  return `${globalStamp}|${this.targetBackoffStamp(target)}`;
  }
  private isDeferred(taskId:string,nowMs:number,stamp:string){
   const entry=this.deferredBackoff.get(taskId);
@@ -631,7 +659,7 @@ export class AssistantFollowup {
   const attempts=previous&&previous.stamp===stamp?previous.attempts+1:1;
   const delay=Math.min(deferredBackoffMaxMs,deferredBackoffBaseMs*2**Math.min(attempts-1,5));
   if(this.deferredBackoff.size>=10000&&!previous){
-   for(const [id,entry] of this.deferredBackoff){if(entry.stamp!==stamp||nowMs>=entry.nextAt)this.deferredBackoff.delete(id);}
+   for(const [id,entry] of this.deferredBackoff){if(nowMs>=entry.nextAt)this.deferredBackoff.delete(id);}
    if(this.deferredBackoff.size>=10000){const first=this.deferredBackoff.keys().next().value;if(first!==undefined)this.deferredBackoff.delete(first);}
   }
   this.deferredBackoff.set(taskId,{attempts,nextAt:nowMs+delay,stamp});
@@ -722,8 +750,8 @@ export class AssistantFollowup {
   if(running||!this.control||this.control.view().state!=='on')return;
   const excluded=new Set(this.control.view().excludedSourceIds),all:QueryScope={kind:'all'};
   const nowMs=this.clockMs();
-  let cachedStamp:string|undefined;
-  const currentStamp=()=>cachedStamp??=this.backoffStamp();
+  let cachedGlobalStamp:string|undefined;
+  const currentGlobalStamp=()=>cachedGlobalStamp??=this.globalBackoffStamp();
    const ready=await changes.selectReady(5,
    input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
    active,
@@ -735,7 +763,7 @@ export class AssistantFollowup {
     if(row.sourceKind==='upload'||isHistoricalBackfill(row.contentAt,row.ingestedAt))return false;
     if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
     if(!this.deferredBackoff.has(row.taskId))return true;
-    return !this.isDeferred(row.taskId,nowMs,currentStamp());
+    return !this.isDeferred(row.taskId,nowMs,this.backoffStamp({materialId:row.materialId,captureId:row.captureId},currentGlobalStamp()));
    },{requireMaterial:true,excludeSourceKinds:['upload'],excludeSourceIds:[...excluded],maxBackfillAgeMs:automaticBackfillMaxAgeMs});
   if(!ready.length)return;
   const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
@@ -750,7 +778,9 @@ export class AssistantFollowup {
      if(selected.length>1){selected=selected.slice(0,Math.ceil(selected.length/2));continue;}
     }else if(selected.length>1){selected=selected.slice(0,1);includeCatalog=false;continue;}
     this.reportFailure(selected[0].task.id,error);changes.defer(selected[0].task.id);
-    this.recordDeferred(selected[0].task.id,this.clockMs(),this.backoffStamp());
+    let failedMaterialId:string|null=null;
+    if(selected[0].input.material){try{failedMaterialId=parseMaterialRef(selected[0].input.material.ref).id;}catch{}}
+    this.recordDeferred(selected[0].task.id,this.clockMs(),this.backoffStamp({materialId:failedMaterialId,captureId:selected[0].input.captureId??null}));
     selected=nextSelection(ready.slice(ready.indexOf(selected[0])+1));includeCatalog=false;
    }
   }
@@ -779,7 +809,7 @@ export class AssistantFollowup {
     if(refs.includes(material.ref)||excluded.has(material.origin.sourceId)||uploadSourceIds.has(material.origin.sourceId))continue;
     try{const view=this.understanding.read({ref:material.ref,scope:all,limit:10});
      if(this.allowsAutomatic(view.disclosureDependencies.ids)){refs.push(material.ref);catalogEvidence.set(material.ref,view.disclosureDependencies.ids);}
-    }catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
+    }catch(error){if(!(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409)))throw error;}
     await yieldTurn();active();
    }
    cursor=page.nextCursor??undefined;

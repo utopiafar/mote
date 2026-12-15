@@ -71,8 +71,11 @@ function quoteOffset(span:SemanticQuote,record:CaptureRecord|undefined,authorize
  return cited&&!cited.has(span.id)?{problem:'missing_citation'}:matched;
 }
 
+export const MAX_RAW_SEMANTIC_BYTES=64000;
+export const MAX_EXPANDED_SEMANTIC_BYTES=256000;
+
 /** Every consumer reuses these exact L1 ranges. Products never become original evidence. */
-export function parseSemanticProducts(answer:string,records:CaptureRecord[],citationIds?:string[],authorizedRanges?:{id:string;offset:number;length:number}[],workContract?:MemoryWorkContract,maxBytes=64000){
+export function parseSemanticProducts(answer:string,records:CaptureRecord[],citationIds?:string[],authorizedRanges?:{id:string;offset:number;length:number}[],workContract?:MemoryWorkContract,maxBytes=MAX_RAW_SEMANTIC_BYTES){
  if(Buffer.byteLength(answer)>maxBytes)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the response size budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:'problem=size_exceeded'});
  const output=withAuthorityKeyGuard(semanticProductsObject.extend({memoryCandidates:workContract?z.array(claimSchema):semanticProductsObject.shape.memoryCandidates})).parse(JSON.parse(answer));
  if(new Set(output.actionCues.flatMap(c=>c.evidence.map(e=>e.id))).size>30)throw retainErrorIdentity(new StoreError('At most 30 distinct originals may support the bounded action cues',502));
@@ -139,7 +142,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
    if(lastParsed?.key===cacheKey)return lastParsed.value;
    const hostExpanded=result.rawAnswerBytes!==undefined;
    const rawBytes=result.rawAnswerBytes??Buffer.byteLength(result.answer);
-   if(rawBytes>64000)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the 64 KB raw response budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:`problem=size_exceeded; rawBytes=${rawBytes}`});
+   if(rawBytes>MAX_RAW_SEMANTIC_BYTES)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the 64 KB raw response budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:`problem=size_exceeded; rawBytes=${rawBytes}`});
    let expandedText=result.answer;
    let usedAnchorExpansion=hostExpanded;
    if(!hostExpanded&&anchors.length){
@@ -148,7 +151,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
     expandedText=expanded.text;
     usedAnchorExpansion=expanded.changed;
    }
-   const output=parseSemanticProducts(expandedText,records,result.citations.map(c=>c.id),undefined,undefined,usedAnchorExpansion?256000:64000);
+   const output=parseSemanticProducts(expandedText,records,result.citations.map(c=>c.id),undefined,undefined,usedAnchorExpansion?MAX_EXPANDED_SEMANTIC_BYTES:MAX_RAW_SEMANTIC_BYTES);
    options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,evidenceRanges:ranges,validateOnly:true});
    lastParsed={key:cacheKey,value:output};
    return output;
