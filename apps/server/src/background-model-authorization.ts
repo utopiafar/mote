@@ -14,7 +14,7 @@ export type ModelDisclosure={sourceId:string};
 /** The owner switch. `excludedSourceIds` is the only remaining scope: new
  * sources participate by default, and an excluded source can be re-included. */
 export type ModelAuthorityView={revision:number;state:'off'|'on';excludedSourceIds:string[]};
-type State=ModelAuthorityView&{lastOperation?:string;lastCommand?:string};
+type State=ModelAuthorityView&{lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[]};
 export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight'|'activity'|'actions'|'image'|'file'|'embedding'|'semantic'|'integration'|'assistant';
 type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
@@ -25,10 +25,8 @@ export type ReceiveListener=(identity:string,disclosure:ModelDisclosure,eligible
 
 const MAX_IN_MEMORY=8192;
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STEP_OVERRIDES_KEY='background_model_step_overrides';
-const isMemoryStepKind=(kind:string)=>kind==='memory.batch'||kind==='memory.input'||kind==='memory.topics'||kind.startsWith('memory.phase.');
+const isMemoryStepKind=(kind:string)=>kind==='memory.batch'||kind==='memory.input'||kind==='memory.topics'||kind==='memory.phase'||kind.startsWith('memory.phase.');
 const isBatchStepKind=(kind:string)=>kind==='batch.item'||kind==='batch.reduce';
-const isBuiltinManualStep=(step:{kind:string;operationId:string})=>step.operationId.startsWith('query:');
 const sourceIdsSchema=z.array(z.string().min(1).max(256)).max(1000);
 const command=z.object({
   revision:z.number().int().nonnegative(),
@@ -79,7 +77,7 @@ export class BackgroundModelAuthorization {
     return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   }
   private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='background-model-authorization'").get()!.value));}
-  view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,...view}=this.state();return view;}
+  view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,manualMemoryJobIds:___,...view}=this.state();return view;}
   private transaction<T>(write:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
   command(raw:unknown){
     const input=command.parse(raw),encoded=JSON.stringify(input);
@@ -212,49 +210,15 @@ export class BackgroundModelAuthorization {
     for(const row of rows)if(row.source_id)sources.add(String(row.source_id));
     return sources;
   }
-  private readStepOverrides():Record<string,string>{
-    if(!this.hasTable('settings'))return {};
-    const raw=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(STEP_OVERRIDES_KEY)?.value;
-    if(typeof raw!=='string')return {};
-    try{const parsed=JSON.parse(raw);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{};}catch{return {};}
-  }
-  private stepOverride(stepId:string):string|undefined{
-    const value=this.readStepOverrides()[stepId];
-    return value==='manual'||value==='automatic'||typeof value==='string'&&value.startsWith('batch:')?value:undefined;
-  }
-  private saveStepOverride(stepId:string,value:string){
-    if(!this.hasTable('settings'))return;
-    const overrides=this.readStepOverrides();
-    if(this.hasTable('jobs')){
-      const active=new Set(this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('waiting','running','blocked','failed')").all().map(row=>String(row.id)));
-      const exists=new Set(this.store.db.prepare('SELECT id FROM jobs').all().map(row=>String(row.id)));
-      for(const [id,entry] of Object.entries(overrides)){
-        if(id===stepId)continue;
-        if(entry.startsWith('batch:')){if(!exists.has(id))delete overrides[id];}
-        else if(!active.has(id))delete overrides[id];
-      }
-    }
-    if(overrides[stepId]===value)return;
-    overrides[stepId]=value;
-    this.store.db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(STEP_OVERRIDES_KEY,JSON.stringify(overrides));
-  }
-  private isAutomaticMemoryJob(jobId:string):boolean{
-    if(!this.hasTable('memory_jobs'))return false;
-    const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
-    if(!row)return false;
-    try{
-      const job=JSON.parse(String(row.json)) as {automatic?:boolean;automaticGrant?:unknown;automaticGrants?:unknown[];importJobId?:string};
-      return Boolean(job.automatic===true||job.automaticGrant||job.automaticGrants?.length||job.importJobId?.startsWith('lifecycle:'));
-    }catch{return false;}
-  }
   private persistedStepWork(step:ExecutionStep):Work|undefined{
     const input=step.input as Record<string,unknown>;
-    const override=this.stepOverride(step.id);
     if(isBatchStepKind(step.kind)){
-      const batchId=String(input.batchId??'');
-      const workId=override?.startsWith('batch:')?override:'batch:'+batchId;
-      const sourceBatchId=workId.slice('batch:'.length);
-      if(input.automatic===true)return {id:workId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:this.batchSourceIds(sourceBatchId)};
+      const rootRow=this.hasTable('jobs')
+        ?this.store.db.prepare("SELECT json_extract(input,'$.batchId') AS batch_id FROM jobs WHERE operation_id=? AND kind IN ('batch.item','batch.reduce') ORDER BY created_at,rowid LIMIT 1").get(step.operationId)
+        :undefined;
+      const batchId=String(rootRow?.batch_id??input.batchId??'');
+      const workId='batch:'+batchId;
+      if(input.automatic===true)return {id:workId,kind:'automatic',purpose:'assistant',roots:[],sourceIds:this.batchSourceIds(batchId)};
       if(input.automatic===false)return {id:workId,kind:'manual',roots:[],connections:this.available()};
       return undefined;
     }
@@ -262,7 +226,7 @@ export class BackgroundModelAuthorization {
       const jobId=step.operationId.slice('memory:'.length);
       const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
       if(!row)return undefined;
-      if(override==='manual')return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
+      if(this.state().manualMemoryJobIds?.includes(jobId))return {id:'owner-memory:'+jobId,kind:'manual',roots:[step.operationId],connections:this.available()};
       try{
         const job=JSON.parse(String(row.json)) as {automatic?:boolean;automaticGrant?:{sourceId:string};automaticGrants?:{sourceId:string}[];evidenceIds?:string[];originKey?:string;importJobId?:string};
         const grants=[...(job.automaticGrants??[]),...(job.automaticGrant?[job.automaticGrant]:[])];
@@ -278,11 +242,9 @@ export class BackgroundModelAuthorization {
     if(step.operationId.startsWith('query:')){
       return {id:'owner-query:'+step.operationId.slice('query:'.length),kind:'manual',roots:[step.operationId],connections:this.available()};
     }
-    if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&override==='manual'){
+    if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&step.operationId.startsWith('import:')){
       return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
     }
-    if(override==='automatic')return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
-    if(override==='manual')return {id:'owner-step:'+step.id,kind:'manual',roots:[step.operationId],connections:this.available()};
     return undefined;
   }
   private hasPersistedOwnerIntent(id:string,identity?:string):boolean{
@@ -465,29 +427,10 @@ export class BackgroundModelAuthorization {
     throw pending();
   }
   capture(connection?:ModelConnection){const authority=this.context.getStore();if(!authority)throw pending();return ()=>this.assertConnection(authority,connection);}
-  private persistBoundStepOverride(stepId:string,workId:string,step?:Pick<ExecutionStep,'kind'|'operationId'>){
-    if(!this.store.db.isTransaction)return;
-    const work=this.works.get(workId);if(!work)return;
-    let info=step;
-    if(!info&&this.hasTable('jobs')){
-      const row=this.store.db.prepare('SELECT kind,operation_id FROM jobs WHERE id=?').get(stepId);
-      if(row)info={kind:String(row.kind),operationId:String(row.operation_id)};
-    }
-    if(!info||isBatchStepKind(info.kind)||isBuiltinManualStep(info))return;
-    if(isMemoryStepKind(info.kind)){
-      if(work.kind==='manual'&&info.operationId.startsWith('memory:')&&this.isAutomaticMemoryJob(info.operationId.slice('memory:'.length))){
-        this.saveStepOverride(stepId,'manual');
-      }
-      return;
-    }
-    if(work.kind==='manual'&&(info.kind==='imports.prepare'||info.kind==='imports.commit'))this.saveStepOverride(stepId,'manual');
-    else if(work.kind==='automatic')this.saveStepOverride(stepId,'automatic');
-  }
-  private bindStep(stepId:string,id:string,step?:Pick<ExecutionStep,'kind'|'operationId'>){
+  private bindStep(stepId:string,id:string){
     const prior=this.stepWorks.get(stepId);
     if(prior&&prior!==id)throw new StoreError('Execution step already has a different model authority',409);
     if(!prior){putBounded(this.stepWorks,stepId,id);this.onStepBound?.(stepId);}
-    this.persistBoundStepOverride(stepId,id,step);
   }
   stepAuthority(stepId:string){
     const existing=this.stepWorks.get(stepId);
@@ -504,24 +447,39 @@ export class BackgroundModelAuthorization {
     const id=this.stepAuthority(parentId),work=id?this.works.get(id):undefined;
     if(!id||!work)throw pending();
     this.assert(work);this.bindStep(childId,id);
-    if(id.startsWith('batch:'))this.saveStepOverride(childId,id);
   }
   bindCurrentStep(step:ExecutionStep){return this.transaction(()=>this.captureStep(step));}
+  private markMemoryOwnerRetry(operationId:string){
+    if(!operationId.startsWith('memory:')||!this.hasTable('memory_jobs'))return;
+    const jobId=operationId.slice('memory:'.length);
+    const row=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId);
+    if(!row)return;
+    let isAuto=false;
+    try{
+      const job=JSON.parse(String(row.json)) as {automatic?:boolean;automaticGrant?:unknown;automaticGrants?:unknown[];importJobId?:string};
+      isAuto=Boolean(job.automatic===true||job.automaticGrant||job.automaticGrants?.length||job.importJobId?.startsWith('lifecycle:'));
+    }catch{return;}
+    if(!isAuto)return;
+    const state=this.state(),list=state.manualMemoryJobIds??[];
+    if(list.includes(jobId))return;
+    state.manualMemoryJobIds=[...list.slice(-255),jobId];
+    this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+  }
   renewOwnerRetryAuthority(step:ExecutionStep){
     const current=this.context.getStore()?.work;
-    const memory=step.operationId.startsWith('memory:')&&(step.kind==='memory.batch'||step.kind.startsWith('memory.phase.'));
+    const memory=step.operationId.startsWith('memory:')&&(step.kind==='memory.batch'||step.kind==='memory.phase'||step.kind.startsWith('memory.phase.'));
     const importPhase=typeof step.input.jobId==='string'&&step.operationId==='import:'+step.input.jobId&&
       (step.input.phase==='prepare'||step.input.phase==='commit')&&step.kind==='imports.'+step.input.phase;
     const retryable=memory?['failed','blocked','waiting'].includes(step.state):
       importPhase&&['failed','blocked','waiting','cancelled','stale'].includes(step.state);
     if(!this.store.db.isTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||!retryable)throw new StoreError('Owner retry authority is unavailable',409);
     const priorId=this.stepWorks.get(step.id),prior=priorId?this.works.get(priorId):undefined;
-    if(prior?.kind==='manual'&&prior.id===current.id){if(memory||importPhase)this.saveStepOverride(step.id,'manual');return;}
+    if(prior?.kind==='manual'&&prior.id===current.id){if(memory)this.markMemoryOwnerRetry(step.operationId);return;}
     if(prior?.kind==='manual'&&!same(prior.roots,current.roots)&&!(memory&&prior.roots.length===0))return;
     putBounded(this.stepWorks,step.id,current.id);
-    if(memory||importPhase)this.saveStepOverride(step.id,'manual');
+    if(memory)this.markMemoryOwnerRetry(step.operationId);
   }
-  captureStep(step:ExecutionStep){const id=this.currentId;if(id)this.bindStep(step.id,id,step);}
+  captureStep(step:ExecutionStep){const id=this.currentId;if(id)this.bindStep(step.id,id);}
   private resolveStepWork(step:ExecutionStep):{work:Work;inMemory:boolean}|undefined{
     const id=this.stepWorks.get(step.id);
     if(id){const work=this.works.get(id);if(work)return {work,inMemory:true};}

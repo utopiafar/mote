@@ -14,7 +14,7 @@ import {failureContext,isProviderQuotaWait,recoverableProviderFailure,retainFail
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {requestLocale} from './i18n.js';
 import type {Locale} from '@mote/shared/i18n';
-import {AgentProviderError,AgentResponseError,AgentTimeoutError,SYSTEM_PROMPT,skillCatalog,type QueryInput} from '@mote/agent';
+import {AgentProviderError,AgentResponseError,AgentTimeoutError,type QueryInput} from '@mote/agent';
 import {memoryProfile,memoryRangeSelectionProfile} from './memory-profiles.js';
 import {conversationMemoryInstruction} from './conversation-memory.js';
 import {MemoryStrategies} from './memory-strategies.js';
@@ -864,13 +864,18 @@ export class MemoryPipeline {
   }
   private generationContract(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):string {
     const selected=chunks[0]?.strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
-    const contract=this.workContract(job,batch);
-    const originalProfile=memoryProfile(this.options.memories.readEvidence([chunks[0].id])[0]);
-    const profile=selected?{prompt:selected.extract.prompt+'\n'+memoryCandidateOutputContract(contract),version:selected.binding.extract.fingerprint}:contract?{...memoryRangeSelectionProfile(this.options.memories.readEvidence([chunks[0].id])[0]),prompt:memoryRangeSelectionProfile(this.options.memories.readEvidence([chunks[0].id])[0]).prompt+'\n'+memoryCandidateOutputContract(contract)}:originalProfile;
-    const members=this.workMembers(job,batch,chunks).map(({scope:_scope,state:_state,memoryIds:_ids,...member})=>member).sort((a,b)=>a.key.localeCompare(b.key));
-    const context=this.workMembers(job,batch,batch.contextChunks??[]).map(({scope:_scope,state:_state,memoryIds:_ids,...member})=>member).sort((a,b)=>a.key.localeCompare(b.key));
-    const readScope=this.contextReadScope(job,batch),readContract=[1,readScope.ranges.sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset),readScope.chunks.map(({id,fingerprint})=>({id,fingerprint})).sort((a,b)=>a.id.localeCompare(b.id))];
-    return sha256(JSON.stringify(['memory-generation@2',...readContract,SYSTEM_PROMPT,{...profile,prompt:profile.prompt+conversationMemoryInstruction(job.originKey)},skillCatalog().find(skill=>skill.id===(selected||contract?'memory-strategy':memoryProfile(this.options.memories.readEvidence([chunks[0].id])[0]).skill))?.version,batch.skillVersion??job.skillVersion,job.configuration?.fingerprint??this.options.models.configuration?.(job.modelProfileId,job.modelOverride)?.fingerprint,job.modelOverride??this.options.models.model(job.modelProfileId),job.language,job.timeZone,members,context,batch.workerGoal??job.workPackage?.goal,batch.workerInstruction??job.workPackage?.instruction,this.options.memories.readEvidence([...new Set([...chunks,...(batch.contextChunks??[])].map(chunk=>chunk.id))]).sort((a,b)=>a.id.localeCompare(b.id)),true,this.inspectionHistory(job,batch).map(({targets,contextMembers})=>({targets:targets.sort((a,b)=>a.key.localeCompare(b.key)),contextMembers:contextMembers.sort((a,b)=>a.key.localeCompare(b.key))})).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))),this.authorizedMembers(job,batch).map(({scope:_scope,state:_state,memoryIds:_ids,...member})=>member).sort((a,b)=>a.key.localeCompare(b.key)),contract||job.workPackage||this.ownerQuestions&&this.options.phases.review?memoryWorkInstruction(this.workMembers(job,batch,chunks)):undefined]));
+    const contract=this.workContract(job,batch)??null;
+    const record=chunks[0]?this.options.memories.readEvidence([chunks[0].id])[0]:undefined;
+    const fallback=record?(contract?memoryRangeSelectionProfile(record):memoryProfile(record)):undefined;
+    const strategyId=selected?.binding.extract.id??fallback?.id??'default';
+    const strategyMajor=String(selected?.binding.extract.version??fallback?.version??'1').split('.')[0];
+    const hasWorkMembers=Boolean(contract||job.workPackage||(this.ownerQuestions&&this.options.phases.review));
+    const targetFingerprints=hasWorkMembers
+      ?this.workMembers(job,batch,chunks).map(member=>member.key).sort()
+      :[...chunks]
+        .map(chunk=>[chunk.id,chunk.offset,chunk.length,chunk.fingerprint] as const)
+        .sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1]||a[2]-b[2]);
+    return sha256(JSON.stringify(['memory-generation@3',contract,strategyId,strategyMajor,targetFingerprints]));
   }
   private authorizedMembers(job:MemoryJob,batch:StoredBatch,snapshot?:EvidenceSnapshot,sizing?:MemorySizingSnapshot):MemoryWorkMember[]{
     return this.workMembers(job,{...batch,materialRefs:job.materialRefs},this.contextReadScope(job,batch).chunks,snapshot,sizing);
@@ -1213,7 +1218,8 @@ export class MemoryPipeline {
         if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode)))for(const child of db.prepare("SELECT id FROM jobs WHERE kind LIKE 'context-dag.%' AND payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId')=? AND state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
         const batchGeneration=this.generationContract(job,batch,batch.chunks);
         const reviewFailure=quotaOnly?undefined:this.phaseOutputs.latestPhaseFailure(batch.id,'review',batchGeneration);
-        const extractionFailure=quotaOnly?undefined:this.phaseOutputs.retryFailed(batch.id,ownerAction,batchGeneration);
+        const phaseFailure=this.phaseOutputs.retryFailed(batch.id,ownerAction,batchGeneration,configurationChanged||changingProvider);
+        const extractionFailure=quotaOnly?undefined:phaseFailure;
         // A startup failure before any request is sent does not indicate an
         // oversized input; retrying keeps the existing read scope unchanged.
         // Capacity rejections (processing_limit) still clear/split on retry even
@@ -1683,7 +1689,7 @@ export class MemoryPipeline {
           const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@2',generation,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
           const draftKey=draftKeyFor(generationContract);
           const priorModel=batch.extractionConfiguration;
-          const savedDraftKey=priorModel?draftKeyFor(this.generationContract({...job,configuration:priorModel,modelOverride:priorModel.model},batch,chunks)):draftKey;
+          const savedDraftKey=draftKey;
           // Direct extraction also contains deletion admission. A changed
           // deletion policy must recheck the raw draft, not replay its verdict.
           const directExtraction=selected?selected.review===null:this.options.phases.defaultReviewMode==='direct';

@@ -139,16 +139,16 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       const id=job.id,operationId='memory:'+id,control=dependencies.modelAuthorizationHost.control;
       const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
       return control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),()=>{
-        for(const row of dependencies.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind='memory.batch' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
+        for(const row of dependencies.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind='memory.batch' OR kind='memory.phase' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')").all(operationId)){
           const step=pipeline.engine.get(String(row.id));
           if(!step)continue;
           const parent=step.kind==='memory.batch';
           const batch=batches.get(parent?step.id:String(step.input.batchId??''));
           if(options.batchId&&batch?.id!==options.batchId)continue;
-          const selectingModel=parent&&batch&&options.selectedProvider!==undefined&&pipeline.retrySelectsModel(job,batch,options.selectedProvider,options.quotaOnly);
+          const currentPhase=(step.kind==='memory.phase'||step.kind.startsWith('memory.phase.'))&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
+          const selectingModel=(parent||currentPhase)&&batch&&options.selectedProvider!==undefined&&pipeline.retrySelectsModel(job,batch,options.selectedProvider,options.quotaOnly);
           if(options.quotaOnly&&!selectingModel)continue;
           if(!control.stepAuthority(step.id)){control.bindCurrentStep(step);continue;}
-          const currentPhase=step.kind.startsWith('memory.phase.')&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
           const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
             step.state==='waiting'&&step.error==='background_model_authorization_required';
           const waitingForModel=(parent||currentPhase)&&job.status==='waiting_for_model'&&

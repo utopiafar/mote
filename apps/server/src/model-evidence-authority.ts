@@ -122,9 +122,9 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     ))throw Object.assign(new ProviderFailure({category:'permanent',code:'context_evidence_restricted'}),{statusCode:409,code:'context_evidence_restricted'});
   };
   const assertModelEvidenceAsync=async(input:QueryInput)=>{
-    // Original-only Memory inputs can have no context groups. They still need
-    // real event-loop boundaries around their complete synchronous guards;
-    // an already-resolved promise only extends the current microtask burst.
+    // One real event-loop boundary before entering the agent lets lease renewal,
+    // cancellation and withdrawal land outside any SQLite transaction without
+    // fragmenting large batches into 256-item multi-turn scanning loops.
     await yieldEventLoop();input.signal?.throwIfAborted();
     selectedQueryMaterial(input);
     selectedQueryEvidence(input);
@@ -132,25 +132,16 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     assertModelContext(input);
     const policy=querySourcePolicy(input,sourceAllowed);
     const ownerChatScope=ownerChatMemoryScope(input),deletionContextIds=new Set(input.derivedContextEvidenceIds??[]);
-    // This is scheduling granularity, not a scope or processing limit. Inspect
-    // every dependency while allowing lease renewal, cancellation and intake.
     for(const group of modelContextGroups(input)){
       const retired=group.snapshot?conversations.assertHistoryContext(group.snapshot):undefined;
       if(group.snapshot){
-        const originals=conversations.historyOriginalDependencies(group.snapshot);if(!originals.complete)throw contextFailure('context_evidence_restricted');
-        for(let offset=0;offset<originals.ids.length;offset+=256){
-          input.signal?.throwIfAborted();
-          if(!evidenceReader.contextDependenciesAllowed(originals.ids.slice(offset,offset+256),policy,true,retired))throw contextFailure('context_evidence_restricted');
-          await yieldEventLoop();
-        }
+        const originals=conversations.historyOriginalDependencies(group.snapshot);
+        if(!originals.complete||!evidenceReader.contextDependenciesAllowed(originals.ids,policy,true,retired))throw contextFailure('context_evidence_restricted');
       }
       for(const ids of evidenceReader.contextDependencyGroups(group.ids,ownerChatScope!==undefined)){
-        input.signal?.throwIfAborted();
         if(!evidenceReader.contextDependenciesAllowed(ids,policy,group.historical,retired,deletionContextIds,ownerChatScope))throw contextFailure('context_evidence_restricted');
-        await yieldEventLoop();
       }
     }
-    await yieldEventLoop();input.signal?.throwIfAborted();
     if(ownerChatScope&&input.openingMemories?.length&&!evidenceReader.currentMemoryLeadsAllowed(input.openingMemories,input.contextTime,ownerChatScope))throw contextFailure('context_evidence_restricted');
   };
   const assertOwnerChatMemoryBodies=(ids:string[],input:QueryInput)=>{
