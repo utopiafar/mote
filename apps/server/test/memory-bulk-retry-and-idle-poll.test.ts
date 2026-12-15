@@ -409,3 +409,43 @@ test('recoverableMemoryJobs excludes MaterialMemoryWork-owned material:* and mem
   insert('config-wait',{status:'waiting_for_model',errorCode:'configuration_changed',originKey:null});
   assert.deepEqual(recoverableMemoryJobs(node.store,{} as never),['manual-1']);
 });
+
+test('POST /api/memory-jobs/retry-failed supports explicit configuration_changed model-wait bulk retry without affecting default failed-only mode',async t=>{
+  const node=await createNode(t,async input=>{
+    const members=(input.taskContext?.memoryWork as {members?:Array<{key:string}>}|undefined)?.members??[];
+    return {answer:JSON.stringify({memories:[],coverage:members.map(m=>({key:m.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
+  });
+  const noteId=randomUUID();
+  const noteRes=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id:noteId,deviceId:'d',deviceName:'D',platform:'import',capturedAt:new Date().toISOString(),text:'Config changed bulk retry fixture note'}});
+  assert.equal(noteRes.statusCode,201,noteRes.body);
+  const startRes=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:[noteId]}});
+  assert.equal(startRes.statusCode,202,startRes.body);
+  const jobId=(startRes.json() as {id:string}).id;
+  await until(()=>node.memoryPipeline.get(jobId).status==='completed');
+
+  // Simulate a waiting_for_model (configuration_changed) job with 1 pending blocked batch.
+  const jobRow=JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(jobId)!.json));
+  const batchRow=node.store.db.prepare('SELECT id,json FROM memory_batches WHERE job_id=?').get(jobId) as {id:string;json:string};
+  const batchJson=JSON.parse(batchRow.json);
+  batchJson.status='pending';batchJson.errorCode='configuration_changed';
+  jobRow.status='waiting_for_model';jobRow.errorCode='configuration_changed';jobRow.completedBatches=0;jobRow.pendingBatches=1;
+  jobRow.configuration={owner:'models',fingerprint:'old-fp',revision:0,profileId:'env:deployment',provider:'deepseek',model:'fixture-model'};
+  node.store.db.prepare('DELETE FROM memory_checkpoints').run();
+  node.store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(JSON.stringify(batchJson),batchRow.id);
+  node.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(JSON.stringify(jobRow),jobId);
+  node.store.db.prepare("UPDATE jobs SET state='blocked',error='configuration_changed' WHERE id=?").run(batchRow.id);
+
+  // Default retry-failed (no errorCodes) leaves waiting_for_model untouched.
+  const defaultRes=await node.app.inject({method:'POST',url:'/api/memory-jobs/retry-failed',headers,payload:{}});
+  assert.equal(defaultRes.statusCode,202,defaultRes.body);
+  assert.equal((defaultRes.json() as {retried:number}).retried,0);
+  assert.equal(node.memoryPipeline.get(jobId).status,'waiting_for_model');
+
+  // Explicit errorCodes:['configuration_changed'] rebases and completes the job.
+  const configRes=await node.app.inject({method:'POST',url:'/api/memory-jobs/retry-failed',headers,payload:{errorCodes:['configuration_changed'],limit:10}});
+  assert.equal(configRes.statusCode,202,configRes.body);
+  const body=configRes.json() as {retried:number;jobIds:string[]};
+  assert.equal(body.retried,1);
+  assert.deepEqual(body.jobIds,[jobId]);
+  await until(()=>node.memoryPipeline.get(jobId).status==='completed');
+});

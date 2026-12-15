@@ -1245,10 +1245,23 @@ export class MemoryPipeline {
       }
       // Keep queued siblings' read scopes on a retry with the same model.
       // A previous capacity split may have deliberately omitted background.
-      // Rebinding a model can replan pending work without a saved extraction.
-      if(!quotaOnly&&!active&&capacity&&configurationChanged)for(const batch of batches)if(batch.status==='pending'&&!this.phaseOutputs.hasExtraction(batch.id)){
-        if(modelProfileId!==undefined)delete batch.splitForCapacityRetry;
-        delete batch.readRanges;this.saveBatch(batch);
+      // Rebinding a model can replan pending work without a saved extraction,
+      // and coalesce previously over-fragmented untouched pending batches.
+      if(!quotaOnly&&!active&&capacity&&configurationChanged){
+        const retriedIds=new Set(retries.map(b=>b.id));
+        const coalesced=!batchId&&this.coalescePendingBatches(job,batches,retriedIds);
+        const currentBatches=coalesced?this.batches(id):batches;
+        for(const batch of currentBatches)if(batch.status==='pending'&&!this.phaseOutputs.hasExtraction(batch.id)){
+          const hadReadRanges=batch.readRanges!==undefined;
+          const clearSplit=modelProfileId!==undefined&&batch.splitForCapacityRetry!==undefined;
+          if(clearSplit)delete batch.splitForCapacityRetry;
+          if(hadReadRanges)delete batch.readRanges;
+          if(hadReadRanges||clearSplit)this.saveBatch(batch);
+        }
+        if(coalesced){
+          const c=this.counts(id);
+          job.totalBatches=Number(c.total);job.pendingBatches=Number(c.pending);job.completedBatches=Number(c.completed);job.failedBatches=Number(c.failed);
+        }
       }
       job.status='queued';delete job.errorCode;this.saveJob(job);
       if(batchId||modelProfileId!==undefined&&previousConfiguration!==job.configuration?.fingerprint)this.engine.preferOperationOnce('memory.batch','memory:'+id);
@@ -1260,6 +1273,108 @@ export class MemoryPipeline {
       if(own)db.exec('COMMIT');
     }catch(error){if(own){if(db.isTransaction){db.exec('ROLLBACK');}}throw error;}
     const completion=this.run(id);if(active)this.wake();return {job:this.get(id),completion};
+  }
+  /** When an idle job is rebased onto a changed model configuration (for example
+   * a larger context window), coalesce adjacent untouched pending batches back
+   * up to the character & model budget so previously over-fragmented batches
+   * are not executed one sentence at a time. Completed, in-flight, retried,
+   * superseded, and extraction-bearing batches stay untouched, and exact chunk
+   * coverage is strictly conserved. */
+  private coalescePendingBatches(job:MemoryJob,batches:StoredBatch[],retriedIds:ReadonlySet<string>):boolean{
+    const eligible=batches.filter(batch=>
+      batch.status==='pending'&&batch.attempts===0&&!retriedIds.has(batch.id)&&
+      !batch.feedbackOnly&&!batch.supersededBy?.length&&!batch.contextFeedbackChildId&&
+      !this.phaseOutputs.hasExtraction(batch.id)&&batch.chunks.length>0);
+    if(eligible.length<2)return false;
+    const compatKey=(batch:StoredBatch)=>JSON.stringify([
+      batch.strategy??null,batch.workContract??null,batch.workerGoal??null,batch.workerInstruction??null,
+      batch.skillVersion??null,batch.replanRound??0,batch.artifactRefs??[],batch.contextChunks??[],
+      batch.contextRanges??[],batch.chunks[0]?.group??'',
+    ]);
+    const byCompat=new Map<string,StoredBatch[]>();
+    for(const batch of eligible){
+      const key=compatKey(batch);
+      const list=byCompat.get(key)??[];
+      list.push(batch);
+      byCompat.set(key,list);
+    }
+    const budget=job.batchCharacters;
+    let records:Map<string,ReturnType<MemoryStore['readEvidence']>[number]>|undefined;
+    let nextIndex=batches.reduce((max,b)=>Math.max(max,b.index),-1)+1;
+    let changed=false;
+    const db=this.store.db;
+    const deleteBatchDeps=db.prepare('DELETE FROM memory_batch_dependencies WHERE batch_id=?');
+    const deleteBatchRow=db.prepare('DELETE FROM memory_batches WHERE id=?');
+    const deleteJobStep=db.prepare("DELETE FROM jobs WHERE id=? AND state!='running'");
+    for(const groupBatches of byCompat.values()){
+      if(groupBatches.length<2)continue;
+      const ordered=groupBatches.slice().sort((a,b)=>a.index-b.index);
+      const allChunks=ordered.flatMap(b=>b.chunks);
+      const first=ordered[0]!;
+      const selected=(first.strategy?first.strategy.workContract:first.workContract??job.workContract)==='range-evaluation@1';
+      const packed:Chunk[][]=[];
+      let current:Chunk[]=[],chars=0;
+      for(const chunk of allChunks){
+        if(current.length&&(current[0]!.group!==chunk.group||chars+chunk.length>budget||!selected&&current.length>=20)){
+          packed.push(current);current=[];chars=0;
+        }
+        current.push(chunk);chars+=chunk.length;
+      }
+      if(current.length)packed.push(current);
+      // Fast pre-check: if character packing alone cannot reduce batch count, keep existing batches intact.
+      if(packed.length>=ordered.length)continue;
+      if(!records){
+        const allIds=[...new Set([...job.evidenceIds,...job.authorizedChunks.map(c=>c.id),...batches.flatMap(b=>[...b.chunks,...(b.contextChunks??[])].map(c=>c.id))])];
+        records=new Map(this.options.memories.readEvidence(allIds).map(r=>[r.id,r]));
+      }
+      const planUnion=[...new Set(ordered.flatMap(b=>b.planIds??[]))];
+      const mergedMaterials=[...new Map(ordered.flatMap(b=>this.batchScope(job,b).materialInputs).map(pin=>[JSON.stringify(pin),pin])).values()];
+      const mergedRefs=Object.assign({},...ordered.map(b=>this.batchScope(job,b).materialRefs)) as Record<string,string>;
+      const template:StoredBatch={...first,materialInputs:mergedMaterials,materialRefs:mergedRefs,...(planUnion.length?{planIds:planUnion}:{})};
+      const candidates:StoredBatch[]=packed.map((chunks,i)=>({
+        id:randomUUID(),index:nextIndex+i,status:'pending',attempts:0,memoryIds:[],
+        strategy:first.strategy,workContract:first.workContract,workerGoal:first.workerGoal,
+        workerInstruction:first.workerInstruction,skillVersion:first.skillVersion,
+        artifactRefs:first.artifactRefs,replanRound:first.replanRound,
+        contextChunks:first.contextChunks,contextRanges:first.contextRanges,
+        chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),
+        ...this.sliceBatchScope(job,template,chunks),
+      }));
+      const {batches:bounded,chunkSplits}=this.budgetBatches(job,candidates,records);
+      if(bounded.length>=ordered.length)continue;
+      // Strict range-length conservation check before replacing any persisted batch.
+      const sumLen=(list:StoredBatch[])=>list.reduce((s,b)=>s+b.chunks.reduce((cs,c)=>cs+c.length,0),0);
+      if(sumLen(bounded)!==sumLen(ordered))continue;
+      if(chunkSplits.size)job.authorizedChunks=expandChunkSplits(job.authorizedChunks,chunkSplits);
+      const replacedIds=ordered.map(b=>b.id),replacedSet=new Set(replacedIds);
+      const newIds:string[]=[];
+      for(const child of bounded){
+        child.index=nextIndex++;
+        if(job.workPackage||job.workContract||child.workContract||child.strategy?.workContract){
+          child.coverage=this.workMembers(job,child,child.chunks,records);
+        }
+        this.insertBatch(job.id,child);
+        newIds.push(child.id);
+      }
+      for(const oldId of replacedIds){
+        this.phaseOutputs.retireWaiting(job.id,oldId);
+        deleteBatchDeps.run(oldId);
+        deleteBatchRow.run(oldId);
+        deleteJobStep.run(oldId);
+      }
+      for(const parent of batches){
+        if(replacedSet.has(parent.id)||!parent.supersededBy?.some(cid=>replacedSet.has(cid)))continue;
+        parent.supersededBy=[...new Set(parent.supersededBy.flatMap(cid=>replacedSet.has(cid)?newIds:[cid]))];
+        this.saveBatch(parent);
+      }
+      for(const plan of this.inputPlans.list(job.id)){
+        if(!plan.batchIds?.some(bid=>replacedSet.has(bid)))continue;
+        plan.batchIds=[...new Set(plan.batchIds.flatMap(bid=>replacedSet.has(bid)?newIds:[bid]))];
+        this.inputPlans.put(plan);
+      }
+      changed=true;
+    }
+    return changed;
   }
   private validateStep(step:ExecutionStep){
     const row=this.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(String(step.input.batchId));if(!row)return false;
