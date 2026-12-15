@@ -14,7 +14,7 @@ export type ModelDisclosure={sourceId:string};
 /** The owner switch. `excludedSourceIds` is the only remaining scope: new
  * sources participate by default, and an excluded source can be re-included. */
 export type ModelAuthorityView={revision:number;state:'off'|'on';excludedSourceIds:string[]};
-type State=ModelAuthorityView&{lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[]};
+type State=ModelAuthorityView&{lastOperation?:string;lastCommand?:string;manualMemoryJobIds?:string[];automaticStepIds?:string[]};
 export type AutomaticModelPurpose=`memory:${string}`|'memory'|'working'|'insight'|'activity'|'actions'|'image'|'file'|'embedding'|'semantic'|'integration'|'assistant';
 type AutomaticWork={id:string;kind:'automatic';purpose:AutomaticModelPurpose;roots:string[];sourceIds:Set<string>};
 type ManualWork={id:string;kind:'manual'|'probe';roots:string[];connections:ModelConnection[]};
@@ -77,7 +77,7 @@ export class BackgroundModelAuthorization {
     return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   }
   private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='background-model-authorization'").get()!.value));}
-  view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,manualMemoryJobIds:___,...view}=this.state();return view;}
+  view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,manualMemoryJobIds:___,automaticStepIds:____,...view}=this.state();return view;}
   private transaction<T>(write:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
   command(raw:unknown){
     const input=command.parse(raw),encoded=JSON.stringify(input);
@@ -244,6 +244,9 @@ export class BackgroundModelAuthorization {
     }
     if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&step.operationId.startsWith('import:')){
       return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
+    }
+    if(this.state().automaticStepIds?.includes(step.id)){
+      return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
     }
     return undefined;
   }
@@ -479,7 +482,20 @@ export class BackgroundModelAuthorization {
     putBounded(this.stepWorks,step.id,current.id);
     if(memory)this.markMemoryOwnerRetry(step.operationId);
   }
-  captureStep(step:ExecutionStep){const id=this.currentId;if(id)this.bindStep(step.id,id);}
+  captureStep(step:ExecutionStep){
+    const id=this.currentId;
+    if(!id)return;
+    this.bindStep(step.id,id);
+    if(!this.store.db.isTransaction)return;
+    const work=this.works.get(id);
+    if(work?.kind==='automatic'&&!isBatchStepKind(step.kind)&&!isMemoryStepKind(step.kind)&&!step.operationId.startsWith('query:')&&!step.operationId.startsWith('import:')){
+      const state=this.state(),list=state.automaticStepIds??[];
+      if(!list.includes(step.id)){
+        state.automaticStepIds=[...list.slice(-511),step.id];
+        this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+      }
+    }
+  }
   private resolveStepWork(step:ExecutionStep):{work:Work;inMemory:boolean}|undefined{
     const id=this.stepWorks.get(step.id);
     if(id){const work=this.works.get(id);if(work)return {work,inMemory:true};}
