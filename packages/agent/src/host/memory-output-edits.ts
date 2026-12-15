@@ -26,7 +26,7 @@ export interface MemoryReviewDraft {
   readonly citationIds: readonly string[];
 }
 
-type MemoryOutput = {memories: unknown[]; coverage: unknown[]} & Record<string, unknown>;
+type MemoryOutput = {memories: unknown[]; coverage?: unknown[]} & Record<string, unknown>;
 type Reply = {answer: string; citationIds: string[]; bare?: boolean};
 type RepairBase = {scope: MemoryRepairScope; reply: Reply};
 const object = (value: unknown): Record<string, unknown> | undefined =>
@@ -64,7 +64,7 @@ function json(text: string): Record<string, unknown> | undefined {
 }
 function work(text: string): MemoryOutput | undefined {
   const value = json(text);
-  if (Array.isArray(value?.memories) && Array.isArray(value.coverage)) return value as MemoryOutput;
+  if (Array.isArray(value?.memories) && (value.coverage === undefined || Array.isArray(value.coverage))) return value as MemoryOutput;
 }
 
 const CONVERSATION_TARGET_PATTERN = /^(evidence|events|memoryCandidates)\[(\d+)\]$|^workRecords\[(\d+)\]\.(requirements|constraints|decisions|results|validation|openItems|artifactRefs)\[(\d+)\]$/;
@@ -119,8 +119,9 @@ export function prepareMemoryRepair(text: string, scope: MemoryRepairScope, allo
     return {scope, reply};
   }
   const value = work(reply.answer);
-  if (!value || !indexIn(scope.index,value[scope.section])) return;
-  const row = object(value[scope.section][scope.index]);
+  const rows = value?.[scope.section];
+  if (!value || !Array.isArray(rows) || !indexIn(scope.index, rows)) return;
+  const row = object(rows[scope.index]);
   if (!row) return;
   if (scope.spanIndex !== undefined && (scope.section !== 'memories' || !Array.isArray(row.evidence) || !indexIn(scope.spanIndex,row.evidence) || typeof object(row.evidence[scope.spanIndex])?.id !== 'string')) return;
   return {scope, reply};
@@ -132,7 +133,7 @@ function referencedIds(value: MemoryOutput) {
     const evidenceIds = object(row)?.evidenceIds;
     if (Array.isArray(evidenceIds)) for (const id of evidenceIds) if (typeof id === 'string') ids.add(id);
   }
-  for (const row of value.coverage) {
+  for (const row of value.coverage ?? []) {
     const evidence = object(object(row)?.question)?.evidence;
     if (Array.isArray(evidence)) for (const proof of evidence) {
       const id = object(proof)?.id;
@@ -208,7 +209,8 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
   if (!replacement) return text;
   const value = work(base.reply.answer)!;
   const {section,index,spanIndex} = base.scope;
-  const row = object(value[section][index])!;
+  const rows = value[section] as unknown[];
+  const row = object(rows[index])!;
   if (spanIndex !== undefined) {
     const evidence = row.evidence as unknown[];
     const prior = object(evidence[spanIndex]);
@@ -218,7 +220,7 @@ export function applyMemoryRepair(text: string, base: RepairBase, task?: Record<
   } else {
     // The repaired coverage row must still account for the same target.
     if (section === 'coverage' && resolveCoverageKey(replacement, task) !== resolveCoverageKey(row, task)) return text;
-    value[section][index] = replacement;
+    rows[index] = replacement;
   }
   if (effectiveBare) return JSON.stringify(value);
   return envelope(value,base.reply.citationIds,reply.citationIds);
@@ -298,7 +300,8 @@ export function diagnoseMemoryRepairPatch(text: string, base: RepairBase, task?:
   }
   const value = work(base.reply.answer)!;
   const {section, index, spanIndex} = base.scope;
-  const row = object(value[section][index])!;
+  const rows = value[section] as unknown[];
+  const row = object(rows[index])!;
   if (spanIndex !== undefined) {
     const evidence = row.evidence as unknown[];
     const prior = object(evidence[spanIndex]);
@@ -330,9 +333,11 @@ export function applyMemoryReviewEdits(text: string, draft: MemoryReviewDraft, t
   const patch = reply && json(reply.answer);
   if (!value || !reply || !patch || Object.keys(patch).length !== 2 ||
       !Array.isArray(patch.memoryChanges) || !Array.isArray(patch.coverageChanges)) return text;
+  const coverageRows = value.coverage ?? [];
+  if (patch.coverageChanges.length && !Array.isArray(value.coverage)) return text;
   for (const [changes, rows, key] of [
     [patch.memoryChanges,value.memories,'candidate'],
-    [patch.coverageChanges,value.coverage,'row'],
+    [patch.coverageChanges,coverageRows,'row'],
   ] as const) {
     const seen = new Set<number>();
     if (changes.length > rows.length) return text;

@@ -10,7 +10,7 @@ import {claimSchema,MemoryStore,MemoryOutputValidationError} from './memory.js';
 import {memoryProfile} from './memory-profiles.js';
 import type {MemoryWorkContract} from './memory-strategy-contract.js';
 import {retainErrorIdentity,retainFailureContext} from './execution-failures.js';
-import {locateMemoryQuote,validationFeedback,withAuthorityKeyGuard} from './memory-validation.js';
+import {locateMemoryQuote,tolerantModelDatetimeSchema,validationFeedback,withAuthorityKeyGuard} from './memory-validation.js';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?'':value,schema);
@@ -33,7 +33,7 @@ export const workRecordSchema=withAuthorityKeyGuard(z.object({title:z.string().m
  validation:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),openItems:nullToEmptyArray(z.array(conversationClaimSchema).max(32).default([])),
  artifactRefs:nullToEmptyArray(z.array(withAuthorityKeyGuard(conversationClaimObject.extend({ref:z.string().min(1).max(2000)}))).max(32).default([])),
 }));
-export const semanticEventObject=z.object({statement:z.string().min(1).max(1200),occurredAt:optionalNullish(z.string().datetime({offset:true})),uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(24),
+export const semanticEventObject=z.object({statement:z.string().min(1).max(1200),occurredAt:tolerantModelDatetimeSchema(),uncertainty:nullToEmptyString(z.string().max(1000).default('')),evidence:z.array(quote).min(1).max(24),
  actor:optionalNullish(conversationClaimContext.actor),status:optionalNullish(conversationClaimContext.status),basis:optionalNullish(conversationClaimContext.basis),sourceTime:conversationClaimContext.sourceTime});
 export const semanticEventSchema=withAuthorityKeyGuard(semanticEventObject);
 export const actionCueSchema=withAuthorityKeyGuard(z.object({kind:z.enum(['calendar.create','calendar.update','calendar.cancel','calendar.complete']),event:calendarDraftSchema,uncertainty:nullToEmptyString(z.string().max(2000).default('')),evidence:z.array(quote).min(1).max(32)}));
@@ -133,7 +133,10 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
   if(!records.length)return [{kind:'semantic',text:'No textual evidence is available in this bounded segment.',metadata:{artifactId:artifact.id,artifactRevision:artifact.revision,evidenceRanges:[],citations:[],complete:false}}];
   const profile=memoryProfile(records[0]),ranges=records.map(r=>({id:r.id,offset:0,length:r.ocrText.length}));
   const anchors=buildEvidenceAnchorsFromRanges(records,ranges).anchors;
+  let lastParsed:{key:string;value:ReturnType<typeof parseSemanticProducts>}|undefined;
   const parse=(result:QueryResult)=>{
+   const cacheKey=JSON.stringify([result.runId,result.answer,result.rawAnswerBytes,result.citations.map(c=>c.id)]);
+   if(lastParsed?.key===cacheKey)return lastParsed.value;
    const hostExpanded=result.rawAnswerBytes!==undefined;
    const rawBytes=result.rawAnswerBytes??Buffer.byteLength(result.answer);
    if(rawBytes>64000)throw retainFailureContext(retainErrorIdentity(new StoreError('Semantic output exceeds the 64 KB raw response budget',502)),{causeCode:'size_exceeded',errorName:'StoreError',errorDetail:`problem=size_exceeded; rawBytes=${rawBytes}`});
@@ -147,6 +150,7 @@ export function semanticProcessor(options:{store:Store;memories:MemoryStore;quer
    }
    const output=parseSemanticProducts(expandedText,records,result.citations.map(c=>c.id),undefined,undefined,usedAnchorExpansion?256000:64000);
    options.memories.extract({...result,answer:JSON.stringify({memories:output.memoryCandidates})},selected.model,{profile:profile.id,evidenceRanges:ranges,validateOnly:true});
+   lastParsed={key:cacheKey,value:output};
    return output;
   };
   const host={operationId:input.execution?.operationId??'semantic:'+artifact.id,jobId:input.execution?.jobId,requestId:randomUUID()};
