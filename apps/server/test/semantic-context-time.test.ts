@@ -34,14 +34,16 @@ const realTime=(value:string|undefined,start:number)=>{assert.ok(value);assert.o
 async function disabled(node:Node){const s=node.lifecycle.settings();await node.lifecycle.save({revision:node.configService.revision,settings:{...s,consolidation:{...s.consolidation,enabled:false},insights:{...s.insights,enabled:false},working:{...s.working,enabled:false}}});}
 async function appFixture(t:TestContext,query:(input:QueryInput,reader:ContextReader)=>Promise<QueryResult>,clock?:()=>string){
   const directory=mkdtempSync(join(tmpdir(),'mote-semantic-clock-'));
-  const node=await buildApp(config(directory),{backgroundWorker:false,semanticContextTime:clock,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
+  const node=await buildApp(config(directory),{backgroundWorker:false,semanticContextTime:clock,createModelAgent:async(_settings,reader,host)=>({configured:true,close:async()=>{},query:async(input,lease)=>{
     lease?.onFinalizer?.('host');
-    try{
-      const topic=fixtureTopicResult(input);
-      const result=topic??await query(input,reader);
-      hostRun(input);
-      return input.responseMode==='memory-extraction'&&!topic?fixtureMemoryWorkResult(input,result):result;
-    }catch(error){hostRun(input,{terminal:'failed'});throw error;}
+    return host!.runModel!(async()=>{
+      try{
+        const topic=fixtureTopicResult(input);
+        const result=topic??await query(input,reader);
+        hostRun(input);
+        return input.responseMode==='memory-extraction'&&!topic?fixtureMemoryWorkResult(input,result):result;
+      }catch(error){hostRun(input,{terminal:'failed'});throw error;}
+    },input.signal);
   }})});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   await disabled(node);await node.app.ready();await authorizeFixtureModels(node);return {node,directory};
@@ -133,7 +135,7 @@ test('Ask samples before model queuing and every working summary inherits the sa
   const entered=deferred(),release=deferred(),thirdSample=deferred();let samples=0,semantic=early;const calls:QueryInput[]=[];
   t.after(()=>release.resolve());
   const {node}=await appFixture(t,async input=>{calls.push(input);if(input.skill==='working-memory')assert.deepEqual(input.contextEvidenceDependencies,{version:1,complete:true,ids:[]});if(input.question==='Generated blocker'){entered.resolve();await release.promise;}return empty(input.skill==='working-memory'?'Generated complete summary':'Generated answer');},()=>{samples++;if(samples===3)thirdSample.resolve();return semantic;});
-  node.featureServices.interactiveGate.configure(1);
+  node.featureServices.llmGate.configure(4,1);
   const conversations=node.conversations;
   let conversationId:string|undefined;
   // These owner-generated prefixes read no original evidence. Their complete

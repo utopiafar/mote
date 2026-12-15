@@ -9,7 +9,7 @@ import {randomUUID} from 'node:crypto';
 import {ProviderFailure} from '@mote/shared';
 import type {PluginScope} from '@mote/plugin-api/contracts';
 import {ConfigService} from '../src/config-service.js';
-import {ExecutionSettings,executionSettingsSchema} from '../src/execution-settings.js';
+import {ExecutionSettings,executionSettingsObjectSchema,executionSettingsSchema} from '../src/execution-settings.js';
 import {ExecutionFailure,type ExecutionHandler,type ExecutionGrant} from '../src/execution-engine.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {modelConnection} from '../src/background-model-authorization.js';
@@ -106,15 +106,16 @@ test('quiesce refuses new work but lets an accepted lease commit without startin
   await f.restart();await f.install([base]);await f.platform.submission.drain([queued]);assert.equal(f.platform.receipt(queued).step?.state,'succeeded');
 });
 
-test('four real gates consume configuration and durable provider cooldowns survive resource replacement',async t=>{
+test('leaf provider gate consumes configuration and durable provider cooldowns survive resource replacement',async t=>{
   const f=await fixture(t),settings={protocol:'openai-completions' as const,provider:'custom',baseUrl:'http://127.0.0.1:1234/v1',apiKey:'generated-private-key',headers:{}},provider=f.platform.assembly.providerAdmission;
   await assert.rejects(provider.run(settings,async()=>{throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:5000});}),ProviderFailure);
-  const apply=(value:unknown)=>f.platform.refreshSettings(executionSettingsSchema.strip().parse(value));
+  const apply=(value:unknown)=>f.platform.refreshSettings(executionSettingsObjectSchema.strip().parse(value));
   f.config.setHandler(executionConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>apply(next),rollback:()=>apply(previous)}));
-  await f.config.update('execution',{interactiveConcurrency:1,agentConcurrency:2,llmConcurrency:3,memoryConcurrency:1},f.config.revision);
-  assert.deepEqual(Object.fromEntries(Object.entries(f.platform.assembly).filter(([key])=>key.endsWith('Gate')).map(([key,gate])=>[key,(gate as import('../src/concurrency.js').ConcurrencyGate).snapshot().limit])),{agentGate:2,llmGate:3,interactiveGate:1,interactiveModelGate:1});
-  const gate=f.platform.assembly.interactiveGate,started=deferred(),release=deferred();t.after(()=>release.resolve());let accepted=false;
-  const running=gate.run(async()=>{started.resolve();await release.promise;accepted=true;return 42;});await started.promise;const waiting=assert.rejects(gate.run(async()=>0));
+  await f.config.update('execution',{interactiveConcurrency:1,llmConcurrency:3,memoryConcurrency:1},f.config.revision);
+  assert.equal(f.platform.assembly.llmGate.snapshot().limit,3);
+  assert.equal(f.platform.assembly.llmGate.snapshot().interactiveLimit,1);
+  const gate=f.platform.assembly.llmGate,started=deferred(),release=deferred();t.after(()=>release.resolve());let accepted=false;
+  const running=gate.run(async()=>{started.resolve();await release.promise;accepted=true;return 42;},undefined,undefined,'interactive');await started.promise;const waiting=assert.rejects(gate.run(async()=>0,undefined,undefined,'interactive'));
   const lateFailure=assert.rejects(provider.run({...settings,apiKey:'generated-late-key'},async()=>{await release.promise;throw new ProviderFailure({category:'transient',code:'rate_limited',retryAfterMs:60000});}),ProviderFailure);
   await f.platform.close();await waiting;assert.equal(accepted,false,'local close is not proof of remote rollback');assert.throws(()=>provider.check(settings),{statusCode:503});release.resolve();assert.equal(await running,42);await lateFailure;assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='provider_cooldowns'").get()!.n,0,'provider cooldowns stay in-memory without a sqlite table');assert.equal(f.store.db.isOpen,true);
   await f.restart();assert.doesNotThrow(()=>f.platform.assembly.providerAdmission.check(settings));
@@ -202,7 +203,7 @@ test('an accepted replay program durably yields its child during quiesce and res
 
 for(const mode of ['queued','after-preparation','stop'] as const)test(`accepted handler ${mode} gate work survives quiesce or remains recoverable on stop`,async t=>{
   const f=await fixture(t),occupied=deferred(),release=deferred(),started=deferred(),prepared=deferred();let commits=0,calls=0;t.after(()=>{release.resolve();prepared.resolve();});
-  f.platform.refreshSettings({...f.settings.execution(),agentConcurrency:1});const gate=f.platform.assembly.agentGate;
+  f.platform.refreshSettings({...f.settings.execution(),llmConcurrency:1});const gate=f.platform.assembly.llmGate;
   const holding=gate.run(async()=>{occupied.resolve();await release.promise;});await occupied.promise;
   await f.install([{...base,execute:async(_step,signal,grant)=>{started.resolve();if(mode==='after-preparation')await prepared.promise;return gate.run(async()=>{signal.throwIfAborted();grant.assert();calls++;return 'Generated admitted gate result';},signal);},commit:()=>{commits++;}}]);
   const id=f.platform.submission.enqueue('generated:gate-quiesce',base.kind,{}),run=f.platform.submission.drain([id]);await started.promise;

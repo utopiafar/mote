@@ -61,7 +61,6 @@ export interface QueryRuntimeDependencies {
   readonly modelAuthorization:Pick<BackgroundModelAuthorization,'bindCurrentStep'|'assertCurrent'>;
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'automatic'|'evidenceTriggers'|'queryTriggers'|'manual'>;
   readonly executor:Pick<ExecutionEngine,'get'>;
-  readonly agentGate:Pick<ConcurrencyGate,'snapshot'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   readonly conversationSettings:()=>ConversationSettings;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
@@ -88,7 +87,7 @@ export interface QueryRuntime {
  * accounting, trace/usage observation and the insight entry. Preparation and
  * receipts enter through the same plugin activation. */
 export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryRuntime {
-  const {store,lifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,executor,agentGate,modelSettings,agent,observabilityAssembly,assertModelEvidence,sourceContexts,assistantDrafts,conversations}=dependencies;
+  const {store,lifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,executor,modelSettings,agent,observabilityAssembly,assertModelEvidence,sourceContexts,assistantDrafts,conversations}=dependencies;
   const {contextDependencies,sourceContextDependencies,ownerChatMemoryScope,assertOwnerChatMemoryBodies,pinProcessingEvidence}=dependencies.modelEvidenceAuthority;
   const memoryModelAuthorityJobs=createMemoryModelAuthorityJobReader(store);
   const activeQueries=new Set<Promise<QueryResult>>();
@@ -255,7 +254,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
         return()=>{release();other?.();};
       };
     }
-    const heartbeat=setInterval(()=>diagnostics.record('agent.heartbeat',{jobId:input.traceContext?.jobId,elapsedMs:Date.now()-startedAt,idleMs:Date.now()-lastActivity,activeQueries:agentGate.snapshot().active},'info'),30000);heartbeat.unref();
+    const heartbeat=setInterval(()=>diagnostics.record('agent.heartbeat',{jobId:input.traceContext?.jobId,elapsedMs:Date.now()-startedAt,idleMs:Date.now()-lastActivity,activeQueries:activeQueries.size},'info'),30000);heartbeat.unref();
     const promise=diagnostics.measure('agent',operation,()=>agent.query(observed,runLease).then(result=>{
       taskSignal?.throwIfAborted();
       for(const citation of result.citations)originalIds.add(citation.id);

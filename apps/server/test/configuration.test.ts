@@ -111,9 +111,9 @@ test('owner configuration uses the shared YAML for API edits, restart state, fil
   const saved=await update('server',{port:47833},initial.revision!);assert.equal(saved.statusCode,200,saved.body);
   const savedView=saved.json<ServerConfiguration>();
   assert.equal(value(savedView,'server','port'),47832);assert.equal(value(savedView,'server','port','saved'),47833);assert.equal(savedView.domains.find(domain=>domain.id==='server')!.fields.find(field=>field.path==='port')!.effect,'restart');assert.equal(savedView.restartRequired,true);
-  assert.equal((await update('execution',{agentConcurrency:2},initial.revision!)).statusCode,409);
-  const execution=await update('execution',{agentConcurrency:2},savedView.revision!);assert.equal(execution.statusCode,200,execution.body);
-  assert.equal((await app.inject({url:'/api/execution-settings',headers})).json().agentConcurrency,2);
+  assert.equal((await update('execution',{llmConcurrency:2},initial.revision!)).statusCode,409);
+  const execution=await update('execution',{llmConcurrency:2},savedView.revision!);assert.equal(execution.statusCode,200,execution.body);
+  assert.equal((await app.inject({url:'/api/execution-settings',headers})).json().llmConcurrency,2);
   const raw=parse(await readFile(configService.path,'utf8'));assert.equal(raw.server.port,47833);assert.equal(raw.models.deployment.apiKey,config.initialDocument.models.deployment.apiKey);
   assert.equal((await update('server',{unknownSetting:'generated'},execution.json().revision)).statusCode,400);
   const reuse=await update('models',{embedding:{baseUrl:'https://replacement.example.invalid/v1'}},execution.json().revision);

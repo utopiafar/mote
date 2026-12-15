@@ -85,7 +85,7 @@ test('independent authorization revisions prevent two permission editors from ov
 
 test('a stale runtime revision cannot grant a device but does not postpone an authorized withdrawal', async t => {
   const f = await fixture(t);
-  await f.service.update('execution', { ...f.service.saved<object>('execution'), agentConcurrency: 2 }, 0);
+  await f.service.update('execution', { ...f.service.saved<object>('execution'), llmConcurrency: 2 }, 0);
   await assert.rejects(f.actions.saveSettings({ revision: 0, authorizationRevision: 0, settings: { enabled: false, timeZone: 'UTC', reviewDeviceIds: ['outsider'] } }), (error: { code?: string; revokedDeviceIds?: string[] }) => error.code === 'config_conflict' && JSON.stringify(error.revokedDeviceIds) === '["phone"]');
   assert.deepEqual(f.actions.settings(), { enabled: true, timeZone: 'UTC', reviewDeviceIds: [] });
   assert.equal(f.service.revision, 1); assert.equal(f.actions.authorizationRevision(), 1);
@@ -120,7 +120,7 @@ test('unrelated global configuration edits do not invalidate an admitted Actions
   const ready = new Promise<void>(resolve => { entered = resolve; });
   const f = await fixture(t, async input => { entered(); await new Promise<void>(resolve => { release = resolve; }); return answer(input.evidenceIds![0]); });
   t.after(() => release?.()); await f.add(); const running = f.actions.tick(); await ready;
-  await f.service.update('execution', { ...f.service.saved<object>('execution'), agentConcurrency: 2 }, f.service.revision);
+  await f.service.update('execution', { ...f.service.saved<object>('execution'), llmConcurrency: 2 }, f.service.revision);
   release(); await running; assert.equal(f.actions.list().length, 1); assert.equal(f.actions.list()[0].status, 'proposed');
   assert.equal(f.actions.progress().errorCode, undefined);
 });

@@ -74,7 +74,7 @@ import type {QueryScope as ReaderQueryScope} from './query-scope.js';
 import {withinEvidenceScope} from './evidence-reader.js';
 import { ExecutionFailure } from './execution-engine.js';
 import {retainFailureContext} from './execution-failures.js';
-import {executionSettingsSchema,diagnosticsSettingsSchema,type ExecutionSettingsValue,type DiagnosticsSettingsValue} from './execution-settings.js';
+import {executionSettingsObjectSchema,executionSettingsSchema,diagnosticsSettingsSchema,type ExecutionSettingsValue,type DiagnosticsSettingsValue} from './execution-settings.js';
 import {FeatureRoutes,installFeatureRoutes} from './features/index.js';
 import type { TranscriptionProvider } from './file-processing.js';
 import {fileOriginalRawRef } from './file-raw-reader.js';
@@ -221,7 +221,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     playbackAuthorization:()=>false,
   };
   const availableModelConnections=()=>late.availableModelConnections();
-  const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor}=await assemblePlatform({
+  const {authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor}=await assemblePlatform({
     readFeatureInventory,
     foundation,routes,resources,serverVersion,
     availableModelConnections:()=>late.availableModelConnections(),connections:dependencies?.connections,
@@ -383,7 +383,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     agentContext:backendContext,bootstrap:facts,resources,diagnostics,routes,configurationPlatform,configService,runtimeSettings,reader,modelAuthorizationHost,
     createModelAgent:dependencies?.createModelAgent,authorization:modelAuthorization,admission:providerAdmission,
     runModelFor,authorizeModelRequest,assertPurpose:assertModelPurpose,assertEvidence:assertModelEvidence,assertEvidenceAsync:assertModelEvidenceAsync,pinEvidence:pinProcessingEvidence,
-    agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,providerAdmission,
+    llmGate,modelContext,modelOperation,queryAccounting,providerAdmission,
     insightSettings:()=>lifecycle.settings().insights,maintenanceSnapshot:()=>maintenanceWorker?.snapshot()??null,delegatedSnapshot:()=>executor.poolSnapshot('delegated-agents'),wakeMemory:()=>memoryPipeline.wake(),
     allowQueryImages:()=>perception.settings().allowQueryImages,cliRuntimeHost,agent:dependencies?.agent,toolStatistics:usageStatistics.recorder,
   });
@@ -407,7 +407,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const serverLifecycle=createServerLifecycle();
   const {queryServices:queryRuntimeServices,query}=prepareQueryRuntime({
     configService,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
-    executor,agentGate,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
+    executor,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
   });
   const batchProcessing=new BatchProcessing(store,executor,modelAuthorization,input=>{
@@ -672,7 +672,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
 
-  const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,agentGate,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
+  const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
   const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
@@ -697,7 +697,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       else if(row.status==='indexed')counts.indexed=row.count;
       else if(row.status==='text_ready')counts.textReady=row.count;
     }
-    return {execution:{failureReceipts:executor.failureDiagnostics(),agents:agentGate.snapshot(),llm:llmGate.snapshot(),interactive:interactiveGate.snapshot(),interactiveHarness:interactiveModelGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
+    return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
   function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
@@ -770,7 +770,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // C02 stops the worker before content accessors; DB remains alive until every
   // other root consumer has closed and foundation releases the vault last.
   resources.defer(()=>foundation.vault.stopAccessors());
-  const applyExecution=(value:ExecutionSettingsValue)=>executionPlatform.refreshSettings(executionSettingsSchema.strip().parse(value));
+  const applyExecution=(value:ExecutionSettingsValue)=>executionPlatform.refreshSettings(executionSettingsObjectSchema.strip().parse(value));
   configService.setHandler(executionConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>applyExecution(next),rollback:()=>{applyExecution(previous);memoryPipeline.wake();},complete:()=>memoryPipeline.wake()}));
   configService.setHandler(diagnosticsConfigDomain,next=>diagnostics.prepareConfiguration(diagnosticsSettingsSchema.strip().parse(next)));
   configService.setHandler(connectorsConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>connectors.configureSyncInterval(next.syncIntervalMs),rollback:()=>connectors.configureSyncInterval(previous.syncIntervalMs)}));
@@ -819,7 +819,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,
-    executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,diagnostics,serverVersion,
+    executor,providerAdmission,llmGate,diagnostics,serverVersion,
     sourcePipelines,sources,ingress,notesSource,files,fileEvidence,filesSource:{playback:filesPlayback},
     mediaAssets,mediaPreparation,materials,materialOrganizer,materialMemoryWork,indexer,evidenceReader,contextTrees,
     ownerQuestions,agent,isClosing:serverLifecycle.isClosing,featureInventory:readFeatureInventory,

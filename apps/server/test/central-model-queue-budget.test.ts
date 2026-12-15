@@ -19,8 +19,8 @@ for(const entry of ['ask','insight'] as const)test(`the real Central ${entry} en
  // Use the actual host model callback and its lane gate. Only the final model
  // answer is synthetic: no private input, network service or provider is used.
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:input=>host!.runModel!(async()=>{calls++;return {answer:input.skill==='personal-insight'?JSON.stringify({title:'Generated review',markdown:'Generated review',html:'<p>Generated review</p>'}):'Generated answer',citations:[],trace:[],runId:randomUUID()};},input.signal)})});
- await node.app.ready();const held=deferred(),entered=deferred(),gate=entry==='ask'?node.featureServices.interactiveModelGate:node.featureServices.llmGate;
- const blocker=gate.run(async()=>{entered.resolve();await held.promise;});await entered.promise;
+ await node.app.ready();const held=deferred(),entered=deferred(),gate=node.featureServices.llmGate;
+ const blocker=gate.run(async()=>{entered.resolve();await held.promise;},undefined,undefined,entry==='ask'?'interactive':'background');await entered.promise;
  t.after(async()=>{held.resolve();await blocker;await node.app.close();rmSync(directory,{recursive:true,force:true});});
  t.mock.timers.enable({apis:['setTimeout']});
  const response=node.app.inject({method:'POST',url:entry==='ask'?'/api/query':'/api/insights',headers:{authorization:'Bearer '+token},payload:entry==='ask'?{question:'Generated queued question'}:{prompt:'Generated queued review'}});

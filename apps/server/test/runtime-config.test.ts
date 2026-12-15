@@ -19,20 +19,22 @@ test('execution API and external YAML edits share admission limits, global confl
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  const modelRevision=node.modelSettings.view().revision;
  const initial=(await node.app.inject({url:'/api/execution-settings',headers})).json();
- let releaseFirst!:()=>void,releaseSecond!:()=>void;const first=node.featureServices.agentGate.run(()=>new Promise<void>(resolve=>{releaseFirst=resolve;}));const second=node.featureServices.agentGate.run(()=>new Promise<void>(resolve=>{releaseSecond=resolve;}));
+ let releaseFirst!:()=>void,releaseSecond!:()=>void;const first=node.featureServices.llmGate.run(()=>new Promise<void>(resolve=>{releaseFirst=resolve;}));const second=node.featureServices.llmGate.run(()=>new Promise<void>(resolve=>{releaseSecond=resolve;}));
  await turn();
- const saved=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:initial.revision,interactiveConcurrency:1,agentConcurrency:1,llmConcurrency:2,memoryConcurrency:1}});
+ const saved=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:initial.revision,interactiveConcurrency:1,llmConcurrency:1,memoryConcurrency:1}});
  assert.equal(saved.statusCode,200,saved.body);assert.equal(saved.json().revision,modelRevision+1);
- assert.deepEqual(node.featureServices.agentGate.snapshot(),{active:2,waiting:0,limit:1},'lowering the limit leaves admitted tasks alive');
- let thirdStarted=false;const third=node.featureServices.agentGate.run(async()=>{thirdStarted=true;});await turn();assert.equal(thirdStarted,false);
+ assert.equal(node.featureServices.llmGate.snapshot().active,2,'lowering the limit leaves admitted tasks alive');
+ assert.equal(node.featureServices.llmGate.snapshot().waiting,0);
+ assert.equal(node.featureServices.llmGate.snapshot().limit,1);
+ let thirdStarted=false;const third=node.featureServices.llmGate.run(async()=>{thirdStarted=true;});await turn();assert.equal(thirdStarted,false);
  releaseFirst();await first;await turn();assert.equal(thirdStarted,false,'one remaining active task fills the lowered limit');releaseSecond();await second;await third;assert.equal(thirdStarted,true);
  const stale=await node.app.inject({method:'PUT',url:'/api/model-settings',headers,payload:{revision:modelRevision,settings:node.modelSettings.current()}});assert.equal(stale.statusCode,409);assert.equal(stale.json().error,'model_settings_conflict');
- const missing=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{interactiveConcurrency:1,agentConcurrency:1,llmConcurrency:1,memoryConcurrency:1}});assert.equal(missing.statusCode,400);
- const path=join(directory,'mote.yaml'),doc=parse(await readFile(path,'utf8'));doc.execution.agentConcurrency=3;doc.execution.memoryConcurrency=2;doc.diagnostics.enabled=true;doc.diagnostics.debug=true;doc.diagnostics.traceEnabled=true;doc.diagnostics.level='debug';
+ const missing=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{interactiveConcurrency:1,llmConcurrency:1,memoryConcurrency:1}});assert.equal(missing.statusCode,400);
+ const path=join(directory,'mote.yaml'),doc=parse(await readFile(path,'utf8'));doc.execution.llmConcurrency=3;doc.execution.memoryConcurrency=2;doc.diagnostics.enabled=true;doc.diagnostics.debug=true;doc.diagnostics.traceEnabled=true;doc.diagnostics.level='debug';
  await writeFile(path,stringify(doc));await node.configService.reload();
- const reloaded=(await node.app.inject({url:'/api/execution-settings',headers})).json();assert.equal(reloaded.agentConcurrency,3);assert.equal(reloaded.queues.agents.limit,3);assert.equal(reloaded.memoryConcurrency,2);assert.equal(reloaded.revision,saved.json().revision+1);
+ const reloaded=(await node.app.inject({url:'/api/execution-settings',headers})).json();assert.equal(reloaded.llmConcurrency,3);assert.equal(reloaded.queues.llm.limit,3);assert.equal(reloaded.memoryConcurrency,2);assert.equal(reloaded.revision,saved.json().revision+1);
  const diagnostics=(await node.app.inject({url:'/api/diagnostics-settings',headers})).json();assert.equal(diagnostics.enabled,true);assert.equal(diagnostics.debug,true);assert.equal(diagnostics.level,'debug');assert.equal(diagnostics.traceEnabled,true);assert.equal(node.diagnostics.snapshot().enabled,true);assert.equal(node.diagnostics.snapshot().level,'debug');assert.equal(node.diagnostics.snapshot().agentTrace.enabled,true);
- doc.revision=reloaded.revision;doc.execution.agentConcurrency=0;await writeFile(path,stringify(doc));await assert.rejects(node.configService.reload(),{code:'config_invalid'});assert.equal(node.featureServices.agentGate.snapshot().limit,3);assert.equal(node.configService.revision,reloaded.revision);
+ doc.revision=reloaded.revision;doc.execution.llmConcurrency=0;await writeFile(path,stringify(doc));await assert.rejects(node.configService.reload(),{code:'config_invalid'});assert.equal(node.featureServices.llmGate.snapshot().limit,3);assert.equal(node.configService.revision,reloaded.revision);
 });
 
 test('YAML trace activation persists its deadline, survives restart and cannot renew through unrelated saves', async t => {
@@ -59,8 +61,8 @@ test('YAML trace activation persists its deadline, survives restart and cannot r
 
  t.mock.timers.setTime(now+3600000);
  const execution=(await node.app.inject({url:'/api/execution-settings',headers})).json();
- const saved=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:execution.revision,interactiveConcurrency:execution.interactiveConcurrency,agentConcurrency:5,llmConcurrency:execution.llmConcurrency,memoryConcurrency:execution.memoryConcurrency}});
- assert.equal(saved.statusCode,200,saved.body);assert.equal(node.featureServices.agentGate.snapshot().limit,5);
+ const saved=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:execution.revision,interactiveConcurrency:execution.interactiveConcurrency,llmConcurrency:5,memoryConcurrency:execution.memoryConcurrency}});
+ assert.equal(saved.statusCode,200,saved.body);assert.equal(node.featureServices.llmGate.snapshot().limit,5);
  await edit({traceExpiresAt:0});
  assert.equal((await preferences()).traceExpiresAt,expiresAt,'clearing a deadline while tracing stays enabled cannot extend the window');
  assert.equal(node.configService.revision,saved.json().revision,'a normalization-only correction does not change the configuration revision');
@@ -101,19 +103,19 @@ test('YAML diagnostics validate the trace deadline before applying execution lim
  const node=await buildApp(profile,{agent:inactive,backgroundWorker:false});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  const settings=(await node.app.inject({url:'/api/execution-settings',headers})).json();
- const update=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:settings.revision,agentConcurrency:5}});
+ const update=await node.app.inject({method:'PUT',url:'/api/execution-settings',headers,payload:{revision:settings.revision,llmConcurrency:5}});
  assert.equal(update.statusCode,200,update.body);
  assert.equal((await node.app.inject({url:'/api/diagnostics-settings',headers})).json().traceExpiresAt,0,'an unrelated save must not activate a startup trace setting without a deadline');
  const path=join(directory,'mote.yaml'),document=parse(await readFile(path,'utf8'));
- const revision=node.configService.revision,limit=node.featureServices.agentGate.snapshot().limit;
- document.execution.agentConcurrency=1;
+ const revision=node.configService.revision,limit=node.featureServices.llmGate.snapshot().limit;
+ document.execution.llmConcurrency=1;
  Object.assign(document.diagnostics,{enabled:true,traceEnabled:true,traceExpiresAt:now+2*86400000});
  await writeFile(path,stringify(document));await assert.rejects(node.configService.reload(),{code:'config_invalid'});
- assert.equal(node.configService.revision,revision);assert.equal(node.featureServices.agentGate.snapshot().limit,limit);
+ assert.equal(node.configService.revision,revision);assert.equal(node.featureServices.llmGate.snapshot().limit,limit);
  assert.equal(node.diagnostics.snapshot().enabled,false);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
  document.diagnostics.traceExpiresAt=now+60000;
  await writeFile(path,stringify(document));await node.configService.reload();
- assert.equal(node.featureServices.agentGate.snapshot().limit,1);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,true);
+ assert.equal(node.featureServices.llmGate.snapshot().limit,1);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,true);
  assert.equal(node.diagnostics.snapshot().agentTrace.expiresAt,now+60000,'an explicit shorter deadline is preserved');
  assert.equal(parse(await readFile(path,'utf8')).diagnostics.traceExpiresAt,now+60000);
  t.mock.timers.setTime(now+60000);
@@ -127,7 +129,7 @@ test('legacy SQLite execution and diagnostics rows never override YAML and remai
  const rows={execution:JSON.stringify({interactiveConcurrency:8,agentConcurrency:63,llmConcurrency:62,memoryConcurrency:15}),diagnostics:JSON.stringify({enabled:false,debug:true,traceEnabled:true,level:'silent'})};
  node.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('execution-settings',rows.execution);node.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('diagnostics-settings',rows.diagnostics);
  await node.app.close();node=await buildApp(config(directory),{agent:inactive,backgroundWorker:false});
- const execution=(await node.app.inject({url:'/api/execution-settings',headers})).json(),diagnostics=(await node.app.inject({url:'/api/diagnostics-settings',headers})).json();assert.equal(execution.agentConcurrency,8);assert.equal(execution.interactiveConcurrency,2);assert.equal(diagnostics.enabled,true);assert.equal(diagnostics.debug,false);
+ const execution=(await node.app.inject({url:'/api/execution-settings',headers})).json(),diagnostics=(await node.app.inject({url:'/api/diagnostics-settings',headers})).json();assert.equal(execution.llmConcurrency,4);assert.equal(execution.interactiveConcurrency,2);assert.equal(diagnostics.enabled,true);assert.equal(diagnostics.debug,false);
  assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='execution-settings'").get()?.value,rows.execution);assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='diagnostics-settings'").get()?.value,rows.diagnostics);
  const saved=await node.app.inject({method:'PUT',url:'/api/diagnostics-settings',headers,payload:{revision:diagnostics.revision,enabled:false,debug:false,traceEnabled:false,level:'info'}});assert.equal(saved.statusCode,200,saved.body);
  assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='diagnostics-settings'").get()?.value,rows.diagnostics);assert.equal(parse(await readFile(join(directory,'mote.yaml'),'utf8')).diagnostics.enabled,false);
@@ -160,15 +162,15 @@ test('an asynchronous plugin failure exposes no candidate model, admission limit
  let enter!:()=>void,finish!:()=>void;const entered=new Promise<void>(resolve=>{enter=resolve;}),held=new Promise<void>(resolve=>{finish=resolve;});
  await node.configService.registerPlugin({id:'publication-fixture',updatePaths:['reject'],schema:z.object({reject:z.boolean()}),defaultValue:{reject:false},prepare:next=>({apply:async()=>{if(next.reject){enter();await held;throw Error('Synthetic asynchronous failure');}},rollback:()=>{}})});
  const previous=node.configService.current(executionConfigDomain),models=node.configService.saved<{deployment:Record<string,unknown>}>('models');
- const pending=node.configService.updateMany({models:{...models,deployment:{...models.deployment,model:'unpublished-model'}},execution:{agentConcurrency:1},diagnostics:{enabled:true,debug:true,traceEnabled:true,level:'debug'},'plugin.publication-fixture':{reject:true}},node.configService.revision);
+ const pending=node.configService.updateMany({models:{...models,deployment:{...models.deployment,model:'unpublished-model'}},execution:{llmConcurrency:1},diagnostics:{enabled:true,debug:true,traceEnabled:true,level:'debug'},'plugin.publication-fixture':{reject:true}},node.configService.revision);
  const failed=assert.rejects(pending,{code:'config_apply_failed'});await entered;
  try{
-  assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.agentGate.snapshot().limit,previous.agentConcurrency);assert.equal(node.diagnostics.snapshot().enabled,false);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
+  assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.llmGate.snapshot().limit,previous.llmConcurrency);assert.equal(node.diagnostics.snapshot().enabled,false);assert.equal(node.diagnostics.snapshot().agentTrace.enabled,false);
   node.diagnostics.agentTrace({type:'fixture.unpublished',payload:{prompt:'synthetic-speculative-trace'}},{});
   assert.equal((await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'during candidate application'}})).json().answer,'committed-model');
  }finally{finish();}
  await failed;
- assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.agentGate.snapshot().limit,previous.agentConcurrency);assert.equal(node.diagnostics.recent().some(event=>event.event==='agent.trace'),false);
+ assert.equal(node.modelSettings.current().model,'committed-model');assert.equal(node.featureServices.llmGate.snapshot().limit,previous.llmConcurrency);assert.equal(node.diagnostics.recent().some(event=>event.event==='agent.trace'),false);
  assert.equal(closed.includes('unpublished-model'),true,'a prepared, unpublished model candidate is disposed after failure');assert.equal(closed.includes('committed-model'),false);
  await assert.rejects(stat(join(directory,'logs','central.lock')),{code:'ENOENT'});
 });

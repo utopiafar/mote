@@ -18,7 +18,7 @@ async function fixture(t:import('node:test').TestContext){
  const dataDir=await mkdtemp(join(tmpdir(),'mote-context-only-grant-'));
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-context-grant-owner',tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  const calls:QueryInput[]=[],failures:unknown[]=[];let inspect:(input:QueryInput,reader:ContextReader)=>Promise<ReturnType<typeof response>>=async input=>response(input);
- const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async input=>{calls.push(input);try{return await inspect(input,reader);}catch(error){failures.push(error);throw error;}}})});await node.app.ready();t.after(async()=>{await node.app.close();await rm(dataDir,{recursive:true,force:true});});
+ const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,reader,host)=>({configured:true,close:async()=>{},query:input=>host!.runModel!(async()=>{calls.push(input);try{return await inspect(input,reader);}catch(error){failures.push(error);throw error;}},input.signal)})});await node.app.ready();t.after(async()=>{await node.app.close();await rm(dataDir,{recursive:true,force:true});});
  node.sources.register({id:'generated-context-source',name:'Generated scope',kind:'custom',deviceId:'generated',platform:'import'});
  async function material(key:string,texts:string[]){const original=await node.sources.upsert('generated-context-source',{externalId:key,revision:'1',text:texts.join('\n'),kind:'message',layer:'original',observedAt:at});const value=node.materials.publish({id:materialId('generated-context-source',key),kind:'mote.note',schemaVersion:1,title:'Generated '+key,origin:{sourceId:'generated-context-source',externalId:key,deviceId:'generated'},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],blocks:texts.map((text,index)=>({id:'line-'+index,kind:'text' as const,format:'plain',text,memberIds:[original.id]})),artifacts:[{key:'source-body',state:'ready',blockIds:texts.map((_,index)=>'line-'+index)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});return {value,ids:node.materials.input(value.ref,['source-body'])!.evidenceIds,texts,originalId:original.id};}
  return {node,calls,failures,material,setInspect(callback:typeof inspect){inspect=callback;}};
@@ -73,15 +73,15 @@ test('a selected Memory query keeps its task contract when conversation drafts a
 
 for(const change of ['cancel','delete','material withdrawal'] as const)test(`an admitted Memory query rechecks ${change} after yielding before model disclosure`,async t=>{
  const f=await fixture(t),selected=await f.material('yield-boundary',['Generated selected original.']);
- const abort=new AbortController(),gate=f.node.featureServices.agentGate,run=gate.run.bind(gate) as typeof gate.run;
+ const abort=new AbortController(),gate=f.node.featureServices.llmGate,run=gate.run.bind(gate) as typeof gate.run;
  let entered=0,callsAtSuspension=-1;
  // Keep actual gate admission and the complete app wrapper. Change the
  // generated grant immediately after the admitted callback first suspends.
- gate.run=<T>(work:()=>Promise<T>,signal?:AbortSignal,key?:string):Promise<T>=>run<T>(async()=>{
+ gate.run=<T>(work:()=>Promise<T>,signal?:AbortSignal,key?:string,lane?:import('../src/concurrency.js').ExecutionLane,scope?:string):Promise<T>=>run<T>(async()=>{
   const pending=work();entered++;callsAtSuspension=f.calls.length;
   if(change==='cancel')abort.abort();else if(change==='delete')f.node.store.delete(selected.originalId);else f.node.materials.retire(selected.value.id,{expectedRevision:selected.value.revision});
   return pending;
- },signal,key);
+ },signal,key,lane,scope);
  const records=f.node.featureServices.evidenceReader.memories.readEvidence(selected.ids);
  const input:QueryInput={question:'Generated Memory scheduling boundary',responseMode:'memory-extraction',signal:abort.signal,evidenceIds:selected.ids,evidenceRanges:selected.ids.map((id,index)=>({id,offset:0,length:selected.texts[index].length})),processingEvidence:Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)])),processingMaterialInputs:[f.node.materials.input(selected.value.ref,['source-body'])!]};
  const outcome=await withFixtureOwnerModelWork(f.node,()=>f.node.featureServices.queryAgent(input))

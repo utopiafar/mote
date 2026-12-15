@@ -1,8 +1,10 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {setImmediate as yieldEventLoop} from 'node:timers/promises';
 import {dirname,join,resolve} from 'node:path';
 import {AgentYieldError} from '@mote/agent';
 import type {QueryInput} from '@mote/agent';
 import {MOTE_PROTOCOL_RANGE,type FeatureInventory} from '@mote/shared';
+import {providerConcurrencyScope,type ExecutionLane} from '../concurrency.js';
 import {serverConfigDomain,connectorsConfigDomain,diagnosticsConfigDomain,updatesConfigDomain} from '../config.js';
 import type {Connections} from '../connections.js';
 import {moteText} from '../i18n.js';
@@ -62,7 +64,7 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
   const executionPlatform=createExecutionPlatform({vault,modelAuthorization,settings:runtimeSettings});
   resources.defer(()=>executionPlatform.stop('shutdown'));
   await executionPlatform.prepare();executionPlatform.start();
-  const {executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate}=executionPlatform.trusted();
+  const {executor,providerAdmission,llmGate}=executionPlatform.trusted();
   const modelContext=new AsyncLocalStorage<QueryInput>();
   const modelOperation=new AsyncLocalStorage<string>();
   const queryAccounting=new AsyncLocalStorage<{agentStarted:()=>void;modelQueued:()=>void;modelStarted:()=>void}>();
@@ -71,14 +73,30 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
   const runModelFor=(settings:import('@mote/shared/models').ModelSettings,connection?:ModelConnection):NonNullable<import('@mote/agent').AgentOptions['runModel']>=>(task,signal)=>{
     const assertAuthority=connection?modelAuthorization.capture(connection):undefined;assertAuthority?.();
     signal?.throwIfAborted();assertModelPurpose(modelContext.getStore());providerAdmission.check(settings);
-    const queuedAt=performance.now(),input=modelContext.getStore(),gate=input?.executionLane==='interactive'?interactiveModelGate:llmGate;input?.onTrace?.({type:'model.queued',stage:'model',payload:{...gate.snapshot(),unit:'harness_session',lane:input?.executionLane??'background'}});
-    input?.onProgress?.({stage:'model',message:moteText('等待模型执行名额')});
-    queryAccounting.getStore()?.modelQueued();
-    return gate.run(async()=>{assertAuthority?.();providerAdmission.check(settings);dependencies.assertModelEvidence(input);input?.onProgress?.({stage:'model',message:moteText('模型处理中')});const admittedAt=performance.now(),lane=input?.executionLane??'background',queueWaitMs=admittedAt-queuedAt;input?.onTrace?.({type:'model.admitted',stage:'model',payload:{...gate.snapshot(),unit:'harness_session',lane,queueWaitMs}});let status:'completed'|'failed'|'yielded'='failed';
+    const queuedAt=performance.now(),input=modelContext.getStore(),lane:ExecutionLane=input?.executionLane==='interactive'?'interactive':'background';
+    const effectiveSignal=signal&&input?.signal?AbortSignal.any([signal,input.signal]):(signal??input?.signal);
+    const executeAdmitted=async()=>{
+      await yieldEventLoop();
+      effectiveSignal?.throwIfAborted();
+      assertAuthority?.();providerAdmission.check(settings);dependencies.assertModelEvidence(input);
+      input?.onProgress?.({stage:'model',message:moteText('模型处理中')});
+      const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;
+      input?.onTrace?.({type:'model.admitted',stage:'model',payload:{...llmGate.snapshot(),unit:'harness_session',lane,queueWaitMs}});
+      let status:'completed'|'failed'|'yielded'='failed';
       try{queryAccounting.getStore()?.modelStarted();const result=await task();status='completed';return result;}
       catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
       finally{diagnostics.record('agent.harness_timing',{jobId:input?.traceContext?.jobId,batchId:input?.traceContext?.batchId,lane,unit:'harness_session',queueWaitMs,durationMs:performance.now()-admittedAt,status},'info');}
-    },signal??input?.signal,input?.traceContext?.operationId??modelOperation.getStore());
+    };
+    // CLI runtime plugins already enforce their own per-instance LaneConcurrencyGate;
+    // do not stack a second global HTTP model gate inside an admitted CLI slot.
+    if(settings.protocol==='cli-plugin'){
+      queryAccounting.getStore()?.modelQueued();
+      return executeAdmitted();
+    }
+    input?.onTrace?.({type:'model.queued',stage:'model',payload:{...llmGate.snapshot(),unit:'harness_session',lane}});
+    input?.onProgress?.({stage:'model',message:moteText('等待模型执行名额')});
+    queryAccounting.getStore()?.modelQueued();
+    return llmGate.run(executeAdmitted,effectiveSignal,input?.traceContext?.operationId??modelOperation.getStore(),lane,providerConcurrencyScope(settings));
   };
-  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,agentGate,llmGate,interactiveGate,interactiveModelGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor});
+  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor});
 }

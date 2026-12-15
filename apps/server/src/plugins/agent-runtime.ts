@@ -3,7 +3,7 @@ import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
 import type {AgentOptions} from '@mote/agent';
 import {z} from 'zod';
 import {AgentRuntimeRegistry,type AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';
-import type {ConcurrencyGate} from '../concurrency.js';
+import type {ProviderConcurrencyGates} from '../concurrency.js';
 import {modelsConfigDomain,type ConfigurationBootstrap} from '../config.js';
 import {resolve} from 'node:path';
 import type {ConfigService} from '../config-service.js';
@@ -39,13 +39,8 @@ export interface AgentRuntimeRouteDependencies {
 export interface AgentRuntimeServicesDependencies {
   readonly bootstrap:ConfigurationBootstrap;
   readonly diagnostics:ServerDiagnostics;
-  /** Registry inputs except codex and the two execution gates, which this
-   * plugin also publishes on its own route surface. */
-  readonly registry:Omit<AgentRuntimeRegistryDependencies,'codex'|'agentGate'|'interactiveGate'>;
-  readonly agentGate:ConcurrencyGate;
-  readonly llmGate:ConcurrencyGate;
-  readonly interactiveGate:ConcurrencyGate;
-  readonly interactiveModelGate:ConcurrencyGate;
+  readonly registry:Omit<AgentRuntimeRegistryDependencies,'codex'>;
+  readonly llmGate:ProviderConcurrencyGates;
   readonly onCloseError:(error?:unknown)=>void;
   readonly routes:AgentRuntimeRouteDependencies;
 }
@@ -109,7 +104,7 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
       const settings=dependencies.routes.configService.current(modelsConfigDomain).codex;
       codex={executable:settings.executable,home:settings.home?resolve(dependencies.bootstrap.baseDir,settings.home):undefined};
       try{
-        runtime=new AgentRuntimeRegistry({...dependencies.registry,codex,agentGate:dependencies.agentGate,interactiveGate:dependencies.interactiveGate},dependencies.onCloseError);
+        runtime=new AgentRuntimeRegistry({...dependencies.registry,codex},dependencies.onCloseError);
       }catch(error){codex=undefined;throw error;}
       phase='prepared';
     },
@@ -145,7 +140,7 @@ export function createAgentRuntimeServices(dependencies:AgentRuntimeServicesDepe
         child.get('/api/configuration',async(request,reply)=>sendConditionalJson(request,reply,configurationView()));
         child.post('/api/configuration/reload',async()=>{await routes.configService.reload();return configurationView();});
         child.put('/api/configuration/:id',{bodyLimit:1048576},async req=>{const {id}=z.object({id:z.string().min(1).max(128)}).parse(req.params),body=z.object({revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),value:z.record(z.unknown()),allowCredentialReuse:z.boolean().optional()}).strict().parse(req.body);if(id==='models')checkModelCredentialReuse(routes.configService.saved<ModelDomain>('models'),body.value,body.allowCredentialReuse===true);await routes.configService.update(id,body.value,body.revision);return configurationView();});
-        registerExecutionSettingsRoutes(child,{runtimeSettings:routes.runtimeSettings,agentGate:dependencies.agentGate,llmGate:dependencies.llmGate,interactiveGate:dependencies.interactiveGate,interactiveModelGate:dependencies.interactiveModelGate,diagnostics:dependencies.diagnostics,providerAdmission:routes.providerAdmission,maintenanceSnapshot:routes.maintenanceSnapshot,delegatedSnapshot:routes.delegatedSnapshot,wakeMemory:routes.wakeMemory});
+        registerExecutionSettingsRoutes(child,{runtimeSettings:routes.runtimeSettings,llmGate:dependencies.llmGate,diagnostics:dependencies.diagnostics,providerAdmission:routes.providerAdmission,maintenanceSnapshot:routes.maintenanceSnapshot,delegatedSnapshot:routes.delegatedSnapshot,wakeMemory:routes.wakeMemory});
       });
     },
   });

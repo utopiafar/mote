@@ -176,7 +176,7 @@ internal class CentralAdmin(
     }
     private fun settings() {
         ui.button(MoteI18n.text("模型配置")) { models() }
-        ui.button(MoteI18n.text("并发与执行设置")) { configuration(MoteI18n.text("并发与执行设置"), "/api/execution-settings") { pick(it, "interactiveConcurrency", "agentConcurrency", "llmConcurrency", "memoryConcurrency") } }
+        ui.button(MoteI18n.text("并发与执行设置")) { configuration(MoteI18n.text("并发与执行设置"), "/api/execution-settings") { pick(it, "interactiveConcurrency", "llmConcurrency", "memoryConcurrency") } }
         ui.button(MoteI18n.text("对话与上下文")) { conversationSettings() }
         ui.button(MoteI18n.text("处理设置")) { fileSettings() }
         ui.button(MoteI18n.text("记忆设置")) { memorySettings() }

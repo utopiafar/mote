@@ -5,7 +5,7 @@ import {AgentNotConfiguredError,AgentYieldError,type AgentOptions,type ContextRe
 import {DEPLOYMENT_MODEL_PROFILE_ID,type ModelProfile,type ModelSettings} from '@mote/shared/models';
 import type {QueryResult} from '@mote/shared';
 import type {BackgroundModelAuthorization,ModelConnection} from './background-model-authorization.js';
-import type {ConcurrencyGate,ExecutionLane} from './concurrency.js';
+import type {ExecutionLane} from './concurrency.js';
 import {moteText} from './i18n.js';
 import {createModelAgent,type ModelAgentFactory,type ModelAgentIdentity} from './model-agent.js';
 import {createAgentModelHost} from './agent-model-host.js';
@@ -31,8 +31,6 @@ export interface AgentRuntimeRegistryDependencies {
   readonly assertEvidence:(input:QueryInput)=>void;
   readonly assertEvidenceAsync:(input:QueryInput)=>Promise<void>;
   readonly pinEvidence:(input:QueryInput)=>QueryInput;
-  readonly agentGate:Pick<ConcurrencyGate,'run'>;
-  readonly interactiveGate:Pick<ConcurrencyGate,'run'>;
   readonly modelContext:Pick<AsyncLocalStorage<QueryInput>,'run'>;
   readonly modelOperation:Pick<AsyncLocalStorage<string>,'run'>;
   readonly archiveImagesEnabled:()=>boolean;
@@ -299,25 +297,25 @@ export class AgentRuntimeRegistry extends ReloadableAgent {
         }
         input.onProgress?.({stage:'starting',phase:'started',message:moteText('等待 Agent 执行名额')});
         const queuedAt=performance.now(),lane=input.executionLane==='interactive'?'interactive':'background';
-        return (lane==='interactive'?d.interactiveGate:d.agentGate).run(async()=>{
-          const turn=this.preparationTurn.then(()=>yieldEventLoop());this.preparationTurn=turn.catch(()=>{});
-          await turn;assertOpen();input.signal?.throwIfAborted();
-          // Keep the live request identity: fresh disclosure extends its pins.
-          input.archiveImagesEnabled=d.archiveImagesEnabled();
-          const operationId=input.traceContext?.operationId??(input.traceContext?.jobId?'job:'+input.traceContext.jobId:'query:'+randomUUID());
-          const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
-          const cliTiming={cliGateWaitMs:0,observed:false};
-          try{
-            const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
-              assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
-              return d.modelContext.run(input,()=>this.cliTiming.run(cliTiming,()=>inner.query(input,lease)));
-            }));
-            assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
-          }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
-          finally{
-            d.recordTiming(input,{lane,queueWaitMs,...(cliTiming.observed?{cliGateWaitMs:cliTiming.cliGateWaitMs}:{}),durationMs:performance.now()-admittedAt,status});
-          }
-        },input.signal?AbortSignal.any([input.signal,stop.signal]):stop.signal,input.traceContext?.operationId);
+        const effectiveSignal=input.signal?AbortSignal.any([input.signal,stop.signal]):stop.signal;
+        const turn=this.preparationTurn.then(()=>yieldEventLoop());this.preparationTurn=turn.catch(()=>{});
+        await turn;assertOpen();effectiveSignal.throwIfAborted();
+        // Keep the live request identity: fresh disclosure extends its pins.
+        input.archiveImagesEnabled=d.archiveImagesEnabled();
+        input.signal=effectiveSignal;
+        const operationId=input.traceContext?.operationId??(input.traceContext?.jobId?'job:'+input.traceContext.jobId:'query:'+randomUUID());
+        const admittedAt=performance.now(),queueWaitMs=admittedAt-queuedAt;let status:'completed'|'failed'|'yielded'='failed';
+        const cliTiming={cliGateWaitMs:0,observed:false};
+        try{
+          const result=await d.modelOperation.run(operationId,()=>d.admission.run(settings,()=>{
+            assertOpen();d.authorization.assertCurrent(connection);d.assertEvidence(input);d.agentStarted();
+            return d.modelContext.run(input,()=>this.cliTiming.run(cliTiming,()=>inner.query(input,lease)));
+          }));
+          assertOpen();d.authorization.assertCurrent(connection);status='completed';return result;
+        }catch(error){if(error instanceof AgentYieldError)status='yielded';throw error;}
+        finally{
+          d.recordTiming(input,{lane,queueWaitMs,...(cliTiming.observed?{cliGateWaitMs:cliTiming.cliGateWaitMs}:{}),durationMs:performance.now()-admittedAt,status});
+        }
     };
     this.agents.add(wrapped);return wrapped;
   }

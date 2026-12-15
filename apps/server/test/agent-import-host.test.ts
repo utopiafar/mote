@@ -36,7 +36,6 @@ function fixture(t:any,options:{capability?:ImportCapabilityFactory;hostAuthoriz
     runModelFor:()=>async(task,signal)=>{signal?.throwIfAborted();assertCurrent();return task();},
     codex:options.codex,
     admittedUsage:()=>usage,
-    agentGate:{run:task=>task()},
     modelOperation:{run:(_id,task)=>task()},
     providerAdmission:{run:async(_settings,task)=>task()},
     ...(options.capability?{capability:options.capability}:{}),

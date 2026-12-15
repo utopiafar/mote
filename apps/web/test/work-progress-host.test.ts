@@ -112,14 +112,14 @@ test('partially stopped Memory remains stopped in the real list and detail witho
  await ui.activity(f.api,ids.id);assert.match(ui.d.body.textContent!,/已停止/);assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);await f.restart();assert.equal((await f.activity(ids.id)).state,'cancelled');
 });
 
-test('mounted capacity settings save only the four writable fields and read their real limits after restart',async t=>{
+test('mounted capacity settings save only the three writable fields and read their real limits after restart',async t=>{
  const f=await fixture(t),ui=await domFixture(t);await act(async()=>ui.root.render(React.createElement(React.Fragment,null,React.createElement(RuntimeSettings,{api:f.api,kind:'execution'}),React.createElement(ExecutionQueueOverview,{api:f.api}))));
- const inputs=[...ui.d.querySelectorAll<HTMLInputElement>('input[type=number]')];assert.equal(inputs.length,4);
- for(const [index,value] of [2,3,2,1].entries())await act(async()=>{Object.getOwnPropertyDescriptor(ui.d.defaultView!.HTMLInputElement.prototype,'value')!.set!.call(inputs[index],String(value));inputs[index].dispatchEvent(new ui.d.defaultView!.Event('input',{bubbles:true}));});
+ const inputs=[...ui.d.querySelectorAll<HTMLInputElement>('input[type=number]')];assert.equal(inputs.length,3);
+ for(const [index,value] of [2,3,1].entries())await act(async()=>{Object.getOwnPropertyDescriptor(ui.d.defaultView!.HTMLInputElement.prototype,'value')!.set!.call(inputs[index],String(value));inputs[index].dispatchEvent(new ui.d.defaultView!.Event('input',{bubbles:true}));});
  await act(async()=>ui.d.querySelector('form')!.dispatchEvent(new ui.d.defaultView!.Event('submit',{bubbles:true,cancelable:true})));
- const write=f.writes.find(item=>item.path==='/api/execution-settings')!;assert.ok(write);assert.deepEqual(Object.keys(write.body as object).sort(),['agentConcurrency','interactiveConcurrency','llmConcurrency','memoryConcurrency','revision']);
+ const write=f.writes.find(item=>item.path==='/api/execution-settings')!;assert.ok(write);assert.deepEqual(Object.keys(write.body as object).sort(),['interactiveConcurrency','llmConcurrency','memoryConcurrency','revision']);
  await act(async()=>until(()=>ui.d.querySelector('[role=status]')?.textContent?.includes('已保存')===true));assert.match(ui.d.body.textContent!,/已保存/);assert.doesNotMatch(ui.d.body.textContent!,/委派/);await f.restart();await act(async()=>resources(f.api).invalidate(path=>path==='/api/execution-settings'));
- assert.deepEqual([...ui.d.querySelectorAll<HTMLInputElement>('input[type=number]')].map(input=>input.value),['2','3','2','1']);const view=await f.api.request<{queues:{agents:{limit:number};llm:{limit:number};interactive:{limit:number};delegated:{background:{limit:number};interactive:{limit:number}}}}>('/api/execution-settings');assert.equal(view.queues.agents.limit,3);assert.equal(view.queues.llm.limit,2);assert.equal(view.queues.interactive.limit,2);assert.equal(view.queues.delegated.background.limit,3);assert.equal(view.queues.delegated.interactive.limit,2);
+ assert.deepEqual([...ui.d.querySelectorAll<HTMLInputElement>('input[type=number]')].map(input=>input.value),['2','3','1']);const view=await f.api.request<{queues:{llm:{limit:number;interactiveLimit:number}}}>('/api/execution-settings');assert.equal(view.queues.llm.limit,3);assert.equal(view.queues.llm.interactiveLimit,2);
 });
 
 test('owner cancellation stops an unresolved input plan in real Activity without losing its known record count',async t=>{

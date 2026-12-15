@@ -40,7 +40,7 @@ function registry(
     codex:undefined,createModelAgent,
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:input=>input,
-    agentGate:new ConcurrencyGate(1),interactiveGate:new ConcurrencyGate(1),modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
+    modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},recordTiming(){},...overrides,
   };
   return new AgentRuntimeRegistry(dependencies);
@@ -198,7 +198,6 @@ test('cli-plugin agent reserves an interactive CLI lane and records cliGateWaitM
     codex:undefined,cliRuntimeHost:cliHost,
     authorization:{assertCurrent(){}},admission:{check(){},run:async(_settings,task)=>task()},
     runModelFor:()=>async task=>task(),authorizeModelRequest(){},assertPurpose(){},assertEvidence(){},assertEvidenceAsync:async()=>{},pinEvidence:value=>value,
-    agentGate:new ConcurrencyGate(4),interactiveGate:new ConcurrencyGate(2),
     modelContext:new AsyncLocalStorage<QueryInput>(),modelOperation:new AsyncLocalStorage<string>(),
     archiveImagesEnabled:()=>false,agentStarted(){},
     recordTiming:(q,timing)=>{timings.push({question:q.question,lane:timing.lane,cliGateWaitMs:timing.cliGateWaitMs,status:timing.status});},

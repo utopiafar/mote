@@ -10,11 +10,11 @@ import {sha256} from '../src/evidence-store.js';
 
 async function fixture(t:TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-deletion-permissions-'));
-  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-deletion-permissions-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,agentConcurrency:1},models:{deployment:{model:'fixture',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
+  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-deletion-permissions-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,llmConcurrency:1},models:{deployment:{model:'fixture',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
   let modelCalls=0;
-  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async()=>({configured:true,close:async()=>{},query:async()=>{
+  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async(_settings,_reader,host)=>({configured:true,close:async()=>{},query:input=>host!.runModel!(async()=>{
     modelCalls++;return {answer:'Generated fixture answer',citations:[],trace:[],runId:'fixture'};
-  }})});
+  },input.signal)})});
   const abort=new AbortController(),releases=new Set<()=>void>(),pending:Promise<unknown>[]=[];
   t.after(async()=>{
     for(const release of releases)release();
@@ -35,7 +35,7 @@ async function fixture(t:TestContext){
     let release!:()=>void,entered!:()=>void;
     const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});
     releases.add(release);
-    const blocker=node.featureServices.agentGate.run(async()=>{entered();await held;});
+    const blocker=node.featureServices.llmGate.run(async()=>{entered();await held;});
     pending.push(blocker);await started;
     // The private root is disclosed only through the deleted conclusion. It is
     // deliberately absent from the candidate's normal evidenceIds.
@@ -43,8 +43,10 @@ async function fixture(t:TestContext){
       .then(result=>({result,error:undefined}),error=>({result:undefined,error}));
     pending.push(query);
     try{
-      for(let i=0;i<100&&node.featureServices.agentGate.snapshot().waiting===0;i++)await new Promise<void>(resolve=>setImmediate(resolve));
-      assert.deepEqual(node.featureServices.agentGate.snapshot(),{active:1,waiting:1,limit:1});
+      for(let i=0;i<100&&node.featureServices.llmGate.snapshot().waiting===0;i++)await new Promise<void>(resolve=>setImmediate(resolve));
+      assert.equal(node.featureServices.llmGate.snapshot().active,1);
+      assert.equal(node.featureServices.llmGate.snapshot().waiting,1);
+      assert.equal(node.featureServices.llmGate.snapshot().limit,1);
       await changePermission();
     }finally{
       release();releases.delete(release);await blocker;
