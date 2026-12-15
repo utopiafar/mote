@@ -36,6 +36,7 @@ export function captureSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS captures_pending_received ON captures(received_at,id) WHERE index_status='pending';
  CREATE INDEX IF NOT EXISTS captures_index_status ON captures(index_status);
  CREATE INDEX IF NOT EXISTS captures_source_id ON captures(json_extract(json,'$.provenance.sourceId')) WHERE json_extract(json,'$.provenance.sourceId') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS captures_source_external ON captures(json_extract(json,'$.provenance.sourceId'),json_extract(json,'$.provenance.externalId')) WHERE json_extract(json,'$.provenance.sourceId') IS NOT NULL;
  CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, json TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, operation TEXT NOT NULL, changed_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS changes_entity_operation ON changes(id,operation);

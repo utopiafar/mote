@@ -98,6 +98,17 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='ctx_dirty' AND content_text='' LIMIT 4"),/item_artifacts_ctx_dirty_pending/);
   assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed') LIMIT 1"),/item_artifacts_spw_active/);
   assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT 10"),/item_artifacts_mat_idx_active/);
+
+  // material-organizers valid() uses captures_source_external + UNION (no full changes scan)
+  const moValidPlan=planText(db,`SELECT c.id FROM captures original JOIN changes c ON c.id=original.id
+    WHERE c.seq>? AND json_extract(original.json,'$.provenance.sourceId')=? AND json_extract(original.json,'$.provenance.externalId')=?
+    UNION
+    SELECT c.id FROM captures parent JOIN file_evidence_links l ON l.parent_id=parent.id JOIN changes c ON c.id=l.capture_id
+    WHERE c.seq>? AND json_extract(parent.json,'$.provenance.sourceId')=? AND json_extract(parent.json,'$.provenance.externalId')=?`,0,'src-1','ext-1',0,'src-1','ext-1');
+  assert.match(moValidPlan,/captures_source_external/);
+  assert.doesNotMatch(moValidPlan,/SCAN c /);
+  const moFallbackPlan=planText(db,'SELECT id FROM changes WHERE seq>?',0);
+  assert.match(moFallbackPlan,/SEARCH changes USING INTEGER PRIMARY KEY/);
 });
 
 test('ActivityProjection.page projects operations without N+1 operations.detail calls and detail skips memoryGroups for non-memory IDs',async t=>{
