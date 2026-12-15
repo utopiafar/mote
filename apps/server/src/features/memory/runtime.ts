@@ -166,7 +166,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       const candidates=dependencies.store.db.prepare(
         `SELECT j.id FROM memory_jobs j
          WHERE json_extract(j.json,'$.status')='failed'
-            OR (json_extract(j.json,'$.status')='completed' AND EXISTS (
+            OR (json_extract(j.json,'$.status') IN ('completed','queued') AND EXISTS (
               SELECT 1 FROM memory_batches b WHERE b.job_id=j.id AND json_extract(b.json,'$.status')='failed'
             ))
          ORDER BY COALESCE(json_extract(j.json,'$.updatedAt'),j.created_at) DESC, j.id ASC`,
@@ -180,6 +180,8 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       );
       for(const candidate of candidates){
         if(jobIds.length>=limit)break;
+        // Yield between candidate inspections so bulk retries never starve HTTP requests.
+        await new Promise<void>(resolve=>setImmediate(resolve));
         let job:ReturnType<MemoryPipeline['get']>;
         try{job=pipeline.get(candidate.id);}catch{continue;}
         const failedBatches=job.batches.filter(batch=>batch.status==='failed');

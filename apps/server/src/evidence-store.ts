@@ -770,13 +770,15 @@ export class EvidenceStore {
     const record=(row:Row)=>this.record(row,false,enabled);
     return mediaActivity((function*(){for(const row of rows)yield record(row as unknown as Row);})(),range,onContributor);
   }
-  logicalBytes() { return this.ledger.bytes(); }
-  tableBytes(name:string) { return this.ledger.tableBytes(name); }
+  logicalBytes(options?:{maxAgeMs?:number}) { return this.ledger.bytes(options); }
+  tableBytes(name:string,options?:{maxAgeMs?:number}) { return this.ledger.tableBytes(name,options); }
+  /** Non-blocking periodic logical-byte refresh for the in-process maintenance loop. */
+  measureLogicalStorageAsync() { return this.ledger.measureAllAsync(); }
   /** A domain plugin declares the durable tables it owns; registrations persist
    * outside the activating process so retained rows stay counted. */
   registerStorage(plugin:string,meters:StorageMeters){this.ledger.register(plugin,meters);}
   storageBreakdown():StorageMeterBreakdown{return this.ledger.breakdown();}
-  stats() {
+  stats(options?:{maxAgeMs?:number}) {
     const counts={
       captures:Number((this.db.prepare('SELECT COUNT(*) n FROM captures').get() as {n:number}).n),
       imageCaptures:Number((this.db.prepare('SELECT COUNT(*) n FROM captures WHERE blob_hash IS NOT NULL').get() as {n:number}).n),
@@ -788,12 +790,13 @@ export class EvidenceStore {
     const indexing=this.db.prepare('SELECT index_status status,COUNT(*) count FROM captures GROUP BY index_status HAVING COUNT(*)>0').all();
     const physical=this.db.prepare("SELECT value FROM settings WHERE key='physical-storage-snapshot'").get();
     const snapshot=physical?JSON.parse(String(physical.value)):{bytes:0,asOf:null};
-    const logicalBytes=this.logicalBytes();
-    const assetBytes=this.ledger.tableBytes('assets'),fileBytes=Number(this.db.prepare("SELECT COALESCE(SUM(a.bytes),0) AS n FROM assets a WHERE a.hash IN (SELECT DISTINCT asset_hash FROM items WHERE kind='archived_file' AND asset_hash IS NOT NULL)").get()!.n);
+    const logicalBytes=this.logicalBytes(options);
+    const assetBytes=this.ledger.tableBytes('assets',options),fileBytes=Number(this.db.prepare("SELECT COALESCE(SUM(a.bytes),0) AS n FROM assets a WHERE a.hash IN (SELECT DISTINCT asset_hash FROM items WHERE kind='archived_file' AND asset_hash IS NOT NULL)").get()!.n);
     return {...counts,...times,...blob,fileBytes,assetBytes,bytes:snapshot.bytes,asOf:snapshot.asOf,physicalPending:!snapshot.asOf,logicalBytes,indexing};
   }
   /** Measure physical disk usage synchronously (tests/CLI). */
   measurePhysicalStorage(){
+    this.ledger.invalidate();
     let bytes=0;const visit=(path:string)=>{if(!existsSync(path))return;for(const entry of readdirSync(path,{withFileTypes:true})){const child=join(path,entry.name);if(entry.isDirectory())visit(child);else if(entry.isFile())try{bytes+=statSync(child).size;}catch{/* concurrent retention */}}};
     visit(join(this.directory,'files'));visit(join(this.directory,'source-archive'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=statSync(join(this.directory,name)).size;}catch{}

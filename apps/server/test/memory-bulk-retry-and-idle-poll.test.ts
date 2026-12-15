@@ -377,4 +377,20 @@ test('POST /api/memory-jobs/retry-failed retries eligible failed jobs on same mo
   const remainingOne=retriedOne===lim1.jobId?lim2.jobId:lim1.jobId;
   await until(()=>node.memoryPipeline.get(retriedOne).status==='completed');
   assert.equal(node.memoryPipeline.get(remainingOne).status,'failed');
+
+  // 4) Queued multi-batch job with a failed batch is also picked up by retry-failed
+  const queuedJson=JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(remainingOne)!.json));
+  queuedJson.status='queued';
+  node.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(JSON.stringify(queuedJson),remainingOne);
+  const queuedRetryRes=await node.app.inject({
+    method:'POST',
+    url:'/api/memory-jobs/retry-failed',
+    headers,
+    payload:{errorCodes:['invalid_model_output'],limit:10},
+  });
+  assert.equal(queuedRetryRes.statusCode,202,queuedRetryRes.body);
+  const queuedRetry=queuedRetryRes.json() as {retried:number;jobIds:string[]};
+  assert.equal(queuedRetry.retried,1);
+  assert.deepEqual(queuedRetry.jobIds,[remainingOne]);
+  await until(()=>node.memoryPipeline.get(remainingOne).status==='completed');
 });

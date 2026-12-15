@@ -359,6 +359,8 @@ export class MemoryPipeline {
     try{
       const installMemoryPipelineCounts=(db:DatabaseSync)=>{
       db.exec(`CREATE INDEX IF NOT EXISTS memory_batches_ready ON memory_batches(job_id,json_extract(json,'$.status'),idx);
+        CREATE INDEX IF NOT EXISTS memory_batches_counts ON memory_batches(job_id,json_extract(json,'$.status'),json_extract(json,'$.attempts'));
+        CREATE INDEX IF NOT EXISTS memory_batches_with_memories ON memory_batches(job_id) WHERE json_array_length(json,'$.memoryIds')>0;
         DROP TRIGGER IF EXISTS batch_count_insert;
         DROP TRIGGER IF EXISTS batch_count_delete;
         DROP TRIGGER IF EXISTS batch_count_update;
@@ -485,7 +487,7 @@ export class MemoryPipeline {
     const job=decodeMemoryJob(this.store,String(row.json)),counts=this.counts(job.id),plans=this.planView(job.id);
     const status=job.status==='completed'&&Number(counts.failed)+Number(counts.invalidated)>0?'failed':job.status==='queued'&&Number(counts.running)>0?'running':job.status,outcome=this.outcome(status,counts,plans.inputPlans);
     const errorCode=String((status==='failed'?this.store.db.prepare("SELECT json_extract(json,'$.errorCode') error FROM memory_batches WHERE job_id=? AND json_extract(json,'$.status')='failed' AND json_extract(json,'$.errorCode') IS NOT NULL LIMIT 1").get(job.id)?.error:undefined)??job.errorCode??this.store.db.prepare("SELECT json_extract(json,'$.errorCode') error FROM memory_batches WHERE job_id=? AND json_extract(json,'$.status')='invalidated' LIMIT 1").get(job.id)?.error??'')||undefined;
-    const memoryCount=Number(this.store.db.prepare("SELECT count(DISTINCT refs.value) AS n FROM memory_batches b, json_each(b.json,'$.memoryIds') refs WHERE b.job_id=? AND EXISTS (SELECT 1 FROM memories m WHERE m.id=refs.value)").get(job.id)?.n??0);
+    const memoryCount=Number(this.store.db.prepare("SELECT count(DISTINCT refs.value) AS n FROM memory_batches b, json_each(b.json,'$.memoryIds') refs WHERE b.job_id=? AND json_array_length(b.json,'$.memoryIds')>0 AND EXISTS (SELECT 1 FROM memories m WHERE m.id=refs.value)").get(job.id)?.n??0);
     return {...job,...plans,status,outcome,errorCode,failureReceipt:this.lastFailureReceipt(job.id),priorValidationFailure:this.priorValidationFailure(job.id),evidenceIds:[],memoryIds:[],memoryCount,totalBatches:Number(counts.total),completedBatches:Number(counts.completed??0),failedBatches:Number(counts.failed??0),invalidatedBatches:Number(counts.invalidated??0),runningBatches:Number(counts.running??0),pendingBatches:Number(counts.pending??0),queuePosition:this.queuePosition(job.id),execution:executionEnvelope({status:outcome==='input_invalidated'?'skipped':status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts:Number(counts.attempts??0),errorCode,availableAt:job.availableAt,updatedAt:job.updatedAt})};
   });}
   createFromArtifacts(artifactIds:string[],importJobId:string,batchCharacters=12000){
@@ -938,8 +940,10 @@ export class MemoryPipeline {
     job.materialInputs=[...new Map([...job.materialInputs,state.pin].map(pin=>[JSON.stringify(pin),pin])).values()];job.materialRefs={...job.materialRefs,...state.scope.refs};job.authorizedChunks=[...job.authorizedChunks,...made.authorizedChunks];job.evidenceIds=evidenceIds;job.skippedChunks+=made.skippedChunks;job.status='queued';this.saveJob(job);this.prepareJob(job.id);
   }
   private planView(jobId:string){
-    const empty=():MemoryPlanSummary=>({total:0,waiting:0,blocked:0,stale:0,completed:0}),inputPlans=empty(),recipes=new Map<string,MemoryRecipeProgress>(),batchById=new Map(this.batches(jobId).map(batch=>[batch.id,batch]));
-    for(const plan of this.inputPlans.list(jobId)){
+    const empty=():MemoryPlanSummary=>({total:0,waiting:0,blocked:0,stale:0,completed:0}),inputPlans=empty(),plans=this.inputPlans.list(jobId);
+    if(!plans.length)return {inputPlans,recipeProgress:[]};
+    const recipes=new Map<string,MemoryRecipeProgress>(),batchById=new Map(this.batches(jobId).map(batch=>[batch.id,batch]));
+    for(const plan of plans){
       const recipe={id:plan.strategy.recipe.id,version:plan.strategy.recipe.version},key=JSON.stringify(recipe),view=recipes.get(key)??{recipe,inputs:empty(),completedBatches:0,failedBatches:0,invalidatedBatches:0,reasons:[]};recipes.set(key,view);
       const step=this.engine.get(plan.id),batches=(plan.batchIds??[]).flatMap(id=>batchById.get(id)?[batchById.get(id)!]:[]);
       const state=step?.state==='stale'||batches.some(b=>b.status==='invalidated')?'stale':step&&['blocked','failed','cancelled'].includes(step.state)||batches.some(b=>b.status==='failed')?'blocked':plan.batchIds!==undefined&&batches.every(b=>b.status==='completed')?'completed':'waiting';
@@ -978,7 +982,11 @@ export class MemoryPipeline {
   private prepareJob(id:string,job=this.storedJob(id)){
     if(['paused','pausing','cancelled','completed'].includes(job.status))return;
     for(const plan of this.inputPlans.list(id))if(!this.engine.get(plan.id))this.engine.enqueue('memory:'+id,'memory.input',{jobId:id,planId:plan.id},{id:plan.id,initial:{state:plan.batchIds===undefined?'waiting':'succeeded',attempts:0,availableAt:0}});
-    for(const batch of this.batches(id,true))this.prepareBatch(id,batch);
+    const rows=this.store.db.prepare(`SELECT b.json FROM memory_batches b LEFT JOIN jobs e ON e.id=b.id
+      WHERE b.job_id=? AND json_extract(b.json,'$.status') IN ('pending','running')
+        AND (e.id IS NULL OR e.state IN ('failed','blocked','cancelled'))
+      ORDER BY b.idx`).all(id) as {json:string}[];
+    for(const row of rows)this.prepareBatch(id,decodeMemoryBatch<StoredBatch>(this.store,row.json));
   }
   private prepareBatch(id:string,batch:StoredBatch){
     const stepId=this.engine.enqueue('memory:'+id,'memory.batch',{jobId:id,batchId:batch.id,evidenceIds:batch.resourceEvidenceIds??[...new Set([...batch.chunks,...(batch.contextChunks??[])].map(c=>c.id))]},{id:batch.id,initial:{state:batch.status==='running'?'running':'waiting',attempts:0,availableAt:0}});
@@ -1119,8 +1127,9 @@ export class MemoryPipeline {
       job=this.storedJob(id);
         if(job.status==='cancelled')throw new StoreError('Cancelled memory job cannot be retried',409);
       if(!batchId)this.assertRetryWindow(job,changingProvider);
+      const runningRows=db.prepare("SELECT id,fence FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='running'").all('memory:'+id) as {id:string;fence:string|null}[];
+      if(runningRows.some(row=>typeof row.fence==='string'&&this.engine.isCurrentGrant(row.id,row.fence)))throw new StoreError('Memory job is already running',409);
       const batches=this.batches(id);
-      if(batches.some(batch=>{const fence=db.prepare("SELECT fence FROM jobs WHERE id=? AND state='running'").get(batch.id)?.fence;return typeof fence==='string'&&this.engine.isCurrentGrant(batch.id,fence);}))throw new StoreError('Memory job is already running',409);
       const previousConfiguration=job.configuration?.fingerprint,retries=batches.filter(batch=>retryable(job,batch));
       if(batchId){
         if(!retries.length)throw new StoreError('Selected Memory batch is not available for retry',409);
