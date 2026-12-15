@@ -1080,13 +1080,15 @@ export class MaterialOrganizerRuntime {
     // every later source on every lease check. Attachment children can join the
     // parent's group, so retain their host lineage as a conservative candidate.
     // Plugins retain the general selector path rather than inheriting this rule.
-    const pending=(organizer===sourceItem?db.prepare(`SELECT DISTINCT c.id FROM changes c JOIN captures original ON original.id=c.id
-      WHERE c.seq>? AND ((json_extract(original.json,'$.provenance.sourceId')=? AND json_extract(original.json,'$.provenance.externalId')=?)
-        OR EXISTS(SELECT 1 FROM file_evidence_links l JOIN captures parent ON parent.id=l.parent_id
-          WHERE l.capture_id=c.id AND json_extract(parent.json,'$.provenance.sourceId')=? AND json_extract(parent.json,'$.provenance.externalId')=?))`)
-      .all(input.checkpoint,input.group.sourceId,input.group.externalId,input.group.sourceId,input.group.externalId):
-      db.prepare('SELECT DISTINCT id FROM changes WHERE seq>?').all(input.checkpoint)) as {id:string}[];
-    for(const {id} of pending){
+    const pendingIds=organizer===sourceItem
+      ?(db.prepare(`SELECT c.id FROM captures original JOIN changes c ON c.id=original.id
+          WHERE c.seq>? AND json_extract(original.json,'$.provenance.sourceId')=? AND json_extract(original.json,'$.provenance.externalId')=?
+        UNION
+        SELECT c.id FROM captures parent JOIN file_evidence_links l ON l.parent_id=parent.id JOIN changes c ON c.id=l.capture_id
+          WHERE c.seq>? AND json_extract(parent.json,'$.provenance.sourceId')=? AND json_extract(parent.json,'$.provenance.externalId')=?`)
+        .all(input.checkpoint,input.group.sourceId,input.group.externalId,input.checkpoint,input.group.sourceId,input.group.externalId) as {id:string}[]).map(row=>row.id)
+      :[...new Set((db.prepare('SELECT id FROM changes WHERE seq>?').all(input.checkpoint) as {id:string}[]).map(row=>row.id))];
+    for(const id of pendingIds){
       if(this.selectedFor(id).some(value=>value.organizer.id===input.organizerId&&JSON.stringify(value.group)===row.group_json))return false;
     }
     return true;
