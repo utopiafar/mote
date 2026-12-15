@@ -8,7 +8,8 @@ import type {EvidenceStore as Store,Range} from './evidence-store.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export const artifactOutput=z.object({kind:z.string().min(1).max(80),text:z.string().max(12000),metadata:z.record(z.unknown()).default({})}).strict();
+export const ARTIFACT_OUTPUT_TEXT_MAX_CHARS=12000;
+export const artifactOutput=z.object({kind:z.string().min(1).max(80),text:z.string().max(ARTIFACT_OUTPUT_TEXT_MAX_CHARS),metadata:z.record(z.unknown()).default({})}).strict();
 export type ArtifactOutput=z.infer<typeof artifactOutput>;
 export type ArtifactMaterialInput={ref:string;offset:number;length:number};
 export type Artifact={id:string;revision:string;kind:string;processor:string;processorVersion:string;configFingerprint:string;generatedAt:string;firstAt:string;lastAt:string;deviceId:string;appId:string;source:string;members:string[];representatives:string[];contentHash:string;metadata:Record<string,unknown>;parents?:{id:string;revision:string}[];materialInputs?:ArtifactMaterialInput[]};

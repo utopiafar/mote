@@ -60,6 +60,7 @@ export const candidateSchemaRules={
   standing_observation:'Standing context requires selected memory. Omit contextPriority for an observation.',
   episode_lineage:'Episode cannot declare consolidation lineage. Omit relatedMemoryIds for an episode.',
   reversed_validity:'Memory validity dates are reversed. Use an evidenced start before the end, or omit unsupported validity dates.',
+  invalid_datetime:'Timestamps must be full RFC 3339 datetimes with a timezone offset (e.g. 2026-03-15T08:30:00+08:00 or 2026-03-15T08:30:00Z). Never use date-only strings or omit the timezone offset; if the evidence gives only a date, month, or year, keep that time in the statement and omit validFrom/validUntil.',
   invalid_shared_kind:'Only principles and preferences can be shared. Use the evidenced project or session scope for other coding kinds.',
 } as const;
 
@@ -67,11 +68,13 @@ export const candidateSchemaRules={
 export type MemoryCoverageLinkChange={rowIndex:number;action:'add'|'remove';candidateIndex:number};
 type QuoteIssueCode='quote_length_mismatch'|'quote_offset_mismatch'|'quote_not_found'|'quote_ambiguous'|'quote_range';
 export type MemoryQuoteIssue={candidateIndex:number;spanIndex:number;code:QuoteIssueCode};
+export type MemorySchemaIssue={fieldPath:string;problem:string;candidateIndex?:number};
 export type MemoryValidationDetails={
   workContract?:'range-evaluation@1';candidateIndex?:number;spanIndex?:number;evidenceId?:string;
   declaredOffset?:number;declaredLength?:number;quoteLength?:number;sourceLength?:number;authorizedMatches?:number;
   maxItems?:number;fieldPath?:string;problem?:string;
   coverageLinks?:MemoryCoverageLinkChange[];omittedCoverageLinks?:number;quoteIssues?:MemoryQuoteIssue[];omittedQuoteIssues?:number;
+  schemaIssues?:MemorySchemaIssue[];omittedSchemaIssues?:number;
 };
 
 const CANONICAL_PUNCTUATION:Record<string,string>={
@@ -193,6 +196,14 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
   const omitted=details.omittedQuoteIssues?' Check the remaining quotes as well ('+details.omittedQuoteIssues+' additional errors).':'';
   return 'Correct the following exact quote entries together. '+locations.join(', ')+'.'+omitted+' '+guidance+(complete?' Return the complete corrected object with all required fields and target keys.':'');
  }
+ if(code==='schema'&&details.schemaIssues?.length){
+  const locations=details.schemaIssues.map(issue=>issue.fieldPath+' ('+issue.problem+')');
+  const ruleGuidance=[...new Set(details.schemaIssues.flatMap(issue=>Object.hasOwn(candidateSchemaRules,issue.problem)?[candidateSchemaRules[issue.problem as keyof typeof candidateSchemaRules] as string]:[]))];
+  const hasUncoveredProblem=details.schemaIssues.some(issue=>!Object.hasOwn(candidateSchemaRules,issue.problem));
+  const guidance=[...ruleGuidance,...(hasUncoveredProblem?[MEMORY_SCHEMA_FEEDBACK]:[])].join(' ');
+  const omitted=details.omittedSchemaIssues?' Check the remaining fields as well ('+details.omittedSchemaIssues+' additional errors).':'';
+  return 'Correct the following schema fields together: '+locations.join(', ')+'.'+omitted+' '+guidance+(complete?' Return the complete corrected object; preserve all required fields and exact target keys.':'')+' Do not repair an evidence ID by guessing.';
+ }
  if(code==='coverage'&&details.coverageLinks?.length){
   const changes=details.coverageLinks.map(link=>'coverage['+link.rowIndex+'] '+link.action+' candidate '+link.candidateIndex).join(', ');
   const omitted=details.omittedCoverageLinks?' Check the remaining rows against their original support as well ('+details.omittedCoverageLinks+' additional incorrect links).':'';
@@ -232,6 +243,14 @@ export function memoryRepairScope(code:MemoryOutputValidationCode,details:Memory
     return {section:'memories',index:details.candidateIndex,spanIndex:details.spanIndex,feedback:feedback()};
   }
   if(code==='schema'){
+    const schemaIssues=details.schemaIssues;
+    if(schemaIssues?.length){
+      const indices=new Set(schemaIssues.map(issue=>issue.candidateIndex));
+      const onlyIndex=indices.size===1?[...indices][0]:undefined;
+      if(details.omittedSchemaIssues||onlyIndex===undefined)return;
+      if(schemaIssues.some(issue=>issue.problem==='too_big'&&/^memories\[\d+\]\.(?:evidenceIds|evidence)$/.test(issue.fieldPath)&&details.workContract==='range-evaluation@1'))return;
+      return {section:'memories',index:onlyIndex,feedback:feedback()};
+    }
     const member=details.fieldPath?.match(/^memories\[(\d+)\](?:\.|\[)/);
     if(member)return {section:'memories',index:Number(member[1]),feedback:feedback()};
   }
@@ -245,5 +264,5 @@ export function memoryRepairScope(code:MemoryOutputValidationCode,details:Memory
 }
 
 export function validationProblem(issue:{code:string;validation?:unknown;received?:unknown}){
- return issue.code==='invalid_string'&&issue.validation==='uuid'?'invalid_uuid':issue.code==='invalid_string'&&issue.validation==='regex'?'invalid_pattern':issue.code==='invalid_type'&&issue.received==='undefined'?'missing_required_field':issue.code;
+ return issue.code==='invalid_string'&&issue.validation==='uuid'?'invalid_uuid':issue.code==='invalid_string'&&issue.validation==='datetime'?'invalid_datetime':issue.code==='invalid_string'&&issue.validation==='regex'?'invalid_pattern':issue.code==='invalid_type'&&issue.received==='undefined'?'missing_required_field':issue.code;
 }

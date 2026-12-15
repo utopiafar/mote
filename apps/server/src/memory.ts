@@ -28,7 +28,7 @@ const nullToEmptyString=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>
 const claimObject=z.object({domain:optionalNullish(z.enum(['personal','coding'])),relations:optionalNullish(z.array(memoryRelationSchema).max(20)),admission:optionalNullish(withAuthorityKeyGuard(memoryAdmissionSchema)),contextPriority:optionalNullish(z.literal('standing')),relatedMemoryIds:optionalNullish(z.array(z.string().uuid()).max(50)),coding:optionalNullish(withAuthorityKeyGuard(codingMemorySchema)),kind:optionalNullish(z.enum(['episodic','semantic','procedural'])),validFrom:optionalNullish(z.string().datetime({offset:true})),validUntil:optionalNullish(z.string().datetime({offset:true})),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:nullToEmptyString(z.string().default('')),evidenceIds:optionalNullish(z.array(z.string().uuid()).max(64)),evidence:optionalNullish(z.array(spanSchema).min(1).max(64))});
 export const claimSchema=withAuthorityKeyGuard(claimObject,['status','applicability','id']);
 export {type MemoryOutputValidationCode,type MemoryValidationDetails} from './memory-validation.js';
-import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemoryValidationDetails} from './memory-validation.js';
+import {candidateSchemaRules,locateMemoryQuote,memoryValidationInstruction,memoryRepairScope,validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryOutputValidationCode,type MemoryQuoteIssue,type MemorySchemaIssue,type MemoryValidationDetails} from './memory-validation.js';
 /** Feedback contains only host-owned instructions and numeric locations, never model text. */
 export class MemoryOutputValidationError extends StoreError {
   constructor(public code:MemoryOutputValidationCode,message:string,public details:MemoryValidationDetails={},options?:ErrorOptions){super(message,502,options);this.name='MemoryOutputValidationError';}
@@ -315,9 +315,23 @@ export class MemoryStore {
       const codingIssue=parsed.error.issues.find(issue=>issue.path[2]==='coding'||issue.code==='unrecognized_keys'&&issue.keys.includes('applicability'));
       const issue=codingIssue??parsed.error.issues[0],candidateIndex=issue.path[1];
       const maxItems=issue.code==='too_big'&&issue.type==='array'&&issue.inclusive&&typeof issue.maximum==='number'&&Number.isSafeInteger(issue.maximum)&&issue.maximum>=0?issue.maximum:undefined;
+      const schemaIssues:MemorySchemaIssue[]=[];
+      let omittedSchemaIssues=0;
+      if(!codingIssue&&parsed.error.issues.length>1){
+        const seen=new Set<string>();
+        for(const item of parsed.error.issues){
+          const fieldPath=validationLocation(item.path),problem=validationProblem(item),key=fieldPath+'\0'+problem;
+          if(seen.has(key))continue;
+          seen.add(key);
+          const idx=item.path[0]==='memories'&&typeof item.path[1]==='number'?item.path[1]:undefined;
+          if(schemaIssues.length<32)schemaIssues.push({fieldPath,problem,...(idx===undefined?{}:{candidateIndex:idx})});
+          else omittedSchemaIssues++;
+        }
+      }
       throw new MemoryOutputValidationError(codingIssue?'coding_contract':'schema','Model returned an invalid memory structure; no memories were saved',{
         fieldPath:validationLocation(issue.path),problem:validationProblem(issue),workContract:options.workContract,
         ...(typeof candidateIndex==='number'?{candidateIndex}:{}),...(maxItems===undefined?{}:{maxItems}),
+        ...(schemaIssues.length>1?{schemaIssues,...(omittedSchemaIssues?{omittedSchemaIssues}:{})}:{}),
       });
     }
     const allowed=new Set(result.citations.map(c=>c.id)),now=options.prepared?.at??options.at??new Date().toISOString(),items:Memory[]=[];

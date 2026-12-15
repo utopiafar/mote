@@ -8,12 +8,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AgentResponseError,buildEvidenceAnchorsFromRanges,expandEvidenceAnchors,type QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
+import {ARTIFACT_OUTPUT_TEXT_MAX_CHARS} from '../src/evidence-archive.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MaterialStore,materialId,type MaterialReadPage} from '../src/materials.js';
 import {MemoryStore} from '../src/memory.js';
 import {UsageLedger} from '../src/usage.js';
 import {parseSemanticProducts} from '../src/semantic-extraction.js';
-import {conversationUnderstandingProcessor,type ConversationUnderstandingOptions,type ConversationValidationFailureEvent} from '../src/conversation-understanding.js';
+import {conversationProductText,conversationUnderstandingProcessor,type ConversationUnderstandingOptions,type ConversationValidationFailureEvent} from '../src/conversation-understanding.js';
 import {ProcessingRuntime} from '../src/processing-runtime.js';
 import {failureContext} from '../src/execution-failures.js';
 
@@ -677,4 +678,35 @@ test('host strips harmless extra model keys, derives omitted evidenceIds & cover
  assert.deepEqual((meta.memoryCandidates as {evidenceIds:string[]}[])[0].evidenceIds,[f.anchor]);
  assert.deepEqual((meta.memoryCoverage as {key:string;state:string;candidateIndexes:number[]}[])[0].candidateIndexes,[0]);
  assert.equal('extraTag' in (meta.workRecords as Record<string,unknown>[])[0],false,'harmless extra keys are stripped');
+});
+
+test('dense conversation understanding output bounds derived artifact text to 12000 chars and commits through ProcessingRuntime without losing metadata',async t=>{
+ const f=await fixture(t),runtime=new ProcessingRuntime(f.store,[],{},Date.now,undefined,f.materials,testScope(t));
+ t.after(()=>runtime.close());
+ const dense=products(f.anchor,false);
+ const longStatement='Generated architecture requirement detailing durable artifact storage, bounded navigation prose, and complete metadata retention across dense multi-phase coding sessions.';
+ dense.workRecords=Array.from({length:16},(_,w)=>({
+  title:`Workstream ${w+1}`,
+  requirements:Array.from({length:5},(_,c)=>claim(f.anchor,user,{statement:`[${w}-${c}] ${longStatement}`})),
+  constraints:[],decisions:[],results:[],validation:[],openItems:[],artifactRefs:[],
+ }));
+ const rawExpectedLength=dense.workRecords.length*5*longStatement.length;
+ assert.ok(rawExpectedLength>ARTIFACT_OUTPUT_TEXT_MAX_CHARS,'fixture prose exceeds 12000-char artifact limit');
+
+ const p=processor(f,async()=>result(f.anchor,dense));
+ runtime.registry.register(p);
+ const id=runtime.enqueue([{name:'understand',processor:p.id,materialInputs:[{ref:f.page().material.ref,offset:0,length:body.length}],config:input(f.page()).config}]).understand;
+ await runtime.engine.drain([id]);
+ assert.equal(runtime.engine.get(id)?.state,'succeeded');
+ const artifactRow=f.store.db.prepare("SELECT content_text,metadata_json FROM item_artifacts WHERE kind='ctx_artifact' ORDER BY rowid DESC LIMIT 1").get() as {content_text:string;metadata_json:string};
+ assert.ok(artifactRow.content_text.length<=ARTIFACT_OUTPUT_TEXT_MAX_CHARS);
+ assert.ok(artifactRow.content_text.endsWith('…'));
+ const stored=JSON.parse(artifactRow.metadata_json) as {metadata:{workRecords:unknown[];characters:number}};
+ assert.equal(stored.metadata.workRecords.length,16,'complete workRecords remain intact in metadata');
+ assert.equal(stored.metadata.characters,artifactRow.content_text.length);
+
+ // Surrogate-pair safety when truncating a single unbroken line.
+ const surrogateOut=conversationProductText({summary:'😀'.repeat(100),workRecords:[],events:[]},21);
+ assert.ok(surrogateOut.length<=21);
+ assert.equal(Buffer.from(surrogateOut,'utf8').toString('utf8'),surrogateOut,'truncation never splits a UTF-16 surrogate pair');
 });
