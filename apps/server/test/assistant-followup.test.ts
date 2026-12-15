@@ -403,7 +403,7 @@ test('real stored Material and semantic product feed the batch consumer; the lat
  assert.equal(f.node.featureServices.assistantCommitments.get(first.commitmentIds[0],all).status,'completed');
  assert.equal(f.node.featureServices.assistantCards.history(original.id,{scope:all}).items.length,2);
  assert.ok(resolved.evidence.some(item=>item.quote===update.text));
- f.node.store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(artifact);
+ f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
  assert.throws(()=>f.node.featureServices.assistantCards.get(original.id,all),{statusCode:404});
  assert.throws(()=>f.node.featureServices.assistantCommitments.get(first.commitmentIds[0],all),{statusCode:404});
  assert.equal(f.node.store.evidence([requirement.id]).length,1,'retiring a derived product does not delete its original');
@@ -1122,7 +1122,7 @@ test('one oversized original stays visibly blocked and unclaimed while later wor
  assert.doesNotMatch(JSON.stringify(failure.arguments),/Generated oversized|生成理解|丁/,'diagnostics contain fixed fields and sizes, never source/model prose');
  // Simulate retirement of an oversized derived product, retaining the original
  // and its unconsumed receipt. This is generated storage, not a real profile.
- f.node.store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(artifact);
+ f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get();assert.ok(analysis);
  await f.wait(f.tasks.get(String(analysis.id)));await f.service.tick(f.node.assistantChanges);
@@ -1240,7 +1240,7 @@ test('repeatedly failing automatic follow-up backs off exponentially and immedia
  await f.service.tick(f.node.assistantChanges);
  assert.equal(failures(),2,'second failure backs off to 60s so +30s is still skipped');
  // Deleting the oversized artifact changes the state stamp and retries immediately without waiting.
- f.node.store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(artifact);
+ f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
  f.programs.push(()=>answer([],[],'Generated recovered review after artifact retirement.'));
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
@@ -1248,6 +1248,107 @@ test('repeatedly failing automatic follow-up backs off exponentially and immedia
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
+});
+
+test('unrelated artifact mutations and capture supersedes do not reset deferred follow-up exponential backoff',async t=>{
+ const f=await fixture(t);
+ let changeNow=Date.now()+60001,serviceNow=Date.parse('2026-10-01T12:00:00.000Z');
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>changeNow;
+ (f.service as unknown as {now:()=>string}).now=()=>new Date(serviceNow).toISOString();
+ const unrelatedSource='generated-unrelated-backoff';
+ f.node.sources.register({id:unrelatedSource,name:'Generated unrelated backoff',kind:'custom',deviceId:'generated-unrelated-device',platform:'import'});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ f.node.modelAuthorization.command({action:'exclude',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID(),excludedSourceIds:[unrelatedSource]});
+ const oversized=await f.add('Generated repeatedly oversized original for scoped backoff.','generated-scoped-backoff');
+ const artifact=await f.produce(oversized,'生成理解。'+'丙'.repeat(5990),true);
+ f.node.assistantChanges.tick(100);changeNow+=60001;
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ const failures=()=>diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),1,'initial oversized attempt records one failure and enters 30s backoff');
+
+ // Create and delete unrelated ctx_artifacts AND supersede/delete unrelated captures
+ // while oversized is within its backoff window. Neither global artifact count nor global
+ // deletionRevision changes may reset oversized's exponential backoff.
+ const unrelatedV1=await f.node.sources.upsert(unrelatedSource,{externalId:'noise',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated unrelated noise v1.'});
+ const artifactCountBefore=f.node.store.archive.artifactCount();
+ const deletionRevBefore=f.node.store.deletionRevision();
+ f.node.store.archive.aggregate();
+ assert.ok(f.node.store.archive.artifactCount()>artifactCountBefore,'unrelated ctx_artifact was created');
+ await f.node.sources.upsert(unrelatedSource,{externalId:'noise',revision:'2',observedAt:at,kind:'message',layer:'original',text:'Generated unrelated noise v2.'});
+ assert.ok(f.node.store.deletionRevision()>deletionRevBefore,'unrelated capture supersede advanced global deletionRevision');
+ f.node.store.delete(unrelatedV1.id);
+ serviceNow+=5_000;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),1,'unrelated artifact and capture mutations must not bypass 30s backoff');
+
+ // After 30s backoff expires, retry once and enter 60s backoff.
+ serviceNow+=30_000;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),2,'deferred task retries once after 30s backoff expires');
+
+ // More unrelated noise during the 60s window must still hold backoff.
+ await f.node.sources.upsert(unrelatedSource,{externalId:'noise-2',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated unrelated noise 2 v1.'});
+ f.node.store.archive.aggregate();
+ await f.node.sources.upsert(unrelatedSource,{externalId:'noise-2',revision:'2',observedAt:at,kind:'message',layer:'original',text:'Generated unrelated noise 2 v2.'});
+ serviceNow+=30_000;
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(failures(),2,'unrelated mutations must not bypass 60s backoff either');
+
+ // Deleting oversized's OWN artifact immediately invalidates its scoped stamp and recovers.
+ f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
+ f.programs.push(()=>answer([],[],'Generated recovered review after own artifact deletion.'));
+ await f.service.tick(f.node.assistantChanges);
+ const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+ assert.ok(analysis,'mutating the deferred task own artifact bypasses backoff immediately');
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
+});
+
+test('an invalid background catalog material does not abort catalog padding for a healthy ready material',async t=>{
+ const f=await fixture(t);
+ let changeNow=Date.now()+60001;
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>changeNow;
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ const healthyBg=await f.add('Generated healthy background material.','generated-bg-healthy');
+ const corruptBg=await f.add('Generated corrupt background material.','generated-bg-corrupt');
+ f.node.assistantChanges.tick(100);changeNow+=60001;
+ f.programs.push(()=>answer([],[],'Generated initial background review succeeded.'));
+ paused.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const initialBatch=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(healthyBg.id) as {started_batch:string|null}|undefined;
+ assert.ok(initialBatch?.started_batch);
+ const initialAnalysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(initialBatch!.started_batch) as {id:string}|undefined;
+ await f.wait(f.tasks.get(initialAnalysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+
+ // Now produce and corrupt a semantic artifact on corruptBg so AssistantUnderstandingReader throws 409 on it.
+ const corruptArtifact=await f.produce(corruptBg,'Generated corrupt semantic product.');
+ const rawRow=f.node.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(corruptArtifact)!;
+ const tampered=JSON.parse(String(rawRow.json));
+ tampered.metadata.events[0].evidence[0].quote='tampered-nonexistent-quote';
+ f.node.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),corruptArtifact);
+
+ // Add one new healthy target material; catalog padding encounters corruptBg (409 -> skipped) and healthyBg (included).
+ const paused2=t.mock.method(f.service,'tick',async()=>{});
+ const target=await f.add('Generated healthy target material.','generated-target');
+ f.node.assistantChanges.tick(100);changeNow+=60001;
+ const seenBefore=f.seen.length;
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ f.programs.push(()=>answer([],[],'Generated target review succeeded with healthy catalog context.'));
+ paused2.mock.restore();
+ await f.service.tick(f.node.assistantChanges);
+ const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(target.id) as {started_batch:string|null}|undefined;
+ assert.ok(work?.started_batch,'healthy target material must submit despite invalid background catalog artifact');
+ const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
+ await f.wait(f.tasks.get(analysis!.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(target.id)!.state,'succeeded');
+ assert.equal(diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length,0,'no agent.failed should be logged for skipped 409 catalog padding');
+ assert.ok(f.seen[seenBefore].materials.some(m=>m.ref===healthyBg.material.ref),'healthy background material remains included in catalog padding');
+ assert.ok(!f.seen[seenBefore].materials.some(m=>m.ref===corruptBg.material.ref),'corrupt background material is omitted from catalog padding');
 });
 
 test('published cards and goals bind only their own cited lineage and survive unrelated source updates',async t=>{
