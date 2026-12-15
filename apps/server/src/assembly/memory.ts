@@ -161,26 +161,20 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const evidenceDeletion=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
   registerEvidenceDeletionForAssembly(store,()=>evidenceDeletion);
   const nativeRequestCapacity=(settings:ModelSettings,modelOverride?:string):MemoryRequestCapacity|undefined=>{
-    const capacity=codexContextCapacity(modelOverride??settings.model);
-    return capacity?{...capacity,draftTokens:settings.maxTokens}:undefined;
+    const capacity=codexContextCapacity(modelOverride??settings.model,settings.contextWindow);
+    return capacity?{...capacity,outputReserve:capacity.maxOutputTokens,draftTokens:settings.maxTokens}:undefined;
   };
   const requestCapacity=(profileId?:string,modelOverride?:string):MemoryRequestCapacity|undefined=>{
     const settings=modelSettings.select('memory',profileId).settings;
     if(settings.protocol==='codex-app-server')return nativeRequestCapacity(settings,modelOverride);
     if(settings.protocol==='cli-plugin'){
-      const declaredWindow=settings.contextWindow===undefined&&settings.pluginInstanceId
+      const declaredContextWindow=settings.pluginInstanceId
         ?cliRuntimeHost?.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
         :undefined;
-      const contextWindow=settings.contextWindow!==undefined
-        ?settings.contextWindow
-        :declaredWindow!==undefined&&(settings.maxTokens===undefined||declaredWindow>settings.maxTokens)
-          ?declaredWindow
-          :undefined;
-      return httpMemoryRequestCapacity({...settings,contextWindow});
+      return httpMemoryRequestCapacity({...settings,declaredContextWindow});
     }
-    if(settings.provider===OPENCODE_GO_PROVIDER.id){
-      const requested={...settings,model:modelOverride??settings.model};
-      return httpMemoryRequestCapacity({...requested,...modelSettings.memoryRequestBudget(requested)});
+    if(settings.provider===OPENCODE_GO_PROVIDER.id||settings.contextWindow!==undefined){
+      return httpMemoryRequestCapacity(settings);
     }
   };
   const nativeCapacityForRequest=(input:QueryInput):MemoryRequestCapacity|undefined=>{
@@ -206,16 +200,14 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   let memoryPhasePipeline!:MemoryPhasePipelinePlatform;
   memoryPhasePipeline=createMemoryPhasePipeline({pipeline:memoryPipelineOptions,review:{query:boundedQuery,deletions:memories.deletions,
     prepareReviewRequest:(input,{resumedFromExtraction,withExtractionContext})=>{
-      const configuredWindow=configService.current(modelsConfigDomain).codex.memoryReviewContextWindow;
-      if(!resumedFromExtraction&&(configuredWindow===undefined||!withExtractionContext))return input;
       const settings=modelSettings.select('memory',input.modelProfileId).settings;
+      const configuredWindow=settings.contextWindow;
+      if(!resumedFromExtraction&&(configuredWindow===undefined||!withExtractionContext))return input;
       if(settings.protocol!=='codex-app-server')return input;
-      const capacity=nativeRequestCapacity(settings,input.modelOverride);
+      const capacity=nativeRequestCapacity({...settings,contextWindow:undefined},input.modelOverride);
       if(!capacity)return input;
-      // The request owns this budget. The native gate intersects it with its
-      // actual catalog and still reserves the full model output ceiling.
       const modelBudget:QueryInput['modelBudget']=configuredWindow===undefined?input.modelBudget:{
-        contextWindow:Math.min(configuredWindow,settings.contextWindow??configuredWindow,input.modelBudget?.contextWindow??configuredWindow),
+        contextWindow:Math.min(configuredWindow,input.modelBudget?.contextWindow??configuredWindow),
         maxTokens:capacity.maxOutputTokens,historyRatio:0,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured',
       };
       if(withExtractionContext){

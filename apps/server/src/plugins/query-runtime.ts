@@ -62,7 +62,7 @@ export interface QueryRuntimeDependencies {
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'automatic'|'evidenceTriggers'|'queryTriggers'|'manual'>;
   readonly executor:Pick<ExecutionEngine,'get'>;
   readonly agentGate:Pick<ConcurrencyGate,'snapshot'>;
-  readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'|'memoryRequestBudget'>;
+  readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   readonly conversationSettings:()=>ConversationSettings;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
   readonly observabilityAssembly:Pick<ObservabilityAssembly,'admittedUsage'>;
@@ -144,12 +144,12 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     }
     const feature=input.responseMode==='memory-extraction'||input.skill==='memory-extraction'||input.skill==='coding-memory'||moduleId==='memories'?'memory':input.skill==='personal-insight'?'insight':'chat';
     const profile=modelSettings.select(feature,input.modelProfileId);
-    if(!input.modelBudget&&moduleId==='conversations')input={...input,modelBudget:queryModelBudget(profile.settings.maxTokens,dependencies.conversationSettings().context)};
-    input={...input,language:input.language??requestLocale.getStore()??'zh-CN',modelProfileId:profile.id,modelOverride:input.modelOverride??profile.settings.model};
+    const resolvedModel=input.modelOverride??profile.settings.model;
+    if(!input.modelBudget&&moduleId==='conversations')input={...input,modelBudget:queryModelBudget({maxTokens:profile.settings.maxTokens,contextWindow:profile.settings.contextWindow,protocol:profile.settings.protocol,model:resolvedModel,taskKind:feature==='insight'?'insight':'chat'},dependencies.conversationSettings().context)};
+    input={...input,language:input.language??requestLocale.getStore()??'zh-CN',modelProfileId:profile.id,modelOverride:resolvedModel};
     if(input.contextEvidenceDependencies)input={...input,contextEvidenceDependencies:resolveDependencies(store,input.contextEvidenceDependencies)};
     const settings={...profile.settings,model:input.modelOverride!};
     const configuration=modelConfiguration(profile.id,settings,modelSettings.view().revision);
-    const memoryRequestBudget=feature==='memory'?modelSettings.memoryRequestBudget(settings):undefined;
     const traceContext:AgentTraceContext={...input.traceContext,traceId:randomUUID(),requestId:diagnostics.requestId(),operation,moduleId,profileId:profile.id,provider:profile.settings.provider,protocol:profile.settings.protocol,model:input.modelOverride??profile.settings.model};
     const startedAt=Date.now();let lastActivity=startedAt,failureRunId:string|undefined;
     const trace=(event:AgentTraceEvent)=>{
@@ -196,7 +196,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     const ownerChatContext=ownerChatScope?{...ownerChatScope,traceContext:input.traceContext}:{};
     const memoryPins=new Map<string,{version?:number;fingerprint:string}>();
     const assertMemoryPins=()=>{for(const [id,pin] of memoryPins){const row=store.db.prepare('SELECT json FROM memories WHERE id=?').get(id);if(!row)throw contextFailure('context_evidence_restricted');const current=JSON.parse(String(row.json));if(current.fingerprint!==pin.fingerprint||pin.version!==undefined&&current.version!==pin.version)throw contextFailure('context_evidence_restricted');}};
-    const observed:ModelQueryInput&{processingDisclosedEvidenceIds?:string[]}={...input,memoryRequestBudget,contextSourceContextDependencies:disclosedSourcePins,signal:taskSignal,traceContext,
+    const observed:ModelQueryInput&{processingDisclosedEvidenceIds?:string[]}={...input,contextSourceContextDependencies:disclosedSourcePins,signal:taskSignal,traceContext,
       assertContextAuthority:()=>{input.assertContextAuthority?.();assertMemoryPins();},
       onMemoryBodies:cards=>{assertMemoryPins();for(const card of cards){const prior=memoryPins.get(card.id);if(prior&&(prior.fingerprint!==card.fingerprint||prior.version!==card.version))throw contextFailure('context_evidence_restricted');memoryPins.set(card.id,{version:card.version,fingerprint:card.fingerprint});}assertMemoryPins();input.onMemoryBodies?.(cards);},
       ...(input.responseMode==='memory-extraction'&&input.evidenceIds!==undefined?{processingDisclosedEvidenceIds:disclosedProcessingIds}:{}),

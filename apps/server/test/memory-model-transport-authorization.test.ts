@@ -148,10 +148,10 @@ test('the Memory budget preset changes the actual HTTP allowance on the existing
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer '+token};
  const view=(await node.app.inject({url:'/api/model-settings',headers})).json<ModelSettingsView>();
- const budget=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:view.revision,defaults:view.defaults,defaultModels:view.defaultModels,memoryBudgetProfileId:'generated-long'}});
+ const budget=await node.app.inject({method:'PUT',url:'/api/model-settings/defaults',headers,payload:{revision:view.revision,defaults:{...view.defaults,memory:'generated-long'},memoryBudgetProfileId:'generated-long'}});
  assert.equal(budget.statusCode,200,budget.body);
- assert.deepEqual(budget.json<ModelSettingsView>().defaults,view.defaults);
- assert.equal((await node.app.inject({url:'/api/model-settings',headers})).json<ModelSettingsView>().memoryBudgetProfileId,'generated-long');
+ assert.equal(budget.json<ModelSettingsView>().defaults.memory,'generated-long');
+ assert.equal('memoryBudgetProfileId' in (await node.app.inject({url:'/api/model-settings',headers})).json<Record<string,unknown>>(),false,'retired memoryBudgetProfileId is silently ignored and omitted on read');
  await authorizeFixtureModels(node);
  const sourceId='generated-request-budget';
  node.sources.register({id:sourceId,name:'Generated budget source',kind:'custom',deviceId:'generated',platform:'import'});
@@ -167,5 +167,5 @@ test('the Memory budget preset changes the actual HTTP allowance on the existing
   assert.equal(requests.at(-1),maxTokens);
  }
  await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated Chat question'}});
- assert.deepEqual(requests,[128000,16384,16384],'Memory budget is isolated to the matching model connection');
+ assert.deepEqual(requests,[128000,16384,16384],'each profile uses its own maxTokens and contextWindow directly');
 });

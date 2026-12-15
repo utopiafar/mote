@@ -1,10 +1,35 @@
-import {resolveModelCapabilities} from '@mote/agent';
+import {codexContextCapacity,resolveTaskBudget,type ModelTaskKind} from '@mote/agent';
 import type {ConversationSettings,ModelBudget} from '@mote/shared';
+import type {ModelProtocol} from '@mote/shared/models';
 
-/** Share the product's capacity choice with every query entry. The provider
- * still checks each complete serialized request, including tool continuations. */
-export function queryModelBudget(maxTokens:number,preferences:ConversationSettings['context']):ModelBudget{
- const capabilities=resolveModelCapabilities({maxTokens,...(preferences.contextWindow===null?{}:{contextWindow:preferences.contextWindow})});
- return {contextWindow:capabilities.contextWindow,maxTokens:capabilities.maxOutputTokens,historyRatio:preferences.historyRatio,
-  lowWatermarkRatio:preferences.lowWatermarkRatio,tokenCounting:'estimated',contextWindowSource:capabilities.contextWindowSource==='configured'?'configured':'conservative'};
+export type QueryBudgetSettings = number | {
+  maxTokens: number;
+  contextWindow?: number;
+  protocol?: ModelProtocol;
+  model?: string;
+  declaredContextWindow?: number;
+  taskKind?: ModelTaskKind;
+};
+
+/** Unified query budget resolution across Model Profile capacity, runtime-known
+ * capacity, and legacy conversation context preferences. */
+export function queryModelBudget(settingsInput:QueryBudgetSettings,preferences:ConversationSettings['context']):ModelBudget{
+ const settings=typeof settingsInput==='number'?{maxTokens:settingsInput}:settingsInput;
+ const configuredWindow=settings.contextWindow??(preferences.contextWindowSource==='configured'&&preferences.contextWindow!==null?preferences.contextWindow:undefined);
+ const resolved=resolveTaskBudget({
+  protocol:settings.protocol,
+  contextWindow:configuredWindow,
+  maxTokens:settings.maxTokens,
+  declaredContextWindow:settings.declaredContextWindow,
+  codexCapacity:settings.protocol==='codex-app-server'&&settings.model?codexContextCapacity(settings.model,configuredWindow):undefined,
+  taskKind:settings.taskKind??'chat',
+ });
+ return {
+  contextWindow:resolved.contextWindow,
+  maxTokens:resolved.maxOutputTokens,
+  historyRatio:preferences.historyRatio,
+  lowWatermarkRatio:preferences.lowWatermarkRatio,
+  tokenCounting:'estimated',
+  contextWindowSource:resolved.contextWindowSource,
+ };
 }

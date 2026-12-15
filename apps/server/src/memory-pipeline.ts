@@ -47,7 +47,7 @@ export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;b
 type Chunk=EvidenceRange&{materialInputFingerprints?:string[];strategy?:MemoryRecipeBinding;reviewFingerprint?:string;profile?:'personal'|'coding';profileVersion?:string;group?:string;fingerprint:string;key:string};
 export type MemoryBatch={contextFeedbackChildId?:string;failureReceipt?:ExecutionFailureReceipt;workContract?:MemoryWorkContract;evaluation?:{workContract:MemoryWorkContract;selectedCandidates:number;assessedTargets:number;incompleteTargets:number;reviewRunId?:string;resultHash:string;checkedAt:string};generationContract?:string;replanRound?:number;feedbackRound?:number;feedbackWorkId?:string;workerGoal?:string;workerInstruction?:string;contextRanges?:EvidenceRange[];coverage?:MemoryWorkMember[];reviewReceipt?:MemoryReviewReceipt;supersededBy?:string[];strategy?:MemoryRecipeBinding;configuration?:ModelConfiguration;id:string;index:number;status:'pending'|'running'|'completed'|'failed'|'invalidated';evidenceRanges:EvidenceRange[];attempts:number;memoryIds:string[];availableAt?:number;errorCode?:string;validationFailures?:MemoryValidationFailure[];phase?:'extract'|'review';stage?:string;startedAt?:string;lastActivityAt?:string;execution?:ExecutionEnvelope};
 type BatchInputScope={planIds?:string[];materialInputs:MaterialInputPin[];materialRefs:Record<string,string>};
-type StoredBatch=MemoryBatch&BatchInputScope&{readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;transitionStamp?:string;feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
+type StoredBatch=MemoryBatch&BatchInputScope&{readRanges?:EvidenceRange[];extractionConfiguration?:ModelConfiguration;splitForCapacityRetry?:true;autoSplitDepth?:number;transitionStamp?:string;feedbackOnly?:boolean;contextFeedbackChildId?:string;artifactRefs?:{id:string;revision:string}[];chunks:Chunk[];contextChunks?:Chunk[];skillVersion?:string;resourceEvidenceIds?:string[]};
 type EvidenceSnapshot=ReadonlyMap<string,ReturnType<MemoryStore['readEvidence']>[number]>;
 type MemorySizingSnapshot={images:ReadonlyMap<string,MemoryImageLocator>;grants:MemoryImageGrant[];batches:StoredBatch[];members:Map<string,MemoryWorkMember>};
 export type MemoryJob={failureReceipt?:ExecutionFailureReceipt;priorValidationFailure?:(MemoryValidationFailure&{batchId:string;batchIndex:number});outcome?:'completed'|'processing_failed'|'input_invalidated';invalidatedBatches?:number;workContract?:MemoryWorkContract;continuationOf?:string;cancellationCause?:'authority'|'owner';authorizedChunks:Chunk[];activationRequired:boolean;automatic?:true;inputPlanVersion:1;inputPlans:MemoryPlanSummary;recipeProgress:MemoryRecipeProgress[];materialInputs:MaterialInputPin[];batchCharacters:number;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage;contextTime:string;recipes?:MemoryStrategyRef[];configuration?:ModelConfiguration;artifactRefs?:{id:string;revision:string}[];materialRefs:Record<string,string>;language:Locale;id:string;modelProfileId?:string;modelOverride?:string;importJobId?:string;originKey?:string;timeZone?:string;status:'queued'|'running'|'completed'|'failed'|'waiting_for_model'|'waiting_for_input'|'cancelled'|'paused'|'pausing';createdAt:string;updatedAt:string;evidenceIds:string[];skillVersion:string;totalBatches:number;completedBatches:number;failedBatches:number;skippedChunks:number;memoryIds:string[];memoryCount:number;availableAt?:number;errorCode?:string;queuePosition?:number;runningBatches?:number;pendingBatches?:number;lastSavedAt?:string;execution?:ExecutionEnvelope};
@@ -457,7 +457,7 @@ export class MemoryPipeline {
     const errorCode=(status==='failed'?batches.find(b=>b.status==='failed'&&b.errorCode)?.errorCode:undefined)??job.errorCode??batches.find(b=>b.errorCode)?.errorCode;
     return {...job,...plans,status,outcome,errorCode,priorValidationFailure:this.priorValidationFailure(id),invalidatedBatches,queuePosition:this.queuePosition(id),runningBatches:batches.filter(b=>b.status==='running').length,pendingBatches:batches.filter(b=>b.status==='pending').length,lastSavedAt:(this.store.db.prepare("SELECT max(created_at) AS at FROM memories WHERE id IN (SELECT value FROM json_each(?))").get(JSON.stringify(memoryIds)) as {at?:string})?.at??undefined,totalBatches:batches.length,completedBatches:batches.filter(b=>b.status==='completed').length,failedBatches,memoryIds,memoryCount:memoryIds.length,
       execution:executionEnvelope({status:outcome==='input_invalidated'?'skipped':status==='paused'||status==='waiting_for_input'?'waiting':status==='pausing'?'running':status,attempts,errorCode,availableAt:job.availableAt,updatedAt:job.updatedAt}),
-      failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
+      failureReceipt:this.lastFailureReceipt(id),batches:batches.map(({chunks:_chunks,contextChunks:_contexts,resourceEvidenceIds:_resources,materialInputs:_inputs,materialRefs:_refs,transitionStamp:_transition,extractionConfiguration:_extractionConfiguration,autoSplitDepth:_autoSplitDepth,...batch})=>({...batch,failureReceipt:this.engine.failure(batch.id),execution:executionEnvelope({status:batch.status==='pending'?'queued':batch.status==='completed'?'succeeded':batch.status==='invalidated'?'skipped':batch.status,attempts:batch.attempts,errorCode:batch.errorCode,availableAt:batch.availableAt})}))};
   }
   private lastFailureReceipt(id:string):ExecutionFailureReceipt|undefined {const row=this.store.db.prepare("SELECT failure_json FROM jobs WHERE operation_id=? AND failure_json IS NOT NULL ORDER BY json_extract(failure_json,'$.at') DESC LIMIT 1").get('memory:'+id);return row?JSON.parse(String(row.failure_json)):undefined;}
   /** Keep the preceding validation diagnosis beside the execution failure;
@@ -1577,6 +1577,7 @@ export class MemoryPipeline {
     const readScope=this.contextReadScope(job,batch),readRanges=readScope.ranges;
     const observedReadChunks=(result:QueryResult)=>{const readIds=new Set(memoryReadRanges(result,ranges,readRanges).map(range=>range.id));return readScope.chunks.filter(chunk=>readIds.has(chunk.id));};
     const expectedFingerprints=(result:QueryResult)=>Object.fromEntries([...processingChunks,...observedReadChunks(result)].map(chunk=>[chunk.id,chunk.fingerprint]));
+    let contextOverflowFailure:ProviderFailure|undefined;
     try{
         this.assertConfiguration(job);
         this.admitBatch(job,batch);
@@ -1609,6 +1610,10 @@ export class MemoryPipeline {
           if((failure instanceof AgentResponseError&&['output_limit','response_too_large'].includes(failure.reason))||
             (failure instanceof AgentProviderError&&failure.details.code==='processing_limit'&&failure.repairReason==='output_limit')){
             return retainFailureContext(new ExecutionFailure('permanent','model_output_capacity'),failureContext(failure));
+          }
+          if(failure instanceof ProviderFailure&&failure.details.code==='processing_limit'&&
+            ['contextWindowExceeded','input_too_large','context_length_exceeded'].includes(failure.diagnostic?.code??'')){
+            contextOverflowFailure=failure;
           }
           if(providerCause)return providerCause;
           if(error instanceof ProviderFailure&&error.details.category==='transient'&&!recoverableProviderFailure(error))return retainFailureContext(new ProviderFailure({category:'permanent',code:error.details.code,retryAfterMs:error.details.retryAfterMs,...(error.details.executionStarted===false?{executionStarted:false as const}:{})},undefined,error.diagnostic),failureContext(error));
@@ -1809,6 +1814,62 @@ export class MemoryPipeline {
             if(accounting?.incomplete)throw new ExecutionFailure('permanent','memory_evaluation_incomplete');
             return {workContract:this.workContract(job,batch),coverage:accounting?.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
     }catch(error){
+      const overflowSource=error instanceof ProviderFailure&&error.details.code==='processing_limit'&&
+        ['contextWindowExceeded','input_too_large','context_length_exceeded'].includes(error.diagnostic?.code??'')
+        ?error
+        :error instanceof ExecutionFailure&&error.code==='processing_limit'
+          ?contextOverflowFailure
+          :undefined;
+      if(overflowSource&&!signal.aborted&&currentGrant()&&!batch.feedbackOnly&&(batch.autoSplitDepth??0)<6){
+        try{
+          const liveJob=this.storedJob(id),liveBatch=this.batch(batchId);
+          this.admitBatch(liveJob,liveBatch);this.assertStrategies(liveBatch);this.assertConfiguration(liveJob);
+          const chunkSplits=new Map<string,Chunk[]>();
+          let halves:Chunk[][]|undefined;
+          if(chunks.length>=2){
+            const middle=Math.ceil(chunks.length/2);
+            halves=[chunks.slice(0,middle),chunks.slice(middle)];
+          }else if(chunks.length===1){
+            const parentChunk=chunks[0];
+            const records=new Map(this.options.memories.readEvidence([parentChunk.id]).map(record=>[record.id,record] as const));
+            const images=memoryImageLocators(this.store,[parentChunk.id]);
+            const refsByEvidence=this.artifactRefsByEvidence(liveJob,false);
+            const split=this.splitOversizedChunk(liveJob,liveBatch,parentChunk,records,refsByEvidence,images);
+            if(split){
+              chunkSplits.set(parentChunk.key,[split[0],split[1]]);
+              halves=[[split[0]],[split[1]]];
+            }
+          }
+          if(halves){
+            if(liveBatch.phase==='review'&&overflowSource.details.executionStarted===false){
+              this.phaseOutputs.discardExtraction(liveBatch.id);
+            }
+            const activeJob=chunkSplits.size?{...liveJob,authorizedChunks:expandChunkSplits(liveJob.authorizedChunks,chunkSplits)}:liveJob;
+            const transportBatches:StoredBatch[]=halves.map(childChunks=>({
+              id:randomUUID(),
+              index:liveBatch.index,
+              status:'pending',
+              attempts:0,
+              memoryIds:[],
+              strategy:liveBatch.strategy,
+              workContract:liveBatch.workContract,
+              workerGoal:liveBatch.workerGoal,
+              workerInstruction:liveBatch.workerInstruction,
+              skillVersion:liveBatch.skillVersion,
+              artifactRefs:liveBatch.artifactRefs,
+              replanRound:liveBatch.replanRound,
+              contextChunks:liveBatch.contextChunks,
+              contextRanges:liveBatch.contextRanges,
+              autoSplitDepth:(liveBatch.autoSplitDepth??0)+1,
+              chunks:childChunks,
+              evidenceRanges:childChunks.map(({id:cid,offset,length})=>({id:cid,offset,length})),
+              readRanges:[...childChunks,...(liveBatch.contextChunks??[])].map(({id:cid,offset,length})=>({id:cid,offset,length})),
+              ...this.sliceBatchScope(activeJob,liveBatch,childChunks),
+            }));
+            return {transportBatches,...(chunkSplits.size?{chunkSplits}:{})};
+          }
+        }catch{/* Fall through to standard failure handling if authority or originals changed. */}
+      }
       if(error instanceof AgentResponseError&&['output_limit','response_too_large'].includes(error.reason))throw new ExecutionFailure('permanent','model_output_capacity');
       // Only typed transport facts use the shared bounded recovery. The generic
       // provider_failed fallback does not establish that replay is safe/useful.

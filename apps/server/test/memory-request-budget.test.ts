@@ -629,3 +629,50 @@ test('owner retry coalesces over-fragmented untouched pending batches when rebas
  assert.deepEqual(updatedParent.supersededBy,[leafBatches[0].id],'supersededBy must point to the coalesced batch');
  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,40);
 });
+
+test('runtime Split-on-Overflow automatically halves multi-chunk and single-chunk batches on contextWindowExceeded without manual retry',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-split-on-overflow-'));
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const seenLengths:number[]=[];
+ const query=async(input:MemoryPipelineQuery)=>{
+  const ranges=input.evidenceRanges??[];
+  const totalChars=ranges.reduce((sum,r)=>sum+r.length,0);
+  if(ranges.length>4||totalChars>2500){
+   throw new ProviderFailure(
+    {category:'permanent',code:'processing_limit',executionStarted:false},
+    'Context window exceeded',
+    {source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:'efficient'},
+   );
+  }
+  seenLengths.push(totalChars);
+  const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
+  return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
+ };
+ // Notice capacity() returns undefined (simulating an unconfigured HTTP or CLI model whose real window is unknown upfront).
+ const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient'},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
+ t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ sources.register({id:'generated-auto-split',name:'Generated auto split',kind:'custom',deviceId:'generated',platform:'import'});
+
+ // 1) Multi-chunk batch (12 chunks -> auto-splits 12 -> 6+6 -> 3+3+3+3 and completes in one run!)
+ const multiIds:string[]=[];
+ for(let i=0;i<12;i++){
+  multiIds.push((await sources.upsert('generated-auto-split',{externalId:'multi-'+i,revision:'1',text:`第${i}段：合成短段落。`,observedAt:at,kind:'file',layer:'original'})).id);
+ }
+ const multiJob=pipeline.create({evidenceIds:multiIds,recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ assert.equal(multiJob.totalBatches,1);
+ const multiDone=await pipeline.run(multiJob.id);
+ assert.equal(multiDone.status,'completed',JSON.stringify(multiDone.batches.map(b=>({status:b.status,errorCode:b.errorCode}))));
+ assert.equal(multiDone.batches.filter(b=>!b.supersededBy?.length).flatMap(b=>b.evidenceRanges).length,12);
+
+ // 2) Single oversized chunk (~6000 chars < 12000 batchCharacters -> auto-splits along newlines into <=2500-char sub-batches and completes!)
+ const longLine='说话人A：这是合成的超长单段中文记录用于验证运行时溢出自动对半切分。\n';
+ const longText=longLine.repeat(160);
+ const singleOrig=await sources.upsert('generated-auto-split',{externalId:'single-oversized',revision:'1',text:longText,observedAt:at,kind:'file',layer:'original'});
+ const singleJob=pipeline.create({evidenceIds:[singleOrig.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ assert.equal(singleJob.totalBatches,1);
+ const singleDone=await pipeline.run(singleJob.id);
+ assert.equal(singleDone.status,'completed',JSON.stringify(singleDone.batches.map(b=>({status:b.status,errorCode:b.errorCode}))));
+ const singleLeaves=singleDone.batches.filter(b=>!b.supersededBy?.length);
+ assert.ok(singleLeaves.length>=3);
+ assert.equal(singleLeaves.flatMap(b=>b.evidenceRanges).reduce((s,r)=>s+r.length,0),longText.length);
+});

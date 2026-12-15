@@ -9,9 +9,7 @@ export type {QueryRunLease};
 /** Trusted declaration of which component owns the run's terminal accounting. */
 export type AgentRunFinalizer='host';
 
-/** Trusted runtime capacity derived from the owner's Memory settings. */
-export type ModelRequestBudget=Pick<ModelSettings,'maxTokens'|'contextWindow'>;
-export type ModelQueryInput=QueryInput & {memoryRequestBudget?:ModelRequestBudget};
+export type ModelQueryInput=QueryInput;
 
 /** Model adapter contract; independent of server assembly and HTTP transport. */
 export interface QueryAgent {

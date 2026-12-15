@@ -16,7 +16,7 @@ import {codexImportCapabilityDescriptor} from './codex-import.js';
 import {estimateSerializedTokens} from './models/context-budget.js';
 import {contextToolPayload} from './models/http-runner.js';
 import {estimateToolPayloadTokens} from './models/image-budget.js';
-import {resolveModelCapabilities, validateModelOptions} from './models/provider-registry.js';
+import {resolveTaskBudget, validateModelOptions, type ModelTaskKind} from './models/provider-registry.js';
 import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
 import {CODEX_CONSERVATIVE_CONTEXT_WINDOW, codexContextCapacity} from './runtime/codex/launch.js';
@@ -722,15 +722,34 @@ export class MoteAgentService extends Service {
         trace({type: 'context.assembled', stage: 'starting', payload: {prompt, metrics, seedEvidence: bridge.seedEvidence}});
 
         const traceTool = (event: Parameters<typeof reportTrace>[1]) => { if (selectedRuntime.emitHostToolTrace) trace(event); };
-        const codexConservative = selectedRuntime.id === CODEX_RUNTIME_ID && (input.modelBudget?.contextWindowSource === 'conservative' || !input.modelBudget && options.contextWindow === undefined);
-        const cliConservative = selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX) && (input.modelBudget?.contextWindowSource === 'conservative' || !input.modelBudget && options.contextWindow === undefined);
         const liveCliBinding = options.cliRuntime ?? (options.pluginInstanceId ? this.cliBindings.get(options.pluginInstanceId) : undefined);
-        const cliDeclaredWindow = cliConservative ? liveCliBinding?.driver.capabilities.contextWindow : undefined;
-        const capacity = input.modelBudget ?? resolveModelCapabilities(options);
-        const requestedWindow = codexConservative ? CODEX_CONSERVATIVE_CONTEXT_WINDOW : cliDeclaredWindow ?? capacity.contextWindow;
-        const nativeOutputReserve = selectedRuntime.id === CODEX_RUNTIME_ID ? codexContextCapacity(options.model ?? '')?.maxOutputTokens : undefined;
-        const window = requestedWindow;
-        const outputReserve = nativeOutputReserve ?? ('maxOutputTokens' in capacity ? capacity.maxOutputTokens : capacity.maxTokens);
+        const taskKind: ModelTaskKind = input.responseMode === 'memory-extraction' || input.skill === 'memory-extraction' || input.skill === 'memory-strategy' || input.skill === 'coding-memory'
+          ? 'memory'
+          : input.skill === 'personal-insight'
+            ? 'insight'
+            : 'chat';
+        const configuredWindow = input.modelBudget?.contextWindowSource === 'configured'
+          ? input.modelBudget.contextWindow
+          : options.contextWindow;
+        const resolvedBudget = resolveTaskBudget({
+          protocol: selectedRuntime.id === CODEX_RUNTIME_ID ? 'codex-app-server' : selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX) ? 'cli-plugin' : options.protocol,
+          contextWindow: configuredWindow,
+          maxTokens: input.modelBudget?.maxTokens ?? options.maxTokens,
+          declaredContextWindow: selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)
+            ? liveCliBinding?.driver.capabilities.contextWindow
+            : input.modelBudget?.contextWindowSource === 'known'
+              ? input.modelBudget.contextWindow
+              : undefined,
+          codexCapacity: selectedRuntime.id === CODEX_RUNTIME_ID
+            ? (codexContextCapacity(options.model ?? '', configuredWindow) ?? {
+                contextWindow: configuredWindow ?? CODEX_CONSERVATIVE_CONTEXT_WINDOW,
+                maxOutputTokens: input.modelBudget?.maxTokens ?? options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS,
+              })
+            : undefined,
+          taskKind,
+        });
+        const window = resolvedBudget.contextWindow;
+        const outputReserve = resolvedBudget.outputReserve;
         const initialEstimate = estimateSerializedTokens({system, tools: definitions, prompt, outputSchema}).tokens;
         if ((selectedRuntime.id === CODEX_RUNTIME_ID || selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)) && initialEstimate + outputReserve > window) {
           throw new AgentProviderError({category: 'permanent', code: 'processing_limit', executionStarted: false}, {source: 'runtime', stage: 'startup', code: 'contextWindowExceeded', modelId: options.model});
@@ -904,9 +923,7 @@ export class MoteAgentService extends Service {
           else if (event.type === 'tools.ready') trace({type: 'bridge.ready', stage: 'starting', status: 'succeeded', payload: {tools: event.tools.length}});
         };
 
-        const modelValue = input.modelBudget
-          ? {...modelPort.value, contextWindow: codexConservative ? CODEX_CONSERVATIVE_CONTEXT_WINDOW : input.modelBudget.contextWindow}
-          : modelPort.value;
+        const modelValue = {...modelPort.value, contextWindow: window};
         const model = Object.freeze({
           binding: modelPort.binding,
           signal: modelPort.signal,

@@ -1,17 +1,25 @@
-import {assembleHostContext,estimateSerializedTokens,originalEvidenceReceipt,resolveModelCapabilities,type AgentOptions,type ContextRecord,type QueryInput} from '@mote/agent';
+import {assembleHostContext,estimateSerializedTokens,originalEvidenceReceipt,resolveTaskBudget,type AgentOptions,type ContextRecord,type QueryInput} from '@mote/agent';
 import {ProviderFailure} from '@mote/shared';
 
-export type MemoryRequestCapacity={contextWindow:number;maxOutputTokens:number;draftTokens:number};
+export type MemoryRequestCapacity={contextWindow:number;maxOutputTokens:number;outputReserve?:number;draftTokens:number};
 
 const framingReserve=(contextWindow:number)=>Math.ceil(contextWindow/10);
 
-/** HTTP extraction drafts share the review input allowance with the originals.
- * The transport still measures the actual draft, provider framing and every continuation. */
-export function httpMemoryRequestCapacity(settings:Pick<AgentOptions,'contextWindow'|'maxTokens'>):MemoryRequestCapacity {
- const {contextWindow,maxOutputTokens}=resolveModelCapabilities(settings);
- const inputAllowance=Math.max(0,contextWindow-maxOutputTokens-framingReserve(contextWindow));
- const draftTokens=Math.min(maxOutputTokens,Math.floor(inputAllowance/2));
- return {contextWindow,maxOutputTokens,draftTokens};
+/** Unified Memory request capacity using resolveTaskBudget('memory') so large
+ * maxTokens ceilings (e.g. 64k) do not starve the input context window. */
+export function httpMemoryRequestCapacity(
+ settings:Pick<AgentOptions,'protocol'|'contextWindow'|'maxTokens'>&{declaredContextWindow?:number;directOnly?:boolean},
+):MemoryRequestCapacity {
+ const resolved=resolveTaskBudget({
+  protocol:settings.protocol,
+  contextWindow:settings.contextWindow,
+  maxTokens:settings.maxTokens,
+  declaredContextWindow:settings.declaredContextWindow,
+  taskKind:'memory',
+ });
+ const inputAllowance=Math.max(0,resolved.contextWindow-resolved.outputReserve-framingReserve(resolved.contextWindow));
+ const draftTokens=settings.directOnly?0:Math.min(resolved.outputReserve,Math.floor(inputAllowance/2));
+ return {contextWindow:resolved.contextWindow,maxOutputTokens:resolved.maxOutputTokens,outputReserve:resolved.outputReserve,draftTokens};
 }
 
 /** A planning estimate, not a tokenizer or permission to clip originals. Use
@@ -29,12 +37,13 @@ export function memoryRequestUsage(input:QueryInput,originals:readonly ContextRe
 export function memoryRequestSizer(originals:readonly ContextRecord[],capacity:MemoryRequestCapacity){
  const records=new Map(originals.map(record=>[record.id,record]));
  const receipts=new Map<string,ContextRecord>();
+ const outputReserve=capacity.outputReserve??capacity.maxOutputTokens;
  return (input:QueryInput,draftTokens=0)=>{
   const seeds=(input.evidenceRanges??[]).flatMap(range=>{const record=records.get(range.id);if(!record)return [];const key=JSON.stringify([range.id,range.offset,range.length,input.timeZone]);let receipt=receipts.get(key);if(!receipt){receipt=originalEvidenceReceipt(record,range.offset,range.length,input.timeZone);receipts.set(key,receipt);}return [receipt];});
-  const {system,tools,prompt,outputSchema}=assembleHostContext(input,seeds,capacity.draftTokens);
+  const {system,tools,prompt,outputSchema}=assembleHostContext(input,seeds,capacity.draftTokens||capacity.maxOutputTokens);
   const inputTokens=estimateSerializedTokens({system,tools,prompt,outputSchema}).tokens,bufferTokens=framingReserve(capacity.contextWindow);
-  const totalTokens=inputTokens+capacity.maxOutputTokens+draftTokens+bufferTokens;
-  return {inputTokens,outputTokens:capacity.maxOutputTokens,draftTokens,bufferTokens,totalTokens,fits:totalTokens<=capacity.contextWindow};
+  const totalTokens=inputTokens+outputReserve+draftTokens+bufferTokens;
+  return {inputTokens,outputTokens:outputReserve,draftTokens,bufferTokens,totalTokens,fits:totalTokens<=capacity.contextWindow};
  };
 }
 
