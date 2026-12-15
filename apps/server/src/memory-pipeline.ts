@@ -111,9 +111,12 @@ export class MemoryPipeline {
   setOwnerQuestionHandler(handler?:MemoryOwnerQuestionHandler){this.ownerQuestions=handler;}
   /** Current read/continuation authority; models never receive this control plane. */
   ownerQuestionScope(jobId:string,batchId:string,key:string){
-    const job=this.storedJob(jobId),batch=this.batch(batchId),member=this.workMembers(job,batch,batch.chunks).find(value=>value.key===key);
+    const job=this.storedJob(jobId),batch=this.batch(batchId);
+    const covered=batch.coverage?.find(value=>value.key===key);
+    const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
+    const member=(matched.length?this.workMembers(job,batch,matched):this.workMembers(job,batch,batch.chunks)).find(value=>value.key===key);
     if(!member||job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
-    const chunk=batch.chunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
+    const chunk=(matched.length?matched:batch.chunks).find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
     if(!chunk||!this.valid(chunk))throw new StoreError('Memory owner question evidence changed',409);
     const grants=job.automaticGrants??(job.automaticGrant?[job.automaticGrant]:[]);
     if(grants.length){
@@ -142,7 +145,7 @@ export class MemoryPipeline {
   closeOwnerQuestion(jobId:string,batchId:string,key:string){
     const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.key===key);
     if(member){member.state=member.memoryIds.length?'checked':'no_candidates';delete member.question;member.reason='Owner left this attribution unknown; current evaluation ended.';this.saveBatch(batch);
-      const chunk=batch.chunks.find(chunk=>this.workMembers(this.storedJob(jobId),batch,[chunk])[0].key===key);if(chunk)this.store.db.prepare('INSERT OR IGNORE INTO memory_checkpoints VALUES(?,?,?)').run(chunk.key,chunk.id,new Date().toISOString());}
+      const chunk=batch.chunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);if(chunk)this.store.db.prepare('INSERT OR IGNORE INTO memory_checkpoints VALUES(?,?,?)').run(chunk.key,chunk.id,new Date().toISOString());}
     queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(jobId)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);this.wake();}});
   }
   /** The old execution stays immutable; a user-authorized current snapshot replaces its gap. */
@@ -1454,9 +1457,22 @@ export class MemoryPipeline {
     return job;
   }
   private assertStrategies(batch:StoredBatch){
+    const seen=new Set<string>();
+    let defaultReviewChecked=false;
+    let defaultReviewFingerprint:string|undefined;
     for(const chunk of batch.chunks){
-      if(chunk.strategy){try{this.strategies.resolvePinned(chunk.strategy);}catch{throw new ExecutionFailure('permanent','memory_strategy_unavailable');}}
-      else if(chunk.reviewFingerprint!==undefined&&chunk.reviewFingerprint!==(this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined))throw new ExecutionFailure('stale','memory_strategy_changed');
+      if(chunk.strategy){
+        const key=JSON.stringify(chunk.strategy);
+        if(seen.has(key))continue;
+        seen.add(key);
+        try{this.strategies.resolvePinned(chunk.strategy);}catch{throw new ExecutionFailure('permanent','memory_strategy_unavailable');}
+      }else if(chunk.reviewFingerprint!==undefined){
+        if(!defaultReviewChecked){
+          defaultReviewChecked=true;
+          defaultReviewFingerprint=this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined;
+        }
+        if(chunk.reviewFingerprint!==defaultReviewFingerprint)throw new ExecutionFailure('stale','memory_strategy_changed');
+      }
     }
   }
   private assertConfiguration(job:MemoryJob){
