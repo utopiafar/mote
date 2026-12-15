@@ -358,6 +358,31 @@ export class MemoryStore {
       const quoteIssues:MemoryQuoteIssue[]=[];
       let omittedQuoteIssues=0;
       let firstQuoteFailure:MemoryOutputValidationError|undefined;
+      const claimSchemaIssues:MemorySchemaIssue[]=[];
+      let omittedClaimSchemaIssues=0;
+      let firstClaimSchemaProblem:keyof typeof candidateSchemaRules|undefined;
+      const recordClaimSchema=(candidateIndex:number,field:string,problem:keyof typeof candidateSchemaRules)=>{
+        firstClaimSchemaProblem??=problem;
+        if(claimSchemaIssues.length<32)claimSchemaIssues.push({fieldPath:`memories[${candidateIndex}].${field}`,problem,candidateIndex});
+        else omittedClaimSchemaIssues++;
+      };
+      for(const [candidateIndex,m] of parsed.data.memories.entries()){
+        if(!m.admission||!m.evidence){recordClaimSchema(candidateIndex,!m.admission?'admission':'evidence','missing_admission_or_evidence');continue;}
+        if(m.contextPriority&&m.admission.layer!=='memory')recordClaimSchema(candidateIndex,'contextPriority','standing_observation');
+        if(options.tier!=='consolidated'&&m.relatedMemoryIds?.length)recordClaimSchema(candidateIndex,'relatedMemoryIds','episode_lineage');
+        if(m.validFrom&&m.validUntil&&Date.parse(m.validFrom)>=Date.parse(m.validUntil))recordClaimSchema(candidateIndex,'validUntil','reversed_validity');
+        const derivedIds=[...new Set(m.evidence.map(span=>span.id))];
+        const ids=m.evidenceIds?.length?[...new Set(m.evidenceIds)]:derivedIds;
+        if(!ids.length)recordClaimSchema(candidateIndex,'evidenceIds','missing_admission_or_evidence');
+        if(m.coding?.scope==='shared'&&!['principle','preference'].includes(m.coding.kind))recordClaimSchema(candidateIndex,'coding.scope','invalid_shared_kind');
+      }
+      if(claimSchemaIssues.length){
+        const first=claimSchemaIssues[0];
+        throw new MemoryOutputValidationError('schema',candidateSchemaRules[firstClaimSchemaProblem!],{
+          candidateIndex:first.candidateIndex,fieldPath:first.fieldPath,problem:first.problem,workContract:options.workContract,
+          ...(claimSchemaIssues.length>1?{schemaIssues:claimSchemaIssues,...(omittedClaimSchemaIssues?{omittedSchemaIssues:omittedClaimSchemaIssues}:{})}:{}),
+        });
+      }
       const validateClaims=()=>parsed.data.memories.map((m,candidateIndex)=>{
         const schemaError=(field:string,problem:keyof typeof candidateSchemaRules)=>new MemoryOutputValidationError('schema',candidateSchemaRules[problem],{
           candidateIndex,fieldPath:`memories[${candidateIndex}].${field}`,problem,workContract:options.workContract,

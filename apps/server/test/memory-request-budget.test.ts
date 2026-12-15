@@ -551,3 +551,24 @@ test('owner retry discards oversized extraction draft and splits batch when inde
  assert.ok(calls.filter(c=>c.phase==='review'&&c.count===8).length===2);
  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
 });
+
+test('multi-chunk batch stops immediately instead of exploding into N single-chunk batches when fixed review overhead exceeds capacity',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-futile-split-guard-'));
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ // Tight window where maxOutputTokens + draftTokens + framing reserve leaves less room than the fixed review prompt + schema.
+ const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:65536,draftTokens:11468};
+ const empty=(input:MemoryPipelineQuery)=>({answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()});
+ const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
+ t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ sources.register({id:'generated-tight-recording',name:'Generated tight recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const evidenceIds:string[]=[];
+ for(let i=0;i<64;i++){
+  evidenceIds.push((await sources.upsert('generated-tight-recording',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证固定开销超限时不会分裂成64个单句批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
+ }
+ const started=performance.now();
+ const job=pipeline.create({evidenceIds});
+ const elapsedMs=performance.now()-started;
+ assert.equal(job.totalBatches,1,'futile split guard must keep the un-fittable batch intact instead of exploding into 64 single-chunk batches');
+ assert.equal(job.batches[0].evidenceRanges.length,64);
+ assert.ok(elapsedMs<2000,`expected fast minimal-probe short-circuit, took ${elapsedMs.toFixed(1)}ms`);
+});
