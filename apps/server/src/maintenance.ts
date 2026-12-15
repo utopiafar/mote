@@ -55,6 +55,7 @@ export class MaintenanceWorker {
       if(this.closed||!this.store.db.isOpen)return;
       if(Date.now()-this.lastPhysical>60000){
         await this.store.measurePhysicalStorageAsync();
+        await this.store.measureLogicalStorageAsync();
         this.lastPhysical=Date.now();
       }
       if(!this.closed){

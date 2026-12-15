@@ -142,6 +142,36 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   deleteItemFts(db,'legacy-id','material');
   assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts WHERE item_id='legacy-id'").get()!.n),0);
   assert.equal(Number(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE item_id='legacy-id'").get()!.n),0);
+
+  // memory_batches_counts makes MemoryPipeline.counts(id) 100% covering (no memory_batches table fetch)
+  const countsPlan=planText(db,`SELECT COUNT(*) total,
+    COALESCE(SUM(json_extract(json,'$.status')='completed'),0) completed,
+    COALESCE(SUM(coalesce(json_extract(json,'$.attempts'),0)),0) attempts
+    FROM memory_batches WHERE job_id=?`,'job-1');
+  assert.match(countsPlan,/SEARCH memory_batches USING COVERING INDEX memory_batches_counts \(job_id=\?\)/);
+
+  // memory_batches_with_memories skips empty pending batches in jobSummaries memoryCount
+  const withMemPlan=planText(db,"SELECT count(DISTINCT refs.value) AS n FROM memory_batches b, json_each(b.json,'$.memoryIds') refs WHERE b.job_id=? AND json_array_length(b.json,'$.memoryIds')>0",'job-1');
+  assert.match(withMemPlan,/memory_batches_with_memories/);
+
+  // StorageLedger maxAgeMs caches logicalBytes across background writes while exact logicalBytes() stays fresh
+  await node.store.measureLogicalStorageAsync();
+  const cachedBefore=node.store.logicalBytes({maxAgeMs:60000});
+  let sumScans=0;
+  const origPrepare=db.prepare.bind(db);
+  db.prepare=((sql:string)=>{
+    if(sql.startsWith('SELECT COALESCE(SUM(')&&sql.includes(') AS n FROM "'))sumScans++;
+    return origPrepare(sql);
+  }) as typeof db.prepare;
+  try{
+    await node.store.ingest({id:randomUUID(),deviceId:'dev-1',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:01Z',durationMs:0,ocrText:'background write during status cache window'});
+    assert.equal(node.store.stats({maxAgeMs:60000}).logicalBytes,cachedBefore);
+    assert.equal(sumScans,0,'/api/status maxAgeMs cache must perform zero full-table SUM scans after background writes');
+    assert.ok(node.store.logicalBytes()>cachedBefore,'direct logicalBytes() remains exact on demand');
+    assert.ok(sumScans>0);
+  }finally{
+    db.prepare=origPrepare;
+  }
 });
 
 test('ActivityProjection.page projects operations without N+1 operations.detail calls and detail skips memoryGroups for non-memory IDs',async t=>{

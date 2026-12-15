@@ -690,7 +690,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
   function diagnosticProjection() {
-    const devices=store.devices(),storage=store.stats();
+    const devices=store.devices(),storage=store.stats({maxAgeMs:60000});
     const counts={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of storage.indexing as {status:string;count:number}[]){
       if(row.status==='pending')counts.pending=row.count;
@@ -702,7 +702,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   }
   function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
-    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':current.protocol==='cli-plugin'?(cliRuntimeHost.listActive().find(r=>r.instanceId===current.pluginInstanceId)?.name??'CLI Runtime Plugin'):'DeepSeek Harness',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:store.stats(),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
+    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':current.protocol==='cli-plugin'?(cliRuntimeHost.listActive().find(r=>r.instanceId===current.pluginInstanceId)?.name??'CLI Runtime Plugin'):'DeepSeek Harness',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:store.stats({maxAgeMs:60000}),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
   }
 
 
